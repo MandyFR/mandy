@@ -19,6 +19,8 @@ pub enum Mark {
     Restart,
     /// Nothing to change (a line that only tells).
     Info,
+    /// Greyed: the setting cannot work in this run (its help line says why); it can still be set for later.
+    Unavailable,
 }
 
 /// A setting's card.
@@ -507,6 +509,9 @@ fn paint_setting(c: &mut Canvas, f: &Fonts, s: f32, card: Rect, setting: &Settin
             c.text_right(f.help, right, mark_base, f.tr("Restart"), ink);
         }
         Mark::Info => {}
+        Mark::Unavailable => {
+            c.text_right(f.help, right, mark_base, f.tr("Unavailable"), colour::MUTED);
+        }
     }
     // The choices.
     let controls_right = if setting.mark == Mark::Info { right } else { mark_left - 8.0 * s };
@@ -547,7 +552,8 @@ fn paint_setting(c: &mut Canvas, f: &Fonts, s: f32, card: Rect, setting: &Settin
     let lines = if setting.help.is_empty() { Vec::new() } else { wrap(f.help, &setting.help, text_w) };
     let block = f.label.height() as f32 + lines.len().min(2) as f32 * f.help.height() as f32 * 0.95;
     let mut y = mid - block / 2.0;
-    let label_end = c.text(f.label, left, y + f.label.ascent as f32, &fit(f.label, &setting.label, text_w), colour::TEXT);
+    let ink = if setting.mark == Mark::Unavailable { colour::MUTED } else { colour::TEXT };
+    let label_end = c.text(f.label, left, y + f.label.ascent as f32, &fit(f.label, &setting.label, text_w), ink);
     if setting.changed {
         c.dot(label_end + 8.0 * s, y + f.label.ascent as f32 * 0.62, 3.0 * s, colour::VIOLET);
     }

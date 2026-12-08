@@ -98,11 +98,15 @@ function Get-FromZip([string]$Url, [string]$Want, [string]$Into) {
     $got
 }
 
-# DLSS: the library the build links (4 MB) and the DLL the game loads (56 MB), each at NVIDIA's release tag.
+# DLSS: the library the build links (4 MB), the DLL the game loads (56 MB) and DLSS Ray Reconstruction's
+# (nvngx_dlssd.dll, LEONIDA_DLSS_RR), each at NVIDIA's release tag. NGX finds the ray reconstruction DLL in the same
+# folder as nvngx_dlss.dll (play-nvidia.ps1 hands that folder over as LEONIDA_DLSS_DIR). A folder fetched before
+# gets only the files it does not have yet.
 $dlss = Join-Path $sdk 'DLSS'
 $raw = "https://raw.githubusercontent.com/NVIDIA/DLSS/$DlssTag"
-$files = @('LICENSE.txt', 'lib/Windows_x86_64/x64/nvsdk_ngx_d.lib', 'lib/Windows_x86_64/rel/nvngx_dlss.dll')
-Write-Host "NVIDIA DLSS $DlssTag from github.com/NVIDIA/DLSS (about 60 MB):"
+$files = @('LICENSE.txt', 'lib/Windows_x86_64/x64/nvsdk_ngx_d.lib', 'lib/Windows_x86_64/rel/nvngx_dlss.dll',
+    'lib/Windows_x86_64/rel/nvngx_dlssd.dll')
+Write-Host "NVIDIA DLSS $DlssTag from github.com/NVIDIA/DLSS (about 100 MB with Ray Reconstruction's DLL):"
 foreach ($f in $files) {
     $to = Join-Path $dlss ($f -replace '/', '\')
     if (Test-Path $to) { Write-Host "  $f is there already"; continue }

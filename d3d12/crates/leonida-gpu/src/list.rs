@@ -1506,6 +1506,26 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
                 let r = t(a);
                 crate::resource::host_resource(r).inspect(|_| uses(list, r, SHADER_READ))
             };
+            // DLSS Ray Reconstruction's G-buffer targets (`crate::gbuffer`), only while it is watched: it was asked
+            // for and can run (`crate::rr`). Without them, Super Resolution upscales, said when that changes.
+            let guides = if crate::gbuffer::watching() {
+                // SAFETY: a live resource.
+                let colour = unsafe { from.GetDesc() };
+                let render = [
+                    if up.render[0] == 0 { colour.Width as u32 } else { up.render[0] },
+                    if up.render[1] == 0 { colour.Height } else { up.render[1] },
+                ];
+                let found = crate::gbuffer::guides(render).and_then(|g| {
+                    let [a, n, s] = g.targets.map(|r| crate::resource::host_resource(r).inspect(|_| uses(list, r, SHADER_READ)));
+                    match (a, n, s) {
+                        (Some(a), Some(n), Some(s)) => Ok(crate::dlss::Guides { targets: [a, n, s], albedo_srgb: g.albedo_srgb }),
+                        _ => Err("a G-buffer target has no host copy"),
+                    }
+                });
+                found.inspect_err(|why| crate::rr::fell_back(Some(why))).ok()
+            } else {
+                None
+            };
             let inputs = crate::dlss::Inputs {
                 colour: from,
                 depth: input(up.depth),
@@ -1521,6 +1541,8 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
                 far: up.far,
                 frame_ms: up.frame_ms,
                 mv_jittered: up.mv_jittered,
+                fov: up.fov,
+                guides,
             };
             done = crate::dlss::record(&host.device, &list.list, &inputs, &|held| list.hold(held));
             by_dlss = done;

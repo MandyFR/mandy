@@ -5,6 +5,15 @@ in the launcher, so this file goes by day (UTC), newest first, one section per d
 adds its line here ([CONTRIBUTING.md](CONTRIBUTING.md#maintainer-quick-guide)). Setup installer versions are noted
 on the day they were made.
 
+## December 8, 2026
+
+### Picture
+- DLSS Ray Reconstruction, off by default (`LEONIDA_DLSS_RR=1`, or Ray Reconstruction in the F1 menu under the
+  upscaler): on an RTX card with DLSS and hardware ray tracing on, DLSS denoises the ray traced light as it upscales,
+  guided by the game's G-buffer; otherwise DLSS Super Resolution as before, with the reason on the F1 row and in the
+  log. It needs `nvngx_dlssd.dll`: run `Get-NVIDIA-DLSS.cmd` once more to fetch it. After the dilih fork (GPL),
+  `src/dlss.rs`, `src/gbuffer.rs` and `src/rrdecode.rs` of their gpu crate.
+
 ## December 6, 2026
 
 ### Crashes and device losses

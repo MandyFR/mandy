@@ -3483,6 +3483,20 @@ impl State {
             formats[8] = bound_format(Some(*texture), record.depth_desc().as_ref().map(|d| d.Format));
         }
         self.target_formats = formats;
+        // DLSS Ray Reconstruction's G-buffer (`crate::gbuffer`): the bound formats with depth's and the title's
+        // targets by slot; one load when ray reconstruction is not watching.
+        if crate::gbuffer::watching() {
+            let mut slots = [0usize; 8];
+            for (slot, &title) in slots.iter_mut().zip(&titles) {
+                *slot = title;
+            }
+            let size = views.first().and_then(|(texture, _)| *texture).map_or([0, 0], |t| {
+                // SAFETY: a live texture.
+                let d = unsafe { t.GetDesc() };
+                [d.Width as u32, d.Height]
+            });
+            crate::gbuffer::targets_bound(&formats, &slots, size);
+        }
         // Frame generation where the title upscales by itself: the G-buffer pass's depth and velocity
         // (`crate::fg::gbuffer`). The pass is the one with four or more targets, one of them two 16-bit floats
         // (DXGI format 34), and a depth target of that size.

@@ -24,6 +24,11 @@
 //! `LEONIDA_DLSS_JITTER_SIGN=-1`, `LEONIDA_DLSS_HDR=0|1` (default: by the colour
 //! format), `LEONIDA_DLSS_DEPTH_INVERTED=0|1` (default: by near > far),
 //! `LEONIDA_DLSS_SHARPNESS=<0..1>`.
+//!
+//! Leonida: DLSS Ray Reconstruction (`LEONIDA_DLSS_RR=1`, `crate::rr`) is NGX's `RayReconstruction` feature made
+//! and evaluated here in place of Super Resolution, with the G-buffer's decoded guides (`crate::rrdecode`) and a
+//! camera; it falls back to Super Resolution (never to the stretch) when it cannot run. After the dilih fork (GPL),
+//! their gpu crate's `src/dlss.rs`.
 
 use std::ffi::{CString, c_char, c_int, c_uint, c_void};
 use std::sync::Mutex;
@@ -34,6 +39,8 @@ use windows::core::Interface;
 type Result = c_int;
 const SUCCESS: Result = 1;
 const FEATURE_SUPER_SAMPLING: c_int = 1;
+/// `NVSDK_NGX_Feature_RayReconstruction` (`nvngx_dlssd.dll`).
+const FEATURE_RAY_RECONSTRUCTION: c_int = 13;
 const ENGINE_CUSTOM: c_int = 0;
 const VERSION_API: c_int = 0x15;
 
@@ -82,6 +89,7 @@ unsafe extern "C" {
     fn NVSDK_NGX_Parameter_SetI(p: *mut c_void, name: *const c_char, value: c_int);
     fn NVSDK_NGX_Parameter_SetF(p: *mut c_void, name: *const c_char, value: f32);
     fn NVSDK_NGX_Parameter_SetD3d12Resource(p: *mut c_void, name: *const c_char, value: *mut c_void);
+    fn NVSDK_NGX_Parameter_SetVoidPointer(p: *mut c_void, name: *const c_char, value: *mut c_void);
     fn NVSDK_NGX_Parameter_GetI(p: *mut c_void, name: *const c_char, out: *mut c_int) -> Result;
 }
 
@@ -108,6 +116,18 @@ pub(crate) struct Inputs<'a> {
     pub far: f32,
     pub frame_ms: f32,
     pub mv_jittered: bool,
+    /// The camera's vertical field of view in radians, as the title gives its upscale (ray reconstruction's camera).
+    pub fov: f32,
+    /// Ray reconstruction's G-buffer targets (`crate::gbuffer`), when it is asked for and they are there: then the
+    /// upscale is ray reconstruction's if it can be (`crate::rr`), else Super Resolution's.
+    pub guides: Option<Guides<'a>>,
+}
+
+/// The G-buffer targets ray reconstruction's guides are decoded from (`crate::rrdecode`): albedo, normals with
+/// smoothness, specular, as host resources in a state a compute shader reads.
+pub(crate) struct Guides<'a> {
+    pub targets: [&'a ID3D12Resource; 3],
+    pub albedo_srgb: bool,
 }
 
 /// A DLSS feature. Shared (`Arc`) with every list that evaluated it: the card reads its buffers
@@ -117,8 +137,8 @@ pub(crate) struct Inputs<'a> {
 /// feature before `ReleaseFeature`).
 struct Feature {
     handle: *mut c_void,
-    /// render width and height the feature was made for, output size, flags
-    key: [u32; 5],
+    /// render width and height the feature was made for, output size, flags, ray reconstruction (1) or not (0)
+    key: [u32; 6],
 }
 
 // SAFETY: the SDK's feature handle is used (made, evaluated, released) under `NGX` only.
@@ -142,6 +162,11 @@ static NGX: Mutex<()> = Mutex::new(());
 struct Dlss {
     params: *mut c_void,
     feature: Option<std::sync::Arc<Feature>>,
+    /// Ray reconstruction's camera (world to view, view to clip): NGX is given pointers into it, so it lives as long
+    /// as the parameters do, at a place that does not move.
+    camera: Box<[[[f32; 4]; 4]; 2]>,
+    /// The parameters name ray reconstruction's guides and camera (cleared before a Super Resolution evaluation).
+    guides_set: bool,
 }
 
 // SAFETY: the SDK's objects are used under the mutex only.
@@ -244,6 +269,7 @@ fn init(device: &ID3D12Device) -> Option<Dlss> {
     let mut available = 0;
     // SAFETY: live parameters.
     unsafe { NVSDK_NGX_Parameter_GetI(params, name!("SuperSampling.Available"), &mut available) };
+    crate::rr::note_dlss_started(available != 0);
     if available == 0 {
         // Why, in the SDK's own words: the result of loading the feature, and the driver it asks for.
         let (mut result, mut driver, mut major, mut minor) = (0, 0, 0, 0);
@@ -272,7 +298,39 @@ fn init(device: &ID3D12Device) -> Option<Dlss> {
         return None;
     }
     tracing::info!(dir = %dir.display(), "DLSS: started; the title's upscale is DLSS (LEONIDA_UPSCALE=dlss)");
-    Some(Dlss { params, feature: None })
+    // Ray reconstruction (`nvsdk_ngx_defs_dlssd.h`): what NGX says of it, and whether it can run here.
+    let mut rr = crate::rr::NgxSays::default();
+    // SAFETY: live parameters.
+    unsafe {
+        NVSDK_NGX_Parameter_GetI(params, name!("SuperSamplingDenoising.Available"), &mut rr.available);
+        NVSDK_NGX_Parameter_GetI(params, name!("SuperSamplingDenoising.NeedsUpdatedDriver"), &mut rr.needs_updated_driver);
+        NVSDK_NGX_Parameter_GetI(params, name!("SuperSamplingDenoising.FeatureInitResult"), &mut rr.init_result);
+        NVSDK_NGX_Parameter_GetI(params, name!("SuperSamplingDenoising.MinDriverVersionMajor"), &mut rr.min_driver[0]);
+        NVSDK_NGX_Parameter_GetI(params, name!("SuperSamplingDenoising.MinDriverVersionMinor"), &mut rr.min_driver[1]);
+    }
+    crate::rr::note_ngx(rr);
+    if crate::rr::wanted() {
+        match crate::rr::unavailable() {
+            Some(why) => tracing::warn!(
+                reason = why.why(),
+                ngx_available = rr.available,
+                needs_updated_driver = rr.needs_updated_driver,
+                feature_result = format_args!("{:#x}", rr.init_result as u32),
+                min_driver = format_args!("{}.{}", rr.min_driver[0], rr.min_driver[1]),
+                dll = %dir.join(crate::rr::DLL).display(),
+                "DLSS Ray Reconstruction asked for (LEONIDA_DLSS_RR=1) and not available: DLSS Super Resolution upscales"
+            ),
+            None => {
+                tracing::info!(
+                    preset = crate::rr::preset_asked(),
+                    "DLSS Ray Reconstruction available: it upscales where the G-buffer's guides are there"
+                );
+                crate::gbuffer::watch(true);
+                crate::rrdecode::prepare();
+            }
+        }
+    }
+    Some(Dlss { params, feature: None, camera: Box::new([[[0.0; 4]; 4]; 2]), guides_set: false })
 }
 
 /// Records DLSS over `inputs` into `list`; false if it could not (the caller
@@ -312,12 +370,25 @@ pub(crate) fn record(
     let inverted = env_flag("LEONIDA_DLSS_DEPTH_INVERTED").unwrap_or(inputs.near > inputs.far);
     let mv_jittered = env_flag("LEONIDA_DLSS_MV_JITTERED").unwrap_or(inputs.mv_jittered);
     let flags = feature_flags(hdr, inverted, inputs.exposure.is_none(), mv_jittered);
-    let key = [in_w, in_h, out.Width as u32, out.Height, flags as u32];
+    // Ray reconstruction where its guides came and it has not failed in this run (`crate::rr`); a change of kind is
+    // a feature made anew, its history starting over.
+    let mut rr = inputs.guides.is_some() && !crate::rr::broken() && crate::rrdecode::ready();
+    if inputs.guides.is_some() && !rr {
+        crate::rr::fell_back(Some(if crate::rr::broken() {
+            "a ray reconstruction call failed earlier in the run"
+        } else {
+            "the guide decode pass is not made (yet)"
+        }));
+    }
+    let key = |rr: bool| [in_w, in_h, out.Width as u32, out.Height, flags as u32, u32::from(rr)];
     let p = dlss.params;
-    if dlss.feature.as_ref().is_none_or(|f| f.key != key) {
+    while dlss.feature.as_ref().is_none_or(|f| f.key != key(rr)) {
         // Lists already recorded or submitted evaluate the old feature: it releases itself when the last of them
-        // has run (and, here, after the locks).
-        _retired = dlss.feature.take();
+        // has run (and, here, after the locks). A second turn (ray reconstruction refused, Super Resolution made in
+        // its place) has none to take and keeps the first's.
+        if let Some(old) = dlss.feature.take() {
+            _retired = Some(old);
+        }
         // The mode: asked for, else the one whose ratio the sizes have (`crate::list::dlss_mode`).
         let quality = std::env::var("LEONIDA_DLSS_QUALITY")
             .ok()
@@ -335,6 +406,25 @@ pub(crate) fn record(
             NVSDK_NGX_Parameter_SetI(p, name!("PerfQualityValue"), quality);
             NVSDK_NGX_Parameter_SetI(p, name!("DLSS.Feature.Create.Flags"), flags);
             NVSDK_NGX_Parameter_SetI(p, name!("DLSS.Enable.Output.Subrects"), 0);
+            // `NGX_D3D12_CREATE_DLSSD_EXT` (`nvsdk_ngx_helpers_dlssd_d3d.h`): denoising on, roughness in the
+            // normals' alpha (packed), the title's depth as the card wrote it. Set back for Super Resolution, which
+            // shares these parameters.
+            NVSDK_NGX_Parameter_SetI(p, name!("DLSS.Denoise.Mode"), c_int::from(rr));
+            NVSDK_NGX_Parameter_SetUI(p, name!("DLSS.Roughness.Mode"), u32::from(rr));
+            NVSDK_NGX_Parameter_SetUI(p, name!("DLSS.Use.HW.Depth"), u32::from(rr));
+            if rr {
+                let preset = crate::rr::preset_asked();
+                for mode in [
+                    name!("RayReconstruction.Hint.Render.Preset.DLAA"),
+                    name!("RayReconstruction.Hint.Render.Preset.Quality"),
+                    name!("RayReconstruction.Hint.Render.Preset.Balanced"),
+                    name!("RayReconstruction.Hint.Render.Preset.Performance"),
+                    name!("RayReconstruction.Hint.Render.Preset.UltraPerformance"),
+                    name!("RayReconstruction.Hint.Render.Preset.UltraQuality"),
+                ] {
+                    NVSDK_NGX_Parameter_SetUI(p, mode, preset);
+                }
+            }
             // LOCAL (11/26): `LEONIDA_DLSS_PRESET=J|K|L|M`: the model, for every mode (unset:
             // the DLL's default; 310.9.16 uses K, the DLSS 4 transformer model, for Quality).
             let preset: c_uint = match std::env::var("LEONIDA_DLSS_PRESET").as_deref().map(str::trim) {
@@ -356,10 +446,19 @@ pub(crate) fn record(
                     NVSDK_NGX_Parameter_SetUI(p, mode, preset);
                 }
             }
-            NVSDK_NGX_D3D12_CreateFeature(list.as_raw(), FEATURE_SUPER_SAMPLING, p, &mut handle)
+            let feature = if rr { FEATURE_RAY_RECONSTRUCTION } else { FEATURE_SUPER_SAMPLING };
+            NVSDK_NGX_D3D12_CreateFeature(list.as_raw(), feature, p, &mut handle)
         };
+        if rr && (r != SUCCESS || handle.is_null()) {
+            // Super Resolution in its place, made on this list now: not a stretch.
+            tracing::warn!(result = format_args!("{r:#x}"), key = ?key(rr), "DLSS Ray Reconstruction: no feature for these sizes");
+            crate::rr::broke("its feature could not be made");
+            crate::rr::fell_back(Some("its feature could not be made"));
+            rr = false;
+            continue;
+        }
         if r != SUCCESS || handle.is_null() {
-            tracing::warn!(result = format_args!("{r:#x}"), ?key, "DLSS: no feature for these sizes; the upscale stays a stretch");
+            tracing::warn!(result = format_args!("{r:#x}"), key = ?key(rr), "DLSS: no feature for these sizes; the upscale stays a stretch");
             *guard = Some(None);
             crate::mip_bias::note_no_dlss();
             return false;
@@ -373,9 +472,10 @@ pub(crate) fn record(
             auto_exposure = inputs.exposure.is_none(),
             quality,
             colour_format = colour.Format.0,
+            ray_reconstruction = rr,
             "DLSS: feature made"
         );
-        dlss.feature = Some(std::sync::Arc::new(Feature { handle, key }));
+        dlss.feature = Some(std::sync::Arc::new(Feature { handle, key: key(rr) }));
     }
     let Some(feature) = dlss.feature.clone() else { return false };
     // The list now holds what it creates and evaluates, until it has run.
@@ -384,6 +484,51 @@ pub(crate) fn record(
     let jit = env_f("LEONIDA_DLSS_JITTER_SIGN", 1.0);
     let raw = |r: Option<&ID3D12Resource>| r.map_or(std::ptr::null_mut(), |r| r.as_raw());
     let scale = |s: f32| if s == 0.0 { 1.0 } else { s };
+    let sub = [render[0].min(in_w), render[1].min(in_h)];
+    // Ray reconstruction's guides, decoded on this list right before the evaluation.
+    let decoded = match (rr, &inputs.guides) {
+        (true, Some(g)) => {
+            match crate::rrdecode::record(device, list, hold, g.targets, g.albedo_srgb, sub, [in_w, in_h]) {
+                Ok(outputs) => Some(outputs),
+                Err(why) => {
+                    // A ray reconstruction feature without guides is not evaluated: this upscale is a stretch, the
+                    // next ones Super Resolution's.
+                    crate::rr::broke(why);
+                    return false;
+                }
+            }
+        }
+        _ => None,
+    };
+    if decoded.is_some() {
+        crate::rr::fell_back(None);
+        *dlss.camera = crate::rr::camera(inputs.near, inputs.far, inputs.fov, sub);
+    }
+    let camera = dlss.camera.as_mut_ptr();
+    // SAFETY: live parameters; the guides are held by the list, the camera by `DLSS` (as the parameters).
+    unsafe {
+        match &decoded {
+            Some(o) => {
+                NVSDK_NGX_Parameter_SetD3d12Resource(p, name!("DLSS.Input.DiffuseAlbedo"), o.albedo.as_raw());
+                NVSDK_NGX_Parameter_SetD3d12Resource(p, name!("DLSS.Input.SpecularAlbedo"), o.specular.as_raw());
+                // Normals with roughness in their alpha (made packed).
+                NVSDK_NGX_Parameter_SetD3d12Resource(p, name!("GBuffer.Normals"), o.normal_roughness.as_raw());
+                NVSDK_NGX_Parameter_SetVoidPointer(p, name!("WorldToViewMatrix"), camera.cast());
+                NVSDK_NGX_Parameter_SetVoidPointer(p, name!("ViewToClipMatrix"), camera.add(1).cast());
+                dlss.guides_set = true;
+            }
+            // Super Resolution shares the parameters: no pointer to a guide the list let go is left in them.
+            None if dlss.guides_set => {
+                for guide in [name!("DLSS.Input.DiffuseAlbedo"), name!("DLSS.Input.SpecularAlbedo"), name!("GBuffer.Normals")] {
+                    NVSDK_NGX_Parameter_SetD3d12Resource(p, guide, std::ptr::null_mut());
+                }
+                NVSDK_NGX_Parameter_SetVoidPointer(p, name!("WorldToViewMatrix"), std::ptr::null_mut());
+                NVSDK_NGX_Parameter_SetVoidPointer(p, name!("ViewToClipMatrix"), std::ptr::null_mut());
+                dlss.guides_set = false;
+            }
+            None => {}
+        }
+    }
     // SAFETY: live parameters, resources and feature; an open list.
     let r = unsafe {
         NVSDK_NGX_Parameter_SetD3d12Resource(p, name!("Color"), inputs.colour.as_raw());
@@ -403,6 +548,11 @@ pub(crate) fn record(
         NVSDK_NGX_Parameter_SetUI(p, name!("DLSS.Render.Subrect.Dimensions.Height"), render[1].min(in_h));
         NVSDK_NGX_D3D12_EvaluateFeature_C(list.as_raw(), feature.handle, p, std::ptr::null())
     };
+    if r != SUCCESS && rr {
+        // Super Resolution from the next upscale on, not a stretch for the rest of the run.
+        crate::rr::broke("an evaluation failed");
+        return false;
+    }
     if r != SUCCESS {
         static TOLD: std::sync::Once = std::sync::Once::new();
         TOLD.call_once(|| tracing::warn!(result = format_args!("{r:#x}"), "DLSS: an evaluation failed; that upscale is a stretch"));

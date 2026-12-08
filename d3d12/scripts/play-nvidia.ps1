@@ -738,6 +738,11 @@ foreach ($k in @($menu.Keys)) {
     if ($v) { $settings[$k] = $v } else { $settings.Remove($k) }
 }
 if ($fromMenu) { Write-Host "F1 menu settings (leonida-settings.txt, for what the command line did not set): $($fromMenu -join ', ')" }
+# DLSS Ray Reconstruction (LEONIDA_DLSS_RR=1) loads nvngx_dlssd.dll from the DLSS folder handed over above; without
+# it the game upscales with DLSS Super Resolution (and the F1 row says why).
+if ($settings.LEONIDA_DLSS_RR -eq '1' -and $DlssDir -and -not (Test-Path (Join-Path $DlssDir 'nvngx_dlssd.dll'))) {
+    Write-Host "Ray Reconstruction asked for, and nvngx_dlssd.dll is not in $DlssDir`: DLSS Super Resolution instead (Get-NVIDIA-DLSS.cmd fetches it)."
+}
 if ($replaced) { Write-Host "Command line over the F1 menu's saved values: $($replaced -join ', ')" }
 if ($heldBack) { Write-Host "F1 menu settings this card cannot run, kept in the menu file but not used now: $($heldBack -join ', ')" }
 # The menu file keeps the rest as it was; a value the command line set leaves it. If the file cannot be written, this

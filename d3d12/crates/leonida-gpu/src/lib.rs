@@ -242,6 +242,15 @@ pub mod heap_feed;
 mod stretch;
 #[cfg(all(windows, feature = "dlss"))]
 mod dlss;
+/// DLSS Ray Reconstruction (`LEONIDA_DLSS_RR=1`): whether it can run, and its camera; the title's G-buffer it is
+/// guided by, and the pass that decodes it. Without the `dlss` feature only the F1 menu's reasons are used.
+#[cfg_attr(not(all(windows, feature = "dlss")), allow(dead_code))]
+mod rr;
+#[cfg_attr(not(all(windows, feature = "dlss")), allow(dead_code))]
+mod gbuffer;
+#[cfg(windows)]
+#[cfg_attr(not(feature = "dlss"), allow(dead_code))]
+mod rrdecode;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]

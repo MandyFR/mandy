@@ -95,6 +95,9 @@ const CONSOLE: &str = "LEONIDA_MENU_CONSOLE";
 /// The Series X output's shape (`leonida_loader::output_aspect::ENV`): a Series X row, hidden on Series S.
 const OUTPUT_ASPECT: &str = "LEONIDA_OUTPUT_ASPECT";
 
+/// DLSS Ray Reconstruction's switch (`crate::rr`).
+const RAY_RECONSTRUCTION: &str = "LEONIDA_DLSS_RR";
+
 const OFF_ON: &[(&str, &str)] = &[("0", "Off"), ("1", "On")];
 const UNSET_ON: &[(&str, &str)] = &[("", "Off"), ("1", "On")];
 
@@ -103,6 +106,9 @@ const ITEMS: &[Item] = &[
     // Series S: the game's own is FSR, slow here. Series X: its own temporal upscaler; with DLSS (or the stretch) the
     // launcher makes the title upscale through FidelityFX there (LEONIDA_FSR_UPSCALER), where DLSS takes over.
     Item { var: "LEONIDA_UPSCALE", label: "Upscaler", help: "DLSS needs an RTX card; the stretch is the cheapest", values: &[("dlss", "DLSS"), ("stretch", "Stretch"), ("", "Game own (S: FSR, slow)")], live: false, page: Page::Picture, group: "Upscaling" },
+    // DLSS Ray Reconstruction (`crate::rr`), off by default: with DLSS and hardware ray tracing only, else DLSS Super
+    // Resolution; greyed with the reason where it cannot run (`rr_unavailable`).
+    Item { var: RAY_RECONSTRUCTION, label: "Ray Reconstruction", help: "DLSS denoises the ray traced light; needs DLSS and hardware ray tracing", values: UNSET_ON, live: false, page: Page::Picture, group: "Upscaling" },
     // DLSS's mode is its render height: of the output's lines 2/3 (quality), 0.6 (balanced), 1/2 (performance), 1/3
     // (ultra performance). Unset: Series S renders its own 2/3; the launcher gives Series X 2/3 with DLSS.
     // 1 is what -Resolution makes at the output's own height (1440 on Series X). On Series S it ended the title at
@@ -1012,10 +1018,22 @@ fn label_translated(item: &Item) -> bool {
 
 /// The card of `item` set to `value` (`started`: at the start), in this run's language (`leonida_menu::i18n`).
 fn setting_card(item: &Item, value: &str, started: &str) -> Setting {
+    setting_card_with(item, value, started, if item.var == RAY_RECONSTRUCTION { rr_unavailable() } else { None })
+}
+
+/// Why the Ray Reconstruction row is greyed (`crate::rr`): `None` where it can run, as far as is known.
+fn rr_unavailable() -> Option<&'static str> {
+    crate::rr::menu_reason()
+}
+
+/// [`setting_card`], greyed with `unavailable` (the reason, in the menu's table) where that is given.
+fn setting_card_with(item: &Item, value: &str, started: &str, unavailable: Option<&'static str>) -> Setting {
     let chosen = index_of(item, value);
     Setting {
         label: if label_translated(item) { tr(item.label) } else { item.label }.to_owned(),
-        help: if item.var == "LEONIDA_HDR" && super::hdr::state_shown() {
+        help: if let Some(why) = unavailable {
+            tr(why).to_owned()
+        } else if item.var == "LEONIDA_HDR" && super::hdr::state_shown() {
             hdr_help(super::hdr::status())
         } else {
             tr(item.help).to_owned()
@@ -1026,7 +1044,13 @@ fn setting_card(item: &Item, value: &str, started: &str) -> Setting {
             || if value.is_empty() { tr("Default").to_owned() } else { value.to_owned() },
             |i| tr(item.values[i].1).to_owned(),
         ),
-        mark: if live(item) { Mark::Live } else { Mark::Restart },
+        mark: if unavailable.is_some() {
+            Mark::Unavailable
+        } else if live(item) {
+            Mark::Live
+        } else {
+            Mark::Restart
+        },
         changed: value != started,
     }
 }
@@ -1159,6 +1183,20 @@ mod tests {
     }
 
     #[test]
+    fn the_ray_reconstruction_row_is_greyed_with_its_reason() {
+        let item = ITEMS.iter().find(|i| i.var == RAY_RECONSTRUCTION).unwrap();
+        // Under the upscaler, in its group.
+        let upscaler = ITEMS.iter().position(|i| i.var == "LEONIDA_UPSCALE").unwrap();
+        assert_eq!(ITEMS[upscaler + 1].var, RAY_RECONSTRUCTION);
+        assert_eq!((item.page, item.group), (Page::Picture, "Upscaling"));
+        let why = crate::rr::Unavailable::NoHardwareRt.menu();
+        let card = setting_card_with(item, "1", "", Some(why));
+        assert_eq!((card.mark, card.help.as_str(), card.chosen), (Mark::Unavailable, tr(why), Some(1)));
+        let card = setting_card_with(item, "", "", None);
+        assert_eq!((card.mark, card.help.as_str()), (Mark::Restart, tr(item.help)));
+    }
+
+    #[test]
     fn every_text_of_the_menu_is_translated() {
         use leonida_menu::i18n::known;
         // What has letters to translate (not `2x`, `0.25`, `16:9`); the Advanced page's names are the switches'.
@@ -1179,7 +1217,7 @@ mod tests {
             texts.extend([label, help, keys]);
         }
         texts.extend(BUTTONS.iter().map(|(t, _)| *t));
-        texts.extend(["Keys and buttons", "Default", "1 change waiting", "{n} changes waiting"]);
+        texts.extend(["Keys and buttons", "Default", "1 change waiting", "{n} changes waiting", "Unavailable"]);
         // The HDR10 row's help line in each state (`hdr_help`).
         use super::super::hdr::{Status, status_line};
         for status in [
