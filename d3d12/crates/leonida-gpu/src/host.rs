@@ -18819,6 +18819,33 @@ mod refresh_tests {
         }
     }
 
+    /// Title memory of `blocks` pages in a view of a section reserved (`SEC_RESERVE`, as `xmem` makes its page pool),
+    /// every fourth page not committed: holes in a plain reservation, no placeholders.
+    fn with_reserved_holes(blocks: usize) -> usize {
+        use windows_sys::Win32::System::Memory::SEC_RESERVE;
+        let len = blocks * PAGE;
+        // SAFETY: a section of our own, its view, and commits in it.
+        unsafe {
+            let section = CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_RESERVE,
+                (len >> 32) as u32,
+                len as u32,
+                std::ptr::null(),
+            );
+            let at = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len).Value as usize;
+            assert_ne!(at, 0);
+            for block in (0..blocks).filter(|b| b % 4 != 3) {
+                assert!(!VirtualAlloc((at + block * PAGE) as *const _, PAGE, MEM_COMMIT, PAGE_READWRITE).is_null());
+            }
+            crate::title_memory_section(section as usize, len as u64, true);
+            crate::title_memory_remapped(at, len);
+            crate::title_memory_view(at, len, section as usize, 0);
+            at
+        }
+    }
+
     fn memory(len: usize) -> *mut u8 {
         // SAFETY: a plain allocation.
         unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast() }
@@ -19377,9 +19404,15 @@ mod refresh_tests {
         const EACH: usize = 224 << 10;
         const BIG: usize = 174 << 20;
         let watched = title(3000 * EACH, false);
-        // `LEONIDA_BENCH_HOLES=0`: views without holes.
-        let holes = std::env::var_os("LEONIDA_BENCH_HOLES").is_none_or(|v| v != "0");
-        let views = if holes { with_holes(1400 * EACH / PAGE) } else { title(1400 * EACH, true) };
+        // `LEONIDA_BENCH_HOLES=0`: views without holes; `=reserved`: holes in a plain reservation, not placeholders
+        // (what `LEONIDA_HOLES_KEPT=all` holds, and `1` does not).
+        let bench = std::env::var("LEONIDA_BENCH_HOLES").ok();
+        let holes = bench.as_deref() != Some("0");
+        let views = match bench.as_deref() {
+            Some("0") => title(1400 * EACH, true),
+            Some("reserved") => with_reserved_holes(1400 * EACH / PAGE),
+            _ => with_holes(1400 * EACH / PAGE),
+        };
         let there = |at: usize| !holes || (at - views) / PAGE % 4 != 3;
         let big = title(BIG, true);
         // SAFETY: the test's own memory.
