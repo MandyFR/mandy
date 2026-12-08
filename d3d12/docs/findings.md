@@ -2488,3 +2488,23 @@ launcher cannot tell which card that is: `-Adapter` may name several, `#N` is th
 PC's memory runs out first (the 16 GB PCs of `d3d12/README.md`), and they stay on the card. With `-HardwareRT` (main
 `5b1fff821`) the 10 GB card stayed over its budget for 190 of 300 s with the windows, for none without them.
 Not measured: 12 GB cards, and 8 GB cards on 32 GB PCs (the rule's guess is that they lack card memory more).
+
+## Reading VidMm demotions from a trace (2026-12-08, tool only, not measured here)
+
+On a card whose video memory goes over budget, Windows moves allocations from VRAM to system memory with no error:
+the frame slows down and the log says nothing. `scripts/vidmm_trace.py` turns that into a count. It wraps the Windows
+tools: `wpr.exe` to record, `tracerpt.exe` (or `wpaexporter.exe` with `--wpa-profile`) to export, and it reads the
+Microsoft-Windows-DxgKrnl / VidMm eviction and demotion events of the game process.
+
+```
+python -I scripts/vidmm_trace.py start          # elevated terminal; WPR's built-in GPU.light profile
+python -I scripts/vidmm_trace.py stop --out run.etl
+python -I scripts/vidmm_trace.py report run.etl --process leonida.exe
+```
+
+`report` prints one line per 10 s window: the eviction count, the demotion count and the bytes those events report as
+moved. The output is numbers only (no path, resource name or game content). `tracerpt` exports a process id but not
+the image name; when the CSV has only a pid, pass `--pid <game pid>`. The 8 GB cards of `d3d12/README.md` are the case
+this is for: a rising `bytes_moved` with the frame rate falling is the demotion the old logs missed. The built-in
+`GPU.light` profile (the default) records the graphics and memory activity; pass `--profile GPU` for the fuller one, or a
+custom `.wprp` that adds the DxgKrnl provider as `--profile path.wprp!Name`. Nothing is captured unless `start` is run, and not during a measured run.
