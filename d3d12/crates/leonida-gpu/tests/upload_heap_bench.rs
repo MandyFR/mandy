@@ -5,13 +5,17 @@
 //! The UPLOAD heap gets a committed buffer of 16 MiB, mapped whole; the
 //! GPU_UPLOAD heap gets its own heap of the same size with a placed buffer over
 //! it, as `tests/heap_probe.rs` does, so the bytes measured are the bytes the
-//! game would map. Per try a sequential `memcpy` of 16 MiB goes from the
-//! process's memory into the mapping; then 1 MiB comes back out of the mapping
-//! into the process. The read stays out of the CPU cache by taking its 1 MiB
-//! window from a different offset on every try (3/4 MiB steps, so 20 tries read
-//! 20 distinct windows and none repeats the same bytes). Both rates are the
-//! median of 20 tries, in GB/s (10^9 bytes a second, as `tests/heap_probe.rs`
-//! counts them) and in milliseconds.
+//! game would map. On a discrete card a third buffer is made in a
+//! `D3D12_HEAP_TYPE_CUSTOM` heap with `D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE` and
+//! `D3D12_MEMORY_POOL_L1` (write-combined card memory; on a UMA adapter L1 and
+//! L0 are one pool, so the line says the heap is impossible and it is skipped).
+//! Per try a sequential `memcpy` of 16 MiB goes from the process's memory into
+//! the mapping; then 1 MiB comes back out of the mapping into the process. The
+//! read stays out of the CPU cache by taking its 1 MiB window from a different
+//! offset on every try (3/4 MiB steps, so 20 tries read 20 distinct windows and
+//! none repeats the same bytes). Both rates are the median of 20 tries, in GB/s
+//! (10^9 bytes a second, as `tests/heap_probe.rs` counts them) and in
+//! milliseconds.
 //!
 //! A second write pass, reported on a `stream` line below each heap's `memcpy`
 //! line, writes the same 16 MiB with non-temporal stores aligned on cache lines
@@ -23,6 +27,13 @@
 //! 64-byte aligned destination: when `Map` hands back a pointer that is not, it
 //! prints `stream skipped: Map returned an unaligned pointer` and skips the pass
 //! instead of faulting.
+//!
+//! For each buffer the test prints the heap's real `CPUPageProperty` and
+//! `MemoryPoolPreference` (the device's `GetCustomHeapProperties` for the type,
+//! then the resource's own `GetHeapProperties`), and it prints
+//! `QueryVideoMemoryInfo` for the local and non-local segments (budget and use)
+//! before any buffer is made and after each one, so a line shows whether a heap
+//! drew on card VRAM or on the PC's memory.
 //!
 //! The test runs in an optimized build as
 //! `cargo test --release -p leonida-gpu --test upload_heap_bench -- --ignored --nocapture`.
@@ -65,6 +76,16 @@ struct Row {
     read_ms: f64,
 }
 
+/// One heap to build and measure: its line label, the heap properties asked
+/// for, whether it is a placed buffer over its own heap, and its resource
+/// state.
+struct Spec {
+    label: &'static str,
+    properties: D3D12_HEAP_PROPERTIES,
+    placed: bool,
+    state: D3D12_RESOURCE_STATES,
+}
+
 fn buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
     D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -88,6 +109,121 @@ fn median(mut v: Vec<f64>) -> f64 {
 
 fn gbs(bytes: u64, seconds: f64) -> f64 {
     bytes as f64 / seconds / 1e9
+}
+
+fn heap_type_name(t: D3D12_HEAP_TYPE) -> &'static str {
+    if t == D3D12_HEAP_TYPE_DEFAULT {
+        "DEFAULT"
+    } else if t == D3D12_HEAP_TYPE_UPLOAD {
+        "UPLOAD"
+    } else if t == D3D12_HEAP_TYPE_READBACK {
+        "READBACK"
+    } else if t == D3D12_HEAP_TYPE_CUSTOM {
+        "CUSTOM"
+    } else if t == D3D12_HEAP_TYPE_GPU_UPLOAD {
+        "GPU_UPLOAD"
+    } else {
+        "UNKNOWN"
+    }
+}
+
+fn cpu_page_name(p: D3D12_CPU_PAGE_PROPERTY) -> &'static str {
+    if p == D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE {
+        "NOT_AVAILABLE"
+    } else if p == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE {
+        "WRITE_COMBINE"
+    } else if p == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK {
+        "WRITE_BACK"
+    } else {
+        "UNKNOWN"
+    }
+}
+
+fn memory_pool_name(p: D3D12_MEMORY_POOL) -> &'static str {
+    if p == D3D12_MEMORY_POOL_L0 {
+        "L0"
+    } else if p == D3D12_MEMORY_POOL_L1 {
+        "L1"
+    } else {
+        "UNKNOWN"
+    }
+}
+
+/// A `QueryVideoMemoryInfo` reading of the two segment groups this bench
+/// compares: the card's own memory (`LOCAL`) and the PC's (`NON_LOCAL`).
+struct MemoryInfo {
+    local_budget: u64,
+    local_usage: u64,
+    non_local_budget: u64,
+    non_local_usage: u64,
+}
+
+/// The device adapter's local and non-local video-memory budget and use, or
+/// `None` after printing which query failed.
+fn memory_info(device: &ID3D12Device) -> Option<MemoryInfo> {
+    let mut local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    let mut non_local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    // SAFETY: plain queries on the adapter that owns `device`; both out
+    // pointers are live locals.
+    unsafe {
+        let factory: IDXGIFactory4 = match CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) {
+            Ok(factory) => factory,
+            Err(e) => {
+                println!("memory: CreateDXGIFactory2 failed: {e}");
+                return None;
+            }
+        };
+        let adapter: IDXGIAdapter3 = match factory.EnumAdapterByLuid(device.GetAdapterLuid()) {
+            Ok(adapter) => adapter,
+            Err(e) => {
+                println!("memory: EnumAdapterByLuid failed: {e}");
+                return None;
+            }
+        };
+        if let Err(e) = adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local)
+        {
+            println!("memory: QueryVideoMemoryInfo(LOCAL) failed: {e}");
+            return None;
+        }
+        if let Err(e) =
+            adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut non_local)
+        {
+            println!("memory: QueryVideoMemoryInfo(NON_LOCAL) failed: {e}");
+            return None;
+        }
+    }
+    Some(MemoryInfo {
+        local_budget: local.Budget,
+        local_usage: local.CurrentUsage,
+        non_local_budget: non_local.Budget,
+        non_local_usage: non_local.CurrentUsage,
+    })
+}
+
+fn print_memory(tag: &str, m: &MemoryInfo) {
+    println!(
+        "memory {tag}: LOCAL {}/{} MiB used/budget, NON_LOCAL {}/{} MiB used/budget",
+        m.local_usage / MIB,
+        m.local_budget / MIB,
+        m.non_local_usage / MIB,
+        m.non_local_budget / MIB,
+    );
+}
+
+/// The real heap properties the device gave `buffer`, so the line shows the
+/// `CPUPageProperty` and `MemoryPoolPreference` that were actually allocated,
+/// not the ones asked for.
+fn print_resource_heap(label: &str, buffer: &ID3D12Resource) {
+    let mut heap = D3D12_HEAP_PROPERTIES::default();
+    // SAFETY: plain query on a live resource; the out pointer is a live local.
+    match unsafe { buffer.GetHeapProperties(Some(&mut heap), None) } {
+        Ok(()) => println!(
+            "{label}: resource heap CPUPage={} MemoryPool={}",
+            cpu_page_name(heap.CPUPageProperty),
+            memory_pool_name(heap.MemoryPoolPreference),
+        ),
+        Err(e) => println!("{label}: GetHeapProperties failed: {e}"),
+    }
 }
 
 /// Writes every byte of `host` into `data` with AVX2 non-temporal stores, 32
@@ -202,27 +338,24 @@ fn open_card() -> Option<Card> {
     }
 }
 
-/// A buffer of `WRITE_SIZE` bytes in `heap`, in `state`: the UPLOAD heap takes a
-/// committed buffer, the GPU_UPLOAD heap its own buffers-only heap with a
-/// placed buffer over all of it (what `tests/heap_probe.rs` measures).
+/// A buffer of `WRITE_SIZE` bytes with `properties`, in `state`. When `placed`,
+/// it sits at offset 0 of its own buffers-only heap (what `tests/heap_probe.rs`
+/// does for GPU_UPLOAD); otherwise it is a committed buffer.
 fn make_buffer(
     device: &ID3D12Device,
     label: &str,
-    heap: D3D12_HEAP_TYPE,
+    properties: &D3D12_HEAP_PROPERTIES,
+    placed: bool,
     state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
     let mut buffer: Option<ID3D12Resource> = None;
     // SAFETY: plain creation of a buffer over `WRITE_SIZE` bytes.
     unsafe {
-        let properties = D3D12_HEAP_PROPERTIES {
-            Type: heap,
-            ..Default::default()
-        };
-        let result = if heap == D3D12_HEAP_TYPE_GPU_UPLOAD {
+        let result = if placed {
             let mut heap_obj: Option<ID3D12Heap> = None;
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: WRITE_SIZE,
-                Properties: properties,
+                Properties: *properties,
                 Alignment: 0,
                 Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
             };
@@ -247,7 +380,7 @@ fn make_buffer(
             )
         } else {
             device.CreateCommittedResource(
-                &properties,
+                properties,
                 D3D12_HEAP_FLAG_NONE,
                 &buffer_desc(WRITE_SIZE),
                 state,
@@ -263,17 +396,14 @@ fn make_buffer(
     buffer
 }
 
-/// Maps a buffer of `heap`, writes `WRITE_SIZE` and reads `READ_SIZE` from the
-/// CPU, and returns both medians.
-fn bench(
-    device: &ID3D12Device,
+/// Maps `buffer`, writes `WRITE_SIZE` and reads `READ_SIZE` from the CPU, and
+/// returns both medians.
+fn run_bench(
     label: &str,
-    heap: D3D12_HEAP_TYPE,
-    state: D3D12_RESOURCE_STATES,
+    buffer: &ID3D12Resource,
     host: &mut [u8],
     read_host: &mut [u8],
 ) -> Option<Row> {
-    let buffer = make_buffer(device, label, heap, state)?;
     let mut p: *mut core::ffi::c_void = std::ptr::null_mut();
     // SAFETY: a CPU-visible buffer, mapped whole for the CPU's passes.
     if let Err(e) = unsafe { buffer.Map(0, None, Some(&mut p)) } {
@@ -392,23 +522,109 @@ fn upload_heaps_cpu_copy() {
 
     let mut host = vec![0xa5u8; WRITE_SIZE as usize];
     let mut read_host = vec![0u8; READ_SIZE as usize];
+
+    // The device's answer for the two heaps this bench can ask of it, and for
+    // DEFAULT, whose pool tells a UMA adapter (one pool, L0) from a discrete one
+    // (L1 card memory and L0 system memory apart).
+    // SAFETY: plain queries; the returned structs come back by value.
+    let upload_props = unsafe {
+        card.device
+            .GetCustomHeapProperties(0, D3D12_HEAP_TYPE_UPLOAD)
+    };
+    // SAFETY: as above.
+    let gpu_upload_props = unsafe {
+        card.device
+            .GetCustomHeapProperties(0, D3D12_HEAP_TYPE_GPU_UPLOAD)
+    };
+    // SAFETY: as above.
+    let default_props = unsafe {
+        card.device
+            .GetCustomHeapProperties(0, D3D12_HEAP_TYPE_DEFAULT)
+    };
+    let uma = default_props.MemoryPoolPreference == D3D12_MEMORY_POOL_L0;
+    for (t, p) in [
+        (D3D12_HEAP_TYPE_DEFAULT, default_props),
+        (D3D12_HEAP_TYPE_UPLOAD, upload_props),
+        (D3D12_HEAP_TYPE_GPU_UPLOAD, gpu_upload_props),
+    ] {
+        println!(
+            "GetCustomHeapProperties({}): CPUPage={} MemoryPool={}",
+            heap_type_name(t),
+            cpu_page_name(p.CPUPageProperty),
+            memory_pool_name(p.MemoryPoolPreference),
+        );
+    }
+
+    let mut specs = vec![
+        Spec {
+            label: "UPLOAD",
+            properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_UPLOAD,
+                ..Default::default()
+            },
+            placed: false,
+            state: D3D12_RESOURCE_STATE_GENERIC_READ,
+        },
+        Spec {
+            label: "GPU_UPLOAD",
+            properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                ..Default::default()
+            },
+            placed: true,
+            state: D3D12_RESOURCE_STATE_COMMON,
+        },
+    ];
+    if uma {
+        println!("CUSTOM L1 WC: not possible on a UMA adapter (L1 and L0 are one pool)");
+    } else {
+        specs.push(Spec {
+            label: "CUSTOM L1 WC",
+            properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L1,
+                ..Default::default()
+            },
+            placed: false,
+            state: D3D12_RESOURCE_STATE_GENERIC_READ,
+        });
+    }
+
+    // Video memory before any buffer, then after each one, so the delta tells
+    // whether that heap landed in card VRAM (LOCAL) or in the PC's memory.
+    if let Some(m) = memory_info(&card.device) {
+        print_memory("before buffers", &m);
+    }
+    let mut created: Vec<(&'static str, ID3D12Resource)> = Vec::new();
+    for spec in &specs {
+        match make_buffer(
+            &card.device,
+            spec.label,
+            &spec.properties,
+            spec.placed,
+            spec.state,
+        ) {
+            Some(buffer) => {
+                print_resource_heap(spec.label, &buffer);
+                created.push((spec.label, buffer));
+                if let Some(m) = memory_info(&card.device) {
+                    print_memory(&format!("after {}", spec.label), &m);
+                }
+            }
+            None => println!(
+                "{} : unavailable (the heap or its buffer could not be made)",
+                spec.label
+            ),
+        }
+    }
+
     println!(
         "{:<18} {:>10} {:>10} {:>10} {:>10}",
         "heap", "write GB/s", "write ms", "read GB/s", "read ms"
     );
-    for (label, heap, state) in [
-        (
-            "UPLOAD",
-            D3D12_HEAP_TYPE_UPLOAD,
-            D3D12_RESOURCE_STATE_GENERIC_READ,
-        ),
-        (
-            "GPU_UPLOAD",
-            D3D12_HEAP_TYPE_GPU_UPLOAD,
-            D3D12_RESOURCE_STATE_COMMON,
-        ),
-    ] {
-        match bench(&card.device, label, heap, state, &mut host, &mut read_host) {
+    for &(label, ref buffer) in &created {
+        match run_bench(label, buffer, &mut host, &mut read_host) {
             Some(r) => {
                 println!(
                     "{:<18} {:>10.2} {:>10.2} {:>10.2} {:>10.3}",
@@ -425,10 +641,11 @@ fn upload_heaps_cpu_copy() {
                     );
                 }
             }
-            None => println!("{label:<18} unavailable (the heap or its mapping could not be made)"),
+            None => println!("{label:<18} unavailable (the mapping could not be made)"),
         }
     }
     std::hint::black_box(&host);
+    std::hint::black_box(&created);
 }
 
 /// The non-temporal write copies every byte, including the trailing group the
