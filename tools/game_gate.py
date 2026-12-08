@@ -807,12 +807,14 @@ def verify_run_archive(path, checksums):
 
 
 def write_run_archive(run, folder):
-    # Construct every entry from parsed numeric fields. Never walk the run folder or copy raw log text.
-    samples = (
+    # Construct every entry from parsed numeric fields and fixed labels.
+    samples = [
         ("frame-samples.csv", ("t_s", "fps", "draws", "dropped", "pipelines_making"), run.frames),
         ("presents.csv", ("t_s",), ((t,) for t in run.presents)),
         (SERIES, SERIES_COLUMNS, memory_rows(run)),
-    )
+    ]
+    if run.clock:
+        samples.append((WALLS, WALLS_COLUMNS, walls_rows(run)))
     checksums = {}
     with tempfile.NamedTemporaryFile(dir=folder, prefix=".run-", suffix=".partial", delete=False) as staged:
         path = staged.name
@@ -820,7 +822,7 @@ def write_run_archive(run, folder):
         with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             for name, columns, rows in samples:
                 with tempfile.SpooledTemporaryFile(max_size=4 * 1024 * 1024) as stream:
-                    archive_csv(stream, columns, rows, dictionaries=name == SERIES)
+                    archive_csv(stream, columns, rows, dictionaries=name in (SERIES, WALLS))
                     stream.seek(0)
                     checksums[name] = archive_digest(stream)
                     stream.seek(0)

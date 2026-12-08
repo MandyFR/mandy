@@ -156,3 +156,27 @@ pub fn triangle_mesh_program(prim: u32, reach: f32) -> Result<HostShader, crate:
     let io = crate::io::raise(&p, &native)?;
     super::emit(&c, &native, &p, &st, &io, &res)
 }
+
+/// What `dxc.exe` at `dxc` makes of `source` for the target `profile`, with
+/// `more` said to it, written to `dir`. One that makes nothing fails the
+/// check.
+#[cfg(windows)]
+pub fn dxc_made(dxc: &std::path::Path, dir: &std::path::Path, source: &str, profile: &str, more: &[&str]) -> Vec<u8> {
+    use std::process::Command;
+    let src = dir.join("source.hlsl");
+    let out = dir.join("made.dxil");
+    std::fs::write(&src, source).unwrap();
+    let run = Command::new(dxc)
+        .args(more.iter().copied())
+        .args(["-T", profile, "-E", "main", "-Fo"])
+        .arg(&out)
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success() && out.exists(),
+        "dxc.exe made nothing for {profile}: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    std::fs::read(&out).unwrap()
+}
