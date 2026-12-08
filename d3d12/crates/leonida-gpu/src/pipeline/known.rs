@@ -511,21 +511,55 @@ pub fn bad_fp_on() -> bool {
 
 /// The keys `warm-bad.txt` (`text`) holds against `fingerprint`: lines `<key> fp=<fingerprint>
 /// <why>`, `<fingerprint> <key>`, or `<key> <why>` without one (out whatever the fingerprint).
-/// A pipeline that ended a process stays out until the translator or the driver changes.
+/// A pipeline that ended a process stays out until the translator or the driver changes; a line
+/// whose reason is the end of a process that was interrupted ([`interrupted`]) keeps none out.
 pub fn bad_keys<'a>(text: &'a str, fingerprint: &str) -> HashSet<&'a str> {
+    text.lines().filter_map(|line| bad_entry(line, fingerprint)).map(|(key, _)| key).collect()
+}
+
+/// One line of `warm-bad.txt` as [`bad_keys`] reads it under `fingerprint`: the key it keeps out
+/// and the reason it gives ([`bad_why`]; none for `<fingerprint> <key>`).
+pub fn bad_entry<'a>(line: &'a str, fingerprint: &str) -> Option<(&'a str, &'a str)> {
     let hex = |word: &str, len| word.len() == len && word.bytes().all(|b| b.is_ascii_hexdigit());
-    text.lines()
-        .filter_map(|line| {
-            let mut words = line.split_whitespace();
-            let first = words.next()?;
-            let second = words.next();
-            let (key, recorded) = match second {
-                Some(key) if hex(first, 16) && hex(key, 32) => (key, Some(first)),
-                _ => (first, second.and_then(|word| word.strip_prefix("fp=")).filter(|fp| hex(fp, 16))),
-            };
-            (hex(key, 32) && recorded.is_none_or(|fp| fp.eq_ignore_ascii_case(fingerprint))).then_some(key)
-        })
-        .collect()
+    let mut words = line.split_whitespace();
+    let first = words.next()?;
+    let second = words.next();
+    let (key, recorded, why) = match second {
+        Some(key) if hex(first, 16) && hex(key, 32) => (key, Some(first), ""),
+        _ => {
+            let recorded = second.and_then(|word| word.strip_prefix("fp=")).filter(|fp| hex(fp, 16));
+            (first, recorded, bad_why(line))
+        }
+    };
+    let ours = recorded.is_none_or(|fp| fp.eq_ignore_ascii_case(fingerprint));
+    (hex(key, 32) && ours && !interrupted(why)).then_some((key, why))
+}
+
+/// What a `warm-bad.txt` line says after its key, and after the `fp=` that follows the key if it
+/// has one: why the pipeline is listed ("" when the line says nothing more).
+pub fn bad_why(line: &str) -> &str {
+    fn after_word(s: &str) -> &str {
+        s.trim_start().split_once(char::is_whitespace).map_or("", |(_, rest)| rest.trim_start())
+    }
+    let why = after_word(line);
+    let why = if why.starts_with("fp=") { after_word(why) } else { why };
+    why.trim_end()
+}
+
+/// How a process ends that was interrupted: STATUS_CONTROL_C_EXIT (Ctrl+C or Ctrl+Break in its
+/// console, or the console closed).
+const INTERRUPTED_EXIT: u32 = 0xC000_013A;
+
+/// Whether `why`, what `leonida warm` says of the end of one of its processes (and writes in
+/// `warm-bad.txt` after the key), is the end of a process that was interrupted
+/// ([`INTERRUPTED_EXIT`], which `std` writes `exit code: 0xc000013a`; read in any case and
+/// spacing). The precompile was stopped: the pipeline the process was at did nothing wrong.
+pub fn interrupted(why: &str) -> bool {
+    let Some((said, code)) = why.split_once(':') else { return false };
+    let code = code.trim();
+    let hex = code.strip_prefix("0x").or_else(|| code.strip_prefix("0X"));
+    said.trim().eq_ignore_ascii_case("exit code")
+        && hex.and_then(|hex| u32::from_str_radix(hex, 16).ok()) == Some(INTERRUPTED_EXIT)
 }
 
 /// What a driver's cached pipelines depend on besides the title's: the
@@ -1000,6 +1034,45 @@ impl GraphicsState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A process that was interrupted (Ctrl+C, its console closed) ends with
+    /// STATUS_CONTROL_C_EXIT, which `std` writes `exit code: 0xc000013a`; it is read in any case
+    /// and spacing. A crash, or any other end, is not it.
+    #[test]
+    fn the_interrupted_exit_is_told_from_a_crash() {
+        use std::os::windows::process::ExitStatusExt;
+        let said = |code: u32| std::process::ExitStatus::from_raw(code).to_string();
+        assert!(interrupted(&said(0xC000_013A)), "{}", said(0xC000_013A));
+        assert!(interrupted("EXIT CODE: 0XC000013A"));
+        assert!(interrupted("  exit code:   0xC000013a "));
+        assert!(!interrupted(&said(0xC000_0005)));
+        assert!(!interrupted(&said(0xC000_0142)));
+        assert!(!interrupted(&said(1)));
+        assert!(!interrupted("hung for 180 s"));
+        assert!(!interrupted("compiler process stack overflow"));
+        assert!(!interrupted("exit code: 0xc000013a0"));
+        assert!(!interrupted("exit code: 0xc000013"));
+        assert!(!interrupted("ended the compiler in a run: exit code: 0xc000013a"));
+        // Only std's own words before the code: another reason that ends with the same value is no interrupt.
+        assert!(!interrupted("hung for: 0xc000013a"));
+        assert!(!interrupted(": 0xc000013a"));
+        assert!(!interrupted(""));
+    }
+
+    /// A `warm-bad.txt` line of a process that was interrupted keeps no pipeline out, with a
+    /// fingerprint or without; a crash's line does, as before.
+    #[test]
+    fn an_interrupted_process_keeps_no_pipeline_out() {
+        let (a, b) = ("0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210");
+        let (c, d) = ("00112233445566778899aabbccddeeff", "ffeeddccbbaa99887766554433221100");
+        let fp = "00000000000000aa";
+        let text = format!(
+            "{a} exit code: 0xc000013a\n{b} exit code: 0xc0000005\n{c} fp={fp} exit code: 0xC000013A\n{d} fp={fp} exit code: 0xc0000005\n"
+        );
+        assert_eq!(bad_keys(&text, fp), HashSet::from([b, d]));
+        // The older form `<fingerprint> <key>` gives no reason: out as before.
+        assert_eq!(bad_keys(&format!("{fp} {a}\n"), fp), HashSet::from([a]));
+    }
 
     /// The book is cut only at the end of what was read: a file that cannot
     /// be read gives no end (it cut the whole book to 0), a cut last entry

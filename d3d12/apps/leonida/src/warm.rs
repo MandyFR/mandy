@@ -34,7 +34,7 @@ const STARTS: u32 = 5;
 /// pipeline (no `at N` line) is not blamed on the first pipeline left: that one is not put in
 /// `warm-bad.txt` for good, and the process is started again after a pause (2, 4, 8 ... s, at
 /// most 30), `STARTS` times in a row without a pipeline made at most. Off: the first pipeline
-/// left is noted as bad whatever ended the process, as before.
+/// left is noted as bad whatever ended the process, as before, but an interrupt ([`drive`]).
 ///
 /// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner; warm.rs by trustno1-coder, commit f93268c; at commit 75441c1, apps/darner/src/warm.rs `after`, `failed_in_a_row`,
 /// `pause`), GPL-3.0.
@@ -82,10 +82,27 @@ fn pause(tries: u32) -> Duration {
 /// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner; warm.rs by trustno1-coder, commit f93268c; at commit 75441c1, apps/darner/src/warm.rs `bad_keys`; Darner's own source
 /// credits TaynanGT's Vice-Tay#316 and BlueCatsz's Belobug#294; file by trustno1-coder,
 /// https://git.gtahub.st/TrustNo1/Darner), GPL-3.0.
-/// The line `warm-bad.txt` gets for `key` that ended a process (`why`), under `fingerprint` when
-/// [`known::bad_fp_on`].
-fn bad_line(key: &str, why: &str, fingerprint: &str) -> String {
-    if known::bad_fp_on() { format!("{key} fp={fingerprint} {why}") } else { format!("{key} {why}") }
+/// The line `warm-bad.txt` gets for `key` that ended a process (`why`): under `fingerprint` when
+/// there is one ([`known::bad_fp_on`]), the one [`bad_listed`] reads the file under.
+fn bad_line(key: &str, why: &str, fingerprint: Option<&str>) -> String {
+    match fingerprint {
+        Some(fingerprint) => format!("{key} fp={fingerprint} {why}"),
+        None => format!("{key} {why}"),
+    }
+}
+
+/// The keys `warm-bad.txt` (`text`) keeps out of this precompile: under `fingerprint` with
+/// [`known::bad_fp_on`] ([`known::bad_keys`]), the first word of every line without. A line of a
+/// process that was interrupted ([`known::interrupted`]) keeps none out either way.
+fn bad_listed<'a>(text: &'a str, fingerprint: Option<&str>) -> HashSet<&'a str> {
+    match fingerprint {
+        Some(fingerprint) => known::bad_keys(text, fingerprint),
+        None => text
+            .lines()
+            .filter(|l| !known::interrupted(known::bad_why(l)))
+            .filter_map(|l| l.split(' ').next())
+            .collect(),
+    }
 }
 
 /// The fewest pipelines an earlier run's list (`early-pipelines.txt`) must hold for
@@ -210,7 +227,8 @@ fn next_round(todo: &mut Vec<usize>, answered: &HashSet<usize>) -> Round {
 enum Drive {
     /// The chunk is answered (or left as it was, for the next round).
     Done,
-    /// Too many starts in a row failed: the worker takes no more chunks in this round.
+    /// Too many starts in a row failed: the worker takes no more chunks in this round. Or a
+    /// process of the precompile was interrupted ([`drive`]): no worker starts another.
     Stop,
 }
 
@@ -218,10 +236,15 @@ enum Drive {
 /// `chunk` until none is left, as a warm worker does. `bad(n, why)` is called for the pipeline a
 /// process ended on; `wait` for the pause before a start again. With `retry`
 /// (`LEONIDA_WARM_START_RETRY`) a process that ended before it began a pipeline is no pipeline's
-/// fault; without, the first one left is bad, as before.
+/// fault; without, the first one left is bad, as before. A process that was interrupted
+/// ([`known::interrupted`]: Ctrl+C, its console closed) is no pipeline's fault either way, not even
+/// of the one it had begun, and the whole precompile is being stopped: `interrupted`, which every
+/// worker shares, is set, and while it is set no process is started, for this chunk or another
+/// worker's. What is left is for the next precompile.
 fn drive(
     chunk: &[usize],
     retry: bool,
+    interrupted: &AtomicBool,
     mut make: impl FnMut(&[usize]) -> (usize, Option<String>, Option<usize>),
     mut bad: impl FnMut(usize, &str),
     mut wait: impl FnMut(Duration),
@@ -229,8 +252,18 @@ fn drive(
     let mut rest = chunk;
     let mut failed_starts = 0;
     while !rest.is_empty() {
+        if interrupted.load(Ordering::Relaxed) {
+            return Drive::Stop;
+        }
         let (made, ended, at) = make(rest);
         rest = &rest[made.min(rest.len())..];
+        if let Some(why) = ended.as_deref().filter(|why| known::interrupted(why)) {
+            interrupted.store(true, Ordering::Relaxed);
+            say!(
+                "a process to make pipelines was interrupted ({why}): no pipeline is noted bad, and no process is started after it"
+            );
+            return Drive::Stop;
+        }
         if retry {
             match after(rest, ended.is_some(), at) {
                 After::Done => break,
@@ -308,11 +341,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         }
     }
     let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
-    let bad: HashSet<&str> = if known::bad_fp_on() {
-        known::bad_keys(&bad, &fingerprint)
-    } else {
-        bad.lines().filter_map(|l| l.split(' ').next()).collect()
-    };
+    // What is written in `warm-bad.txt` below and what is read from it here, under one choice.
+    let bad_fp = known::bad_fp_on().then_some(fingerprint.as_str());
+    let bad = bad_listed(&bad, bad_fp);
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let used = used || auto_used(&early, std::env::var("LEONIDA_WARM_AUTO_USED").ok().as_deref());
     let early: HashSet<&str> = early.lines().collect();
@@ -425,6 +456,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     // Rounds (`LEONIDA_WARM_ROUNDS`): the pipelines a pass left unanswered go round again.
     let rounds = rounds_from(std::env::var("LEONIDA_WARM_ROUNDS").ok().as_deref());
     let answered = Mutex::new(HashSet::<usize>::new());
+    let interrupted = AtomicBool::new(false);
     let mut todo = all.clone();
     for round in 1..=rounds {
         let chunks: Vec<&[usize]> = todo.chunks(AT_ONCE).collect();
@@ -436,6 +468,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                         let stop = drive(
                             chunk,
                             start_retry_on(),
+                            &interrupted,
                             |rest| {
                                 child(rest, None, |n, ms, there| {
                                 if ms >= SLOW_MS {
@@ -471,7 +504,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                             },
                             |n, why| {
                                 say!("pipeline {n} {}: {why}", keys[n]);
-                                let _ = writeln!(lock(&bad_out), "{}", bad_line(&keys[n], why, &fingerprint));
+                                let _ = writeln!(lock(&bad_out), "{}", bad_line(&keys[n], why, bad_fp));
                                 lock(&answered).insert(n);
                                 lock(&state).2 += 1;
                             },
@@ -484,6 +517,10 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                 });
             }
         });
+        if interrupted.load(Ordering::Relaxed) {
+            say!("the precompile was interrupted: no other round, what is left is for the next precompile");
+            break;
+        }
         if round == rounds {
             break;
         }
@@ -516,6 +553,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     );
     if known::learn_on() {
         say!("LEONIDA_PIPELINE_LEARN: {} made from the list of pipelines learned in the game", made_learned.into_inner());
+    }
+    // An interrupted precompile is being stopped: its store would start a process too ([`drive`]).
+    if interrupted.into_inner() {
+        say!("the pipeline library is not written: the precompile was interrupted, the next one writes it");
+        return Ok(());
     }
     // Leonida: then the pipeline library, where the game looks first. Those made for this translation that
     // are not in it are put there, and those in it this name's driver cache has not seen are loaded from it
@@ -663,10 +705,10 @@ fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &[String], 
     }
     let done_file = dir.join("library-done.txt");
     // A store that ended badly twice for this translation (a driver that fails on one of them) is not tried
-    // again for it: every start would lose that time.
+    // again for it: every start would lose that time. One that was interrupted is no failure ([`failed_line`]).
     let failed_file = dir.join("library-failed.txt");
     let failed = std::fs::read_to_string(&failed_file).unwrap_or_default();
-    if failed.lines().filter(|l| *l == fingerprint).count() >= 2 {
+    if store_failures(&failed, fingerprint) >= 2 {
         say!("the pipeline library is not written for this translation (its store failed twice)");
         return;
     }
@@ -711,15 +753,37 @@ fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &[String], 
                 began.elapsed().as_secs_f64()
             );
         }
-        Some(why) => {
-            let _ = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&failed_file)
-                .and_then(|mut f| writeln!(f, "{fingerprint}"));
-            say!("the pipeline library was not written ({why}): the game makes those pipelines itself");
-        }
+        Some(why) => match failed_line(fingerprint, &why) {
+            Some(line) => {
+                let _ = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&failed_file)
+                    .and_then(|mut f| writeln!(f, "{line}"));
+                say!("the pipeline library was not written ({why}): the game makes those pipelines itself");
+            }
+            None => say!("the pipeline library was not written ({why}: interrupted, not a failure): the next precompile writes it"),
+        },
     }
+}
+
+/// The failed stores of the translation `fingerprint` that `library-failed.txt` (`text`) notes: lines
+/// `<fingerprint> <why>` ([`failed_line`]) whose `why` is not an interrupt ([`known::interrupted`]). A
+/// bare `<fingerprint>` line, as builds before the reason was written left for every store that ended
+/// badly, interrupted or not, does not count: an interrupt there cannot be told from a failure, and a
+/// store that really fails is noted again, with its reason, twice at most.
+fn store_failures(text: &str, fingerprint: &str) -> usize {
+    text.lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(of, why)| *of == fingerprint && !why.trim().is_empty() && !known::interrupted(why))
+        .count()
+}
+
+/// The line `library-failed.txt` gets for a store of the translation `fingerprint` whose process
+/// ended with `why`: `<fingerprint> <why>`, or none when it was interrupted ([`known::interrupted`]:
+/// the precompile was stopped, Ctrl+C or its console closed), which is no failure of the store.
+fn failed_line(fingerprint: &str, why: &str) -> Option<String> {
+    (!known::interrupted(why)).then(|| format!("{fingerprint} {why}"))
 }
 
 /// Leonida: what the process that puts pipelines into the library does ([`store_in_library`]).
@@ -964,7 +1028,7 @@ fn watch_child(
             break STACK_OVERFLOW.into();
         }
         match status {
-            Ok(Some(status)) => return (made, Some(status.to_string())),
+            Ok(Some(status)) => return (made, Some(stopped_or(status.to_string()))),
             Err(error) => break error.to_string(),
             Ok(None) => {}
         }
@@ -984,8 +1048,24 @@ fn watch_child(
     } else {
         why
     };
-    (made, Some(why))
+    (made, Some(stopped_or(why)))
 }
+
+/// The reason a process to make pipelines ended, as an interrupt ([`known::interrupted`]) when the player stopped
+/// the precompile: the launcher writes `LEONIDA_STOP_MARKER` before it ends the process tree with `taskkill /F`,
+/// whose exit code (1) cannot be told from a crash. Without the marker, `why` as it is.
+fn stopped_or(why: String) -> String {
+    let asked = std::env::var_os("LEONIDA_STOP_MARKER").is_some_and(|path| std::path::Path::new(&path).exists());
+    stopped_or_with(why, asked)
+}
+
+fn stopped_or_with(why: String, stop_asked: bool) -> String {
+    if stop_asked { STOPPED_BY_THE_PLAYER.to_owned() } else { why }
+}
+
+/// What an ending the player asked for is noted as: the exit code of an interrupt (STATUS_CONTROL_C_EXIT), which
+/// [`known::interrupted`] recognises everywhere a reason is read.
+const STOPPED_BY_THE_PLAYER: &str = "exit code: 0xc000013a";
 
 fn is_stack_overflow(line: &[u8]) -> bool {
     let line = line.trim_ascii();
@@ -1119,6 +1199,17 @@ fn make_here(dir: &Path, these: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// A process the player stopped from the launcher (its marker written before `taskkill /F`) ends as an
+    /// interrupt, whatever its exit code; without the marker its reason stays as it was.
+    #[test]
+    fn a_stop_the_player_asked_for_is_an_interrupt() {
+        let ended = stopped_or_with("exit code: 1".to_owned(), true);
+        assert!(known::interrupted(&ended), "{ended}");
+        assert_eq!(stopped_or_with("exit code: 1".to_owned(), false), "exit code: 1");
+        assert!(!known::interrupted(&stopped_or_with("exit code: 0xc0000005".to_owned(), false)));
+        assert!(failed_line("fp", &ended).is_none(), "no library failure either");
+    }
+
     use super::*;
 
     #[test]
@@ -1224,6 +1315,7 @@ abc fp=00000000000000aa
         let stop = drive(
             &[1, 2, 3],
             true,
+            &AtomicBool::new(false),
             |_| {
                 calls += 1;
                 (0, Some("exit code: 0xc0000142".into()), None)
@@ -1254,6 +1346,7 @@ abc fp=00000000000000aa
         let stop = drive(
             &[1, 2, 3, 4],
             true,
+            &AtomicBool::new(false),
             |rest| {
                 seen.push(rest.to_vec());
                 runs.next().unwrap()
@@ -1271,9 +1364,190 @@ abc fp=00000000000000aa
     fn without_the_switch_the_first_pipeline_left_is_blamed_whatever_ended_the_process() {
         let mut blamed = Vec::new();
         let mut runs = vec![(0, Some("exit code: 0xc0000142".to_owned()), None), (1, None, None)].into_iter();
-        let stop = drive(&[7, 8], false, |_| runs.next().unwrap(), |n, _| blamed.push(n), |_| panic!("no pause"));
+        let stop = drive(
+            &[7, 8],
+            false,
+            &AtomicBool::new(false),
+            |_| runs.next().unwrap(),
+            |n, _| blamed.push(n),
+            |_| panic!("no pause"),
+        );
         assert_eq!(stop, Drive::Done);
         assert_eq!(blamed, [7]);
+    }
+
+    /// A process that was interrupted (STATUS_CONTROL_C_EXIT: Ctrl+C, its console closed) is no
+    /// pipeline's fault, not even of the one it had begun: none is noted bad, with
+    /// `LEONIDA_WARM_START_RETRY` or without, and the worker takes no more work (what is left is
+    /// for the next precompile).
+    #[test]
+    fn an_interrupted_process_blames_no_pipeline_and_its_worker_stops() {
+        use std::os::windows::process::ExitStatusExt;
+        let interrupted = std::process::ExitStatus::from_raw(0xC000_013A).to_string();
+        for (retry, at) in [(false, Some(7)), (false, None), (true, Some(7)), (true, None)] {
+            let (mut calls, mut blamed) = (0, Vec::new());
+            let stop = drive(
+                &[7, 8, 9],
+                retry,
+                &AtomicBool::new(false),
+                |_| {
+                    calls += 1;
+                    (0, Some(interrupted.clone()), at)
+                },
+                |n, _| blamed.push(n),
+                |_| panic!("no pause: retry {retry}, at {at:?}"),
+            );
+            assert!(blamed.is_empty(), "retry {retry}, at {at:?}: {blamed:?}");
+            assert_eq!(stop, Drive::Stop, "retry {retry}, at {at:?}");
+            assert_eq!(calls, 1, "retry {retry}, at {at:?}");
+        }
+    }
+
+    /// A process the compiler crashed (an access violation) still has the pipeline it was at
+    /// noted bad, with `LEONIDA_WARM_START_RETRY` or without, and the chunk goes on after it.
+    #[test]
+    fn a_crashed_process_still_blames_its_pipeline() {
+        use std::os::windows::process::ExitStatusExt;
+        let crashed = std::process::ExitStatus::from_raw(0xC000_0005).to_string();
+        for retry in [false, true] {
+            let mut blamed = Vec::new();
+            let mut runs = vec![(0, Some(crashed.clone()), Some(7)), (2, None, None)].into_iter();
+            let stop = drive(
+                &[7, 8, 9],
+                retry,
+                &AtomicBool::new(false),
+                |_| runs.next().unwrap(),
+                |n, why| blamed.push((n, why.to_owned())),
+                |_| panic!("no pause"),
+            );
+            assert_eq!(stop, Drive::Done, "retry {retry}");
+            assert_eq!(blamed, [(7, crashed.clone())], "retry {retry}");
+        }
+    }
+
+    /// A process that was interrupted (Ctrl+C, its console closed) means the whole precompile is
+    /// being stopped: its worker tells the others (`interrupted`), and from then on no worker
+    /// starts a process, for a new chunk or for the rest of the one it is at, with
+    /// `LEONIDA_WARM_START_RETRY` or without. What is left is for the next precompile.
+    #[test]
+    fn once_a_process_was_interrupted_no_worker_starts_another() {
+        use std::os::windows::process::ExitStatusExt;
+        let ended = |code: u32| std::process::ExitStatus::from_raw(code).to_string();
+        for retry in [false, true] {
+            // Its own process was interrupted: the other workers are told.
+            let interrupted = AtomicBool::new(false);
+            let stop = drive(
+                &[7, 8, 9],
+                retry,
+                &interrupted,
+                |_| (0, Some(ended(0xC000_013A)), Some(7)),
+                |n, _| panic!("retry {retry}: {n} blamed"),
+                |_| panic!("retry {retry}: a pause"),
+            );
+            assert_eq!(stop, Drive::Stop, "retry {retry}");
+            assert!(interrupted.load(Ordering::Relaxed), "retry {retry}: the others were not told");
+            // Another worker's process was: none is started for a new chunk.
+            let stop = drive(
+                &[10, 11],
+                retry,
+                &interrupted,
+                |_| panic!("retry {retry}: a process was started for a new chunk"),
+                |n, _| panic!("retry {retry}: {n} blamed"),
+                |_| panic!("retry {retry}: a pause"),
+            );
+            assert_eq!(stop, Drive::Stop, "retry {retry}");
+            // Nor for the rest of a chunk: a crash, as another worker's process is interrupted.
+            let interrupted = AtomicBool::new(false);
+            let (mut calls, mut blamed) = (0, Vec::new());
+            let stop = drive(
+                &[7, 8, 9],
+                retry,
+                &interrupted,
+                |_| {
+                    calls += 1;
+                    interrupted.store(true, Ordering::Relaxed);
+                    (0, Some(ended(0xC000_0005)), Some(7))
+                },
+                |n, _| blamed.push(n),
+                |_| panic!("retry {retry}: a pause"),
+            );
+            assert_eq!(stop, Drive::Stop, "retry {retry}");
+            assert_eq!(calls, 1, "retry {retry}: a process was started for the rest of the chunk");
+            // The crash came first: its pipeline is still noted.
+            assert_eq!(blamed, [7], "retry {retry}");
+        }
+    }
+
+    /// A store whose process was interrupted (the precompile stopped by Ctrl+C, its console
+    /// closed) is no failure: `library-failed.txt` gets no line for it. A store that ended badly
+    /// gets its translation's fingerprint and why.
+    #[test]
+    fn an_interrupted_store_is_not_noted_as_failed() {
+        use std::os::windows::process::ExitStatusExt;
+        let fp = "00000000000000aa";
+        let interrupted = std::process::ExitStatus::from_raw(0xC000_013A).to_string();
+        let crashed = std::process::ExitStatus::from_raw(0xC000_0005).to_string();
+        assert_eq!(failed_line(fp, &interrupted), None);
+        assert_eq!(failed_line(fp, &crashed), Some(format!("{fp} {crashed}")));
+        assert_eq!(failed_line(fp, "hung for 180 s"), Some(format!("{fp} hung for 180 s")));
+    }
+
+    /// Only stores of this translation that ended badly count against writing the library: not
+    /// an interrupted one, not another translation's, and not a bare `<fingerprint>` line of an
+    /// older build, which cannot tell an interrupt from a failure.
+    #[test]
+    fn only_real_failures_of_this_translation_stop_the_store() {
+        let (fp, other) = ("00000000000000aa", "00000000000000bb");
+        let text = format!(
+            "{fp} exit code: 0xc0000005\n{fp} EXIT CODE: 0XC000013A\n{fp} exit code: 0xc000013a\n{other} exit code: 0xc0000005\n{fp}\n{fp} hung for 180 s\n"
+        );
+        assert_eq!(store_failures(&text, fp), 2);
+        assert_eq!(store_failures(&text, other), 1);
+        assert_eq!(store_failures(&format!("{fp}\n{fp}\n"), fp), 0);
+        // What is written for two failed stores is read back as two; for interrupts, none.
+        use std::os::windows::process::ExitStatusExt;
+        let ended = |code: u32| std::process::ExitStatus::from_raw(code).to_string();
+        let written = |code: u32| failed_line(fp, &ended(code)).map(|l| l + "\n").unwrap_or_default();
+        assert_eq!(store_failures(&(written(0xC000_0005) + &written(0xC000_0005)), fp), 2);
+        assert_eq!(store_failures(&(written(0xC000_013A) + &written(0xC000_013A)), fp), 0);
+    }
+
+    /// A line of a process that was interrupted keeps no pipeline out of the precompile, with
+    /// `LEONIDA_WARM_BAD_FP` or without; a crash's line does.
+    #[test]
+    fn an_interrupted_line_keeps_no_pipeline_out_of_the_precompile() {
+        let (a, b) = ("0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210");
+        let (c, d) = ("00112233445566778899aabbccddeeff", "ffeeddccbbaa99887766554433221100");
+        let fp = "00000000000000aa";
+        let text = format!(
+            "{a} exit code: 0xc000013a\n{b} exit code: 0xc0000005\n{c} fp={fp} exit code: 0xc000013a\n{d} fp={fp} hung for 180 s\n"
+        );
+        for fingerprint in [None, Some(fp)] {
+            let bad = bad_listed(&text, fingerprint);
+            assert!(!bad.contains(a) && !bad.contains(c), "{fingerprint:?}: {bad:?}");
+            assert!(bad.contains(b) && bad.contains(d), "{fingerprint:?}: {bad:?}");
+        }
+    }
+
+    /// What the precompile writes in `warm-bad.txt` for a process ([`bad_line`]) reads back
+    /// ([`bad_listed`]) as it was meant, with the fingerprint (`LEONIDA_WARM_BAD_FP`) or without:
+    /// the line of an interrupted process keeps nothing out, the line of a crashed one keeps its
+    /// pipeline out.
+    #[test]
+    fn what_the_precompile_writes_for_an_interrupt_keeps_nothing_out_when_read_back() {
+        use std::os::windows::process::ExitStatusExt;
+        let ended = |code: u32| std::process::ExitStatus::from_raw(code).to_string();
+        let (a, b) = ("0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210");
+        for fingerprint in [None, Some("00000000000000aa")] {
+            let text = format!(
+                "{}\n{}\n",
+                bad_line(a, &ended(0xC000_013A), fingerprint),
+                bad_line(b, &ended(0xC000_0005), fingerprint)
+            );
+            let bad = bad_listed(&text, fingerprint);
+            assert!(!bad.contains(a), "{fingerprint:?}: {text}");
+            assert!(bad.contains(b), "{fingerprint:?}: {text}");
+        }
     }
 
     #[test]
@@ -1395,6 +1669,52 @@ d x
         assert_eq!(at.load(Ordering::Relaxed), 8);
     }
 
+    /// A real process that ends with STATUS_CONTROL_C_EXIT, read as the precompile reads its
+    /// processes (`collect_child_at`), blames no pipeline and stops the precompile; one that ends
+    /// with an access violation still blames the pipeline it was at, and the chunk goes on.
+    #[test]
+    fn a_real_interrupted_process_blames_nothing_and_a_crashed_one_its_pipeline() {
+        for (mode, code) in [("interrupt", "0xc000013a"), ("crash", "0xc0000005")] {
+            for retry in [false, true] {
+                let interrupted = AtomicBool::new(false);
+                let (mut started, mut blamed) = (0, Vec::new());
+                let stop = drive(
+                    &[7, 8, 9],
+                    retry,
+                    &interrupted,
+                    |rest| {
+                        started += 1;
+                        if started > 1 {
+                            // After a crash the chunk goes on: here the rest is made.
+                            return (rest.len(), None, None);
+                        }
+                        // The fixture child prints "made 7" then "at 8", and ends with the mode's code.
+                        let at = AtomicUsize::new(NO_PIPELINE);
+                        let process = fixture_command(mode)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::piped())
+                            .spawn()
+                            .unwrap();
+                        let (made, ended) =
+                            collect_child_at(process, rest.len(), Duration::from_secs(8), &at, |_, _, _| {});
+                        (made, ended, Some(at.load(Ordering::Relaxed)).filter(|&n| n != NO_PIPELINE))
+                    },
+                    |n, why| blamed.push((n, why.to_owned())),
+                    |_| panic!("{mode}, retry {retry}: a pause"),
+                );
+                let told = interrupted.load(Ordering::Relaxed);
+                if mode == "interrupt" {
+                    assert_eq!((&stop, started, told), (&Drive::Stop, 1, true), "{mode}, retry {retry}");
+                    assert!(blamed.is_empty(), "{mode}, retry {retry}: {blamed:?}");
+                } else {
+                    assert_eq!((&stop, started, told), (&Drive::Done, 2, false), "{mode}, retry {retry}");
+                    assert_eq!(blamed, [(8, format!("exit code: {code}"))], "{mode}, retry {retry}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn warm_child_fixture() {
         let Ok(mode) = std::env::var("LEONIDA_TEST_WARM_CHILD") else {
@@ -1431,6 +1751,9 @@ d x
                 return;
             }
             "exit" => std::process::exit(7),
+            // How a process ends that was interrupted (STATUS_CONTROL_C_EXIT), or that crashed.
+            "interrupt" => std::process::exit(0xC000_013A_u32 as i32),
+            "crash" => std::process::exit(0xC000_0005_u32 as i32),
             "inherited" => {
                 #[expect(
                     clippy::zombie_processes,

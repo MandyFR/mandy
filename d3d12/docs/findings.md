@@ -708,6 +708,24 @@ with 1,700 pipelines still loading, 5.4 s a frame (run d291). The notes are per 
 loads what the library has under the new name (61 s for 4,875 instead of a 10-minute compile); the next
 start (d293) came up with 505 loading, at 74 to 110 ms a frame, none left after two and a half minutes.
 
+**A precompile stopped by hand blamed the pipelines it was at (2026-12-08).** `leonida warm` wrote to
+`warm-bad.txt` the pipeline a process had begun (or the first left) whatever ended the process, also
+`exit code: 0xc000013a`: STATUS_CONTROL_C_EXIT, the precompile stopped by Ctrl+C or its window closed.
+Lines without `fp=` keep their key out for good, in the precompile and in the game, which then drops
+every draw with it ("pipeline refused"). On an RTX 4070 laptop such a file held 21 lines, every one
+with that reason; some 40 draws a frame were dropped, and with the file set aside the 21 pipelines
+compiled without a crash and no draw was dropped. (The shadows that jumped on that laptop were not this:
+they jumped with the file set aside too.) An interrupted process is no pipeline's fault now: nothing is
+written, and no worker starts a process after it (no other chunk, no other round, no store into the
+library: the rest is for the next precompile); lines with that reason already in a file keep nothing
+out, for the precompile and for the game; and the game's warning for a listed pipeline gives the line's
+reason instead of saying the driver's compiler crashed on it. The store into the pipeline library
+counted an interrupted process as a failed store too (`library-failed.txt`; two of them and the library
+is not written for that translation again): it no longer does, its lines now give the reason, and the
+bare lines of older builds, where an interrupt cannot be told from a failure, no longer count. A build
+from before this change counts only bare lines, so after going back to one with the same translation, a
+store that failed twice here is tried again at every start.
+
 ## A driver that refuses every library load, and the device it removed (RTX 3080 Ti, 2026-12-02)
 
 RTX 3080 Ti (12 GB), driver 621.47 (nvidia-smi; the logs hold no driver line), Ryzen 7 5800X,

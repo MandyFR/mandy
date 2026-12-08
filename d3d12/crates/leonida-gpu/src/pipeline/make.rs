@@ -362,8 +362,9 @@ impl Pending {
     /// worker fewer made the others. `LEONIDA_PIPELINE_PANIC_CATCH=0`: the
     /// panic goes on, as before.
     ///
-    /// A pipeline the driver's compiler crashed on in an earlier run is
-    /// listed in `warm-bad.txt` and is not built again ([`super::guard`]).
+    /// A pipeline listed in `warm-bad.txt` (the driver's compiler crashed on
+    /// it in an earlier run, or it ended a process of `leonida warm`) is not
+    /// built again ([`super::guard`]).
     ///
     /// One thread builds one pipeline: it claims it ([`Pending::claim`]) and
     /// the others wait for the build to end ([`Pending::built`]). Not through
@@ -413,12 +414,9 @@ impl Pending {
                         }
                     }
                 };
-                let made = if guard::bad_key(&self.key) {
-                    tracing::warn!(
-                        pipeline = %self.key,
-                        shaders = ?self.shaders,
-                        "not made: the driver's compiler crashed on it before"
-                    );
+                let made = if let Some(why) = guard::bad_reason(&self.key) {
+                    let said = guard::not_made(&why);
+                    tracing::warn!(pipeline = %self.key, shaders = ?self.shaders, "{said}");
                     None
                 } else if releasing && !again && !self.used.load(Ordering::Relaxed) {
                     let (made, passed) = super::library::unless_kept(run);
@@ -3341,7 +3339,7 @@ mod tests {
         let mut p = Pending::new(Vec::new(), None);
         p.key = "compiler-crash-test-pipeline".to_owned();
         super::super::guard::bad_keys(|keys| {
-            keys.insert(p.key.clone());
+            keys.insert(p.key.clone(), String::new());
         });
         let built = Cell::new(false);
         p.make_with(|| {

@@ -17,6 +17,7 @@ import tempfile
 import time
 import unittest
 from unittest.mock import patch
+import unittest.mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -5083,6 +5084,30 @@ class BetaCopyUpdateTests(unittest.TestCase):
             self.assertEqual(self.run_git(beta, "rev-parse", "--abbrev-ref", "@{u}"), "origin/beta")
             backups = self.run_git(beta, "branch", "--list", "backup/before-update-*", "--format=%(objectname)")
             self.assertIn(old, backups.split())
+
+
+class StopMarkerTest(unittest.TestCase):
+    """A stop the player asks for is written down before the process tree is ended, so `leonida warm` can tell it
+    from a crash (taskkill /F leaves exit code 1); a new spawn clears it and hands its path to the child."""
+
+    def test_stop_tree_writes_the_marker_before_it_ends_the_tree(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(launcher, "STOP_MARKER", os.path.join(tmp, "stop.flag")):
+            seen = []
+            process = unittest.mock.Mock()
+            process.poll.return_value = None
+            process.pid = 1234
+            with patch.object(launcher.subprocess, "run", side_effect=lambda *a, **k: seen.append(os.path.exists(launcher.STOP_MARKER))),                     patch.object(launcher.os, "killpg", side_effect=lambda *a: seen.append(os.path.exists(launcher.STOP_MARKER)), create=True),                     patch.object(launcher.os, "getpgid", return_value=1, create=True):
+                launcher.stop_tree(process)
+            self.assertEqual(seen, [True])
+
+    def test_spawn_clears_an_old_marker_and_passes_its_path(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(launcher, "STOP_MARKER", os.path.join(tmp, "stop.flag")):
+            with open(launcher.STOP_MARKER, "w", encoding="utf-8", newline="\n") as f:
+                f.write("old\n")
+            with patch.object(launcher.subprocess, "Popen") as popen:
+                launcher.spawn(["x"], tmp)
+            self.assertFalse(os.path.exists(launcher.STOP_MARKER))
+            self.assertEqual(popen.call_args.kwargs["env"]["LEONIDA_STOP_MARKER"], launcher.STOP_MARKER)
 
 
 if __name__ == "__main__":

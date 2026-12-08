@@ -5368,10 +5368,21 @@ def game_running(windows: bool = WINDOWS) -> bool:
 
 # ---------------------------------------------------------------- processes
 
+# The file stop_tree writes before it ends a process tree (LEONIDA_STOP_MARKER, passed to every process spawn starts):
+# `leonida warm` reads it when one of its processes ends, so a precompile the player stopped is an interrupt there,
+# not a crash of the pipeline it was making (taskkill /F leaves exit code 1, which says nothing of who ended it).
+STOP_MARKER = os.path.join(tempfile.gettempdir(), f"leonida-stop-{os.getpid()}.flag")
+
+
 def stop_tree(process: subprocess.Popen) -> None:
     """Ends the process and everything it started."""
     if process.poll() is not None:
         return
+    try:
+        with open(STOP_MARKER, "w", encoding="utf-8", newline="\n") as marker:
+            marker.write(f"stopped by the launcher {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+    except OSError:
+        pass
     if WINDOWS:
         subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True, check=False,
                        creationflags=subprocess.CREATE_NO_WINDOW)
@@ -5405,6 +5416,9 @@ def quiet_child(windows: bool = WINDOWS, shown=console_window_shown) -> dict:
 
 def spawn(command: list[str], cwd: str) -> subprocess.Popen:
     kwargs: dict = {}
+    with contextlib.suppress(OSError):
+        os.remove(STOP_MARKER)   # a stop asked of an earlier process is not this one's
+    kwargs["env"] = {**os.environ, "LEONIDA_STOP_MARKER": STOP_MARKER}
     if WINDOWS:
         kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
     else:
