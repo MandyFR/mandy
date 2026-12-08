@@ -9,6 +9,10 @@
 //! other need of a snapshot; the four as a bit set, so "constant buffer only" is its own count), tables too big for the
 //! dynamic slots, constant buffers read in place or copied, constant copies made at submission, and tables built that
 //! another list of the same frame had built already.
+//!
+//! Also, per frame: table constant buffers read from title memory where the bytes the card holds are the only ones (a
+//! buffer the GPU owns, a piece a program writes, title memory flights in the air may write): what a port of the
+//! card's own path for them would have to serve.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -21,6 +25,16 @@ pub(crate) const WHY_HALF: u8 = 2;
 pub(crate) const WHY_CAST: u8 = 4;
 /// Anything else (a view beyond the title's own slots).
 pub(crate) const WHY_OTHER: u8 = 8;
+
+/// A table's constant buffer was read from title memory where the bytes the
+/// card holds are the only ones: the GPU owns that memory (a taken buffer's),
+/// a piece a program was declared to write (nothing is served: the slot is
+/// null, its reads zeros), or title memory flights in the air may be writing.
+pub(crate) const FROM_OWNED: usize = 0;
+pub(crate) const FROM_WRITTEN_PIECE: usize = 1;
+pub(crate) const FROM_FLIGHTS: usize = 2;
+/// The number of reasons above.
+pub(crate) const REASONS: usize = 3;
 
 /// Sizes: 1, 2-4, 5-16, 17-64, more.
 pub(crate) const BUCKETS: usize = 5;
@@ -57,6 +71,11 @@ pub(crate) struct Counters {
     cbv_copied: AtomicU64,
     submit_copies: AtomicU64,
     elsewhere: AtomicU64,
+    /// Table constant buffers read from title memory, by reason ([`FROM_OWNED`]: memory the GPU
+    /// owns, [`FROM_WRITTEN_PIECE`]: a piece a program writes, [`FROM_FLIGHTS`]: flights' writes),
+    /// and their bytes.
+    constant_unread: [AtomicU64; REASONS],
+    constant_unread_bytes: [AtomicU64; REASONS],
     seen: [AtomicU64; SEEN],
 }
 
@@ -71,6 +90,8 @@ pub(crate) struct Snapshot {
     pub cbv_copied: u64,
     pub submit_copies: u64,
     pub elsewhere: u64,
+    pub constant_unread: [u64; REASONS],
+    pub constant_unread_bytes: [u64; REASONS],
 }
 
 impl Counters {
@@ -85,6 +106,8 @@ impl Counters {
             cbv_copied: AtomicU64::new(0),
             submit_copies: AtomicU64::new(0),
             elsewhere: AtomicU64::new(0),
+            constant_unread: [const { AtomicU64::new(0) }; REASONS],
+            constant_unread_bytes: [const { AtomicU64::new(0) }; REASONS],
             seen: [const { AtomicU64::new(0) }; SEEN],
         }
     }
@@ -113,6 +136,13 @@ impl Counters {
     /// A constant copy was queued for the submission.
     pub(crate) fn submit_copy(&self) {
         self.submit_copies.fetch_add(1, Relaxed);
+    }
+
+    /// A table's constant buffer of `bytes` was read from title memory where
+    /// the bytes the card holds are the only ones (`why`: [`FROM`]).
+    pub(crate) fn constant_unread(&self, why: usize, bytes: u32) {
+        self.constant_unread[why].fetch_add(1, Relaxed);
+        self.constant_unread_bytes[why].fetch_add(u64::from(bytes), Relaxed);
     }
 
     /// Whether another list of frame `frame` built the table `key` already (then counted); marks it built in this
@@ -147,6 +177,12 @@ impl Counters {
         s.cbv_copied = self.cbv_copied.swap(0, Relaxed);
         s.submit_copies = self.submit_copies.swap(0, Relaxed);
         s.elsewhere = self.elsewhere.swap(0, Relaxed);
+        for (to, from) in s.constant_unread.iter_mut().zip(&self.constant_unread) {
+            *to = from.swap(0, Relaxed);
+        }
+        for (to, from) in s.constant_unread_bytes.iter_mut().zip(&self.constant_unread_bytes) {
+            *to = from.swap(0, Relaxed);
+        }
         s
     }
 }
@@ -176,6 +212,19 @@ pub(crate) fn cbv(in_place: bool) {
 }
 pub(crate) fn submit_copy() {
     COUNTERS.submit_copy();
+}
+pub(crate) fn constant_unread(why: usize, bytes: u32) {
+    if !on() {
+        return;
+    }
+    COUNTERS.constant_unread(why, bytes);
+}
+
+/// Whether the copy at `src` still reads title memory at `address` rather than the piece's system
+/// copy, which is none of the three cases. This says nothing about the memory itself: a read of
+/// ordinary title memory is "from title memory" too, and is left to the caller's other tests.
+pub(crate) fn from_title_memory(src: *const u8, address: u64) -> bool {
+    std::ptr::eq(src, address as *const u8)
 }
 
 /// Marks the table `(a, n, h)` built in this frame; whether another list had built it.
@@ -225,7 +274,9 @@ pub(crate) fn format(s: &Snapshot, frames: f64) -> String {
     format!(
         "fresh descriptor tables (LEONIDA_FRESH_TABLE_STATS=1) per frame: {:.0} built (by size {}), {:.0} found again in the list (by size {}); \
          built for: [{}]; {:.0} too big; constant buffers {:.0} in place, {:.0} copied; {:.0} constant copies at submission; \
-         {:.0} built that another list of the frame had built",
+         {:.0} built that another list of the frame had built; table constants read from title memory where the card's \
+         bytes are the only ones: {} reads the GPU owns ({} MiB read), {} reads in a piece a program writes ({} MiB, \
+         zeros), {} reads under flights' writes ({} MiB)",
         built as f64 / f,
         hist(&s.built),
         found as f64 / f,
@@ -236,6 +287,12 @@ pub(crate) fn format(s: &Snapshot, frames: f64) -> String {
         s.cbv_copied as f64 / f,
         s.submit_copies as f64 / f,
         s.elsewhere as f64 / f,
+        s.constant_unread[FROM_OWNED] as f64 / f,
+        s.constant_unread_bytes[FROM_OWNED] as f64 / 1048576.0 / f,
+        s.constant_unread[FROM_WRITTEN_PIECE] as f64 / f,
+        s.constant_unread_bytes[FROM_WRITTEN_PIECE] as f64 / 1048576.0 / f,
+        s.constant_unread[FROM_FLIGHTS] as f64 / f,
+        s.constant_unread_bytes[FROM_FLIGHTS] as f64 / 1048576.0 / f,
     )
 }
 
@@ -276,6 +333,9 @@ mod tests {
         c.cbv(false);
         c.cbv(false);
         c.submit_copy();
+        c.constant_unread(FROM_OWNED, 100);
+        c.constant_unread(FROM_WRITTEN_PIECE, 64);
+        c.constant_unread(FROM_WRITTEN_PIECE, 64);
         let s = c.take();
         assert_eq!(s.built, [1, 1, 0, 1, 1]);
         assert_eq!(s.found, [0, 1, 0, 0, 0]);
@@ -283,6 +343,8 @@ mod tests {
         assert_eq!(s.why[3], 1);
         assert_eq!(s.why[8], 1);
         assert_eq!((s.overflow, s.cbv_in_place, s.cbv_copied, s.submit_copies), (1, 1, 2, 1));
+        assert_eq!(s.constant_unread, [1, 2, 0]);
+        assert_eq!(s.constant_unread_bytes, [100, 128, 0]);
         assert_eq!(c.take(), Snapshot::default());
     }
 
@@ -311,5 +373,44 @@ mod tests {
         let line = format(&c.take(), 2.0);
         assert!(line.contains("cbv+cast:2"), "{line}");
         assert!(line.contains("2-4:2"), "{line}");
+    }
+
+    #[test]
+    fn the_line_counts_the_constants_only_the_card_could_give() {
+        let c = Counters::new();
+        c.constant_unread(FROM_OWNED, 256);
+        c.constant_unread(FROM_WRITTEN_PIECE, 128);
+        c.constant_unread(FROM_WRITTEN_PIECE, 128);
+        c.constant_unread(FROM_FLIGHTS, 64);
+        let line = format(&c.take(), 1.0);
+        assert!(line.contains("1 reads the GPU owns"), "{line}");
+        assert!(line.contains("2 reads in a piece a program writes"), "{line}");
+        assert!(line.contains("1 reads under flights' writes"), "{line}");
+        // The byte totals are MiB and say so: 256 + 128 + 128 + 64 bytes over one frame is 0.0 MiB.
+        assert!(line.contains("MiB"), "{line}");
+    }
+
+    /// The free count is the one the draw path calls, and it records nothing with the stats off: the
+    /// guard that saves the two atomics per unread constant. (`on()` reads the switch once, so a run with
+    /// it on cannot check this half; the counting half is `counts_add_up_and_reset` on a local `Counters`.)
+    #[test]
+    fn the_free_count_records_nothing_with_the_stats_off() {
+        if on() {
+            return;
+        }
+        constant_unread(FROM_OWNED, 64);
+        constant_unread(FROM_FLIGHTS, 128);
+        let s = COUNTERS.take();
+        assert_eq!(s.constant_unread, [0; REASONS]);
+        assert_eq!(s.constant_unread_bytes, [0; REASONS]);
+    }
+
+    #[test]
+    fn a_read_served_from_the_system_copy_is_not_one_of_the_three() {
+        let piece = [0u8; 256];
+        let copy = [0u8; 256];
+        let address = piece.as_ptr() as u64;
+        assert!(from_title_memory(piece.as_ptr(), address), "a read of title memory is the caller's to classify");
+        assert!(!from_title_memory(copy.as_ptr(), address), "the system copy is not");
     }
 }
