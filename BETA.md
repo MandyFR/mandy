@@ -26,6 +26,9 @@ its commit), plus the build below.
   changed: the cached translations no longer count, and the first start translates every shader again and builds their
   pipelines once more (about an hour on some PCs, minutes on others). It is expected, it happens once, and it stays
   valid afterwards. Going back to the beta of before this update and forward again pays it again.
+- Updated on 2026-12-08 (later): #3649 (a reusable `Scratch` for BCPack decodes) and #3655 (the shadow snapshot pool
+  drops a small return without taking its lock) added. #3429 (naming the module behind a missed heap view record) is
+  already in beta by its content: merging it adds nothing.
 - The lines below are the beta of 2026-12-04, kept as its history.
 - Updated on 2026-12-04: #3420 (LDS exact-first, enlighted) added on top at OreoFR's request, before its in-game run on the RTX 3090.
 - Only pull requests that compiled, passed their tests and were accepted by a separate reviewer are in it.
@@ -83,6 +86,8 @@ its commit), plus the build below.
 | #3633 | `bf3ef8c9` | `LEONIDA_VRAM_BUDGET_MB=<MB>`: the card's budget as the texture pool's spare-block rule counts it | no: a number the player chooses (unset, the system's budget, as before) | it is unset by default; unset it again to return |
 | #3644 | `5b34cd15` | a save returns when its version is visible, and the flush follows | yes (it is the fix) | no switch |
 | #3657 | `cae39020` | tools: verify recorded replay capture archives before advancing a run series | tools only | no switch |
+| #3649 | `333181d0` | leonida-formats: a reusable `Scratch` buffer for BCPack decodes, so the histories and lane records are resized instead of allocated again | yes (an allocation cut; `decode` keeps its exact answer) | no switch |
+| #3655 | `e0881d3b` | the shadow snapshot pool drops a small return without taking its lock once the pool is full | yes (it is the fix) | no switch |
 | #3404 | `aa858e69f` | AMD's FSR 4 upscaler (AMD's signed PC DLL, FidelityFX SDK v2.4.0) makes the picture on AMD cards instead of the stretch to the screen | yes, on supported AMD cards only (see below); unchanged on NVIDIA and Intel | `LEONIDA_UPSCALE=stretch` |
 | #3403 | `a079dd5cf` | the relay is off on AMD cards when `LEONIDA_RELAY` is not set (Darner's players saw fewer device losses on AMD with it off) | yes on AMD cards (see below); unchanged on NVIDIA and Intel | `LEONIDA_RELAY=2` turns the relay back on |
 | #3420 | `6b3ad1688` | shader translation: programs that share work memory (LDS) take the exact path first (about 10 of 2,734 programs change; the two costliest drop from 417/427 barriers to 14/24). The shader cache is rebuilt once on the first start | yes (on by default in the PR itself) | `LEONIDA_LDS_EXACT_FIRST=0` |
