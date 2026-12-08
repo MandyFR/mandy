@@ -680,10 +680,10 @@ fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &[String], 
     }
     let done_file = dir.join("library-done.txt");
     // A store that ended badly twice for this translation (a driver that fails on one of them) is not tried
-    // again for it: every start would lose that time.
+    // again for it: every start would lose that time. One that was interrupted is no failure ([`failed_line`]).
     let failed_file = dir.join("library-failed.txt");
     let failed = std::fs::read_to_string(&failed_file).unwrap_or_default();
-    if failed.lines().filter(|l| *l == fingerprint).count() >= 2 {
+    if store_failures(&failed, fingerprint) >= 2 {
         say!("the pipeline library is not written for this translation (its store failed twice)");
         return;
     }
@@ -728,15 +728,37 @@ fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &[String], 
                 began.elapsed().as_secs_f64()
             );
         }
-        Some(why) => {
-            let _ = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&failed_file)
-                .and_then(|mut f| writeln!(f, "{fingerprint}"));
-            say!("the pipeline library was not written ({why}): the game makes those pipelines itself");
-        }
+        Some(why) => match failed_line(fingerprint, &why) {
+            Some(line) => {
+                let _ = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&failed_file)
+                    .and_then(|mut f| writeln!(f, "{line}"));
+                say!("the pipeline library was not written ({why}): the game makes those pipelines itself");
+            }
+            None => say!("the pipeline library was not written ({why}: interrupted, not a failure): the next precompile writes it"),
+        },
     }
+}
+
+/// The failed stores of the translation `fingerprint` that `library-failed.txt` (`text`) notes: lines
+/// `<fingerprint> <why>` ([`failed_line`]) whose `why` is not an interrupt ([`known::interrupted`]). A
+/// bare `<fingerprint>` line, as builds before the reason was written left for every store that ended
+/// badly, interrupted or not, does not count: an interrupt there cannot be told from a failure, and a
+/// store that really fails is noted again, with its reason, twice at most.
+fn store_failures(text: &str, fingerprint: &str) -> usize {
+    text.lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(of, why)| *of == fingerprint && !why.trim().is_empty() && !known::interrupted(why))
+        .count()
+}
+
+/// The line `library-failed.txt` gets for a store of the translation `fingerprint` whose process
+/// ended with `why`: `<fingerprint> <why>`, or none when it was interrupted ([`known::interrupted`]:
+/// the precompile was stopped, Ctrl+C or its console closed), which is no failure of the store.
+fn failed_line(fingerprint: &str, why: &str) -> Option<String> {
+    (!known::interrupted(why)).then(|| format!("{fingerprint} {why}"))
 }
 
 /// Leonida: what the process that puts pipelines into the library does ([`store_in_library`]).
@@ -1338,6 +1360,40 @@ abc fp=00000000000000aa
             assert_eq!(stop, Drive::Done, "retry {retry}");
             assert_eq!(blamed, [(7, crashed.clone())], "retry {retry}");
         }
+    }
+
+    /// A store whose process was interrupted (the precompile stopped by Ctrl+C, its console
+    /// closed) is no failure: `library-failed.txt` gets no line for it. A store that ended badly
+    /// gets its translation's fingerprint and why.
+    #[test]
+    fn an_interrupted_store_is_not_noted_as_failed() {
+        use std::os::windows::process::ExitStatusExt;
+        let fp = "00000000000000aa";
+        let interrupted = std::process::ExitStatus::from_raw(0xC000_013A).to_string();
+        let crashed = std::process::ExitStatus::from_raw(0xC000_0005).to_string();
+        assert_eq!(failed_line(fp, &interrupted), None);
+        assert_eq!(failed_line(fp, &crashed), Some(format!("{fp} {crashed}")));
+        assert_eq!(failed_line(fp, "hung for 180 s"), Some(format!("{fp} hung for 180 s")));
+    }
+
+    /// Only stores of this translation that ended badly count against writing the library: not
+    /// an interrupted one, not another translation's, and not a bare `<fingerprint>` line of an
+    /// older build, which cannot tell an interrupt from a failure.
+    #[test]
+    fn only_real_failures_of_this_translation_stop_the_store() {
+        let (fp, other) = ("00000000000000aa", "00000000000000bb");
+        let text = format!(
+            "{fp} exit code: 0xc0000005\n{fp} EXIT CODE: 0XC000013A\n{fp} exit code: 0xc000013a\n{other} exit code: 0xc0000005\n{fp}\n{fp} hung for 180 s\n"
+        );
+        assert_eq!(store_failures(&text, fp), 2);
+        assert_eq!(store_failures(&text, other), 1);
+        assert_eq!(store_failures(&format!("{fp}\n{fp}\n"), fp), 0);
+        // What is written for two failed stores is read back as two; for interrupts, none.
+        use std::os::windows::process::ExitStatusExt;
+        let ended = |code: u32| std::process::ExitStatus::from_raw(code).to_string();
+        let written = |code: u32| failed_line(fp, &ended(code)).map(|l| l + "\n").unwrap_or_default();
+        assert_eq!(store_failures(&(written(0xC000_0005) + &written(0xC000_0005)), fp), 2);
+        assert_eq!(store_failures(&(written(0xC000_013A) + &written(0xC000_013A)), fp), 0);
     }
 
     /// A line of a process that was interrupted keeps no pipeline out of the precompile, with

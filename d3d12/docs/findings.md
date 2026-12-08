@@ -718,7 +718,10 @@ aside the 21 pipelines compiled without a crash and no draw was dropped. An inte
 pipeline's fault now: nothing is written and its worker takes no more work (the rest is for the next
 precompile); lines with that reason already in a file keep nothing out, for the precompile and for the
 game; and the game's warning for a listed pipeline gives the line's reason instead of saying the
-driver's compiler crashed on it.
+driver's compiler crashed on it. The store into the pipeline library counted an interrupted process
+as a failed store too (`library-failed.txt`; two of them and the library is not written for that
+translation again): it no longer does, its lines now give the reason, and the bare lines of older
+builds, where an interrupt cannot be told from a failure, no longer count.
 
 ## A driver that refuses every library load, and the device it removed (RTX 3080 Ti, 2026-12-02)
 
