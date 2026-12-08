@@ -193,6 +193,10 @@ pub fn run(
     crate::event_detours::global_tables(&hash, image.base());
     #[cfg(windows)]
     crate::event_detours::descriptor_tables(&hash, image.base());
+    // The title's range allocator: its slot ensure under the allocator's lock and its free-node check made to reject
+    // -1, for every run (a thread of the title spinning for good on a cycle in a free list otherwise).
+    #[cfg(windows)]
+    crate::event_detours::range_allocator(&hash, image.base());
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::event_detours::mip_counts(&hash, image.base());
     // Leonida: texture events, phase 0 (`LEONIDA_TEX_EVENTS=check`): the title's counts beside the layer's reads.

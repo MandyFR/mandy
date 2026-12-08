@@ -808,6 +808,113 @@ pub fn descriptor_tables(blake3_hex: &str) -> Option<&'static DescriptorTables> 
     DESCRIPTOR_TABLES.iter().find(|t| t.blake3.eq_ignore_ascii_case(blake3_hex))
 }
 
+/// The title's 16-bit range allocator (`crate::event_detours::range_allocator`), and its two defects. Its slot ensure
+/// reads a slot's two sizes outside the allocator's lock, then calls helpers that each take the lock only around
+/// themselves: two workers can both pass the size test on one slot and overwrite a live node, so a free list takes a
+/// cycle a walker then spins on (a title thread busy for good while another waits for the allocator's lock: the 4070
+/// freeze of 2026-12-07 with `LEONIDA_EVENT_STREAM_BUDGET_MB=2500`, a thread in the slot ensure's helper and our pager
+/// hook waiting for the lock at title+0x4B40), or a link becomes -1. And its free-node check takes -1 as an index,
+/// which the merge scales by the node's 20 bytes into a write far outside the array. Both fixes are the model's
+/// (larpcity/larp 7c24b49, GPL-3.0-or-later), itself after Victory-xmem's `range_allocator.rs` (PR #466, by
+/// vMohammad24, GPL-3.0-or-later): same sites, same mechanism. Offsets in the image.
+#[derive(Debug, Clone, Copy)]
+pub struct RangeAllocator {
+    pub blake3: &'static str,
+    /// The slot ensure, `(this, size, slot) -> usize` (`.pdata` 0xBC0380..0xBC0442, one caller at +0x82CD41): reads slot
+    /// A's and slot B's sizes, frees and allocates on whichever is short, and ends in a tail call that reads the slot
+    /// again. Wrapped whole, so the read, the helpers and the tail call are one step under the allocator's lock.
+    pub slot_ensure: Function,
+    /// The allocator's recursive critical section: its object, its lock entry (which counts its owner's re-entries)
+    /// and its unlock entry. The helpers the slot ensure calls take the same object, so the wrapper's lock nests.
+    pub lock_object: usize,
+    pub lock: usize,
+    pub unlock: usize,
+    /// The free-node check's compare with the lower list head, `je` made `jbe`: the two heads are the node array's
+    /// last two nodes (capacity-2, capacity-1), so "the lower head and up" is exactly the out-of-range half, -1
+    /// included, and every legal index means what it did.
+    pub is_free_node_head: Load,
+    /// The allocator's globals: the node array's capacity (u32), the free-range watermark (u16) and the two reserved
+    /// list heads (u16), which the allocator's init sets to the capacity's last two nodes. Said once at the first slot
+    /// ensure, to see on the running image that they are what the patch assumes.
+    pub capacity: usize,
+    pub watermark: usize,
+    pub head_a: usize,
+    pub head_b: usize,
+}
+
+const RANGE_ALLOCATORS: &[RangeAllocator] = &[RangeAllocator {
+    blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+    // push rsi, rdi, rbp, rbx; sub rsp, 28h; mov ebp, [r8+4]; mov rdi, r8.
+    slot_ensure: Function {
+        rva: 0xBC_0380,
+        entry: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x41, 0x8B, 0x68, 0x04, 0x4C, 0x89, 0xC7],
+        rip_relative: &[],
+    },
+    lock_object: 0x76B_8E70,
+    lock: 0x4B40,
+    unlock: 0x4D9_DAB0,
+    // cmp word [rip+disp32], cx; je short +0x0A.
+    is_free_node_head: Load {
+        rva: 0xAD_52DB,
+        old: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x74, 0x0A],
+        new: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x76, 0x0A],
+    },
+    capacity: 0x908_F01C,
+    watermark: 0x908_F02E,
+    head_a: 0x908_F030,
+    head_b: 0x908_F032,
+}];
+
+/// The table of the title's range allocator for the build whose BLAKE3 is `blake3_hex`.
+pub fn range_allocator(blake3_hex: &str) -> Option<&'static RangeAllocator> {
+    RANGE_ALLOCATORS.iter().find(|r| r.blake3.eq_ignore_ascii_case(blake3_hex))
+}
+
+#[cfg(test)]
+mod range_allocator_tests {
+    use super::range_allocator;
+
+    const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+    /// The free-node patch changes one byte of the check, `je` to `jbe`: same length, same compare, same target, so
+    /// the set of free nodes only ever narrows.
+    #[test]
+    fn the_free_node_check_rejects_the_negative_index() {
+        let p = range_allocator(BUILD).expect("the build's entry").is_free_node_head;
+        assert_eq!(p.old.len(), p.new.len());
+        assert_eq!(p.old[7], 0x74, "je short");
+        assert_eq!(p.new[7], 0x76, "jbe short");
+        assert_eq!(&p.old[..7], &p.new[..7], "the compare is as it was");
+        assert_eq!(p.old[8], p.new[8], "the same target");
+        assert_eq!(p.old.iter().zip(p.new).filter(|(old, new)| old != new).count(), 1);
+    }
+
+    /// The slot ensure's first instructions are whole, fit a detour's displacement and hold no RIP-relative operand,
+    /// so the detour can move them to its copy (`leonida_loader::detour`).
+    #[test]
+    fn the_slot_ensure_prologue_fits_a_detour() {
+        let f = range_allocator(BUILD).expect("the build's entry").slot_ensure;
+        assert_eq!(f.entry.len(), 15);
+        assert!((5..=19).contains(&f.entry.len()));
+        assert!(f.rip_relative.is_empty());
+    }
+
+    /// The allocator's globals where the build has them: the u32 capacity, the u16 watermark 0x12 bytes on, then the
+    /// two u16 list heads right after it, as the free-node patch and its one-shot line read them; and the slot ensure's
+    /// entry is its four pushes and the frame's allocation.
+    #[test]
+    fn the_globals_and_the_entry_are_the_builds() {
+        let r = range_allocator(BUILD).expect("the build's entry");
+        assert_eq!(r.capacity, 0x908_F01C);
+        assert_eq!(r.watermark, r.capacity + 0x12);
+        assert_eq!(r.head_a, r.watermark + 2);
+        assert_eq!(r.head_b, r.head_a + 2);
+        assert_eq!(&r.slot_ensure.entry[..8], &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28]);
+        assert_eq!((r.lock_object, r.lock, r.unlock), (0x76B_8E70, 0x4B40, 0x4D9_DAB0));
+        assert!(range_allocator("00").is_none());
+    }
+}
+
 /// Mip streaming's decisions, for the diagnostics counts that follow each mip slot (`leonida_gpu` `texevents` `mips`;
 /// `crate::event_detours::mip_counts`). Read in the title's code; a mip slot is named by the u16 at texinfo+6, the
 /// index into the slot array.
