@@ -18,6 +18,10 @@
 //! `LEONIDA_FILL_AT_CLOSE` (`leonida_gpu::fillclose`) keeps the same table without the lines: the
 //! snapshot also says which ranges are GPU execute-read ([`execute_read`]), the memory whose table
 //! constant fills that switch does at the list's close.
+//!
+//! `LEONIDA_CLASS_TABLE=1` keeps the table for its classes alone, with no measure and no line: what a
+//! counter of the copy layer's reads, or the page tracking, needs to ask the class of an address
+//! (`leonida_gpu::classes::class_of`). Off, `enabled()` is the two switches above, as before.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
@@ -273,9 +277,20 @@ fn fill_at_close() -> bool {
     false
 }
 
-/// Whether the table is kept: the measure, or `LEONIDA_FILL_AT_CLOSE`.
+/// What an on/off variable says: `1` or `true`.
+fn on_off(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1") | Some("true"))
+}
+
+/// Whether `LEONIDA_CLASS_TABLE=1` asks the table for its classes alone.
+fn class_table() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| on_off(std::env::var("LEONIDA_CLASS_TABLE").ok().as_deref()));
+    *ON
+}
+
+/// Whether the table is kept: the measure, `LEONIDA_FILL_AT_CLOSE`, or `LEONIDA_CLASS_TABLE`.
 pub(crate) fn enabled() -> bool {
-    stats() || fill_at_close()
+    stats() || fill_at_close() || class_table()
 }
 
 /// The bit of a snapshot's class byte that says the range is GPU execute-read: the console's
@@ -424,9 +439,11 @@ pub(crate) fn asked(ask: Ask, at: usize, len: usize, flags: u64, protect: u32) {
         return;
     }
     start_log();
-    let class = classify(flags, protect).index();
-    COUNTERS.calls[class].fetch_add(1, Ordering::Relaxed);
-    COUNTERS.asked[class].fetch_add(len as u64, Ordering::Relaxed);
+    if stats() {
+        let class = classify(flags, protect).index();
+        COUNTERS.calls[class].fetch_add(1, Ordering::Relaxed);
+        COUNTERS.asked[class].fetch_add(len as u64, Ordering::Relaxed);
+    }
     let mut table = table();
     match ask {
         Ask::Set => table.set(at, len, flags, protect),
@@ -442,8 +459,10 @@ pub(crate) fn freed(at: usize, len: usize) {
     }
     let gone = table().remove(at, len);
     GENERATION.fetch_add(1, Ordering::Release);
-    for (class, bytes) in gone.iter().enumerate() {
-        COUNTERS.freed[class].fetch_add(*bytes as u64, Ordering::Relaxed);
+    if stats() {
+        for (class, bytes) in gone.iter().enumerate() {
+            COUNTERS.freed[class].fetch_add(*bytes as u64, Ordering::Relaxed);
+        }
     }
 }
 
@@ -480,6 +499,10 @@ fn start_log() {
         let stats = stats();
         if stats {
             leonida_gpu::classes::register(class_index, checking());
+        } else {
+            // The table is kept for another consumer (`LEONIDA_FILL_AT_CLOSE`, `LEONIDA_CLASS_TABLE`): its
+            // classes are served (`class_of`), and nothing is counted.
+            leonida_gpu::classes::publish(class_index);
         }
         #[cfg(windows)]
         if fill_at_close() {
@@ -518,6 +541,15 @@ mod tests {
     const MIB: usize = 1 << 20;
     /// The tests that publish the one global snapshot take turns.
     static SNAPSHOT_TESTS: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn the_class_table_switch_reads_as_on_or_off() {
+        assert!(on_off(Some("1")));
+        assert!(on_off(Some("true")));
+        assert!(!on_off(Some("0")));
+        assert!(!on_off(None));
+        assert!(!on_off(Some("check")), "the measure's check is not this switch");
+    }
 
     #[test]
     fn execute_read_ranges_are_found_whole_and_across_neighbours() {

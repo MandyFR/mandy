@@ -6,6 +6,10 @@
 //! a hook, `fn(address) -> class index`, at its first measure ([`register`]). Until then [`on`] is
 //! `false` and every call site costs one relaxed load.
 //!
+//! The table is also kept without the measure (`LEONIDA_FILL_AT_CLOSE`, `LEONIDA_CLASS_TABLE=1`): the hook
+//! is then only published ([`publish`]), [`class_of`] serves it, and [`on`] stays `false` so nothing is
+//! counted.
+//!
 //! What is counted, per class, is what the copy layer does with an address range and how many of its
 //! bytes lie in the class (a range that crosses classes is split every 64 KiB):
 //! - [`Kind::Refresh`]: bytes a refresh step asks to bring up to date (`Step::Refresh`);
@@ -163,12 +167,28 @@ static HOOK: OnceLock<fn(u64) -> u8> = OnceLock::new();
 static COUNTERS: Counters = Counters::new();
 
 /// Registered by `leonida-hle` when `LEONIDA_CLASS_STATS` is `1` or `check`: `hook` says the class
-/// index (into [`NAMES`]) of a title address. Once; a second call changes nothing.
+/// index (into [`NAMES`]) of a title address, and the copy layer counts per class from then on.
 pub fn register(hook: fn(u64) -> u8, check: bool) {
-    if HOOK.set(hook).is_ok() {
-        CHECK.store(check, Relaxed);
-        ON.store(true, Relaxed);
-    }
+    let _ = HOOK.set(hook);
+    CHECK.store(check, Relaxed);
+    ON.store(true, Relaxed);
+}
+
+/// Registered by `leonida-hle` when it keeps the table without counting (`LEONIDA_FILL_AT_CLOSE`,
+/// `LEONIDA_CLASS_TABLE=1`): [`class_of`] serves `hook` and [`on`] stays `false`.
+pub fn publish(hook: fn(u64) -> u8) {
+    let _ = HOOK.set(hook);
+}
+
+/// The class index (into [`NAMES`]) of the title `address`, when the table is published; `None` while
+/// no table is. Served without counting and without the lock the table is kept under.
+pub fn class_of(address: u64) -> Option<u8> {
+    served(HOOK.get().copied(), address)
+}
+
+/// [`class_of`]'s answer from an optional hook: the part a test can exercise without the global.
+fn served(hook: Option<fn(u64) -> u8>, address: u64) -> Option<u8> {
+    hook.map(|hook| hook(address).min((NAMES.len() - 1) as u8))
 }
 
 /// Whether the hook is registered (the one test of the call sites).
@@ -339,6 +359,15 @@ mod tests {
         assert!(got.is_empty());
         runs(std::iter::once(0x5000), 0x1000, |a, n| got.push((a, n)));
         assert_eq!(got, [(0x5000, 0x1000)]);
+    }
+
+    #[test]
+    fn a_published_table_answers_a_class_without_counting() {
+        assert_eq!(served(None, 0x1000), None, "no table, no answer");
+        // Class by the address's 4 GiB window, as `leonida-hle` numbers them.
+        assert_eq!(served(Some(|a| (a >> 32) as u8), 2 << 32), Some(2));
+        assert_eq!(served(Some(|_| 200), 0), Some(NAMES.len() as u8 - 1), "an answer past the names is the last");
+        assert!(!on(), "publishing a hook counts nothing");
     }
 
     #[test]
