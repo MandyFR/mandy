@@ -202,8 +202,8 @@ pub fn freeze() {
     FROZEN.store(true, Relaxed);
 }
 
-/// Whether the table has stopped being published ([`freeze`]). A consumer that needs the current table
-/// must stop trusting [`class_of`] once this is true.
+/// Whether the table has stopped being published ([`freeze`]): read it to know why [`class_of`] answers
+/// nothing — no table was ever published, or the one that was is stale and is no longer served.
 pub fn frozen() -> bool {
     FROZEN.load(Relaxed)
 }
