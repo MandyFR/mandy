@@ -19,7 +19,10 @@
 //! `_mm_stream_si128`, then `_mm_sfence`). It skips the read-for-ownership of a
 //! normal store and leaves nothing of the destination in the cache. The source
 //! is the same in-process 16 MiB and stays warm from the `memcpy` tries, so this
-//! line measures the store side alone. Median of 20 tries too.
+//! line measures the store side alone. Median of 20 tries too. The pass needs a
+//! 64-byte aligned destination: when `Map` hands back a pointer that is not, it
+//! prints `stream skipped: Map returned an unaligned pointer` and skips the pass
+//! instead of faulting.
 //!
 //! The test runs in an optimized build as
 //! `cargo test --release -p leonida-gpu --test upload_heap_bench -- --ignored --nocapture`.
@@ -56,8 +59,8 @@ struct Card {
 struct Row {
     write_gbs: f64,
     write_ms: f64,
-    stream_gbs: f64,
-    stream_ms: f64,
+    stream_gbs: Option<f64>,
+    stream_ms: Option<f64>,
     read_gbs: f64,
     read_ms: f64,
 }
@@ -296,21 +299,31 @@ fn bench(
 
     // One untimed non-temporal pass, so its TLB entry and code path are warm
     // before the timed tries (the destination pages are already resident from
-    // the `memcpy` warm-up above).
-    // SAFETY: as for the `memcpy`: `data` maps `WRITE_SIZE` bytes, is 64 KiB
-    // aligned from `Map`, and no GPU work is running on the buffer.
-    unsafe { stream_write(data, host) };
+    // the `memcpy` warm-up above). The non-temporal stores need a 64-byte
+    // aligned destination; if the driver's `Map` gave us any other pointer, skip
+    // the pass and say why rather than fault on an unaligned store.
+    let stream_aligned = (data as usize).is_multiple_of(64);
+    if !stream_aligned {
+        println!("{label}: stream skipped: Map returned an unaligned pointer");
+    }
+    // SAFETY: as for the `memcpy`: `data` maps `WRITE_SIZE` bytes, is 64-byte
+    // aligned (checked just above), and no GPU work is running on the buffer.
+    if stream_aligned {
+        unsafe { stream_write(data, host) };
+    }
 
     // Non-temporal stores skip the destination read-for-ownership; `host` stays
     // warm from the `memcpy` tries, so this is the store side alone.
     let mut streams = Vec::with_capacity(TRIALS);
-    for _ in 0..TRIALS {
-        let t = Instant::now();
-        // SAFETY: as above.
-        unsafe { stream_write(data, host) };
-        streams.push(t.elapsed().as_secs_f64());
+    if stream_aligned {
+        for _ in 0..TRIALS {
+            let t = Instant::now();
+            // SAFETY: as above.
+            unsafe { stream_write(data, host) };
+            streams.push(t.elapsed().as_secs_f64());
+        }
+        std::hint::black_box(&streams);
     }
-    std::hint::black_box(&streams);
 
     // SAFETY: as above, `READ_SIZE` <= `WRITE_SIZE`.
     unsafe { std::ptr::copy_nonoverlapping(data, read_host.as_mut_ptr(), READ_SIZE as usize) };
@@ -338,13 +351,18 @@ fn bench(
     unsafe { buffer.Unmap(0, None) };
 
     let write = median(writes);
-    let stream = median(streams);
+    let stream = if streams.is_empty() {
+        None
+    } else {
+        let s = median(streams);
+        Some((gbs(WRITE_SIZE, s), s * 1e3))
+    };
     let read = median(reads);
     Some(Row {
         write_gbs: gbs(WRITE_SIZE, write),
         write_ms: write * 1e3,
-        stream_gbs: gbs(WRITE_SIZE, stream),
-        stream_ms: stream * 1e3,
+        stream_gbs: stream.map(|(g, _)| g),
+        stream_ms: stream.map(|(_, ms)| ms),
         read_gbs: gbs(READ_SIZE, read),
         read_ms: read * 1e3,
     })
@@ -396,14 +414,16 @@ fn upload_heaps_cpu_copy() {
                     "{:<18} {:>10.2} {:>10.2} {:>10.2} {:>10.3}",
                     label, r.write_gbs, r.write_ms, r.read_gbs, r.read_ms
                 );
-                println!(
-                    "{:<18} {:>10.2} {:>10.2} {:>10} {:>10}",
-                    format!("{label} stream"),
-                    r.stream_gbs,
-                    r.stream_ms,
-                    "-",
-                    "-"
-                );
+                if let (Some(gbs), Some(ms)) = (r.stream_gbs, r.stream_ms) {
+                    println!(
+                        "{:<18} {:>10.2} {:>10.2} {:>10} {:>10}",
+                        format!("{label} stream"),
+                        gbs,
+                        ms,
+                        "-",
+                        "-"
+                    );
+                }
             }
             None => println!("{label:<18} unavailable (the heap or its mapping could not be made)"),
         }
