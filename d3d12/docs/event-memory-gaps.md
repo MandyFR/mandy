@@ -196,7 +196,8 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   `layer_wrote` themselves and `put_changed` announces the chunk it was given, not the cover of the runs it wrote (more
   bytes, never fewer). The other places where the layer writes title memory (`land`, `texback`, the placed buffers' CPU copy,
   `host/place`) announce too, the way the model's `our_write` does (the buffer object class there leaves it, the fed heap
-  is told); the readbacks of the model's `copyback` are not here (see the taken buffers below).
+  is told), and so do the readbacks' landings (`copyback::readbacks`' `our_write`: the buffer objects there leave the
+  class, the write watch is told the landing, then `heapfeed::layer_wrote`), as the model's `copyback` does.
 - `CopyMemoryToMemoryX` not placed is, with the switch on, a buffer copy's step (`list::memory_copy`), so its destination is announced (`layer_wrote`) as `CopyBufferRegion`'s. The model's `copy_owned` is ported for this call and, as in the model, for `CopyBufferRegion` and `CopyResource` between two buffers (`list::title_copy`, reached through `list::region_copy` and `list::buffers_copy`; `list::memory_sides`, `HostList::copy_on_card`): a side the GPU owns (`regions::owned`) or a piece is copied on the card between the sides' host copies (none holding a side: not done, `regions::Refused::Copy`), a source in one buffer object of the class too (falling back to the buffer copy's step), after a destination object leaves the class; a copy partly over a taken buffer stays in title memory, counted (`Refused::CopyPart`). As in the model, the two buffer calls take it with the switch off too, where no memory is owned, no piece open and no object in the class, so they stay buffer copy steps. `CopyResource` between textures stays on its own path (a host `CopyResource`), as in the model. Like the model, no ordering step is recorded for later title-memory steps of the same list that read a destination written on the card.
   Where ours differs:
   - The fed heap is no card side: the model copies a side there on the card, ours keeps title memory the heap's truth outside the card's own ranges (a source there is not closed). A buffer-object source into it stays a buffer copy's step, but an owned or piece source into it is copied on the card into the heap's card buffer only (not title memory, so a later announcement over the range writes over it).
@@ -438,11 +439,10 @@ watching. Where ours differs:
   `heapfeed::layer_wrote` (the fed heap and, through it, `texevents` hear it). Reason: ours has no one choke point
   for the layer's writes (see the graphics heap above), so the landing gives the notices the model's
   `watch::our_write` gives, in the same order. It does not tell the final ranges (no `finals` class here).
-- **Being fixed:** `title_hash` (`copyback/readbacks.rs`) keeps its scratch buffer in a `thread_local!` of a
-  `RefCell<Vec<u8>>`, which has a destructor. A fix that keeps the buffer in a table under a lock instead is on the
-  branch `perf/event-memory-fixes` (commit `b7ab26c8b4`, under that branch's head `6834044e0d`), not yet merged into
-  beta2. Reason: a `thread_local` with a destructor is a measured runtime trap (the loader's thread-exit callback takes
-  the shared CRT's only slot, the title then aborts with 0xC0000409 before its first frame); AGENTS.md forbids it in the
+- `title_hash` (`copyback/readbacks.rs`) keeps each thread's scratch buffer in a table under a lock by thread id
+  (`SCRATCH`, at most 64 kept), not in the model's `thread_local!` of a `RefCell<Vec<u8>>` (`b7ab26c8b4`, in beta2).
+  Reason: a `thread_local` with a destructor is a measured runtime trap (the loader's thread-exit callback takes the
+  shared CRT's only slot, the title then aborts with 0xC0000409 before its first frame); AGENTS.md forbids it in the
   runtime.
 - `Out::Readback` (the class's reason) stands for the model's `Out::ReadbackObject`.
 - The model's hardware test of the object is ported (`copyback/readbacks/hardware_tests.rs`,
@@ -662,8 +662,9 @@ of every texture the title loaded), and they are placed together: `LEONIDA_EVENT
   - `writers` is ported, including its fault tables, its root-view binder table, `bufobj::Object::left_words`,
     `wcheap::lock_open_at`, `regions::base_of` and the guard faults of `watch`. The model's final ranges are not:
     a write there is told as inside an open lock or outside any, and `AT_FINAL`/`AT_OURS` stay zero (module header).
-  - `titleviews` is in the build and not fed (the views of the title's physical pages stay `inplace`'s), and the
-    model's calls from `watch` into the block are not made ("Texture block, step 3 (end)").
+  - `titleviews` is fed with `LEONIDA_EVENT_MEMORY` on (`inplace::title_memory_view` and `views_gone` keep its table
+    beside `inplace`'s own, and `heapfeed::feeding` asks `titleviews::shown`, see the graphics heap above); the model's
+    calls from `watch` into the block (`aliases_of_block`, for the guards) are not made ("Texture block, step 3 (end)").
   - `planes` (the model's drawing of the title's display planes into the window's back buffer at a present) is not in
     the tree; it is the present path, not this block, and nothing of the block calls it.
   - The model's `By::Drain`, `stated_late` and their counts, `view_slot_freed`, `slotfree::frame_reset`,
@@ -808,9 +809,10 @@ Where the files differ from the model, because our runtime is shaped otherwise:
   `finals::in_class(Class::WcHeap, _)` is false. `regions::is_wc_heap` is the model's; `regions::base_of` is not
   ported (nothing in the files asks it; ours keeps no table of reservations).
 - `titleviews` is the model's table of the title's views of its physical pages and stands beside our `inplace` (both
-  keep views; `title_memory_view` is still `inplace`'s). It is not fed yet: step 3 decides which of the two the
-  runtime tells with `LEONIDA_EVENT_MEMORY`, and does not touch `inplace` with it off. Its call into the write
-  watch is ours (`views_mapped(section, offset, len)`).
+  keep views; `title_memory_view` is still `inplace`'s). With `LEONIDA_EVENT_MEMORY` on it is fed: `inplace`'s
+  `title_memory_view` and `views_gone` tell it too (`titleviews::mapped`, `titleviews::views_gone`); with it off
+  nothing tells it and `inplace` is as before. Its call into the write watch is ours (`views_mapped(section, offset,
+  len)`), made once, by `inplace`.
 - `descriptor::host::buffer_null` (the whys of a null buffer view) is the model's numbers, only read by
   `nullviews`; `descriptor::waits`, `descriptor::{MAKINGS, COPY_AT_STATEMENT}` (diagnostics) are the model's;
   `queue::presented` is no longer diagnostics-only.
@@ -884,8 +886,10 @@ so the texture the title placed in memory is never also made as a host texture o
 - `descriptor` `create_placed_srv`: a mip handle where the address was goes to `mips::view_of`; a view the registry takes is
   told (`texevents::placed`) and written as the slot's own record (`event_record`: `slot_writing`, the record, `slot_written`,
   under the slot's lock, `HostHeap::apart`) and its slot is made at the next drain; any other view tells `texevents::left`.
-  The model's record kind for a mip handle's view (a handle's bits in a placed view's record) is not made: a handle's view is a
-  table entry of the views here (`words_for`), which costs a table slot per distinct handle view.
+  The model's record kind for a mip handle's view (a handle's bits in a placed view's record) is made, with the event
+  memory on (`words_for`: `mip_words`, kind `MIP`, since `3114153eb`): a handle's view takes no table entry of the views,
+  and its staged view is found by the entry of `stage::PLACED_TABLE` its record carries. With the switch off a handle's
+  view is a table entry, as before.
 - `descriptor::host::mirror`: the model's judgement of a slot by its record (`freed_held`, `hold` with `Keep` and `Make`,
   `not_shown`/`not_held`, `record_as_made`, `unshown`, `slot_made`), the view of a registry texture made from what `hold` found
   (`make_event_found`, the model's), `REMADE_AWAY` for a slot made again that shows what its record no longer names.
@@ -907,8 +911,8 @@ so the texture the title placed in memory is never also made as a host texture o
   (`pieces::readable_unwritten`, reader `Constants`), else the slot is null; the rectangles' expansion reads a piece's system
   copy through the kernel and zeroes the vertices where it is gone (`pieces::rects_gone`). The model's `piece_constants`
   and `table_constants` are one function with the card path of memory the GPU owns: ours has only the first two cases.
-- Not done: `titleviews` stays unfed (the views of the title's physical pages are `inplace`'s here, as before; no consumer of
-  the block reads `titleviews`); the model's calls from `watch` into it are not made. The ray-tracing readers of a piece's bytes (the vertex
+- Not done: the model's calls from `watch` into `titleviews` (`aliases_of_block`, for the guards) are not made;
+  `titleviews` is fed with the switch on (`inplace` tells it the runtime's views) and `heapfeed::feeding` reads it. The ray-tracing readers of a piece's bytes (the vertex
   header and the packed indices, readers `Header` and `PackedIndices`): `hwrt` reads at an address it is given, which for a
   piece's address is not readable and answers none (no geometry for that buffer, no fault). The diagnostics-only calls
   (`nullviews`, `writers`, `texlevels::bind`, `shows::stale_any`) are made where the model makes them in descriptor/host
