@@ -1947,21 +1947,62 @@ impl Stamps {
     }
 }
 
-/// The frame each hole `LEONIDA_HOLES_KEPT` holds was last looked at in
-/// ([`this_frame`]), by the refresh that held it or by the first refresh of
-/// a frame that reads it ([`guard`]): a held hole filled with nobody telling
-/// is let go of, and its bytes taken, from the next frame a refresh reads it
-/// on, with one question a frame for a run of held holes, not one a refresh.
+/// The frame each hole the switch holds ([`Kept`], `Guards::kept`) was last
+/// looked at in ([`stamp_of`]), by the refresh that held it or by the first
+/// refresh of a frame in its turn that reads it ([`guard`], [`Looks`]): a held
+/// hole filled with nobody telling is let go of, and its bytes taken, from
+/// its next turn a refresh reads it in on, with one question a turn for a run
+/// of held holes, not one a refresh.
 static LOOKED: Stamps = Stamps::new();
 
-/// The frame a [`guard`] is in, as [`LOOKED`] keeps it: never 0, which no
-/// block was looked at in.
-fn this_frame() -> u32 {
+/// The number of the frame a [`guard`] is in (this thread's, in tests).
+fn frame_number() -> u64 {
     #[cfg(test)]
-    let frame = FRAME_IN_TEST.get();
+    {
+        FRAME_IN_TEST.get()
+    }
     #[cfg(not(test))]
-    let frame = crate::frame::current();
-    (frame % u64::from(u32::MAX)) as u32 + 1
+    {
+        crate::frame::current()
+    }
+}
+
+/// Frame `number` as [`LOOKED`] keeps it: never 0, which no block was looked
+/// at in.
+fn stamp_of(number: u64) -> u32 {
+    (number % u64::from(u32::MAX)) as u32 + 1
+}
+
+/// Which of the holes the switch holds a [`guard`] looks at in this frame
+/// ([`held_to_look_at`]): those of the held runs whose first block
+/// ([`run_start`]) is the frame's number modulo [`look_every`], their turn,
+/// so that each frame asks about its share and a region of held holes, however
+/// long, is asked about once a turn; each once in the frame ([`LOOKED`]).
+#[derive(Clone, Copy)]
+struct Looks {
+    /// The frame, as [`LOOKED`] keeps it.
+    stamp: u32,
+    /// [`look_every`].
+    every: u64,
+    /// The frame's number modulo `every`.
+    turn: u64,
+}
+
+impl Looks {
+    fn now() -> Looks {
+        let number = frame_number();
+        let every = look_every();
+        Looks {
+            stamp: stamp_of(number),
+            every,
+            turn: number % every,
+        }
+    }
+
+    /// Whether this frame is the turn of the held run that begins at block `run`.
+    fn due(&self, run: usize) -> bool {
+        run as u64 % self.every == self.turn
+    }
 }
 
 /// The blocks that are read-only by our hand, not written since, and of
@@ -1982,9 +2023,9 @@ fn this_frame() -> u32 {
 /// So too for the blocks of placeholders that were copied as zeros
 /// (`Guards::held`): nothing can be there before the runtime maps it, and
 /// it tells of that ([`title_memory_remapped`]) before the title is. Not for
-/// the holes `LEONIDA_HOLES_KEPT` holds (`Guards::kept`), which an ordinary
+/// the holes the switch holds ([`Kept`], `Guards::kept`), which an ordinary
 /// commit can fill with nobody telling: their ranges go to the guard, which
-/// looks at them once a frame ([`LOOKED`]).
+/// looks at them in their turn ([`Looks`]).
 static PUBLISHED: Bits = Bits::new();
 
 /// The blocks read-only by our hand, or about to be: set under the guards'
@@ -2301,9 +2342,10 @@ enum Kept {
     /// `all`: any hole found again is held, in a plain reservation or free. That rests on every commit and every
     /// change of mapping there being told ([`title_memory_allocated`], the remap, unmap and free hooks). A commit
     /// that is not (through another view of a reserved section, or the title's own `VirtualAlloc`) is found by
-    /// the guard, which looks at the held holes a refresh reads once a frame ([`LOOKED`]): from the next frame on,
-    /// the block is let go of and its bytes taken (counted `holes_filled_untold`). Within the frame, refreshes
-    /// after its look may take it for absent still.
+    /// the guard, which looks at the held holes a refresh reads in their turn, once in [`look_every`] frames
+    /// ([`Looks`]): from that turn on, the block is let go of and its bytes taken (counted `holes_filled_untold`),
+    /// and from then on every held hole is looked at every frame. Within the frame, refreshes after its look may
+    /// take it for absent still.
     All,
     /// `check`: asked as when off; the holes `all` would hold are noted ([`Guards::kept`]), and one found filled
     /// with nobody telling is counted (`holes_filled_untold`) and warned of once. To read 0 in a run before `all`
@@ -2376,6 +2418,56 @@ pub(crate) fn holes_kept_name() -> &'static str {
     }
 }
 
+/// `LEONIDA_HOLES_LOOK_EVERY`: once in how many frames a hole `LEONIDA_HOLES_KEPT` holds is looked at; 8 if unset,
+/// `0` or `1` every frame, as before it. Each in the frames whose number is its run's first block's modulo that
+/// ([`Looks`]), so that a frame asks about its share, and a region of held holes once a turn however long. Every
+/// frame for good, whatever it says, once a hole was found filled with nobody telling ([`EVERY_FRAME`]).
+fn look_every() -> u64 {
+    if every_frame_forced() {
+        return 1;
+    }
+    #[cfg(test)]
+    if let Some(every) = LOOK_EVERY_IN_TEST.get() {
+        return every;
+    }
+    static VALUE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| look_every_from(std::env::var_os("LEONIDA_HOLES_LOOK_EVERY").as_deref()))
+}
+
+/// [`look_every`] by the variable's value: a number, that many frames (`0` as `1`); not set, or anything else, 8.
+fn look_every_from(value: Option<&std::ffi::OsStr>) -> u64 {
+    value
+        .and_then(|v| v.to_str())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(8, |every| every.max(1))
+}
+
+/// Set for good by the first hole the switch held or noted that is found filled with nobody telling ([`untold`]):
+/// from then on the held holes are looked at every frame ([`look_every`]).
+static EVERY_FRAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a hole filled with nobody telling made the held holes looked at every frame ([`EVERY_FRAME`]).
+fn every_frame_forced() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = FORCED_IN_TEST.get() {
+        return forced;
+    }
+    EVERY_FRAME.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The held holes are looked at every frame from now on ([`EVERY_FRAME`]): whether they were not before.
+fn force_every_frame() -> bool {
+    #[cfg(test)]
+    FORCED_IN_TEST.set(Some(true));
+    !EVERY_FRAME.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Once in how many frames a held hole is looked at now ([`look_every`]: 1 once forced), for the frame line.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn holes_look_every() -> u64 {
+    look_every()
+}
+
 /// What `LEONIDA_HOLES_KEPT` held or noted of `blocks` ([`Guards::kept`]) is let go: asked about again at the next
 /// refresh. What was held without it stays held.
 #[cfg(any(test, feature = "diagnostics"))]
@@ -2401,20 +2493,26 @@ fn told() {
     TOLD.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// A hole that `LEONIDA_HOLES_KEPT` held or noted was found filled with nobody telling: one `all` leaves out.
+/// A hole that `LEONIDA_HOLES_KEPT` held or noted was found filled with nobody telling: one `all` leaves out. The
+/// held holes are looked at every frame from then on ([`EVERY_FRAME`]); warned of once, with how many so far.
 fn untold(block: usize) {
     #[cfg(test)]
     UNTOLD_IN_TEST.set(UNTOLD_IN_TEST.get() + 1);
     #[cfg(feature = "diagnostics")]
     tally(HOLES_UNTOLD, 1);
-    static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| {
+    static UNTOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let untold = UNTOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let every = look_every();
+    if force_every_frame() {
         tracing::warn!(
             address = format_args!("{:#x}", block * BLOCK),
+            untold,
+            every,
             "a hole LEONIDA_HOLES_KEPT held, or would hold with `all`, was filled with nobody telling: with `all` its \
-             bytes are not taken until it is looked at again (by the next frame a refresh reads it)"
+             bytes are not taken until it is looked at again; the held holes are looked at every frame from now on, \
+             not once in LEONIDA_HOLES_LOOK_EVERY frames"
         );
-    });
+    }
 }
 
 #[cfg(test)]
@@ -2423,8 +2521,14 @@ thread_local! {
     static KEPT_IN_TEST: std::cell::Cell<Option<Kept>> = const { std::cell::Cell::new(None) };
     /// [`untold`]s on this thread.
     static UNTOLD_IN_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// The frame this thread's guards are in, for what they look at once a frame.
+    /// The frame this thread's guards are in, for what they look at in their turn.
     static FRAME_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// `LEONIDA_HOLES_LOOK_EVERY` for this thread's guards ([`look_every`]): 1, every frame, unless a test sets
+    /// another (`None`: the variable's).
+    static LOOK_EVERY_IN_TEST: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(Some(1)) };
+    /// Whether a hole found filled with nobody telling on this thread made its guards look at the held holes every
+    /// frame ([`every_frame_forced`]; `None`: the process's).
+    static FORCED_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(Some(false)) };
 }
 
 /// The answers about a block's hole, as [`ANSWERS`] keeps them: none, or no hole (committed); in a placeholder;
@@ -2536,6 +2640,11 @@ pub(crate) fn look_at_holes() {
     if !known_holes() {
         return;
     }
+    // (A frame the holes the switch holds are looked at in every frame of.)
+    #[cfg(feature = "diagnostics")]
+    if every_frame_forced() {
+        tally(HOLES_LOOK_FORCED, 1);
+    }
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let blocks: Vec<usize> = {
         let g = guards();
@@ -2600,7 +2709,9 @@ fn published(start: usize, end: usize) -> bool {
 /// reservations, the ones of views (a section's pages not committed). Then
 /// what `LEONIDA_HOLES_KEPT` did: blocks held, holes it held or noted found
 /// filled with nobody telling, questions asked again with the lock held;
-/// questions looking at the holes it holds, once a frame ([`LOOKED`]).
+/// questions looking at the holes it holds in their turn ([`Looks`]); frames
+/// they were looked at every frame in, since one was found filled with nobody
+/// telling ([`EVERY_FRAME`]).
 #[cfg(feature = "diagnostics")]
 static ASKS: [std::sync::atomic::AtomicU64; ASK_COUNTS] =
     [const { std::sync::atomic::AtomicU64::new(0) }; ASK_COUNTS];
@@ -2610,7 +2721,7 @@ static ASKS_TAKEN: [std::sync::atomic::AtomicU64; ASK_COUNTS] =
     [const { std::sync::atomic::AtomicU64::new(0) }; ASK_COUNTS];
 /// How many [`ASKS`] there are.
 #[cfg(feature = "diagnostics")]
-const ASK_COUNTS: usize = 23;
+const ASK_COUNTS: usize = 24;
 /// [`ASKS`]' places of the questions asked again, by their answer.
 #[cfg(feature = "diagnostics")]
 const HOLES_BY_ANSWER: usize = 13;
@@ -2625,9 +2736,12 @@ const HOLES_HELD: usize = 19;
 const HOLES_UNTOLD: usize = 20;
 #[cfg(feature = "diagnostics")]
 const HOLES_ASKED_LOCKED: usize = 21;
-/// [`ASKS`]' place of the questions looking at the holes `LEONIDA_HOLES_KEPT` holds, once a frame ([`LOOKED`]).
+/// [`ASKS`]' place of the questions looking at the holes `LEONIDA_HOLES_KEPT` holds, in their turn ([`Looks`]).
 #[cfg(feature = "diagnostics")]
 const HOLES_HELD_ASKED: usize = 22;
+/// [`ASKS`]' place of the frames those holes are looked at every frame in ([`EVERY_FRAME`]).
+#[cfg(feature = "diagnostics")]
+const HOLES_LOOK_FORCED: usize = 23;
 /// [`ASKS`]' names, for the A/B counters line (`_ns`: nanoseconds).
 #[cfg(feature = "diagnostics")]
 pub(crate) const ASK_NAMES: [&str; ASK_COUNTS] = [
@@ -2655,6 +2769,7 @@ pub(crate) const ASK_NAMES: [&str; ASK_COUNTS] = [
     "holes_filled_untold",
     "holes_asked_locked",
     "holes_held_asked",
+    "holes_look_forced",
 ];
 
 #[cfg(feature = "diagnostics")]
@@ -2917,7 +3032,7 @@ impl Guards {
     }
 
     /// Whether an asking that took `block` may note it known by its bit ([`PUBLISHED`]): clean, or a hole held,
-    /// but not by `LEONIDA_HOLES_KEPT`, whose holds the guard looks at once a frame ([`LOOKED`]).
+    /// but not by `LEONIDA_HOLES_KEPT`, whose holds the guard looks at in their turn ([`Looks`]).
     fn publishable(&self, block: usize) -> bool {
         self.clean.contains(block) || (self.held.contains(block) && !self.kept.contains(block))
     }
@@ -3487,10 +3602,12 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
     // takes the block out of the set, and it is looked at as any other.
     // (With whether `LEONIDA_HOLES_KEPT=check` noted it already.) And the
-    // holes `LEONIDA_HOLES_KEPT` holds that were not looked at this frame.
+    // holes `LEONIDA_HOLES_KEPT` holds whose turn this frame is ([`Looks`])
+    // and that were not looked at in it.
     let kept = holes_kept_now();
     let told = TOLD.load(std::sync::atomic::Ordering::SeqCst);
-    let frame = this_frame();
+    let looks = Looks::now();
+    let frame = looks.stamp;
     let (unsure, due): (Vec<(usize, bool)>, Vec<usize>) = {
         let of = |g: &Guards| -> Option<(Vec<(usize, bool)>, Vec<usize>)> {
             if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) {
@@ -3502,7 +3619,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
                     .filter(|block| !g.held.contains(*block))
                     .map(|block| (block, g.kept.contains(block)))
                     .collect(),
-                held_to_look_at(g, first, last, frame),
+                held_to_look_at(g, first, last, looks),
             ))
         };
         // (Renderer port #6: shared, a look only. A block a fault opens
@@ -3549,10 +3666,10 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             keep.push((asked, block));
         }
     }
-    // The holes `LEONIDA_HOLES_KEPT` holds, looked at once a frame, one
-    // question a region: one that a commit filled with nobody telling (through
-    // another view of a reserved section, or the title's own) is let go of,
-    // and its bytes are taken now.
+    // The holes `LEONIDA_HOLES_KEPT` holds, looked at in their turn, one
+    // question a region for those of the turn: one that a commit filled with
+    // nobody telling (through another view of a reserved section, or the
+    // title's own) is let go of, and its bytes are taken now.
     let mut until = first;
     for block in due {
         if block >= until {
@@ -3651,7 +3768,7 @@ struct Found<'a> {
     kept: Kept,
     /// [`TOLD`] before the questions.
     told: u64,
-    /// [`this_frame`] before the questions.
+    /// The frame before the questions, as [`LOOKED`] keeps it ([`Looks`]).
     frame: u32,
 }
 
@@ -3662,7 +3779,7 @@ impl Found<'_> {
             if g.kept.remove(block) {
                 untold(block);
             }
-            // (Held: found filled by its look once a frame.)
+            // (Held: found filled by its look in its turn.)
             if g.held.remove(block) {
                 PUBLISHED.clear(block);
             }
@@ -3674,27 +3791,62 @@ impl Found<'_> {
     }
 }
 
-/// Of `[first, last)`, the holes `LEONIDA_HOLES_KEPT` holds that were not looked at in `frame` ([`LOOKED`]), in
-/// order: noted looked at now, by the caller, which asks about them.
-fn held_to_look_at(g: &Guards, first: usize, last: usize, frame: u32) -> Vec<usize> {
+/// Of `[first, last)`, the holes `LEONIDA_HOLES_KEPT` holds whose run's turn this frame is and that were not looked
+/// at in it (`looks`, [`LOOKED`]), in order: noted looked at now, by the caller, which asks about them.
+fn held_to_look_at(g: &Guards, first: usize, last: usize, looks: Looks) -> Vec<usize> {
     let mut due = Vec::new();
+    // The first block of the run the last held block was in, and the block after that one.
+    let (mut run, mut next) = (usize::MAX, usize::MAX);
     for word in first / 64..last.div_ceil(64) {
         let held = g.held.word(word) & g.kept.word(word) & in_word(word * 64, first, last);
-        due.extend(
-            BitsOf(held)
-                .map(|bit| word * 64 + bit)
-                .filter(|&block| LOOKED.claim(block, frame)),
-        );
+        for block in BitsOf(held).map(|bit| word * 64 + bit) {
+            if looks.every > 1 {
+                // The same run, or a new one: from its first block, which may be before `first`.
+                if block != next {
+                    run = run_start(g, block);
+                }
+                next = block + 1;
+                if !looks.due(run) {
+                    continue;
+                }
+            }
+            if LOOKED.claim(block, looks.stamp) {
+                due.push(block);
+            }
+        }
     }
     due
+}
+
+/// The first block of the run of holes the switch holds (`Guards::held` and `Guards::kept`, one after another) that
+/// `block`, one of them, is in: looked for back through the sets' words, sixty-four blocks a step.
+fn run_start(g: &Guards, block: usize) -> usize {
+    // The blocks from `end` to `block` are of the run.
+    let mut end = block;
+    while end > 0 {
+        let word = (end - 1) / 64;
+        // Of this word, the blocks before `end` that are not of the run.
+        let before = end - word * 64;
+        let mask = if before == 64 {
+            u64::MAX
+        } else {
+            (1 << before) - 1
+        };
+        let out = !(g.held.word(word) & g.kept.word(word)) & mask;
+        if out != 0 {
+            return word * 64 + 64 - out.leading_zeros() as usize;
+        }
+        end = word * 64;
+    }
+    0
 }
 
 /// With the guards held alone: the holes `keep` (the block asked about, and the block) that a refresh found again,
 /// held as `LEONIDA_HOLES_KEPT` asks ([`Kept`]; with `check`, noted only). They were asked about with the lock not
 /// held: if the runtime told anything since (`told`, [`TOLD`]), each region is asked about again first, under the
 /// lock, where nothing can be told meanwhile. What the runtime tells after lets go of them ([`Guards::forget_hole`],
-/// [`title_memory_allocated`]); what nobody tells, the guard's look at them once a frame from the next frame on
-/// (`frame`, [`LOOKED`]).
+/// [`title_memory_allocated`]); what nobody tells, the guard's look at them in their turn from the next frame on
+/// (`frame`, [`LOOKED`], [`Looks`]).
 fn keep_holes(g: &Guards, keep: &[(usize, usize)], kept: Kept, told: u64, frame: u32) {
     if keep.is_empty() {
         return;
@@ -6232,6 +6384,25 @@ mod tests {
         }
     }
 
+    /// `LEONIDA_HOLES_LOOK_EVERY` for this thread's guards, not yet made every frame by a hole filled with nobody
+    /// telling, until dropped (then every frame, as before: the tests' own).
+    struct LookEveryHere;
+
+    impl LookEveryHere {
+        fn set(every: u64) -> LookEveryHere {
+            LOOK_EVERY_IN_TEST.set(Some(every));
+            FORCED_IN_TEST.set(Some(false));
+            LookEveryHere
+        }
+    }
+
+    impl Drop for LookEveryHere {
+        fn drop(&mut self) {
+            LOOK_EVERY_IN_TEST.set(Some(1));
+            FORCED_IN_TEST.set(Some(false));
+        }
+    }
+
     /// The questions about holes this thread put to Windows while `f` ran, and what `f` gave.
     fn questions<R>(f: impl FnOnce() -> R) -> (usize, R) {
         let before = QUESTIONS_IN_TEST.get();
@@ -6443,7 +6614,7 @@ mod tests {
             &[(first, first), (first, first + 1)],
             Kept::All,
             told,
-            this_frame(),
+            Looks::now().stamp,
         );
         {
             let g = guards();
@@ -6547,6 +6718,8 @@ mod tests {
             return;
         }
         let _kept = KeptHere::set(Kept::All);
+        // (Every frame: `LEONIDA_HOLES_LOOK_EVERY=1`, as before it.)
+        let _every = LookEveryHere::set(1);
         // A plain reservation, its third block committed directly. (The first stays a hole: the range is known
         // for a view by it.)
         let r = reserved(3);
@@ -6651,6 +6824,8 @@ mod tests {
             return;
         }
         let _kept = KeptHere::set(Kept::All);
+        // (Every frame: `LEONIDA_HOLES_LOOK_EVERY=1`, as before it.)
+        let _every = LookEveryHere::set(1);
         // Three runs of holes: blocks 1-2, 4-5 and 7.
         let (section, at) = reserved_view(8, &[0, 3, 6]);
         let look = || guard(at, at + 8 * BLOCK).expect("a view");
@@ -6691,6 +6866,8 @@ mod tests {
             return;
         }
         let _kept = KeptHere::set(Kept::All);
+        // (Every frame: `LEONIDA_HOLES_LOOK_EVERY=1`, as before it.)
+        let _every = LookEveryHere::set(1);
         let r = reserved(2);
         let look = || guard(r, r + 2 * BLOCK).expect("as a view");
         look();
@@ -6719,6 +6896,8 @@ mod tests {
             return;
         }
         let _kept = KeptHere::set(Kept::Off);
+        // (Every frame: `LEONIDA_HOLES_LOOK_EVERY=1`, as before it.)
+        let _every = LookEveryHere::set(1);
         let (p, r) = (placeholder(2), reserved(2));
         let in_placeholder = || guard(p, p + 2 * BLOCK).expect("as a view");
         let plain = || guard(r, r + 2 * BLOCK).expect("as a view");
@@ -6760,6 +6939,8 @@ mod tests {
             return;
         }
         let _kept = KeptHere::set(Kept::All);
+        // (Every frame: `LEONIDA_HOLES_LOOK_EVERY=1`, as before it.)
+        let _every = LookEveryHere::set(1);
         let r = reserved(2);
         let look = || guard(r, r + 2 * BLOCK).expect("as a view");
         look();
@@ -6782,6 +6963,235 @@ mod tests {
             "the committed block is taken: {written:?}"
         );
         given_back(r, 2, false);
+    }
+
+    /// `LEONIDA_HOLES_LOOK_EVERY`: 8 if unset; a number, that many frames, `0` as `1` (every frame); anything else,
+    /// 8.
+    #[test]
+    fn the_held_holes_are_looked_at_once_in_8_frames_by_default() {
+        let every = |v: Option<&str>| look_every_from(v.map(std::ffi::OsStr::new));
+        assert_eq!(every(None), 8);
+        assert_eq!(every(Some("1")), 1);
+        assert_eq!(every(Some("0")), 1);
+        assert_eq!(every(Some(" 16 ")), 16);
+        assert_eq!(every(Some("x")), 8);
+        assert_eq!(every(Some("")), 8);
+    }
+
+    /// Three single-block holes held, at blocks 1, 3 and 5 of a reserved section's view of 7, and a look at it.
+    fn three_held_holes() -> (windows_sys::Win32::Foundation::HANDLE, usize, [usize; 3]) {
+        let (section, at) = reserved_view(7, &[0, 2, 4, 6]);
+        let look = || guard(at, at + 7 * BLOCK).expect("a view");
+        look();
+        // (At least: what the runtime tells meanwhile, of other tests' memory too, has the holes asked again under
+        // the lock before they are held.)
+        assert!(questions(look).0 >= 3, "looked at again, and held");
+        assert_eq!(questions(look).0, 0, "held this frame");
+        (section, at, [1, 3, 5].map(|block| at / BLOCK + block))
+    }
+
+    /// Of the held runs that begin at `runs`, how many a frame of number `frame` looks at with
+    /// `LEONIDA_HOLES_LOOK_EVERY=every`: those whose first block is the frame's number modulo `every`. (A hole of a
+    /// block between committed ones is a run of its own.)
+    fn in_their_turn(runs: &[usize], frame: u64, every: u64) -> usize {
+        runs.iter()
+            .filter(|&&run| run as u64 % every == frame % every)
+            .count()
+    }
+
+    /// `LEONIDA_HOLES_LOOK_EVERY=8`: a held hole is looked at once in 8 frames, in the frame whose number is its run's
+    /// first block's modulo 8 (here its own: holes of a block), so that each frame asks about its eighth of them; once
+    /// in that frame, whatever its refreshes.
+    #[test]
+    fn with_8_a_held_hole_is_looked_at_once_in_8_frames_in_its_turn() {
+        if !known_holes() {
+            return;
+        }
+        let _kept = KeptHere::set(Kept::All);
+        let _every = LookEveryHere::set(8);
+        let (section, at, holes) = three_held_holes();
+        let look = || guard(at, at + 7 * BLOCK).expect("a view");
+        let mut asked = 0;
+        for frame in 0..8 {
+            next_frame();
+            let due = in_their_turn(&holes, FRAME_IN_TEST.get(), 8);
+            let (n, written) = questions(look);
+            assert_eq!(n, due, "frame {frame}: the holes whose turn it is");
+            assert!(written.is_empty(), "{written:?}");
+            assert_eq!(
+                questions(look).0,
+                0,
+                "frame {frame}: looked at this frame already"
+            );
+            asked += n;
+        }
+        assert_eq!(asked, 3, "each hole once in 8 frames");
+        view_given_back(section, at, 7);
+    }
+
+    /// `LEONIDA_HOLES_LOOK_EVERY=8`: a held hole filled with nobody telling is found in its run's turn, within 8
+    /// frames, and its bytes are taken by the refresh that finds it; until then it is held still.
+    #[test]
+    fn with_8_a_held_hole_filled_with_nobody_telling_is_found_within_8_frames() {
+        if !known_holes() {
+            return;
+        }
+        let _kept = KeptHere::set(Kept::All);
+        let _every = LookEveryHere::set(8);
+        // A reserved section's view of 4 blocks, its first committed: blocks 1 to 3 held, a run from block 1.
+        let (section, at) = reserved_view(4, &[0]);
+        let look = || guard(at, at + 4 * BLOCK).expect("a view");
+        look();
+        look();
+        let (run, block) = (at / BLOCK + 1, at / BLOCK + 3);
+        assert!(guards().held.contains(block), "held");
+        // The frame of the run's turn, without a look: its next turn is 8 frames on.
+        while in_their_turn(&[run], FRAME_IN_TEST.get(), 8) == 0 {
+            next_frame();
+        }
+        // The run's last block committed at the view with nobody telling, and written.
+        // SAFETY: our view of a reserved section; the page just committed.
+        unsafe {
+            assert!(
+                !VirtualAlloc(
+                    (at + 3 * BLOCK) as *const _,
+                    BLOCK,
+                    MEM_COMMIT,
+                    PAGE_READWRITE
+                )
+                .is_null()
+            );
+            ((at + 3 * BLOCK + 8) as *mut u8).write(7);
+        }
+        let untold = UNTOLD_IN_TEST.get();
+        for frame in 1..=8 {
+            next_frame();
+            let written = look();
+            if frame < 8 {
+                assert!(
+                    written.is_empty(),
+                    "frame {frame}: not its turn: {written:?}"
+                );
+                assert!(guards().held.contains(block), "frame {frame}: held still");
+                continue;
+            }
+            assert!(
+                written.contains(&block),
+                "its turn: the committed block's bytes are taken: {written:?}"
+            );
+            assert!(!guards().held.contains(block), "no hole held any more");
+        }
+        assert_eq!(
+            UNTOLD_IN_TEST.get() - untold,
+            1,
+            "counted as filled with nobody telling"
+        );
+        view_given_back(section, at, 4);
+    }
+
+    /// `LEONIDA_HOLES_LOOK_EVERY=8`: a held region of more blocks than that (12) is asked about once in 8 frames, in
+    /// the turn of its run's first block, whatever block of it a refresh's range begins at.
+    #[test]
+    fn with_8_a_held_region_of_12_blocks_is_asked_about_once_in_8_frames() {
+        if !known_holes() {
+            return;
+        }
+        let _kept = KeptHere::set(Kept::All);
+        let _every = LookEveryHere::set(8);
+        // A reserved section's view of 13 blocks, its first committed: blocks 1 to 12, one region of holes.
+        let (section, at) = reserved_view(13, &[0]);
+        let whole = || guard(at, at + 13 * BLOCK).expect("a view");
+        whole();
+        assert!(questions(whole).0 >= 1, "looked at again, and held");
+        assert_eq!(questions(whole).0, 0, "held this frame");
+        {
+            let g = guards();
+            assert!(
+                (1..13).all(|block| g.held.contains(at / BLOCK + block)),
+                "held, all 12"
+            );
+        }
+        let run = at / BLOCK + 1;
+        // A refresh that reads the region from its sixth block on: the turn is the run's still.
+        let from_inside = || guard(at + 6 * BLOCK, at + 13 * BLOCK).expect("a view");
+        let looks: [(&dyn Fn() -> Vec<usize>, &str); 2] = [
+            (&whole, "the whole region"),
+            (&from_inside, "from inside it"),
+        ];
+        for (look, what) in looks {
+            let mut asked = 0;
+            for frame in 0..8 {
+                next_frame();
+                let turn = in_their_turn(&[run], FRAME_IN_TEST.get(), 8);
+                let (n, written) = questions(look);
+                assert_eq!(
+                    n, turn,
+                    "{what}, frame {frame}: a question in the run's turn only"
+                );
+                assert!(written.is_empty(), "{written:?}");
+                asked += n;
+            }
+            assert_eq!(asked, 1, "{what}: once in 8 frames");
+        }
+        view_given_back(section, at, 13);
+    }
+
+    /// `LEONIDA_HOLES_LOOK_EVERY=8`: once a held hole was found filled with nobody telling, every held hole is looked
+    /// at every frame (once a frame still), whatever the variable says.
+    #[test]
+    fn after_a_hole_filled_with_nobody_telling_the_held_holes_are_looked_at_every_frame() {
+        if !known_holes() {
+            return;
+        }
+        let _kept = KeptHere::set(Kept::All);
+        let _every = LookEveryHere::set(8);
+        let (section, at, holes) = three_held_holes();
+        let look = || guard(at, at + 7 * BLOCK).expect("a view");
+        // Before: a frame looks at the holes whose turn it is only.
+        next_frame();
+        assert_eq!(
+            questions(look).0,
+            in_their_turn(&holes, FRAME_IN_TEST.get(), 8),
+            "in their turn"
+        );
+        // The third hole committed at the view with nobody telling, and found in its turn.
+        // SAFETY: our view of a reserved section.
+        assert!(
+            !unsafe {
+                VirtualAlloc(
+                    (at + 5 * BLOCK) as *const _,
+                    BLOCK,
+                    MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            }
+            .is_null()
+        );
+        let untold = UNTOLD_IN_TEST.get();
+        let mut found = false;
+        for _ in 0..8 {
+            next_frame();
+            if look().contains(&holes[2]) {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "found within 8 frames");
+        assert_eq!(
+            UNTOLD_IN_TEST.get() - untold,
+            1,
+            "filled with nobody telling"
+        );
+        for frame in 0..3 {
+            next_frame();
+            assert_eq!(
+                questions(look).0,
+                2,
+                "frame {frame}: the two holes left, every frame"
+            );
+            assert_eq!(questions(look).0, 0, "frame {frame}: once a frame still");
+        }
+        view_given_back(section, at, 7);
     }
 
     /// A refresh during a change of mapping guards nothing the runtime has
