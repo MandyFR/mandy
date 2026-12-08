@@ -636,5 +636,11 @@
   "F9 saves the frame and the pictures it drew (-Capture). Only the diag build can, so PLAY runs it while this is on, and Diagnostic mode is shown.": "F9 enregistre l'image et les images qu'elle a dessinées (-Capture). Seul le build diag le peut : JOUER le lance tant que ceci est actif, et le mode diagnostic s'affiche.",
   "Capture (F9) is on in Settings · it needs the diag build": "Capture (F9) est activée dans les Réglages · elle demande le build diag",
   "The normal build does not trace crashes: to report it, Run in diagnostic mode and send the newest log.": "Le build normal ne trace pas les plantages : pour le signaler, lancez en mode diagnostic et envoyez le journal le plus récent.",
-  "not at start in the normal build: F1 turns it on in the game": "pas au lancement dans le build normal : F1 l'active en jeu"
+  "not at start in the normal build: F1 turns it on in the game": "pas au lancement dans le build normal : F1 l'active en jeu",
+  "Save logs for a bug report": "Enregistrer les journaux pour un rapport de bug",
+  "The newest play log, crashes.log and Windows' crash record in one zip, in Downloads": "Le dernier journal de jeu, crashes.log et le relevé de plantage de Windows dans un zip, dans Téléchargements",
+  "Saving the logs ...": "Enregistrement des journaux ...",
+  "Could not save the logs: {error}": "Impossible d'enregistrer les journaux : {error}",
+  "Saved: {path}": "Enregistré : {path}",
+  "The logs may name folders of your PC: send this zip privately (a DM), not in a public channel.": "Les journaux peuvent citer des dossiers de votre PC : envoyez ce zip en privé (MP), pas dans un salon public."
 }

@@ -4447,7 +4447,8 @@ def _bug_report_module():
 
 
 def bug_report_text(settings: dict, repo: str = REPO, logs: str | None = None, windows: bool = WINDOWS,
-                    git=_git, system: str | None = None, card: dict | None = None, channel: str | None = None) -> str:
+                    git=_git, system: str | None = None, card: dict | None = None, channel: str | None = None,
+                    crash: tuple | None = None) -> str:
     """What "Copy info for a bug report" puts on the clipboard (tools/bug_report_info.py): the commit (leonida_version),
     Windows, the card the runtime's newest play log in the logs folder names, the play settings in effect (the profile
     the next PLAY runs, the switches it passes, the LEONIDA_* values it sets) and that log's last error lines, scrubbed.
@@ -4455,7 +4456,8 @@ def bug_report_text(settings: dict, repo: str = REPO, logs: str | None = None, w
     chosen card) makes the switches the ones PLAY passes on it (for_card): no DLSS shown for an AMD or Intel card
     (#3336); without it an NVIDIA card is assumed, as card_facts does when nothing was read. With a game folder, the
     game file check's line at the end, with the first files that differ (file_check_info_lines; all of them are in Copy
-    my info and the play log), then the last full check's (Tools > Check game files: full_check_info_lines)."""
+    my info and the play log), then the last full check's (Tools > Check game files: full_check_info_lines). `crash`:
+    crash_inputs' (events, crashes.log) when the caller has read them already."""
     info = _bug_report_module()
     menu = read_menu_settings(repo) if windows else {}
     values = launch_values(settings, menu, windows)
@@ -4472,13 +4474,46 @@ def bug_report_text(settings: dict, repo: str = REPO, logs: str | None = None, w
         values["console"], switch_args(for_card(settings, card or {})), variables, head, tail,
         nvidia=(card or {}).get("nvidia", True), branch=head_branch(repo, git),
         beta=beta_built_line(repo) if (CHANNEL if channel is None else channel) == "beta" else None,
-        launch=info.launch_result(info.newest_logs(folder)[1]))
+        launch=info.launch_result(info.newest_logs(folder)[1]), **crash_fields(info, path, crash, settings, windows))
     full = full_check_info_lines(folder, FILE_CHECK_SHOWN)
     if not game_exe_present(settings.get("game_dir", "")):
         return text + "".join(line + "\n" for line in full)
     check = check_game_files(settings, repo)
     files = [check["note"] + (":" if check["problems"] else ""), *file_check_list(check["problems"]), *full]
     return text + "".join(line + "\n" for line in files if line)
+
+
+def crash_inputs(settings: dict, windows: bool = WINDOWS) -> tuple[list, str | None]:
+    """What a crash left outside the play log: Windows' Application Error events (bug_report_info.
+    parse_app_error_events; Windows only, [] elsewhere) and the newest crashes.log of the runtime's data folders
+    (<data>/<title id>/crashes.log, d3d12/apps/leonida/src/run.rs), None without one."""
+    info = _bug_report_module()
+    events = info.parse_app_error_events(info.read_app_error_events()) if windows else []
+    folders = [runtime_dir(settings, "LEONIDA_DATA_DIR", windows)]
+    if windows:
+        folders.append(os.path.join(channel_data_root(settings), "data"))
+    return events, info.newest_crashes_log(dict.fromkeys(folders))
+
+
+def crash_fields(info, play_log: str | None, crash: tuple | None, settings: dict, windows: bool) -> dict:
+    """build_report's `crash` and `crash_log` arguments: the runtime's newest crash Windows logged since the play log
+    started (or within a day), and the lines of crashes.log. `crash` is crash_inputs' result, read here when None."""
+    events, crashes = crash if crash is not None else crash_inputs(settings, windows)
+    event = info.recent_crash(events, info.log_started(play_log))
+    return {"crash": info.crash_line(event) if event else None, "crash_log": info.count_lines(crashes)}
+
+
+def save_bug_pack(settings: dict, card: dict | None = None, folder: str | None = None, logs: str | None = None,
+                  windows: bool = WINDOWS, crash: tuple | None = None, now: float | None = None) -> str:
+    """What "Save logs for a bug report" does: one zip in Downloads (else the Desktop) with only the copied info
+    (info.txt), the newest play log, crashes.log when there is one and Windows' Application Error events of the
+    runtime. Its path. Reads logs and the event log: not on the window's thread."""
+    info = _bug_report_module()
+    crash = crash if crash is not None else crash_inputs(settings, windows)
+    text = bug_report_text(settings, logs=logs, windows=windows, card=card, crash=crash)
+    play_log = info.newest_play_log(logs if logs is not None else logs_dir())
+    events = info.event_text(info.runtime_crashes(crash[0])[:5])
+    return info.write_bug_pack(folder or info.bug_pack_folder(), text, play_log, crash[1], events, now)
 
 
 def enable_dpi_awareness(windows: bool = WINDOWS) -> None:
@@ -7249,6 +7284,8 @@ def run_gui() -> int:
             ttk.Button(buttons, text=t("Copy my info"), command=self.copy_info).pack(side="left", padx=(px(8), 0))
             ttk.Button(buttons, text=t("Copy info for a bug report"), command=self.copy_report).pack(
                 side="left", padx=(px(8), 0))
+            ttk.Button(buttons, text=t("Save logs for a bug report"), command=self.save_logs).pack(
+                side="left", padx=(px(8), 0))
             box = tk.Frame(out, bg=PANEL)
             box.grid(row=out.next_row, column=0, columnspan=2, sticky="nsew", padx=px(16), pady=(px(8), px(16)))
             out.rowconfigure(out.next_row, weight=1)
@@ -8250,6 +8287,9 @@ def run_gui() -> int:
                 if kind == "report":
                     self.show_report(value)
                     continue
+                if kind == "bugpack":
+                    self.show_bug_pack(*value)
+                    continue
                 if kind == "deps":
                     self.show_deps(value)
                     continue
@@ -8886,6 +8926,34 @@ def run_gui() -> int:
                 self.lines.put(("report", None, text))
             self.set_status_note(t("Reading the newest log ..."))
             threading.Thread(target=work, daemon=True).start()
+
+        def save_logs(self):
+            self.collect_settings()
+            settings = dict(self.settings)
+            card = self.card_now()
+
+            def work():
+                try:
+                    self.lines.put(("bugpack", None, (save_bug_pack(settings, card=card), None)))
+                except Exception as exc:   # a full disk or an unreadable log must not take the launcher down
+                    self.lines.put(("bugpack", None, (None, exc)))
+            self.set_status_note(t("Saving the logs ..."))
+            threading.Thread(target=work, daemon=True).start()
+
+        def show_bug_pack(self, path, error):
+            if error is not None:
+                self.status_var.set(t(self.state))
+                messagebox.showerror(t("Save logs for a bug report"),
+                                     t("Could not save the logs: {error}", error=error))
+                return
+            self.status_var.set(t("Saved: {path}", path=path))
+            if WINDOWS:
+                try:
+                    subprocess.Popen(["explorer", "/select,", path])
+                except OSError:
+                    pass
+            messagebox.showinfo(t("Save logs for a bug report"), t("Saved: {path}", path=path) + "\n\n" + t(
+                "The logs may name folders of your PC: send this zip privately (a DM), not in a public channel."))
 
         def show_report(self, text):
             self.root.clipboard_clear()
@@ -10946,6 +11014,9 @@ def run_gui() -> int:
                      (t("Copy info for a bug report"),
                       t("Version, card, settings and the last errors of the newest log, to paste in a report"),
                       self.copy_report),
+                     (t("Save logs for a bug report"),
+                      t("The newest play log, crashes.log and Windows' crash record in one zip, in Downloads"),
+                      self.save_logs),
                      (t("Clear shader cache"), t("Deletes the shaders and pipelines made so far; your saves stay"),
                       self.clear_cache),
                      (t("Check game files (full, a few minutes)"),
