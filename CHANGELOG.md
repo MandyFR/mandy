@@ -8,6 +8,9 @@ on the day they were made.
 ## December 8, 2026
 
 ### Performance
+- Beta: the D3D12 layer no longer takes command allocators anew every 30 seconds. On an RTX 4070 Laptop and an RTX
+  3090 this gave about 1 to 1.5 frames per second more and fewer frames over 100 ms. Set `LEONIDA_ALLOCATOR_TRIM=1`
+  to turn it back on.
 - Beta: the D3D12 layer keeps what Windows already told it about the game's unused memory and asks again only once
   every 8 frames, instead of asking on every frame. The thread that sends work to the card gains 2.6 to 4.7 ms per
   frame on the cards tested (RTX 3090, 4070 Laptop, 5090). Set `LEONIDA_HOLES_KEPT=0` to turn it off.
