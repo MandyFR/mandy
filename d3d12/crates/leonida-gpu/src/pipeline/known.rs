@@ -1053,6 +1053,9 @@ mod tests {
         assert!(!interrupted("exit code: 0xc000013a0"));
         assert!(!interrupted("exit code: 0xc000013"));
         assert!(!interrupted("ended the compiler in a run: exit code: 0xc000013a"));
+        // Only std's own words before the code: another reason that ends with the same value is no interrupt.
+        assert!(!interrupted("hung for: 0xc000013a"));
+        assert!(!interrupted(": 0xc000013a"));
         assert!(!interrupted(""));
     }
 
