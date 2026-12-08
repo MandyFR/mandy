@@ -368,6 +368,15 @@ fn open() -> std::sync::MutexGuard<'static, BTreeMap<usize, Open>> {
     OPEN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether the title has a write lock open at `at` in the write-combined
+/// heap (`crate::writers` names the byte at a fault). Only the diagnostics
+/// writers report asks.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn lock_open_at(at: usize) -> bool {
+    let open = open();
+    open.range(..=at).next_back().is_some_and(|(_, o)| at < o.end)
+}
+
 /// The title's creation returned true for `resource`, having allocated its memory: the object of
 /// `crate::event_bufobj`'s class, if the rule holds, goes into the registry, and objects still registered over its memory
 /// whose release was not seen are let go.

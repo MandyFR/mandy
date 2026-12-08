@@ -459,19 +459,24 @@ pub(crate) fn behind(queue: &ID3D12CommandQueue, value: u64) {
     if let Err(e) = unsafe { queue.Wait(&q.fence, value) } {
         crate::host::fail(format_args!("the host's queue could not be told to wait for the copy queue ({e})"));
     }
+    // For the card-time report: the graphics queue's next submission stands behind the copy queue.
+    crate::cardzones::behind(crate::queues::GRAPHICS, crate::cardzones::WAIT_COPY);
     count(NOT_REACHED, 1);
 }
 
 /// The frame line of the copy queue: at most one a second, at the info level, when the heap's copies went to it
-/// ([`wanted`]): per frame, the copies queued by the title's announcements, those sent (after the covered ones
-/// are left out and neighbours joined) and their megabytes, the lists and `ExecuteCommandLists` calls, the
-/// fence signals; the submissions put behind the copies and of them those it had not reached when the wait was
-/// put (the lists' queue then waits on the card); and how long the fence took, from its signal to being seen
-/// reached at the next submission, on average and the longest. (The render's wait itself is not told apart on the
-/// PC: the time from the signal is what the copy queue took to run what it was sent.)
+/// ([`wanted`]): per frame, the copies queued by the title's announcements (in diagnostics builds, the fed graphics
+/// heap's part, `heap_words`), those sent
+/// (after the covered ones are left out and neighbours joined) and their megabytes, the lists and
+/// `ExecuteCommandLists` calls, the fence signals; the submissions put behind the copies and of them those it had not
+/// reached when the wait was put (the lists' queue then waits on the card); and how long the fence took, from its
+/// signal to being seen reached at the next submission, on average and the longest. (The render's wait itself is not
+/// told apart on the PC: the time from the signal is what the copy queue took to run what it was sent.)
 pub(crate) fn line(frames: f64) {
     let c: [u64; 12] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     let k: [u64; 2 * COPY_CLASSES] = std::array::from_fn(|i| CLASS_COUNTS[i].swap(0, Ordering::Relaxed));
+    #[cfg(feature = "diagnostics")]
+    let taken = crate::heapfeed::taken_since();
     if c.iter().all(|&v| v == 0) || !crate::event_memory::on() {
         return;
     }
@@ -488,8 +493,12 @@ pub(crate) fn line(frames: f64) {
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let class = |at: usize| (n(k[2 * at]), mb(k[2 * at + 1]));
     let [h, o, t, w] = [0, 1, 2, 3].map(class);
+    #[cfg(feature = "diagnostics")]
+    let heap = heap_words(taken, h.0, frames);
+    #[cfg(not(feature = "diagnostics"))]
+    let heap = "";
     tracing::info!(
-        "the fed graphics heap's copy queue per frame: copies queued {:.0}, sent {:.0} ({:.2} MB; {:.0} covered by later \
+        "the fed graphics heap's copy queue per frame: copies queued {:.0}{heap}, sent {:.0} ({:.2} MB; {:.0} covered by later \
          copies left out; sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} ({:.2}), of taken \
          buffers {:.1} ({:.2}), of pieces {:.1} ({:.2})), {:.1} lists, {:.1} sends, {:.1} fence signals; submissions put \
          behind it {:.1}, of them {:.1} with the copies not run yet; fence signal to seen done {:.2} ms on average, \
@@ -517,6 +526,20 @@ pub(crate) fn line(frames: f64) {
     );
 }
 
+
+/// Diagnostics builds: the fed graphics heap's part of the frame line ([`line`]), per frame: the pieces its feed queued
+/// (one a range of an announcement cut around the card's own ranges, the first fill's included), the copies they made
+/// once the feed joined adjacent ones (`crate::heapfeed::Feed::push_queued`), and the copies recorded once the copy
+/// queue joined them too ([`joined`]). `taken`: `crate::heapfeed::taken_since`'s (copies, pieces) over `frames`;
+/// `recorded`: per frame already.
+#[cfg(feature = "diagnostics")]
+fn heap_words(taken: [u64; 2], recorded: f64, frames: f64) -> String {
+    let [copies, pieces] = taken.map(|v| v as f64 / frames);
+    format!(
+        " (of the fed graphics heap: {pieces:.0} pieces queued, {copies:.0} copies once adjacent ones were joined, \
+         {recorded:.0} recorded)"
+    )
+}
 
 /// The tile mappings of the pieces' buffers (`crate::sparse`), for the copy queue: the copies into a piece run with its
 /// chunks mapped, and the mappings are made on the host's queue, which nothing orders against the copy queue. A fence
@@ -629,6 +652,33 @@ pub(crate) mod tests {
     /// The `ExecuteCommandLists` calls and lists of the copy queue since its last line ([`COUNTS`]).
     pub(crate) fn sends_and_lists() -> (u64, u64) {
         (COUNTS[SENDS].load(Ordering::Relaxed), COUNTS[LISTS].load(Ordering::Relaxed))
+    }
+
+    /// The copies handed to [`send`] since the last line, before the covered ones are left out and neighbours joined.
+    pub(crate) fn copies_queued() -> u64 {
+        COUNTS[QUEUED].load(Ordering::Relaxed)
+    }
+
+    /// The copies [`send`] left out since the last line, all of their bytes written by later copies of their send.
+    pub(crate) fn left_out() -> u64 {
+        COUNTS[LEFT_OUT].load(Ordering::Relaxed)
+    }
+
+    /// The runs [`send`] makes of `copies` (a barrier, or a list of its own, between two).
+    pub(crate) fn runs_of(copies: &[CopyRef<'_>]) -> usize {
+        runs(&copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)).collect::<Vec<_>>()).len()
+    }
+
+    /// The fed heap's part of the frame line says, per frame and in this order, the pieces queued (before the feed's
+    /// join), the copies once joined, and those recorded (after the copy queue's join too): 6 copies holding 10 pieces
+    /// over 2 frames, 2 recorded a frame.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_lines_heap_part_says_the_pieces_queued_then_the_copies_joined_then_those_recorded() {
+        assert_eq!(
+            heap_words([6, 10], 2.0, 2.0),
+            " (of the fed graphics heap: 5 pieces queued, 3 copies once adjacent ones were joined, 2 recorded)"
+        );
     }
 
     /// The copies and bytes sent by class since the last line ([`CLASS_COUNTS`]).

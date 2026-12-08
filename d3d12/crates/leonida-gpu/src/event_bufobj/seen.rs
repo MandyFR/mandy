@@ -56,8 +56,8 @@ struct Creation {
     flags: Option<(u16, u16, bool)>,
 }
 
-/// A creation seen in the two heaps, as the finders (`crate::writers`'
-/// fault tables, not ported yet) name it.
+/// A creation seen in the two heaps, as the fault tables of
+/// `crate::writers` name it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct Desc {
     pub(crate) start: usize,
@@ -70,7 +70,7 @@ pub(crate) struct Desc {
 }
 
 /// What names a group of creations: everything but the start and size.
-#[allow(dead_code)] // Read by the write-fault tables of `crate::writers`, not ported yet.
+#[allow(dead_code)] // Read by the write-fault tables of `crate::writers`.
 pub(crate) type Kind = (bool, Verdict, Option<(u16, u16, bool)>, [u64; DEPTH]);
 
 impl Desc {
@@ -78,7 +78,7 @@ impl Desc {
         Desc { start, len: c.len, borrowed: c.borrowed, verdict: c.verdict, flags: c.flags, chain: c.chain }
     }
 
-    #[allow(dead_code)] // Read by the write-fault tables of `crate::writers`, not ported yet.
+    #[allow(dead_code)] // Read by the write-fault tables of `crate::writers`.
     pub(crate) fn kind(&self) -> Kind {
         (self.borrowed, self.verdict, self.flags, self.chain)
     }
@@ -86,7 +86,7 @@ impl Desc {
     /// Its bind, mem_flags with the GPU's kind and the readback mark (bit 2
     /// of the GPU's kind, `(mem_flags >> 3) & 3`), a ring member, what
     /// became of it, its creator.
-    #[allow(dead_code)] // Read by the write-fault tables of `crate::writers`, not ported yet.
+    #[allow(dead_code)] // Read by the write-fault tables of `crate::writers`.
     pub(crate) fn kind_words(kind: &Kind) -> String {
         let (borrowed, verdict, flags, chain) = kind;
         let flags = match flags {
@@ -103,7 +103,7 @@ impl Desc {
     }
 
     /// As [`Desc::kind_words`], with its start and size first.
-    #[allow(dead_code)] // Read by the write-fault tables of `crate::writers`, not ported yet.
+    #[allow(dead_code)] // Read by the write-fault tables of `crate::writers`.
     pub(crate) fn words(&self) -> String {
         format!("{} B at {:#x}, {}", self.len, self.start, Desc::kind_words(&self.kind()))
     }
@@ -144,7 +144,7 @@ pub(crate) fn seen(start: usize, len: usize, borrowed: bool, verdict: Verdict, o
 const BACK: usize = 64;
 
 /// The innermost creation holding `address` (the smallest), if any.
-#[allow(dead_code)] // Read by the write-fault tables of `crate::writers`, not ported yet.
+#[allow(dead_code)] // Read by the write-fault tables of `crate::writers`.
 pub(crate) fn holding(address: usize) -> Option<Desc> {
     let map = creations();
     innermost(&map, address)
@@ -161,7 +161,7 @@ fn innermost(map: &BTreeMap<(usize, u64), Creation>, address: usize) -> Option<D
 
 /// The creations sharing a byte with `[from, to)`, by start (at most
 /// `most`; the count of all of them).
-#[allow(dead_code)] // Read by the write-fault tables of `crate::writers`, not ported yet.
+#[allow(dead_code)] // Read by the write-fault tables of `crate::writers`.
 pub(crate) fn meeting(from: usize, to: usize, most: usize) -> (Vec<Desc>, usize) {
     let map = creations();
     let mut v: Vec<Desc> = Vec::new();
@@ -189,7 +189,7 @@ pub(crate) fn meeting(from: usize, to: usize, most: usize) -> (Vec<Desc>, usize)
 /// Bytes of `[from, to)` by the innermost creation holding each (`None`:
 /// in none), in address order. Only the 64 creations meeting it that
 /// start highest are looked at: bytes of any others count as in none.
-#[allow(dead_code)] // Read by the write-fault tables of `crate::writers`, not ported yet.
+#[allow(dead_code)] // Read by the write-fault tables of `crate::writers`.
 pub(crate) fn pieces(from: usize, to: usize) -> Vec<(usize, usize, Option<Desc>)> {
     let (meet, _) = meeting(from, to, 64);
     if meet.is_empty() {

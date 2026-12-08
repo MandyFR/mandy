@@ -1181,9 +1181,12 @@ fn windows() -> bool {
 }
 
 /// Whether indirect executions whose arguments or count lie in title memory
-/// the card reads in place (renderer port 1, `LEONIDA_PORT_CONSTANTS=1`) are
-/// clamped alone, right before they run (`LEONIDA_PORT_CONSTANTS_ORDER`; `=0`:
-/// in batches and windows as any other; it matters only with port 1 on).
+/// the card reads in place (renderer port 1, `LEONIDA_PORT_CONSTANTS=1`, or
+/// `crate::inplace`) are clamped alone, right before they run
+/// (`LEONIDA_PORT_CONSTANTS_ORDER`; `=0`: in batches and windows as any other;
+/// it matters only with one of those on, or with [`card_side_alone`]).
+/// Event memory's card-side copies have the placed form but are no such
+/// memory: their records are batched ([`clamped_alone`]).
 ///
 /// A batch or a window clamps records ahead, in the pass recorded where it
 /// was opened, before the commands between it and the execution that reads
@@ -1197,6 +1200,78 @@ fn windows() -> bool {
 /// Ported from Belobug/VIctory-Belobug-AMD 631400f (Renderer port 1 ordering).
 fn in_place_order() -> bool {
     crate::toggled!("LEONIDA_PORT_CONSTANTS_ORDER")
+}
+
+/// Whether the indirect records of a card-side copy in place are clamped alone, as those of title memory in place are
+/// (`LEONIDA_CLAMP_CARD_SIDE_ALONE=1`; off by default; `LEONIDA_AB` can name it): the rule from before the two were
+/// told apart, for measuring one against the other ([`clamped_alone`]).
+///
+/// Event memory gives the fed graphics heap and the buffer objects card-side copies of the placed form
+/// (`crate::heapfeed`, `crate::objfeed`; `crate::heap_feed` and `crate::heap_twin` do too), so they are in place
+/// (`crate::shadow::Shadow::in_place`) but not title memory the card reads where the title has it. Taken for such
+/// memory ([`in_place_order`]), every execution whose record lay there was clamped alone: a pass of its own, two full
+/// waits and a scratch transition between two draws. RTX 3090, event memory on: 1,000 to 2,300 clamp passes a frame
+/// against 134 to 145 with it off, and 32.9 ms a frame of card time for the indirect commands against 14.3 for the
+/// same commands.
+///
+/// Off, their records go to the batches ([`batches`]) as a host copy's do, with settings 1 and 4; 2 and 3 keep them
+/// alone all the same ([`card_side_kept_alone`]). Their bytes from the CPU go up on the copy queue before the
+/// submission that reads them, which waits for those copies (`crate::copy_queue::behind`), and the feeds assume the
+/// title does not rewrite bytes a list it submitted still reads; what shaders write into them is declared to the list
+/// before the copy's in-place return (`crate::shadow::Shadow::gpu_writes`), so a record a shader was bound to write
+/// since a batch's pass ends that batch by address, as in a host copy. Of the title's copies into them, those the list
+/// makes on the card (`crate::host::HostList::copy_on_card`, event memory's copies between card sides) end the batch
+/// in every setting ([`State::copied`]); the others are not placed in the list (`crate::host::HostList::place_copy`
+/// refuses a destination in place) but done on the CPU at submission (`crate::host::HostList::defer_copy`), before the
+/// copies that go up ahead of the list's submission, so the batch's pass and the execution both read what they wrote,
+/// and they end no batch.
+fn card_side_alone() -> bool {
+    crate::asked!("LEONIDA_CLAMP_CARD_SIDE_ALONE")
+}
+
+/// Whether an indirect execution whose arguments lie in the copy `args`, and its count (if it has one) in `count`, is
+/// clamped alone, right before it runs, with `order` [`in_place_order`]: where either is title memory the card reads
+/// in place (`crate::shadow::Shadow::title_in_place`). A card-side copy in place is batched as a host copy is, unless
+/// `card_side` ([`card_side_alone`]) brings back the rule that took it for title memory.
+fn clamped_alone(args: &crate::shadow::Shadow, count: Option<&crate::shadow::Shadow>, order: bool, card_side: bool) -> bool {
+    let ordered = |s: &crate::shadow::Shadow| s.title_in_place() || (card_side && s.in_place());
+    order && (ordered(args) || count.is_some_and(ordered))
+}
+
+/// [`clamped_alone`] by the process's switches, as `State::execute_indirect` asks it for an execution whose arguments
+/// lie in `args` and its count (if it has one) in `count`: [`in_place_order`], and card-side copies clamped alone by
+/// [`card_side_alone`] or by the batch setting as it is now ([`batches`], which `LEONIDA_AB` can change while the title
+/// runs; [`card_side_kept_alone`]).
+fn alone_now(args: &crate::shadow::Shadow, count: Option<&crate::shadow::Shadow>) -> bool {
+    clamped_alone(args, count, in_place_order(), card_side_alone() || card_side_kept_alone(batches()))
+}
+
+/// For the census (`crate::indirect::census`, `LEONIDA_INDIRECT_CENSUS=1`): why [`alone_now`] clamps alone an execution
+/// whose arguments lie in `args` and its count (if it has one) in `count`. `in_place` where either is title memory in
+/// place, `card_side` where they are card-side copies only (kept alone by [`card_side_alone`] or by the batch setting,
+/// [`card_side_kept_alone`]), so that the line says which of the two an A/B of those measured.
+fn alone_reason(args: &crate::shadow::Shadow, count: Option<&crate::shadow::Shadow>) -> crate::indirect::census::Why {
+    if args.title_in_place() || count.is_some_and(crate::shadow::Shadow::title_in_place) {
+        crate::indirect::census::Why::InPlace
+    } else {
+        crate::indirect::census::Why::CardSide
+    }
+}
+
+/// Whether the batch setting `mode` ([`batches`]) keeps the records of card-side copies in place out of its batches,
+/// clamped alone as they were before they were told apart from title memory in place ([`alone_now`]): 2 and 3.
+///
+/// A batch of 2 stays open past a dispatch that stores to buffers until the title waits or draws, and one of 3 past
+/// any shader that stores, for every record no view the list was told of covers (stores by address, or through views
+/// a program picks from the heap, are not told). That is how 2 clamped the title's culling passes' arguments before
+/// they were written (the sea's surface missing for a frame: `d3d12/scripts/play-nvidia.ps1`,
+/// `d3d12/docs/findings.md`); the clamp-alone rule kept card-side records out of it, and host copies are in it with 2
+/// and 3 as they were (2 is `d3d12/scripts/play.ps1`'s setting and the first the F1 menu offers). 1 (unset) ends a
+/// batch at every shader that can store to buffers, and 4 (`d3d12/scripts/play-nvidia.ps1`'s) at one whose stores are
+/// not all declared and for a record a shader was bound to write since the batch's pass: card-side records are batched
+/// with those.
+fn card_side_kept_alone(mode: u8) -> bool {
+    matches!(mode, 2 | 3)
 }
 
 /// Whether indirect executions of one record are clamped in batches
@@ -2360,10 +2435,16 @@ pub(crate) fn lists_line(frames: f64) {
     lists::line(frames);
 }
 
-/// The line of what the binds of lists failed on, among the frame lines (every build, the event memory on; said only
-/// when something failed).
+/// The line of what the binds of lists failed on, with the frame meter's lines of each second (every build, whatever
+/// says the late lines; said only when something failed).
 pub(crate) fn lists_fails_line(frames: f64) {
     lists::fails_line(frames);
+}
+
+/// For a test: a draw the binds of lists dropped, counted for [`lists_fails_line`].
+#[cfg(test)]
+pub(crate) fn lists_dropped_for_test() {
+    lists::failed(lists::Fail::Dropped);
 }
 
 /// The selected backend owns the observed slots for a descriptor heap.
@@ -3593,6 +3674,7 @@ impl State {
     /// descriptors as they are now, not as they were when the title set
     /// the targets (a descriptor rewritten in between names another view).
     pub(crate) fn replay(&mut self, list: &HostList) {
+        crate::cardzones::own(list, crate::cardzones::START);
         // Another host list, or one a pass of ours wrote in (an upscale).
         self.part += 1;
         self.waited = false;
@@ -3906,6 +3988,13 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        if crate::cardzones::enabled() {
+            if compute || crate::cardzones::draws_by_pipeline() {
+                crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
+            } else {
+                crate::cardzones::mark(list, self.targets_key(), || self.targets_name());
+            }
+        }
         if !bind_stats_on() {
             return self.bind_all(list, p, compute);
         }
@@ -3917,6 +4006,17 @@ impl State {
             self.flush_bind_stats();
         }
         bound
+    }
+
+    /// A key for the render targets and depth bound now, for `crate::cardzones`.
+    fn targets_key(&self) -> u64 {
+        self.targets.iter().fold(0xcbf2_9ce4_8422_2325, |key, &t| (key ^ t as u64).wrapping_mul(0x100_0000_01b3))
+            ^ self.depth as u64
+    }
+
+    /// What the targets bound now are, for `crate::cardzones`.
+    fn targets_name(&self) -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Owned(format!("targets: {} colour, depth {}", self.targets.len(), self.depth))
     }
 
     /// [`State::bind`], not counted.
@@ -8246,9 +8346,10 @@ impl State {
         }
         // Renderer port 1: arguments (or their count) in the title's memory
         // read in place ([`in_place_order`]): clamped alone, right before their
-        // execution, never ahead in a batch or window.
+        // execution, never ahead in a batch or window. Not event memory's
+        // card-side copies ([`alone_now`]).
         // Ported from Belobug/VIctory-Belobug-AMD 631400f.
-        let alone = (args.in_place() || counter.as_ref().is_some_and(|(s, _)| s.in_place())) && in_place_order();
+        let alone = alone_now(&args, counter.as_ref().map(|(s, _)| &**s));
         if alone {
             self.batch = None;
             self.window = None;
@@ -8361,6 +8462,7 @@ impl State {
                 // (A clamp of no record records barriers but no dispatch: not a pass counted.)
                 if records > 0 {
                     crate::indirect::census::single(kind, count.is_some(), || {
+                        let alone = alone.then(|| alone_reason(&args, counter.as_ref().map(|(s, _)| &**s)));
                         crate::indirect::census::why(alone, batches(), max, count.is_some())
                             .or(refused)
                             .expect("a single pass has a reason: a condition, or the batch that refused it")
@@ -8690,6 +8792,300 @@ mod batch_tests {
         assert_eq!(spans.runs(), [(50, 400)]);
         spans.add(0, 1000);
         assert_eq!(spans.runs(), [(0, 1000)]);
+    }
+}
+
+#[cfg(test)]
+mod card_side_tests {
+    use super::{
+        Batch, State, alone_now, alone_reason, batch_spans, batch_stale, batches, card_side_alone, clamped_alone,
+        in_place_order,
+    };
+    use crate::indirect::census::Why;
+    use crate::inplace::tests::{warp, warp_placed};
+    use crate::shadow::Shadow;
+    use std::sync::Arc;
+    use windows::Win32::Graphics::Direct3D12::ID3D12Device;
+
+    const START: u64 = 0x7300_0000_0000;
+    const LEN: u64 = 1 << 16;
+
+    /// The rule before card-side copies were told apart: anything in place, arguments or count, with the order on.
+    fn before(args: &Shadow, count: Option<&Shadow>, order: bool) -> bool {
+        (args.in_place() || count.is_some_and(Shadow::in_place)) && order
+    }
+
+    /// An indirect execution is clamped alone, right before it runs, only where the card reads title memory in place
+    /// (renderer port 1, `crate::inplace`), arguments or count. Event memory's card-side copies (the fed heap, buffer
+    /// objects) are batched as host copies are, unless `LEONIDA_CLAMP_CARD_SIDE_ALONE` brings back the rule that took
+    /// them for title memory; with memory off (host copies) nothing changes, whatever the switches.
+    #[test]
+    fn only_title_memory_in_place_is_clamped_alone() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = warp() else { return };
+        let fed = Shadow::fed_for_test(warp_placed(&device, true), START, LEN);
+        let object = Shadow::placed_for_test(warp_placed(&device, true), START, LEN);
+        let title = Shadow::placed_for_test(warp_placed(&device, false), START, LEN);
+        let mut bytes = vec![0u8; 256];
+        let copy = Shadow::unbacked(START, bytes.as_mut_ptr(), 256, false);
+        // Memory off: host copies are never clamped alone, with either switch either way.
+        for (order, card_side) in [(true, false), (true, true), (false, false), (false, true)] {
+            assert!(!clamped_alone(&copy, None, order, card_side));
+            assert!(!clamped_alone(&copy, Some(&*copy), order, card_side));
+        }
+        // Card-side copies: batched by default.
+        assert!(!clamped_alone(&fed, None, true, false), "the fed heap's records");
+        assert!(!clamped_alone(&object, None, true, false), "a buffer object's records");
+        assert!(!clamped_alone(&copy, Some(&*fed), true, false), "a count in the fed heap");
+        // Title memory in place: still alone, by its arguments or by its count.
+        assert!(clamped_alone(&title, None, true, false));
+        assert!(clamped_alone(&copy, Some(&*title), true, false));
+        assert!(clamped_alone(&fed, Some(&*title), true, false));
+        // `LEONIDA_PORT_CONSTANTS_ORDER=0`: nothing alone.
+        assert!(!clamped_alone(&title, Some(&*title), false, false));
+        // The switch on: exactly the rule before, for every pair.
+        let all = [&copy, &fed, &object, &title];
+        for args in all {
+            for count in [None, Some(&copy), Some(&fed), Some(&object), Some(&title)] {
+                for order in [true, false] {
+                    assert_eq!(clamped_alone(args, count.map(|c| &**c), order, true), before(args, count.map(|c| &**c), order));
+                }
+            }
+        }
+    }
+
+    /// Unset, the switches give the fix: card-side copies batched, title memory in place still ordered.
+    #[test]
+    fn by_default_card_side_records_are_batched_and_title_ones_ordered() {
+        assert!(!card_side_alone(), "LEONIDA_CLAMP_CARD_SIDE_ALONE is off by default");
+        assert!(in_place_order(), "LEONIDA_PORT_CONSTANTS_ORDER is on by default");
+    }
+
+    /// What `State::execute_indirect` asks ([`alone_now`]), with the process's switches unset: a record in a card-side
+    /// copy (the fed heap, a buffer object) goes to the batches, one in title memory in place is clamped alone, and so
+    /// is a card-side record whose count lies in title memory in place; a count in a card-side copy changes nothing.
+    #[test]
+    fn as_an_execution_asks_card_side_records_are_batched_and_title_ones_alone() {
+        assert!(in_place_order() && !card_side_alone(), "the switches unset");
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = warp() else { return };
+        let fed = Shadow::fed_for_test(warp_placed(&device, true), START, LEN);
+        let object = Shadow::placed_for_test(warp_placed(&device, true), START, LEN);
+        let title = Shadow::placed_for_test(warp_placed(&device, false), START, LEN);
+        assert!(!alone_now(&fed, None), "a record in the fed heap is batched");
+        assert!(!alone_now(&object, None), "a record in a buffer object is batched");
+        assert!(alone_now(&title, None), "a record in title memory in place is clamped alone");
+        assert!(alone_now(&fed, Some(&*title)), "a card-side record counted in title memory in place");
+        assert!(!alone_now(&fed, Some(&*object)), "a card-side record counted in a card-side copy");
+    }
+
+    /// For `LEONIDA_INDIRECT_CENSUS` an execution clamped alone counts under `in_place` when its arguments or its count
+    /// lie in title memory in place, and under `card_side` when they lie in card-side copies only (kept alone by
+    /// `LEONIDA_CLAMP_CARD_SIDE_ALONE` or by batch setting 2 or 3), so that an A/B of the switch says what it measured.
+    #[test]
+    fn a_card_side_record_clamped_alone_is_counted_apart() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = warp() else { return };
+        let [fed, object, title, _] = places(&device);
+        assert_eq!(alone_reason(&fed, None), Why::CardSide, "the fed heap");
+        assert_eq!(alone_reason(&object, None), Why::CardSide, "a buffer object");
+        assert_eq!(alone_reason(&fed, Some(&*object)), Why::CardSide, "counted in a card-side copy");
+        assert_eq!(alone_reason(&title, None), Why::InPlace, "title memory in place");
+        assert_eq!(alone_reason(&fed, Some(&*title)), Why::InPlace, "counted in title memory in place");
+        assert_eq!(alone_reason(&title, Some(&*fed)), Why::InPlace, "title memory in place, counted in the fed heap");
+    }
+
+    /// Whether this is the child process that runs test `name` alone, with `env` set; in the parent, runs it there
+    /// (and panics unless it passed). Batch settings and switches are read once a process.
+    fn in_child(name: &str, env: &[(&str, &str)]) -> bool {
+        if crate::shadow::alone::is_child(name) {
+            return true;
+        }
+        crate::shadow::alone::run(name, env);
+        false
+    }
+
+    /// A record's four places: the fed heap, a buffer object (both card-side copies in place), title memory in place,
+    /// and a host copy.
+    fn places(device: &ID3D12Device) -> [Arc<Shadow>; 4] {
+        let bytes = Box::leak(vec![0u8; 256].into_boxed_slice());
+        [
+            Shadow::fed_for_test(warp_placed(device, true), START, LEN),
+            Shadow::placed_for_test(warp_placed(device, true), START, LEN),
+            Shadow::placed_for_test(warp_placed(device, false), START, LEN),
+            Shadow::unbacked(START, bytes.as_mut_ptr(), 256, false),
+        ]
+    }
+
+    /// [`alone_now`] for a record without a count in each of [`places`], by the process's switches.
+    fn alone_in(places: &[Arc<Shadow>; 4]) -> [bool; 4] {
+        places.each_ref().map(|s| alone_now(s, None))
+    }
+
+    /// Fed heap, buffer object, title memory in place, host copy: with card-side copies batched ...
+    const BATCHED: [bool; 4] = [false, false, true, false];
+    /// ... and with them clamped alone.
+    const ALONE: [bool; 4] = [true, true, true, false];
+
+    /// A batch of setting 2 or 3 stays open past a dispatch that stores to buffers, marked: 2 until the title waits or
+    /// draws, 3 for any record no view the list was told of covers. So card-side records are clamped alone there, as
+    /// they were before they were told apart from title memory in place ([`alone_now`]).
+    fn a_storing_shader_leaves_the_batch_open() {
+        let mut s = State::default();
+        s.batch = Some(Batch { clamp: None, wrote: false });
+        s.buffers_written();
+        assert!(s.batch.as_ref().is_some_and(|b| b.wrote), "the batch stays open, marked");
+    }
+
+    /// `LEONIDA_INDIRECT_BATCH=2` (`d3d12/scripts/play.ps1`'s): card-side records are clamped alone.
+    #[test]
+    fn with_batch_setting_2_card_side_records_are_clamped_alone() {
+        const NAME: &str = "draw::card_side_tests::with_batch_setting_2_card_side_records_are_clamped_alone";
+        if !in_child(NAME, &[("LEONIDA_INDIRECT_BATCH", "2")]) {
+            return;
+        }
+        assert_eq!(batches(), 2);
+        a_storing_shader_leaves_the_batch_open();
+        let Some(device) = warp() else { return };
+        assert_eq!(alone_in(&places(&device)), ALONE, "fed heap, buffer object, title memory in place, host copy");
+    }
+
+    /// `LEONIDA_INDIRECT_BATCH=3`: card-side records are clamped alone.
+    #[test]
+    fn with_batch_setting_3_card_side_records_are_clamped_alone() {
+        const NAME: &str = "draw::card_side_tests::with_batch_setting_3_card_side_records_are_clamped_alone";
+        if !in_child(NAME, &[("LEONIDA_INDIRECT_BATCH", "3")]) {
+            return;
+        }
+        assert_eq!(batches(), 3);
+        a_storing_shader_leaves_the_batch_open();
+        let Some(device) = warp() else { return };
+        assert_eq!(alone_in(&places(&device)), ALONE, "fed heap, buffer object, title memory in place, host copy");
+    }
+
+    /// `LEONIDA_INDIRECT_BATCH=4` (`d3d12/scripts/play-nvidia.ps1`'s): card-side records are batched.
+    #[test]
+    fn with_batch_setting_4_card_side_records_are_batched() {
+        const NAME: &str = "draw::card_side_tests::with_batch_setting_4_card_side_records_are_batched";
+        if !in_child(NAME, &[("LEONIDA_INDIRECT_BATCH", "4")]) {
+            return;
+        }
+        assert_eq!(batches(), 4);
+        let Some(device) = warp() else { return };
+        assert_eq!(alone_in(&places(&device)), BATCHED, "fed heap, buffer object, title memory in place, host copy");
+    }
+
+    /// `LEONIDA_INDIRECT_BATCH=1` (what unset gives): card-side records are batched.
+    #[test]
+    fn with_batch_setting_1_card_side_records_are_batched() {
+        const NAME: &str = "draw::card_side_tests::with_batch_setting_1_card_side_records_are_batched";
+        if !in_child(NAME, &[("LEONIDA_INDIRECT_BATCH", "1")]) {
+            return;
+        }
+        assert_eq!(batches(), 1);
+        let Some(device) = warp() else { return };
+        assert_eq!(alone_in(&places(&device)), BATCHED, "fed heap, buffer object, title memory in place, host copy");
+    }
+
+    /// `LEONIDA_INDIRECT_BATCH=1`, the runtime's own setting (unset): a card-side record goes to the batch path, and
+    /// what ends a batch there for it is the mark, not an address. A shader that can store to buffers (a dispatch, or
+    /// a draw, whose pipeline stores or is not known) and a title's copy on the card each end the open batch, so the
+    /// next execution opens a pass behind them; a wait with nothing stored since keeps it. A shader write into the fed
+    /// heap is not kept by address with 1 (nothing asks for it).
+    #[test]
+    fn with_the_default_setting_a_storing_shader_or_a_copy_ends_the_batch() {
+        const NAME: &str = "draw::card_side_tests::with_the_default_setting_a_storing_shader_or_a_copy_ends_the_batch";
+        if !in_child(NAME, &[("LEONIDA_INDIRECT_BATCH", "1")]) {
+            return;
+        }
+        assert_eq!(batches(), 1);
+        assert!(!batch_spans(), "no spans kept with 1");
+        let open = || Some(Batch { clamp: None, wrote: false });
+        let mut s = State::default();
+        s.batch = open();
+        s.drew(None);
+        assert!(s.batch.is_none(), "a draw whose pipeline is not known");
+        s.batch = open();
+        s.buffers_written();
+        assert!(s.batch.is_none(), "a dispatch or a draw that can store to buffers");
+        s.batch = open();
+        s.copied();
+        assert!(s.batch.is_none(), "a title's copy on the card");
+        s.batch = open();
+        s.synced();
+        assert!(s.batch.is_some(), "a wait with nothing stored since");
+        let Some(device) = warp() else { return };
+        let places = places(&device);
+        assert_eq!(alone_in(&places), BATCHED, "fed heap, buffer object, title memory in place, host copy");
+        let Some(host) = crate::host::host() else { return };
+        let Ok(list) = host.new_list() else { return };
+        list.batch_opened();
+        places[0].gpu_writes(&list, START, LEN);
+        assert!(!list.shaders_wrote_since(START, 12), "nothing kept by address with 1");
+    }
+
+    /// `LEONIDA_CLAMP_CARD_SIDE_ALONE=1` with the batch setting unset: card-side records are clamped alone.
+    #[test]
+    fn with_the_switch_card_side_records_are_clamped_alone() {
+        const NAME: &str = "draw::card_side_tests::with_the_switch_card_side_records_are_clamped_alone";
+        if !in_child(NAME, &[("LEONIDA_CLAMP_CARD_SIDE_ALONE", "1")]) {
+            return;
+        }
+        assert!(card_side_alone());
+        assert_eq!(batches(), 1);
+        let Some(device) = warp() else { return };
+        assert_eq!(alone_in(&places(&device)), ALONE, "fed heap, buffer object, title memory in place, host copy");
+    }
+
+    /// `LEONIDA_AB=<s>,LEONIDA_INDIRECT_BATCH_2` (diagnostics builds) turns setting 2 on and off while the title runs:
+    /// card-side records are clamped alone in its phases and batched in the others, as the setting is now.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_batch_setting_switched_while_the_title_runs_is_followed() {
+        const NAME: &str = "draw::card_side_tests::a_batch_setting_switched_while_the_title_runs_is_followed";
+        if !in_child(NAME, &[("LEONIDA_AB", "2,LEONIDA_INDIRECT_BATCH_2")]) {
+            return;
+        }
+        let Some(device) = warp() else { return };
+        let places = places(&device);
+        assert_eq!(batches(), 1, "the first phase: the switch off");
+        assert_eq!(alone_in(&places), BATCHED);
+        crate::ab::set_on_for_test(1);
+        assert_eq!(batches(), 2, "the switch on");
+        assert_eq!(alone_in(&places), ALONE);
+        crate::ab::set_on_for_test(0);
+        assert_eq!(alone_in(&places), BATCHED, "off again");
+    }
+
+    /// With `LEONIDA_INDIRECT_BATCH=4` (the launcher's), a shader bound to write the fed heap behind a batch's pass
+    /// declares what it may write to the list before the copy's in-place return, as a host copy's does: an execution
+    /// whose record lies there leaves the batch and is clamped behind that shader, so batching the fed heap's records
+    /// misses no shader write. A root view declares from its address to the heap's end. Alone in a child process: the
+    /// setting is read once.
+    #[test]
+    fn a_shader_write_into_the_fed_heap_ends_the_batch_for_its_records() {
+        const NAME: &str = "draw::card_side_tests::a_shader_write_into_the_fed_heap_ends_the_batch_for_its_records";
+        if !crate::shadow::alone::is_child(NAME) {
+            return crate::shadow::alone::run(NAME, &[("LEONIDA_INDIRECT_BATCH", "4")]);
+        }
+        let Some(device) = warp() else { return };
+        let Some(host) = crate::host::host() else { return };
+        let Ok(list) = host.new_list() else { return };
+        assert!(batch_spans());
+        let fed = Shadow::fed_for_test(warp_placed(&device, true), START, LEN);
+        let no = || -> bool { panic!("not asked with 4") };
+        // A culling pass before the batch's pass: its records are read as the pass left them.
+        fed.gpu_writes(&list, START, 0x100);
+        list.batch_opened();
+        let record = START + 0x2000;
+        assert!(!batch_stale(4, true, no, || list.shaders_wrote_since(record, 12)));
+        assert!(!batch_stale(4, true, no, || list.shaders_wrote_since(START, 12)), "written before the pass");
+        // A root view of the fed heap behind the pass, from below the record.
+        let at = START + 0x1000;
+        fed.gpu_writes(&list, at, fed.left(at));
+        assert!(batch_stale(4, true, no, || list.shaders_wrote_since(record, 12)), "a record a shader may have written since");
+        assert!(batch_stale(4, true, no, || list.shaders_wrote_since(START + LEN - 12, 12)), "to the heap's end");
+        assert!(!batch_stale(4, true, no, || list.shaders_wrote_since(START, 12)), "below the view");
     }
 }
 

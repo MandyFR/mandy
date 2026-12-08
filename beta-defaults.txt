@@ -83,3 +83,16 @@ LEONIDA_REFLEX=0
 # RTX 4070) and a refit reads only a source whose build was submitted (#446).
 LEONIDA_HWRT_READABLE_PROBE=1
 LEONIDA_HW_RT_REFIT_BUILT=1
+# Event memory on by default (2026-12-07, OreoFR): the port of the event memory model (fed heap, buffer objects,
+# streamed memory, texture heaps, card-side copies). RTX 4070 Laptop 8 GB, 720 render, autopilot, 8 min, with
+# card_side: 12.6 -> 17.95 frames/s, frames over 100 ms 520 -> 110, image correct (2 runs each). Without card_side
+# the indirect records are clamped one by one and it is slower: card_side must be in this branch too.
+# LEONIDA_EVENT_MEMORY=0 turns it off.
+LEONIDA_EVENT_MEMORY=1
+# P2's wait for a new heap to be mapped before its first texture is handed out, off by default (2026-12-07, OreoFR):
+# beta2 bbf4a2c3ce on an RTX 4070 Laptop 8 GB (720 render, autopilot, 8 min): 15.8 frames/s, 337 frames over 100 ms
+# and 3-8 ms a frame waiting for new memory to be resident while driving. The wait is ours, not the model's: it kept
+# lists from reading a view of a heap not mapped yet (the device losses of 2026-11-25). After a device loss
+# (0x887A0005) or a wrong picture, LEONIDA_WAIT_RESIDENT=1 puts it back. To be measured 0 against 1 once the port
+# (views included) is complete.
+LEONIDA_WAIT_RESIDENT=0

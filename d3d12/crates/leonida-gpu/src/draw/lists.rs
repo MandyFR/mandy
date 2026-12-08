@@ -1115,7 +1115,7 @@ impl super::State {
     }
 }
 
-/// What a bind of lists failed on, counted in every build for the frame line with the event memory on ([`fails_line`]):
+/// What a bind of lists failed on, counted in every build for a frame line ([`fails_line`]):
 /// draws and dispatches dropped because a stage's lists could not be made, and what was met where they failed (a
 /// dropped draw may meet none of these: its view heap unbound, its lists in no one chunk): a table nothing described,
 /// no free dynamic slot for a single slot (`State::single`; a list's single slots come from the view heap's dynamic
@@ -1153,7 +1153,9 @@ fn fails_text(c: [u64; 4], frames: f64) -> Option<String> {
 }
 
 /// The frame line of [`Fail`]'s counts since the last one, said only when something failed (in every build, at the
-/// info level: a measured run reads it).
+/// info level: a measured run reads it). Said with the frame meter's lines of each second, not with the late lines
+/// (`crate::host`'s `late`), so that a run with `LEONIDA_GPU_TIMING`, `LEONIDA_LATE_WAIT=0` or `LEONIDA_RELAY=0`, or
+/// on an AMD card, says it too.
 pub(super) fn fails_line(frames: f64) {
     let c: [u64; 4] = std::array::from_fn(|i| FAILS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if let Some(text) = fails_text(c, frames) {

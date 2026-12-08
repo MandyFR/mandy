@@ -405,10 +405,10 @@ pub(crate) fn add(n: N, by: u64) {
     });
 }
 
-/// The total of `n` so far (what the threads added to it).
+/// The total of `n` so far: what the threads added to it, and what this thread counted of it and holds yet.
 #[cfg(test)]
 pub(crate) fn total(n: N) -> u64 {
-    TOTAL[n as usize].load(Relaxed)
+    TOTAL[n as usize].load(Relaxed) + LOCAL.with(|l| l.counts[n as usize].get())
 }
 
 /// The counts since the last call with `seen`, per frame.

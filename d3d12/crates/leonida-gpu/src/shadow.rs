@@ -405,6 +405,9 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// Of a copy in place: `buffer` is a card-side copy the layer fills ahead of the submissions
+    /// (`crate::inplace::Placed::card_side`), not the title's memory read in place ([`Shadow::title_in_place`]).
+    card_side: bool,
     /// What the copy holds of the title's final ranges (`crate::finals`, `LEONIDA_STREAMED_FINALS`): the parts it
     /// took at their range's generation, which a refresh then passes over. Empty with the switch off.
     finals_held: crate::finals::Held,
@@ -5604,9 +5607,18 @@ impl Shadow {
         self.id
     }
 
-    /// Whether it is no copy but title memory in place (`crate::inplace`).
+    /// Whether it has the placed form ([`Shadow::placed`]): title memory in place (`crate::inplace`, renderer port 1),
+    /// or a card-side copy the layer fills, placed the same way ([`Shadow::title_in_place`] tells them apart).
     pub(crate) fn in_place(&self) -> bool {
         self.place.is_some()
+    }
+
+    /// Whether the card reads the title's own memory here, where the title's CPU has it (renderer port 1,
+    /// `crate::inplace`): in place, and not a card-side copy the layer fills ahead of the submissions that read it
+    /// (event memory's fed heap and buffer objects, `crate::heap_feed`, `crate::heap_twin`), whose bytes are those that
+    /// went up before the submission, as a host copy's are.
+    pub(crate) fn title_in_place(&self) -> bool {
+        self.place.is_some() && !self.card_side
     }
 
     /// Offset of a title address from the buffer's start.
@@ -5628,6 +5640,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
+        shadow.card_side = placed.card_side;
         shadow
     }
 
@@ -5886,6 +5899,7 @@ impl Shadow {
             wc: AtomicU8::new(0),
             mapped: false,
             place: None,
+            card_side: false,
             finals_held: Default::default(),
             owned: false,
             taken: false,
@@ -6875,6 +6889,8 @@ impl Shadow {
                 crate::watch::writes(from, to, true)
             };
             if let Some((now, written)) = watched {
+                #[cfg(feature = "diagnostics")]
+                crate::watch::observe(from, to);
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
@@ -7669,6 +7685,19 @@ impl Shadow {
         let shadow = Arc::new(shadow);
         std::mem::forget(shadow.clone());
         shadow
+    }
+
+    /// Title memory `[start, start + len)` in place in `placed`, as a title buffer's ([`Shadow::placed`]), counted as
+    /// the placements count it (`crate::inplace::counted`), so that its drop takes off what it added.
+    pub(crate) fn placed_for_test(placed: crate::inplace::Placed, start: u64, len: u64) -> Arc<Shadow> {
+        crate::inplace::counted(false, len);
+        Arc::new(Shadow::placed(placed, start, len, false))
+    }
+
+    /// The fed heap's copy over `placed` ([`Shadow::fed_copy`]), counted as `crate::heapfeed::fed_for` counts it.
+    pub(crate) fn fed_for_test(placed: crate::inplace::Placed, start: u64, len: u64) -> Arc<Shadow> {
+        crate::inplace::counted(false, len);
+        Arc::new(Shadow::fed_copy(placed, start, len))
     }
 
     /// What shaders wrote goes into title memory ([`put_changed`]).
@@ -10570,12 +10599,16 @@ mod found_table_tests {
         assert!(FOUND.with(|f| f.borrow().is_empty()), "the thread_local is not used");
     }
 
+    /// The thread id [`a_thread_finds_its_own_answer_while_nothing_changed`] remembers as, alone in its table (table 1:
+    /// [`a_table_keeps_the_answers_of_sixteen_threads`] fills table 0, where the smallest id goes for a new one).
+    const FINDS_ITS_OWN: u32 = 0x6100_0004;
+
     /// An answer a thread remembers is found by that thread while the table is as it was, and by no other thread.
     #[test]
     fn a_thread_finds_its_own_answer_while_nothing_changed() {
         let mut bytes = vec![0u8; 256];
         let shadow = Shadow::unbacked(0x7400_0000_0000, bytes.as_mut_ptr(), 256, false);
-        let thread = 0x6100_0001;
+        let thread = FINDS_ITS_OWN;
         table_remember(thread, 0x7400_0000_0000, 64, 5, &shadow);
         assert!(table_found(thread, 0x7400_0000_0000, 64, 5).is_some_and(|s| Arc::ptr_eq(&s, &shadow)));
         assert!(table_found(thread, 0x7400_0000_0000, 64, 6).is_none(), "the table changed since");
@@ -10597,10 +10630,13 @@ mod found_table_tests {
     fn a_table_keeps_the_answers_of_sixteen_threads() {
         let mut bytes = vec![0u8; 256];
         let shadow = Shadow::unbacked(0x7500_0000_0000, bytes.as_mut_ptr(), 256, false);
-        // Ids of one table, above any other test's.
+        // Ids of one table that no other test's id takes: the smallest id goes for a new one, and these lie above any
+        // other test's, so a table shared with another test let that test's answer go (its test failed now and then,
+        // and so did this one when the other remembered after these).
         let first = 0x6200_0000u32;
         let ids: Vec<u32> = (0..=FOUND_THREADS as u32).map(|k| first + k * 4 * FOUND_SHARDS as u32).collect();
         assert!(ids.iter().all(|&id| found_shard(id) == found_shard(first)));
+        assert_ne!(found_shard(first), found_shard(FINDS_ITS_OWN), "a table of its own");
         for &id in &ids {
             table_remember(id, 0x7500_0000_0000, 32, 9, &shadow);
         }
@@ -10647,6 +10683,33 @@ mod pieces_copy_tests {
         assert_eq!(shadow.update(start as usize, len as usize), 0);
         drop(shadow);
         assert_eq!(owned_copies(), owned, "a buffer of pieces is not among the copies the GPU owns");
+    }
+}
+
+#[cfg(test)]
+mod title_in_place_tests {
+    use super::Shadow;
+
+    /// A copy in place is the title's own memory read by the card only where the placement says so: event memory's fed
+    /// heap and buffer objects are card-side copies the layer fills ahead of the submissions, in place in form only
+    /// (`crate::draw` clamps indirect records alone in title memory in place, not in those). A host copy is neither.
+    #[test]
+    fn card_side_copies_in_place_are_not_title_memory_in_place() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let (start, len) = (0x7300_0000_0000u64, 1u64 << 16);
+        let fed = Shadow::fed_for_test(crate::inplace::tests::warp_placed(&device, true), start, len);
+        assert!(fed.in_place(), "the fed heap's copy has the placed form");
+        assert!(!fed.title_in_place(), "the fed heap's copy is filled by the layer's copies");
+        let object = Shadow::placed_for_test(crate::inplace::tests::warp_placed(&device, true), start, len);
+        assert!(object.in_place());
+        assert!(!object.title_in_place(), "a buffer object's card side is filled by the layer's copies");
+        let title = Shadow::placed_for_test(crate::inplace::tests::warp_placed(&device, false), start, len);
+        assert!(title.in_place());
+        assert!(title.title_in_place(), "title memory the card reads where the title has it");
+        let mut bytes = vec![0u8; 256];
+        let copy = Shadow::unbacked(start, bytes.as_mut_ptr(), 256, false);
+        assert!(!copy.in_place() && !copy.title_in_place(), "a host copy");
     }
 }
 

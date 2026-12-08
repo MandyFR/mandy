@@ -82,6 +82,18 @@ measurements and what is still wrong in the picture are in the [top-level README
 | A white window under Windows Terminal | Nothing to set: the picture goes to the title's own window (the one our window procedure hook marked, `leonida.wndproc`), not to the first visible window of the process. Started under a pseudoconsole, the process also owns a visible 0x0 `PseudoConsoleWindow`; when it sat above the title's window in z-order, the swap chain was made for it and the title's window stayed white. Test `the_titles_window_wins_over_a_pseudo_console_above_it` | `crates/leonida-gpu/src/host.rs` | trustno1-coder/VIctory-NVIDIA `3f054e46`, by JRamos1993 |
 
 
+## Card times and the profiler
+
+`LEONIDA_CARD_TIMES=1` records timestamps in the title's command lists and in the host lists of our own, and
+prints, behind the frame line and every five seconds, the card's time a frame by what ran: the graphics queue's
+sum and the marks a full list did not take, the heaviest kinds of work (the time between lists included, with its
+parts), and the draws summed by the program of their last stage. The names it prints for shader programs are
+their stage and hash (`vertex 0123456789abcdef`). `LEONIDA_SHADER_NAMES=<file>` names them: one line per program,
+its hash and its name separated by a tab, read once. Timestamps are also what the Tracy profiler's GPU timeline
+shows when it is connected; the report is the same data without it. The title lists' sums are landed by the late
+path: run with `LEONIDA_LATE_WAIT=1` (or `LEONIDA_RELAY=1`) as well, or no flight lands and the report has no
+lists to sum.
+
 ## Shaders and pipelines are made before the title starts
 
 `scripts/play-d3d12.ps1` (through `d3d12/scripts/play-nvidia.ps1`) defaults to full precompilation before starting
@@ -734,7 +746,8 @@ commits taken from elsewhere name the commit and its author.
   copied beside its recording (003e55a), and what the submitting thread waits for translated first
   (ac97e48); the views of tables read in place left as brought up to date while the list's epoch stands
   (1d52e85, `LEONIDA_ENTRY_ONCE`, on), and, off unless asked for, the per-thread caches of views and placed
-  textures' answers (242d0c6) and a list keeping its dynamic slots' resources once (1641cb6).
+  textures' answers (242d0c6) and a list keeping its dynamic slots' resources once (1641cb6); the profiler's
+  card time zones and `CardRow` (`cardzones`, reference 459db13).
 - **[crossducking/RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN)** (GPL-3.0): tables made afresh
   known by what they hold (its wave 15 notes; written anew here, `LEONIDA_CONTENT_TABLES`, off).
 - **[RicerBoy/DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot)** (larp-DILIH, GPL-3.0): the NVIDIA

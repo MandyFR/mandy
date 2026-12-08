@@ -38,6 +38,20 @@ fn owned_map() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, (usize, Ow
     OWNED.read().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The base of the reservation holding `address` (the taken buffer there),
+/// or 0 when it lies in none. Only the diagnostics writers report names it.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn base_of(address: usize) -> usize {
+    if !ANY_OWNED.load(Relaxed) {
+        return 0;
+    }
+    owned_map()
+        .range(..=address)
+        .next_back()
+        .filter(|(_, (end, _))| address < *end)
+        .map_or(0, |(&start, _)| start)
+}
+
 /// The ranges of `map` sharing a byte with `[at, end)`, highest first.
 fn meeting(
     map: &BTreeMap<usize, (usize, Owner)>,
@@ -398,6 +412,18 @@ mod tests {
             assert!(!in_execute_read(at + 0x1000, 0x100));
             assert!(!in_execute_read(at + 0xff0, 0x20), "past the labelled reservation");
         }
+    }
+
+    #[test]
+    #[cfg(feature = "diagnostics")]
+    fn base_of_names_the_taken_buffer_holding_an_address() {
+        // Addresses no other test uses.
+        let at = 0x7300_0000_0000usize;
+        assert!(take(at, 0x2000));
+        assert_eq!(base_of(at), at);
+        assert_eq!(base_of(at + 0x1fff), at);
+        assert_eq!(base_of(at + 0x2000), 0);
+        assert!(untake(at));
     }
 
     #[test]

@@ -4781,6 +4781,8 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
+        #[cfg(feature = "diagnostics")]
+        let observed = unobserve(at, at + 1);
         if ours.is_none()
             && PROTECTED.any(block, block + 1)
             // SAFETY: the context the system passes, to go on from.
@@ -4798,6 +4800,12 @@ pub(crate) fn install() {
         for _ in 0..3 {
             if !PROTECTED.any(block, block + 1) && writable(at) {
                 #[cfg(feature = "diagnostics")]
+                if observed {
+                    crate::writers::fault(context, at);
+                    entry.set(Cat::WatchOpen);
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+                #[cfg(feature = "diagnostics")]
                 crate::faultbook::note(crate::faultbook::What::Open, block, 0, 0);
                 entry.set(Cat::WatchOpen);
                 return EXCEPTION_CONTINUE_EXECUTION;
@@ -4813,6 +4821,8 @@ pub(crate) fn install() {
                 // Renderer port #2's fallback says who wrote a block of the heap.
                 crate::port_descriptors::faulted(at, r.ExceptionAddress as usize);
                 #[cfg(feature = "diagnostics")]
+                crate::writers::fault(context, at);
+                #[cfg(feature = "diagnostics")]
                 {
                     crate::copystat::add(crate::copystat::C::GuardFaults, 1);
                     let ns = waited.as_nanos().min(u128::from(u32::MAX)) as usize;
@@ -4823,6 +4833,12 @@ pub(crate) fn install() {
                 entry.set(Cat::WatchOpen);
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
+        }
+        #[cfg(feature = "diagnostics")]
+        if observed {
+            crate::writers::fault(context, at);
+            entry.set(Cat::WatchOpen);
+            return EXCEPTION_CONTINUE_EXECUTION;
         }
         if writable(at) {
             entry.set(Cat::WatchOpen);
@@ -4845,6 +4861,66 @@ pub(crate) fn install() {
     ONCE.call_once(|| unsafe {
         AddVectoredExceptionHandler(1, Some(on_write));
     });
+}
+
+/// Diagnostics, with `crate::writers::observing`: blocks of write-watched
+/// memory made read-only after a refresh took them, with the protection
+/// they had, only so that the first write to each is a fault whose writer
+/// can be named. Nothing a copy holds depends on them.
+#[cfg(feature = "diagnostics")]
+static OBSERVED: Mutex<BTreeMap<usize, u32>> = Mutex::new(BTreeMap::new());
+
+/// A refresh asked about title memory `[start, end)`: with
+/// `crate::writers::observing`, its blocks that are not view memory are
+/// made read-only until their next write.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn observe(start: usize, end: usize) {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    if !crate::writers::observing() || start >= end {
+        return;
+    }
+    let g = guards();
+    let mut observed = OBSERVED.lock().unwrap_or_else(|e| e.into_inner());
+    for block in start / BLOCK..end.div_ceil(BLOCK) {
+        if PROTECTED.any(block, block + 1)
+            || g.absent.0.any(block, block + 1)
+            || g.aliased.0.any(block, block + 1)
+            || observed.contains_key(&block)
+        {
+            continue;
+        }
+        let mut old = 0;
+        // SAFETY: title memory; only its protection changes.
+        if unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } == 0 {
+            continue;
+        }
+        if old == PAGE_READWRITE {
+            observed.insert(block, old);
+        } else {
+            // Not plain read-write memory: as it was.
+            // SAFETY: as above.
+            unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old) };
+        }
+    }
+}
+
+/// Gives the blocks of `[start, end)` made read-only by [`observe`] their
+/// protection back; whether any was.
+#[cfg(feature = "diagnostics")]
+fn unobserve(start: usize, end: usize) -> bool {
+    use windows_sys::Win32::System::Memory::VirtualProtect;
+    if !crate::writers::observing() {
+        return false;
+    }
+    let mut observed = OBSERVED.lock().unwrap_or_else(|e| e.into_inner());
+    let blocks: Vec<(usize, u32)> = observed.range(start / BLOCK..end.div_ceil(BLOCK)).map(|(&b, &p)| (b, p)).collect();
+    for &(block, protection) in &blocks {
+        observed.remove(&block);
+        let mut old = 0;
+        // SAFETY: title memory; only its protection changes.
+        unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, protection, &mut old) };
+    }
+    !blocks.is_empty()
 }
 
 /// Whether a fault asks Windows about its one page before it asks about the

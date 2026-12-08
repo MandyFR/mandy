@@ -408,6 +408,30 @@ fn a_structured_view_off_its_stride_on_the_fed_heaps_copy_is_null_not_made_on_a_
     assert!(made.is_none(), "null, not made on {made:?}");
 }
 
+/// With the event memory on but the heap not fed (no view of the runtime's shows all of it, the model's condition of
+/// feeding it, `crate::heapfeed::feeding`), the title buffer over it has a copy of its own, with no grids: a typed view
+/// off that copy's elements takes no grid and is made on a copy of its own bytes, ours' old path, as with the event
+/// memory off (the model, which has no such copies, leaves it null), and nothing is counted for the frame line. (It
+/// fails where the heap is fed whatever the views show.)
+#[test]
+fn with_the_heap_not_fed_a_typed_view_off_its_element_takes_no_grid() {
+    if !alone("descriptor::host::fed_grid_tests::with_the_heap_not_fed_a_typed_view_off_its_element_takes_no_grid", true) {
+        return;
+    }
+    let Some((start, _copy)) = crate::heapfeed::unfed_alone(PART) else {
+        return; // no host GPU
+    };
+    let base = start + BASE;
+    let (_heap, cpu, _, _) = slots(false, 1);
+    let made = make(&typed(false, base, R32G32B32_FLOAT, 2, 100), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu }, None);
+    let own = crate::shadow::exact(base + 24, 1200).expect("the view's own bytes' copy");
+    let Some((Some(kept), _)) = made else {
+        panic!("not made on a buffer: {made:?}");
+    };
+    assert_eq!(kept.as_raw(), own.buffer.as_raw(), "made on the copy of its own bytes, as before the grid");
+    assert_eq!(crate::shadow::take_grid_views(), [0; 3], "none of the fed heap's");
+}
+
 /// The tests' fed heap's copy of `crate::heapfeed::fed_for_test` has the run's shape (`make_card`): its buffer
 /// `crate::shadow::LEAD` up a heap of its own, so the buffers `on_element` places from the other lines lie in that heap.
 /// A view 4 bytes into a copy of one line is on an element of the buffer from the heap's first byte (`LEAD` + 4 =

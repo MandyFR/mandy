@@ -241,7 +241,7 @@ fn pending_taken(bits: &mut Vec<u64>) -> Vec<u32> {
 /// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
 /// so `Heap::drop` cannot free the heap concurrently.
 #[cfg(windows)]
-fn mirror(handle: u64) {
+fn mirror(handle: u64, by: host::By) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let Some(&(_, _, at)) = heaps
         .iter()
@@ -263,7 +263,7 @@ fn mirror(handle: u64) {
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
-                host.mirror(index, handle, false);
+                host.mirror_by(index, handle, by);
             }
         }
     }
@@ -2223,10 +2223,33 @@ static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
 #[cfg(windows)]
 static MADE_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
-/// Diagnostics, since the start: what the title's statements made (`crate::texevents`): host copies made at a
-/// statement because slots waited for them are the fifth.
+/// Textures the title fills and has stated written whose view a slot made inside a submission's drain was found to
+/// hold, with no host copy ([`stated_late`]): the next submission makes their copies. (Taken from the other PC port of
+/// the same title, GPL-3.0-or-later, credited in the README.)
+#[cfg(windows)]
+static STATED_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// A slot made inside a submission's drain holds a view of `resource`, a texture the title fills and has stated
+/// written, which has no host copy. Made there, the copy's fill (`crate::texevents` `object_made`) would be sent with
+/// the next submission, behind the lists this one sends: the slot waits ([`wait_for`]) and the next submission makes
+/// the copy, then the slot, then sends the fill ([`make_waiting`], `Host::object_send`). So does a slot whose write
+/// found no statement and whose texture was stated written before the slot was waiting: that statement found no slot
+/// (`host::HostHeap::mirror_by`).
+#[cfg(windows)]
+pub(crate) fn stated_late(resource: usize) {
+    STATED_LATE.lock().unwrap_or_else(|e| e.into_inner()).push(resource);
+}
+
+/// Diagnostics, since the start: what the title's statements made (`crate::texevents`): host copies of textures the
+/// title fills made at a view's write because the title had stated them written, and such views found by a slot made
+/// inside a drain (left to the next submission); host copies made at a statement because slots waited for them are
+/// the fifth.
 #[cfg(feature = "diagnostics")]
 pub(crate) static MAKINGS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+#[cfg(feature = "diagnostics")]
+pub(crate) const COPY_AT_WRITE: usize = 2;
+#[cfg(feature = "diagnostics")]
+pub(crate) const COPY_LEFT_BY_DRAIN: usize = 3;
 #[cfg(feature = "diagnostics")]
 pub(crate) const COPY_AT_STATEMENT: usize = 4;
 
@@ -2276,6 +2299,12 @@ fn wait_for(resource: usize, handle: u64) {
 /// the thread that submits: a slot is read when a list runs.
 #[cfg(windows)]
 pub(crate) fn make_waiting() {
+    // The copies a drain left to this submission ([`stated_late`]), first: each making notes its texture made, for
+    // the slots below.
+    let stated = std::mem::take(&mut *STATED_LATE.lock().unwrap_or_else(|e| e.into_inner()));
+    for resource in stated {
+        crate::resource::host_copy_stated(resource as This);
+    }
     let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
     for resource in made {
         let handles = WAITING
@@ -2331,7 +2360,7 @@ fn record(handle: u64, view: View) {
     let [i, generation] = words_for(view);
     write_words(handle, i, generation, carried);
     #[cfg(windows)]
-    mirror(handle);
+    mirror(handle, host::By::Write);
 }
 
 /// Writes the record words of view entry `i` of `generation` at `handle` (not 0), and tells the table writes: the
@@ -2382,11 +2411,10 @@ pub(crate) fn staged_record(handle: u64) -> Option<Record> {
 
 /// Makes the host slot for the record at `handle` now, inside a submission's drain (`crate::texevents`: after the
 /// copy of what it shows is submitted, or once a slot held on what it showed may show it), or, on the thread that
-/// does it, as `crate::slotfree` gives a freed slot back to the title's pool. Ours has one way of making a slot
-/// ([`mirror`]); the model's "by a drain" differs only in what it counts.
+/// does it, as `crate::slotfree` gives a freed slot back to the title's pool: made [`host::By::Drain`].
 #[cfg(windows)]
 pub(crate) fn mirror_now(handle: u64) {
-    mirror(handle);
+    mirror(handle, host::By::Drain);
 }
 
 /// Makes the host slot behind `handle` null if it shows `texture`, a texture whose memory the title released, at the end
@@ -2398,10 +2426,10 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
 }
 
 /// Makes the host slot for the record at `handle` again, whatever it was made from (a submission's drain: a slot that
-/// shows a loaded handle whose levels it sent).
+/// shows a loaded handle whose levels it sent), as `by` makes it.
 #[cfg(windows)]
-pub(crate) fn remake(handle: u64) {
-    let _ = with_view_slot(handle, |host, index| host.remake(index, handle));
+pub(crate) fn remake(handle: u64, by: host::By) {
+    let _ = with_view_slot(handle, |host, index| host.remake(index, handle, by));
 }
 
 /// `crate::slotfree` is about to give the view slot at `handle` back to the title's pool: a host slot that still
@@ -2453,7 +2481,7 @@ fn placed_record(handle: u64, view: View) {
     let carried = stage::carry(&host, i, generation);
     write_words(handle, i, generation, Some(carried));
     #[cfg(windows)]
-    mirror(handle);
+    mirror(handle, host::By::Write);
 }
 
 /// Runs `f`, a write at `handle`, while no making of the slot's host slot runs: under its host heap's lock over the slot
@@ -2930,7 +2958,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         crate::tablewrites::written(dst, len);
         #[cfg(windows)]
         for i in 0..u64::from(count) {
-            mirror(dst + i * step);
+            mirror(dst + i * step, host::By::Write);
         }
         // With the event memory on: the only writes into the title's persistent tables (`crate::tablefill`).
         #[cfg(windows)]
