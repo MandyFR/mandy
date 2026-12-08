@@ -1718,6 +1718,7 @@ mod tests {
             translated: OnceLock::new(),
             mask: None,
             masked_twins: Mutex::new(Vec::new()),
+            of_builder: OnceLock::new(),
         })
     }
 
