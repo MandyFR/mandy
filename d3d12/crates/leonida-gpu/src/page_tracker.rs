@@ -5,9 +5,11 @@
 //! Which 4 KiB pages of a title buffer were touched by the CPU, and which by the card, so only
 //! those are watched and copied. Nothing is tracked up front: a region is a 16 MiB span that holds
 //! two bitsets (CPU-written, card-written), a summary bit per 64-bit word to skip empty words, and
-//! a saturating watcher count per page (reads and writes). A page is protected only while a
-//! watcher counts it, and the protection changes a single operation makes are coalesced into
-//! contiguous runs, one [`Protector::protect`] call per run.
+//! a `u8` watcher count per page (reads and writes) that saturates. A debug build asserts instead
+//! of losing a count on overflow or underflow, because a lost count could unprotect a page while a
+//! watcher still needs it. A page is protected only while a watcher counts it, and the protection
+//! changes a single operation makes are coalesced into contiguous runs, one [`Protector::protect`]
+//! call per run.
 //!
 //! The widened invalidation follows Xenia: a CPU write also marks the neighbouring pages of its
 //! 64-page block as CPU-written, except the pages the card wrote (their data is not in sync with
@@ -98,8 +100,13 @@ impl Protector for WindowsProtector {
             let mut old = 0;
             // SAFETY: the caller hands page-aligned `base` and a whole number of pages in `len`,
             // naming memory the title owns.
-            let _ =
+            let ok =
                 unsafe { VirtualProtect(base as *const core::ffi::c_void, len, prot, &mut old) };
+            if ok == 0 {
+                // A failed protection call leaves pages in the wrong state; surface it in a debug
+                // build but never panic in release, where the whole call is compiled out.
+                debug_assert!(false, "VirtualProtect failed for {len} bytes at {base:#x}");
+            }
         }
         #[cfg(not(windows))]
         {
@@ -185,6 +192,8 @@ fn word_mask(first: usize, last: usize, word: usize) -> u64 {
 struct Region {
     cpu: Bits,
     gpu: Bits,
+    // Per-page observers. The `u8` saturates at 255; a debug build asserts instead of losing a
+    // count on overflow or underflow, since a lost count could unprotect a page too early.
     write_watchers: Box<[u8]>,
     read_watchers: Box<[u8]>,
 }
@@ -215,6 +224,12 @@ impl Region {
 }
 
 /// What the CPU and the card wrote, and who watches which page.
+///
+/// # Thread safety
+///
+/// Not internally synchronized: every method takes `&mut self`, so one tracker is used by one
+/// thread at a time. Wrap it in a [`std::sync::Mutex`] to share it. It is [`Send`] whenever the
+/// [`Protector`] is; the Windows protector keeps no state and is both `Send` and `Sync`.
 pub struct PageTracker<P: Protector = WindowsProtector> {
     levels: [Option<Box<[Option<Box<Region>>; LEVEL_TWO]>>; LEVEL_ONE],
     protector: P,
@@ -353,14 +368,23 @@ impl<P: Protector> PageTracker<P> {
 
     fn change_watchers(&mut self, addr: usize, len: usize, watcher: Watcher, add: bool) {
         let (first, last) = pages(addr, len);
-        let runs = self.apply_pages(first, last, true, |region, page, _| {
+        // Adding an observer tracks the pages; removing one never creates a region of its own.
+        let runs = self.apply_pages(first, last, add, |region, page, _| {
             let counter = match watcher {
                 Watcher::Read => &mut region.read_watchers[page],
                 Watcher::Write => &mut region.write_watchers[page],
             };
             *counter = if add {
+                debug_assert!(
+                    *counter < u8::MAX,
+                    "watcher count saturates at 255; a later removal could unprotect early"
+                );
                 counter.saturating_add(1)
             } else {
+                debug_assert!(
+                    *counter > 0,
+                    "removing a watcher that was never added would unprotect early"
+                );
                 counter.saturating_sub(1)
             };
         });
@@ -617,5 +641,153 @@ mod tests {
             vec![(addr(64), 6 * PAGE_SIZE), (addr(71), 57 * PAGE_SIZE)]
         );
         assert!(t.is_modified(addr(70), PAGE_SIZE, Domain::Gpu));
+    }
+
+    #[test]
+    fn summary_bit_clears_only_after_the_last_page_of_its_word() {
+        let mut bits = Bits::new();
+        bits.set(0);
+        bits.set(1);
+        assert_eq!(bits.summary, 1, "two pages of word 0 set its summary bit");
+
+        bits.clear(0);
+        assert_eq!(bits.summary, 1, "page 1 is still set in the same word");
+        assert_ne!(bits.words[0], 0);
+
+        bits.clear(1);
+        assert_eq!(bits.summary, 0, "the word is empty again");
+        assert_eq!(bits.words[0], 0);
+    }
+
+    #[test]
+    fn saturating_watcher_count_keeps_the_page_protected() {
+        let mut t = tracker();
+        let base = addr(400);
+        for _ in 0..u8::MAX {
+            t.add_watcher(base, PAGE_SIZE, Watcher::Write);
+        }
+        assert_eq!(t.protector.calls.len(), 1);
+        assert_eq!(t.protector.calls[0], (base, PAGE_SIZE, Access::ReadOnly));
+
+        // The count saturated at 255, so one removal drops it to 254 and must not deprotect.
+        t.remove_watcher(base, PAGE_SIZE, Watcher::Write);
+        assert_eq!(t.protector.calls.len(), 1, "a watcher is still counting");
+    }
+
+    #[test]
+    fn removing_a_watcher_at_zero_debug_asserts_without_a_protection_call() {
+        let mut t = tracker();
+        let base = addr(410);
+        t.add_watcher(base, PAGE_SIZE, Watcher::Write);
+        t.remove_watcher(base, PAGE_SIZE, Watcher::Write);
+        let calls = t.protector.calls.len();
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            t.remove_watcher(base, PAGE_SIZE, Watcher::Write);
+        }));
+        assert!(
+            result.is_err(),
+            "a removal with no watcher must debug_assert"
+        );
+        assert_eq!(
+            t.protector.calls.len(),
+            calls,
+            "no spurious protection call"
+        );
+    }
+
+    #[test]
+    fn range_across_the_top_level_table_boundary() {
+        // Regions 0..255 live in `levels[0]`; region 256 starts `levels[1]`.
+        let first_page = 256 * REGION_PAGES - 1;
+        let mut t = tracker();
+        t.mark_cpu_modified(addr(first_page), 3 * PAGE_SIZE);
+
+        let mut got = Vec::new();
+        t.for_each_modified_range(
+            addr(first_page),
+            3 * PAGE_SIZE,
+            Domain::Cpu,
+            false,
+            |base, len| got.push((base, len)),
+        );
+        assert_eq!(got, vec![(addr(first_page), 3 * PAGE_SIZE)]);
+        assert!(t.is_modified(addr(first_page), PAGE_SIZE, Domain::Cpu));
+        assert!(t.is_modified(addr(256 * REGION_PAGES), PAGE_SIZE, Domain::Cpu));
+    }
+
+    #[test]
+    fn read_and_write_watchers_make_no_access_until_both_are_removed() {
+        let mut t = tracker();
+        let base = addr(600);
+
+        t.add_watcher(base, PAGE_SIZE, Watcher::Read);
+        assert_eq!(
+            t.protector.calls.last(),
+            Some(&(base, PAGE_SIZE, Access::NoAccess)),
+            "a read watcher forces NoAccess"
+        );
+
+        t.add_watcher(base, PAGE_SIZE, Watcher::Write);
+        assert_eq!(
+            t.protector.calls.len(),
+            1,
+            "NoAccess already covers the write watcher"
+        );
+
+        t.remove_watcher(base, PAGE_SIZE, Watcher::Read);
+        assert_eq!(
+            t.protector.calls.last(),
+            Some(&(base, PAGE_SIZE, Access::ReadOnly)),
+            "only the write watcher is left"
+        );
+
+        t.remove_watcher(base, PAGE_SIZE, Watcher::Write);
+        assert_eq!(
+            t.protector.calls.last(),
+            Some(&(base, PAGE_SIZE, Access::ReadWrite))
+        );
+    }
+
+    #[test]
+    fn widened_invalidation_of_the_last_block_stays_in_its_region() {
+        let mut t = tracker();
+        let last = REGION_PAGES - 1;
+        t.mark_cpu_modified_widened(addr(last), PAGE_SIZE);
+
+        assert!(
+            t.is_modified(addr(REGION_PAGES - 64), PAGE_SIZE, Domain::Cpu),
+            "the block starts 64 pages before the last one"
+        );
+        assert!(t.is_modified(addr(last), PAGE_SIZE, Domain::Cpu));
+        assert!(
+            !t.is_modified(addr(REGION_PAGES), PAGE_SIZE, Domain::Cpu),
+            "the next region's first page is untouched"
+        );
+        assert!(
+            !t.is_modified(addr(REGION_PAGES - 65), PAGE_SIZE, Domain::Cpu),
+            "the previous block is untouched"
+        );
+    }
+
+    #[test]
+    fn widened_invalidation_of_zero_bytes_touches_nothing() {
+        let mut t = tracker();
+        t.mark_cpu_modified_widened(addr(100), 0);
+        assert_eq!(t.region_count(), 0);
+        assert!(t.protector.calls.is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "out of range")]
+    fn addresses_beyond_the_console_space_are_rejected() {
+        let mut t = tracker();
+        t.mark_cpu_modified(1 << 40, PAGE_SIZE);
+    }
+
+    #[test]
+    fn tracker_is_send_when_the_protector_is() {
+        fn assert_send<T: Send>() {}
+        assert_send::<PageTracker<Recording>>();
     }
 }
