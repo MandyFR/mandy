@@ -1901,6 +1901,68 @@ impl Bits {
     }
 }
 
+/// A number a block of the address space (a frame's, [`LOOKED`]), in pieces of
+/// [`Bits`]' size made when first needed and never let go.
+struct Stamps([std::sync::atomic::AtomicPtr<StampsPiece>; Bits::PIECES]);
+
+/// The numbers of 4 GiB of blocks.
+type StampsPiece = [std::sync::atomic::AtomicU32; Stamps::BLOCKS];
+
+impl Stamps {
+    /// The blocks of a piece.
+    const BLOCKS: usize = Bits::WORDS * 64;
+
+    const fn new() -> Stamps {
+        Stamps([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Bits::PIECES])
+    }
+
+    /// `block`'s number is `stamp` from now on: whether it was another (0 if
+    /// none was ever given).
+    fn claim(&self, block: usize, stamp: u32) -> bool {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+        let Some(place) = self.0.get(block / Stamps::BLOCKS) else {
+            return false;
+        };
+        let mut piece = place.load(Acquire);
+        if piece.is_null() {
+            let made: Box<StampsPiece> = std::iter::repeat_with(|| std::sync::atomic::AtomicU32::new(0))
+                .take(Stamps::BLOCKS)
+                .collect::<Box<[_]>>()
+                .try_into()
+                .expect("a piece's length");
+            let made = Box::into_raw(made);
+            piece = match place.compare_exchange(std::ptr::null_mut(), made, AcqRel, Acquire) {
+                Ok(_) => made,
+                Err(theirs) => {
+                    // SAFETY: made just now, and another thread's is there.
+                    drop(unsafe { Box::from_raw(made) });
+                    theirs
+                }
+            };
+        }
+        // SAFETY: a piece made above, here or by another thread, never freed.
+        let number = unsafe { &(*piece)[block % Stamps::BLOCKS] };
+        number.load(Relaxed) != stamp && number.swap(stamp, Relaxed) != stamp
+    }
+}
+
+/// The frame each hole `LEONIDA_HOLES_KEPT` holds was last looked at in
+/// ([`this_frame`]), by the refresh that held it or by the first refresh of
+/// a frame that reads it ([`guard`]): a held hole filled with nobody telling
+/// is let go of, and its bytes taken, from the next frame a refresh reads it
+/// on, with one question a frame for a run of held holes, not one a refresh.
+static LOOKED: Stamps = Stamps::new();
+
+/// The frame a [`guard`] is in, as [`LOOKED`] keeps it: never 0, which no
+/// block was looked at in.
+fn this_frame() -> u32 {
+    #[cfg(test)]
+    let frame = FRAME_IN_TEST.get();
+    #[cfg(not(test))]
+    let frame = crate::frame::current();
+    (frame % u64::from(u32::MAX)) as u32 + 1
+}
+
 /// The blocks that are read-only by our hand, not written since, and of
 /// which the journal holds every write from before that: for those, what
 /// [`writes`] answers is in the journal, and neither the kernel, nor the
@@ -1918,7 +1980,10 @@ impl Bits {
 ///
 /// So too for the blocks of placeholders that were copied as zeros
 /// (`Guards::held`): nothing can be there before the runtime maps it, and
-/// it tells of that ([`title_memory_remapped`]) before the title is.
+/// it tells of that ([`title_memory_remapped`]) before the title is. Not for
+/// the holes `LEONIDA_HOLES_KEPT` holds (`Guards::kept`), which an ordinary
+/// commit can fill with nobody telling: their ranges go to the guard, which
+/// looks at them once a frame ([`LOOKED`]).
 static PUBLISHED: Bits = Bits::new();
 
 /// The blocks read-only by our hand, or about to be: set under the guards'
@@ -2184,7 +2249,7 @@ fn publish(pages: impl IntoIterator<Item = usize>) {
         let g = guards_shared();
         for page in pages {
             let _claim = Claims::wait_for(&[page]);
-            if g.clean.contains(page) || g.held.contains(page) {
+            if g.publishable(page) {
                 PUBLISHED.set(page);
                 if BESIDE.any(page, page + 1) {
                     PUBLISHED.clear(page);
@@ -2195,7 +2260,7 @@ fn publish(pages: impl IntoIterator<Item = usize>) {
     }
     let g = guards();
     for page in pages {
-        if g.clean.contains(page) || g.held.contains(page) {
+        if g.publishable(page) {
             PUBLISHED.set(page);
             // (Put there since: whoever did clears the bit after this is
             // set, or its own bit is found here.)
@@ -2232,9 +2297,12 @@ enum Kept {
     Off,
     /// `1`: a hole found again in a placeholder is held too, the rule of the first look at the second.
     Placeholders,
-    /// `all`: any hole found again is held, in a plain reservation or free. That takes every commit and every
-    /// change of mapping there to be told ([`title_memory_allocated`], the remap, unmap and free hooks); one that
-    /// is not leaves the block taken for absent, its bytes not copied, until [`look_at_holes`] finds it.
+    /// `all`: any hole found again is held, in a plain reservation or free. That rests on every commit and every
+    /// change of mapping there being told ([`title_memory_allocated`], the remap, unmap and free hooks). A commit
+    /// that is not (through another view of a reserved section, or the title's own `VirtualAlloc`) is found by
+    /// the guard, which looks at the held holes a refresh reads once a frame ([`LOOKED`]): from the next frame on,
+    /// the block is let go of and its bytes taken (counted `holes_filled_untold`). Within the frame, refreshes
+    /// after its look may take it for absent still.
     All,
     /// `check`: asked as when off; the holes `all` would hold are noted ([`Guards::kept`]), and one found filled
     /// with nobody telling is counted (`holes_filled_untold`) and warned of once. To read 0 in a run before `all`
@@ -2343,7 +2411,7 @@ fn untold(block: usize) {
         tracing::warn!(
             address = format_args!("{:#x}", block * BLOCK),
             "a hole LEONIDA_HOLES_KEPT held, or would hold with `all`, was filled with nobody telling: with `all` its \
-             bytes are not taken until it is looked at again"
+             bytes are not taken until it is looked at again (by the next frame a refresh reads it)"
         );
     });
 }
@@ -2354,6 +2422,8 @@ thread_local! {
     static KEPT_IN_TEST: std::cell::Cell<Option<Kept>> = const { std::cell::Cell::new(None) };
     /// [`untold`]s on this thread.
     static UNTOLD_IN_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The frame this thread's guards are in, for what they look at once a frame.
+    static FRAME_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The answers about a block's hole, as [`ANSWERS`] keeps them: none, or no hole (committed); in a placeholder;
@@ -2524,7 +2594,8 @@ fn published(start: usize, end: usize) -> bool {
 /// whose answer was the block's last again ([`ANSWERS`]); of the plain
 /// reservations, the ones of views (a section's pages not committed). Then
 /// what `LEONIDA_HOLES_KEPT` did: blocks held, holes it held or noted found
-/// filled with nobody telling, questions asked again with the lock held.
+/// filled with nobody telling, questions asked again with the lock held;
+/// questions looking at the holes it holds, once a frame ([`LOOKED`]).
 #[cfg(feature = "diagnostics")]
 static ASKS: [std::sync::atomic::AtomicU64; ASK_COUNTS] = [const { std::sync::atomic::AtomicU64::new(0) }; ASK_COUNTS];
 /// What of [`ASKS`] the frame line took.
@@ -2532,7 +2603,7 @@ static ASKS: [std::sync::atomic::AtomicU64; ASK_COUNTS] = [const { std::sync::at
 static ASKS_TAKEN: [std::sync::atomic::AtomicU64; ASK_COUNTS] = [const { std::sync::atomic::AtomicU64::new(0) }; ASK_COUNTS];
 /// How many [`ASKS`] there are.
 #[cfg(feature = "diagnostics")]
-const ASK_COUNTS: usize = 22;
+const ASK_COUNTS: usize = 23;
 /// [`ASKS`]' places of the questions asked again, by their answer.
 #[cfg(feature = "diagnostics")]
 const HOLES_BY_ANSWER: usize = 13;
@@ -2547,6 +2618,9 @@ const HOLES_HELD: usize = 19;
 const HOLES_UNTOLD: usize = 20;
 #[cfg(feature = "diagnostics")]
 const HOLES_ASKED_LOCKED: usize = 21;
+/// [`ASKS`]' place of the questions looking at the holes `LEONIDA_HOLES_KEPT` holds, once a frame ([`LOOKED`]).
+#[cfg(feature = "diagnostics")]
+const HOLES_HELD_ASKED: usize = 22;
 /// [`ASKS`]' names, for the A/B counters line (`_ns`: nanoseconds).
 #[cfg(feature = "diagnostics")]
 pub(crate) const ASK_NAMES: [&str; ASK_COUNTS] = [
@@ -2573,6 +2647,7 @@ pub(crate) const ASK_NAMES: [&str; ASK_COUNTS] = [
     "holes_held",
     "holes_filled_untold",
     "holes_asked_locked",
+    "holes_held_asked",
 ];
 
 #[cfg(feature = "diagnostics")]
@@ -2832,6 +2907,12 @@ impl Guards {
         self.kept.remove(block);
         note_answer(block, FILLED);
         self.held.remove(block)
+    }
+
+    /// Whether an asking that took `block` may note it known by its bit ([`PUBLISHED`]): clean, or a hole held,
+    /// but not by `LEONIDA_HOLES_KEPT`, whose holds the guard looks at once a frame ([`LOOKED`]).
+    fn publishable(&self, block: usize) -> bool {
+        self.clean.contains(block) || (self.held.contains(block) && !self.kept.contains(block))
     }
 
     fn left_alone(&self, block: usize) -> bool {
@@ -3398,21 +3479,24 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // runtime's. Windows is asked with the lock not held (the range is, no
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
     // takes the block out of the set, and it is looked at as any other.
-    // (With whether `LEONIDA_HOLES_KEPT=check` noted it already.)
+    // (With whether `LEONIDA_HOLES_KEPT=check` noted it already.) And the
+    // holes `LEONIDA_HOLES_KEPT` holds that were not looked at this frame.
     let kept = holes_kept_now();
     let told = TOLD.load(std::sync::atomic::Ordering::SeqCst);
-    let unsure: Vec<(usize, bool)> = {
-        let of = |g: &Guards| -> Option<Vec<(usize, bool)>> {
+    let frame = this_frame();
+    let (unsure, due): (Vec<(usize, bool)>, Vec<usize>) = {
+        let of = |g: &Guards| -> Option<(Vec<(usize, bool)>, Vec<usize>)> {
             if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) {
                 return None;
             }
-            Some(
+            Some((
                 g.absent
                     .range(first..last)
                     .filter(|block| !g.held.contains(*block))
                     .map(|block| (block, g.kept.contains(block)))
                     .collect(),
-            )
+                held_to_look_at(g, first, last, frame),
+            ))
         };
         // (Renderer port #6: shared, a look only. A block a fault opens
         // meanwhile was clean, read-only and unwritten when looked at.)
@@ -3451,9 +3535,30 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             keep.push((asked, block));
         }
     }
+    // The holes `LEONIDA_HOLES_KEPT` holds, looked at once a frame, one
+    // question a region: one that a commit filled with nobody telling (through
+    // another view of a reserved section, or the title's own) is let go of,
+    // and its bytes are taken now.
+    let mut until = first;
+    for block in due {
+        if block >= until {
+            until = hole_at(block).end;
+            #[cfg(feature = "diagnostics")]
+            {
+                tally(9, 1);
+                tally(HOLES_HELD_ASKED, 1);
+            }
+        }
+        if block >= until {
+            if remember {
+                note_answer(block, FILLED);
+            }
+            came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
+        }
+    }
     let rest = rest();
     stage.next("watch: guard protect");
-    let found = Found { came: &came, keep: &keep, kept, told };
+    let found = Found { came: &came, keep: &keep, kept, told, frame };
     if port_guard() {
         // (Renderer port #6: known for a view from now on.)
         if !VIEWS.all(first, last) {
@@ -3526,29 +3631,47 @@ struct Found<'a> {
     kept: Kept,
     /// [`TOLD`] before the questions.
     told: u64,
+    /// [`this_frame`] before the questions.
+    frame: u32,
 }
 
 impl Found<'_> {
     fn note(&self, g: &mut Guards) {
         for &(block, view) in self.came {
-            // Noted by `check`, and not let go of: filled with nobody telling.
+            // Noted by `check`, or held by `LEONIDA_HOLES_KEPT`, and not let go of: filled with nobody telling.
             if g.kept.remove(block) {
                 untold(block);
+            }
+            // (Held: found filled by its look once a frame.)
+            if g.held.remove(block) {
+                PUBLISHED.clear(block);
             }
             if g.absent.remove(block) && !view {
                 g.foreign.insert(block);
             }
         }
-        keep_holes(g, self.keep, self.kept, self.told);
+        keep_holes(g, self.keep, self.kept, self.told, self.frame);
     }
+}
+
+/// Of `[first, last)`, the holes `LEONIDA_HOLES_KEPT` holds that were not looked at in `frame` ([`LOOKED`]), in
+/// order: noted looked at now, by the caller, which asks about them.
+fn held_to_look_at(g: &Guards, first: usize, last: usize, frame: u32) -> Vec<usize> {
+    let mut due = Vec::new();
+    for word in first / 64..last.div_ceil(64) {
+        let held = g.held.word(word) & g.kept.word(word) & in_word(word * 64, first, last);
+        due.extend(BitsOf(held).map(|bit| word * 64 + bit).filter(|&block| LOOKED.claim(block, frame)));
+    }
+    due
 }
 
 /// With the guards held alone: the holes `keep` (the block asked about, and the block) that a refresh found again,
 /// held as `LEONIDA_HOLES_KEPT` asks ([`Kept`]; with `check`, noted only). They were asked about with the lock not
 /// held: if the runtime told anything since (`told`, [`TOLD`]), each region is asked about again first, under the
 /// lock, where nothing can be told meanwhile. What the runtime tells after lets go of them ([`Guards::forget_hole`],
-/// [`title_memory_allocated`]).
-fn keep_holes(g: &Guards, keep: &[(usize, usize)], kept: Kept, told: u64) {
+/// [`title_memory_allocated`]); what nobody tells, the guard's look at them once a frame from the next frame on
+/// (`frame`, [`LOOKED`]).
+fn keep_holes(g: &Guards, keep: &[(usize, usize)], kept: Kept, told: u64, frame: u32) {
     if keep.is_empty() {
         return;
     }
@@ -3570,7 +3693,12 @@ fn keep_holes(g: &Guards, keep: &[(usize, usize)], kept: Kept, told: u64) {
             continue;
         }
         g.kept.insert(block);
-        if kept != Kept::Check && g.held.insert(block) {
+        if kept == Kept::Check {
+            continue;
+        }
+        // Looked at this frame: by this question.
+        LOOKED.claim(block, frame);
+        if g.held.insert(block) {
             #[cfg(feature = "diagnostics")]
             tally(HOLES_HELD, 1);
         }
@@ -6224,7 +6352,7 @@ mod tests {
         assert!(!unsafe { VirtualAlloc((r + BLOCK) as *const _, BLOCK, MEM_COMMIT, PAGE_READWRITE) }.is_null());
         title_memory_allocated(r + BLOCK, BLOCK);
         let first = r / BLOCK;
-        keep_holes(&guards(), &[(first, first), (first, first + 1)], Kept::All, told);
+        keep_holes(&guards(), &[(first, first), (first, first + 1)], Kept::All, told, this_frame());
         {
             let g = guards();
             assert!(g.held.contains(first), "still a hole");
@@ -6256,6 +6384,219 @@ mod tests {
         assert!(guards().held.contains(p / BLOCK), "held without the switch");
         given_back(r, 2, false);
         given_back(p, 1, true);
+    }
+
+    /// The next frame, for this thread's guards.
+    fn next_frame() {
+        FRAME_IN_TEST.set(FRAME_IN_TEST.get() + 1);
+    }
+
+    /// A view of a section of `blocks` blocks reserved (`SEC_RESERVE`, as `xmem` makes its page pool), the blocks
+    /// `committed` committed: the section, and the view's address. The rest are holes in a plain reservation of a
+    /// view, as nearly all a refresh asks about again in game.
+    fn reserved_view(blocks: usize, committed: &[usize]) -> (windows_sys::Win32::Foundation::HANDLE, usize) {
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, SEC_RESERVE};
+        // SAFETY: a section of our own, its view, and commits in it.
+        unsafe {
+            let section = CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_RESERVE,
+                0,
+                (blocks * BLOCK) as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let at = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, blocks * BLOCK).Value as usize;
+            assert_ne!(at, 0);
+            for &block in committed {
+                assert!(!VirtualAlloc((at + block * BLOCK) as *const _, BLOCK, MEM_COMMIT, PAGE_READWRITE).is_null());
+            }
+            (section, at)
+        }
+    }
+
+    /// What was noted of the view of `blocks` blocks at `at` is forgotten, the view unmapped and the section closed.
+    fn view_given_back(section: windows_sys::Win32::Foundation::HANDLE, at: usize, blocks: usize) {
+        use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+        title_memory_unmapping(at, blocks * BLOCK);
+        // SAFETY: our view and our section.
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut _ });
+            windows_sys::Win32::Foundation::CloseHandle(section);
+        }
+    }
+
+    /// `LEONIDA_HOLES_KEPT=all`: a held hole filled with nobody telling is found at the next frame's look at the held
+    /// holes, and the refresh takes its bytes. Committed directly in a plain reservation (the title's own
+    /// `VirtualAlloc`), and committed through another view of a reserved section (`xmem`'s page pool), which
+    /// commits the page at every view of it with no word to the runtime.
+    #[test]
+    fn a_held_hole_filled_with_nobody_telling_is_found_the_next_frame() {
+        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile};
+        if !known_holes() {
+            return;
+        }
+        let _kept = KeptHere::set(Kept::All);
+        // A plain reservation, its third block committed directly. (The first stays a hole: the range is known
+        // for a view by it.)
+        let r = reserved(3);
+        let look = || guard(r, r + 3 * BLOCK).expect("as a view");
+        look();
+        look();
+        assert_eq!(questions(look).0, 0, "held");
+        // SAFETY: our reservation.
+        assert!(!unsafe { VirtualAlloc((r + 2 * BLOCK) as *const _, BLOCK, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        // SAFETY: the page just committed.
+        unsafe { ((r + 2 * BLOCK + 8) as *mut u8).write(7) };
+        let untold = UNTOLD_IN_TEST.get();
+        next_frame();
+        let written = look();
+        assert!(written.contains(&(r / BLOCK + 2)), "the committed block's bytes are taken: {written:?}");
+        assert!(!guards().held.contains(r / BLOCK + 2), "no hole held any more");
+        assert_eq!(UNTOLD_IN_TEST.get() - untold, 1, "counted as filled with nobody telling");
+        given_back(r, 3, false);
+        // A reserved section's view, its first block committed; its third committed through another view.
+        let (section, at) = reserved_view(3, &[0]);
+        let look = || guard(at, at + 3 * BLOCK).expect("a view");
+        look();
+        look();
+        assert_eq!(questions(look).0, 0, "held");
+        // SAFETY: a second view of our section; a commit and a write in it.
+        let other = unsafe {
+            let other = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 3 * BLOCK).Value as usize;
+            assert_ne!(other, 0);
+            assert!(!VirtualAlloc((other + 2 * BLOCK) as *const _, BLOCK, MEM_COMMIT, PAGE_READWRITE).is_null());
+            ((other + 2 * BLOCK + 8) as *mut u8).write(9);
+            other
+        };
+        assert_eq!(protection(at + 2 * BLOCK), PAGE_READWRITE, "committed at the first view too");
+        // SAFETY: the page, committed at every view of it.
+        assert_eq!(unsafe { ((at + 2 * BLOCK + 8) as *const u8).read() }, 9, "the same page at the first view");
+        let untold = UNTOLD_IN_TEST.get();
+        next_frame();
+        let written = look();
+        assert!(written.contains(&(at / BLOCK + 2)), "the committed block's bytes are taken: {written:?}");
+        assert!(!guards().held.contains(at / BLOCK + 2), "no hole held any more");
+        assert_eq!(UNTOLD_IN_TEST.get() - untold, 1, "counted as filled with nobody telling");
+        // SAFETY: our second view.
+        unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: other as *mut _ }) };
+        view_given_back(section, at, 3);
+    }
+
+    /// `LEONIDA_HOLES_KEPT=all`: the held holes a refresh reads are looked at once a frame, one question a run of
+    /// them (a region of holes), whatever the refreshes of that frame; none the frame they were held in.
+    #[test]
+    fn held_holes_are_asked_about_once_a_frame_a_run() {
+        if !known_holes() {
+            return;
+        }
+        let _kept = KeptHere::set(Kept::All);
+        // Three runs of holes: blocks 1-2, 4-5 and 7.
+        let (section, at) = reserved_view(8, &[0, 3, 6]);
+        let look = || guard(at, at + 8 * BLOCK).expect("a view");
+        look();
+        // (At least: what the runtime tells meanwhile, of other tests' memory too, has the holes asked again under
+        // the lock before they are held.)
+        assert!(questions(look).0 >= 3, "looked at again, and held");
+        assert_eq!(questions(look).0, 0, "held this frame");
+        #[cfg(feature = "diagnostics")]
+        let before = ask_totals();
+        for frame in 0..2 {
+            next_frame();
+            assert_eq!(questions(look).0, 3, "frame {frame}: a question a run");
+            for _ in 0..3 {
+                let (asked, written) = questions(look);
+                assert_eq!(asked, 0, "frame {frame}: looked at this frame already");
+                assert!(written.is_empty(), "{written:?}");
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            let held_asked = ASK_NAMES.iter().position(|n| *n == "holes_held_asked").expect("no holes_held_asked");
+            // (At least: other tests' guards count as well.)
+            let came = ask_totals()[held_asked] - before[held_asked];
+            assert!(came >= 6, "{came} counted");
+        }
+        view_given_back(section, at, 8);
+    }
+
+    /// `LEONIDA_HOLES_KEPT=all`: a held hole that is a hole still when looked at in the next frame stays held, and
+    /// counts as nothing filled.
+    #[test]
+    fn a_held_hole_still_empty_stays_held() {
+        if !known_holes() {
+            return;
+        }
+        let _kept = KeptHere::set(Kept::All);
+        let r = reserved(2);
+        let look = || guard(r, r + 2 * BLOCK).expect("as a view");
+        look();
+        look();
+        let untold = UNTOLD_IN_TEST.get();
+        next_frame();
+        let (asked, written) = questions(look);
+        assert_eq!(asked, 1, "looked at once");
+        assert!(written.is_empty(), "{written:?}");
+        {
+            let g = guards();
+            assert!((0..2).all(|block| g.held.contains(r / BLOCK + block)), "held still");
+        }
+        assert_eq!(UNTOLD_IN_TEST.get(), untold, "nothing filled");
+        given_back(r, 2, false);
+    }
+
+    /// With `LEONIDA_HOLES_KEPT` off, nothing changes: a placeholder held at the first look is not looked at once a
+    /// frame (only [`look_at_holes`]' part), and a plain hole is asked about at every refresh, never held.
+    #[test]
+    fn with_the_switch_off_the_holes_are_asked_as_before() {
+        if !known_holes() {
+            return;
+        }
+        let _kept = KeptHere::set(Kept::Off);
+        let (p, r) = (placeholder(2), reserved(2));
+        let in_placeholder = || guard(p, p + 2 * BLOCK).expect("as a view");
+        let plain = || guard(r, r + 2 * BLOCK).expect("as a view");
+        in_placeholder();
+        plain();
+        for frame in 0..2 {
+            next_frame();
+            assert_eq!(questions(in_placeholder).0, 0, "frame {frame}: the placeholder is held, as before");
+            for _ in 0..2 {
+                assert_eq!(questions(plain).0, 1, "frame {frame}: the plain hole is asked about at every refresh");
+            }
+        }
+        {
+            let g = guards();
+            assert!((0..2).all(|block| g.held.contains(p / BLOCK + block)));
+            assert!((0..2).all(|block| !g.held.contains(r / BLOCK + block)), "plain holes are never held");
+        }
+        given_back(p, 2, true);
+        given_back(r, 2, false);
+    }
+
+    /// `LEONIDA_HOLES_KEPT=all`: a block it holds is never known by its bits ([`PUBLISHED`]), even when an asking
+    /// that took it just before it was held publishes it: its range goes to the guard, which looks at it once a
+    /// frame.
+    #[test]
+    fn a_block_the_switch_holds_is_never_known_by_its_bits() {
+        if !known_holes() {
+            return;
+        }
+        let _kept = KeptHere::set(Kept::All);
+        let r = reserved(2);
+        let look = || guard(r, r + 2 * BLOCK).expect("as a view");
+        look();
+        look();
+        // An asking that took the blocks before they were held publishes them after.
+        publish([r / BLOCK, r / BLOCK + 1]);
+        assert!(!published(r, r + 2 * BLOCK), "held by the switch: not known by its bits");
+        // SAFETY: our reservation.
+        assert!(!unsafe { VirtualAlloc((r + BLOCK) as *const _, BLOCK, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        next_frame();
+        let (now, written) = writes(r, r + 2 * BLOCK, true).expect("as a view");
+        assert!(written.contains(&(r / PAGE + 1, now)), "the committed block is taken: {written:?}");
+        given_back(r, 2, false);
     }
 
     /// A refresh during a change of mapping guards nothing the runtime has
