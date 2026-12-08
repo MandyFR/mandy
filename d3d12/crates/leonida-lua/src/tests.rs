@@ -517,6 +517,73 @@ fn a_loop_that_never_ends_runs_out_of_time_even_inside_pcall() {
 }
 
 #[test]
+fn a_loop_of_native_calls_runs_out_of_time_too() {
+    // `string.rep` runs no VM instructions, and each loop runs fewer than the
+    // hook's 4000 (about 6 an iteration): only a look at the clock when a
+    // function is called sees the deadline. Unchecked, each loop takes many
+    // times the budget (about 70 times on a fast desktop, in a debug build).
+    let config = Config {
+        budget: Budget {
+            call: Duration::from_millis(20),
+            load: Duration::from_secs(2),
+        },
+    };
+    let native = "for i = 1, 200 do local s = string.rep('x', 4 << 20) end";
+    let plain = format!("leonida.on('frame', function() {native} leonida.log('done') end)");
+    let in_pcall = format!(
+        "leonida.on('frame', function() pcall(function() {native} end) leonida.log('done') end)"
+    );
+    let in_coroutine = format!(
+        "leonida.on('frame', function()
+             coroutine.resume(coroutine.create(function() {native} end))
+             leonida.log('done')
+         end)"
+    );
+    let (_d, fake, mut rt) = rig_with(
+        &[
+            ("a_native", &plain),
+            ("b_pcall", &in_pcall),
+            ("c_coroutine", &in_coroutine),
+            (
+                "d_ok",
+                "leonida.on('frame', function() leonida.log('ok') end)",
+            ),
+        ],
+        config,
+    );
+    pass(&mut rt, 1);
+    for name in ["a_native", "b_pcall", "c_coroutine"] {
+        assert!(
+            matches!(status(&rt, name), Status::Failed(w) if w.contains("time budget")),
+            "{name}: {:?}",
+            status(&rt, name)
+        );
+        assert!(
+            !fake.of(name).iter().any(|l| l == "done"),
+            "{name}: {:?}",
+            fake.of(name)
+        );
+    }
+    assert_eq!(fake.of("d_ok"), ["ok"]);
+}
+
+#[test]
+fn a_call_that_panics_leaves_no_deadline_behind() {
+    // Between calls nothing is timed: a call that ended by unwinding must not
+    // leave its deadline for what the host runs next (setting a mod up).
+    let guard = crate::sandbox::Guard::default();
+    let lua = crate::sandbox::new_lua(&guard).unwrap();
+    let setup: mlua::Function = lua.load("return function() end").eval().unwrap();
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        guard.run(Duration::ZERO, || panic!("the host's own fault"))
+    }));
+    assert!(unwound.is_err());
+    std::thread::sleep(Duration::from_millis(2));
+    setup.call::<()>(()).unwrap();
+    assert!(!guard.tripped());
+}
+
+#[test]
 fn a_yield_still_goes_through_pcall() {
     let code = r#"
         local co = coroutine.create(function() local ok, v = pcall(coroutine.yield, 1); return v end)
@@ -1779,6 +1846,13 @@ fn a_mods_choice_steps_through_its_names_and_calls_back_with_the_one_picked() {
         leonida.log("get", c:get())
         leonida.log("set", c:set(3), c:get(), c:set(4), c:set(0), c:get())
         leonida.log("empty", pcall(page.choice, page, "None", {}, 1))
+        local many = {}
+        for i = 1, 65 do many[i] = "n" .. i end
+        leonida.log("many", pcall(page.choice, page, "Many", many, 1))
+        leonida.log("float", c:set(1.0), c:get(), c:set(1.5), c:get())
+        local d = page:choice("Odd start", {"x", "y"}, -3)
+        leonida.log("odd", d:get())
+        c:set(3)
     "#,
     )]);
     let pages = fake.pages.borrow().last().unwrap().clone();
@@ -1793,6 +1867,9 @@ fn a_mods_choice_steps_through_its_names_and_calls_back_with_the_one_picked() {
     assert_eq!(logs[0], "get 2");
     assert_eq!(logs[1], "set true 3 false false 3");
     assert!(logs[2].starts_with("empty false"), "{logs:?}");
+    assert!(logs[3].starts_with("many false"), "{logs:?}");
+    assert_eq!(logs[4], "float true 1 false 1");
+    assert_eq!(logs[5], "odd 1");
     fake.logs.borrow_mut().clear();
     *fake.events.borrow_mut() = vec![Event {
         page: 0,
@@ -1801,4 +1878,13 @@ fn a_mods_choice_steps_through_its_names_and_calls_back_with_the_one_picked() {
     }];
     pass(&mut rt, 1);
     assert_eq!(fake.of("a"), ["picked 1"]);
+    // A name the choice does not have: no callback.
+    fake.logs.borrow_mut().clear();
+    *fake.events.borrow_mut() = vec![Event {
+        page: 0,
+        item: 0,
+        value: MenuValue::Index(7),
+    }];
+    pass(&mut rt, 1);
+    assert!(fake.of("a").is_empty(), "{:?}", fake.of("a"));
 }

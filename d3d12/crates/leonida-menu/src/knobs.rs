@@ -189,10 +189,13 @@ pub struct ScriptHook {
     pub command: fn(text: &str) -> Result<(), String>,
     /// The title's natives by their hashes, each with its argument slots, called in this order on the
     /// title's next update. The arguments are the asker's: a wrong one can end the title.
-    pub natives: fn(calls: Vec<(u64, Vec<u64>)>) -> Result<(), String>,
-    /// The results of the batches done since the last call, one a batch: the first four result slots of each
-    /// native (`None` for one the title does not have or that failed), and what the batch left in the scratch.
-    pub results: fn() -> Vec<(Vec<Option<[u64; 4]>>, Vec<u64>)>,
+    /// `owner` is the asking mod's own number ([`script_owner`]): its results go to it alone. The answer is
+    /// the batch's ticket, which its results carry.
+    pub natives: fn(owner: u64, calls: Vec<(u64, Vec<u64>)>) -> Result<u64, String>,
+    /// The results of `owner`'s batches done since its last call, oldest first, each with its ticket: the first
+    /// four result slots of each native (`None` for one the title does not have or that failed), and what the
+    /// batch left in the scratch.
+    pub results: fn(owner: u64) -> Vec<(u64, Vec<Option<[u64; 4]>>, Vec<u64>)>,
     /// Where the scratch is: 32 slots of 8 bytes, zeroed before each batch, for the natives that write what
     /// they find through a pointer. `None` when there is none.
     pub scratch: fn() -> Option<u64>,
@@ -206,6 +209,18 @@ pub struct ScriptHook {
 }
 
 static SCRIPT: OnceLock<ScriptHook> = OnceLock::new();
+
+/// The most natives one batch may hold, and the most argument slots one native.
+pub const MAX_NATIVES: usize = 64;
+pub const MAX_NATIVE_SLOTS: usize = 32;
+
+static OWNERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A number of its own for a mod's script each time one is loaded: a reloaded mod is a new owner, so the
+/// batches its earlier self asked for are never taken as its own.
+pub fn script_owner() -> u64 {
+    OWNERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 
 /// The runtime can do what scripts ask (once; later calls change nothing).
 pub fn provide_script(hook: ScriptHook) {

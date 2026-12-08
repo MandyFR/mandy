@@ -16,7 +16,7 @@
 //!   invincible, through the title's natives found by their handlers: `leonida_loader::natives`),
 //!   `teleport <x> <y> <z>` (the title's own teleport, SET_ENTITY_COORDS, in the world's coordinates; the menu's
 //!   Teleport page goes there too), `lift <metres>` (that far above the player's place in the world),
-//!   and
+//!   `action <menu id>` (a menu action, such as `action weapons.all`) and
 //!   `native <0x hash> [slots]` (any native, its results into the log: the arguments are the asker's).
 //! - `LEONIDA_GAME_ACTIONS_WARP=1` lets a teleport write the ped's position on the title's thread: an
 //!   experiment, the title's own function for moving a ped was not found.
@@ -36,6 +36,9 @@ use leonida_menu::model::Value;
 
 use crate::out::{say, say_err};
 use crate::player::mem;
+
+mod effects;
+mod weapons;
 
 /// The title's deferred call takes four words: what the function is given, the function, how its argument is
 /// copied into the queue and how the copy is dropped (the pattern of `Site::Defer` fills them in that order).
@@ -84,9 +87,11 @@ pub enum Request {
     /// arguments are the caller's to get right).
     Native { hash: u64, args: Vec<u64> },
     /// Natives a mod's script asks for (`leonida.natives`): each with its argument slots, their results kept for it.
-    Natives(Vec<(u64, Vec<u64>)>),
+    Natives { owner: u64, ticket: u64, calls: Vec<(u64, Vec<u64>)> },
     /// What the runtime sees of the title, into the log.
     Info,
+    /// A trainer action done by natives ([`effects`]), by its index there.
+    Effect(usize),
 }
 
 /// The title's functions, each at the address its pattern gave.
@@ -116,7 +121,6 @@ static BROKEN: AtomicBool = AtomicBool::new(false);
 /// The wanted level last seen (-1: not yet), and whether the menu wants it read again.
 static WANTED: AtomicI32 = AtomicI32::new(-1);
 static SAMPLE: AtomicBool = AtomicBool::new(false);
-static NEVER_WANTED: AtomicBool = AtomicBool::new(false);
 /// God mode as last asked, and the update it was last given to the title at: kept up (a ped made anew, after a
 /// death or a switch of character, is not invincible).
 static GOD: AtomicBool = AtomicBool::new(false);
@@ -307,19 +311,17 @@ struct SpawnedPlaces {
     reference_of: usize,
 }
 
-/// An entity keeps its id here (the title's spawn reads it there when the vehicle is made).
-const ENTITY_ID: usize = 0x9C;
-
 /// The spawned vehicle as a script sees it: the id it was read for and its reference, while the title has it.
-/// `hold`: a spawn is asked and not done yet, the vehicle before it is not given any more.
+/// `pending`: spawns a script asked that the title's thread has not taken yet; while there are any, the vehicle
+/// before them is not given any more. Each one taken counts down, done or not.
 struct Spawned {
     wanted: bool,
-    hold: bool,
+    pending: u32,
     id: u32,
     reference: Option<[u64; 2]>,
 }
 
-static SPAWNED: Mutex<Spawned> = Mutex::new(Spawned { wanted: false, hold: false, id: 0, reference: None });
+static SPAWNED: Mutex<Spawned> = Mutex::new(Spawned { wanted: false, pending: 0, id: 0, reference: None });
 static SPAWNED_PLACES: OnceLock<Result<SpawnedPlaces, String>> = OnceLock::new();
 
 /// Where a vehicle cheat's handler at `at` calls, if it is one: `sub rsp, 28h; mov rcx, imm64` (the model's key),
@@ -424,6 +426,10 @@ fn parse_command(text: &str) -> Result<Command, String> {
         "god" => Request::God(int(0)? != 0),
         "teleport" => Request::Teleport { to: [float(0)?, float(1)?, float(2)?] },
         "lift" => Request::Lift(float(0)?),
+        "action" => {
+            let id = rest.first().ok_or("action: a menu id")?;
+            Request::Effect(effects::action_index(id).ok_or_else(|| format!("action: {id} is not a menu action"))?)
+        }
         "native" => {
             let slot = |word: &str| -> Result<u64, String> {
                 match word.strip_prefix("0x") {
@@ -742,6 +748,11 @@ impl Game {
                 Ok(format!("ped at {here:?}: its position is written as {to:?} for {frames} frames"))
             }
             Request::Spawn(key) => {
+                // Taken now, done or not: the next vehicle read is this spawn's, or the one there was.
+                {
+                    let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+                    spawned.pending = spawned.pending.saturating_sub(1);
+                }
                 self.ped().ok_or("no player")?;
                 let spawn = self.spawn_function()?;
                 let call: unsafe extern "win64" fn(u64) =
@@ -751,7 +762,9 @@ impl Game {
                 unsafe { call(key) };
                 // The vehicle before is gone or going: the next one read is this spawn's.
                 let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
-                (spawned.hold, spawned.id, spawned.reference) = (false, 0, None);
+                (spawned.id, spawned.reference) = (0, None);
+                // SAFETY: on the title's thread, from the deferred call.
+                unsafe { effects::spawned(self, frame) };
                 Ok(format!("vehicle {key:#018x} asked of the title's spawn (+{:#x})", spawn - self.base))
             }
             Request::God(on) => {
@@ -794,7 +807,7 @@ impl Game {
                 // SAFETY: as above.
                 unsafe { self.perform(&Request::Teleport { to: [x, y, z + by] }, frame) }
             }
-            Request::Natives(_) => Err("a script's natives are done by the update itself".into()),
+            Request::Natives { .. } => Err("a script's natives are done by the update itself".into()),
             Request::Native { hash, ref args } => {
                 // SAFETY: forwarded from this function's contract; the arguments are the asker's.
                 let out = unsafe { self.native(hash, args) }?;
@@ -802,6 +815,8 @@ impl Game {
             }
             // SAFETY: forwarded from this function's contract.
             Request::Info => Ok(unsafe { self.info(frame) }),
+            // SAFETY: forwarded from this function's contract.
+            Request::Effect(index) => unsafe { effects::run(self, index) },
         }
     }
 
@@ -865,11 +880,15 @@ impl Game {
     unsafe fn keep_spawned(&self) {
         {
             let spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
-            if !spawned.wanted || spawned.hold {
+            if !spawned.wanted || spawned.pending > 0 {
                 return;
             }
         }
-        let places = match SPAWNED_PLACES.get_or_init(|| {
+        // Out of the world (title screen, loading) the spawn's id is not looked at.
+        if self.ped().is_none() {
+            return;
+        }
+        let at = match SPAWNED_PLACES.get_or_init(|| {
             let places = self.spawned_places();
             match &places {
                 Ok(p) => log(&format!(
@@ -885,14 +904,18 @@ impl Game {
             Ok(places) => *places,
             Err(_) => return,
         };
-        let id = read_u32(places.id).unwrap_or(0x1FFFF);
+        let id = read_u32(at.id).unwrap_or(0x1FFFF);
         let entity_of: unsafe extern "win64" fn(u32) -> usize =
             // SAFETY: the function the title's spawn calls with this id, taken from its code.
-            unsafe { std::mem::transmute(places.entity_of) };
+            unsafe { std::mem::transmute(at.entity_of) };
         // SAFETY: as the spawn calls it on this thread; it answers 0 for an id with no entity.
+        // 0x1FFFF is the spawn's "none"; 0 can be a vehicle's id (the first of the pool), it is checked below.
         let entity = if id & 0x1FFFF == 0x1FFFF { 0 } else { unsafe { entity_of(id) } };
         // The entity must be the one with this id, or it is not what the reference is made of.
-        let entity = if entity != 0 && read_u32(entity + ENTITY_ID) == Some(id) { entity } else { 0 };
+        let entity = match entity.checked_add(places::ENTITY_ID_AT) {
+            Some(id_at) if entity >= 0x10000 && read_u32(id_at) == Some(id) => entity,
+            _ => 0,
+        };
         let known = {
             let spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
             spawned.id == id && spawned.reference.is_some()
@@ -904,14 +927,20 @@ impl Game {
         } else {
             let reference_of: unsafe extern "win64" fn(usize, *mut [u64; 2], u32) =
                 // SAFETY: the function the title's vehicle search calls with an entity, taken from its code.
-                unsafe { std::mem::transmute(places.reference_of) };
-            let mut slots = [0u64; 2];
+                unsafe { std::mem::transmute(at.reference_of) };
+            // Aligned as the natives' slots are, should the title store the two at once.
+            #[repr(C, align(16))]
+            struct Two([u64; 2]);
+            let mut slots = Two([0; 2]);
             // SAFETY: as that search calls it on this thread: the entity, where its two slots go, and 2.
-            unsafe { reference_of(entity, &mut slots, 2) };
-            (slots != [0, 0]).then_some(slots)
+            unsafe { reference_of(entity, &mut slots.0, 2) };
+            (slots.0 != [0, 0]).then_some(slots.0)
         };
         let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
-        if !spawned.hold {
+        if spawned.pending == 0 {
+            if (spawned.id, spawned.reference.is_some()) != (id, reference.is_some()) {
+                log(&format!("the spawned vehicle: id {id:#x}, {}", if reference.is_some() { "read" } else { "none" }));
+            }
             (spawned.id, spawned.reference) = (id, reference);
         }
     }
@@ -1016,7 +1045,7 @@ impl Game {
         let asked: Vec<Request> = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
         for request in asked {
             // A script's natives: done here, with no line a batch in the log (a script asks every update).
-            if let Request::Natives(calls) = &request {
+            if let Request::Natives { owner, ticket, calls } = &request {
                 // SAFETY: forwarded from this function's contract; the arguments are the script's.
                 // The scratch is this batch's: zeroed before it, copied out after it (only this thread writes it).
                 let scratch = script_scratch();
@@ -1026,13 +1055,7 @@ impl Game {
                 let out: Vec<Option<[u64; 4]>> = calls.iter().map(|(hash, args)| unsafe { self.native(*hash, args) }.ok()).collect();
                 // SAFETY: as above.
                 let left = unsafe { std::slice::from_raw_parts(scratch, SCRATCH_SLOTS) }.to_vec();
-                let out = (out, left);
-                let mut kept = SCRIPT_RESULTS.lock().unwrap_or_else(|e| e.into_inner());
-                // A script that never reads them does not fill the memory: the oldest go.
-                if kept.len() >= 64 {
-                    kept.pop_front();
-                }
-                kept.push_back(out);
+                keep_result(*owner, *ticket, out, left);
                 continue;
             }
             // SAFETY: forwarded from this function's contract.
@@ -1043,20 +1066,13 @@ impl Game {
         }
         // SAFETY: forwarded from this function's contract.
         unsafe { self.keep_spawned() };
-        let never = NEVER_WANTED.load(Ordering::Relaxed);
-        if (SAMPLE.swap(false, Ordering::Relaxed) || never)
+        if SAMPLE.swap(false, Ordering::Relaxed)
             && self.sites.has(WANTED_SITES)
             && let Some(ped) = self.ped()
         {
             // SAFETY: forwarded from this function's contract.
             let level = unsafe { self.wanted_level(ped) }.unwrap_or(-1);
             WANTED.store(level, Ordering::Relaxed);
-            if never && level > 0 {
-                // SAFETY: forwarded from this function's contract.
-                if let Err(why) = unsafe { self.perform(&Request::Wanted(0), frame) } {
-                    log(&format!("update {frame}: never wanted: {why}"));
-                }
-            }
         }
         if WORLD_ON.load(Ordering::Relaxed) && frame >= WORLD_AT.load(Ordering::Relaxed) + WORLD_EVERY {
             WORLD_AT.store(frame, Ordering::Relaxed);
@@ -1071,6 +1087,10 @@ impl Game {
                 log(&format!("update {frame}: god mode kept up: {why}"));
             }
         }
+        // SAFETY: forwarded from this function's contract.
+        unsafe { effects::keep_up(self, frame) };
+        // SAFETY: forwarded from this function's contract.
+        unsafe { effects::tracker_after_spawn(self, frame) };
         if CLOCK_SYNC.load(Ordering::Relaxed) && self.sites.has(CLOCK_SITES) {
             let (hour, minute, second) = local_time();
             if self.clock().is_some_and(|(h, m, _)| (h, m) != (hour, minute)) {
@@ -1107,10 +1127,13 @@ fn work_waits(frame: u64) -> bool {
     asked
         || SAMPLE.load(Ordering::Relaxed)
         || WARP.try_lock().is_ok_and(|w| w.is_some())
+        // A script reads the spawned vehicle: kept up as the rest.
+        || (frame.is_multiple_of(30) && SPAWNED.try_lock().is_ok_and(|s| s.wanted))
         // What is kept up is looked at twice a second or so.
-        || (frame.is_multiple_of(30) && (NEVER_WANTED.load(Ordering::Relaxed) || CLOCK_SYNC.load(Ordering::Relaxed)))
+        || (frame.is_multiple_of(30) && CLOCK_SYNC.load(Ordering::Relaxed))
         || (GOD.load(Ordering::Relaxed) && frame >= GOD_AT.load(Ordering::Relaxed) + GOD_EVERY)
         || (WORLD_ON.load(Ordering::Relaxed) && frame >= WORLD_AT.load(Ordering::Relaxed) + WORLD_EVERY)
+        || effects::waits(frame)
 }
 
 /// How many of the title's updates apart god mode is given to the player again while it is on.
@@ -1166,21 +1189,54 @@ unsafe extern "win64" fn copy_ticket(to: *mut u32, from: *const u32) {
 
 unsafe extern "win64" fn drop_ticket(_ticket: *mut u32) {}
 
-/// What the natives a script asked for gave, a list a batch, until the script takes them.
-static SCRIPT_RESULTS: Mutex<VecDeque<(Vec<Option<[u64; 4]>>, Vec<u64>)>> = Mutex::new(VecDeque::new());
+/// What the natives a script asked for gave, a list a batch with its owner, its ticket and what it left in the
+/// scratch, until that owner takes them.
+type ScriptResult = (u64, u64, Vec<Option<[u64; 4]>>, Vec<u64>);
+static SCRIPT_RESULTS: Mutex<VecDeque<ScriptResult>> = Mutex::new(VecDeque::new());
+/// The most results kept for all scripts: one that never reads its own, or a mod reloaded with batches still
+/// to come, does not fill the memory (the oldest go).
+const RESULTS_KEPT: usize = 64;
+/// The most requests of scripts waiting for the title's thread (while it loads or stands still).
+const QUEUE_MAX: usize = 256;
+static TICKETS: AtomicU64 = AtomicU64::new(1);
+static EXITING: AtomicBool = AtomicBool::new(false);
 
 /// How many 8-byte slots the scratch of a script's natives has.
 const SCRATCH_SLOTS: usize = 32;
 
 /// The scratch: memory of ours the natives of a batch may write through the pointers a script gives them
-/// (`leonida.native_scratch`), made once and kept for the run.
+/// (`leonida.native_scratch`), made once and kept for the run; on 16 bytes, as the natives' own slots
+/// ([`Slots`]), for the handlers that store a vector there whole.
 fn script_scratch() -> *mut u64 {
+    #[repr(C, align(16))]
+    struct Scratch([u64; SCRATCH_SLOTS]);
     static AT: OnceLock<usize> = OnceLock::new();
-    *AT.get_or_init(|| Box::leak(Box::new([0u64; SCRATCH_SLOTS])).as_mut_ptr() as usize) as *mut u64
+    *AT.get_or_init(|| Box::leak(Box::new(Scratch([0; SCRATCH_SLOTS]))).0.as_mut_ptr() as usize) as *mut u64
 }
 
 fn script_scratch_address() -> Option<u64> {
     Some(script_scratch() as u64)
+}
+
+fn keep_result(owner: u64, ticket: u64, out: Vec<Option<[u64; 4]>>, scratch: Vec<u64>) {
+    let mut kept = SCRIPT_RESULTS.lock().unwrap_or_else(|e| e.into_inner());
+    while kept.len() >= RESULTS_KEPT {
+        kept.pop_front();
+    }
+    kept.push_back((owner, ticket, out, scratch));
+}
+
+/// A script's request, queued unless the work in the title failed or too many wait already.
+fn ask_for_script(request: Request) -> Result<(), String> {
+    if BROKEN.load(Ordering::Relaxed) {
+        return Err("the runtime's work in the title failed earlier: nothing more is done there".into());
+    }
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if queue.len() >= QUEUE_MAX {
+        return Err(format!("{QUEUE_MAX} requests wait for the title already: asked again later"));
+    }
+    queue.push_back(request);
+    Ok(())
 }
 
 /// `leonida.game(text)`: one of the commands of `LEONIDA_GAME_ACTIONS_RUN`, queued.
@@ -1192,30 +1248,47 @@ fn script_command(text: &str) -> Result<(), String> {
             Request::Weather(found.ok_or_else(|| format!("the title has no weather type named {name}"))? as u32)
         }
     };
-    log(&format!("a script asks {request:?}"));
-    if matches!(request, Request::Spawn(_)) {
-        // From now the vehicle before is not the script's answer: the title's thread gives the new one.
+    let spawn = matches!(request, Request::Spawn(_));
+    if spawn {
+        // Counted before it is queued, so the title's thread cannot take it first: from now the vehicle before is
+        // not the script's answer.
         let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
-        (spawned.hold, spawned.reference) = (true, None);
+        (spawned.pending, spawned.reference) = (spawned.pending + 1, None);
     }
-    ask(request);
+    if let Err(why) = ask_for_script(request.clone()) {
+        if spawn {
+            let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+            spawned.pending = spawned.pending.saturating_sub(1);
+        }
+        return Err(why);
+    }
+    log(&format!("a script asks {request:?}"));
     Ok(())
 }
 
 /// `leonida.natives(list)`: at most 64 natives of 32 slots each a batch.
-fn script_natives(calls: Vec<(u64, Vec<u64>)>) -> Result<(), String> {
-    if BROKEN.load(Ordering::Relaxed) {
-        return Err("the runtime's work in the title failed earlier: nothing more is done there".into());
+fn script_natives(owner: u64, calls: Vec<(u64, Vec<u64>)>) -> Result<u64, String> {
+    use leonida_menu::knobs::{MAX_NATIVE_SLOTS, MAX_NATIVES};
+    if calls.len() > MAX_NATIVES || calls.iter().any(|(_, args)| args.len() > MAX_NATIVE_SLOTS) {
+        return Err(format!("at most {MAX_NATIVES} natives a batch, of {MAX_NATIVE_SLOTS} argument slots each"));
     }
-    if calls.len() > 64 || calls.iter().any(|(_, args)| args.len() > 32) {
-        return Err("at most 64 natives a batch, of 32 argument slots each".into());
-    }
-    ask(Request::Natives(calls));
-    Ok(())
+    let ticket = TICKETS.fetch_add(1, Ordering::Relaxed);
+    ask_for_script(Request::Natives { owner, ticket, calls })?;
+    Ok(ticket)
 }
 
-fn script_results() -> Vec<(Vec<Option<[u64; 4]>>, Vec<u64>)> {
-    SCRIPT_RESULTS.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect()
+/// `owner`'s results, oldest first; the other scripts' stay.
+fn script_results(owner: u64) -> Vec<(u64, Vec<Option<[u64; 4]>>, Vec<u64>)> {
+    let mut kept = SCRIPT_RESULTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut mine = Vec::new();
+    kept.retain_mut(|(of, ticket, out, scratch)| {
+        if *of != owner {
+            return true;
+        }
+        mine.push((*ticket, std::mem::take(out), std::mem::take(scratch)));
+        false
+    });
+    mine
 }
 
 /// `leonida.spawned_vehicle()`: what the title's thread last read ([`Game::keep_spawned`]); the first call asks
@@ -1223,7 +1296,7 @@ fn script_results() -> Vec<(Vec<Option<[u64; 4]>>, Vec<u64>)> {
 fn script_spawned() -> Option<[u64; 2]> {
     let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
     spawned.wanted = true;
-    if spawned.hold { None } else { spawned.reference }
+    if spawned.pending > 0 { None } else { spawned.reference }
 }
 
 fn script_look(x: f32, y: f32) {
@@ -1233,8 +1306,13 @@ fn script_look(x: f32, y: f32) {
 
 /// `leonida.exit(seconds)`: from a thread of ours, so that what the script wrote is on disk by then.
 fn script_exit(seconds: f32) {
+    let seconds = if seconds.is_finite() { seconds.clamp(0.0, 60.0) } else { 2.0 };
+    // Once: the run ends at the first time asked; a script that asks again starts nothing more.
+    if EXITING.swap(true, Ordering::Relaxed) {
+        return;
+    }
     log(&format!("a script ends the run in {seconds} s"));
-    let wait = Duration::from_secs_f32(if seconds.is_finite() { seconds.clamp(0.0, 60.0) } else { 2.0 });
+    let wait = Duration::from_secs_f32(seconds);
     let _ = std::thread::Builder::new().name("leonida-script-exit".into()).spawn(move || {
         std::thread::sleep(wait);
         std::process::exit(0);
@@ -1301,13 +1379,13 @@ fn available(id: &str) -> Option<Result<(), String>> {
                 .ok_or_else(|| "Not in this executable: the title's natives for it were not found.".to_owned())
         }),
         id if SPAWNS.contains(&id) => game.ready(CHEAT_SITES, true),
-        "player.wanted" | "player.clear_wanted" | "player.never_wanted" => game.ready(WANTED_SITES, true),
+        "player.wanted" | "player.clear_wanted" => game.ready(WANTED_SITES, true),
         "time.hour" | "time.forward" | "time.back" | "time.system" => game.ready(CLOCK_SITES, false),
         "time.paused" => game.ready(PAUSE_SITES, false),
         "weather.type" | "weather.freeze" => game.ready(WEATHER_SITES, false).and_then(|()| {
             game.weather().map(|_| ()).ok_or_else(|| "Not yet: the title's weather types are not loaded.".to_owned())
         }),
-        _ => return None,
+        _ => return effects::available(game, id),
     })
 }
 
@@ -1319,7 +1397,6 @@ fn value(id: &str) -> Option<Value> {
             SAMPLE.store(true, Ordering::Relaxed);
             Value::Number(f64::from(WANTED.load(Ordering::Relaxed).max(0)))
         }
-        "player.never_wanted" => Value::Bool(NEVER_WANTED.load(Ordering::Relaxed)),
         "player.god" => Value::Bool(GOD.load(Ordering::Relaxed)),
         "time.hour" => Value::Number(f64::from(game.clock().map_or(0, |(hour, _, _)| hour))),
         "time.paused" => {
@@ -1335,7 +1412,7 @@ fn value(id: &str) -> Option<Value> {
             Value::Index(shown.unwrap_or(0))
         }
         "weather.freeze" => Value::Bool(game.weather().is_some_and(|w| w.forced != u32::MAX)),
-        _ => return None,
+        _ => return effects::value(id).map(Value::Bool),
     })
 }
 
@@ -1372,10 +1449,6 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
                 if on { "God mode: the title is asked to make the player invincible." } else { "God mode off." }.into(),
             )
         }
-        ("player.never_wanted", Value::Bool(on)) => {
-            NEVER_WANTED.store(on, Ordering::Relaxed);
-            Ok(Some(if on { "The wanted level is cleared whenever it rises." } else { "The wanted level is the title's again." }.into()))
-        }
         ("time.hour", Value::Number(hour)) => {
             let hour = (hour.round() as i32).rem_euclid(24);
             asked(Request::Hour(hour), format!("Asked for {hour}:00."))
@@ -1402,6 +1475,11 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
             if on { Request::WeatherFreeze } else { Request::WeatherFree },
             if on { "Asked for the weather to stay as it is." } else { "Asked for the weather to run again." }.into(),
         ),
+        (id, Value::Bool(on)) if effects::value(id).is_some() => Ok(effects::set(id, on)),
+        (id, _) if effects::action_index(id).is_some() => {
+            let index = effects::action_index(id).unwrap_or_default();
+            asked(Request::Effect(index), format!("Asked the title: {id}."))
+        }
         _ => return None,
     })
 }
@@ -1609,6 +1687,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_scripts_results_go_to_it_alone_and_the_oldest_go_past_the_cap() {
+        // Owners of this test only (the counter of the knobs never gives these).
+        let (a, b) = (u64::MAX - 1, u64::MAX - 2);
+        keep_result(a, 1, vec![Some([1, 0, 0, 0])], Vec::new());
+        keep_result(b, 2, vec![None], vec![7]);
+        keep_result(a, 3, vec![Some([3, 0, 0, 0])], Vec::new());
+        assert_eq!(
+            script_results(a),
+            vec![(1, vec![Some([1, 0, 0, 0])], vec![]), (3, vec![Some([3, 0, 0, 0])], vec![])]
+        );
+        assert_eq!(script_results(a), vec![]);
+        for ticket in 10..10 + RESULTS_KEPT as u64 {
+            keep_result(a, ticket, Vec::new(), Vec::new());
+        }
+        // b's went with the oldest; a keeps the newest RESULTS_KEPT at most.
+        assert_eq!(script_results(b), vec![]);
+        let mine = script_results(a);
+        assert!(mine.len() <= RESULTS_KEPT && mine.last().map(|m| m.0) == Some(9 + RESULTS_KEPT as u64));
+    }
+
+    #[test]
     fn names_hash_as_the_title_hashes_them() {
         assert_eq!(joaat("a"), 0xca2e9442);
         // The two weather names the title's own code asks for by hash.
@@ -1687,13 +1786,14 @@ mod tests {
         assert_eq!(parse_command("god 0"), d(Request::God(false)));
         assert_eq!(parse_command("teleport 1 2.5 -3"), d(Request::Teleport { to: [1.0, 2.5, -3.0] }));
         assert_eq!(parse_command("lift 4"), d(Request::Lift(4.0)));
+        assert_eq!(parse_command("action weapons.all"), d(Request::Effect(effects::action_index("weapons.all").unwrap())));
         assert_eq!(parse_command("native 0x6471F11FF69D8A77"), d(Request::Native { hash: 0x6471_F11F_F69D_8A77, args: vec![] }));
         assert_eq!(
             parse_command("native 0x10 1 -1 0xff"),
             d(Request::Native { hash: 0x10, args: vec![1, u64::MAX, 0xff] })
         );
         for wrong in [
-            "", "fly", "cheat", "cheat x", "cheat -1", "wanted", "time", "weather", "nudge 1 2", "nudge 1 2 nan", "spawn",
+            "", "fly", "action", "action weapons.none", "cheat", "cheat x", "cheat -1", "wanted", "time", "weather", "nudge 1 2", "nudge 1 2 nan", "spawn",
             "spawn 0xzz", "god", "native", "native 10", "native 0x10 x", "teleport 1 2", "teleport 1 2 inf",
         ] {
             assert!(parse_command(wrong).is_err(), "{wrong:?}");

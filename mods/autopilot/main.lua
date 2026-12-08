@@ -16,6 +16,7 @@
 -- spawned there with the player at its wheel, and the autopilot drives laps of the circuit, the same run every
 -- time; the frame rate of each lap goes to benchmark-report.txt.
 
+-- Natives by their hashes: modpapi/scripthook-vi NativeDB (CC BY 4.0), build 1.0.2.1.
 local PLAYER_PED_ID                    = 0x6471F11FF69D8A77
 local GET_VEHICLE_PED_IS_USING         = 0xE5D157829F6B52FE  -- ped (2 slots), flag -> vehicle (2 slots)
 local IS_WAYPOINT_ACTIVE               = 0x3954A11BDFD4E440
@@ -45,12 +46,19 @@ local PASSED = 35            -- metres from a checkpoint of the circuit at which
 local POLL = 0.5             -- seconds between two looks at the title
 
 -- Driving styles: the title's own style flags (what the driver stops for, avoids and obeys), the cruise
--- speed in metres a second, and the driver's ability and aggressiveness.
+-- speed in metres a second, and the driver's ability and aggressiveness. Aggressive goes faster and passes:
+-- as Normal it stops for cars and peds (1 + 2) and changes lanes around what blocks it (524288), and it also
+-- swerves around cars, stopped cars, peds and objects (4 + 8 + 16 + 32), does not stop at lights, and keeps to its side of the road.
 local STYLES = {
-  { name = "Cautious",   flags = 786603,     speed = 12, ability = 1.0, aggressiveness = 0.0, wrong_way = 0 },
-  { name = "Normal",     flags = 786603,     speed = 20, ability = 0.9, aggressiveness = 0.4, wrong_way = 0 },
-  { name = "Aggressive", flags = 1074528293, speed = 36, ability = 1.0, aggressiveness = 1.0, wrong_way = 1 },
+  { name = "Cautious",   flags = 786603, speed = 12, ability = 1.0, aggressiveness = 0.0, wrong_way = 0 },
+  { name = "Normal",     flags = 786603, speed = 16, ability = 1.0, aggressiveness = 0.3, wrong_way = 0 },
+  { name = "Aggressive", flags = 786495, speed = 25, ability = 1.0, aggressiveness = 0.5, wrong_way = 0 },
 }
+-- Straight-line distance of the drive to a place: the road is followed until 5 m from it (with 20 the driver
+-- left the road 20 m before each checkpoint and cut the corners into walls; -1 took detours).
+local STRAIGHT = 5
+-- Seconds the benchmark waits at the wheel, at its start, before it drives.
+local START_WAIT = 5
 
 -- The vehicles to spawn: models seen to spawn in the title (1.0.2.1). Only these: asking the title's spawn
 -- for a model it does not have ends the title.
@@ -124,9 +132,9 @@ local circuit = { points = {} }
 for _, line in ipairs(lines_of("circuit.txt")) do
   local what, x, y, z, heading = line:match("^%s*(%a+)%s+(-?[%d.]+)%s+(-?[%d.]+)%s+(-?[%d.]+)%s*(-?[%d.]*)")
   x, y, z = tonumber(x), tonumber(y), tonumber(z)
-  if what == "start" and x then
+  if what == "start" and x and y and z then
     circuit.start = { x, y, z, tonumber(heading), clear = 15 }
-  elseif what == "point" and x then
+  elseif what == "point" and x and y and z then
     circuit.points[#circuit.points + 1] = { x, y, z }
   end
 end
@@ -135,7 +143,7 @@ end
 -- in place of the circuit's own.
 do
   local x, y, z, heading = (leonida.read_file("start.txt") or ""):match("(-?[%d.]+)%s+(-?[%d.]+)%s+(-?[%d.]+)%s+(-?[%d.]+)")
-  if tonumber(x) and tonumber(heading) then
+  if tonumber(x) and tonumber(y) and tonumber(z) and tonumber(heading) then
     circuit.start = { tonumber(x), tonumber(y), tonumber(z), tonumber(heading), clear = 15 }
   end
 end
@@ -161,14 +169,15 @@ local function tell(text, seconds)
   say(text)
 end
 
+-- What each batch asked for was for, by its ticket.
 local function natives(what, list)
-  local ok, why = leonida.natives(list)
-  if ok then
-    asked[#asked + 1] = what
+  local ticket, why = leonida.natives(list)
+  if ticket then
+    asked[ticket] = what
   elseif not note then
     tell("Not available: " .. tostring(why), 8)
   end
-  return ok
+  return ticket
 end
 
 local function f(x) return leonida.f32_bits(x) end
@@ -204,7 +213,7 @@ local function drive()
     -- A checkpoint of the circuit is driven through, not stopped at.
     local reached = mode == "circuit" and PASSED * 0.4 or ARRIVED * 0.5
     list[#list + 1] = { TASK_VEHICLE_MISSION_COORS_TARGET, me[1], me[2], vehicle[1], vehicle[2], v0, v1,
-                        MISSION_GOTO, f(s.speed), s.flags, f(reached), f(20), s.wrong_way }
+                        MISSION_GOTO, f(s.speed), s.flags, f(reached), f(STRAIGHT), s.wrong_way }
     driving = { vehicle = vehicle[2], mode = mode, x = to[1], y = to[2] }
   else
     list[#list + 1] = { TASK_VEHICLE_DRIVE_WANDER, me[1], me[2], vehicle[1], vehicle[2], f(s.speed), s.flags, 0 }
@@ -315,7 +324,9 @@ local function road_found(batch)
       end
     end
   end
-  if road then
+  if road and not me then
+    tell("No player reference yet: spawning where you stand", 6)
+  elseif road then
     spawn.road = road
     local v0, v1 = leonida.vector_slots(road[1], road[2], road[3] + 1)
     natives("move", { { SET_ENTITY_COORDS_NO_OFFSET, me[1], me[2], v0, v1, 0, 0, 0, 0 } })
@@ -455,6 +466,27 @@ local function bench_start()
   spawn_vehicle(circuit.start)
 end
 
+-- Whether the vehicle stood still for STALL_SECONDS while driven: the title drops a drive task now and then
+-- (its intro scene right after the world loads does), and it is then asked again.
+local STALL_SECONDS = 8
+local still = nil
+local function stalled()
+  local x, y = leonida.player_position()
+  if not (x and driving) then
+    still = nil
+    return false
+  end
+  local now = leonida.time()
+  if not still or math.abs(x - still.x) + math.abs(y - still.y) > 3 then
+    still = { x = x, y = y, at = now }
+    return false
+  end
+  if now - still.at < STALL_SECONDS then return false end
+  still = { x = x, y = y, at = now }
+  say(string.format("Still for %d s at %.0f %.0f: the drive is asked again", STALL_SECONDS, x, y))
+  return true
+end
+
 local function bench_think()
   if bench.stage == "spawn" then
     if spawn then return "Benchmark: getting the vehicle ready" end
@@ -467,7 +499,17 @@ local function bench_think()
       if bench.waited > 12 then bench_stop("Benchmark stopped: no vehicle") end
       return "Benchmark: getting in"
     end
+    -- At the wheel: the title is given 5 s to load around the start before the drive is asked.
+    local now = leonida.time()
+    bench.go_at = bench.go_at or now + START_WAIT
+    if now < bench.go_at then return string.format("Benchmark: starting in %.0f s", bench.go_at - now) end
     bench.stage, bench.ms, bench.last = "laps", {}, nil
+    local x, y, z = leonida.player_position()
+    if x then
+      local st = circuit.start
+      say(string.format("Benchmark start: at %.1f %.1f %.1f, the start is %.1f %.1f %.1f (%.1f m apart)", x, y, z,
+        st[1], st[2], st[3], math.sqrt((x - st[1]) ^ 2 + (y - st[2]) ^ 2)))
+    end
     set_on(true)
     tell("Benchmark: lap 1 of " .. config.benchmark_laps)
   end
@@ -479,6 +521,7 @@ local function bench_think()
   local x, y = leonida.player_position()
   local far = x and math.sqrt((x - to[1]) ^ 2 + (y - to[2]) ^ 2) or nil
   if far and far < PASSED then
+    say(string.format("Benchmark: lap %d, point %d of %d passed", bench.lap, bench.next, #circuit.points))
     bench.next = bench.next + 1
     if bench.next > #circuit.points then
       bench.next = 1
@@ -494,7 +537,7 @@ local function bench_think()
       end
     end
     drive()
-  elseif not driving or driving.mode ~= "circuit" or driving.vehicle ~= vehicle[2] then
+  elseif not driving or driving.mode ~= "circuit" or driving.vehicle ~= vehicle[2] or stalled() then
     drive()
   end
   return string.format("Benchmark lap %d/%d, checkpoint %d/%d", bench.lap, config.benchmark_laps, bench.next, #circuit.points)
@@ -503,7 +546,8 @@ end
 -- What the title answered to the looks, oldest first.
 local function answers()
   for _, batch in ipairs(leonida.native_results()) do
-    local what = table.remove(asked, 1)
+    local what = asked[batch.id]
+    asked[batch.id] = nil
     if what == "look" then
       local ped, active, place, using = batch[1], batch[2], batch[3], batch[4]
       me = ped and ped[1] ~= 0 and { ped[1], ped[2] } or nil
@@ -554,7 +598,7 @@ local function think()
   end
   local to, mode = target()
   if mode == "roam" then
-    if not driving or driving.mode ~= "roam" or driving.vehicle ~= vehicle[2] then drive() end
+    if not driving or driving.mode ~= "roam" or driving.vehicle ~= vehicle[2] or stalled() then drive() end
     status = "Free roam"
     return
   end
@@ -578,7 +622,7 @@ local function think()
     return
   end
   local moved = driving and driving.mode == mode and math.abs(driving.x - to[1]) + math.abs(driving.y - to[2]) > 5
-  if not driving or driving.mode ~= mode or driving.vehicle ~= vehicle[2] or moved then drive() end
+  if not driving or driving.mode ~= mode or driving.vehicle ~= vehicle[2] or moved or stalled() then drive() end
   status = far and string.format("To %s, %.0f m", name, far) or ("To " .. name)
 end
 
