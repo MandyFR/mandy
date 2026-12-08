@@ -163,6 +163,9 @@ pub(crate) fn format(taken: &([[u64; NAMES.len()]; KINDS], u64)) -> String {
 
 static ON: AtomicBool = AtomicBool::new(false);
 static CHECK: AtomicBool = AtomicBool::new(false);
+/// Said by `leonida-hle` when it can publish no more snapshots: the classes [`class_of`] answers are the last
+/// published ones.
+static FROZEN: AtomicBool = AtomicBool::new(false);
 static HOOK: OnceLock<fn(u64) -> u8> = OnceLock::new();
 static COUNTERS: Counters = Counters::new();
 
@@ -186,6 +189,18 @@ pub fn class_of(address: u64) -> Option<u8> {
     served(HOOK.get().copied(), address)
 }
 
+/// Said by `leonida-hle` when the snapshots' budget is spent and it publishes no more: from then on
+/// [`class_of`] answers from the last snapshot, which may not hold ranges reserved since.
+pub fn freeze() {
+    FROZEN.store(true, Relaxed);
+}
+
+/// Whether the table has stopped being published ([`freeze`]). A consumer that needs the current table
+/// must stop trusting [`class_of`] once this is true.
+pub fn frozen() -> bool {
+    FROZEN.load(Relaxed)
+}
+
 /// [`class_of`]'s answer from an optional hook: the part a test can exercise without the global.
 fn served(hook: Option<fn(u64) -> u8>, address: u64) -> Option<u8> {
     hook.map(|hook| hook(address).min((NAMES.len() - 1) as u8))
@@ -197,9 +212,13 @@ pub(crate) fn on() -> bool {
     ON.load(Relaxed)
 }
 
-/// [`Counters::note`] of the registered hook.
+/// [`Counters::note`] of the registered hook. Counts only with counting on: a table published without
+/// the measure ([`publish`]) answers [`class_of`] and counts nothing, whatever a call site asks.
 #[inline]
 pub(crate) fn note(kind: Kind, at: usize, len: usize, bytes: usize) {
+    if !on() {
+        return;
+    }
     if let Some(hook) = HOOK.get() {
         COUNTERS.note(*hook, CHECK.load(Relaxed), kind, at, len, bytes);
     }
@@ -367,7 +386,21 @@ mod tests {
         // Class by the address's 4 GiB window, as `leonida-hle` numbers them.
         assert_eq!(served(Some(|a| (a >> 32) as u8), 2 << 32), Some(2));
         assert_eq!(served(Some(|_| 200), 0), Some(NAMES.len() as u8 - 1), "an answer past the names is the last");
+        // The published API itself: a hook handed over without the measure answers and counts nothing.
+        assert_eq!(class_of(2 << 32), None, "nothing published before this test");
+        publish(|a| (a >> 32) as u8);
+        assert_eq!(class_of(2 << 32), Some(2), "the published hook answers");
         assert!(!on(), "publishing a hook counts nothing");
+        note(Kind::Copy, 0x10000, 0x1000, 0x1000);
+        presented();
+        assert!(line().is_none(), "a published table records nothing");
+    }
+
+    #[test]
+    fn a_frozen_table_says_it_stopped() {
+        assert!(!frozen(), "published until told otherwise");
+        freeze();
+        assert!(frozen());
     }
 
     #[test]

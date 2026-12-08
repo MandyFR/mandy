@@ -288,9 +288,11 @@ fn class_table() -> bool {
     *ON
 }
 
-/// Whether the table is kept: the measure, `LEONIDA_FILL_AT_CLOSE`, or `LEONIDA_CLASS_TABLE`.
+/// Whether the table is kept: the measure, `LEONIDA_FILL_AT_CLOSE`, or `LEONIDA_CLASS_TABLE` (read once: this
+/// is asked on every allocation and free of the title).
 pub(crate) fn enabled() -> bool {
-    stats() || fill_at_close() || class_table()
+    static ON: LazyLock<bool> = LazyLock::new(|| stats() || fill_at_close() || class_table());
+    *ON
 }
 
 /// The bit of a snapshot's class byte that says the range is GPU execute-read: the console's
@@ -363,6 +365,7 @@ impl Publisher {
         let size = snap.len() * size_of::<(usize, usize, u8)>();
         if self.bytes + size > self.budget {
             self.full = true;
+            leonida_gpu::classes::freeze();
             tracing::warn!(
                 "MEMCLASS: {} MiB of table snapshots published, no more: the classes the copy layer reads stay as they were",
                 self.bytes >> 20
@@ -710,6 +713,7 @@ mod tests {
         assert!(small.publish_at(2, copy));
         assert!(!small.publish_at(3, copy));
         assert!(small.full);
+        assert!(leonida_gpu::classes::frozen(), "the copy layer is told the classes stop moving");
         assert!(!small.publish_at(4, || panic!("copied after the budget")));
         assert_eq!(small.made, 2);
     }
