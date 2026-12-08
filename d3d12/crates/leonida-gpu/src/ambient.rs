@@ -463,6 +463,17 @@ float3 seen(int2 p, float2 size) {
     float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
 }
+// The surface's facing at a texel, towards the eye, from the depth `step` texels
+// around (the side nearer in depth on each axis, as `raise` takes it).
+float3 facing(int2 p, float2 size, int step) {
+    float3 c = seen(p, size);
+    float3 l = seen(p + int2(-step, 0), size), r = seen(p + int2(step, 0), size);
+    float3 u = seen(p + int2(0, -step), size), d = seen(p + int2(0, step), size);
+    float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
+    float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
+    float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
+    return dot(n, c) > 0.0 ? -n : n;
+}
 #endif
 
 #ifdef KEEP
@@ -518,11 +529,15 @@ groupshared float3 tile_light[64];
 void gather(uint3 at : SV_DispatchThreadID, uint lid : SV_GroupIndex) {
     bool active = at.x < PX && at.y < PY;
     float3 p = 0;
+    float3 n = 0;
     float r2 = 0;
     if (active) {
         float2 size = float2(width, height);
-        p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
+        int2 texel = int2((float2(at.xy) + 0.5) * size / float2(PX, PY));
+        p = seen(texel, size);
         r2 = 0.25 + 0.0025 * p.z * p.z;
+        // (`LEONIDA_AMBIENT_COSINE`: the point's facing, over about a third of the grid's spacing.)
+        if (COSINE) n = facing(texel, size, max(int(size.x / float(PX * 3)), 1));
     }
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
@@ -538,6 +553,11 @@ void gather(uint3 at : SV_DispatchThreadID, uint lid : SV_GroupIndex) {
             float dd = dot(d, d);
             float w = c.w / (dd + r2);
             float3 dir = d / sqrt(dd + 0.25 * r2);
+            // A surface takes light from what lies before it, by the cosine: not
+            // from its own plane (a sunlit road lit again by its own sunlit
+            // cells) nor from behind it. (A little of everything stays, so that
+            // a point no cell faces is not left with nothing.)
+            if (COSINE) w *= 0.02 + saturate(dot(d * rsqrt(max(dd, 1e-6)), n));
             whole += w;
             toward += w * dir;
             light += w * L;
@@ -768,16 +788,29 @@ fn colour_drops() -> (bool, bool) {
     *ON.get_or_init(|| (crate::switch::on("LEONIDA_AMBIENT_GREEN"), crate::switch::on("LEONIDA_AMBIENT_BLUE")))
 }
 
-/// The passes' source for the part `part`, with the magenta, green and blue drops and the near estimate on
-/// or off as `[magenta, green, blue, near]` says.
-fn source(part: &str, [magenta, green, blue, near]: [bool; 4]) -> String {
+/// Leonida: whether the estimate weighs the light of each cell by the cosine between the point's facing and
+/// the way to the cell (`LEONIDA_AMBIENT_COSINE=1`; off by default until a run has shown it). Without it a
+/// point takes the mean of the cells around it whatever way it faces, its own plane included: a sunlit road
+/// is lit again by the sunlit road around it (the light the cells keep is the direct light the surfaces send
+/// out), white-grey with broad soft patches of the 64x36 cells, and the road beside a car takes the dark
+/// underside of the car as its light, a broad soft shade far around it. A surface is lit by what lies before
+/// it: its own plane and what is behind it count for (almost) nothing.
+fn cosine() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("LEONIDA_AMBIENT_COSINE"))
+}
+
+/// The passes' source for the part `part`, with the magenta, green and blue drops, the near estimate and the
+/// cosine weighing on or off as `[magenta, green, blue, near, cosine]` says.
+fn source(part: &str, [magenta, green, blue, near, cosine]: [bool; 5]) -> String {
     format!(
         "#define {part}\n#define MAGENTA_DROP {}\n#define GREEN_DROP {}\n#define BLUE_DROP {}\n\
-         #define NEAR_FOUND {}\n{SOURCE}",
+         #define NEAR_FOUND {}\n#define COSINE {}\n{SOURCE}",
         u32::from(magenta),
         u32::from(green),
         u32::from(blue),
         u32::from(near),
+        u32::from(cosine),
     )
 }
 
@@ -786,7 +819,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let mut resolve_root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
         let (green, blue) = colour_drops();
-        let options = [crate::toggled!("LEONIDA_AMBIENT_MAGENTA"), green, blue, near_found()];
+        let options = [crate::toggled!("LEONIDA_AMBIENT_MAGENTA"), green, blue, near_found(), cosine()];
         let code = crate::host::compile(&source(part, options), entry, s!("cs_5_1"))?;
         let root = if matches!(part, "PLACE" | "GATHER" | "RAISE") { &mut resolve_root } else { &mut root };
         // SAFETY: the root signature is inside the shader; plain creations.
@@ -1019,7 +1052,7 @@ mod tests {
     /// The reflections' guard compiles with every option on and off (no device needed).
     #[test]
     fn the_reflection_guard_compiles() {
-        for options in [[true; 4], [false; 4]] {
+        for options in [[true; 5], [false; 5]] {
             let compiled = crate::host::compile(&source("REFLECT", options), s!("guard_reflect"), s!("cs_5_1"));
             assert!(compiled.as_ref().is_ok_and(|code| !code.is_empty()), "{options:?}: {compiled:?}");
         }
@@ -1049,8 +1082,10 @@ mod tests {
     /// needed, unlike [`the_passes_build`]).
     #[test]
     fn the_colour_drops_compile() {
-        for options in [[true; 4], [false; 4]] {
+        for options in [[true; 5], [false; 5]] {
             let compiled = crate::host::compile(&source("RAISE", options), s!("raise"), s!("cs_5_1"));
+            assert!(compiled.as_ref().is_ok_and(|code| !code.is_empty()), "{options:?}: {compiled:?}");
+            let compiled = crate::host::compile(&source("GATHER", options), s!("gather"), s!("cs_5_1"));
             assert!(compiled.as_ref().is_ok_and(|code| !code.is_empty()), "{options:?}: {compiled:?}");
         }
     }
