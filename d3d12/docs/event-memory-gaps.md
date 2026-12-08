@@ -1259,10 +1259,13 @@ A/B can justify it; until one does, the default stays the model's path.
   the one fence, and a send to the other queue than the last send's first waits for it (one wait a change of queue), so
   `behind` is unchanged. `behind_tiles` now asks the queue of the next send to wait for the tile mappings, whichever it
   is, at that send; as before, nothing before the copy queue is made.
-- Checks: rows past the card's last word or their source's are refused and counted (0 by construction);
+- Checks: a send with a copy past the card's last word or its source's goes as copies, counted and warned once (none
+  expected);
   `LEONIDA_HEAP_SCATTER=check` reads the card's words around the fed heap's copies back before a send and after it,
   about once a second, and compares them with the copies' bytes (not the rows'): bytes a copy writes that differ, and
   bytes beside the copies that changed, are counted (0 needed before any default change).
+- `LEONIDA_HEAP_SCATTER=queue`: the sends go to the compute queue as copies, no rows, so that an A/B can tell what the
+  queue costs from what the rows cost.
 - Staged (`LEONIDA_HEAP_SCATTER=staged` or `=staged-check`, or `LEONIDA_HEAP_SCATTER_STAGED=1`, which `LEONIDA_AB`
   can switch): the first A/B of the rows (3090) found the submitting thread 1.3 ms a frame shorter but the card 2.4 ms
   busier, the dispatch reading its 13,000 rows from upload memory over the bus. Staged, a send first copies each

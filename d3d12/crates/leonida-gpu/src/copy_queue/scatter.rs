@@ -21,7 +21,7 @@ use windows::core::s;
 /// that the word's other bytes (another row's of the run, or the card's) stay. It loads only the one or two words of
 /// the source that hold the bytes it needs (`ByteAddressBuffer` reads whole words at multiples of 4), and never a word
 /// outside those that hold the row's bytes. The root views have no bounds: a row past the card's last word or its
-/// source's writes and reads nothing (the CPU refuses those already, [`plan`]). The sources are declared volatile: the
+/// source's writes and reads nothing (the CPU sends such a copy as a copy already, [`plan`]). The sources are declared volatile: the
 /// CPU goes on writing other parts of the arenas while a dispatch reads them.
 pub(super) const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=8, b0), SRV(t0, flags = DATA_VOLATILE), SRV(t1, flags = DATA_VOLATILE), SRV(t2, flags = DATA_VOLATILE), SRV(t3, flags = DATA_VOLATILE), SRV(t4), UAV(u0)"
@@ -226,6 +226,9 @@ pub(super) enum Kept {
     /// past 32-bit offsets (the card within a chunk of them: the shader's loop must not wrap). None of these is
     /// expected.
     Other,
+    /// A copy of the fed heap ends past its card's last word or its source's (each taken down to 4): the shader moves
+    /// whole words, and its root views have no bounds, so the send goes as copies (none expected).
+    Past,
 }
 
 /// A send's steps and rows.
@@ -238,8 +241,6 @@ pub(super) struct Plan {
     pub(super) bytes: u64,
     /// Words of the card written in part (by the atomics), over all rows.
     pub(super) masked: u64,
-    /// Rows refused: past the card's end or their source's.
-    pub(super) refused: u64,
     pub(super) dispatches: u64,
     pub(super) barriers: u64,
 }
@@ -291,7 +292,7 @@ pub(super) fn copy_steps(runs: Vec<Vec<usize>>) -> Vec<Step> {
 /// (`super::runs`, the copies left out already left out), `card_bytes` the bytes of the card buffer the copies of the
 /// fed heap go to, `widths` the bytes of their sources by number ([`Item::source`]). In each run the other copies
 /// stay copies, and the run's rows are one dispatch for each [`SOURCES`] sources they read (more where they are more
-/// than [`GROUPS_MOST`]). A row past the card's end or its source's (on 4) is refused and counted. `Err` where the
+/// than [`GROUPS_MOST`]). A copy past the card's last word or its source's keeps the send as copies. `Err` where the
 /// send goes as copies.
 pub(super) fn plan(items: &[Item], runs: &[Vec<usize>], card_bytes: u64, widths: &[u64]) -> Result<Plan, Kept> {
     let kept = || runs.iter().flatten().map(|&i| &items[i]);
@@ -321,8 +322,7 @@ pub(super) fn plan(items: &[Item], runs: &[Vec<usize>], card_bytes: u64, widths:
             }
             let source_end = widths.get(it.source).map_or(0, |w| w & !3);
             if it.at + it.len > card_end || it.offset + it.len > source_end {
-                plan.refused += rows_of(it.offset, it.at, it.len, CHUNK).count() as u64;
-                continue;
+                return Err(Kept::Past);
             }
             plan.copies += 1;
             plan.bytes += it.len;
@@ -434,13 +434,19 @@ pub(super) fn stage(items: &[Item], runs: &[Vec<usize>], widths: &[u64], own_mos
 pub(super) struct Variant {
     pub(super) staged: bool,
     pub(super) check: bool,
+    /// `queue`: the sends go to the compute queue, as copies (no rows): what the queue costs apart from the rows.
+    pub(super) queue: bool,
 }
 
-/// [`Variant`] of the value: `staged` and `staged-check` stage, `check` and `staged-check` check; any other value
-/// (`1`) neither.
+/// [`Variant`] of the value: `staged` and `staged-check` stage, `check` and `staged-check` check, `queue` keeps the
+/// copies on the compute queue; any other value (`1`) none of these.
 pub(super) fn variant(value: Option<&str>) -> Variant {
     let value = value.unwrap_or("");
-    Variant { staged: value.starts_with("staged"), check: value == "check" || value == "staged-check" }
+    Variant {
+        staged: value.starts_with("staged"),
+        check: value == "check" || value == "staged-check",
+        queue: value == "queue",
+    }
 }
 
 /// The card's ranges the check reads back for the fed heap's copies `copies` (`(place, length)` each, in queue
@@ -793,7 +799,6 @@ mod tests {
                 .collect();
             let runs = super::super::runs(&items.iter().map(|i| (i.to, i.at, i.len)).collect::<Vec<_>>());
             let plan = plan(&items, &runs, 64 << 10, &[1 << 20; 6]).expect("rows");
-            assert_eq!(plan.refused, 0, "case {case}");
             assert_eq!(plan.barriers as usize, runs.len().saturating_sub(1), "case {case}");
             let mut per_run: Vec<Vec<Step>> = vec![Vec::new()];
             for step in plan.steps {
@@ -881,15 +886,18 @@ mod tests {
         assert_eq!(plan.rows.iter().map(|r| r.dst).collect::<Vec<_>>(), [16, 32, 48, 64, 0]);
     }
 
-    /// A row past the card's end or past its source's (each taken down to 4: the shader writes and reads whole words)
-    /// is refused and counted, the other rows kept: the shader's root views have no bounds.
+    /// A copy past the card's last word or its source's (each taken down to 4: the shader writes and reads whole words,
+    /// and its root views have no bounds) keeps its send as copies, so that no copy is dropped: one ending in the card's
+    /// last, partial word, one ending in the source's; a send whose copies end on those last words goes as rows.
     #[test]
-    fn a_row_past_the_card_or_its_source_is_refused_and_counted() {
-        let items = [heap(0, 0, 0, 16), heap(0, 0, 64, 5), heap(0, 0, 32, 32), heap(1, 1020, 16, 5), heap(1, 1018, 24, 2)];
-        let plan = plan(&items, &[(0..5).collect()], 70, &[4096, 1022]).expect("rows");
-        assert_eq!(plan.refused, 2, "the copy past the card's last word and the one past its source's");
-        assert_eq!(plan.rows.iter().map(|r| (r.dst, r.len)).collect::<Vec<_>>(), [(0, 16), (32, 32), (24, 2)]);
-        assert_eq!(plan.copies, 3);
+    fn a_copy_past_its_cards_or_sources_last_word_keeps_the_send_as_copies() {
+        let fine = [heap(0, 0, 0, 16), heap(0, 0, 32, 32), heap(1, 1018, 24, 2)];
+        let rows = plan(&fine, &[(0..3).collect()], 70, &[4096, 1022]).expect("rows");
+        assert_eq!(rows.copies, 3);
+        let past_card = [heap(0, 0, 0, 16), heap(0, 0, 64, 5)];
+        assert_eq!(plan(&past_card, &[vec![0, 1]], 70, &[4096]).err(), Some(Kept::Past), "65..69 of a card of 70");
+        let past_source = [heap(0, 0, 0, 16), heap(1, 1018, 24, 3)];
+        assert_eq!(plan(&past_source, &[vec![0, 1]], 70, &[4096, 1022]).err(), Some(Kept::Past), "1021 of a source of 1022");
     }
 
     /// The words written in part are counted: a row from 2 to 9 (two edges) and one on 4 at both ends (none).
@@ -911,12 +919,13 @@ mod tests {
     /// The value's variant: `staged` stages, `check` checks, `staged-check` both, `1` and others neither.
     #[test]
     fn the_switchs_value_asks_for_staging_and_the_check() {
-        let v = |staged, check| Variant { staged, check };
+        let v = |staged, check| Variant { staged, check, queue: false };
         assert_eq!(variant(Some("1")), v(false, false));
         assert_eq!(variant(Some("check")), v(false, true));
         assert_eq!(variant(Some("staged")), v(true, false));
         assert_eq!(variant(Some("staged-check")), v(true, true));
         assert_eq!(variant(None), v(false, false));
+        assert_eq!(variant(Some("queue")), Variant { staged: false, check: false, queue: true });
     }
 
     /// The staging copies one range for each source the kept copies of the fed heap read, two where its copies are
@@ -1000,7 +1009,7 @@ mod tests {
     /// arena piece; a larger one is left as it was (the plan keeps the send as copies); a copy past its source's bytes is
     /// left for the plan to refuse.
     #[test]
-    fn an_own_buffer_copy_is_staged_up_to_the_most_and_one_past_its_source_is_refused() {
+    fn an_own_buffer_copy_is_staged_up_to_the_most_and_one_past_its_source_keeps_the_send_as_copies() {
         let own = |len| Item { arena: false, ..heap(1, 0, 4096, len) };
         let (stage_small, small) = stage(&[heap(0, 8, 0, 40), own(1000)], &[vec![0, 1]], &[4096, 1000], 1024);
         assert_eq!((small[1].arena, small[1].source, stage_small.copies.len()), (true, 0, 2));
@@ -1010,7 +1019,6 @@ mod tests {
         let past = [heap(0, 8, 0, 40), heap(1, 990, 64, 20)];
         let (stage_past, staged) = stage(&past, &[vec![0, 1]], &[4096, 1000], 1024);
         assert_eq!(stage_past.copies.len(), 1, "nothing staged of the copy past its source");
-        let plan = plan(&staged, &[vec![0, 1]], 1 << 16, &[stage_past.bytes]).expect("rows");
-        assert_eq!((plan.refused, plan.copies), (1, 1));
+        assert_eq!(plan(&staged, &[vec![0, 1]], 1 << 16, &[stage_past.bytes]).err(), Some(Kept::Past));
     }
 }

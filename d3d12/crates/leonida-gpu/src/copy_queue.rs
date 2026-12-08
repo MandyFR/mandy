@@ -231,6 +231,17 @@ fn count(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
 }
 
+/// What a send asks for ([`choose`]): its copies on the copy queue (the switch off); on the compute queue, as copies
+/// (`LEONIDA_HEAP_SCATTER=queue`, what the queue costs apart from the rows); the fed heap's as rows ([`scatter`]); or
+/// as staged rows ([`scatter::stage`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Way {
+    Copies,
+    QueueCopies,
+    Rows,
+    Staged,
+}
+
 /// The queue a send goes to: the copy queue, or with the fed heap's copies as rows (`LEONIDA_HEAP_SCATTER`,
 /// [`scatter`]) a compute queue beside it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -243,11 +254,13 @@ pub(crate) enum Kind {
 /// Since the last line, the fed graphics heap's copies as rows ([`scatter`]): sends whose copies of the fed heap went
 /// as rows; sends with copies of the fed heap that went as copies, because one came from an upload buffer of its own,
 /// for another reason ([`scatter::Kept`]), or with no pass or compute queue made; the copies taken as rows, the rows
-/// and their bytes; dispatches; barriers between runs in those sends; words written in part; rows refused; bytes of
+/// and their bytes; dispatches; barriers between runs in those sends; words written in part; sends kept as copies
+/// for a copy past its card's or source's last word ([`scatter::Kept::Past`]); bytes of
 /// rows written to the tables; changes of queue between two sends; bytes the check compared, those a copy writes that
 /// differed from its bytes, and those around the copies that no copy writes and that changed; with the staging
-/// ([`scatter::stage`]), its copies to the card's memory and their bytes.
-static SCATTER: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
+/// ([`scatter::stage`]), its copies to the card's memory and their bytes; sends of copies on the compute queue
+/// (`=queue`).
+static SCATTER: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
 const S_SENDS: usize = 0;
 const S_KEPT_OWN: usize = 1;
 const S_KEPT_OTHER: usize = 2;
@@ -266,6 +279,7 @@ const S_DIFFERING: usize = 14;
 const S_BESIDE: usize = 15;
 const S_STAGE_COPIES: usize = 16;
 const S_STAGE_BYTES: usize = 17;
+const S_QUEUE_COPIES: usize = 18;
 
 /// Since the last line: per [`crate::host::CopyClass`], the copies the copy queue was sent and their bytes (the
 /// model's `COPY_COUNTS` by class).
@@ -778,9 +792,13 @@ fn scatter_asked() -> bool {
 /// `LEONIDA_HEAP_SCATTER_STAGED=1` (off by default; `LEONIDA_AB` can switch it, so that one run compares the copies,
 /// the rows and the staged rows: `LEONIDA_AB=4,LEONIDA_HEAP_SCATTER,LEONIDA_HEAP_SCATTER_STAGED`).
 fn staged() -> bool {
-    static VALUE: OnceLock<bool> = OnceLock::new();
-    *VALUE.get_or_init(|| scatter::variant(std::env::var("LEONIDA_HEAP_SCATTER").ok().as_deref()).staged)
-        || crate::asked!("LEONIDA_HEAP_SCATTER_STAGED")
+    variant().staged || crate::asked!("LEONIDA_HEAP_SCATTER_STAGED")
+}
+
+/// What `LEONIDA_HEAP_SCATTER`'s value asks besides the rows ([`scatter::variant`]), read once.
+fn variant() -> scatter::Variant {
+    static VALUE: OnceLock<scatter::Variant> = OnceLock::new();
+    *VALUE.get_or_init(|| scatter::variant(std::env::var("LEONIDA_HEAP_SCATTER").ok().as_deref()))
 }
 
 /// The bytes of a buffer.
@@ -793,15 +811,17 @@ fn width(buffer: &ID3D12Resource) -> u64 {
 /// the copy queue's steps where the copy queue was asked, or where the pass or the compute queue could not be made
 /// (counted where the send has copies of the fed heap); else the compute queue's, rows where the plan has them
 /// ([`scatter::plan`]), copies where it keeps the send as copies (counted by why).
-fn choose<'a>(
-    q: &Queue,
-    copies: &[CopyRef<'a>],
-    runs: Vec<Vec<usize>>,
-    asked: Kind,
-    staged: bool,
-) -> (Kind, Vec<Step>, Option<Scatter<'a>>) {
-    if asked == Kind::Copy {
+fn choose<'a>(q: &Queue, copies: &[CopyRef<'a>], runs: Vec<Vec<usize>>, way: Way) -> (Kind, Vec<Step>, Option<Scatter<'a>>) {
+    let staged = way == Way::Staged;
+    if way == Way::Copies {
         return (Kind::Copy, scatter::copy_steps(runs), None);
+    }
+    if way == Way::QueueCopies {
+        if q.of(Kind::Compute).is_none() {
+            return (Kind::Copy, scatter::copy_steps(runs), None);
+        }
+        scount(S_QUEUE_COPIES, 1);
+        return (Kind::Compute, scatter::copy_steps(runs), None);
     }
     let card = runs.iter().flatten().map(|&i| &copies[i]).find(|c| c.class == CopyClass::Heap).map(|c| c.to);
     let (Some(pass), Some(_)) = (scatter::pass(&q.device), q.of(Kind::Compute)) else {
@@ -856,7 +876,6 @@ fn choose<'a>(
                 (S_DISPATCHES, plan.dispatches),
                 (S_BARRIERS, plan.barriers),
                 (S_MASKED, plan.masked),
-                (S_REFUSED, plan.refused),
                 (S_TABLE, size_of_val(plan.rows.as_slice()) as u64),
             ] {
                 scount(at, n);
@@ -882,6 +901,16 @@ fn choose<'a>(
         }
         Err(kept) => {
             scount(if kept == scatter::Kept::Own { S_KEPT_OWN } else { S_KEPT_OTHER }, 1);
+            if kept == scatter::Kept::Past {
+                scount(S_REFUSED, 1);
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        "the fed graphics heap's rows: a copy ends past its card's or its source's last word; its send \
+                         goes as copies (LEONIDA_HEAP_SCATTER, said once)"
+                    );
+                }
+            }
             (Kind::Compute, scatter::copy_steps(runs), None)
         }
     }
@@ -894,12 +923,17 @@ fn choose<'a>(
 /// prepared ([`signal`]). The upload buffers and the destinations are the caller's to keep until `number` has
 /// finished (its queue goes behind the copies). False if nothing went to the queue.
 pub(crate) fn send(device: &ID3D12Device, number: u64, copies: &[CopyRef<'_>]) -> bool {
-    let rows = scatter_asked();
-    send_as(device, number, copies, if rows { Kind::Compute } else { Kind::Copy }, rows && staged())
+    let way = match scatter_asked() {
+        false => Way::Copies,
+        true if variant().queue => Way::QueueCopies,
+        true if staged() => Way::Staged,
+        true => Way::Rows,
+    };
+    send_as(device, number, copies, way)
 }
 
-/// [`send`], asked to go to the queue of `asked`, its rows `staged` or not ([`choose`]).
-fn send_as(device: &ID3D12Device, number: u64, copies: &[CopyRef<'_>], asked: Kind, staged: bool) -> bool {
+/// [`send`], the way `way` asks ([`choose`]).
+fn send_as(device: &ID3D12Device, number: u64, copies: &[CopyRef<'_>], way: Way) -> bool {
     let Some(q) = queue(device) else { return false };
     count(QUEUED, copies.len() as u64);
     let all = runs(&copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)).collect::<Vec<_>>());
@@ -908,7 +942,7 @@ fn send_as(device: &ID3D12Device, number: u64, copies: &[CopyRef<'_>], asked: Ki
         return false;
     }
     count(RUNS, all.len() as u64);
-    let (kind, steps, scatter) = choose(q, copies, all, asked, staged);
+    let (kind, steps, scatter) = choose(q, copies, all, way);
     send_chosen(device, q, number, copies, kind, steps, scatter.as_ref())
 }
 
@@ -1101,8 +1135,7 @@ fn record(
 /// copies back before its lists and after them, and once the fence has passed that send, a signal compares them with
 /// the copies' bytes ([`compare`]): "differing" and "beside" in the line must stay 0. Read once.
 fn checking() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| scatter::variant(std::env::var("LEONIDA_HEAP_SCATTER").ok().as_deref()).check)
+    variant().check
 }
 
 /// The card's bytes in `ranges` (packed one after the other) read back before a send of rows and after it; the bytes
@@ -1182,8 +1215,8 @@ fn read_back_into(
 /// [`checking`], before a send of rows `s`: where no check waits and the last is a second old, the card's bytes around
 /// the send's copies of the fed heap ([`scatter::check_ranges`]) are read back before the send's lists, and the bytes
 /// the copies put there are taken from the copies' sources now, in queue order ([`scatter::expected`]: from the
-/// copies, not the rows). `None` where no check is due, or where a copy lies past its source or the card (its rows
-/// are refused and counted).
+/// copies, not the rows). `None` where no check is due, or where a copy lies past its source or the card (none
+/// should: such a send goes as copies, [`scatter::Kept::Past`]).
 #[allow(clippy::too_many_arguments)]
 fn check_begin(
     device: &ID3D12Device,
@@ -1346,24 +1379,53 @@ fn dispatch(list: &ID3D12GraphicsCommandList, s: &Scatter<'_>, table: u64, rows:
     }
 }
 
+/// The frame line's throttle ([`line`]): at most one line a second; the frames of the calls in between are held for
+/// the next line, and the counts stay where they are until a line takes them.
+struct Throttle {
+    /// When the last line was written, in milliseconds from the first call (0: none yet).
+    last: AtomicU64,
+    frames: Mutex<f64>,
+}
+
+impl Throttle {
+    const fn new() -> Self {
+        Throttle { last: AtomicU64::new(0), frames: Mutex::new(0.0) }
+    }
+
+    /// At `now` (milliseconds, more than 0), with `frames` since the last call: the frames since the last line where
+    /// a line is due, else `None`, the frames held for it.
+    fn due(&self, now: u64, frames: f64) -> Option<f64> {
+        let mut held = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+        *held += frames;
+        let last = self.last.load(Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) < 1000 {
+            return None;
+        }
+        self.last.store(now, Ordering::Relaxed);
+        Some(std::mem::take(&mut *held))
+    }
+}
+
 /// The scatter's part of the frame line ([`line`]): `c` the counts of [`SCATTER`] over `frames`; nothing where they
 /// are all 0 (the switch off).
-fn scatter_words(c: &[u64; 18], frames: f64) -> String {
+fn scatter_words(c: &[u64; 19], frames: f64) -> String {
     if c.iter().all(|&v| v == 0) {
         return String::new();
     }
     let n = |at: usize| c[at] as f64 / frames;
     format!(
         "; as rows (LEONIDA_HEAP_SCATTER), per frame: {:.1} sends of rows, {:.1} kept as copies ({:.1} for an upload \
-         buffer of its own, {:.1} for another reason, {:.1} with no pass), {:.0} copies as {:.0} rows ({:.2} MB) in \
-         {:.1} dispatches, {:.1} barriers between runs, {:.0} words written in part, {:.2} KB of rows, {:.1} copies of the \
-         rows' sources to the card's memory ({:.2} MB); since the last line: {} rows refused, {} changes of queue, {} \
+         buffer of its own, {:.1} for another reason, {:.1} with no pass), {:.1} sends of copies on the compute queue \
+         (=queue), {:.0} copies as {:.0} rows ({:.2} MB) in {:.1} dispatches, {:.1} barriers between runs, {:.0} words \
+         written in part, {:.2} KB of rows, {:.1} copies of the rows' sources to the card's memory ({:.2} MB); since the \
+         last line: {} sends with a copy past its card's or source's last word (as copies), {} changes of queue, {} \
          bytes checked, {} of them differing, {} beside the copies changed",
         n(S_SENDS),
         n(S_KEPT_OWN) + n(S_KEPT_OTHER) + n(S_KEPT_PASS),
         n(S_KEPT_OWN),
         n(S_KEPT_OTHER),
         n(S_KEPT_PASS),
+        n(S_QUEUE_COPIES),
         n(S_COPIES),
         n(S_ROWS),
         n(S_BYTES) / 1e6,
@@ -1492,22 +1554,22 @@ pub(crate) fn behind(queue: &ID3D12CommandQueue, value: u64) {
 /// signal to being seen reached at the next submission, on average and the longest. (The render's wait itself is not
 /// told apart on the PC: the time from the signal is what the copy queue took to run what it was sent.)
 pub(crate) fn line(frames: f64) {
-    let c: [u64; 13] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
-    let k: [u64; 2 * COPY_CLASSES] = std::array::from_fn(|i| CLASS_COUNTS[i].swap(0, Ordering::Relaxed));
-    let rows: [u64; 18] = std::array::from_fn(|i| SCATTER[i].swap(0, Ordering::Relaxed));
-    #[cfg(feature = "diagnostics")]
-    let taken = crate::heapfeed::taken_since();
-    if c.iter().all(|&v| v == 0) || !crate::event_memory::on() {
+    if !crate::event_memory::on() {
         return;
     }
-    static LAST: AtomicU64 = AtomicU64::new(0);
+    // The counts are taken only when a line is written: those of a call the throttle skips go in the next line.
+    static THROTTLE: Throttle = Throttle::new();
     static START: OnceLock<Instant> = OnceLock::new();
     let now = START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1;
-    let before = LAST.load(Ordering::Relaxed);
-    if before != 0 && now.saturating_sub(before) < 1000 {
+    let Some(frames) = THROTTLE.due(now, frames) else { return };
+    let c: [u64; 13] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let k: [u64; 2 * COPY_CLASSES] = std::array::from_fn(|i| CLASS_COUNTS[i].swap(0, Ordering::Relaxed));
+    let rows: [u64; 19] = std::array::from_fn(|i| SCATTER[i].swap(0, Ordering::Relaxed));
+    #[cfg(feature = "diagnostics")]
+    let taken = crate::heapfeed::taken_since();
+    if c.iter().all(|&v| v == 0) {
         return;
     }
-    LAST.store(now, Ordering::Relaxed);
     let n = |v: u64| v as f64 / frames;
     let seen = c[SEEN].max(1) as f64;
     let mb = |v: u64| v as f64 / 1e6 / frames;
@@ -2683,16 +2745,17 @@ pub(crate) mod tests {
         pub(crate) beside: u64,
         pub(crate) staged_copies: u64,
         pub(crate) staged_bytes: u64,
+        pub(crate) queue_copies: u64,
     }
 
     /// The scatter's counts as they are now ([`SCATTER`]), for [`scattered_since`].
-    pub(crate) fn scattered() -> [u64; 18] {
+    pub(crate) fn scattered() -> [u64; 19] {
         std::array::from_fn(|i| SCATTER[i].load(Ordering::Relaxed))
     }
 
     /// The scatter's counts since `before` ([`scattered`]).
-    pub(crate) fn scattered_since(before: [u64; 18]) -> Scattered {
-        let d: [u64; 18] = std::array::from_fn(|i| SCATTER[i].load(Ordering::Relaxed) - before[i]);
+    pub(crate) fn scattered_since(before: [u64; 19]) -> Scattered {
+        let d: [u64; 19] = std::array::from_fn(|i| SCATTER[i].load(Ordering::Relaxed) - before[i]);
         Scattered {
             sends: d[S_SENDS],
             kept_own: d[S_KEPT_OWN],
@@ -2712,6 +2775,7 @@ pub(crate) mod tests {
             beside: d[S_BESIDE],
             staged_copies: d[S_STAGE_COPIES],
             staged_bytes: d[S_STAGE_BYTES],
+            queue_copies: d[S_QUEUE_COPIES],
         }
     }
 
@@ -2817,7 +2881,7 @@ pub(crate) mod tests {
         }
         let Some(warp) = crate::inplace::tests::warp() else { return };
         let (gate, value, _buffers) = held_back_on(&warp, Kind::Compute);
-        assert_eq!(scattered_since([0; 18]).changes, 0, "the first send is no change of queue: none went before it");
+        assert_eq!(scattered_since([0; 19]).changes, 0, "the first send is no change of queue: none went before it");
         let direct = direct_queue(&warp);
         behind(&direct, value);
         // SAFETY: plain creation.
@@ -2890,7 +2954,7 @@ pub(crate) mod tests {
             let back = read_back(&warp, &card, 256);
             assert!(back.iter().all(|&b| b == 0x22), "{first:?} then {then:?}: the later bytes win");
         }
-        assert_eq!(scattered_since([0; 18]).changes, 2, "copy then compute, compute then copy: one change each");
+        assert_eq!(scattered_since([0; 19]).changes, 2, "copy then compute, compute then copy: one change each");
     }
 
     /// A send to the compute queue waits for the tile mappings sent before it, as one to the copy queue does
@@ -2953,7 +3017,7 @@ pub(crate) mod tests {
     /// the last line, the rows refused, the changes of queue and the check's bytes. Nothing with the counts all 0.
     #[test]
     fn the_lines_scatter_part_says_the_rows_per_frame_then_what_must_stay_0() {
-        let mut c = [0u64; 18];
+        let mut c = [0u64; 19];
         for (at, n) in [
             (S_SENDS, 4),
             (S_KEPT_OWN, 2),
@@ -2969,18 +3033,20 @@ pub(crate) mod tests {
             (S_BESIDE, 3),
             (S_STAGE_COPIES, 8),
             (S_STAGE_BYTES, 3_000_000),
+            (S_QUEUE_COPIES, 6),
         ] {
             c[at] = n;
         }
         assert_eq!(
             scatter_words(&c, 2.0),
             "; as rows (LEONIDA_HEAP_SCATTER), per frame: 2.0 sends of rows, 1.0 kept as copies (1.0 for an upload \
-             buffer of its own, 0.0 for another reason, 0.0 with no pass), 15 copies as 16 rows (1.00 MB) in 3.0 \
-             dispatches, 1.0 barriers between runs, 5 words written in part, 0.26 KB of rows, 4.0 copies of the rows' \
-             sources to the card's memory (1.50 MB); since the last line: 0 rows refused, 1 changes of queue, 1000 bytes \
-             checked, 0 of them differing, 3 beside the copies changed"
+             buffer of its own, 0.0 for another reason, 0.0 with no pass), 3.0 sends of copies on the compute queue \
+             (=queue), 15 copies as 16 rows (1.00 MB) in 3.0 dispatches, 1.0 barriers between runs, 5 words written in \
+             part, 0.26 KB of rows, 4.0 copies of the rows' sources to the card's memory (1.50 MB); since the last line: 0 \
+             sends with a copy past its card's or source's last word (as copies), 1 changes of queue, 1000 bytes checked, \
+             0 of them differing, 3 beside the copies changed"
         );
-        assert_eq!(scatter_words(&[0; 18], 2.0), "");
+        assert_eq!(scatter_words(&[0; 19], 2.0), "");
     }
 
     /// A send of the fed heap's copy as one row on the compute queue whose row is first changed by `wrong`, with the
@@ -2994,7 +3060,7 @@ pub(crate) mod tests {
         let card = warp_uav_buffer(&device, 256);
         let copies = [CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: true, offset: 0, at: 101, len: 30 }];
         let all = runs(&[(card.as_raw() as usize, 101, 30)]);
-        let (kind, steps, scatter) = choose(q, &copies, all, Kind::Compute, false);
+        let (kind, steps, scatter) = choose(q, &copies, all, Way::Rows);
         let Some(mut scatter) = scatter else { panic!("rows") };
         wrong(&mut scatter.rows[0]);
         let before = scattered();
@@ -3174,9 +3240,9 @@ pub(crate) mod tests {
         assert_eq!(back, expected);
     }
 
-    /// The tests' send of rows that are not staged ([`send_as`]).
+    /// The tests' send to the copy queue, or as rows that are not staged ([`send_as`]).
     fn send_on(device: &ID3D12Device, number: u64, copies: &[CopyRef<'_>], asked: Kind) -> bool {
-        send_as(device, number, copies, asked, false)
+        send_as(device, number, copies, if asked == Kind::Copy { Way::Copies } else { Way::Rows })
     }
 
     /// Copies of the fed heap out of six arenas, `len` bytes each at odd places, and the card's bytes once they have run.
@@ -3205,7 +3271,7 @@ pub(crate) mod tests {
             .map(|&(k, from, at)| CopyRef { class: CopyClass::Heap, to: &card, from: &uploads[k], arena: true, offset: from, at, len: 61 })
             .collect();
         let before = scattered();
-        assert!(send_as(&device, u64::MAX, &copies, Kind::Compute, true));
+        assert!(send_as(&device, u64::MAX, &copies, Way::Staged));
         let d = scattered_since(before);
         assert_eq!((d.sends, d.rows, d.dispatches, d.staged_copies), (1, 6, 1, 6), "one dispatch of one source");
         run_all();
@@ -3227,7 +3293,7 @@ pub(crate) mod tests {
             CopyRef { class: CopyClass::Heap, to: &card, from: &own, arena: false, offset: 0, at: 200, len: 256 },
         ];
         let before = scattered();
-        assert!(send_as(&device, u64::MAX, &copies, Kind::Compute, true));
+        assert!(send_as(&device, u64::MAX, &copies, Way::Staged));
         let d = scattered_since(before);
         assert_eq!((d.kept_own, d.sends, d.copies, d.staged_copies), (0, 1, 2, 2), "rows, not copies");
         run_all();
@@ -3253,7 +3319,7 @@ pub(crate) mod tests {
                 .iter()
                 .map(|&(from, at, len)| CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: true, offset: from, at, len })
                 .collect();
-            assert!(send_as(&device, u64::MAX, &copies, Kind::Compute, staged));
+            assert!(send_as(&device, u64::MAX, &copies, if staged { Way::Staged } else { Way::Rows }));
             run_all();
             let back = read_back(&device, &card, 8192);
             let mut expected = vec![0u8; 8192];
@@ -3285,5 +3351,205 @@ pub(crate) mod tests {
         signal(&device);
         let d = scattered_since(before);
         assert_eq!((d.staged_copies, d.checked, d.differing, d.beside), (1, 48, 0, 0));
+    }
+
+    /// The line's throttle: a line at the first call, none for a call within a second of it (its frames held), the
+    /// next a second on with the frames of both calls.
+    #[test]
+    fn the_lines_throttle_holds_the_frames_of_the_calls_it_skips() {
+        let t = Throttle::new();
+        assert_eq!(t.due(1, 1.0), Some(1.0));
+        assert_eq!(t.due(600, 2.0), None, "within a second");
+        assert_eq!(t.due(900, 0.5), None);
+        assert_eq!(t.due(1001, 3.0), Some(5.5), "the frames of the three calls since the line");
+        assert_eq!(t.due(2002, 1.0), Some(1.0));
+    }
+
+    /// As [`in_a_child`], with the variables `unset` taken out of the child's environment.
+    fn in_a_child_without(test: &str, unset: &[&str]) -> bool {
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let mut command = std::process::Command::new(std::env::current_exe().expect("the test binary"));
+        command.args(["--exact", test, "--nocapture"]).env(CHILD, "1");
+        for name in unset {
+            command.env_remove(name);
+        }
+        let output = command.output().expect("the child test run");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "the child run of {test} failed ({}):\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+        false
+    }
+
+    /// With `LEONIDA_HEAP_SCATTER` and `LEONIDA_HEAP_SCATTER_STAGED` unset, the fed heap's copies go to the copy queue as
+    /// copies: no rows, and no compute queue made.
+    #[test]
+    fn the_rows_are_off_by_default() {
+        use crate::host::CopyClass;
+        let vars = ["LEONIDA_HEAP_SCATTER", "LEONIDA_HEAP_SCATTER_STAGED", "LEONIDA_AB"];
+        if !in_a_child_without("copy_queue::tests::the_rows_are_off_by_default", &vars) {
+            return;
+        }
+        let Some(warp) = crate::inplace::tests::warp() else { return };
+        assert!(!scatter_asked() && !staged(), "off by default");
+        let (upload, card) = (upload_of(&warp, &[7; 256]), warp_uav_buffer(&warp, 256));
+        let copy = CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: true, offset: 0, at: 0, len: 256 };
+        let (before, classes_before) = (scattered(), classes());
+        assert!(send(&warp, u64::MAX, &[copy]));
+        let d = scattered_since(before);
+        assert_eq!((d.sends, d.rows), (0, 0), "no rows");
+        assert_eq!(classes()[0] - classes_before[0], 1, "one copy of the fed heap");
+        let Some(Some(q)) = QUEUE.get() else { panic!("the copy queue was made") };
+        assert!(q.compute.get().is_none(), "no compute queue");
+        run_all();
+    }
+
+    /// Five thousand rows of one to four bytes (the table larger than 64 KiB) out of six arenas (two dispatches, slots 1
+    /// to 3 bound) and one copy of 10,000 bytes from an odd source place to an odd card place (rows of a whole chunk,
+    /// the shader's loop past a row's first 256 bytes), over a card filled first: every byte lands, staged and not
+    /// (judge j2's test).
+    #[test]
+    fn many_rows_long_rows_and_six_sources_land_staged_and_not() {
+        use crate::host::CopyClass;
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        const SRC: usize = 16384;
+        let patterns: Vec<Vec<u8>> =
+            (0..6).map(|s| (0..SRC).map(|j| ((j * 7 + s * 31) % 251 + 1) as u8).collect()).collect();
+        let sources: Vec<ID3D12Resource> = patterns.iter().map(|p| upload_of(&device, p)).collect();
+        let fill = upload_of(&device, &vec![0xEE; 65536]);
+        let mut places: Vec<(usize, u64, u64, u64)> = (0..5000usize)
+            .map(|i| (i % 6, ((i * 13) % (SRC - 8)) as u64, (i * 8 + i % 3) as u64, 1 + (i % 4) as u64))
+            .collect();
+        places.push((5, 3, 50_001, 10_000));
+        for (way, dispatches, staged_copies) in [(Way::Rows, 2, 0), (Way::Staged, 1, 6)] {
+            let card = warp_uav_buffer(&device, 65536);
+            let filled = CopyRef { class: CopyClass::Heap, to: &card, from: &fill, arena: false, offset: 0, at: 0, len: 65536 };
+            assert!(send_on(&device, u64::MAX, &[filled], Kind::Copy));
+            run_all();
+            let copies: Vec<CopyRef<'_>> = places
+                .iter()
+                .map(|&(s, offset, at, len)| CopyRef { class: CopyClass::Heap, to: &card, from: &sources[s], arena: true, offset, at, len })
+                .collect();
+            let before = scattered();
+            assert!(send_as(&device, u64::MAX, &copies, way));
+            let d = scattered_since(before);
+            assert_eq!((d.sends, d.rows, d.dispatches, d.barriers, d.staged_copies), (1, 5003, dispatches, 0, staged_copies), "{way:?}");
+            run_all();
+            let back = read_back(&device, &card, 65536);
+            let mut expected = vec![0xEEu8; 65536];
+            for &(s, offset, at, len) in &places {
+                let (o, a, l) = (offset as usize, at as usize, len as usize);
+                expected[a..a + l].copy_from_slice(&patterns[s][o..o + l]);
+            }
+            let first = back.iter().zip(&expected).position(|(a, b)| a != b);
+            assert!(first.is_none(), "{way:?}: the card differs first at {first:?}");
+        }
+    }
+
+    /// Four thousand rows of one byte each, the four bytes of each of a thousand words in four rows next to one another
+    /// in the table (groups that run at once on the same word): every byte lands (the edge words' AND and OR are
+    /// atomic), and every row is a word written in part. The game's rows are all whole words so far, so this path is
+    /// tested here only.
+    #[test]
+    fn rows_of_one_byte_sharing_words_all_land() {
+        use crate::host::CopyClass;
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let bytes: Vec<u8> = (0..4096).map(|i| (i % 251 + 1) as u8).collect();
+        let upload = upload_of(&device, &bytes);
+        let card = warp_uav_buffer(&device, 4096);
+        let places: Vec<(u64, u64)> = (0..1000u64).flat_map(|w| (0..4u64).map(move |b| ((w * 7 + b * 1001) % 4000, 4 * w + b))).collect();
+        let copies: Vec<CopyRef<'_>> = places
+            .iter()
+            .map(|&(from, at)| CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: true, offset: from, at, len: 1 })
+            .collect();
+        let before = scattered();
+        assert!(send_on(&device, u64::MAX, &copies, Kind::Compute));
+        let d = scattered_since(before);
+        assert_eq!((d.rows, d.masked, d.barriers), (4000, 4000, 0));
+        run_all();
+        let back = read_back(&device, &card, 4096);
+        let mut expected = vec![0u8; 4096];
+        for &(from, at) in &places {
+            expected[at as usize] = bytes[from as usize];
+        }
+        let wrong = back.iter().zip(&expected).filter(|(a, b)| a != b).count();
+        assert_eq!(wrong, 0, "bytes lost where rows share a word");
+    }
+
+    /// A send with a copy of the fed heap that ends in its card's last, partial word (a card of 66 bytes) goes as
+    /// copies, counted, and no copy is dropped: the card holds both copies' bytes.
+    #[test]
+    fn a_send_with_a_copy_past_its_cards_last_word_goes_as_copies() {
+        use crate::host::CopyClass;
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let bytes: Vec<u8> = (0..256).map(|i| (i % 251 + 1) as u8).collect();
+        let upload = upload_of(&device, &bytes);
+        let card = warp_uav_buffer(&device, 66);
+        let heap = |offset, at, len| CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: true, offset, at, len };
+        let copies = [heap(3, 0, 10), heap(40, 60, 5)];
+        let (before, classes_before) = (scattered(), classes());
+        assert!(send_on(&device, u64::MAX, &copies, Kind::Compute));
+        let d = scattered_since(before);
+        assert_eq!((d.sends, d.kept_other, d.refused), (0, 1, 1), "kept as copies, counted");
+        assert_eq!(classes()[0] - classes_before[0], 2, "both copied");
+        run_all();
+        let back = read_back(&device, &card, 66);
+        assert_eq!((&back[0..10], &back[60..65]), (&bytes[3..13], &bytes[40..45]));
+    }
+
+    /// A recorder whose submission the host has not counted finished is not used again, even when the queue has run
+    /// it: two sends of submission 5 (the host counts none finished here) take two recorders, so that the rows' table
+    /// of the first is not written while its list may still be read.
+    #[test]
+    fn a_recorder_of_a_submission_not_finished_is_not_used_again() {
+        use crate::host::CopyClass;
+        if !in_a_child("copy_queue::tests::a_recorder_of_a_submission_not_finished_is_not_used_again") {
+            return;
+        }
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        assert_eq!(crate::host::finished_submission(), 0, "none counted finished");
+        let (upload, card) = (upload_of(&device, &[7; 256]), warp_uav_buffer(&device, 256));
+        let copy = CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: true, offset: 0, at: 0, len: 256 };
+        let compute_recorders = || RECORDERS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|r| r.kind == Kind::Compute).count();
+        let made = compute_recorders();
+        assert!(send_on(&device, 5, &[copy], Kind::Compute));
+        run_all();
+        let copy = CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: true, offset: 0, at: 0, len: 256 };
+        assert!(send_on(&device, 5, &[copy], Kind::Compute));
+        assert_eq!(compute_recorders(), made + 2, "a recorder each");
+        run_all();
+    }
+
+    /// `LEONIDA_HEAP_SCATTER=queue`: the send goes to the compute queue as copies, no rows (counted apart), and the card
+    /// holds the bytes.
+    #[test]
+    fn queue_copies_go_to_the_compute_queue_as_copies() {
+        use crate::host::CopyClass;
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let bytes: Vec<u8> = (0..256).map(|i| (i % 251 + 1) as u8).collect();
+        let upload = upload_of(&device, &bytes);
+        let card = warp_uav_buffer(&device, 256);
+        let heap = |offset, at, len| CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: true, offset, at, len };
+        let copies = [heap(0, 10, 20), heap(100, 50, 30)];
+        let (before, classes_before) = (scattered(), classes());
+        assert!(send_as(&device, u64::MAX, &copies, Way::QueueCopies));
+        let d = scattered_since(before);
+        assert_eq!((d.sends, d.rows, d.queue_copies), (0, 0, 1), "copies on the compute queue");
+        assert_eq!(classes()[0] - classes_before[0], 2, "two copies of the fed heap");
+        let Some(q) = queue(&device) else { panic!("the copy queue was made") };
+        assert_eq!(q.last.load(Ordering::Acquire), Kind::Compute as u8, "on the compute queue");
+        run_all();
+        let back = read_back(&device, &card, 256);
+        assert_eq!((&back[10..30], &back[50..80]), (&bytes[0..20], &bytes[100..130]));
     }
 }
