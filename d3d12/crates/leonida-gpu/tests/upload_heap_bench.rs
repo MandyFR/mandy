@@ -28,6 +28,14 @@
 //! prints `stream skipped: Map returned an unaligned pointer` and skips the pass
 //! instead of faulting.
 //!
+//! A multi-thread variant runs only on the GPU upload buffer: 1, 2, 4 and 8
+//! threads each `memcpy` their own distinct, contiguous slice of the same 16 MiB
+//! mapping, and a line per thread count shows the total rate (16 MiB over the
+//! wall time of the whole pass, median of 20). One thread spinning up more total
+//! bandwidth than one core means the ceiling is per core (write-combining is
+//! per-buffer bookkeeping), and the way around it is to write with several
+//! threads rather than one.
+//!
 //! For each buffer the test prints the heap's real `CPUPageProperty` and
 //! `MemoryPoolPreference` (the device's `GetCustomHeapProperties` for the type,
 //! then the resource's own `GetHeapProperties`), and it prints
@@ -61,6 +69,8 @@ const READ_SIZE: u64 = MIB;
 /// How far the read window moves per try, so no try reads cached bytes.
 const READ_STRIDE: u64 = 3 * MIB / 4;
 const TRIALS: usize = 20;
+/// Thread counts of the GPU upload write pass.
+const THREAD_COUNTS: [usize; 4] = [1, 2, 4, 8];
 
 struct Card {
     device: ID3D12Device,
@@ -498,6 +508,92 @@ fn run_bench(
     })
 }
 
+/// Total CPU write rate of the mapping when `threads` threads each `memcpy`
+/// their own contiguous slice of it, plus the wall time of one whole pass.
+///
+/// Every thread copies `host.len() / threads` bytes (the last one takes any
+/// remainder), so the bytes written are disjoint and no lock is needed. The
+/// total rate is `WRITE_SIZE` over the slowest thread's finish, i.e. the wall
+/// time of the whole `scope`; it is the median of `TRIALS` passes.
+///
+/// # Safety
+/// `data` must map `WRITE_SIZE` bytes with no GPU work running over it; `host`
+/// must hold `WRITE_SIZE` bytes.
+unsafe fn threaded_write(data: *mut u8, host: &[u8], threads: usize) -> (f64, f64) {
+    let data_addr = data as usize;
+    let write = |threads: usize| {
+        let per = host.len() / threads;
+        std::thread::scope(|scope| {
+            for i in 0..threads {
+                let start = i * per;
+                let end = if i + 1 == threads {
+                    host.len()
+                } else {
+                    start + per
+                };
+                let src = &host[start..end];
+                scope.spawn(move || {
+                    // SAFETY: each thread writes its own `start..end` range of
+                    // the mapping, inside `WRITE_SIZE`; no other thread touches
+                    // those bytes and no GPU work runs over the buffer.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            src.as_ptr(),
+                            (data_addr + start) as *mut u8,
+                            end - start,
+                        )
+                    };
+                });
+            }
+        });
+    };
+    // One untimed pass, so thread creation and the mapping's first touch are
+    // not one of the tries.
+    write(threads);
+    let mut times = Vec::with_capacity(TRIALS);
+    for _ in 0..TRIALS {
+        let t = Instant::now();
+        write(threads);
+        times.push(t.elapsed().as_secs_f64());
+    }
+    let wall = median(times);
+    (gbs(WRITE_SIZE, wall), wall * 1e3)
+}
+
+/// Maps `buffer` once and measures its CPU write rate with 1, 2, 4 and 8
+/// threads, printing a line per thread count.
+fn run_thread_bench(label: &str, buffer: &ID3D12Resource, host: &[u8]) {
+    let mut p: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: a CPU-visible buffer, mapped whole for the CPU's write passes.
+    if let Err(e) = unsafe { buffer.Map(0, None, Some(&mut p)) } {
+        println!("{label} threads: Map failed: {e}");
+        return;
+    }
+    let data = p.cast::<u8>();
+    // SAFETY: `data` maps `WRITE_SIZE` bytes and `host` holds as many; no GPU
+    // work is running on the buffer (the untimed first touch).
+    unsafe { std::ptr::copy_nonoverlapping(host.as_ptr(), data, WRITE_SIZE as usize) };
+
+    println!(
+        "{:<20} {:>10} {:>10}",
+        format!("{label} threads"),
+        "write GB/s",
+        "write ms"
+    );
+    for &threads in &THREAD_COUNTS {
+        // SAFETY: as above; every thread writes a disjoint slice of the mapping.
+        let (gbs, ms) = unsafe { threaded_write(data, host, threads) };
+        println!(
+            "{:<20} {:>10.2} {:>10.2}",
+            format!("{threads} thread{}", if threads == 1 { "" } else { "s" }),
+            gbs,
+            ms
+        );
+    }
+    // SAFETY: mapped above and the CPU is done with it.
+    unsafe { buffer.Unmap(0, None) };
+}
+
 #[test]
 #[ignore = "measures the PC's adapter; run by hand with --ignored --nocapture"]
 fn upload_heaps_cpu_copy() {
@@ -643,6 +739,12 @@ fn upload_heaps_cpu_copy() {
             }
             None => println!("{label:<18} unavailable (the mapping could not be made)"),
         }
+    }
+
+    // The multi-thread write pass only makes sense on the GPU upload buffer:
+    // it is the heap the "write-combining is per core" question is about.
+    if let Some((_, buffer)) = created.iter().find(|(label, _)| *label == "GPU_UPLOAD") {
+        run_thread_bench("GPU_UPLOAD", buffer, &host);
     }
     std::hint::black_box(&host);
     std::hint::black_box(&created);
