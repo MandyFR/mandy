@@ -1239,6 +1239,33 @@ may not fit: the store reached 5.8 GB on a 24 GB card and about 4 GB on an 8 GB 
     (`texsend::copies_send`), and `take_for_send` takes the pieces with `take_queued_pieces` (see the feed's join, in
     "Graphics heap" above).
 
+## The fed heap's copies as rows of one dispatch (`leonida-gpu` `copy_queue`, `copy_queue::scatter`; `LEONIDA_HEAP_SCATTER`)
+
+Ours, not the model's. The model records one `CopyBufferRegion` per queued copy of the fed heap (its `heapfeed` send
+and `copy_send_refs`) and has no scatter dispatch; ours did the same, with each of the model's reductions (the feed's
+join, the borrowed `CopyRef`, one send a submission). On the 3090 that is 7,500 to 9,800 copies of the fed heap a frame
+(9,781 in BENCH-t8lie-1), recorded by `copy_queue::send` on the submitting thread: about 37 % of that thread's busy
+time, while the card idles about 9 ms a frame behind it. With `LEONIDA_HEAP_SCATTER=1` (off by default; `LEONIDA_AB`
+can switch it) each such copy out of an arena is a row of a table in upload memory (source, place, length, 16 bytes),
+and one dispatch a run on a compute queue writes the rows' bytes and no other: whole words by a store, a word a row
+holds in part by an atomic AND and an atomic OR, so that two rows of a run that share a word both land. Only an in-run
+A/B can justify it; until one does, the default stays the model's path.
+
+- What stays copies: the other classes' copies, in the same compute list. A send with a copy of the fed heap out of an
+  upload buffer of its own (the first fill, a piece over 4 MiB) goes whole as copies on the compute queue, as does one
+  whose card buffer takes no unordered access (none expected). With no pass or no compute queue, the sends go to the
+  copy queue as before (counted).
+- Order: the runs are the copy queue's (`runs`), with one barrier between two and none per row; the two queues signal
+  the one fence, and a send to the other queue than the last send's first waits for it (one wait a change of queue), so
+  `behind` is unchanged. `behind_tiles` now asks the queue of the next send to wait for the tile mappings, whichever it
+  is, at that send.
+- Checks: rows past the card's last word or their source's are refused and counted (0 by construction);
+  `LEONIDA_HEAP_SCATTER=check` reads the rows' bytes back about once a second and counts those that differ (0 needed
+  before any default change).
+- Not done: the rows' card time in `LEONIDA_CARD_TIMES` (its clocks are the host's two queues'; a third queue needs its
+  own), the variant on the host queue, a size above which a copy stays a copy, and a faster shader (shifted words,
+  `Load4` where source and place agree on 16).
+
 ## Front-end calls wired (storage, pieces, unlock mode, video, budget)
 
 - **Storage reads** into mip handles' buffers: see "The streaming pager replaced by an arena" above.
