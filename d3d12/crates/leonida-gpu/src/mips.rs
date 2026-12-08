@@ -1769,7 +1769,7 @@ impl Store {
 /// The store still gives its oldest textures back first when the card's
 /// memory nears the target (`Store::trim_by`), so the ceiling is never room
 /// the frame cannot have.
-fn kept_limit(target: u64, cap: Option<u64>, pool: Option<u64>) -> u64 {
+pub(crate) fn kept_limit(target: u64, cap: Option<u64>, pool: Option<u64>) -> u64 {
     cap.unwrap_or_else(|| match pool {
         None => (target / 24).clamp(128 << 20, 512 << 20),
         Some(pool) => (target / 6).min(target.saturating_sub(pool) / 4).max(128 << 20),

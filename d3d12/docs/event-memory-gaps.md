@@ -38,8 +38,14 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   it to the sender thread). Copies the later ones cover are left out, those that touch in the card buffer and in
   their upload buffer are joined, and a copy that writes a byte an earlier one of the run writes begins the next run
   (a barrier between runs in one list). The buffer objects', taken buffers' and pieces' copies go there too, in the
-  same one send a submission (see "The copy queue's sends as the model's" below). Where ours differs: our runs take a quick
-  path when no two copies touch and the plain rule otherwise (same runs as the port's clustering); the copies' wait
+  same one send a submission (see "The copy queue's sends as the model's" below). Our runs are the port's clustering
+  (its `copy_runs_core` as `copy_queue::grouped_runs`: a copy that overlaps no other goes through no span map); with
+  `LEONIDA_COPY_RUNS_GROUPED=0`, the old path, a quick path when no two copies touch and the plain rule otherwise (the
+  same runs). Where ours differs: a copy of no length is left out before the clustering, as our plain rule leaves it
+  out, where the port clusters it with the others (it can join two groups that touch, and it stays in a run unless a
+  later copy reaches its place), so that both sides of the switch give the same runs and no copy of no length is
+  recorded; the port's cases for such copies (`any_zero`) are not ported. Its second pass saturates a copy's end as its
+  clustering does (the port adds), and debug builds refuse a copy whose end is past 2^64 (no buffer copy is). The copies' wait
   is not put before the card's own sends ahead of a submission, which do not read the heap. Nothing on the CPU waits
   for the copy queue: an upload arena or a recorded list is used again once the submission behind the copies has
   finished, as in the port. The
@@ -695,7 +701,13 @@ Where ours differs:
   (`event_copyback::card_written`, see "The front end's replacements" under the readback objects): without it a texture
   the card writes reads the arena or the copy the title asks for, as before.
 - **`LEONIDA_EVENT_STREAM_BUDGET_MB`** is the model's launch option that lowers the title's pool budget (and its ten
-  category budgets in the same ratio), under our name; unset: the title's.
+  category budgets in the same ratio), under our name. Unset, a card with 12 GiB of dedicated memory or less gets
+  `pager::DEFAULT_BUDGET`, 2500 MB today (the title's pool is 6236 MB), and a larger card, or one whose memory is
+  not known, the title's (`pager::default_budget`); the log line says "default for a card of N GB". The kept mip
+  levels' ceiling sees the default as if it were asked for (`mips::kept_limit`). `0` (or any value that is not a
+  positive number) keeps the title's on any card. Measured on an RTX 4070 Laptop 8 GB (08/12): 2500 MB with the
+  raised ceiling gave 21.1 fps and 44 frames over 100 ms against 17 to 18.6 fps and 171 without; a third of the
+  card's memory (about 2222 MB) gave stalls of 2.6 s, hence a fixed figure.
 - **At the releases**: the pieces of buffers that lie in a freed block or slot run are released
   (`pieces::released`) and the texture events hear a GPU block unmapped (`texevents::unmapped`), as the model's. Not
   done: the end of ray-tracing structures named in a freed range (ours has no such registry in the pager's reach).
@@ -741,8 +753,8 @@ existing fix (budget and eviction, alias pool, `LEONIDA_HEAP_TWIN`, the view fin
 - `descriptor`: `mirror_now` is `mirror` (one way of making a slot); `view_slot_returning` is `view_slot_return`;
   `write_mip_view` writes the record and tells the table writes, without making the slot (the next drain does,
   `mirror_now`) and without the model's note of "the slot's own record"; `writing` tells the table writes on drop.
-- `LEONIDA_EVENT_STREAM_BUDGET_MB` (the model's stream budget, `pager::lower_budget`) was already ported, identical;
-  suggested values are in `switches.md`.
+- `LEONIDA_EVENT_STREAM_BUDGET_MB` (the model's stream budget, `pager::lower_budget`) was already ported, identical
+  when set; unset, ours defaults to 2500 MB on cards of 12 GiB or less (above).
 
 ### Not done, with what the first analysis missed
 
