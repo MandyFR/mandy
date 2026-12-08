@@ -1263,9 +1263,16 @@ A/B can justify it; until one does, the default stays the model's path.
   `LEONIDA_HEAP_SCATTER=check` reads the card's words around the fed heap's copies back before a send and after it,
   about once a second, and compares them with the copies' bytes (not the rows'): bytes a copy writes that differ, and
   bytes beside the copies that changed, are counted (0 needed before any default change).
+- Staged (`LEONIDA_HEAP_SCATTER=staged` or `=staged-check`, or `LEONIDA_HEAP_SCATTER_STAGED=1`, which `LEONIDA_AB`
+  can switch): the first A/B of the rows (3090) found the submitting thread 1.3 ms a frame shorter but the card 2.4 ms
+  busier, the dispatch reading its 13,000 rows from upload memory over the bus. Staged, a send first copies each
+  range of the sources its rows read (an arena's new pieces, a copy out of a buffer of its own up to 64 MiB) to a
+  buffer in the card's memory, one `CopyBufferRegion` a range, in the same compute list, and the rows read it there.
+  Each range keeps its bytes' places mod 16, and the shader moves a row's body in 16-byte blocks where its source and
+  place agree on 16.
 - Not done: the rows' card time in `LEONIDA_CARD_TIMES` (its clocks are the host's two queues'; a third queue needs its
-  own), the variant on the host queue, a size above which a copy stays a copy, and a faster shader (shifted words,
-  `Load4` where source and place agree on 16).
+  own), the variant on the host queue, a size above which a copy stays a copy, and shifted words for rows whose source
+  and place do not agree on 16.
 
 ## Front-end calls wired (storage, pieces, unlock mode, video, budget)
 

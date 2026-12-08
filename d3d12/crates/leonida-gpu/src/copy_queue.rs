@@ -191,6 +191,8 @@ struct Recorder {
     list: ID3D12GraphicsCommandList,
     sent_in: u64,
     table: Option<Table>,
+    /// Staged ([`scatter::stage`]): the staging buffer in the card's memory, and its bytes; used again with the list.
+    stage: Option<(ID3D12Resource, u64)>,
 }
 
 /// Upload memory for rows, mapped for as long as it lives, and its bytes.
@@ -243,8 +245,9 @@ pub(crate) enum Kind {
 /// for another reason ([`scatter::Kept`]), or with no pass or compute queue made; the copies taken as rows, the rows
 /// and their bytes; dispatches; barriers between runs in those sends; words written in part; rows refused; bytes of
 /// rows written to the tables; changes of queue between two sends; bytes the check compared, those a copy writes that
-/// differed from its bytes, and those around the copies that no copy writes and that changed.
-static SCATTER: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+/// differed from its bytes, and those around the copies that no copy writes and that changed; with the staging
+/// ([`scatter::stage`]), its copies to the card's memory and their bytes.
+static SCATTER: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
 const S_SENDS: usize = 0;
 const S_KEPT_OWN: usize = 1;
 const S_KEPT_OTHER: usize = 2;
@@ -261,6 +264,8 @@ const S_CHANGES: usize = 12;
 const S_CHECKED: usize = 13;
 const S_DIFFERING: usize = 14;
 const S_BESIDE: usize = 15;
+const S_STAGE_COPIES: usize = 16;
+const S_STAGE_BYTES: usize = 17;
 
 /// Since the last line: per [`crate::host::CopyClass`], the copies the copy queue was sent and their bytes (the
 /// model's `COPY_COUNTS` by class).
@@ -663,7 +668,7 @@ fn recorder(
     // SAFETY: as above.
     let list: ID3D12GraphicsCommandList = unsafe { device.CreateCommandList(0, of, &allocator, None)? };
     crate::host::name(&list, || what.to_string());
-    recorders.push(Recorder { kind, allocator, list, sent_in: 0, table: None });
+    recorders.push(Recorder { kind, allocator, list, sent_in: 0, table: None, stage: None });
     Ok(recorders.len() - 1)
 }
 
@@ -709,14 +714,57 @@ fn table_with(device: &ID3D12Device, recorder: &mut Recorder, rows: &[Row]) -> w
     }
 }
 
+/// A staging buffer of at least `bytes` in the card's memory for `recorder` (made, or made larger, by doubles, where
+/// it is short), in the common state at a boundary.
+fn stage_with(device: &ID3D12Device, recorder: &mut Recorder, bytes: u64) -> windows::core::Result<ID3D12Resource> {
+    if let Some((buffer, held)) = &recorder.stage
+        && *held >= bytes
+    {
+        return Ok(buffer.clone());
+    }
+    let size = bytes.next_power_of_two().max(1 << 20);
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain descriptions that outlive the call.
+    unsafe {
+        device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: size,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            },
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut made,
+        )?;
+    }
+    let buffer = made.ok_or_else(windows::core::Error::empty)?;
+    crate::host::name(&buffer, || "the fed graphics heap's rows' staging".to_string());
+    recorder.stage = Some((buffer.clone(), size));
+    Ok(buffer)
+}
+
 /// What a send's dispatches read ([`scatter`]): the pass, the card buffer and its bytes, the sources and theirs (both
-/// taken down to 4), and the rows.
+/// taken down to 4), the rows, and staged, the staging copies (the rows read the staging buffer, source 0).
 struct Scatter<'a> {
     pass: &'static scatter::Pass,
     card: &'a ID3D12Resource,
     card_bytes: u32,
     sources: Vec<(&'a ID3D12Resource, u32)>,
     rows: Vec<Row>,
+    staging: Option<Staging<'a>>,
+}
+
+/// A send's staging ([`scatter::stage`]): `(source, from, len, at)` copies into the staging buffer, and its bytes.
+struct Staging<'a> {
+    copies: Vec<(&'a ID3D12Resource, u64, u64, u64)>,
+    bytes: u64,
 }
 
 /// Whether the fed heap's copies go as rows (`LEONIDA_HEAP_SCATTER=1`, or `check`; off by default, `LEONIDA_AB` can
@@ -724,6 +772,15 @@ struct Scatter<'a> {
 /// a copy each on the copy queue ([`scatter`]; ours, not the model's).
 fn scatter_asked() -> bool {
     crate::asked!("LEONIDA_HEAP_SCATTER")
+}
+
+/// Whether the rows are staged ([`scatter::stage`]): `LEONIDA_HEAP_SCATTER=staged` or `=staged-check` (read once), or
+/// `LEONIDA_HEAP_SCATTER_STAGED=1` (off by default; `LEONIDA_AB` can switch it, so that one run compares the copies,
+/// the rows and the staged rows: `LEONIDA_AB=4,LEONIDA_HEAP_SCATTER,LEONIDA_HEAP_SCATTER_STAGED`).
+fn staged() -> bool {
+    static VALUE: OnceLock<bool> = OnceLock::new();
+    *VALUE.get_or_init(|| scatter::variant(std::env::var("LEONIDA_HEAP_SCATTER").ok().as_deref()).staged)
+        || crate::asked!("LEONIDA_HEAP_SCATTER_STAGED")
 }
 
 /// The bytes of a buffer.
@@ -741,6 +798,7 @@ fn choose<'a>(
     copies: &[CopyRef<'a>],
     runs: Vec<Vec<usize>>,
     asked: Kind,
+    staged: bool,
 ) -> (Kind, Vec<Step>, Option<Scatter<'a>>) {
     if asked == Kind::Copy {
         return (Kind::Copy, scatter::copy_steps(runs), None);
@@ -766,7 +824,8 @@ fn choose<'a>(
         .iter()
         .map(|c| {
             let heap = c.class == CopyClass::Heap;
-            let source = if heap && c.arena {
+            // (Staged, a copy out of an upload buffer of its own is a source too.)
+            let source = if heap && (c.arena || staged) {
                 sources.iter().position(|(s, _)| s.as_raw() == c.from.as_raw()).unwrap_or_else(|| {
                     sources.push((c.from, width(c.from)));
                     sources.len() - 1
@@ -779,6 +838,14 @@ fn choose<'a>(
         })
         .collect();
     let widths: Vec<u64> = sources.iter().map(|&(_, w)| w).collect();
+    // Staged, the rows read one source: the staging buffer in the card's memory.
+    let (items, widths, stage) = if staged {
+        let (stage, items) = scatter::stage(&items, &runs, &widths, scatter::STAGE_OWN_MOST);
+        let bytes = stage.bytes;
+        (items, vec![bytes], Some(stage))
+    } else {
+        (items, widths, None)
+    };
     match scatter::plan(&items, &runs, desc.Width, &widths) {
         Ok(plan) => {
             for (at, n) in [
@@ -797,12 +864,19 @@ fn choose<'a>(
             if plan.rows.is_empty() {
                 return (Kind::Compute, plan.steps, None);
             }
+            let staging = stage.map(|stage| {
+                scount(S_STAGE_COPIES, stage.copies.len() as u64);
+                scount(S_STAGE_BYTES, stage.copies.iter().map(|c| c.len).sum());
+                let copies = stage.copies.iter().map(|c| (sources[c.source].0, c.from, c.len, c.at)).collect();
+                Staging { copies, bytes: stage.bytes }
+            });
             let scatter = Scatter {
                 pass,
                 card,
                 card_bytes: (desc.Width & !3) as u32,
                 sources: sources.into_iter().map(|(s, w)| (s, (w & !3) as u32)).collect(),
                 rows: plan.rows,
+                staging,
             };
             (Kind::Compute, plan.steps, Some(scatter))
         }
@@ -820,11 +894,12 @@ fn choose<'a>(
 /// prepared ([`signal`]). The upload buffers and the destinations are the caller's to keep until `number` has
 /// finished (its queue goes behind the copies). False if nothing went to the queue.
 pub(crate) fn send(device: &ID3D12Device, number: u64, copies: &[CopyRef<'_>]) -> bool {
-    send_on(device, number, copies, if scatter_asked() { Kind::Compute } else { Kind::Copy })
+    let rows = scatter_asked();
+    send_as(device, number, copies, if rows { Kind::Compute } else { Kind::Copy }, rows && staged())
 }
 
-/// [`send`], asked to go to the queue of `asked` ([`choose`]).
-fn send_on(device: &ID3D12Device, number: u64, copies: &[CopyRef<'_>], asked: Kind) -> bool {
+/// [`send`], asked to go to the queue of `asked`, its rows `staged` or not ([`choose`]).
+fn send_as(device: &ID3D12Device, number: u64, copies: &[CopyRef<'_>], asked: Kind, staged: bool) -> bool {
     let Some(q) = queue(device) else { return false };
     count(QUEUED, copies.len() as u64);
     let all = runs(&copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)).collect::<Vec<_>>());
@@ -833,7 +908,7 @@ fn send_on(device: &ID3D12Device, number: u64, copies: &[CopyRef<'_>], asked: Ki
         return false;
     }
     count(RUNS, all.len() as u64);
-    let (kind, steps, scatter) = choose(q, copies, all, asked);
+    let (kind, steps, scatter) = choose(q, copies, all, asked, staged);
     send_chosen(device, q, number, copies, kind, steps, scatter.as_ref())
 }
 
@@ -917,6 +992,29 @@ fn record(
         Some(s) => table_with(device, &mut recorders[at], &s.rows)?,
         None => 0,
     };
+    // Staged: the rows' sources copied to the staging buffer first, one copy a range, and read as a shader's.
+    let staged_at = match scatter.and_then(|s| s.staging.as_ref()) {
+        Some(staging) => {
+            let buffer = stage_with(device, &mut recorders[at], staging.bytes)?;
+            let list = &recorders[at].list;
+            // SAFETY: an open list; the sources live until `number` has finished (the caller keeps them), the staging
+            // buffer with the recorder; the staging buffer is common at the boundary, promoted to a copy's
+            // destination by its first copy, then moved to a shader's read.
+            unsafe {
+                for &(source, from, len, to) in &staging.copies {
+                    list.CopyBufferRegion(&buffer, to, source, from, len);
+                }
+                list.ResourceBarrier(&[crate::host::transition(
+                    &buffer,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )]);
+            }
+            // SAFETY: a plain query on a live buffer.
+            Some((unsafe { buffer.GetGPUVirtualAddress() }, (staging.bytes & !3) as u32))
+        }
+        None => None,
+    };
     let mut barrier = recorders[at].list.cast::<ID3D12GraphicsCommandList7>().ok();
     let (mut lists, mut sends, mut bytes, mut copied) = (0u64, 0u64, 0u64, 0u64);
     let mut local = [0u64; 2 * COPY_CLASSES];
@@ -973,7 +1071,7 @@ fn record(
             }
             &mut Step::Dispatch { first, count, group } => {
                 let s = scatter.ok_or_else(windows::core::Error::empty)?;
-                dispatch(&list, s, table, first, count, group, !bound);
+                dispatch(&list, s, table, (first, count), slots(s, group, staged_at), !bound);
                 bound = true;
             }
         }
@@ -1004,7 +1102,7 @@ fn record(
 /// the copies' bytes ([`compare`]): "differing" and "beside" in the line must stay 0. Read once.
 fn checking() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LEONIDA_HEAP_SCATTER").is_ok_and(|v| v == "check"))
+    *ON.get_or_init(|| scatter::variant(std::env::var("LEONIDA_HEAP_SCATTER").ok().as_deref()).check)
 }
 
 /// The card's bytes in `ranges` (packed one after the other) read back before a send of rows and after it; the bytes
@@ -1207,21 +1305,28 @@ fn compare(q: &Queue) {
     }
 }
 
-/// One dispatch of rows `[first, first + count)` of the table at `table` on the card, reading the sources of
-/// dispatch `group` (a source there is none of is the group's first again, which no row names), into open compute
-/// list `list`; `bind`: the pass is set on the list first.
-fn dispatch(list: &ID3D12GraphicsCommandList, s: &Scatter<'_>, table: u64, first: u32, count: u32, group: u32, bind: bool) {
+/// The places and bytes of the sources dispatch `group` reads, a slot each: the group's sources (a source there is
+/// none of is the group's first again, with no bytes, which no row names), or `staged`'s buffer in slot 0 (and in the
+/// others, with no bytes).
+fn slots(s: &Scatter<'_>, group: u32, staged: Option<(u64, u32)>) -> [(u64, u32); scatter::SOURCES] {
+    if let Some((place, bytes)) = staged {
+        return std::array::from_fn(|i| (place, if i == 0 { bytes } else { 0 }));
+    }
     let base = group as usize * scatter::SOURCES;
-    let slot = |i: usize| s.sources.get(base + i).or(s.sources.get(base));
+    std::array::from_fn(|i| match s.sources.get(base + i).or(s.sources.get(base)) {
+        // SAFETY: a plain query on a live buffer.
+        Some(&(source, bytes)) => (unsafe { source.GetGPUVirtualAddress() }, if s.sources.get(base + i).is_some() { bytes } else { 0 }),
+        None => (0, 0),
+    })
+}
+
+/// One dispatch of rows `[first, first + count)` (`rows`) of the table at `table` on the card, reading the sources at
+/// `sources` ([`slots`]), into open compute list `list`; `bind`: the pass is set on the list first.
+fn dispatch(list: &ID3D12GraphicsCommandList, s: &Scatter<'_>, table: u64, rows: (u32, u32), sources: [(u64, u32); scatter::SOURCES], bind: bool) {
+    let (first, count) = rows;
     let mut constants = [first, count, s.card_bytes, 0, 0, 0, 0, 0];
-    let mut places = [0u64; scatter::SOURCES];
-    for i in 0..scatter::SOURCES {
-        if let Some(&(source, bytes)) = slot(i) {
-            // A slot no row names reads nothing: none of its bytes.
-            constants[4 + i] = if s.sources.get(base + i).is_some() { bytes } else { 0 };
-            // SAFETY: a plain query on a live buffer.
-            places[i] = unsafe { source.GetGPUVirtualAddress() };
-        }
+    for (i, &(_, bytes)) in sources.iter().enumerate() {
+        constants[4 + i] = bytes;
     }
     // SAFETY: an open compute list; the sources, the table and the card live until the submission has finished (the
     // caller's, and the recorder's), each a root view at a multiple of 4; the card's bytes and the sources' bound
@@ -1232,7 +1337,7 @@ fn dispatch(list: &ID3D12GraphicsCommandList, s: &Scatter<'_>, table: u64, first
             list.SetPipelineState(&s.pass.pso);
         }
         list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
-        for (i, &place) in places.iter().enumerate() {
+        for (i, &(place, _)) in sources.iter().enumerate() {
             list.SetComputeRootShaderResourceView(1 + i as u32, place);
         }
         list.SetComputeRootShaderResourceView(5, table);
@@ -1243,7 +1348,7 @@ fn dispatch(list: &ID3D12GraphicsCommandList, s: &Scatter<'_>, table: u64, first
 
 /// The scatter's part of the frame line ([`line`]): `c` the counts of [`SCATTER`] over `frames`; nothing where they
 /// are all 0 (the switch off).
-fn scatter_words(c: &[u64; 16], frames: f64) -> String {
+fn scatter_words(c: &[u64; 18], frames: f64) -> String {
     if c.iter().all(|&v| v == 0) {
         return String::new();
     }
@@ -1251,9 +1356,9 @@ fn scatter_words(c: &[u64; 16], frames: f64) -> String {
     format!(
         "; as rows (LEONIDA_HEAP_SCATTER), per frame: {:.1} sends of rows, {:.1} kept as copies ({:.1} for an upload \
          buffer of its own, {:.1} for another reason, {:.1} with no pass), {:.0} copies as {:.0} rows ({:.2} MB) in \
-         {:.1} dispatches, {:.1} barriers between runs, {:.0} words written in part, {:.2} KB of rows; since the last \
-         line: {} rows refused, {} changes of queue, {} bytes checked, {} of them differing, {} beside the copies \
-         changed",
+         {:.1} dispatches, {:.1} barriers between runs, {:.0} words written in part, {:.2} KB of rows, {:.1} copies of the \
+         rows' sources to the card's memory ({:.2} MB); since the last line: {} rows refused, {} changes of queue, {} \
+         bytes checked, {} of them differing, {} beside the copies changed",
         n(S_SENDS),
         n(S_KEPT_OWN) + n(S_KEPT_OTHER) + n(S_KEPT_PASS),
         n(S_KEPT_OWN),
@@ -1266,6 +1371,8 @@ fn scatter_words(c: &[u64; 16], frames: f64) -> String {
         n(S_BARRIERS),
         n(S_MASKED),
         n(S_TABLE) / 1e3,
+        n(S_STAGE_COPIES),
+        n(S_STAGE_BYTES) / 1e6,
         c[S_REFUSED],
         c[S_CHANGES],
         c[S_CHECKED],
@@ -1387,7 +1494,7 @@ pub(crate) fn behind(queue: &ID3D12CommandQueue, value: u64) {
 pub(crate) fn line(frames: f64) {
     let c: [u64; 13] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     let k: [u64; 2 * COPY_CLASSES] = std::array::from_fn(|i| CLASS_COUNTS[i].swap(0, Ordering::Relaxed));
-    let rows: [u64; 16] = std::array::from_fn(|i| SCATTER[i].swap(0, Ordering::Relaxed));
+    let rows: [u64; 18] = std::array::from_fn(|i| SCATTER[i].swap(0, Ordering::Relaxed));
     #[cfg(feature = "diagnostics")]
     let taken = crate::heapfeed::taken_since();
     if c.iter().all(|&v| v == 0) || !crate::event_memory::on() {
@@ -2574,16 +2681,18 @@ pub(crate) mod tests {
         pub(crate) checked: u64,
         pub(crate) differing: u64,
         pub(crate) beside: u64,
+        pub(crate) staged_copies: u64,
+        pub(crate) staged_bytes: u64,
     }
 
     /// The scatter's counts as they are now ([`SCATTER`]), for [`scattered_since`].
-    pub(crate) fn scattered() -> [u64; 16] {
+    pub(crate) fn scattered() -> [u64; 18] {
         std::array::from_fn(|i| SCATTER[i].load(Ordering::Relaxed))
     }
 
     /// The scatter's counts since `before` ([`scattered`]).
-    pub(crate) fn scattered_since(before: [u64; 16]) -> Scattered {
-        let d: [u64; 16] = std::array::from_fn(|i| SCATTER[i].load(Ordering::Relaxed) - before[i]);
+    pub(crate) fn scattered_since(before: [u64; 18]) -> Scattered {
+        let d: [u64; 18] = std::array::from_fn(|i| SCATTER[i].load(Ordering::Relaxed) - before[i]);
         Scattered {
             sends: d[S_SENDS],
             kept_own: d[S_KEPT_OWN],
@@ -2601,6 +2710,8 @@ pub(crate) mod tests {
             checked: d[S_CHECKED],
             differing: d[S_DIFFERING],
             beside: d[S_BESIDE],
+            staged_copies: d[S_STAGE_COPIES],
+            staged_bytes: d[S_STAGE_BYTES],
         }
     }
 
@@ -2706,7 +2817,7 @@ pub(crate) mod tests {
         }
         let Some(warp) = crate::inplace::tests::warp() else { return };
         let (gate, value, _buffers) = held_back_on(&warp, Kind::Compute);
-        assert_eq!(scattered_since([0; 16]).changes, 0, "the first send is no change of queue: none went before it");
+        assert_eq!(scattered_since([0; 18]).changes, 0, "the first send is no change of queue: none went before it");
         let direct = direct_queue(&warp);
         behind(&direct, value);
         // SAFETY: plain creation.
@@ -2779,7 +2890,7 @@ pub(crate) mod tests {
             let back = read_back(&warp, &card, 256);
             assert!(back.iter().all(|&b| b == 0x22), "{first:?} then {then:?}: the later bytes win");
         }
-        assert_eq!(scattered_since([0; 16]).changes, 2, "copy then compute, compute then copy: one change each");
+        assert_eq!(scattered_since([0; 18]).changes, 2, "copy then compute, compute then copy: one change each");
     }
 
     /// A send to the compute queue waits for the tile mappings sent before it, as one to the copy queue does
@@ -2842,7 +2953,7 @@ pub(crate) mod tests {
     /// the last line, the rows refused, the changes of queue and the check's bytes. Nothing with the counts all 0.
     #[test]
     fn the_lines_scatter_part_says_the_rows_per_frame_then_what_must_stay_0() {
-        let mut c = [0u64; 16];
+        let mut c = [0u64; 18];
         for (at, n) in [
             (S_SENDS, 4),
             (S_KEPT_OWN, 2),
@@ -2856,6 +2967,8 @@ pub(crate) mod tests {
             (S_CHANGES, 1),
             (S_CHECKED, 1000),
             (S_BESIDE, 3),
+            (S_STAGE_COPIES, 8),
+            (S_STAGE_BYTES, 3_000_000),
         ] {
             c[at] = n;
         }
@@ -2863,10 +2976,11 @@ pub(crate) mod tests {
             scatter_words(&c, 2.0),
             "; as rows (LEONIDA_HEAP_SCATTER), per frame: 2.0 sends of rows, 1.0 kept as copies (1.0 for an upload \
              buffer of its own, 0.0 for another reason, 0.0 with no pass), 15 copies as 16 rows (1.00 MB) in 3.0 \
-             dispatches, 1.0 barriers between runs, 5 words written in part, 0.26 KB of rows; since the last line: 0 \
-             rows refused, 1 changes of queue, 1000 bytes checked, 0 of them differing, 3 beside the copies changed"
+             dispatches, 1.0 barriers between runs, 5 words written in part, 0.26 KB of rows, 4.0 copies of the rows' \
+             sources to the card's memory (1.50 MB); since the last line: 0 rows refused, 1 changes of queue, 1000 bytes \
+             checked, 0 of them differing, 3 beside the copies changed"
         );
-        assert_eq!(scatter_words(&[0; 16], 2.0), "");
+        assert_eq!(scatter_words(&[0; 18], 2.0), "");
     }
 
     /// A send of the fed heap's copy as one row on the compute queue whose row is first changed by `wrong`, with the
@@ -2880,7 +2994,7 @@ pub(crate) mod tests {
         let card = warp_uav_buffer(&device, 256);
         let copies = [CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: true, offset: 0, at: 101, len: 30 }];
         let all = runs(&[(card.as_raw() as usize, 101, 30)]);
-        let (kind, steps, scatter) = choose(q, &copies, all, Kind::Compute);
+        let (kind, steps, scatter) = choose(q, &copies, all, Kind::Compute, false);
         let Some(mut scatter) = scatter else { panic!("rows") };
         wrong(&mut scatter.rows[0]);
         let before = scattered();
@@ -3058,5 +3172,118 @@ pub(crate) mod tests {
             expected[at..at + len].copy_from_slice(&bytes[from..from + len]);
         }
         assert_eq!(back, expected);
+    }
+
+    /// The tests' send of rows that are not staged ([`send_as`]).
+    fn send_on(device: &ID3D12Device, number: u64, copies: &[CopyRef<'_>], asked: Kind) -> bool {
+        send_as(device, number, copies, asked, false)
+    }
+
+    /// Copies of the fed heap out of six arenas, `len` bytes each at odd places, and the card's bytes once they have run.
+    fn six_arenas(device: &ID3D12Device, len: u64) -> (Vec<ID3D12Resource>, Vec<(usize, u64, u64)>, Vec<u8>) {
+        let pattern = |k: usize| -> Vec<u8> { (0..256).map(|i| ((k * 41 + i) % 251 + 1) as u8).collect() };
+        let uploads: Vec<ID3D12Resource> = (0..6).map(|k| upload_of(device, &pattern(k))).collect();
+        let places: Vec<(usize, u64, u64)> = (0..6).map(|k| (k, 3 + k as u64, 80 * k as u64 + 1)).collect();
+        let mut expected = vec![0u8; 512];
+        for &(k, from, at) in &places {
+            expected[at as usize..(at + len) as usize].copy_from_slice(&pattern(k)[from as usize..(from + len) as usize]);
+        }
+        (uploads, places, expected)
+    }
+
+    /// Staged, the rows of six arenas read the staging buffer in the card's memory: six staging copies (one an arena),
+    /// one dispatch (one source), and the card holds each copy's bytes and nothing else.
+    #[test]
+    fn staged_rows_of_six_arenas_read_their_bytes_from_the_cards_copy() {
+        use crate::host::CopyClass;
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let (uploads, places, expected) = six_arenas(&device, 61);
+        let card = warp_uav_buffer(&device, 512);
+        let copies: Vec<CopyRef<'_>> = places
+            .iter()
+            .map(|&(k, from, at)| CopyRef { class: CopyClass::Heap, to: &card, from: &uploads[k], arena: true, offset: from, at, len: 61 })
+            .collect();
+        let before = scattered();
+        assert!(send_as(&device, u64::MAX, &copies, Kind::Compute, true));
+        let d = scattered_since(before);
+        assert_eq!((d.sends, d.rows, d.dispatches, d.staged_copies), (1, 6, 1, 6), "one dispatch of one source");
+        run_all();
+        assert_eq!(read_back(&device, &card, 512), expected);
+    }
+
+    /// Staged, a copy of the fed heap out of an upload buffer of its own goes as rows too (staged like an arena), and the
+    /// send is not kept as copies: the card holds the copies' bytes.
+    #[test]
+    fn staged_a_heap_copy_of_its_own_upload_buffer_goes_as_rows_too() {
+        use crate::host::CopyClass;
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let bytes: Vec<u8> = (0..256).map(|i| (i % 251 + 1) as u8).collect();
+        let (arena, own) = (upload_of(&device, &bytes), upload_of(&device, &bytes.iter().rev().copied().collect::<Vec<u8>>()));
+        let card = warp_uav_buffer(&device, 512);
+        let copies = [
+            CopyRef { class: CopyClass::Heap, to: &card, from: &arena, arena: true, offset: 5, at: 7, len: 90 },
+            CopyRef { class: CopyClass::Heap, to: &card, from: &own, arena: false, offset: 0, at: 200, len: 256 },
+        ];
+        let before = scattered();
+        assert!(send_as(&device, u64::MAX, &copies, Kind::Compute, true));
+        let d = scattered_since(before);
+        assert_eq!((d.kept_own, d.sends, d.copies, d.staged_copies), (0, 1, 2, 2), "rows, not copies");
+        run_all();
+        let back = read_back(&device, &card, 512);
+        assert_eq!(&back[7..97], &bytes[5..95]);
+        assert_eq!(back[200..456].iter().rev().copied().collect::<Vec<u8>>(), bytes);
+    }
+
+    /// Rows whose source and card agree on 16 (16-byte blocks for their bodies), of many lengths, beside rows that do
+    /// not, land every byte and nothing else, staged and not.
+    #[test]
+    fn rows_that_agree_on_16_land_every_byte_staged_and_not() {
+        use crate::host::CopyClass;
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let bytes: Vec<u8> = (0..4096).map(|i| (i % 251 + 1) as u8).collect();
+        let upload = upload_of(&device, &bytes);
+        for staged in [false, true] {
+            let card = warp_uav_buffer(&device, 8192);
+            // (source, card, length): agreeing on 16 from 16, 3, 15; and two that do not.
+            let places = [(32, 64, 300), (3 + 160, 3 + 400, 290), (15 + 960, 15 + 800, 33), (17 + 1600, 1200, 200), (2048, 1500, 1)];
+            let copies: Vec<CopyRef<'_>> = places
+                .iter()
+                .map(|&(from, at, len)| CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: true, offset: from, at, len })
+                .collect();
+            assert!(send_as(&device, u64::MAX, &copies, Kind::Compute, staged));
+            run_all();
+            let back = read_back(&device, &card, 8192);
+            let mut expected = vec![0u8; 8192];
+            for &(from, at, len) in &places {
+                expected[at as usize..(at + len) as usize].copy_from_slice(&bytes[from as usize..(from + len) as usize]);
+            }
+            assert_eq!(back, expected, "staged {staged}");
+        }
+    }
+
+    /// `LEONIDA_HEAP_SCATTER=staged-check` stages the rows and checks them: a send through the switch, the staging
+    /// counted, the check's words compared, none differing or changed beside.
+    #[test]
+    fn staged_check_stages_and_checks() {
+        use crate::host::CopyClass;
+        const NAME: &str = "copy_queue::tests::staged_check_stages_and_checks";
+        if !crate::shadow::alone::is_child(NAME) {
+            return crate::shadow::alone::run(NAME, &[("LEONIDA_HEAP_SCATTER", "staged-check")]);
+        }
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let bytes: Vec<u8> = (0..256).map(|i| (i % 251 + 1) as u8).collect();
+        let upload = upload_of(&device, &bytes);
+        let card = warp_uav_buffer(&device, 256);
+        let heap = |offset, at, len| CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: true, offset, at, len };
+        let copies = [heap(0, 101, 30), heap(150, 110, 7), heap(201, 129, 11)];
+        let before = scattered();
+        assert!(send(&device, u64::MAX, &copies));
+        run_all();
+        signal(&device);
+        let d = scattered_since(before);
+        assert_eq!((d.staged_copies, d.checked, d.differing, d.beside), (1, 48, 0, 0));
     }
 }

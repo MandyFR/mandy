@@ -16,8 +16,8 @@ use std::sync::OnceLock;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
 
-/// The shader: one group a row ([`Row`]), each of its threads a word of the card at a time. A word the row holds
-/// whole is stored; one it holds in part takes an atomic AND of the row's bytes out, then an atomic OR of them in, so
+/// The shader: one group a row ([`Row`]), each of its threads a word of the card at a time, or a block of 16 bytes
+/// where the row's source and card agree on 16 (its body, `Load4` and `Store4`). A word the row holds whole is stored; one it holds in part takes an atomic AND of the row's bytes out, then an atomic OR of them in, so
 /// that the word's other bytes (another row's of the run, or the card's) stay. It loads only the one or two words of
 /// the source that hold the bytes it needs (`ByteAddressBuffer` reads whole words at multiples of 4), and never a word
 /// outside those that hold the row's bytes. The root views have no bounds: a row past the card's last word or its
@@ -41,6 +41,12 @@ uint load(uint slot, uint at) {
     if (slot == 2u) return src2.Load(at);
     return src3.Load(at);
 }
+uint4 load4(uint slot, uint at) {
+    if (slot == 0u) return src0.Load4(at);
+    if (slot == 1u) return src1.Load4(at);
+    if (slot == 2u) return src2.Load4(at);
+    return src3.Load4(at);
+}
 uint bytes_of(uint slot) {
     if (slot == 0u) return source_bytes.x;
     if (slot == 1u) return source_bytes.y;
@@ -60,7 +66,26 @@ void main(uint3 g : SV_GroupID, uint t : SV_GroupIndex) {
     uint src_end = src + len;
     if (len == 0u || end < dst || end > card_bytes || src_end < src || src_end > bytes_of(slot)) return;
     uint past = (end + 3u) & ~3u;
-    for (uint d = (dst & ~3u) + t * 4u; d < past; d += 256u) {
+    uint d0 = dst & ~3u;
+    // Where the source and the card agree on 16, the body [body, body_end) goes in 16-byte blocks; the words before and
+    // after it (all the words where there is no body) one at a time.
+    uint body = past;
+    uint body_end = past;
+    if (((src ^ dst) & 15u) == 0u) {
+        uint from16 = (dst + 15u) & ~15u;
+        uint to16 = end & ~15u;
+        if (from16 < to16) {
+            body = from16;
+            body_end = to16;
+        }
+    }
+    for (uint b = body + t * 16u; b < body_end; b += 1024u) {
+        card.Store4(b, load4(slot, src + (b - dst)));
+    }
+    uint head = (body - d0) / 4u;
+    uint words = head + (past - body_end) / 4u;
+    for (uint i = t; i < words; i += 64u) {
+        uint d = i < head ? d0 + i * 4u : body_end + (i - head) * 4u;
         // The row's bytes of this word, [lo, hi), and where they begin in the source.
         uint lo = max(d, dst);
         uint hi = min(d + 4u, end);
@@ -334,6 +359,90 @@ pub(super) fn plan(items: &[Item], runs: &[Vec<usize>], card_bytes: u64, widths:
     Ok(plan)
 }
 
+/// The most bytes of a copy of the fed heap out of an upload buffer of its own that the staging takes ([`stage`]): the
+/// first fill (the whole fed part) is larger, and keeps its send as copies.
+pub(super) const STAGE_OWN_MOST: u64 = 64 << 20;
+
+/// How far apart two copies out of one source may be read by one staging copy ([`stage`]): further apart, each range
+/// is a copy of its own, so that a send does not copy most of an arena for two pieces at its ends.
+pub(super) const STAGE_GAP: u64 = 64 << 10;
+
+/// One copy of the bytes a send's rows read from a source into the staging buffer in the card's memory ([`stage`]):
+/// `len` bytes from `from` of source `source` to `at` of the staging buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct StageCopy {
+    pub(super) source: usize,
+    pub(super) from: u64,
+    pub(super) len: u64,
+    pub(super) at: u64,
+}
+
+/// A send's staging ([`stage`]): its copies, and the staging buffer's bytes (a multiple of 16).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Stage {
+    pub(super) copies: Vec<StageCopy>,
+    pub(super) bytes: u64,
+}
+
+/// `LEONIDA_HEAP_SCATTER=staged` (and `=staged-check`): the bytes a send's rows read go first to a buffer in the card's
+/// memory, one copy for each range of a source the rows read ([`STAGE_GAP`]), and the rows read them there instead of
+/// in the upload memory over the bus. The fed heap's copies out of upload buffers of their own are staged too, up to
+/// `own_most` bytes each (larger ones, the first fill, keep the send as copies, [`Kept::Own`]). Each range is taken
+/// from a multiple of 16 of its source to a multiple of 16 of the staging buffer, so that a byte's place mod 16 stays
+/// (the shader's 16-byte blocks, [`SOURCE`]). Returns the staging and `items` read from it: the kept copies of the fed
+/// heap that are staged read source 0 (the staging buffer) at their place there, as arena pieces; a copy past its
+/// source's bytes reads a source there is none of (the plan refuses it).
+pub(super) fn stage(items: &[Item], runs: &[Vec<usize>], widths: &[u64], own_most: u64) -> (Stage, Vec<Item>) {
+    let mut out = items.to_vec();
+    // The kept copies of the fed heap to stage: (source, from, to, item).
+    let mut wanted: Vec<(usize, u64, u64, usize)> = Vec::new();
+    for &i in runs.iter().flatten() {
+        let it = &items[i];
+        if !it.heap || it.len == 0 || (!it.arena && it.len > own_most) {
+            continue;
+        }
+        if it.offset + it.len > widths.get(it.source).copied().unwrap_or(0) {
+            out[i].source = usize::MAX;
+            continue;
+        }
+        wanted.push((it.source, it.offset, it.offset + it.len, i));
+    }
+    wanted.sort_unstable();
+    let mut stage = Stage::default();
+    let mut k = 0;
+    while k < wanted.len() {
+        let (source, lo, mut hi, _) = wanted[k];
+        let mut j = k + 1;
+        while j < wanted.len() && wanted[j].0 == source && wanted[j].1 <= hi + STAGE_GAP {
+            hi = hi.max(wanted[j].2);
+            j += 1;
+        }
+        let (from, to) = (lo & !15, hi.next_multiple_of(16).min(widths[source]));
+        let at = stage.bytes;
+        stage.copies.push(StageCopy { source, from, len: to - from, at });
+        stage.bytes = (at + to - from).next_multiple_of(16);
+        for &(_, offset, _, i) in &wanted[k..j] {
+            out[i] = Item { source: 0, offset: at + (offset - from), arena: true, ..out[i] };
+        }
+        k = j;
+    }
+    (stage, out)
+}
+
+/// What `LEONIDA_HEAP_SCATTER`'s value asks besides the rows: the staging ([`stage`]) and the check.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Variant {
+    pub(super) staged: bool,
+    pub(super) check: bool,
+}
+
+/// [`Variant`] of the value: `staged` and `staged-check` stage, `check` and `staged-check` check; any other value
+/// (`1`) neither.
+pub(super) fn variant(value: Option<&str>) -> Variant {
+    let value = value.unwrap_or("");
+    Variant { staged: value.starts_with("staged"), check: value == "check" || value == "staged-check" }
+}
+
 /// The card's ranges the check reads back for the fed heap's copies `copies` (`(place, length)` each, in queue
 /// order): each copy's bytes widened to whole words, and one word more on each side, inside the card's first
 /// `card_bytes` (taken down to 4); merged where they meet or touch, `(place, length)` each, in order of place. Read before
@@ -482,24 +591,46 @@ mod tests {
         Item { to: 1, source, offset, at, len, heap: true, arena: true }
     }
 
-    /// The shader's work for one row (`SOURCE`'s `main`, word by word, as it loads and writes them), on the CPU: `card`
-    /// and `source` the two buffers' bytes, the words little-endian. A load outside the words that hold the row's
-    /// source bytes fails the test (the shader never makes one: its source is a piece of an arena).
-    fn scatter_reference(card: &mut [u8], source: &[u8], row: Row) {
+    /// The shader's work for one row (`SOURCE`'s `main`, as it loads and writes), on the CPU: `card` and `source` the
+    /// two buffers' bytes, the words little-endian. A load outside the words that hold the row's source bytes fails the
+    /// test (the shader never makes one: its source is a piece of an arena). The 16-byte blocks loaded and the words
+    /// loaded.
+    fn scatter_reference(card: &mut [u8], source: &[u8], row: Row) -> (u32, u32) {
+        let (mut blocks, mut words) = (0, 0);
         let (src, dst, len) = (row.src, row.dst, row.len);
         let end = dst + len;
-        let (first, past) = (src & !3, (src + len + 3) & !3);
+        let (first, past_src) = (src & !3, (src + len + 3) & !3);
         let load = |a: u32| {
-            assert!(a >= first && a + 4 <= past, "a load at {a}, outside the row's source words [{first}, {past})");
+            assert!(a >= first && a + 4 <= past_src, "a load at {a}, outside the row's source words [{first}, {past_src})");
             u32::from_le_bytes(source[a as usize..a as usize + 4].try_into().expect("a word"))
         };
-        let mut d = dst & !3;
-        while d < end {
+        let (past, d0) = ((end + 3) & !3, dst & !3);
+        let (mut body, mut body_end) = (past, past);
+        if (src ^ dst) & 15 == 0 {
+            let (from16, to16) = ((dst + 15) & !15, end & !15);
+            if from16 < to16 {
+                (body, body_end) = (from16, to16);
+            }
+        }
+        let mut b = body;
+        while b < body_end {
+            let a = src + (b - dst);
+            for w in 0..4 {
+                let word = load(a + 4 * w);
+                card[(b + 4 * w) as usize..(b + 4 * w + 4) as usize].copy_from_slice(&word.to_le_bytes());
+            }
+            blocks += 1;
+            b += 16;
+        }
+        let head = (body - d0) / 4;
+        for i in 0..head + (past - body_end) / 4 {
+            let d = if i < head { d0 + i * 4 } else { body_end + (i - head) * 4 };
             let (lo, hi) = (d.max(dst), (d + 4).min(end));
             let (s, n) = (src + (lo - dst), hi - lo);
             let (o, a) = (s & 3, s & !3);
             let w0 = load(a);
             let w1 = if o + n > 4 { load(a + 4) } else { 0 };
+            words += 1 + u32::from(o + n > 4);
             let x = if o == 0 { w0 } else { (w0 >> (o * 8)) | (w1 << (32 - o * 8)) };
             let p = lo - d;
             let v = x << (p * 8);
@@ -508,8 +639,21 @@ mod tests {
             let was = u32::from_le_bytes(card[at.clone()].try_into().expect("a word"));
             let word = if mask == u32::MAX { v } else { (was & !mask) | (v & mask) };
             card[at].copy_from_slice(&word.to_le_bytes());
-            d += 4;
         }
+        (blocks, words)
+    }
+
+    /// A row whose source and card agree on 16 moves its body in 16-byte blocks (one load of four words each) and its
+    /// edges in words: 3 to 103 from 35 is five blocks (16 to 96) and six words; one that does not agree moves only
+    /// words; one too short for a block only words.
+    #[test]
+    fn a_row_whose_source_and_card_agree_on_16_moves_its_body_in_blocks() {
+        let source: Vec<u8> = (0..256).map(|i| (i % 251 + 1) as u8).collect();
+        let mut card = vec![0u8; 256];
+        assert_eq!(scatter_reference(&mut card, &source, Row { src: 35, dst: 3, len: 100, source: 0 }), (5, 6));
+        assert_eq!(&card[3..103], &source[35..135]);
+        assert_eq!(scatter_reference(&mut card, &source, Row { src: 36, dst: 3, len: 100, source: 0 }).0, 0);
+        assert_eq!(scatter_reference(&mut card, &source, Row { src: 33, dst: 1, len: 20, source: 0 }), (0, 6));
     }
 
     /// A copy's rows hold its bytes in order, cut where the card passes a multiple of the chunk: a copy inside one
@@ -575,13 +719,18 @@ mod tests {
         let source: Vec<u8> = (0..1024).map(|i| (i * 7 % 251 + 1) as u8).collect();
         for _ in 0..5000 {
             let len = 1 + next() % 300;
-            let src = next() % (source.len() as u64 - len);
             let dst = next() % (512 - len);
+            let src = if next().is_multiple_of(3) {
+                // A row whose source and card agree on 16 (blocks for its body).
+                (16 * (next() % 40) + dst % 16).min(source.len() as u64 - len - 16)
+            } else {
+                next() % (source.len() as u64 - len)
+            };
             let before: Vec<u8> = (0..512).map(|_| next() as u8).collect();
             let mut expected = before.clone();
             expected[dst as usize..(dst + len) as usize].copy_from_slice(&source[src as usize..(src + len) as usize]);
             let mut card = before;
-            scatter_reference(&mut card, &source, Row { src: src as u32, dst: dst as u32, len: len as u32, source: 0 });
+            let _ = scatter_reference(&mut card, &source, Row { src: src as u32, dst: dst as u32, len: len as u32, source: 0 });
             assert_eq!(card, expected, "src {src}, dst {dst}, len {len}");
         }
     }
@@ -607,7 +756,7 @@ mod tests {
                     ordered.reverse();
                 }
                 for (s, d, l) in ordered {
-                    scatter_reference(&mut card, &source, Row { src: s as u32, dst: d as u32, len: l as u32, source: 0 });
+                    let _ = scatter_reference(&mut card, &source, Row { src: s as u32, dst: d as u32, len: l as u32, source: 0 });
                 }
                 assert_eq!(card, expected, "{rows:?}, reversed {order}");
             }
@@ -757,5 +906,111 @@ mod tests {
         let _turn = crate::indirect::tests::warp_turn();
         let Some(device) = crate::inplace::tests::warp() else { return };
         assert!(pass(&device).is_some(), "the pass is made");
+    }
+
+    /// The value's variant: `staged` stages, `check` checks, `staged-check` both, `1` and others neither.
+    #[test]
+    fn the_switchs_value_asks_for_staging_and_the_check() {
+        let v = |staged, check| Variant { staged, check };
+        assert_eq!(variant(Some("1")), v(false, false));
+        assert_eq!(variant(Some("check")), v(false, true));
+        assert_eq!(variant(Some("staged")), v(true, false));
+        assert_eq!(variant(Some("staged-check")), v(true, true));
+        assert_eq!(variant(None), v(false, false));
+    }
+
+    /// The staging copies one range for each source the kept copies of the fed heap read, two where its copies are
+    /// further apart than `STAGE_GAP`, from and to multiples of 16, and the items read the same bytes from the staging
+    /// buffer, at the same place mod 16: random sends of up to six sources, the copies left out not staged.
+    #[test]
+    fn the_staging_copies_each_source_range_once_and_every_row_reads_its_bytes() {
+        let mut next = random(0x5eed_0005);
+        let widths = [1 << 20, (1 << 20) - 3, 1 << 20, 1 << 20, 1 << 20, 1 << 20];
+        let sources: Vec<Vec<u8>> =
+            (0..6).map(|k| (0..widths[k] as usize).map(|i| ((i * 7 + k * 13) % 251 + 1) as u8).collect()).collect();
+        for case in 0..300 {
+            let n = 1 + (next() % 30) as usize;
+            let items: Vec<Item> = (0..n)
+                .map(|i| {
+                    let source = (next() % 6) as usize;
+                    // Near one another (one range), now and then far (a range of its own).
+                    let base = if next().is_multiple_of(5) { 600_000 } else { 1000 * source as u64 };
+                    let len = 1 + next() % 3000;
+                    let offset = (base + next() % 20_000).min(widths[source] - len);
+                    heap(source, offset, 4096 * i as u64, len)
+                })
+                .collect();
+            let kept: Vec<usize> = (0..n).filter(|i| i % 7 != 3).collect();
+            let runs = vec![kept.clone()];
+            let (stage, staged) = stage(&items, &runs, &widths, 1 << 30);
+            assert_eq!(stage.bytes % 16, 0, "case {case}");
+            let mut buffer = vec![0u8; stage.bytes as usize];
+            for c in &stage.copies {
+                assert!(c.from % 16 == 0 && c.at % 16 == 0, "case {case}: {c:?}");
+                assert!(c.from + c.len <= widths[c.source] && c.at + c.len <= stage.bytes, "case {case}: {c:?}");
+                buffer[c.at as usize..(c.at + c.len) as usize]
+                    .copy_from_slice(&sources[c.source][c.from as usize..(c.from + c.len) as usize]);
+            }
+            for &i in &kept {
+                let (was, now) = (items[i], staged[i]);
+                assert_eq!((now.source, now.arena, now.at, now.len), (0, true, was.at, was.len), "case {case}");
+                assert_eq!(now.offset % 16, was.offset % 16, "case {case}: the place mod 16 stays");
+                assert_eq!(
+                    &buffer[now.offset as usize..(now.offset + now.len) as usize],
+                    &sources[was.source][was.offset as usize..(was.offset + was.len) as usize],
+                    "case {case}: item {i}"
+                );
+            }
+            for i in (0..n).filter(|i| !kept.contains(i)) {
+                assert_eq!((staged[i].source, staged[i].offset), (items[i].source, items[i].offset), "left out");
+            }
+            // Ranges of one source are further apart than the gap.
+            let mut by_source = stage.copies.clone();
+            by_source.sort_by_key(|c| (c.source, c.from));
+            for w in by_source.windows(2).filter(|w| w[0].source == w[1].source) {
+                assert!(w[1].from > w[0].from + w[0].len + STAGE_GAP - 32, "case {case}: {w:?}");
+            }
+        }
+    }
+
+    /// Two copies out of one arena: one staging copy where they are close, two where they are further apart than the
+    /// gap.
+    #[test]
+    fn copies_far_apart_in_an_arena_are_two_staging_copies() {
+        let widths = [4 << 20];
+        let close = [heap(0, 100, 0, 50), heap(0, 3000, 64, 50)];
+        assert_eq!(
+            stage(&close, &[vec![0, 1]], &widths, 1 << 30).0,
+            Stage { copies: vec![StageCopy { source: 0, from: 96, len: 2960, at: 0 }], bytes: 2960 }
+        );
+        let far = [heap(0, 100, 0, 50), heap(0, 2 << 20, 64, 50)];
+        assert_eq!(
+            stage(&far, &[vec![0, 1]], &widths, 1 << 30).0,
+            Stage {
+                copies: vec![
+                    StageCopy { source: 0, from: 96, len: 64, at: 0 },
+                    StageCopy { source: 0, from: 2 << 20, len: 64, at: 64 }
+                ],
+                bytes: 128
+            }
+        );
+    }
+
+    /// A copy of the fed heap out of an upload buffer of its own is staged up to the most asked, and then read as an
+    /// arena piece; a larger one is left as it was (the plan keeps the send as copies); a copy past its source's bytes is
+    /// left for the plan to refuse.
+    #[test]
+    fn an_own_buffer_copy_is_staged_up_to_the_most_and_one_past_its_source_is_refused() {
+        let own = |len| Item { arena: false, ..heap(1, 0, 4096, len) };
+        let (stage_small, small) = stage(&[heap(0, 8, 0, 40), own(1000)], &[vec![0, 1]], &[4096, 1000], 1024);
+        assert_eq!((small[1].arena, small[1].source, stage_small.copies.len()), (true, 0, 2));
+        let (_, large) = stage(&[heap(0, 8, 0, 40), own(2000)], &[vec![0, 1]], &[4096, 2000], 1024);
+        assert_eq!((large[1].arena, large[1].source, large[1].offset), (false, 1, 0), "left as it was");
+        assert_eq!(plan(&large, &[vec![0, 1]], 1 << 16, &[1 << 20]).err(), Some(Kept::Own));
+        let past = [heap(0, 8, 0, 40), heap(1, 990, 64, 20)];
+        let (stage_past, staged) = stage(&past, &[vec![0, 1]], &[4096, 1000], 1024);
+        assert_eq!(stage_past.copies.len(), 1, "nothing staged of the copy past its source");
+        let plan = plan(&staged, &[vec![0, 1]], 1 << 16, &[stage_past.bytes]).expect("rows");
+        assert_eq!((plan.refused, plan.copies), (1, 1));
     }
 }
