@@ -170,7 +170,8 @@ static HOOK: OnceLock<fn(u64) -> u8> = OnceLock::new();
 static COUNTERS: Counters = Counters::new();
 
 /// Registered by `leonida-hle` when `LEONIDA_CLASS_STATS` is `1` or `check`: `hook` says the class
-/// index (into [`NAMES`]) of a title address, and the copy layer counts per class from then on.
+/// index (into [`NAMES`]) of a title address, and the copy layer counts per class from then on. The first
+/// hook kept is the one served: a later call with another hook turns counting on and keeps the first.
 pub fn register(hook: fn(u64) -> u8, check: bool) {
     let _ = HOOK.set(hook);
     CHECK.store(check, Relaxed);
@@ -178,14 +179,19 @@ pub fn register(hook: fn(u64) -> u8, check: bool) {
 }
 
 /// Registered by `leonida-hle` when it keeps the table without counting (`LEONIDA_FILL_AT_CLOSE`,
-/// `LEONIDA_CLASS_TABLE=1`): [`class_of`] serves `hook` and [`on`] stays `false`.
+/// `LEONIDA_CLASS_TABLE=1`): [`class_of`] serves `hook` and [`on`] stays `false`. The first hook kept is
+/// the one served, as for [`register`].
 pub fn publish(hook: fn(u64) -> u8) {
     let _ = HOOK.set(hook);
 }
 
-/// The class index (into [`NAMES`]) of the title `address`, when the table is published; `None` while
-/// no table is. Served without counting and without the lock the table is kept under.
+/// The class index (into [`NAMES`]) of the title `address`; `None` while no table is published and `None`
+/// once it has stopped being published ([`frozen`]) — a stale class is a wrong answer, so the answer says
+/// it is gone rather than an old one. Served without counting and without the lock the table is kept under.
 pub fn class_of(address: u64) -> Option<u8> {
+    if frozen() {
+        return None;
+    }
     served(HOOK.get().copied(), address)
 }
 
@@ -394,18 +400,16 @@ mod tests {
         note(Kind::Copy, 0x10000, 0x1000, 0x1000);
         presented();
         assert!(line().is_none(), "a published table records nothing");
-    }
-
-    #[test]
-    fn a_frozen_table_says_it_stopped() {
+        // The stop is carried by the answer: a stale class is a wrong answer, not an old one.
         assert!(!frozen(), "published until told otherwise");
         freeze();
         assert!(frozen());
+        assert_eq!(class_of(2 << 32), None, "a frozen table answers nothing");
     }
 
     #[test]
     fn without_a_hook_nothing_is_counted() {
-        // (No test registers the global hook.)
+        // (One test publishes the global hook; counting is what `on()` says, and it is off here.)
         assert!(!on());
         note(Kind::Copy, 0x10000, 0x1000, 0x1000);
         presented();

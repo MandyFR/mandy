@@ -492,8 +492,9 @@ pub(crate) fn line() -> String {
     text
 }
 
-/// Starts the thread that says [`line`] every [`PERIOD`] while it changes (a plain thread, no
-/// thread-local state).
+/// Starts the publisher and the thread, once: the thread publishes the table for [`class_index`] (and
+/// [`execute_read`]) and, while the measure runs, says [`line`] every [`PERIOD`] when it changes (a plain
+/// thread, no thread-local state).
 fn start_log() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
