@@ -1750,8 +1750,8 @@ const KEPT_LARGE: u64 = 3072 << 20;
 
 /// The kept store's ceiling. An explicit launch limit (`LEONIDA_KEPT_MIPS_MB`)
 /// takes precedence. Otherwise the card is classed by its physical memory
-/// (`physical`), as the automatic stream budget does (`crate::pager`), not by
-/// the budget, which moves with other processes:
+/// (`physical`, the adapter's dedicated memory), not by the budget, which
+/// moves with other processes:
 /// - more than 12 GiB (16 GB cards and up): a fixed 3 GiB. The model's ceiling
 ///   (a twenty-fourth of the target, at most 512 MiB) held large cards back:
 ///   on a 24 GB card (07/12) 512 MiB gave 24.1 fps, 2048 MiB 32.0, 4096 MiB
@@ -1827,6 +1827,9 @@ mod kept_cap_tests {
         assert_eq!(kept_limit(15000 * MIB, None, 16376 * MIB), 3072 * MIB);
         assert_eq!(kept_limit(23000 * MIB, None, 24564 * MIB), 3072 * MIB);
         assert_eq!(kept_limit(8000 * MIB, None, 32607 * MIB), 3072 * MIB);
+        // The boundary: exactly 12 GiB is a small card, a byte more a large one.
+        assert_eq!(kept_limit(11040 * MIB, None, 12288 * MIB), 920 * MIB);
+        assert_eq!(kept_limit(11040 * MIB, None, (12 << 30) + 1), 3072 * MIB);
         // LEONIDA_KEPT_MIPS_MB wins on any card.
         assert_eq!(kept_limit(7680 * MIB, Some(0), 8188 * MIB), 0);
         assert_eq!(kept_limit(7680 * MIB, Some(1024 * MIB), 8188 * MIB), 1024 * MIB);
