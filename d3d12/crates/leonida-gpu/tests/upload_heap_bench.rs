@@ -88,15 +88,14 @@ fn gbs(bytes: u64, seconds: f64) -> f64 {
 }
 
 /// Writes every byte of `host` into `data` with AVX2 non-temporal stores, 32
-/// bytes at a time, then an `sfence` so the writes have drained before the
-/// caller's clock stops.
+/// bytes at a time. The caller drains them with an `sfence`.
 ///
 /// # Safety
 /// `data` must map at least `host.len()` bytes, be 32-byte aligned, and have no
 /// GPU work running over it. The CPU must support AVX2 (the caller checks).
 #[target_feature(enable = "avx2")]
 unsafe fn stream_avx2(data: *mut u8, host: &[u8]) {
-    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_stream_si256, _mm_sfence};
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_stream_si256};
     let mut off = 0;
     // SAFETY: the caller guarantees `data` covers `host.len()` bytes and is
     // 32-byte aligned; `off + 32 <= host.len()` keeps the load in bounds.
@@ -110,7 +109,6 @@ unsafe fn stream_avx2(data: *mut u8, host: &[u8]) {
         if off + 16 <= host.len() {
             stream_tail(data.add(off), host.as_ptr().add(off), host.len() - off);
         }
-        _mm_sfence();
     }
 }
 
@@ -134,7 +132,8 @@ unsafe fn stream_tail(dst: *mut u8, src: *const u8, len: usize) {
 }
 
 /// Writes `host` into `data` with non-temporal stores: AVX2 when the CPU has
-/// it, SSE2 otherwise, followed by an `sfence`.
+/// it, SSE2 otherwise, then an `sfence` on either path so the writes have
+/// drained before the caller's clock stops.
 ///
 /// # Safety
 /// `data` must map at least `host.len()` bytes, be 64-byte aligned, and have no
@@ -147,6 +146,8 @@ unsafe fn stream_write(data: *mut u8, host: &[u8]) {
         // SAFETY: SSE2 is baseline on x86_64; the other bounds hold.
         unsafe { stream_tail(data, host.as_ptr(), host.len()) };
     }
+    // SAFETY: baseline on x86_64; drains the non-temporal stores of either path.
+    unsafe { std::arch::x86_64::_mm_sfence() };
 }
 
 /// The first hardware adapter by performance, or `None`.
