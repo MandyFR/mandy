@@ -198,8 +198,14 @@ impl Spans {
 /// offsets of the one destination. A copy all of whose bytes later copies write is left out (those hold later
 /// bytes); a copy that writes a byte an earlier copy of the run writes begins the next run, which the queue runs
 /// after it. Copies of no length are left out. By groups of copies that overlap where [`runs_grouped`] says so
-/// ([`grouped_runs`]), else every copy through the span maps ([`plain_runs`]): the same runs either way.
+/// ([`grouped_runs`]), else every copy through the span maps ([`plain_runs`]): the same runs either way for every copy
+/// whose end `at + len` is at most `u64::MAX`, which every buffer copy is (its end is within the buffer's width). Debug
+/// builds refuse a copy past that; the two paths would answer it differently (or overflow).
 fn runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
+    debug_assert!(
+        copies.iter().all(|&(_, at, len)| at.checked_add(len).is_some()),
+        "a copy's end past 2^64: no buffer copy is"
+    );
     if runs_grouped() {
         return grouped_runs(copies);
     }
@@ -208,7 +214,9 @@ fn runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
 
 /// `LEONIDA_COPY_RUNS_GROUPED` (off by default; `LEONIDA_AB` can switch it, diagnostics builds): the copy queue's runs
 /// by the model's grouping, where a copy that overlaps no other copy of its send goes through no span map; off, every
-/// copy goes through them twice, as before. The same runs either way. Read once a send, so a send is never half of each.
+/// copy goes through them twice, as before. The same runs either way. The variable is read once in the process (its
+/// value kept); named in `LEONIDA_AB`, the switch is the phase's at each ask instead. [`runs`] asks once a send, so a
+/// send never takes both paths.
 fn runs_grouped() -> bool {
     crate::asked!("LEONIDA_COPY_RUNS_GROUPED")
 }
@@ -266,6 +274,27 @@ struct GenSpans {
 /// model's `KEEP_BYTES`).
 const KEEP_BYTES: usize = 256 << 10;
 
+thread_local! {
+    /// What [`grouped_runs`] keeps on a thread from one send to the next: the copies sorted, their states, a group's
+    /// spans, the runs' map, `Spans::add`'s scratch and the runs' generation. (The model's, declared in its function;
+    /// here beside it, so that a test can set the generation.)
+    static COPY_RUNS_SCRATCH: std::cell::RefCell<(
+        Vec<(usize, u64, u64, u32)>,
+        Vec<u8>,
+        Spans,
+        crate::host::FastMap<usize, GenSpans>,
+        Vec<u64>,
+        u32,
+    )> = std::cell::RefCell::new((
+        Vec::new(),
+        Vec::new(),
+        Spans::default(),
+        crate::host::FastMap::default(),
+        Vec::new(),
+        0,
+    ));
+}
+
 /// [`runs`] by groups of copies that overlap. Sorted by destination and start, the copies fall into groups, each copy
 /// beginning before the furthest end of those before it in its group, so that copies of two groups share no byte. A
 /// copy alone in its group can be covered by no later copy and meets no copy of its run: it goes through no span map.
@@ -273,13 +302,20 @@ const KEEP_BYTES: usize = 256 << 10;
 /// the other groups go through a span map to leave out the copies later ones cover. The runs' pass then keeps spans
 /// for the copies of groups only, by run (`GenSpans`), in maps kept by the thread from one send to the next.
 ///
+/// A copy's end is `at + len` saturated at `u64::MAX`, in both passes (a buffer copy never reaches it, see [`runs`]);
+/// copies are counted in a `u32`, so a send holds at most 2^32 of them. What the thread keeps between sends, as the
+/// model: the copies' sort and states at the largest send's size (33 bytes a copy) and the runs' map up to
+/// [`KEEP_BYTES`] of table, whose stale entries keep their spans until their destination is met again.
+///
 /// The model's `copy_runs_core` (gamingwithhomie/larp 56e8ad0, `crates/larp-gpu/src/host.rs`, GPL-3.0-or-later), with
 /// the copies as ours hands them. Where ours differs: a copy of no length is left out before the grouping, as
 /// [`plain_runs`] leaves it out, where the model groups it with the others (it can join two groups that touch, and a
 /// group of one such copy is kept); so none is in a group here, and the model's cases for them (`any_zero`) are not.
+/// The second pass saturates its ends as the grouping does, and the copies' vector is reserved for the whole send.
 fn grouped_runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
     let n = copies.len();
     let get = |i: usize| copies[i];
+    debug_assert!(n <= u32::MAX as usize + 1, "{n} copies in one send: the grouping counts them in a u32");
     if n == 0 {
         return Vec::new();
     }
@@ -287,29 +323,11 @@ fn grouped_runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
         // Ours: a copy of no length is left out.
         return if copies[0].2 == 0 { Vec::new() } else { vec![vec![0]] };
     }
-    thread_local! {
-        static COPY_RUNS_SCRATCH: std::cell::RefCell<(
-            Vec<(usize, u64, u64, u32)>,
-            Vec<u8>,
-            Spans,
-            crate::host::FastMap<usize, GenSpans>,
-            Vec<u64>,
-            u32,
-        )> = std::cell::RefCell::new((
-            Vec::new(),
-            Vec::new(),
-            Spans::default(),
-            crate::host::FastMap::default(),
-            Vec::new(),
-            0,
-        ));
-    }
     COPY_RUNS_SCRATCH.with(|cell| {
         let (items, state, cluster_spans, run_map, scratch, gen_ctr) = &mut *cell.borrow_mut();
         items.clear();
-        if items.capacity() < n {
-            items.reserve(n - items.capacity());
-        }
+        // (The model's `reserve(n - items.capacity())` asks for less than `n` once the vector is cleared.)
+        items.reserve(n);
         // 0 = dropped (covered by later copies), 1 = kept & disjoint, 2 = kept & clustered.
         state.clear();
         state.resize(n, 1);
@@ -447,7 +465,8 @@ fn grouped_runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
                 continue;
             }
             let (to, at, len) = get(i);
-            let end_at = at + len;
+            // (Saturated as the grouping's ends are; the model adds.)
+            let end_at = at.saturating_add(len);
             let conflict = runs.is_empty()
                 || run_map
                     .get(&to)
@@ -1329,6 +1348,139 @@ pub(crate) mod tests {
         }
     }
 
+    /// The runs by bytes, with no span map: a copy is left out when later copies write every byte of it, and a copy
+    /// that writes a byte its run writes begins the next run. For small places only (a set of every byte written).
+    fn runs_by_bytes(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
+        use std::collections::HashSet;
+        let mut later: HashSet<(usize, u64)> = HashSet::new();
+        let mut kept = vec![false; copies.len()];
+        for (i, &(to, at, len)) in copies.iter().enumerate().rev() {
+            kept[i] = (at..at + len).any(|b| !later.contains(&(to, b)));
+            later.extend((at..at + len).map(|b| (to, b)));
+        }
+        let mut runs: Vec<Vec<usize>> = Vec::new();
+        let mut run: HashSet<(usize, u64)> = HashSet::new();
+        for (i, &(to, at, len)) in copies.iter().enumerate().filter(|&(i, _)| kept[i]) {
+            if runs.is_empty() || (at..at + len).any(|b| run.contains(&(to, b))) {
+                runs.push(Vec::new());
+                run.clear();
+            }
+            run.extend((at..at + len).map(|b| (to, b)));
+            if let Some(last) = runs.last_mut() {
+                last.push(i);
+            }
+        }
+        runs
+    }
+
+    /// A small send from `next` for [`runs_by_bytes`]: up to 23 copies on one to three destinations within 52 bytes,
+    /// one in eight of no length, one in four taking an earlier copy's range (the same, its start with another length,
+    /// right after it, or around it).
+    fn small_send(next: &mut impl FnMut() -> u64) -> Vec<(usize, u64, u64)> {
+        let n = (next() % 24) as usize;
+        let destinations = 1 + next() % 3;
+        let place = 4 + next() % 48;
+        let mut send: Vec<(usize, u64, u64)> = Vec::with_capacity(n);
+        for _ in 0..n {
+            let copy = if !send.is_empty() && next().is_multiple_of(4) {
+                let (to, at, len) = send[(next() % send.len() as u64) as usize];
+                match next() % 4 {
+                    0 => (to, at, len),
+                    1 => (to, at, next() % 17),
+                    2 => (to, at + len, 1 + next() % 8),
+                    _ => (to, at.saturating_sub(1 + next() % 4), len + 1 + next() % 4),
+                }
+            } else {
+                let len = if next().is_multiple_of(8) { 0 } else { 1 + next() % 16 };
+                ((next() % destinations) as usize, next() % place, len)
+            };
+            send.push(copy);
+        }
+        send
+    }
+
+    /// Both paths give the runs worked out byte by byte, with no span map ([`runs_by_bytes`]): what the equality of the
+    /// two paths cannot see, a fault of `Spans` they share.
+    #[test]
+    fn both_paths_give_the_runs_worked_out_byte_by_byte() {
+        for seed in [1u64, 0xDEAD_BEEF, 0x1234_5678_9ABC_DEF0] {
+            let mut state = seed;
+            let mut next = move || -> u64 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            for _ in 0..6000 {
+                let case = small_send(&mut next);
+                let want = runs_by_bytes(&case);
+                assert_eq!(plain_runs(&case), want, "plain: {case:?}");
+                assert_eq!(grouped_runs(&case), want, "grouped: {case:?}");
+            }
+        }
+    }
+
+    /// The same at the top of the address space: copies within 64 bytes of 2^64, ends at 2^64 - 1 included.
+    #[test]
+    fn both_paths_give_the_runs_worked_out_byte_by_byte_at_the_top_of_the_address_space() {
+        const BASE: u64 = u64::MAX - 64;
+        let mut state: u64 = 0xF00D;
+        let mut next = move || -> u64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..6000 {
+            let low: Vec<(usize, u64, u64)> = small_send(&mut next)
+                .into_iter()
+                .map(|(to, at, len)| (to, at.min(64), len.min(64 - at.min(64))))
+                .collect();
+            let high: Vec<(usize, u64, u64)> = low.iter().map(|&(to, at, len)| (to, BASE + at, len)).collect();
+            let want = runs_by_bytes(&low);
+            assert_eq!(plain_runs(&high), want, "plain: {high:?}");
+            assert_eq!(grouped_runs(&high), want, "grouped: {high:?}");
+        }
+    }
+
+    /// The runs' generation wraps (a `u32`, kept by the thread from send to send) without a stale span map being taken
+    /// for the current run's: at the wrap the map is emptied, whether the wrap comes as the runs' pass begins or at a
+    /// run it begins. A first send leaves destination 1's map at generation `g` holding `[5, 15)`; the counter is then
+    /// set so that a second send reaches generation `g` again just after a wrap, when it meets destination 1 at
+    /// `[8, 18)`, which a map kept from before the wrap would wrongly meet.
+    #[test]
+    fn the_runs_generation_wraps_without_a_stale_span_map_taken_for_the_runs() {
+        let set_generation = |g: u32| COPY_RUNS_SCRATCH.with(|cell| cell.borrow_mut().5 = g);
+        let first: &[(usize, u64, u64)] = &[(9, 100, 10), (1, 0, 10), (1, 5, 10)];
+        let second: &[(usize, u64, u64)] = &[(2, 0, 10), (2, 5, 10), (1, 8, 10), (1, 12, 10)];
+        let want = vec![vec![0], vec![1, 2], vec![3]];
+        assert_eq!(plain_runs(second), want);
+        // (generation before the first send, then before the second): the first send ends at generation +2; the
+        // second's pass bumps once as it begins, then at each of its first two runs.
+        for (before_first, before_second) in [(0, u32::MAX - 1), (1, u32::MAX)] {
+            set_generation(before_first);
+            assert_eq!(grouped_runs(first), vec![vec![0, 1], vec![2]]);
+            set_generation(before_second);
+            assert_eq!(grouped_runs(second), want, "generation {before_first} then {before_second}");
+        }
+    }
+
+    /// A copy whose end `at + len` is past 2^64 is no copy a buffer can take: debug builds refuse it, whichever path the
+    /// switch picks (the two answer differently there, if at all).
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a copy's end past 2^64")]
+    fn runs_refuse_a_copy_whose_end_is_past_2_64_in_debug_builds() {
+        runs(&[(1, u64::MAX - 5, 10), (1, 0, 10)]);
+    }
+
+    /// The grouped runs' second pass ends a copy where their grouping does: at 2^64 - 1 for one whose end is past it
+    /// (outside what [`runs`] takes, see the test above), instead of overflowing.
+    #[test]
+    fn grouped_runs_end_a_copy_past_2_64_where_their_grouping_does() {
+        assert_eq!(grouped_runs(&[(1, u64::MAX - 5, 10), (1, u64::MAX - 3, 2)]), vec![vec![0], vec![1]]);
+    }
+
     /// 1,000 copies apart, then a pair that overlaps.
     fn apart_and_a_pair() -> Vec<(usize, u64, u64)> {
         let mut case: Vec<(usize, u64, u64)> = (0..1000).map(|i| (1, i * 32, 16)).collect();
@@ -1348,8 +1500,24 @@ pub(crate) mod tests {
         assert_eq!(added <= 4, on, "grouped asked: {on}; ranges added to span maps: {added}");
     }
 
+    /// The switch's two sides, each in a child run (a process reads the variable once): the wiring test above passes
+    /// with `LEONIDA_COPY_RUNS_GROUPED=1` and with `=0`, beside this run's own side.
+    #[test]
+    fn runs_take_the_path_the_switch_names_in_child_runs() {
+        if std::env::var_os(CHILD).is_some() {
+            return;
+        }
+        for value in ["1", "0"] {
+            passes_in_a_child(
+                "copy_queue::tests::runs_take_the_grouped_path_where_the_switch_is_on",
+                &[("LEONIDA_COPY_RUNS_GROUPED", value)],
+            );
+        }
+    }
+
     /// A measurement, not a check: the plain and the grouped runs of sends of 10,000 copies laid out, `odd` in a
-    /// hundred taking an earlier copy's bytes (see [`laid_out_send`]), microseconds a send.
+    /// hundred taking an earlier copy's bytes (see [`laid_out_send`]), microseconds a send. Timed plain, grouped,
+    /// grouped, plain, so that neither always goes first.
     #[test]
     #[ignore = "microbenchmark: cargo test --release -p leonida-gpu --lib copy_runs_bench -- --ignored --nocapture"]
     fn copy_runs_bench() {
@@ -1364,7 +1532,9 @@ pub(crate) mod tests {
         for odd in [0, 3, 10, 30] {
             let sends: Vec<Vec<(usize, u64, u64)>> = (0..8).map(|_| laid_out_send(&mut next, 10_000, odd)).collect();
             let mut each = [0f64; 2];
-            for (at, f) in [plain_runs as fn(&[(usize, u64, u64)]) -> Vec<Vec<usize>>, grouped_runs].into_iter().enumerate() {
+            let paths = [plain_runs as fn(&[(usize, u64, u64)]) -> Vec<Vec<usize>>, grouped_runs];
+            for at in [0, 1, 1, 0] {
+                let f = paths[at];
                 let mut runs = 0;
                 for send in &sends {
                     runs += f(send).len();
@@ -1375,7 +1545,7 @@ pub(crate) mod tests {
                         runs += std::hint::black_box(f(std::hint::black_box(send))).len();
                     }
                 }
-                each[at] = began.elapsed().as_secs_f64() * 1e6 / (ROUNDS * sends.len()) as f64;
+                each[at] += began.elapsed().as_secs_f64() * 1e6 / (2 * ROUNDS * sends.len()) as f64;
                 assert!(runs > 0);
             }
             eprintln!(
@@ -1399,9 +1569,17 @@ pub(crate) mod tests {
         if std::env::var_os(CHILD).is_some() {
             return true;
         }
+        passes_in_a_child(test, &[]);
+        false
+    }
+
+    /// Runs `test` alone in a child run of the test binary, with `vars` set there, and fails unless it passed; the
+    /// child's error output is the parent's to show.
+    fn passes_in_a_child(test: &str, vars: &[(&str, &str)]) {
         let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
             .args(["--exact", test, "--nocapture"])
             .env(CHILD, "1")
+            .envs(vars.iter().copied())
             .output()
             .expect("the child test run");
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1413,7 +1591,6 @@ pub(crate) mod tests {
         );
         // What the child said on its way (a test that could not run says so) is the parent's to show.
         eprint!("{}", String::from_utf8_lossy(&output.stderr));
-        false
     }
 
     /// A device on the card (the default adapter) that is not the software adapter's `warp`, or none: a host of
