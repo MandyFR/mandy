@@ -102,6 +102,6 @@ LEONIDA_WAIT_RESIDENT=0
 # commit nobody told of is still found and its bytes taken (counted holes_filled_untold). Diagnostics builds, A/B
 # within the run, Dada's save, autopilot 480 s, event memory on: the submitting thread -3.9 ms a frame on an RTX 3090,
 # -4.7 ms on an RTX 4070 Laptop (frame -1.2 ms), -2.6 ms on an RTX 5090 at 4K (frame -1.8 ms); 0 holes filled
-# untold on all three. To watch: frames over 100 ms 10 -> 14 on the RTX 5090 (one run). LEONIDA_HOLES_KEPT=0 turns
-# it off.
+# untold on all three. To watch: frames over 100 ms 10 -> 14 on the RTX 5090 (one run). The gates and their sources:
+# d3d12/docs/findings.md, "Held holes: the gates". LEONIDA_HOLES_KEPT=0 turns it off.
 LEONIDA_HOLES_KEPT=all
