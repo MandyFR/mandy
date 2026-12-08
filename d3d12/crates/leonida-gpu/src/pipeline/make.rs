@@ -297,6 +297,9 @@ impl Pending {
             // (A pipeline passed over makes nothing: no time to note.)
             if !super::library::naming() {
                 super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+                // In the game: a draw asked for it and no precompilation made it (`LEONIDA_PIPELINE_TAGS`).
+                let in_game = self.used.load(Ordering::Relaxed) && !self.bulk.load(Ordering::Relaxed) && !precompiling();
+                super::tags::note_compiled(&self.key, began, in_game);
             }
             made
         });
@@ -680,6 +683,7 @@ fn first_use(p: &Arc<Pending>) {
             SIBLINGS_READY.fetch_add(1, Ordering::Relaxed);
         }
     }
+    super::tags::note_drawn(&p.key);
     if super::library::note_used(&p.key) && p.made.get().is_none() {
         warm_siblings(p);
     }

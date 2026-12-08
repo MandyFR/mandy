@@ -180,6 +180,17 @@ enum Command {
         #[arg(long, hide = true)]
         store: bool,
     },
+    /// Write the shippable list of pipeline keys (`LEONIDA_PIPELINE_TAGS`): the keys of the data folders'
+    /// `pipeline-tags.txt`, with their settings, runs, compile times and flags, merged. Keys only: no shader,
+    /// no compiled pipeline, no record of the book is read.
+    #[cfg(windows)]
+    PipelineList {
+        /// The file to write (`pipeline-list.txt`).
+        out: PathBuf,
+        /// Pipeline cache folders (`cache-2/pipelines`), one per PC or run.
+        #[arg(required = true)]
+        dirs: Vec<PathBuf>,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -316,6 +327,13 @@ fn main() -> Result<()> {
         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, these, store } => warm::run(jobs, limit, again, used, these, store),
+        #[cfg(windows)]
+        Command::PipelineList { out, dirs } => {
+            let dirs: Vec<&std::path::Path> = dirs.iter().map(PathBuf::as_path).collect();
+            let n = leonida_hle::pipeline_tags::export(&dirs, &out).map_err(|e| anyhow::anyhow!("writing {}: {e}", out.display()))?;
+            println!("{n} pipeline keys written to {} (keys and their numbers only)", out.display());
+            Ok(())
+        }
         #[cfg(windows)]
         Command::NvProfile { mb, remove, check, cache, exes } => {
             use leonida_gpu::nvprofile;
