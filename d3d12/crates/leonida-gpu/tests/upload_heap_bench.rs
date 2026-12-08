@@ -105,8 +105,10 @@ unsafe fn stream_avx2(data: *mut u8, host: &[u8]) {
             _mm256_stream_si256(data.add(off).cast(), v);
             off += 32;
         }
-        // SAFETY: `data` also covers these tail bytes (16-byte stores need 16).
-        if off + 16 <= host.len() {
+        // SAFETY: `data` also covers these tail bytes; `off` is a multiple of
+        // 32 so `data + off` stays 16-byte aligned for the SSE2 stores, which
+        // then copy the last 1..=15 bytes as plain stores.
+        if off < host.len() {
             stream_tail(data.add(off), host.as_ptr().add(off), host.len() - off);
         }
     }
@@ -407,4 +409,20 @@ fn upload_heaps_cpu_copy() {
         }
     }
     std::hint::black_box(&host);
+}
+
+/// The non-temporal write copies every byte, including the trailing group the
+/// 32-byte blocks do not fill: an odd length exercises both the 16-byte stores
+/// and the plain bytes after them, on the AVX2 path and on the SSE2 one. No
+/// GPU, no heap.
+#[test]
+fn stream_write_copies_every_byte_including_a_tail() {
+    let source: Vec<u8> = (0..(64 + 37)).map(|i| (i * 7 + 3) as u8).collect();
+    #[repr(align(64))]
+    struct Aligned([u8; 64 + 37]);
+    let mut destination = Aligned([0u8; 64 + 37]);
+    // SAFETY: `destination` is 64-byte aligned (the struct's align) and holds
+    // `source.len()` bytes; no GPU work runs over it and the call stays here.
+    unsafe { stream_write(destination.0.as_mut_ptr(), &source) };
+    assert_eq!(&destination.0[..], &source[..]);
 }
