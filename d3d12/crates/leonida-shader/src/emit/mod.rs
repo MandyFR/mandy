@@ -100,6 +100,7 @@ mod lower;
 mod mesh_counts;
 pub mod mesh_vs;
 mod own_bits;
+mod rcp_rounding;
 #[cfg(all(test, windows))]
 mod permlane_tests;
 mod rect;

@@ -589,6 +589,9 @@ struct Lower<'a> {
     /// With `exchange`: VGPR values every lane holds alike ([`lane_uniform`]); a first-lane
     /// read of one needs nothing from the other host wave.
     uniform: HashSet<Value>,
+    /// The `v_rcp_f32` results a rounding reads soon after, rounded to the nearest reciprocal
+    /// ([`super::rcp_rounding`], `rcp_nearest`).
+    rcp_rounded: HashSet<Value>,
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
     own_bits: super::own_bits::OwnBits,
@@ -3087,6 +3090,7 @@ impl<'a> Lower<'a> {
             local_ok: false,
             local_any: LOCAL_ANY.get(),
             uniform: HashSet::new(),
+            rcp_rounded: super::rcp_rounding::find(p),
             own_bits: match &exchange {
                 Some((_, false, _)) if !LOCAL_WAVES.get() && own_bits_on() => {
                     super::own_bits::find(p, x.st, std::env::var_os("LEONIDA_WAVE_WHY").is_some())
@@ -5991,6 +5995,66 @@ impl<'a> Lower<'a> {
         let hi = self.s.m.bin(c, Bin::LShr, m, k32);
         self.s.flags |= flags::INT64;
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
+    }
+
+    /// `q`, the host's `1.0 / a` (within 2.5 ULP in D3D), moved to the reciprocal of `a` rounded
+    /// to the nearest float, as the console's `v_rcp_f32` gives it where a rounding reads it
+    /// ([`super::rcp_rounding`]). With `a = M·2^ea` and `q = Q·2^eq` (24-bit mantissas `M`, `Q`),
+    /// `q` is the nearest float to `1/a` when `M·(2Q - 1) ≤ 2T ≤ M·(2Q + 1)`, `T` being the power
+    /// of two `M·Q` stands for (2^46 or 2^47: `a·q` is about 1); each pass moves `q` one ULP toward
+    /// it, in exact 64-bit integers. Three passes cover the 2.5 ULP D3D allows. Zero, denormal,
+    /// infinite and NaN inputs, inputs of 2^126 and more (their reciprocal is denormal) and a `q`
+    /// that is not a normal float keep `q`.
+    fn rcp_nearest(&mut self, a: V, q: V) -> V {
+        let c = self.cur;
+        let i64t = self.s.m.int(64);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let ab = self.as_int(a);
+        let qb = self.as_int(q);
+        let (abs_mask, man_mask, hidden) = (k(self, 0x7FFF_FFFF), k(self, 0x007F_FFFF), k(self, 0x0080_0000));
+        let k23 = k(self, 23);
+        let k1 = k(self, 1);
+        let sign_bit = k(self, 0x8000_0000);
+        let sign = self.s.m.bin(c, Bin::And, qb, sign_bit);
+        let a_mag = self.s.m.bin(c, Bin::And, ab, abs_mask);
+        let mut q_mag = self.s.m.bin(c, Bin::And, qb, abs_mask);
+        // A normal input below 2^126 (biased exponent 1..=252), and a normal `q` (1..=254).
+        let normal = |l: &mut Self, mag: V, top: u32| {
+            let e = l.s.m.bin(c, Bin::LShr, mag, k23);
+            let e1 = l.s.m.bin(c, Bin::Sub, e, k1);
+            let span = l.s.m.i32(top - 1);
+            l.s.m.cmp(c, pred::IULE, e1, span)
+        };
+        let a_ok = normal(self, a_mag, 252);
+        let q_ok = normal(self, q_mag, 254);
+        let ok = self.s.m.bin(c, Bin::And, a_ok, q_ok);
+        let a_man = self.s.m.bin(c, Bin::And, a_mag, man_mask);
+        let a_man = self.s.m.bin(c, Bin::Or, a_man, hidden);
+        let m = self.s.m.cast(c, Cast::ZExt, a_man, i64t);
+        let threshold = self.s.m.int_const(i64t, 3 << 45);
+        let (two_t_lo, two_t_hi) = (self.s.m.int_const(i64t, 1 << 47), self.s.m.int_const(i64t, 1 << 48));
+        let one64 = self.s.m.int_const(i64t, 1);
+        for _ in 0..3 {
+            let q_man = self.s.m.bin(c, Bin::And, q_mag, man_mask);
+            let q_man = self.s.m.bin(c, Bin::Or, q_man, hidden);
+            let qq = self.s.m.cast(c, Cast::ZExt, q_man, i64t);
+            let mq = self.s.m.bin(c, Bin::Mul, m, qq);
+            let big = self.s.m.cmp(c, pred::IUGE, mq, threshold);
+            let two_t = self.s.m.select(c, big, two_t_hi, two_t_lo);
+            let two_mq = self.s.m.bin(c, Bin::Shl, mq, one64);
+            let lo = self.s.m.bin(c, Bin::Sub, two_mq, m);
+            let hi = self.s.m.bin(c, Bin::Add, two_mq, m);
+            let up = self.s.m.cmp(c, pred::IULT, hi, two_t);
+            let down = self.s.m.cmp(c, pred::IUGT, lo, two_t);
+            let plus = self.s.m.bin(c, Bin::Add, q_mag, k1);
+            let minus = self.s.m.bin(c, Bin::Sub, q_mag, k1);
+            let moved = self.s.m.select(c, down, minus, q_mag);
+            q_mag = self.s.m.select(c, up, plus, moved);
+        }
+        self.s.flags |= flags::INT64;
+        let bits = self.s.m.bin(c, Bin::Or, q_mag, sign);
+        let nearest = self.s.m.cast(c, Cast::Bitcast, bits, self.s.t.f32);
+        self.s.m.select(c, ok, nearest, q)
     }
 
     /// `0 × anything = 0`, as in D3D9.
@@ -11422,10 +11486,15 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
-                // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
+                // shortcut: the hardware reciprocal is approximate (1 ULP); this divides. Where a
+                // rounding reads a `v_rcp_f32` soon after, the quotient is moved to the nearest
+                // reciprocal (`rcp_nearest`); the integer divide's `v_rcp_iflag_f32` never is.
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
                 let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                let rounded = name == "v_rcp_f32"
+                    && inst.writes.iter().any(|&(reg, v)| reg != Reg::Scc && self.rcp_rounded.contains(&v));
+                let r = if rounded { self.rcp_nearest(a, r) } else { r };
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
