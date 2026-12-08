@@ -483,6 +483,127 @@ unsafe fn series_s_output(base: usize, output: crate::series_s_output::Output) -
     unsafe { apply_all(base, &patches) }
 }
 
+/// Leonida: the budgets a pinned render scale of 1.0 outgrows on every console at a 3840x2160 output (DLAA), past
+/// the other consoles' sizes that [`SERIES_S_LARGER`] gives Series S. Seen on an RTX 5090 (2026-12-07), one after
+/// the other once the one before was larger: the render-target pool's allocation fails (the breakpoint at 0x2219650);
+/// then the 64 KiB-page heap's check at 0x2473e83 meets a resource of 1293 MiB (0x50d40000) and stops the title at
+/// 0x2473e88; then, with a larger heap, its page list overruns (below). With the three, a lap of the autopilot
+/// benchmark ran at 3840x2160 into DLSS's DLAA mode.
+///
+/// The render-target pool, the third size of each console's row (see [`SERIES_S_TARGET_POOL`]): 2199 MiB, made
+/// 4095 MiB on both rows (Series S' holds 2199 MiB by then).
+const NATIVE_TARGET_POOLS: [Patch<'static>; 2] = [
+    Patch {
+        what: "scale 1.0: the render-target pool 4095 MiB (Series S' row)",
+        rva: 0x6186268,
+        expect: &[0x00, 0x00, 0x70, 0x89, 0x00, 0x00, 0x00, 0x00],
+        new: &[0x00, 0x00, 0xF0, 0xFF, 0x00, 0x00, 0x00, 0x00],
+    },
+    Patch {
+        what: "scale 1.0: the render-target pool 4095 MiB (the other consoles' row)",
+        rva: 0x61862b8,
+        expect: &[0x00, 0x00, 0x70, 0x89, 0x00, 0x00, 0x00, 0x00],
+        new: &[0x00, 0x00, 0xF0, 0xFF, 0x00, 0x00, 0x00, 0x00],
+    },
+];
+
+/// The 64 KiB-page heap ([`SERIES_S_TRANSIENT_HEAP`]): 0x2c60 pages on both consoles by then (Series S' `mov eax`
+/// and the others' `mov esi` before the `cmovne`), made 0x5100 (1296 MiB), the 1293 MiB resource and a little.
+const NATIVE_HEAPS: [Patch<'static>; 2] = [
+    Patch {
+        what: "scale 1.0: the 64 KiB-page heap 1296 MiB (Series S)",
+        rva: 0x1d488ac,
+        expect: &[0xB8, 0x60, 0x2C, 0x00, 0x00],
+        new: &[0xB8, 0x00, 0x51, 0x00, 0x00],
+    },
+    Patch {
+        what: "scale 1.0: the 64 KiB-page heap 1296 MiB (the other consoles)",
+        rva: 0x1d488b1,
+        expect: &[0xBE, 0x60, 0x2C, 0x00, 0x00],
+        new: &[0xBE, 0x00, 0x51, 0x00, 0x00],
+    },
+];
+
+/// The heap's page list: `XMemAllocatePhysicalPages` (called at 0x5eb27a7) writes 8 bytes a page into the `.data`
+/// array at 0x75eaee0, which holds about 1 GiB of pages before the table at 0x760b030 (its count, then entries of
+/// 0x50 read by the loop at 0x5524010, which faults on the count a larger heap wrote over). The array's address is
+/// taken by four `lea` (r8 for the allocation, r11 for three readers), the whole of it: they take a list of
+/// [`NATIVE_PAGE_LIST_BYTES`] of its own (8 GiB of pages) within rel32 reach instead.
+const NATIVE_PAGE_LIST: usize = 0x75eaee0;
+const NATIVE_PAGE_LIST_LEAS: [(usize, u8); 4] = [
+    (0x5eb278d, 0x05),
+    (0x2473fa1, 0x1d),
+    (0x2474079, 0x1d),
+    (0x24740ec, 0x1d),
+];
+const NATIVE_PAGE_LIST_BYTES: usize = 0x10_0000;
+
+/// Whether a pinned scale needs the native budgets: 1.0 (the only scale they were seen to be needed at).
+fn needs_native_budgets(scale: f32) -> bool {
+    scale > 0.99
+}
+
+/// The patches of the native budgets for an image at `base` whose page list goes to `list`.
+fn native_patches(base: usize, list: usize) -> Vec<OwnedPatch> {
+    let mut patches: Vec<OwnedPatch> = NATIVE_TARGET_POOLS
+        .iter()
+        .chain(&NATIVE_HEAPS)
+        .map(|p| OwnedPatch {
+            what: p.what,
+            rva: p.rva,
+            expect: p.expect.to_vec(),
+            new: p.new.to_vec(),
+        })
+        .collect();
+    for (rva, modrm) in NATIVE_PAGE_LIST_LEAS {
+        let lea = |disp: i64| {
+            let mut bytes = vec![0x4c, 0x8d, modrm];
+            bytes.extend_from_slice(&(disp as i32).to_le_bytes());
+            bytes
+        };
+        patches.push(OwnedPatch {
+            what: "scale 1.0: the heap's page list, a larger one of its own",
+            rva,
+            expect: lea(NATIVE_PAGE_LIST as i64 - (rva as i64 + 7)),
+            new: lea(list as i64 - (base + rva + 7) as i64),
+        });
+    }
+    patches
+}
+
+/// Writes the native budgets into the image at `base`, its page list moved to `list` (zeroed, writable,
+/// [`NATIVE_PAGE_LIST_BYTES`] long, within rel32 reach of the image): all or none. Returns how many places were
+/// written.
+///
+/// # Safety
+/// As `disarm_watchdog`; `list` as above.
+unsafe fn native_budgets(base: usize, list: usize) -> usize {
+    // SAFETY: forwarded from this function's contract.
+    unsafe { apply_all(base, &native_patches(base, list)) }
+}
+
+/// [`NATIVE_PAGE_LIST_BYTES`] of fresh read-write memory within rel32 reach of the image at `base` (the first free
+/// 64 KiB place in the 1 GiB above `image_end`); 0 if none.
+fn native_page_list(base: usize, image_end: usize) -> usize {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+    };
+    let start = (base + image_end + 0xffff) & !0xffff;
+    (0..0x4000usize)
+        .map(|step| start + step * 0x1_0000)
+        // SAFETY: asks for fresh memory at a hint; null when the place is taken.
+        .map(|want| unsafe {
+            VirtualAlloc(
+                want as _,
+                NATIVE_PAGE_LIST_BYTES,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        } as usize)
+        .find(|&got| got != 0)
+        .unwrap_or(0)
+}
+
 /// The upscaler choice: `mov eax, 6` (own upscaler) then `cmovne eax, ecx`
 /// (FSR when the profile asks for it). NOPing the cmovne keeps 6.
 const OWN_UPSCALER: Patch<'static> = Patch {
@@ -978,6 +1099,33 @@ unsafe fn apply_levers(base: usize, levers: &Levers) -> usize {
         // SAFETY: forwarded from this function's contract.
         applied += unsafe { series_s_budgets(base, top) };
     }
+    // A pinned 1.0: the budgets that outgrows on every console, after Series S' above (their bytes expect those).
+    // The list is asked for only when the image holds the budgets' bytes, so an image they do not fit costs nothing.
+    let holds = |p: &Patch<'_>| {
+        // SAFETY: the offsets are inside the mapped image of this build (every patch here reads them); only read.
+        unsafe {
+            std::slice::from_raw_parts((base + p.rva) as *const u8, p.expect.len()) == p.expect
+        }
+    };
+    if pinned_scale.is_some_and(needs_native_budgets)
+        && NATIVE_TARGET_POOLS.iter().chain(&NATIVE_HEAPS).all(holds)
+    {
+        // SAFETY: the image at `base` is mapped with its headers: `e_lfanew` at +0x3c, then `SizeOfImage` at +0x50 of
+        // the NT headers.
+        let image_end = unsafe {
+            let nt = base + std::ptr::read_unaligned((base + 0x3c) as *const u32) as usize;
+            std::ptr::read_unaligned((nt + 0x50) as *const u32) as usize
+        };
+        let list = native_page_list(base, image_end);
+        if list == 0 {
+            tracing::warn!(
+                "render scale 1.0: no memory near the image for the heap's page list: the budgets left as they are"
+            );
+        } else {
+            // SAFETY: forwarded from this function's contract; `list` is fresh, zeroed and as long as needed.
+            applied += unsafe { native_budgets(base, list) };
+        }
+    }
     applied
 }
 
@@ -1427,6 +1575,55 @@ mod tests {
         // SAFETY: as above.
         assert_eq!(unsafe { series_s_budgets(bytes.as_mut_ptr() as usize, 1.0) }, 0);
         assert_eq!(at(&bytes, &SERIES_S_TARGET_POOL), SERIES_S_TARGET_POOL.expect);
+    }
+
+    /// The native budgets: only a pinned 1.0 asks for them; the pools and heaps take their new sizes, the four
+    /// `lea` reach the list given, and one place holding other bytes leaves every one as it was. On an image of
+    /// zeros with the places written (as far as the pool's second row), the list inside it.
+    #[test]
+    fn the_native_budgets_are_written_all_or_none_and_the_page_list_moves() {
+        assert!(needs_native_budgets(1.0));
+        assert!(!needs_native_budgets(0.75));
+        assert!(!needs_native_budgets(2.0 / 3.0));
+        let fixed = || NATIVE_TARGET_POOLS.iter().chain(&NATIVE_HEAPS);
+        let image = || {
+            let mut bytes = vec![0u8; NATIVE_TARGET_POOLS[1].rva + 8];
+            for p in fixed() {
+                bytes[p.rva..p.rva + p.expect.len()].copy_from_slice(p.expect);
+            }
+            for (rva, modrm) in NATIVE_PAGE_LIST_LEAS {
+                let disp = (NATIVE_PAGE_LIST as i64 - (rva as i64 + 7)) as i32;
+                bytes[rva..rva + 3].copy_from_slice(&[0x4c, 0x8d, modrm]);
+                bytes[rva + 3..rva + 7].copy_from_slice(&disp.to_le_bytes());
+            }
+            bytes
+        };
+        let mut bytes = image();
+        let base = bytes.as_mut_ptr() as usize;
+        let list = base + 0x100_0000;
+        // SAFETY: the buffer holds every place written and the list's place; only its own bytes change.
+        assert_eq!(unsafe { native_budgets(base, list) }, 8);
+        for p in fixed() {
+            assert_eq!(&bytes[p.rva..p.rva + p.new.len()], p.new, "{}", p.what);
+        }
+        for (rva, modrm) in NATIVE_PAGE_LIST_LEAS {
+            assert_eq!(&bytes[rva..rva + 3], &[0x4c, 0x8d, modrm]);
+            let disp = i32::from_le_bytes(bytes[rva + 3..rva + 7].try_into().unwrap()) as i64;
+            assert_eq!((base + rva + 7) as i64 + disp, list as i64, "{rva:#x}");
+        }
+        // The sizes: 4095 MiB, 0x5100 pages, and a list for 8 GiB of 64 KiB pages at 8 bytes each.
+        assert_eq!(u64::from_le_bytes(NATIVE_TARGET_POOLS[0].new.try_into().unwrap()), 0xFFF0_0000);
+        assert_eq!(u32::from_le_bytes(NATIVE_HEAPS[1].new[1..5].try_into().unwrap()), 0x5100);
+        assert_eq!(NATIVE_PAGE_LIST_BYTES / 8 * 0x1_0000, 8 << 30);
+        // One `lea` holds other bytes: nothing is written.
+        let mut bytes = image();
+        bytes[NATIVE_PAGE_LIST_LEAS[2].0 + 3] ^= 1;
+        let base = bytes.as_mut_ptr() as usize;
+        // SAFETY: as above.
+        assert_eq!(unsafe { native_budgets(base, base + 0x100_0000) }, 0);
+        for p in fixed() {
+            assert_eq!(&bytes[p.rva..p.rva + p.expect.len()], p.expect, "{}", p.what);
+        }
     }
 
     /// The levers give Series S its budgets for the highest scale the title can render at: a pinned one, else the
