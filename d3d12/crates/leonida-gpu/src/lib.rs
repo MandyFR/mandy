@@ -360,10 +360,19 @@ pub fn event_heap_reserved(kind: u32, at: usize, size: usize) {
     heapfeed::reserved(kind, at, size);
 }
 
-/// The title reserved `size` bytes at `at` with these arguments of `XMemVirtualAlloc`: with `LEONIDA_EVENT_MEMORY`,
-/// the write-combined heap's and the GPU coherent reservations are noted for the buffer objects (`regions`).
+/// The title reserved `size` bytes at `at` with these arguments of `XMemVirtualAlloc`, the title's own (its allocation
+/// type and protection as it gave them, console bits included, which the host's lack): with `LEONIDA_EVENT_MEMORY`, the
+/// write-combined heap's and the GPU coherent reservations are noted for the buffer objects (`regions`). `xmem` tells
+/// the title's own behind its switch; otherwise the host's, and nothing is noted.
 pub fn title_memory_reserved(at: usize, size: usize, kind: u32, flags: u64, protect: u32) {
     regions::reserved(at, size, kind, flags, protect);
+}
+
+/// Whether all of `[at, at + size)` lies in a reservation [`title_memory_reserved`] noted: `(as the write-combined
+/// heap's, as GPU coherent)` (`regions::in_wc_heap`, `regions::in_coherent`). For `xmem`'s tests, which make the
+/// title's reservations through its handler and see this crate from outside.
+pub fn title_memory_reserved_as(at: usize, size: usize) -> (bool, bool) {
+    (regions::in_wc_heap(at, size), regions::in_coherent(at, size))
 }
 
 /// What the loader's detours of the title's announcements that its graphics heap is written call

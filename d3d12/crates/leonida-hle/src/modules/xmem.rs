@@ -82,6 +82,18 @@ fn note_noncoherent(flags: u64, protect: u32, at: usize, size: usize) {
     }
 }
 
+/// Whether [`XMemVirtualAlloc`] tells the GPU layer (`leonida_gpu::title_memory_reserved`) the title's own allocation
+/// type and protection of what it reserves, the parts of a placeholder it split included, as gamingwithhomie/larp
+/// 56e8ad0 does (`crates/larp-hle/src/modules/xmem.rs`, GPL-3.0-or-later). The GPU layer knows the write-combined heap
+/// and the GPU coherent reservations by those labels (`LEONIDA_EVENT_MEMORY`'s buffer objects); the host's type and
+/// protection, told otherwise, carry neither, so neither is ever noted. With `LEONIDA_WC_HEAP_SEEN=1` the GPU layer is
+/// told the title's own labels and notes both heaps (off unless set and not `0`; read once, no A/B within one run: each
+/// heap is reserved once, at the start).
+fn wc_heap_seen() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_WC_HEAP_SEEN").is_some_and(|v| v != "0"))
+}
+
 /// Whether the console's protection `protect` has the GPU reach the memory without writing it.
 fn gpu_read_only(protect: u32) -> bool {
     protect & GPU_ACCESS != 0 && protect & GPU_WRITES == 0
@@ -327,6 +339,10 @@ pub extern "system" fn XMemVirtualAlloc(
             }
             if !base.is_null() {
                 note_noncoherent(flags, asked, base as usize, size);
+                // The part's own labels, with `LEONIDA_WC_HEAP_SEEN` ([`wc_heap_seen`]).
+                if wc_heap_seen() {
+                    leonida_gpu::title_memory_reserved(base as usize, size, asked_kind, flags, asked);
+                }
             }
             return base;
         }
@@ -461,8 +477,14 @@ pub extern "system" fn XMemVirtualAlloc(
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
     note_protection(asked, kind, flags, at as usize, size);
-    // The write-combined heap and the GPU coherent reservations, for the buffer objects (`LEONIDA_EVENT_MEMORY`).
-    leonida_gpu::title_memory_reserved(at as usize, size, kind, flags, protect);
+    // The write-combined heap and the GPU coherent reservations, for the buffer objects (`LEONIDA_EVENT_MEMORY`): with
+    // `LEONIDA_WC_HEAP_SEEN` ([`wc_heap_seen`]) by the title's own type and protection, of a reservation made; without,
+    // the host's, as before (which name neither).
+    if !wc_heap_seen() {
+        leonida_gpu::title_memory_reserved(at as usize, size, kind, flags, protect);
+    } else if !at.is_null() {
+        leonida_gpu::title_memory_reserved(at as usize, size, asked_kind, flags, asked);
+    }
     if at.is_null() && fallback_error_on() {
         // The host's error, kept (the logging above asked the host for more and can change it),
         // and for a refused commit of 2 MiB pages the one that makes the title retry.
@@ -3956,12 +3978,20 @@ mod tests {
     /// `LEONIDA_EVENT_MEMORY` set or removed: the switch is read once per process.
     #[cfg(windows)]
     fn in_child(name: &str, switch: bool) {
+        in_child_with(name, &[(leonida_loader::heap_events::EVENT_MEMORY_ENV, switch)]);
+    }
+
+    /// [`in_child`] with each of `switches` set to `1` (true) or removed (false).
+    #[cfg(windows)]
+    fn in_child_with(name: &str, switches: &[(&str, bool)]) {
         let mut child = std::process::Command::new(std::env::current_exe().expect("this test binary"));
         child.args(["--exact", &format!("modules::xmem::tests::{name}"), "--ignored", "--test-threads=1"]);
-        if switch {
-            child.env(leonida_loader::heap_events::EVENT_MEMORY_ENV, "1");
-        } else {
-            child.env_remove(leonida_loader::heap_events::EVENT_MEMORY_ENV);
+        for &(switch, on) in switches {
+            if on {
+                child.env(switch, "1");
+            } else {
+                child.env_remove(switch);
+            }
         }
         let out = child.output().expect("the child process runs");
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -3994,6 +4024,85 @@ mod tests {
         assert!(!leonida_loader::heap_events::asked());
         set_copyback_sink();
         assert!(!leonida_loader::event_copyback::sink_given());
+    }
+
+    /// The write-combined heap and the GPU coherent reservations reach the GPU layer's table (`leonida_gpu::regions`,
+    /// for the buffer objects of `LEONIDA_EVENT_MEMORY`) by the title's own allocation type and protection with
+    /// `LEONIDA_WC_HEAP_SEEN`; without it, or without `LEONIDA_EVENT_MEMORY`, nothing is noted, as before. Each case
+    /// runs in a child process: both switches are read once per process.
+    #[cfg(windows)]
+    #[test]
+    fn the_titles_heaps_are_noted_only_with_the_switch() {
+        let event = leonida_loader::heap_events::EVENT_MEMORY_ENV;
+        let seen = "LEONIDA_WC_HEAP_SEEN";
+        in_child_with("heaps_noted_with_the_switch", &[(event, true), (seen, true)]);
+        in_child_with("heaps_not_noted_without_the_switch", &[(event, true), (seen, false)]);
+        in_child_with("heaps_not_noted_without_event_memory", &[(event, false), (seen, true)]);
+    }
+
+    /// The title's reservations, made through [`XMemVirtualAlloc`], and what the GPU layer noted of each, as
+    /// `(write-combined heap, GPU coherent)` (`leonida_gpu::title_memory_reserved_as`), in this order: the
+    /// write-combined heap (kind 0x2000_3000, flags 0x283, protection 0x2404); a coherent heap (0x2000_3000, 0x183,
+    /// 0x2_2004); a part of a split placeholder asked GPU coherent (0x2_2004); the placeholder's page before it, left
+    /// as it was reserved; and a part asked with the write-combined heap's flags and protection, which its kind keeps
+    /// from being that heap (a part is reserved only, the heap is committed: the heap never comes as a part).
+    #[cfg(windows)]
+    fn heaps_noted() -> [(bool, bool); 5] {
+        const PART: u32 = MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | PAGES_64K;
+        let null = std::ptr::null_mut();
+        let wc = XMemVirtualAlloc(null, 2 * MIB, 0x2000_3000, 0x283, 0x2404);
+        let coherent = XMemVirtualAlloc(null, 2 * MIB, 0x2000_3000, 0x183, 0x2_2004);
+        let base = XMemVirtualAlloc(null, 4 * PAGE, MEM_RESERVE | PAGES_64K, GRAPHICS | ADDRESS_32BIT, PAGE_NOACCESS);
+        assert!(!wc.is_null() && !coherent.is_null() && !base.is_null());
+        let at = |page: usize| base.wrapping_byte_add(page * PAGE);
+        assert_eq!(XMemVirtualAlloc(at(1), PAGE, PART, GRAPHICS | ADDRESS_32BIT, 0x2_2004), at(1));
+        assert_eq!(XMemVirtualAlloc(at(2), PAGE, PART, 0x283, 0x2404), at(2));
+        let noted = [
+            leonida_gpu::title_memory_reserved_as(wc as usize, 2 * MIB),
+            leonida_gpu::title_memory_reserved_as(coherent as usize, 2 * MIB),
+            leonida_gpu::title_memory_reserved_as(at(1) as usize, PAGE),
+            leonida_gpu::title_memory_reserved_as(at(0) as usize, PAGE),
+            leonida_gpu::title_memory_reserved_as(at(2) as usize, PAGE),
+        ];
+        for p in [wc, coherent, base] {
+            assert_ne!(title_virtual_free(p, 0, MEM_RELEASE), 0);
+        }
+        noted
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "runs in a child process of the_titles_heaps_are_noted_only_with_the_switch"]
+    fn heaps_noted_with_the_switch() {
+        assert!(leonida_gpu::event_memory::on());
+        let none = (false, false);
+        assert_eq!(heaps_noted(), [(true, false), (false, true), (false, true), none, none]);
+        // A reservation the host refuses notes nothing (at 0).
+        let wc = XMemVirtualAlloc(std::ptr::null_mut(), 2 * MIB, 0x2000_3000, 0x283, 0x2404);
+        assert!(!wc.is_null());
+        assert!(XMemVirtualAlloc(wc, 2 * MIB, 0x2000_3000, 0x283, 0x2404).is_null(), "made twice at one place");
+        assert_eq!(leonida_gpu::title_memory_reserved_as(0, 0), none, "a refused reservation was noted at 0");
+        assert_ne!(title_virtual_free(wc, 0, MEM_RELEASE), 0);
+        // Nor does a placeholder's part asked for at no address.
+        let part = MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | PAGES_64K;
+        assert!(XMemVirtualAlloc(std::ptr::null_mut(), PAGE, part, GRAPHICS | ADDRESS_32BIT, 0x2_2004).is_null());
+        assert_eq!(leonida_gpu::title_memory_reserved_as(0, 0), none, "a part at no address was noted at 0");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "runs in a child process of the_titles_heaps_are_noted_only_with_the_switch"]
+    fn heaps_not_noted_without_the_switch() {
+        assert!(leonida_gpu::event_memory::on());
+        assert_eq!(heaps_noted(), [(false, false); 5]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "runs in a child process of the_titles_heaps_are_noted_only_with_the_switch"]
+    fn heaps_not_noted_without_event_memory() {
+        assert!(!leonida_gpu::event_memory::on());
+        assert_eq!(heaps_noted(), [(false, false); 5]);
     }
 
     /// The 32-bit requests are placed in the window of 2-4 GiB, every other in the title's range;

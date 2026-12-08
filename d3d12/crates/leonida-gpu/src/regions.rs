@@ -266,8 +266,9 @@ fn coherent(base: usize, len: usize, protect: u32) {
     ANY_COHERENT.store(true, Relaxed);
 }
 
-/// The title reserved `[base, base + len)` with these arguments of `XMemVirtualAlloc` (`crate::title_memory_reserved`).
-/// Kept only with `LEONIDA_EVENT_MEMORY`.
+/// The title reserved `[base, base + len)` with these arguments of `XMemVirtualAlloc` (`crate::title_memory_reserved`),
+/// the title's own: [`WC_HEAP`] and [`GPU_COHERENT`] are its labels, which the host's allocation type and protection
+/// do not carry. Kept only with `LEONIDA_EVENT_MEMORY`.
 pub(crate) fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32) {
     if len == 0 || !crate::event_memory::on() {
         return;
