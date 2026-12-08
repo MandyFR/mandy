@@ -6172,6 +6172,25 @@ fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw:
             .is_some_and(|end| end <= width)
 }
 
+/// The typed format a typed shader view of a typeless format is made in,
+/// for the typeless formats of 32-bit channels (R32G32B32A32, R32G32B32,
+/// R32G32, R32): its float one. The host takes no typeless typed view;
+/// translated shaders declare every typed buffer they read with float
+/// channels (`leonida-shader` `emit/lower.rs`, `buffer_load_format_*`),
+/// and a load of 32-bit channels converts nothing whatever the number
+/// format, so the float format gives the shader the title's bits as any
+/// of the family would. Narrower typeless formats (whose number format
+/// changes the values) are left refused.
+fn typeless_as_float(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    Some(match format {
+        DXGI_FORMAT_R32G32B32A32_TYPELESS => DXGI_FORMAT_R32G32B32A32_FLOAT,
+        DXGI_FORMAT_R32G32B32_TYPELESS => DXGI_FORMAT_R32G32B32_FLOAT,
+        DXGI_FORMAT_R32G32_TYPELESS => DXGI_FORMAT_R32G32_FLOAT,
+        DXGI_FORMAT_R32_TYPELESS => DXGI_FORMAT_R32_FLOAT,
+        _ => return None,
+    })
+}
+
 /// How many of `count` elements of `element` bytes from `first` on lie in
 /// `width` bytes: the console lets a view reach past its buffer's end, the
 /// host refuses one (and the slot was left null: every read of it zero). A
@@ -6335,6 +6354,18 @@ fn buffer_srv(
             StructureByteStride: 0,
             Flags: D3D12_BUFFER_SRV_FLAG_RAW,
         };
+    }
+    // A typed view of a typeless format: in its float format, if it has one
+    // for shaders (`typeless_as_float`).
+    // SAFETY: a buffer view's union member.
+    let typed_view = window.is_none() && {
+        let b = unsafe { desc.Anonymous.Buffer };
+        b.StructureByteStride == 0 && b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 == 0
+    };
+    if typed_view && let Some(float) = typeless_as_float(desc.Format) {
+        desc.Format = float;
+        #[cfg(all(windows, feature = "diagnostics"))]
+        crate::nullviews::BUFFER_MADE[crate::nullviews::MADE_AS_FLOAT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let element = element_size(&desc);
     // SAFETY: a buffer view's union member.

@@ -1304,8 +1304,9 @@ the same answer, as in the model. It is taken by typed views only (no stride, no
   - Where the heap has raw twins (2^22 views; not the 3090), the twin of a view on the grid is made on the grid's buffer,
     from the 16 bytes at or below the view's first byte (`twin_window`, `settle_twin`, its bias in `TWIN_BIAS`): the model
     has no twins.
-  - The model's float view of a typeless typed view (`typeless_as_float`) is not ported. Its cut of a view's elements
-    to its buffer (`elements_inside`) is, for every buffer view: see "Buffer views cut to their buffer" below.
+  - The model's cut of a view's elements to its buffer (`elements_inside`) and its float view of a typeless typed view
+    (`typeless_as_float`) are ported, for every buffer view: see "Buffer views cut to their buffer, and typeless typed
+    views as float" below.
   - The model's diagnostics counts at this place are three plain counters here, in every build (`shadow::GRID_VIEWS`),
     printed per frame on the line of views off their copy's elements (`shadow::exact_line`, with the frame line) when one
     is not zero: typed shader views of the fed heap made on the element's grid (counted once made; the model's
@@ -1356,7 +1357,7 @@ the same answer, as in the model. It is taken by typed views only (no stride, no
 - Not tested: a translated program's typed read of such a view through a list (the dispatch reads it through a table of
   its own), a host with raw twins (the twin is checked by its descriptor only), and no game run.
 
-## Buffer views cut to their buffer (`leonida-gpu` `descriptor::host`)
+## Buffer views cut to their buffer, and typeless typed views as float (`leonida-gpu` `descriptor::host`)
 
 - A buffer view whose elements run past the end of the host buffer it is made on (the console lets a view reach past its
   buffer, the host refuses one) is made with its elements cut to that buffer, as the model's (`elements_inside`, in
@@ -1372,6 +1373,19 @@ the same answer, as in the model. It is taken by typed views only (no stride, no
   with the descriptor of the view cut by hand, and one inside keeps its count; over the fed heap, a typed shader view
   and a typed unordered view past the copy's end are made cut (all red before: refused, null); on the element's grid,
   see the section above.
+- A typed shader view of a typeless format of 32-bit channels (R32G32B32A32, R32G32B32, R32G32, R32) is made in its float
+  format, as the model's (`typeless_as_float`, in `buffer_srv`, for a view not made raw, with no stride and no raw
+  flag): the host takes no typeless typed view, translated programs read every typed buffer as float, and a load of
+  32-bit channels converts nothing, so the program reads the title's bits. Before, such a view was refused and left
+  null (it read zeros). Narrower typeless formats stay refused, unordered views are not made so (the model's
+  `buffer_uav` does not), and views of any other format are made as before. In diagnostics builds it is counted
+  (`nullviews::BUFFER_MADE[MADE_AS_FLOAT]`, the model's), on a line nothing reports here.
+- It is the model's for every copy, so it is ours with `LEONIDA_EVENT_MEMORY` off too: with the switch off, the one
+  change is that typed shader views of those four typeless formats are made as float where they were null.
+- Tests (`descriptor::host::cut_float_tests`): `typeless_as_float`'s answers (the four formats, none for narrower
+  typeless, typed or no format); a typed shader view of each of the four, the switch off, is made with the descriptor of
+  the float view made by hand (red before: null); a guard over the fed heap: R32G32B32A32_UINT keeps its format,
+  R16G16_TYPELESS and R8G8B8A8_TYPELESS stay null, a typeless unordered view stays null and a raw view stays raw.
 
 ## Front-end calls wired (storage, pieces, unlock mode, video, budget)
 

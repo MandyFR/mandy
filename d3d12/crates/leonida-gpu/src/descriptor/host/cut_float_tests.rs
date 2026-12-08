@@ -109,3 +109,89 @@ fn shader_and_unordered_views_past_the_fed_heaps_end_are_made_cut_to_it() {
     unsafe { host.device.CreateUnorderedAccessView(&fed.buffer, None::<&ID3D12Resource>, Some(&uav), at(1)) };
     assert_eq!(descriptor(at(0).ptr, step), descriptor(at(1).ptr, step), "the unordered view cut to the copy's end");
 }
+
+/// The model's float format of a typeless typed view: the float format of each typeless format of 32-bit channels
+/// (R32G32B32A32, R32G32B32, R32G32, R32), and none for any other format (narrower typeless ones, typed ones, none).
+#[test]
+fn the_typeless_formats_of_32_bit_channels_have_a_float_view_and_no_other_format_has() {
+    let float = |f: i32| typeless_as_float(DXGI_FORMAT(f)).map(|f| f.0);
+    assert_eq!([1, 5, 15, 39].map(float), [Some(2), Some(6), Some(16), Some(41)]);
+    for other in [0, 2, 3, 6, 9, 23, 27, 33, 41, 42, 53] {
+        assert_eq!(float(other), None, "format {other}");
+    }
+}
+
+/// A typed shader view of a typeless format of 32-bit channels is made in its float format, as the model's: the host
+/// takes no typeless typed view, translated programs read every typed buffer as float, and a load of 32-bit channels
+/// converts nothing, so the program reads the title's bits. With the event memory off too: the model makes every such
+/// view so. Red before: each was refused and left null (it read zeros).
+#[test]
+fn typed_shader_views_of_typeless_32_bit_formats_are_made_as_float() {
+    if !alone("descriptor::host::cut_float_tests::typed_shader_views_of_typeless_32_bit_formats_are_made_as_float", false) {
+        return;
+    }
+    let Some(host) = host() else {
+        return; // no host GPU
+    };
+    let (base, copy) = copy_of_title_memory();
+    // (On an element of each: 258,048 bytes into the copy is a multiple of 16 and of 12.)
+    let offset = copy.offset(base);
+    let (_heap, cpu, _, step) = slots(false, 2);
+    let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + i * step };
+    // Typeless, float, bytes of an element.
+    for (typeless, float, bytes) in [(1, 2, 16), (5, 6, 12), (15, 16, 8), (39, 41, 4)] {
+        let made = make(&typed(false, base, typeless, 0, 16), at(0), None);
+        assert!(matches!(&made, Some((Some(k), _)) if k.as_raw() == copy.buffer.as_raw()), "format {typeless} made: {made:?}");
+        // SAFETY: a live buffer and a slot of the test's.
+        unsafe {
+            host.device.CreateShaderResourceView(
+                &copy.buffer,
+                Some(&srv(DXGI_FORMAT(float), offset / bytes, 16, D3D12_BUFFER_SRV_FLAG_NONE)),
+                at(1),
+            )
+        };
+        assert_eq!(descriptor(at(0).ptr, step), descriptor(at(1).ptr, step), "format {typeless} made as {float}");
+    }
+}
+
+/// Only typed shader views of the typeless formats of 32-bit channels change: a typed view of another format keeps it
+/// (R32G32B32A32_UINT), the narrower typeless formats (R16G16, R8G8B8A8) stay null as in the model, a typed unordered
+/// view of a typeless format stays null (the model makes none in float), and a raw view stays raw. A guard, green before
+/// and after; over the fed heap, whose copy unordered views can be made on.
+#[test]
+fn other_formats_keep_theirs_and_other_typeless_views_stay_null() {
+    if !alone("descriptor::host::cut_float_tests::other_formats_keep_theirs_and_other_typeless_views_stay_null", true) {
+        return;
+    }
+    let Some((start, fed)) = crate::heapfeed::fed_alone(PART, |_| ()) else {
+        return; // no host GPU
+    };
+    let host = host().expect("a host");
+    let base = start + PART - WIDTH;
+    let offset = PART - WIDTH;
+    let (_heap, cpu, _, step) = slots(false, 2);
+    let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + i * step };
+    let by_hand = |format: i32, first: u64, count: u32, flags: D3D12_BUFFER_SRV_FLAGS| {
+        // SAFETY: a live buffer and a slot of the test's.
+        unsafe { host.device.CreateShaderResourceView(&fed.buffer, Some(&srv(DXGI_FORMAT(format), first, count, flags)), at(1)) };
+        descriptor(at(1).ptr, step)
+    };
+    // R32G32B32A32_UINT (3): as it is.
+    assert!(make(&typed(false, base, 3, 0, 16), at(0), None).is_some(), "R32G32B32A32_UINT made");
+    assert_eq!(descriptor(at(0).ptr, step), by_hand(3, offset / 16, 16, D3D12_BUFFER_SRV_FLAG_NONE), "in its own format");
+    // R16G16_TYPELESS (33), R8G8B8A8_TYPELESS (27): null.
+    for narrower in [33, 27] {
+        let made = make(&typed(false, base, narrower, 0, 16), at(0), None);
+        assert!(made.is_none(), "format {narrower}: null, not {made:?}");
+    }
+    // R32_TYPELESS (39), unordered and typed: null.
+    let made = make(&typed(true, base, 39, 0, 16), at(0), None);
+    assert!(made.is_none(), "a typeless unordered view: null, not {made:?}");
+    // R32_TYPELESS (39), raw: raw.
+    let mut raw = typed(false, base, 39, 0, 64);
+    if let View::Placed(_, _, desc) = &mut raw {
+        desc[8] = 1;
+    }
+    assert!(make(&raw, at(0), None).is_some(), "the raw view made");
+    assert_eq!(descriptor(at(0).ptr, step), by_hand(39, offset / 4, 64, D3D12_BUFFER_SRV_FLAG_RAW), "raw, as it is");
+}
