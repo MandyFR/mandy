@@ -116,7 +116,11 @@ impl Queue {
     /// The queue the last send went to.
     fn last_queue(&self) -> &ID3D12CommandQueue {
         match self.last.load(Ordering::Acquire) {
-            1 => self.compute.get().and_then(Option::as_ref).unwrap_or(&self.queue),
+            1 => self
+                .compute
+                .get()
+                .and_then(Option::as_ref)
+                .unwrap_or(&self.queue),
             _ => &self.queue,
         }
     }
@@ -664,7 +668,10 @@ fn recorder(
     finished: u64,
     kind: Kind,
 ) -> windows::core::Result<usize> {
-    if let Some(at) = recorders.iter().position(|r| r.kind == kind && r.sent_in <= finished) {
+    if let Some(at) = recorders
+        .iter()
+        .position(|r| r.kind == kind && r.sent_in <= finished)
+    {
         let r = &recorders[at];
         // SAFETY: the card is done with what the allocator held (the submission behind the copies has finished).
         unsafe {
@@ -674,21 +681,39 @@ fn recorder(
         return Ok(at);
     }
     let (of, what) = match kind {
-        Kind::Copy => (D3D12_COMMAND_LIST_TYPE_COPY, "the fed graphics heap's copies (copy queue)"),
-        Kind::Compute => (D3D12_COMMAND_LIST_TYPE_COMPUTE, "the fed graphics heap's rows and copies (compute queue)"),
+        Kind::Copy => (
+            D3D12_COMMAND_LIST_TYPE_COPY,
+            "the fed graphics heap's copies (copy queue)",
+        ),
+        Kind::Compute => (
+            D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            "the fed graphics heap's rows and copies (compute queue)",
+        ),
     };
     // SAFETY: plain creation; the list is open.
     let allocator: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(of)? };
     // SAFETY: as above.
-    let list: ID3D12GraphicsCommandList = unsafe { device.CreateCommandList(0, of, &allocator, None)? };
+    let list: ID3D12GraphicsCommandList =
+        unsafe { device.CreateCommandList(0, of, &allocator, None)? };
     crate::host::name(&list, || what.to_string());
-    recorders.push(Recorder { kind, allocator, list, sent_in: 0, table: None, stage: None });
+    recorders.push(Recorder {
+        kind,
+        allocator,
+        list,
+        sent_in: 0,
+        table: None,
+        stage: None,
+    });
     Ok(recorders.len() - 1)
 }
 
 /// `rows` written to the table of `recorder` (made, or made larger, by doubles, where it is short), and its place on
 /// the card.
-fn table_with(device: &ID3D12Device, recorder: &mut Recorder, rows: &[Row]) -> windows::core::Result<u64> {
+fn table_with(
+    device: &ID3D12Device,
+    recorder: &mut Recorder,
+    rows: &[Row],
+) -> windows::core::Result<u64> {
     let bytes = size_of_val(rows) as u64;
     if recorder.table.as_ref().is_none_or(|t| t.bytes < bytes) {
         let size = bytes.next_power_of_two().max(64 << 10);
@@ -697,7 +722,10 @@ fn table_with(device: &ID3D12Device, recorder: &mut Recorder, rows: &[Row]) -> w
         // SAFETY: plain descriptions that outlive the call; an upload buffer, mapped whole for as long as it lives.
         unsafe {
             device.CreateCommittedResource(
-                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+                &D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_UPLOAD,
+                    ..Default::default()
+                },
                 D3D12_HEAP_FLAG_NONE,
                 &D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -705,7 +733,10 @@ fn table_with(device: &ID3D12Device, recorder: &mut Recorder, rows: &[Row]) -> w
                     Height: 1,
                     DepthOrArraySize: 1,
                     MipLevels: 1,
-                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
                     Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                     ..Default::default()
                 },
@@ -716,10 +747,17 @@ fn table_with(device: &ID3D12Device, recorder: &mut Recorder, rows: &[Row]) -> w
             let buffer = made.ok_or_else(windows::core::Error::empty)?;
             buffer.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut data))?;
             crate::host::name(&buffer, || "the fed graphics heap's rows".to_string());
-            recorder.table = Some(Table { buffer, data: data.cast(), bytes: size });
+            recorder.table = Some(Table {
+                buffer,
+                data: data.cast(),
+                bytes: size,
+            });
         }
     }
-    let table = recorder.table.as_ref().ok_or_else(windows::core::Error::empty)?;
+    let table = recorder
+        .table
+        .as_ref()
+        .ok_or_else(windows::core::Error::empty)?;
     // SAFETY: the table's mapping holds `bytes` (made so above); the card is done with what it held (its recorder's
     // submission has finished).
     unsafe {
@@ -730,7 +768,11 @@ fn table_with(device: &ID3D12Device, recorder: &mut Recorder, rows: &[Row]) -> w
 
 /// A staging buffer of at least `bytes` in the card's memory for `recorder` (made, or made larger, by doubles, where
 /// it is short), in the common state at a boundary.
-fn stage_with(device: &ID3D12Device, recorder: &mut Recorder, bytes: u64) -> windows::core::Result<ID3D12Resource> {
+fn stage_with(
+    device: &ID3D12Device,
+    recorder: &mut Recorder,
+    bytes: u64,
+) -> windows::core::Result<ID3D12Resource> {
     if let Some((buffer, held)) = &recorder.stage
         && *held >= bytes
     {
@@ -741,7 +783,10 @@ fn stage_with(device: &ID3D12Device, recorder: &mut Recorder, bytes: u64) -> win
     // SAFETY: plain descriptions that outlive the call.
     unsafe {
         device.CreateCommittedResource(
-            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            &D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            },
             D3D12_HEAP_FLAG_NONE,
             &D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -749,7 +794,10 @@ fn stage_with(device: &ID3D12Device, recorder: &mut Recorder, bytes: u64) -> win
                 Height: 1,
                 DepthOrArraySize: 1,
                 MipLevels: 1,
-                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                 ..Default::default()
             },
@@ -759,7 +807,9 @@ fn stage_with(device: &ID3D12Device, recorder: &mut Recorder, bytes: u64) -> win
         )?;
     }
     let buffer = made.ok_or_else(windows::core::Error::empty)?;
-    crate::host::name(&buffer, || "the fed graphics heap's rows' staging".to_string());
+    crate::host::name(&buffer, || {
+        "the fed graphics heap's rows' staging".to_string()
+    });
     recorder.stage = Some((buffer.clone(), size));
     Ok(buffer)
 }
@@ -811,7 +861,12 @@ fn width(buffer: &ID3D12Resource) -> u64 {
 /// the copy queue's steps where the copy queue was asked, or where the pass or the compute queue could not be made
 /// (counted where the send has copies of the fed heap); else the compute queue's, rows where the plan has them
 /// ([`scatter::plan`]), copies where it keeps the send as copies (counted by why).
-fn choose<'a>(q: &Queue, copies: &[CopyRef<'a>], runs: Vec<Vec<usize>>, way: Way) -> (Kind, Vec<Step>, Option<Scatter<'a>>) {
+fn choose<'a>(
+    q: &Queue,
+    copies: &[CopyRef<'a>],
+    runs: Vec<Vec<usize>>,
+    way: Way,
+) -> (Kind, Vec<Step>, Option<Scatter<'a>>) {
     let staged = way == Way::Staged;
     if way == Way::Copies {
         return (Kind::Copy, scatter::copy_steps(runs), None);
@@ -823,14 +878,21 @@ fn choose<'a>(q: &Queue, copies: &[CopyRef<'a>], runs: Vec<Vec<usize>>, way: Way
         scount(S_QUEUE_COPIES, 1);
         return (Kind::Compute, scatter::copy_steps(runs), None);
     }
-    let card = runs.iter().flatten().map(|&i| &copies[i]).find(|c| c.class == CopyClass::Heap).map(|c| c.to);
+    let card = runs
+        .iter()
+        .flatten()
+        .map(|&i| &copies[i])
+        .find(|c| c.class == CopyClass::Heap)
+        .map(|c| c.to);
     let (Some(pass), Some(_)) = (scatter::pass(&q.device), q.of(Kind::Compute)) else {
         if card.is_some() {
             scount(S_KEPT_PASS, 1);
         }
         return (Kind::Copy, scatter::copy_steps(runs), None);
     };
-    let Some(card) = card else { return (Kind::Compute, scatter::copy_steps(runs), None) };
+    let Some(card) = card else {
+        return (Kind::Compute, scatter::copy_steps(runs), None);
+    };
     let _zone = leonida_tracy::zone!("copy_queue::send: rows");
     // SAFETY: a plain query on a live buffer.
     let desc = unsafe { card.GetDesc() };
@@ -846,15 +908,26 @@ fn choose<'a>(q: &Queue, copies: &[CopyRef<'a>], runs: Vec<Vec<usize>>, way: Way
             let heap = c.class == CopyClass::Heap;
             // (Staged, a copy out of an upload buffer of its own is a source too.)
             let source = if heap && (c.arena || staged) {
-                sources.iter().position(|(s, _)| s.as_raw() == c.from.as_raw()).unwrap_or_else(|| {
-                    sources.push((c.from, width(c.from)));
-                    sources.len() - 1
-                })
+                sources
+                    .iter()
+                    .position(|(s, _)| s.as_raw() == c.from.as_raw())
+                    .unwrap_or_else(|| {
+                        sources.push((c.from, width(c.from)));
+                        sources.len() - 1
+                    })
             } else {
                 0
             };
             let to = c.to.as_raw() as usize;
-            scatter::Item { to, source, offset: c.offset, at: c.at, len: c.len, heap, arena: c.arena }
+            scatter::Item {
+                to,
+                source,
+                offset: c.offset,
+                at: c.at,
+                len: c.len,
+                heap,
+                arena: c.arena,
+            }
         })
         .collect();
     let widths: Vec<u64> = sources.iter().map(|&(_, w)| w).collect();
@@ -886,21 +959,38 @@ fn choose<'a>(q: &Queue, copies: &[CopyRef<'a>], runs: Vec<Vec<usize>>, way: Way
             let staging = stage.map(|stage| {
                 scount(S_STAGE_COPIES, stage.copies.len() as u64);
                 scount(S_STAGE_BYTES, stage.copies.iter().map(|c| c.len).sum());
-                let copies = stage.copies.iter().map(|c| (sources[c.source].0, c.from, c.len, c.at)).collect();
-                Staging { copies, bytes: stage.bytes }
+                let copies = stage
+                    .copies
+                    .iter()
+                    .map(|c| (sources[c.source].0, c.from, c.len, c.at))
+                    .collect();
+                Staging {
+                    copies,
+                    bytes: stage.bytes,
+                }
             });
             let scatter = Scatter {
                 pass,
                 card,
                 card_bytes: (desc.Width & !3) as u32,
-                sources: sources.into_iter().map(|(s, w)| (s, (w & !3) as u32)).collect(),
+                sources: sources
+                    .into_iter()
+                    .map(|(s, w)| (s, (w & !3) as u32))
+                    .collect(),
                 rows: plan.rows,
                 staging,
             };
             (Kind::Compute, plan.steps, Some(scatter))
         }
         Err(kept) => {
-            scount(if kept == scatter::Kept::Own { S_KEPT_OWN } else { S_KEPT_OTHER }, 1);
+            scount(
+                if kept == scatter::Kept::Own {
+                    S_KEPT_OWN
+                } else {
+                    S_KEPT_OTHER
+                },
+                1,
+            );
             if kept == scatter::Kept::Past {
                 scount(S_REFUSED, 1);
                 static SAID: AtomicBool = AtomicBool::new(false);
@@ -936,7 +1026,12 @@ pub(crate) fn send(device: &ID3D12Device, number: u64, copies: &[CopyRef<'_>]) -
 fn send_as(device: &ID3D12Device, number: u64, copies: &[CopyRef<'_>], way: Way) -> bool {
     let Some(q) = queue(device) else { return false };
     count(QUEUED, copies.len() as u64);
-    let all = runs(&copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)).collect::<Vec<_>>());
+    let all = runs(
+        &copies
+            .iter()
+            .map(|c| (c.to.as_raw() as usize, c.at, c.len))
+            .collect::<Vec<_>>(),
+    );
     count(LEFT_OUT, (copies.len() - all.iter().map(Vec::len).sum::<usize>()) as u64);
     if all.is_empty() {
         return false;
@@ -956,18 +1051,33 @@ fn send_chosen(
     mut steps: Vec<Step>,
     scatter: Option<&Scatter<'_>>,
 ) -> bool {
-    let Some(queue) = q.of(kind) else { return false };
+    let Some(queue) = q.of(kind) else {
+        return false;
+    };
     turn(q, queue, kind);
     let finished = crate::host::finished_submission();
     let mut recorders = RECORDERS.lock().unwrap_or_else(|e| e.into_inner());
-    let sent = record(device, q, queue, number, finished, &mut recorders, copies, kind, &mut steps, scatter);
+    let sent = record(
+        device,
+        q,
+        queue,
+        number,
+        finished,
+        &mut recorders,
+        copies,
+        kind,
+        &mut steps,
+        scatter,
+    );
     drop(recorders);
     match sent {
         Ok(()) => {
             q.unsignalled.store(true, Ordering::Release);
             true
         }
-        Err(e) => crate::host::fail(format_args!("copies could not be sent on the {kind:?} queue ({e})")),
+        Err(e) => crate::host::fail(format_args!(
+            "copies could not be sent on the {kind:?} queue ({e})"
+        )),
     }
 }
 
@@ -978,9 +1088,15 @@ fn send_chosen(
 fn turn(q: &Queue, queue: &ID3D12CommandQueue, kind: Kind) {
     let before = q.last.swap(kind as u8, Ordering::AcqRel);
     // (Before the first send the last queue is the copy queue, which was sent nothing.)
-    if before != kind as u8 && (q.sent.load(Ordering::Acquire) != 0 || q.unsignalled.load(Ordering::Acquire)) {
+    if before != kind as u8
+        && (q.sent.load(Ordering::Acquire) != 0 || q.unsignalled.load(Ordering::Acquire))
+    {
         if q.unsignalled.swap(false, Ordering::AcqRel) {
-            let other = if before == Kind::Compute as u8 { Kind::Compute } else { Kind::Copy };
+            let other = if before == Kind::Compute as u8 {
+                Kind::Compute
+            } else {
+                Kind::Copy
+            };
             if let Some(other) = q.of(other) {
                 signal_on(q, other);
             }
@@ -990,7 +1106,9 @@ fn turn(q: &Queue, queue: &ID3D12CommandQueue, kind: Kind) {
         if value != 0 && unsafe { q.fence.GetCompletedValue() } < value {
             // SAFETY: our queue and its fence, at a value whose signal is on the other queue.
             if let Err(e) = unsafe { queue.Wait(&q.fence, value) } {
-                crate::host::fail(format_args!("the {kind:?} queue could not be told to wait for the other ({e})"));
+                crate::host::fail(format_args!(
+                    "the {kind:?} queue could not be told to wait for the other ({e})"
+                ));
             }
         }
         scount(S_CHANGES, 1);
@@ -1018,7 +1136,9 @@ fn record(
 ) -> windows::core::Result<()> {
     // (Its list is sent before any recorder is taken for the send's.)
     let check = match scatter {
-        Some(s) if checking() => check_begin(device, queue, number, finished, recorders, copies, s)?,
+        Some(s) if checking() => {
+            check_begin(device, queue, number, finished, recorders, copies, s)?
+        }
         _ => None,
     };
     let mut at = recorder(device, recorders, finished, kind)?;
@@ -1045,7 +1165,10 @@ fn record(
                 )]);
             }
             // SAFETY: a plain query on a live buffer.
-            Some((unsafe { buffer.GetGPUVirtualAddress() }, (staging.bytes & !3) as u32))
+            Some((
+                unsafe { buffer.GetGPUVirtualAddress() },
+                (staging.bytes & !3) as u32,
+            ))
         }
         None => None,
     };
@@ -1055,15 +1178,24 @@ fn record(
     let (sync, access) = match scatter {
         Some(_) => (
             D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_COPY.0 | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0),
-            D3D12_BARRIER_ACCESS(D3D12_BARRIER_ACCESS_COPY_DEST.0 | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0),
+            D3D12_BARRIER_ACCESS(
+                D3D12_BARRIER_ACCESS_COPY_DEST.0 | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0,
+            ),
         ),
         None => (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST),
     };
-    let group = D3D12_GLOBAL_BARRIER { SyncBefore: sync, SyncAfter: sync, AccessBefore: access, AccessAfter: access };
+    let group = D3D12_GLOBAL_BARRIER {
+        SyncBefore: sync,
+        SyncAfter: sync,
+        AccessBefore: access,
+        AccessAfter: access,
+    };
     let groups = [D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_GLOBAL,
         NumBarriers: 1,
-        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &group },
+        Anonymous: D3D12_BARRIER_GROUP_0 {
+            pGlobalBarriers: &group,
+        },
     }];
     let send = |list: &ID3D12GraphicsCommandList| -> windows::core::Result<()> {
         // SAFETY: the list is open and recorded.
@@ -1103,9 +1235,20 @@ fn record(
                     local[2 * c.class as usize + 1] += len;
                 }
             }
-            &mut Step::Dispatch { first, count, group } => {
+            &mut Step::Dispatch {
+                first,
+                count,
+                group,
+            } => {
                 let s = scatter.ok_or_else(windows::core::Error::empty)?;
-                dispatch(&list, s, table, (first, count), slots(s, group, staged_at), !bound);
+                dispatch(
+                    &list,
+                    s,
+                    table,
+                    (first, count),
+                    slots(s, group, staged_at),
+                    !bound,
+                );
                 bound = true;
             }
         }
@@ -1162,7 +1305,10 @@ fn read_back_buffer(device: &ID3D12Device, bytes: u64) -> windows::core::Result<
     // SAFETY: plain descriptions that outlive the call.
     unsafe {
         device.CreateCommittedResource(
-            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+            &D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_READBACK,
+                ..Default::default()
+            },
             D3D12_HEAP_FLAG_NONE,
             &D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -1170,7 +1316,10 @@ fn read_back_buffer(device: &ID3D12Device, bytes: u64) -> windows::core::Result<
                 Height: 1,
                 DepthOrArraySize: 1,
                 MipLevels: 1,
-                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                 ..Default::default()
             },
@@ -1228,11 +1377,17 @@ fn check_begin(
     s: &Scatter<'_>,
 ) -> windows::core::Result<Option<Check>> {
     let mut state = CHECK.lock().unwrap_or_else(|e| e.into_inner());
-    if state.0.is_some() || state.1.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1)) {
+    if state.0.is_some()
+        || state
+            .1
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1))
+    {
         return Ok(None);
     }
-    let heap: Vec<&CopyRef<'_>> =
-        copies.iter().filter(|c| c.class == CopyClass::Heap && c.to.as_raw() == s.card.as_raw()).collect();
+    let heap: Vec<&CopyRef<'_>> = copies
+        .iter()
+        .filter(|c| c.class == CopyClass::Heap && c.to.as_raw() == s.card.as_raw())
+        .collect();
     let card_bytes = u64::from(s.card_bytes);
     // The sources, each mapped once for reading, with its bytes.
     let mut mapped: Vec<(&ID3D12Resource, *const u8, u64)> = Vec::new();
@@ -1243,19 +1398,36 @@ fn check_begin(
         let bytes = width(c.from);
         let mut data = std::ptr::null_mut();
         // SAFETY: an upload buffer, mapped for reading whole.
-        unsafe { c.from.Map(0, Some(&D3D12_RANGE { Begin: 0, End: bytes as usize }), Some(&mut data))? };
+        unsafe {
+            c.from.Map(
+                0,
+                Some(&D3D12_RANGE {
+                    Begin: 0,
+                    End: bytes as usize,
+                }),
+                Some(&mut data),
+            )?
+        };
         mapped.push((c.from, data.cast_const().cast(), bytes));
     }
-    let source = |c: &CopyRef<'_>| mapped.iter().find(|(m, ..)| m.as_raw() == c.from.as_raw()).map(|&(_, at, bytes)| (at, bytes));
-    let inside =
-        heap.iter().all(|&c| c.at + c.len <= card_bytes && source(c).is_some_and(|(_, bytes)| c.offset + c.len <= bytes));
+    let source = |c: &CopyRef<'_>| {
+        mapped
+            .iter()
+            .find(|(m, ..)| m.as_raw() == c.from.as_raw())
+            .map(|&(_, at, bytes)| (at, bytes))
+    };
+    let inside = heap.iter().all(|&c| {
+        c.at + c.len <= card_bytes && source(c).is_some_and(|(_, bytes)| c.offset + c.len <= bytes)
+    });
     let made = inside.then(|| {
         let places: Vec<(u64, u64)> = heap.iter().map(|c| (c.at, c.len)).collect();
         let ranges = scatter::check_ranges(&places, card_bytes);
         let (expected, held) = scatter::expected(&places, &ranges, |i| {
             let (at, _) = source(heap[i]).expect("mapped above");
             // SAFETY: inside the source's mapping (`inside`).
-            unsafe { std::slice::from_raw_parts(at.add(heap[i].offset as usize), heap[i].len as usize) }
+            unsafe {
+                std::slice::from_raw_parts(at.add(heap[i].offset as usize), heap[i].len as usize)
+            }
         });
         (ranges, expected, held)
     });
@@ -1263,12 +1435,26 @@ fn check_begin(
         // SAFETY: mapped above; nothing was written.
         unsafe { source.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
     }
-    let Some((ranges, expected, held)) = made else { return Ok(None) };
+    let Some((ranges, expected, held)) = made else {
+        return Ok(None);
+    };
     let total = expected.len() as u64;
-    let (before, after) = (read_back_buffer(device, total)?, read_back_buffer(device, total)?);
-    read_back_into(device, queue, number, finished, recorders, s.card, &ranges, &before)?;
+    let (before, after) = (
+        read_back_buffer(device, total)?,
+        read_back_buffer(device, total)?,
+    );
+    read_back_into(
+        device, queue, number, finished, recorders, s.card, &ranges, &before,
+    )?;
     state.1 = Some(Instant::now());
-    Ok(Some(Check { before, after, ranges, expected, held, value: 0 }))
+    Ok(Some(Check {
+        before,
+        after,
+        ranges,
+        expected,
+        held,
+        value: 0,
+    }))
 }
 
 /// [`check_begin`]'s check, after the send's lists: the second read-back, and the check waits for the fence value the
@@ -1284,7 +1470,16 @@ fn check_end(
     s: &Scatter<'_>,
     mut check: Check,
 ) -> windows::core::Result<()> {
-    read_back_into(device, queue, number, finished, recorders, s.card, &check.ranges, &check.after)?;
+    read_back_into(
+        device,
+        queue,
+        number,
+        finished,
+        recorders,
+        s.card,
+        &check.ranges,
+        &check.after,
+    )?;
     check.value = q.sent.load(Ordering::Acquire) + 1;
     CHECK.lock().unwrap_or_else(|e| e.into_inner()).0 = Some(check);
     Ok(())
@@ -1306,13 +1501,21 @@ fn compare(q: &Queue) {
         // SAFETY: a read-back buffer of at least `len` bytes, which the card is done with; its mapping, `len` bytes;
         // nothing was written.
         unsafe {
-            buffer.Map(0, Some(&D3D12_RANGE { Begin: 0, End: len }), Some(&mut data)).ok()?;
+            buffer
+                .Map(
+                    0,
+                    Some(&D3D12_RANGE { Begin: 0, End: len }),
+                    Some(&mut data),
+                )
+                .ok()?;
             let bytes = std::slice::from_raw_parts(data.cast_const().cast::<u8>(), len).to_vec();
             buffer.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
             Some(bytes)
         }
     };
-    let (Some(before), Some(after)) = (read(&c.before), read(&c.after)) else { return };
+    let (Some(before), Some(after)) = (read(&c.before), read(&c.after)) else {
+        return;
+    };
     let seen = scatter::compare(&before, &after, &c.expected, &c.held);
     scount(S_CHECKED, len as u64);
     scount(S_DIFFERING, seen.differing);
@@ -1341,21 +1544,39 @@ fn compare(q: &Queue) {
 /// The places and bytes of the sources dispatch `group` reads, a slot each: the group's sources (a source there is
 /// none of is the group's first again, with no bytes, which no row names), or `staged`'s buffer in slot 0 (and in the
 /// others, with no bytes).
-fn slots(s: &Scatter<'_>, group: u32, staged: Option<(u64, u32)>) -> [(u64, u32); scatter::SOURCES] {
+fn slots(
+    s: &Scatter<'_>,
+    group: u32,
+    staged: Option<(u64, u32)>,
+) -> [(u64, u32); scatter::SOURCES] {
     if let Some((place, bytes)) = staged {
         return std::array::from_fn(|i| (place, if i == 0 { bytes } else { 0 }));
     }
     let base = group as usize * scatter::SOURCES;
     std::array::from_fn(|i| match s.sources.get(base + i).or(s.sources.get(base)) {
         // SAFETY: a plain query on a live buffer.
-        Some(&(source, bytes)) => (unsafe { source.GetGPUVirtualAddress() }, if s.sources.get(base + i).is_some() { bytes } else { 0 }),
+        Some(&(source, bytes)) => (
+            unsafe { source.GetGPUVirtualAddress() },
+            if s.sources.get(base + i).is_some() {
+                bytes
+            } else {
+                0
+            },
+        ),
         None => (0, 0),
     })
 }
 
 /// One dispatch of rows `[first, first + count)` (`rows`) of the table at `table` on the card, reading the sources at
 /// `sources` ([`slots`]), into open compute list `list`; `bind`: the pass is set on the list first.
-fn dispatch(list: &ID3D12GraphicsCommandList, s: &Scatter<'_>, table: u64, rows: (u32, u32), sources: [(u64, u32); scatter::SOURCES], bind: bool) {
+fn dispatch(
+    list: &ID3D12GraphicsCommandList,
+    s: &Scatter<'_>,
+    table: u64,
+    rows: (u32, u32),
+    sources: [(u64, u32); scatter::SOURCES],
+    bind: bool,
+) {
     let (first, count) = rows;
     let mut constants = [first, count, s.card_bytes, 0, 0, 0, 0, 0];
     for (i, &(_, bytes)) in sources.iter().enumerate() {
@@ -1389,7 +1610,10 @@ struct Throttle {
 
 impl Throttle {
     const fn new() -> Self {
-        Throttle { last: AtomicU64::new(0), frames: Mutex::new(0.0) }
+        Throttle {
+            last: AtomicU64::new(0),
+            frames: Mutex::new(0.0),
+        }
     }
 
     /// At `now` (milliseconds, more than 0), with `frames` since the last call: the frames since the last line where
@@ -1477,10 +1701,15 @@ fn signal_on(q: &Queue, queue: &ID3D12CommandQueue) {
     match unsafe { queue.Signal(&q.fence, value) } {
         Ok(()) => {
             q.sent.store(value, Ordering::Release);
-            q.pending.lock().unwrap_or_else(|e| e.into_inner()).push_back((value, Instant::now()));
+            q.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back((value, Instant::now()));
             count(SIGNALS, 1);
         }
-        Err(e) => crate::host::fail(format_args!("the copy queue's fence could not be signalled ({e})")),
+        Err(e) => crate::host::fail(format_args!(
+            "the copy queue's fence could not be signalled ({e})"
+        )),
     }
 }
 
@@ -1561,9 +1790,12 @@ pub(crate) fn line(frames: f64) {
     static THROTTLE: Throttle = Throttle::new();
     static START: OnceLock<Instant> = OnceLock::new();
     let now = START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1;
-    let Some(frames) = THROTTLE.due(now, frames) else { return };
+    let Some(frames) = THROTTLE.due(now, frames) else {
+        return;
+    };
     let c: [u64; 13] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
-    let k: [u64; 2 * COPY_CLASSES] = std::array::from_fn(|i| CLASS_COUNTS[i].swap(0, Ordering::Relaxed));
+    let k: [u64; 2 * COPY_CLASSES] =
+        std::array::from_fn(|i| CLASS_COUNTS[i].swap(0, Ordering::Relaxed));
     let rows: [u64; 19] = std::array::from_fn(|i| SCATTER[i].swap(0, Ordering::Relaxed));
     #[cfg(feature = "diagnostics")]
     let taken = crate::heapfeed::taken_since();
@@ -1651,7 +1883,12 @@ fn tiles(device: &ID3D12Device) -> Option<&'static Tiles> {
             // SAFETY: plain creation.
             let fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
             let none = || AtomicU64::new(0);
-            Some(Tiles { fence, sent: none(), wanted: none(), waited: [none(), none()] })
+            Some(Tiles {
+                fence,
+                sent: none(),
+                wanted: none(),
+                waited: [none(), none()],
+            })
         })
         .as_ref()
 }
@@ -1675,8 +1912,11 @@ pub(crate) fn tiles_sent(device: &ID3D12Device, host_queue: &ID3D12CommandQueue)
 /// lock, as the sends are.
 pub(crate) fn behind_tiles(device: &ID3D12Device) {
     // As the base: none before the copy queue is made (the send that makes it waits for no mapping).
-    let (Some(t), Some(Some(_))) = (tiles(device), QUEUE.get()) else { return };
-    t.wanted.fetch_max(t.sent.load(Ordering::Relaxed), Ordering::Relaxed);
+    let (Some(t), Some(Some(_))) = (tiles(device), QUEUE.get()) else {
+        return;
+    };
+    t.wanted
+        .fetch_max(t.sent.load(Ordering::Relaxed), Ordering::Relaxed);
 }
 
 /// Before a send to `queue`, of `kind`: a wait there for the tile mappings a send asked for ([`behind_tiles`]),
@@ -1695,7 +1935,9 @@ fn tiles_before(queue: &ID3D12CommandQueue, kind: Kind) {
     }
     // SAFETY: our queue and a fence of ours, at a value whose signal is on the host's queue.
     if let Err(e) = unsafe { queue.Wait(&t.fence, value) } {
-        crate::host::fail(format_args!("the {kind:?} queue could not be told to wait for the tile mappings ({e})"));
+        crate::host::fail(format_args!(
+            "the {kind:?} queue could not be told to wait for the tile mappings ({e})"
+        ));
     }
     crate::pieces::copies_waited();
 }
@@ -1870,7 +2112,15 @@ pub(crate) mod tests {
         let upload = warp_buffer(&device, D3D12_HEAP_TYPE_UPLOAD, 4096, D3D12_RESOURCE_STATE_GENERIC_READ);
         let cards: Vec<ID3D12Resource> =
             (0..4).map(|_| warp_buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 4096, D3D12_RESOURCE_STATE_COMMON)).collect();
-        let copy = |class, to: usize, offset, at, len| CopyRef { class, to: &cards[to], from: &upload, arena: false, offset, at, len };
+        let copy = |class, to: usize, offset, at, len| CopyRef {
+            class,
+            to: &cards[to],
+            from: &upload,
+            arena: false,
+            offset,
+            at,
+            len,
+        };
         let copies = [
             copy(CopyClass::Pieces, 0, 0, 0, 256),
             copy(CopyClass::Object, 1, 256, 0, 512),
@@ -1908,8 +2158,24 @@ pub(crate) mod tests {
         let upload = warp_buffer(&device, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ);
         let card = warp_buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
         let copies = [
-            CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: false, offset: 0, at: 0, len: 64 },
-            CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: false, offset: 128, at: 32, len: 64 },
+            CopyRef {
+                class: CopyClass::Heap,
+                to: &card,
+                from: &upload,
+                arena: false,
+                offset: 0,
+                at: 0,
+                len: 64,
+            },
+            CopyRef {
+                class: CopyClass::Heap,
+                to: &card,
+                from: &upload,
+                arena: false,
+                offset: 128,
+                at: 32,
+                len: 64,
+            },
         ];
         assert_eq!(runs(&copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)).collect::<Vec<_>>()).len(), 2);
         // Whether a list of the copy queue's type takes a global barrier here.
@@ -1938,9 +2204,33 @@ pub(crate) mod tests {
         let upload = warp_buffer(&device, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ);
         let card = warp_buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
         let copies = [
-            CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: false, offset: 0, at: 0, len: 64 },
-            CopyRef { class: CopyClass::Taken, to: &card, from: &upload, arena: false, offset: 64, at: 64, len: 64 },
-            CopyRef { class: CopyClass::Taken, to: &card, from: &upload, arena: false, offset: 128, at: 128, len: 64 },
+            CopyRef {
+                class: CopyClass::Heap,
+                to: &card,
+                from: &upload,
+                arena: false,
+                offset: 0,
+                at: 0,
+                len: 64,
+            },
+            CopyRef {
+                class: CopyClass::Taken,
+                to: &card,
+                from: &upload,
+                arena: false,
+                offset: 64,
+                at: 64,
+                len: 64,
+            },
+            CopyRef {
+                class: CopyClass::Taken,
+                to: &card,
+                from: &upload,
+                arena: false,
+                offset: 128,
+                at: 128,
+                len: 64,
+            },
         ];
         let copied = COUNTS[COPIES].load(Ordering::Relaxed);
         let classes: [u64; 2 * COPY_CLASSES] = std::array::from_fn(|i| CLASS_COUNTS[i].load(Ordering::Relaxed));
@@ -1971,8 +2261,24 @@ pub(crate) mod tests {
         let card = warp_buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
         let pair = |offset, at| {
             [
-                CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: false, offset: 0, at: 100, len: 20 },
-                CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: false, offset, at, len: 12 },
+                CopyRef {
+                    class: CopyClass::Heap,
+                    to: &card,
+                    from: &upload,
+                    arena: false,
+                    offset: 0,
+                    at: 100,
+                    len: 20,
+                },
+                CopyRef {
+                    class: CopyClass::Heap,
+                    to: &card,
+                    from: &upload,
+                    arena: false,
+                    offset,
+                    at,
+                    len: 12,
+                },
             ]
         };
         assert_eq!(joined(&pair(20, 120), &mut [0, 1]), [(0, 32)], "touching on both sides");
@@ -1990,7 +2296,15 @@ pub(crate) mod tests {
         let Some(device) = crate::inplace::tests::warp() else { return };
         let upload = warp_buffer(&device, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ);
         let card = warp_buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
-        let copy = CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: false, offset: 0, at: 0, len: 256 };
+        let copy = CopyRef {
+            class: CopyClass::Heap,
+            to: &card,
+            from: &upload,
+            arena: false,
+            offset: 0,
+            at: 0,
+            len: 256,
+        };
         assert!(send(&device, u64::MAX, &[copy]));
         let value = signal(&device);
         assert_ne!(value, 0);
@@ -2479,7 +2793,9 @@ pub(crate) mod tests {
     fn held_back_on(device: &ID3D12Device, kind: Kind) -> (ID3D12Fence, u64, [ID3D12Resource; 2]) {
         use crate::host::CopyClass;
         let Some(q) = queue(device) else { panic!("the copy queue was made") };
-        let Some(target) = q.of(kind) else { panic!("the queue of {kind:?} was made") };
+        let Some(target) = q.of(kind) else {
+            panic!("the queue of {kind:?} was made")
+        };
         // SAFETY: plain creation.
         let gate: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
         // SAFETY: the queue and a fence of the same device.
@@ -2489,14 +2805,30 @@ pub(crate) mod tests {
         let card = if rows {
             warp_uav_buffer(device, 256)
         } else {
-            warp_buffer(device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON)
+            warp_buffer(
+                device,
+                D3D12_HEAP_TYPE_DEFAULT,
+                256,
+                D3D12_RESOURCE_STATE_COMMON,
+            )
         };
-        let copy = CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: rows, offset: 0, at: 0, len: 256 };
+        let copy = CopyRef {
+            class: CopyClass::Heap,
+            to: &card,
+            from: &upload,
+            arena: rows,
+            offset: 0,
+            at: 0,
+            len: 256,
+        };
         assert!(send_on(device, u64::MAX, &[copy], kind));
         let value = signal(device);
         assert_ne!(value, 0);
         // SAFETY: a plain query.
-        assert!(unsafe { q.fence.GetCompletedValue() } < value, "the queue is held back");
+        assert!(
+            unsafe { q.fence.GetCompletedValue() } < value,
+            "the queue is held back"
+        );
         (gate, value, [upload, card])
     }
 
@@ -2516,7 +2848,15 @@ pub(crate) mod tests {
         };
         let upload = warp_buffer(&warp, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ);
         let target = warp_buffer(&warp, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
-        let copy = CopyRef { class: CopyClass::Heap, to: &target, from: &upload, arena: false, offset: 0, at: 0, len: 256 };
+        let copy = CopyRef {
+            class: CopyClass::Heap,
+            to: &target,
+            from: &upload,
+            arena: false,
+            offset: 0,
+            at: 0,
+            len: 256,
+        };
         assert!(send(&warp, u64::MAX, &[copy]));
         assert_eq!(signal(&card), 0, "a host of another device waits for nothing");
         assert_ne!(signal(&warp), 0, "the copies are signalled for a host of the queue's own device");
@@ -2617,7 +2957,15 @@ pub(crate) mod tests {
         };
         let upload = warp_buffer(&warp, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ);
         let target = warp_buffer(&warp, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
-        let copy = CopyRef { class: CopyClass::Heap, to: &target, from: &upload, arena: false, offset: 0, at: 0, len: 256 };
+        let copy = CopyRef {
+            class: CopyClass::Heap,
+            to: &target,
+            from: &upload,
+            arena: false,
+            offset: 0,
+            at: 0,
+            len: 256,
+        };
         assert!(send(&warp, u64::MAX, &[copy]));
         let card_queue = direct_queue(&card);
         let first = logged(|| {
@@ -2669,7 +3017,15 @@ pub(crate) mod tests {
             return;
         };
         let (gate, first, buffers) = held_back_copies(&warp);
-        let copy = CopyRef { class: CopyClass::Heap, to: &buffers[1], from: &buffers[0], arena: false, offset: 0, at: 0, len: 256 };
+        let copy = CopyRef {
+            class: CopyClass::Heap,
+            to: &buffers[1],
+            from: &buffers[0],
+            arena: false,
+            offset: 0,
+            at: 0,
+            len: 256,
+        };
         assert!(send(&warp, u64::MAX, &[copy]));
         let second = signal(&warp);
         assert!(second > first, "a later value: {first}, then {second}");
@@ -2689,7 +3045,10 @@ pub(crate) mod tests {
         unsafe {
             device
                 .CreateCommittedResource(
-                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_DEFAULT,
+                        ..Default::default()
+                    },
                     D3D12_HEAP_FLAG_NONE,
                     &D3D12_RESOURCE_DESC {
                         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -2697,7 +3056,10 @@ pub(crate) mod tests {
                         Height: 1,
                         DepthOrArraySize: 1,
                         MipLevels: 1,
-                        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
                         Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                         Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                         ..Default::default()
@@ -2714,11 +3076,18 @@ pub(crate) mod tests {
     /// An upload buffer on the software adapter holding `bytes` (whose length is a multiple of 4, as an arena's).
     pub(crate) fn upload_of(device: &ID3D12Device, bytes: &[u8]) -> ID3D12Resource {
         assert!(bytes.len().is_multiple_of(4), "whole words, as an arena");
-        let upload = warp_buffer(device, D3D12_HEAP_TYPE_UPLOAD, bytes.len() as u64, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let upload = warp_buffer(
+            device,
+            D3D12_HEAP_TYPE_UPLOAD,
+            bytes.len() as u64,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        );
         let mut data = std::ptr::null_mut();
         // SAFETY: an upload buffer of `bytes.len()` bytes, mapped and written once.
         unsafe {
-            upload.Map(0, None, Some(&mut data)).expect("an upload buffer maps");
+            upload
+                .Map(0, None, Some(&mut data))
+                .expect("an upload buffer maps");
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), data.cast::<u8>(), bytes.len());
         }
         upload
@@ -2786,19 +3155,44 @@ pub(crate) mod tests {
     fn a_later_row_wins_over_an_earlier_one_it_overlaps() {
         use crate::host::CopyClass;
         let _turn = crate::indirect::tests::warp_turn();
-        let Some(device) = crate::inplace::tests::warp() else { return };
+        let Some(device) = crate::inplace::tests::warp() else {
+            return;
+        };
         let bytes: Vec<u8> = (0..256).map(|i| (i % 251 + 1) as u8).collect();
         let upload = upload_of(&device, &bytes);
         let card = warp_uav_buffer(&device, 256);
-        let heap = |offset, at, len| CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: true, offset, at, len };
+        let heap = |offset, at, len| CopyRef {
+            class: CopyClass::Heap,
+            to: &card,
+            from: &upload,
+            arena: true,
+            offset,
+            at,
+            len,
+        };
         // The second meets the first and begins a run; the third meets the first only, and joins the second's run.
         let copies = [heap(0, 101, 30), heap(150, 110, 7), heap(201, 129, 11)];
         let (before, classes_before) = (scattered(), classes());
         assert!(send_on(&device, u64::MAX, &copies, Kind::Compute));
         let d = scattered_since(before);
-        assert_eq!((d.sends, d.copies, d.rows, d.bytes, d.dispatches, d.barriers, d.refused), (1, 3, 3, 48, 2, 1, 0));
+        assert_eq!(
+            (
+                d.sends,
+                d.copies,
+                d.rows,
+                d.bytes,
+                d.dispatches,
+                d.barriers,
+                d.refused
+            ),
+            (1, 3, 3, 48, 2, 1, 0)
+        );
         assert_eq!(d.table, 3 * 16, "16 bytes a row");
-        assert_eq!(classes()[0] - classes_before[0], 0, "no copy of the fed heap recorded");
+        assert_eq!(
+            classes()[0] - classes_before[0],
+            0,
+            "no copy of the fed heap recorded"
+        );
         run_all();
         let back = read_back(&device, &card, 256);
         let mut expected = vec![0u8; 256];
@@ -2816,21 +3210,49 @@ pub(crate) mod tests {
     fn rows_that_share_a_word_all_land_and_its_other_bytes_stay() {
         use crate::host::CopyClass;
         let _turn = crate::indirect::tests::warp_turn();
-        let Some(device) = crate::inplace::tests::warp() else { return };
+        let Some(device) = crate::inplace::tests::warp() else {
+            return;
+        };
         let bytes: Vec<u8> = (0..128).map(|i| (i + 1) as u8).collect();
         let upload = upload_of(&device, &bytes);
         let fill = upload_of(&device, &[0xEE; 64]);
         let card = warp_uav_buffer(&device, 64);
-        let filled = CopyRef { class: CopyClass::Heap, to: &card, from: &fill, arena: false, offset: 0, at: 0, len: 64 };
+        let filled = CopyRef {
+            class: CopyClass::Heap,
+            to: &card,
+            from: &fill,
+            arena: false,
+            offset: 0,
+            at: 0,
+            len: 64,
+        };
         assert!(send_on(&device, u64::MAX, &[filled], Kind::Copy));
         run_all();
-        let heap = |offset, at, len| CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: true, offset, at, len };
-        let copies =
-            [heap(1, 9, 1), heap(2, 10, 1), heap(3, 11, 1), heap(4, 8, 1), heap(20, 13, 2), heap(41, 15, 3), heap(60, 21, 1)];
+        let heap = |offset, at, len| CopyRef {
+            class: CopyClass::Heap,
+            to: &card,
+            from: &upload,
+            arena: true,
+            offset,
+            at,
+            len,
+        };
+        let copies = [
+            heap(1, 9, 1),
+            heap(2, 10, 1),
+            heap(3, 11, 1),
+            heap(4, 8, 1),
+            heap(20, 13, 2),
+            heap(41, 15, 3),
+            heap(60, 21, 1),
+        ];
         let before = scattered();
         assert!(send_on(&device, u64::MAX, &copies, Kind::Compute));
         let d = scattered_since(before);
-        assert_eq!((d.sends, d.rows, d.dispatches, d.barriers, d.masked), (1, 7, 1, 0, 8));
+        assert_eq!(
+            (d.sends, d.rows, d.dispatches, d.barriers, d.masked),
+            (1, 7, 1, 0, 8)
+        );
         run_all();
         let back = read_back(&device, &card, 64);
         let mut expected = vec![0xEEu8; 64];
@@ -2848,19 +3270,44 @@ pub(crate) mod tests {
     fn a_send_the_rows_cannot_take_goes_as_copies_counted_by_why() {
         use crate::host::CopyClass;
         let _turn = crate::indirect::tests::warp_turn();
-        let Some(device) = crate::inplace::tests::warp() else { return };
+        let Some(device) = crate::inplace::tests::warp() else {
+            return;
+        };
         let bytes: Vec<u8> = (0..256).map(|i| (i % 251 + 1) as u8).collect();
         let upload = upload_of(&device, &bytes);
         let rows_card = warp_uav_buffer(&device, 256);
-        let plain_card = warp_buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
-        for (card, arena_of_first, own, other) in [(&rows_card, false, 1, 0), (&plain_card, true, 0, 1)] {
-            let heap = |arena, offset, at, len| CopyRef { class: CopyClass::Heap, to: card, from: &upload, arena, offset, at, len };
+        let plain_card = warp_buffer(
+            &device,
+            D3D12_HEAP_TYPE_DEFAULT,
+            256,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        for (card, arena_of_first, own, other) in
+            [(&rows_card, false, 1, 0), (&plain_card, true, 0, 1)]
+        {
+            let heap = |arena, offset, at, len| CopyRef {
+                class: CopyClass::Heap,
+                to: card,
+                from: &upload,
+                arena,
+                offset,
+                at,
+                len,
+            };
             let copies = [heap(arena_of_first, 3, 5, 40), heap(true, 100, 61, 7)];
             let (before, classes_before) = (scattered(), classes());
             assert!(send_on(&device, u64::MAX, &copies, Kind::Compute));
             let d = scattered_since(before);
-            assert_eq!((d.kept_own, d.kept_other, d.sends, d.rows), (own, other, 0, 0), "kept as copies");
-            assert_eq!(classes()[0] - classes_before[0], 2, "two copies of the fed heap recorded");
+            assert_eq!(
+                (d.kept_own, d.kept_other, d.sends, d.rows),
+                (own, other, 0, 0),
+                "kept as copies"
+            );
+            assert_eq!(
+                classes()[0] - classes_before[0],
+                2,
+                "two copies of the fed heap recorded"
+            );
             run_all();
             let back = read_back(&device, card, 256);
             let mut expected = vec![0u8; 256];
@@ -2876,27 +3323,43 @@ pub(crate) mod tests {
     /// after does not run before the compute queue has run them (the fence is signalled on the queue the send went to).
     #[test]
     fn a_queue_put_behind_the_compute_queues_value_waits_for_its_rows() {
-        if !in_a_child("copy_queue::tests::a_queue_put_behind_the_compute_queues_value_waits_for_its_rows") {
+        if !in_a_child(
+            "copy_queue::tests::a_queue_put_behind_the_compute_queues_value_waits_for_its_rows",
+        ) {
             return;
         }
-        let Some(warp) = crate::inplace::tests::warp() else { return };
+        let Some(warp) = crate::inplace::tests::warp() else {
+            return;
+        };
         let (gate, value, _buffers) = held_back_on(&warp, Kind::Compute);
-        assert_eq!(scattered_since([0; 19]).changes, 0, "the first send is no change of queue: none went before it");
+        assert_eq!(
+            scattered_since([0; 19]).changes,
+            0,
+            "the first send is no change of queue: none went before it"
+        );
         let direct = direct_queue(&warp);
         behind(&direct, value);
         // SAFETY: plain creation.
-        let probe: ID3D12Fence = unsafe { warp.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
+        let probe: ID3D12Fence =
+            unsafe { warp.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
         // SAFETY: the queue and a fence of the same device.
         unsafe { direct.Signal(&probe, 1) }.expect("signalled");
         std::thread::sleep(std::time::Duration::from_millis(200));
         // SAFETY: a plain query.
-        assert_eq!(unsafe { probe.GetCompletedValue() }, 0, "the queue waits for the rows");
+        assert_eq!(
+            unsafe { probe.GetCompletedValue() },
+            0,
+            "the queue waits for the rows"
+        );
         // SAFETY: the test's own fence.
         unsafe { gate.Signal(1) }.expect("the gate opens");
         let began = Instant::now();
         // SAFETY: a plain query.
         while unsafe { probe.GetCompletedValue() } < 1 {
-            assert!(began.elapsed().as_secs() < 30, "the queue runs once the rows have");
+            assert!(
+                began.elapsed().as_secs() < 30,
+                "the queue runs once the rows have"
+            );
             std::thread::yield_now();
         }
         run_all();
@@ -2907,13 +3370,17 @@ pub(crate) mod tests {
         for kind in [Kind::Copy, Kind::Compute] {
             let Some(queue) = q.of(kind) else { continue };
             // SAFETY: plain creation.
-            let probe: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
+            let probe: ID3D12Fence =
+                unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
             // SAFETY: the queue and a fence of the same device.
             unsafe { queue.Signal(&probe, 1) }.expect("signalled");
             let began = Instant::now();
             // SAFETY: a plain query.
             while unsafe { probe.GetCompletedValue() } < 1 {
-                assert!(began.elapsed().as_secs() < 30, "the {kind:?} queue ran what it was sent");
+                assert!(
+                    began.elapsed().as_secs() < 30,
+                    "the {kind:?} queue ran what it was sent"
+                );
                 std::thread::yield_now();
             }
         }
@@ -2925,20 +3392,41 @@ pub(crate) mod tests {
     #[test]
     fn a_send_to_the_other_queue_runs_after_the_sends_before_it() {
         use crate::host::CopyClass;
-        if !in_a_child("copy_queue::tests::a_send_to_the_other_queue_runs_after_the_sends_before_it") {
+        if !in_a_child(
+            "copy_queue::tests::a_send_to_the_other_queue_runs_after_the_sends_before_it",
+        ) {
             return;
         }
-        let Some(warp) = crate::inplace::tests::warp() else { return };
-        let Some(q) = queue(&warp) else { panic!("the copy queue was made") };
-        let card = warp_uav_buffer(&warp, 256);
-        let (early, late) = (upload_of(&warp, &[0x11; 256]), upload_of(&warp, &[0x22; 256]));
-        let heap = |from, kind| {
-            CopyRef { class: CopyClass::Heap, to: &card, from, arena: kind == Kind::Compute, offset: 0, at: 0, len: 256 }
+        let Some(warp) = crate::inplace::tests::warp() else {
+            return;
         };
-        for (first, then, signalled) in [(Kind::Copy, Kind::Compute, false), (Kind::Compute, Kind::Copy, true)] {
-            let Some(held) = q.of(first) else { panic!("the queue of {first:?} was made") };
+        let Some(q) = queue(&warp) else {
+            panic!("the copy queue was made")
+        };
+        let card = warp_uav_buffer(&warp, 256);
+        let (early, late) = (
+            upload_of(&warp, &[0x11; 256]),
+            upload_of(&warp, &[0x22; 256]),
+        );
+        let heap = |from, kind| CopyRef {
+            class: CopyClass::Heap,
+            to: &card,
+            from,
+            arena: kind == Kind::Compute,
+            offset: 0,
+            at: 0,
+            len: 256,
+        };
+        for (first, then, signalled) in [
+            (Kind::Copy, Kind::Compute, false),
+            (Kind::Compute, Kind::Copy, true),
+        ] {
+            let Some(held) = q.of(first) else {
+                panic!("the queue of {first:?} was made")
+            };
             // SAFETY: plain creation.
-            let gate: ID3D12Fence = unsafe { warp.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
+            let gate: ID3D12Fence =
+                unsafe { warp.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
             // SAFETY: the queue and a fence of the same device.
             unsafe { held.Wait(&gate, 1) }.expect("the queue waits for the gate");
             assert!(send_on(&warp, u64::MAX, &[heap(&early, first)], first));
@@ -2952,9 +3440,16 @@ pub(crate) mod tests {
             unsafe { gate.Signal(1) }.expect("the gate opens");
             idle(&warp, q);
             let back = read_back(&warp, &card, 256);
-            assert!(back.iter().all(|&b| b == 0x22), "{first:?} then {then:?}: the later bytes win");
+            assert!(
+                back.iter().all(|&b| b == 0x22),
+                "{first:?} then {then:?}: the later bytes win"
+            );
         }
-        assert_eq!(scattered_since([0; 19]).changes, 2, "copy then compute, compute then copy: one change each");
+        assert_eq!(
+            scattered_since([0; 19]).changes,
+            2,
+            "copy then compute, compute then copy: one change each"
+        );
     }
 
     /// A send to the compute queue waits for the tile mappings sent before it, as one to the copy queue does
@@ -2963,25 +3458,42 @@ pub(crate) mod tests {
     #[test]
     fn a_send_to_the_compute_queue_waits_for_the_tile_mappings() {
         use crate::host::CopyClass;
-        if !in_a_child("copy_queue::tests::a_send_to_the_compute_queue_waits_for_the_tile_mappings") {
+        if !in_a_child("copy_queue::tests::a_send_to_the_compute_queue_waits_for_the_tile_mappings")
+        {
             return;
         }
-        let Some(warp) = crate::inplace::tests::warp() else { return };
-        let Some(q) = queue(&warp) else { panic!("the copy queue was made") };
+        let Some(warp) = crate::inplace::tests::warp() else {
+            return;
+        };
+        let Some(q) = queue(&warp) else {
+            panic!("the copy queue was made")
+        };
         let host = direct_queue(&warp);
         // SAFETY: plain creation.
-        let gate: ID3D12Fence = unsafe { warp.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
+        let gate: ID3D12Fence =
+            unsafe { warp.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
         // SAFETY: the queue and a fence of the same device.
         unsafe { host.Wait(&gate, 1) }.expect("the host queue waits for the gate");
         tiles_sent(&warp, &host);
         behind_tiles(&warp);
         let (upload, card) = (upload_of(&warp, &[7; 256]), warp_uav_buffer(&warp, 256));
-        let copy = CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: true, offset: 0, at: 0, len: 256 };
+        let copy = CopyRef {
+            class: CopyClass::Heap,
+            to: &card,
+            from: &upload,
+            arena: true,
+            offset: 0,
+            at: 0,
+            len: 256,
+        };
         assert!(send_on(&warp, u64::MAX, &[copy], Kind::Compute));
         let value = signal(&warp);
         std::thread::sleep(std::time::Duration::from_millis(200));
         // SAFETY: a plain query.
-        assert!(unsafe { q.fence.GetCompletedValue() } < value, "the rows wait for the mappings");
+        assert!(
+            unsafe { q.fence.GetCompletedValue() } < value,
+            "the rows wait for the mappings"
+        );
         // SAFETY: the test's own fence.
         unsafe { gate.Signal(1) }.expect("the gate opens");
         run_all();
@@ -2994,22 +3506,37 @@ pub(crate) mod tests {
     #[test]
     fn the_check_compares_the_rows_bytes_once_the_fence_has_passed() {
         use crate::host::CopyClass;
-        const NAME: &str = "copy_queue::tests::the_check_compares_the_rows_bytes_once_the_fence_has_passed";
+        const NAME: &str =
+            "copy_queue::tests::the_check_compares_the_rows_bytes_once_the_fence_has_passed";
         if !crate::shadow::alone::is_child(NAME) {
             return crate::shadow::alone::run(NAME, &[("LEONIDA_HEAP_SCATTER", "check")]);
         }
-        let Some(device) = crate::inplace::tests::warp() else { return };
+        let Some(device) = crate::inplace::tests::warp() else {
+            return;
+        };
         let bytes: Vec<u8> = (0..256).map(|i| (i % 251 + 1) as u8).collect();
         let upload = upload_of(&device, &bytes);
         let card = warp_uav_buffer(&device, 256);
-        let heap = |offset, at, len| CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: true, offset, at, len };
+        let heap = |offset, at, len| CopyRef {
+            class: CopyClass::Heap,
+            to: &card,
+            from: &upload,
+            arena: true,
+            offset,
+            at,
+            len,
+        };
         let copies = [heap(0, 101, 30), heap(150, 110, 7), heap(201, 129, 11)];
         let before = scattered();
         assert!(send_on(&device, u64::MAX, &copies, Kind::Compute));
         run_all();
         signal(&device);
         let d = scattered_since(before);
-        assert_eq!((d.checked, d.differing, d.beside), (48, 0, 0), "96..144 compared, none differing or changed");
+        assert_eq!(
+            (d.checked, d.differing, d.beside),
+            (48, 0, 0),
+            "96..144 compared, none differing or changed"
+        );
     }
 
     /// The scatter's part of the frame line says, per frame, the sends of rows and those kept as copies by why, the
@@ -3053,18 +3580,40 @@ pub(crate) mod tests {
     /// check on: the check's counts once the fence has passed it.
     fn check_of_a_wrong_row(wrong: impl FnOnce(&mut Row)) -> Scattered {
         use crate::host::CopyClass;
-        let Some(device) = crate::inplace::tests::warp() else { panic!("the software adapter") };
-        let Some(q) = queue(&device) else { panic!("the copy queue was made") };
+        let Some(device) = crate::inplace::tests::warp() else {
+            panic!("the software adapter")
+        };
+        let Some(q) = queue(&device) else {
+            panic!("the copy queue was made")
+        };
         let bytes: Vec<u8> = (0..256).map(|i| (i % 251 + 1) as u8).collect();
         let upload = upload_of(&device, &bytes);
         let card = warp_uav_buffer(&device, 256);
-        let copies = [CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: true, offset: 0, at: 101, len: 30 }];
+        let copies = [CopyRef {
+            class: CopyClass::Heap,
+            to: &card,
+            from: &upload,
+            arena: true,
+            offset: 0,
+            at: 101,
+            len: 30,
+        }];
         let all = runs(&[(card.as_raw() as usize, 101, 30)]);
         let (kind, steps, scatter) = choose(q, &copies, all, Way::Rows);
-        let Some(mut scatter) = scatter else { panic!("rows") };
+        let Some(mut scatter) = scatter else {
+            panic!("rows")
+        };
         wrong(&mut scatter.rows[0]);
         let before = scattered();
-        assert!(send_chosen(&device, q, u64::MAX, &copies, kind, steps, Some(&scatter)));
+        assert!(send_chosen(
+            &device,
+            q,
+            u64::MAX,
+            &copies,
+            kind,
+            steps,
+            Some(&scatter)
+        ));
         run_all();
         signal(&device);
         scattered_since(before)
@@ -3080,7 +3629,11 @@ pub(crate) mod tests {
             return crate::shadow::alone::run(NAME, &[("LEONIDA_HEAP_SCATTER", "check")]);
         }
         let d = check_of_a_wrong_row(|row| row.src += 1);
-        assert_eq!((d.checked, d.differing, d.beside), (40, 30, 0), "96..136 read back");
+        assert_eq!(
+            (d.checked, d.differing, d.beside),
+            (40, 30, 0),
+            "96..136 read back"
+        );
     }
 
     /// `LEONIDA_HEAP_SCATTER=check` sees a row that writes the wrong place: a row one byte before its copy's place writes
@@ -3093,7 +3646,11 @@ pub(crate) mod tests {
             return crate::shadow::alone::run(NAME, &[("LEONIDA_HEAP_SCATTER", "check")]);
         }
         let d = check_of_a_wrong_row(|row| row.dst -= 1);
-        assert_eq!((d.checked, d.differing, d.beside), (40, 30, 1), "byte 100 changed beside, 101..131 wrong");
+        assert_eq!(
+            (d.checked, d.differing, d.beside),
+            (40, 30, 1),
+            "byte 100 changed beside, 101..131 wrong"
+        );
     }
 
     /// As the base: the tile mappings a send asks for before the copy queue is made are not waited for by the send that
@@ -3102,28 +3659,51 @@ pub(crate) mod tests {
     #[test]
     fn as_the_base_the_send_that_makes_the_copy_queue_waits_for_no_tile_mapping() {
         use crate::host::CopyClass;
-        if !in_a_child("copy_queue::tests::as_the_base_the_send_that_makes_the_copy_queue_waits_for_no_tile_mapping") {
+        if !in_a_child(
+            "copy_queue::tests::as_the_base_the_send_that_makes_the_copy_queue_waits_for_no_tile_mapping",
+        ) {
             return;
         }
-        let Some(warp) = crate::inplace::tests::warp() else { return };
+        let Some(warp) = crate::inplace::tests::warp() else {
+            return;
+        };
         assert!(QUEUE.get().is_none(), "no copy queue in this process yet");
         let host = direct_queue(&warp);
         // SAFETY: plain creation.
-        let gate: ID3D12Fence = unsafe { warp.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
+        let gate: ID3D12Fence =
+            unsafe { warp.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
         // SAFETY: the queue and a fence of the same device.
         unsafe { host.Wait(&gate, 1) }.expect("the host queue waits for the gate");
         tiles_sent(&warp, &host);
         behind_tiles(&warp);
         let upload = upload_of(&warp, &[7; 256]);
-        let card = warp_buffer(&warp, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
-        let copy = CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: false, offset: 0, at: 0, len: 256 };
+        let card = warp_buffer(
+            &warp,
+            D3D12_HEAP_TYPE_DEFAULT,
+            256,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        let copy = CopyRef {
+            class: CopyClass::Heap,
+            to: &card,
+            from: &upload,
+            arena: false,
+            offset: 0,
+            at: 0,
+            len: 256,
+        };
         assert!(send(&warp, u64::MAX, &[copy]));
         let value = signal(&warp);
-        let Some(Some(q)) = QUEUE.get() else { panic!("the copy queue was made") };
+        let Some(Some(q)) = QUEUE.get() else {
+            panic!("the copy queue was made")
+        };
         let began = Instant::now();
         // SAFETY: a plain query.
         while unsafe { q.fence.GetCompletedValue() } < value {
-            assert!(began.elapsed().as_secs() < 10, "the send ran without waiting for the mappings, as the base's");
+            assert!(
+                began.elapsed().as_secs() < 10,
+                "the send ran without waiting for the mappings, as the base's"
+            );
             std::thread::yield_now();
         }
         // SAFETY: the test's own fence.
@@ -3139,23 +3719,44 @@ pub(crate) mod tests {
         if !in_a_child("copy_queue::tests::a_send_to_the_copy_queue_waits_for_the_tile_mappings") {
             return;
         }
-        let Some(warp) = crate::inplace::tests::warp() else { return };
-        let Some(q) = queue(&warp) else { panic!("the copy queue was made") };
+        let Some(warp) = crate::inplace::tests::warp() else {
+            return;
+        };
+        let Some(q) = queue(&warp) else {
+            panic!("the copy queue was made")
+        };
         let host = direct_queue(&warp);
         // SAFETY: plain creation.
-        let gate: ID3D12Fence = unsafe { warp.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
+        let gate: ID3D12Fence =
+            unsafe { warp.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
         // SAFETY: the queue and a fence of the same device.
         unsafe { host.Wait(&gate, 1) }.expect("the host queue waits for the gate");
         tiles_sent(&warp, &host);
         behind_tiles(&warp);
         let upload = upload_of(&warp, &[7; 256]);
-        let card = warp_buffer(&warp, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
-        let copy = CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: false, offset: 0, at: 0, len: 256 };
+        let card = warp_buffer(
+            &warp,
+            D3D12_HEAP_TYPE_DEFAULT,
+            256,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        let copy = CopyRef {
+            class: CopyClass::Heap,
+            to: &card,
+            from: &upload,
+            arena: false,
+            offset: 0,
+            at: 0,
+            len: 256,
+        };
         assert!(send_on(&warp, u64::MAX, &[copy], Kind::Copy));
         let value = signal(&warp);
         std::thread::sleep(std::time::Duration::from_millis(200));
         // SAFETY: a plain query.
-        assert!(unsafe { q.fence.GetCompletedValue() } < value, "the copies wait for the mappings");
+        assert!(
+            unsafe { q.fence.GetCompletedValue() } < value,
+            "the copies wait for the mappings"
+        );
         // SAFETY: the test's own fence.
         unsafe { gate.Signal(1) }.expect("the gate opens");
         run_all();
@@ -3168,9 +3769,13 @@ pub(crate) mod tests {
     fn rows_out_of_six_arenas_each_read_their_own() {
         use crate::host::CopyClass;
         let _turn = crate::indirect::tests::warp_turn();
-        let Some(device) = crate::inplace::tests::warp() else { return };
-        let pattern = |k: usize| -> Vec<u8> { (0..256).map(|i| ((k * 41 + i) % 251 + 1) as u8).collect() };
-        let uploads: Vec<ID3D12Resource> = (0..6).map(|k| upload_of(&device, &pattern(k))).collect();
+        let Some(device) = crate::inplace::tests::warp() else {
+            return;
+        };
+        let pattern =
+            |k: usize| -> Vec<u8> { (0..256).map(|i| ((k * 41 + i) % 251 + 1) as u8).collect() };
+        let uploads: Vec<ID3D12Resource> =
+            (0..6).map(|k| upload_of(&device, &pattern(k))).collect();
         let card = warp_uav_buffer(&device, 512);
         let copies: Vec<CopyRef<'_>> = (0..6)
             .map(|k| CopyRef {
@@ -3186,7 +3791,11 @@ pub(crate) mod tests {
         let before = scattered();
         assert!(send_on(&device, u64::MAX, &copies, Kind::Compute));
         let d = scattered_since(before);
-        assert_eq!((d.sends, d.rows, d.dispatches, d.barriers), (1, 6, 2, 0), "two dispatches of one run");
+        assert_eq!(
+            (d.sends, d.rows, d.dispatches, d.barriers),
+            (1, 6, 2, 0),
+            "two dispatches of one run"
+        );
         run_all();
         let back = read_back(&device, &card, 512);
         let mut expected = vec![0u8; 512];
@@ -3202,10 +3811,13 @@ pub(crate) mod tests {
     #[test]
     fn a_recorders_table_grows_past_64_kib_and_every_row_lands() {
         use crate::host::CopyClass;
-        if !in_a_child("copy_queue::tests::a_recorders_table_grows_past_64_kib_and_every_row_lands") {
+        if !in_a_child("copy_queue::tests::a_recorders_table_grows_past_64_kib_and_every_row_lands")
+        {
             return;
         }
-        let Some(device) = crate::inplace::tests::warp() else { return };
+        let Some(device) = crate::inplace::tests::warp() else {
+            return;
+        };
         let bytes: Vec<u8> = (0..4096).map(|i| (i % 251 + 1) as u8).collect();
         let upload = upload_of(&device, &bytes);
         let card = warp_uav_buffer(&device, 5000 * 8);
@@ -3218,7 +3830,14 @@ pub(crate) mod tests {
             at: i * 8 + 1,
             len: 3,
         };
-        let compute_recorders = || RECORDERS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|r| r.kind == Kind::Compute).count();
+        let compute_recorders = || {
+            RECORDERS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|r| r.kind == Kind::Compute)
+                .count()
+        };
         // Submission 0, which the host counts finished: its recorder is used again once the queue has run it.
         let first: Vec<CopyRef<'_>> = (0..10).map(heap).collect();
         assert!(send_on(&device, 0, &first, Kind::Compute));
@@ -3229,7 +3848,11 @@ pub(crate) mod tests {
         assert!(send_on(&device, 0, &copies, Kind::Compute));
         let d = scattered_since(before);
         assert_eq!((d.rows, d.table), (5000, 5000 * 16));
-        assert_eq!(compute_recorders(), made, "the first send's recorder, used again");
+        assert_eq!(
+            compute_recorders(),
+            made,
+            "the first send's recorder, used again"
+        );
         run_all();
         let back = read_back(&device, &card, 5000 * 8);
         let mut expected = vec![0u8; 5000 * 8];
@@ -3242,17 +3865,33 @@ pub(crate) mod tests {
 
     /// The tests' send to the copy queue, or as rows that are not staged ([`send_as`]).
     fn send_on(device: &ID3D12Device, number: u64, copies: &[CopyRef<'_>], asked: Kind) -> bool {
-        send_as(device, number, copies, if asked == Kind::Copy { Way::Copies } else { Way::Rows })
+        send_as(
+            device,
+            number,
+            copies,
+            if asked == Kind::Copy {
+                Way::Copies
+            } else {
+                Way::Rows
+            },
+        )
     }
 
     /// Copies of the fed heap out of six arenas, `len` bytes each at odd places, and the card's bytes once they have run.
-    fn six_arenas(device: &ID3D12Device, len: u64) -> (Vec<ID3D12Resource>, Vec<(usize, u64, u64)>, Vec<u8>) {
-        let pattern = |k: usize| -> Vec<u8> { (0..256).map(|i| ((k * 41 + i) % 251 + 1) as u8).collect() };
+    fn six_arenas(
+        device: &ID3D12Device,
+        len: u64,
+    ) -> (Vec<ID3D12Resource>, Vec<(usize, u64, u64)>, Vec<u8>) {
+        let pattern =
+            |k: usize| -> Vec<u8> { (0..256).map(|i| ((k * 41 + i) % 251 + 1) as u8).collect() };
         let uploads: Vec<ID3D12Resource> = (0..6).map(|k| upload_of(device, &pattern(k))).collect();
-        let places: Vec<(usize, u64, u64)> = (0..6).map(|k| (k, 3 + k as u64, 80 * k as u64 + 1)).collect();
+        let places: Vec<(usize, u64, u64)> = (0..6)
+            .map(|k| (k, 3 + k as u64, 80 * k as u64 + 1))
+            .collect();
         let mut expected = vec![0u8; 512];
         for &(k, from, at) in &places {
-            expected[at as usize..(at + len) as usize].copy_from_slice(&pattern(k)[from as usize..(from + len) as usize]);
+            expected[at as usize..(at + len) as usize]
+                .copy_from_slice(&pattern(k)[from as usize..(from + len) as usize]);
         }
         (uploads, places, expected)
     }
@@ -3263,17 +3902,31 @@ pub(crate) mod tests {
     fn staged_rows_of_six_arenas_read_their_bytes_from_the_cards_copy() {
         use crate::host::CopyClass;
         let _turn = crate::indirect::tests::warp_turn();
-        let Some(device) = crate::inplace::tests::warp() else { return };
+        let Some(device) = crate::inplace::tests::warp() else {
+            return;
+        };
         let (uploads, places, expected) = six_arenas(&device, 61);
         let card = warp_uav_buffer(&device, 512);
         let copies: Vec<CopyRef<'_>> = places
             .iter()
-            .map(|&(k, from, at)| CopyRef { class: CopyClass::Heap, to: &card, from: &uploads[k], arena: true, offset: from, at, len: 61 })
+            .map(|&(k, from, at)| CopyRef {
+                class: CopyClass::Heap,
+                to: &card,
+                from: &uploads[k],
+                arena: true,
+                offset: from,
+                at,
+                len: 61,
+            })
             .collect();
         let before = scattered();
         assert!(send_as(&device, u64::MAX, &copies, Way::Staged));
         let d = scattered_since(before);
-        assert_eq!((d.sends, d.rows, d.dispatches, d.staged_copies), (1, 6, 1, 6), "one dispatch of one source");
+        assert_eq!(
+            (d.sends, d.rows, d.dispatches, d.staged_copies),
+            (1, 6, 1, 6),
+            "one dispatch of one source"
+        );
         run_all();
         assert_eq!(read_back(&device, &card, 512), expected);
     }
@@ -3284,22 +3937,50 @@ pub(crate) mod tests {
     fn staged_a_heap_copy_of_its_own_upload_buffer_goes_as_rows_too() {
         use crate::host::CopyClass;
         let _turn = crate::indirect::tests::warp_turn();
-        let Some(device) = crate::inplace::tests::warp() else { return };
+        let Some(device) = crate::inplace::tests::warp() else {
+            return;
+        };
         let bytes: Vec<u8> = (0..256).map(|i| (i % 251 + 1) as u8).collect();
-        let (arena, own) = (upload_of(&device, &bytes), upload_of(&device, &bytes.iter().rev().copied().collect::<Vec<u8>>()));
+        let (arena, own) = (
+            upload_of(&device, &bytes),
+            upload_of(&device, &bytes.iter().rev().copied().collect::<Vec<u8>>()),
+        );
         let card = warp_uav_buffer(&device, 512);
         let copies = [
-            CopyRef { class: CopyClass::Heap, to: &card, from: &arena, arena: true, offset: 5, at: 7, len: 90 },
-            CopyRef { class: CopyClass::Heap, to: &card, from: &own, arena: false, offset: 0, at: 200, len: 256 },
+            CopyRef {
+                class: CopyClass::Heap,
+                to: &card,
+                from: &arena,
+                arena: true,
+                offset: 5,
+                at: 7,
+                len: 90,
+            },
+            CopyRef {
+                class: CopyClass::Heap,
+                to: &card,
+                from: &own,
+                arena: false,
+                offset: 0,
+                at: 200,
+                len: 256,
+            },
         ];
         let before = scattered();
         assert!(send_as(&device, u64::MAX, &copies, Way::Staged));
         let d = scattered_since(before);
-        assert_eq!((d.kept_own, d.sends, d.copies, d.staged_copies), (0, 1, 2, 2), "rows, not copies");
+        assert_eq!(
+            (d.kept_own, d.sends, d.copies, d.staged_copies),
+            (0, 1, 2, 2),
+            "rows, not copies"
+        );
         run_all();
         let back = read_back(&device, &card, 512);
         assert_eq!(&back[7..97], &bytes[5..95]);
-        assert_eq!(back[200..456].iter().rev().copied().collect::<Vec<u8>>(), bytes);
+        assert_eq!(
+            back[200..456].iter().rev().copied().collect::<Vec<u8>>(),
+            bytes
+        );
     }
 
     /// Rows whose source and card agree on 16 (16-byte blocks for their bodies), of many lengths, beside rows that do
@@ -3308,23 +3989,45 @@ pub(crate) mod tests {
     fn rows_that_agree_on_16_land_every_byte_staged_and_not() {
         use crate::host::CopyClass;
         let _turn = crate::indirect::tests::warp_turn();
-        let Some(device) = crate::inplace::tests::warp() else { return };
+        let Some(device) = crate::inplace::tests::warp() else {
+            return;
+        };
         let bytes: Vec<u8> = (0..4096).map(|i| (i % 251 + 1) as u8).collect();
         let upload = upload_of(&device, &bytes);
         for staged in [false, true] {
             let card = warp_uav_buffer(&device, 8192);
             // (source, card, length): agreeing on 16 from 16, 3, 15; and two that do not.
-            let places = [(32, 64, 300), (3 + 160, 3 + 400, 290), (15 + 960, 15 + 800, 33), (17 + 1600, 1200, 200), (2048, 1500, 1)];
+            let places = [
+                (32, 64, 300),
+                (3 + 160, 3 + 400, 290),
+                (15 + 960, 15 + 800, 33),
+                (17 + 1600, 1200, 200),
+                (2048, 1500, 1),
+            ];
             let copies: Vec<CopyRef<'_>> = places
                 .iter()
-                .map(|&(from, at, len)| CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: true, offset: from, at, len })
+                .map(|&(from, at, len)| CopyRef {
+                    class: CopyClass::Heap,
+                    to: &card,
+                    from: &upload,
+                    arena: true,
+                    offset: from,
+                    at,
+                    len,
+                })
                 .collect();
-            assert!(send_as(&device, u64::MAX, &copies, if staged { Way::Staged } else { Way::Rows }));
+            assert!(send_as(
+                &device,
+                u64::MAX,
+                &copies,
+                if staged { Way::Staged } else { Way::Rows }
+            ));
             run_all();
             let back = read_back(&device, &card, 8192);
             let mut expected = vec![0u8; 8192];
             for &(from, at, len) in &places {
-                expected[at as usize..(at + len) as usize].copy_from_slice(&bytes[from as usize..(from + len) as usize]);
+                expected[at as usize..(at + len) as usize]
+                    .copy_from_slice(&bytes[from as usize..(from + len) as usize]);
             }
             assert_eq!(back, expected, "staged {staged}");
         }
@@ -3339,18 +4042,31 @@ pub(crate) mod tests {
         if !crate::shadow::alone::is_child(NAME) {
             return crate::shadow::alone::run(NAME, &[("LEONIDA_HEAP_SCATTER", "staged-check")]);
         }
-        let Some(device) = crate::inplace::tests::warp() else { return };
+        let Some(device) = crate::inplace::tests::warp() else {
+            return;
+        };
         let bytes: Vec<u8> = (0..256).map(|i| (i % 251 + 1) as u8).collect();
         let upload = upload_of(&device, &bytes);
         let card = warp_uav_buffer(&device, 256);
-        let heap = |offset, at, len| CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: true, offset, at, len };
+        let heap = |offset, at, len| CopyRef {
+            class: CopyClass::Heap,
+            to: &card,
+            from: &upload,
+            arena: true,
+            offset,
+            at,
+            len,
+        };
         let copies = [heap(0, 101, 30), heap(150, 110, 7), heap(201, 129, 11)];
         let before = scattered();
         assert!(send(&device, u64::MAX, &copies));
         run_all();
         signal(&device);
         let d = scattered_since(before);
-        assert_eq!((d.staged_copies, d.checked, d.differing, d.beside), (1, 48, 0, 0));
+        assert_eq!(
+            (d.staged_copies, d.checked, d.differing, d.beside),
+            (1, 48, 0, 0)
+        );
     }
 
     /// The line's throttle: a line at the first call, none for a call within a second of it (its frames held), the
@@ -3361,7 +4077,11 @@ pub(crate) mod tests {
         assert_eq!(t.due(1, 1.0), Some(1.0));
         assert_eq!(t.due(600, 2.0), None, "within a second");
         assert_eq!(t.due(900, 0.5), None);
-        assert_eq!(t.due(1001, 3.0), Some(5.5), "the frames of the three calls since the line");
+        assert_eq!(
+            t.due(1001, 3.0),
+            Some(5.5),
+            "the frames of the three calls since the line"
+        );
         assert_eq!(t.due(2002, 1.0), Some(1.0));
     }
 
@@ -3370,8 +4090,11 @@ pub(crate) mod tests {
         if std::env::var_os(CHILD).is_some() {
             return true;
         }
-        let mut command = std::process::Command::new(std::env::current_exe().expect("the test binary"));
-        command.args(["--exact", test, "--nocapture"]).env(CHILD, "1");
+        let mut command =
+            std::process::Command::new(std::env::current_exe().expect("the test binary"));
+        command
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, "1");
         for name in unset {
             command.env_remove(name);
         }
@@ -3392,20 +4115,40 @@ pub(crate) mod tests {
     #[test]
     fn the_rows_are_off_by_default() {
         use crate::host::CopyClass;
-        let vars = ["LEONIDA_HEAP_SCATTER", "LEONIDA_HEAP_SCATTER_STAGED", "LEONIDA_AB"];
+        let vars = [
+            "LEONIDA_HEAP_SCATTER",
+            "LEONIDA_HEAP_SCATTER_STAGED",
+            "LEONIDA_AB",
+        ];
         if !in_a_child_without("copy_queue::tests::the_rows_are_off_by_default", &vars) {
             return;
         }
-        let Some(warp) = crate::inplace::tests::warp() else { return };
+        let Some(warp) = crate::inplace::tests::warp() else {
+            return;
+        };
         assert!(!scatter_asked() && !staged(), "off by default");
         let (upload, card) = (upload_of(&warp, &[7; 256]), warp_uav_buffer(&warp, 256));
-        let copy = CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: true, offset: 0, at: 0, len: 256 };
+        let copy = CopyRef {
+            class: CopyClass::Heap,
+            to: &card,
+            from: &upload,
+            arena: true,
+            offset: 0,
+            at: 0,
+            len: 256,
+        };
         let (before, classes_before) = (scattered(), classes());
         assert!(send(&warp, u64::MAX, &[copy]));
         let d = scattered_since(before);
         assert_eq!((d.sends, d.rows), (0, 0), "no rows");
-        assert_eq!(classes()[0] - classes_before[0], 1, "one copy of the fed heap");
-        let Some(Some(q)) = QUEUE.get() else { panic!("the copy queue was made") };
+        assert_eq!(
+            classes()[0] - classes_before[0],
+            1,
+            "one copy of the fed heap"
+        );
+        let Some(Some(q)) = QUEUE.get() else {
+            panic!("the copy queue was made")
+        };
         assert!(q.compute.get().is_none(), "no compute queue");
         run_all();
     }
@@ -3418,29 +4161,63 @@ pub(crate) mod tests {
     fn many_rows_long_rows_and_six_sources_land_staged_and_not() {
         use crate::host::CopyClass;
         let _turn = crate::indirect::tests::warp_turn();
-        let Some(device) = crate::inplace::tests::warp() else { return };
+        let Some(device) = crate::inplace::tests::warp() else {
+            return;
+        };
         const SRC: usize = 16384;
-        let patterns: Vec<Vec<u8>> =
-            (0..6).map(|s| (0..SRC).map(|j| ((j * 7 + s * 31) % 251 + 1) as u8).collect()).collect();
+        let patterns: Vec<Vec<u8>> = (0..6)
+            .map(|s| {
+                (0..SRC)
+                    .map(|j| ((j * 7 + s * 31) % 251 + 1) as u8)
+                    .collect()
+            })
+            .collect();
         let sources: Vec<ID3D12Resource> = patterns.iter().map(|p| upload_of(&device, p)).collect();
         let fill = upload_of(&device, &vec![0xEE; 65536]);
         let mut places: Vec<(usize, u64, u64, u64)> = (0..5000usize)
-            .map(|i| (i % 6, ((i * 13) % (SRC - 8)) as u64, (i * 8 + i % 3) as u64, 1 + (i % 4) as u64))
+            .map(|i| {
+                (
+                    i % 6,
+                    ((i * 13) % (SRC - 8)) as u64,
+                    (i * 8 + i % 3) as u64,
+                    1 + (i % 4) as u64,
+                )
+            })
             .collect();
         places.push((5, 3, 50_001, 10_000));
         for (way, dispatches, staged_copies) in [(Way::Rows, 2, 0), (Way::Staged, 1, 6)] {
             let card = warp_uav_buffer(&device, 65536);
-            let filled = CopyRef { class: CopyClass::Heap, to: &card, from: &fill, arena: false, offset: 0, at: 0, len: 65536 };
+            let filled = CopyRef {
+                class: CopyClass::Heap,
+                to: &card,
+                from: &fill,
+                arena: false,
+                offset: 0,
+                at: 0,
+                len: 65536,
+            };
             assert!(send_on(&device, u64::MAX, &[filled], Kind::Copy));
             run_all();
             let copies: Vec<CopyRef<'_>> = places
                 .iter()
-                .map(|&(s, offset, at, len)| CopyRef { class: CopyClass::Heap, to: &card, from: &sources[s], arena: true, offset, at, len })
+                .map(|&(s, offset, at, len)| CopyRef {
+                    class: CopyClass::Heap,
+                    to: &card,
+                    from: &sources[s],
+                    arena: true,
+                    offset,
+                    at,
+                    len,
+                })
                 .collect();
             let before = scattered();
             assert!(send_as(&device, u64::MAX, &copies, way));
             let d = scattered_since(before);
-            assert_eq!((d.sends, d.rows, d.dispatches, d.barriers, d.staged_copies), (1, 5003, dispatches, 0, staged_copies), "{way:?}");
+            assert_eq!(
+                (d.sends, d.rows, d.dispatches, d.barriers, d.staged_copies),
+                (1, 5003, dispatches, 0, staged_copies),
+                "{way:?}"
+            );
             run_all();
             let back = read_back(&device, &card, 65536);
             let mut expected = vec![0xEEu8; 65536];
@@ -3449,7 +4226,10 @@ pub(crate) mod tests {
                 expected[a..a + l].copy_from_slice(&patterns[s][o..o + l]);
             }
             let first = back.iter().zip(&expected).position(|(a, b)| a != b);
-            assert!(first.is_none(), "{way:?}: the card differs first at {first:?}");
+            assert!(
+                first.is_none(),
+                "{way:?}: the card differs first at {first:?}"
+            );
         }
     }
 
@@ -3461,14 +4241,26 @@ pub(crate) mod tests {
     fn rows_of_one_byte_sharing_words_all_land() {
         use crate::host::CopyClass;
         let _turn = crate::indirect::tests::warp_turn();
-        let Some(device) = crate::inplace::tests::warp() else { return };
+        let Some(device) = crate::inplace::tests::warp() else {
+            return;
+        };
         let bytes: Vec<u8> = (0..4096).map(|i| (i % 251 + 1) as u8).collect();
         let upload = upload_of(&device, &bytes);
         let card = warp_uav_buffer(&device, 4096);
-        let places: Vec<(u64, u64)> = (0..1000u64).flat_map(|w| (0..4u64).map(move |b| ((w * 7 + b * 1001) % 4000, 4 * w + b))).collect();
+        let places: Vec<(u64, u64)> = (0..1000u64)
+            .flat_map(|w| (0..4u64).map(move |b| ((w * 7 + b * 1001) % 4000, 4 * w + b)))
+            .collect();
         let copies: Vec<CopyRef<'_>> = places
             .iter()
-            .map(|&(from, at)| CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: true, offset: from, at, len: 1 })
+            .map(|&(from, at)| CopyRef {
+                class: CopyClass::Heap,
+                to: &card,
+                from: &upload,
+                arena: true,
+                offset: from,
+                at,
+                len: 1,
+            })
             .collect();
         let before = scattered();
         assert!(send_on(&device, u64::MAX, &copies, Kind::Compute));
@@ -3490,20 +4282,37 @@ pub(crate) mod tests {
     fn a_send_with_a_copy_past_its_cards_last_word_goes_as_copies() {
         use crate::host::CopyClass;
         let _turn = crate::indirect::tests::warp_turn();
-        let Some(device) = crate::inplace::tests::warp() else { return };
+        let Some(device) = crate::inplace::tests::warp() else {
+            return;
+        };
         let bytes: Vec<u8> = (0..256).map(|i| (i % 251 + 1) as u8).collect();
         let upload = upload_of(&device, &bytes);
         let card = warp_uav_buffer(&device, 66);
-        let heap = |offset, at, len| CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: true, offset, at, len };
+        let heap = |offset, at, len| CopyRef {
+            class: CopyClass::Heap,
+            to: &card,
+            from: &upload,
+            arena: true,
+            offset,
+            at,
+            len,
+        };
         let copies = [heap(3, 0, 10), heap(40, 60, 5)];
         let (before, classes_before) = (scattered(), classes());
         assert!(send_on(&device, u64::MAX, &copies, Kind::Compute));
         let d = scattered_since(before);
-        assert_eq!((d.sends, d.kept_other, d.refused), (0, 1, 1), "kept as copies, counted");
+        assert_eq!(
+            (d.sends, d.kept_other, d.refused),
+            (0, 1, 1),
+            "kept as copies, counted"
+        );
         assert_eq!(classes()[0] - classes_before[0], 2, "both copied");
         run_all();
         let back = read_back(&device, &card, 66);
-        assert_eq!((&back[0..10], &back[60..65]), (&bytes[3..13], &bytes[40..45]));
+        assert_eq!(
+            (&back[0..10], &back[60..65]),
+            (&bytes[3..13], &bytes[40..45])
+        );
     }
 
     /// A recorder whose submission the host has not counted finished is not used again, even when the queue has run
@@ -3512,18 +4321,49 @@ pub(crate) mod tests {
     #[test]
     fn a_recorder_of_a_submission_not_finished_is_not_used_again() {
         use crate::host::CopyClass;
-        if !in_a_child("copy_queue::tests::a_recorder_of_a_submission_not_finished_is_not_used_again") {
+        if !in_a_child(
+            "copy_queue::tests::a_recorder_of_a_submission_not_finished_is_not_used_again",
+        ) {
             return;
         }
-        let Some(device) = crate::inplace::tests::warp() else { return };
-        assert_eq!(crate::host::finished_submission(), 0, "none counted finished");
+        let Some(device) = crate::inplace::tests::warp() else {
+            return;
+        };
+        assert_eq!(
+            crate::host::finished_submission(),
+            0,
+            "none counted finished"
+        );
         let (upload, card) = (upload_of(&device, &[7; 256]), warp_uav_buffer(&device, 256));
-        let copy = CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: true, offset: 0, at: 0, len: 256 };
-        let compute_recorders = || RECORDERS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|r| r.kind == Kind::Compute).count();
+        let copy = CopyRef {
+            class: CopyClass::Heap,
+            to: &card,
+            from: &upload,
+            arena: true,
+            offset: 0,
+            at: 0,
+            len: 256,
+        };
+        let compute_recorders = || {
+            RECORDERS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|r| r.kind == Kind::Compute)
+                .count()
+        };
         let made = compute_recorders();
         assert!(send_on(&device, 5, &[copy], Kind::Compute));
         run_all();
-        let copy = CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: true, offset: 0, at: 0, len: 256 };
+        let copy = CopyRef {
+            class: CopyClass::Heap,
+            to: &card,
+            from: &upload,
+            arena: true,
+            offset: 0,
+            at: 0,
+            len: 256,
+        };
         assert!(send_on(&device, 5, &[copy], Kind::Compute));
         assert_eq!(compute_recorders(), made + 2, "a recorder each");
         run_all();
@@ -3535,21 +4375,48 @@ pub(crate) mod tests {
     fn queue_copies_go_to_the_compute_queue_as_copies() {
         use crate::host::CopyClass;
         let _turn = crate::indirect::tests::warp_turn();
-        let Some(device) = crate::inplace::tests::warp() else { return };
+        let Some(device) = crate::inplace::tests::warp() else {
+            return;
+        };
         let bytes: Vec<u8> = (0..256).map(|i| (i % 251 + 1) as u8).collect();
         let upload = upload_of(&device, &bytes);
         let card = warp_uav_buffer(&device, 256);
-        let heap = |offset, at, len| CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: true, offset, at, len };
+        let heap = |offset, at, len| CopyRef {
+            class: CopyClass::Heap,
+            to: &card,
+            from: &upload,
+            arena: true,
+            offset,
+            at,
+            len,
+        };
         let copies = [heap(0, 10, 20), heap(100, 50, 30)];
         let (before, classes_before) = (scattered(), classes());
         assert!(send_as(&device, u64::MAX, &copies, Way::QueueCopies));
         let d = scattered_since(before);
-        assert_eq!((d.sends, d.rows, d.queue_copies), (0, 0, 1), "copies on the compute queue");
-        assert_eq!(classes()[0] - classes_before[0], 2, "two copies of the fed heap");
-        let Some(q) = queue(&device) else { panic!("the copy queue was made") };
-        assert_eq!(q.last.load(Ordering::Acquire), Kind::Compute as u8, "on the compute queue");
+        assert_eq!(
+            (d.sends, d.rows, d.queue_copies),
+            (0, 0, 1),
+            "copies on the compute queue"
+        );
+        assert_eq!(
+            classes()[0] - classes_before[0],
+            2,
+            "two copies of the fed heap"
+        );
+        let Some(q) = queue(&device) else {
+            panic!("the copy queue was made")
+        };
+        assert_eq!(
+            q.last.load(Ordering::Acquire),
+            Kind::Compute as u8,
+            "on the compute queue"
+        );
         run_all();
         let back = read_back(&device, &card, 256);
-        assert_eq!((&back[10..30], &back[50..80]), (&bytes[0..20], &bytes[100..130]));
+        assert_eq!(
+            (&back[10..30], &back[50..80]),
+            (&bytes[0..20], &bytes[100..130])
+        );
     }
 }

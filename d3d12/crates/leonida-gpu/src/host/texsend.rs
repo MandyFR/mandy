@@ -507,7 +507,15 @@ fn copies_send(
     let total = pieces.len() + up.len() + heap.map_or(0, |(q, _)| q.len());
     let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
     for c in pieces {
-        copies.push(CopyRef { class: c.class, to: &c.to, from: &c.from, arena: false, offset: c.offset, at: c.at, len: c.len });
+        copies.push(CopyRef {
+            class: c.class,
+            to: &c.to,
+            from: &c.from,
+            arena: false,
+            offset: c.offset,
+            at: c.at,
+            len: c.len,
+        });
     }
     for send in up {
         copies.push(CopyRef {
@@ -765,32 +773,64 @@ mod tests {
     /// nothing else (the byte between two ranges included).
     #[test]
     fn with_the_scatter_the_fed_heaps_copies_land_as_rows_and_nothing_else() {
-        use crate::copy_queue::tests::{classes, read_back, run_all, scattered, scattered_since, warp_uav_buffer};
+        use crate::copy_queue::tests::{
+            classes, read_back, run_all, scattered, scattered_since, warp_uav_buffer,
+        };
         const NAME: &str = "host::texsend::tests::with_the_scatter_the_fed_heaps_copies_land_as_rows_and_nothing_else";
         if !crate::shadow::alone::is_child(NAME) {
             return crate::shadow::alone::run(NAME, &[("LEONIDA_HEAP_SCATTER", "1")]);
         }
         let _turn = crate::indirect::tests::warp_turn();
-        let Some(device) = crate::inplace::tests::warp() else { return };
+        let Some(device) = crate::inplace::tests::warp() else {
+            return;
+        };
         let title: Vec<u8> = (0..512).map(|i| (i % 251 + 1) as u8).collect();
         let start = title.as_ptr() as usize;
-        let ranges = [(3, 10), (11, 14), (15, 100), (101, 333), (334, 335), (337, 500)];
+        let ranges = [
+            (3, 10),
+            (11, 14),
+            (15, 100),
+            (101, 333),
+            (334, 335),
+            (337, 500),
+        ];
         let arena = crate::staging::tests::warp_arena(&device).0;
         let queued = crate::heapfeed::queued_for_test(start, &ranges, arena);
         let card = warp_uav_buffer(&device, 512);
         let (before, classes_before) = (scattered(), classes());
-        assert!(copies_send(&device, u64::MAX, &[], &[], Some((&queued, &card))));
+        assert!(copies_send(
+            &device,
+            u64::MAX,
+            &[],
+            &[],
+            Some((&queued, &card))
+        ));
         let d = scattered_since(before);
-        assert_eq!((d.sends, d.copies, d.rows, d.dispatches, d.refused), (1, 6, 6, 1, 0), "one send of six rows");
-        assert_eq!((d.kept_own, d.kept_other, d.kept_pass), (0, 0, 0), "none kept as copies");
-        assert_eq!(classes()[0] - classes_before[0], 0, "no copy of the fed heap recorded");
+        assert_eq!(
+            (d.sends, d.copies, d.rows, d.dispatches, d.refused),
+            (1, 6, 6, 1, 0),
+            "one send of six rows"
+        );
+        assert_eq!(
+            (d.kept_own, d.kept_other, d.kept_pass),
+            (0, 0, 0),
+            "none kept as copies"
+        );
+        assert_eq!(
+            classes()[0] - classes_before[0],
+            0,
+            "no copy of the fed heap recorded"
+        );
         run_all();
         let back = read_back(&device, &card, 512);
         let mut expected = vec![0u8; 512];
         for (from, to) in ranges {
             expected[from..to].copy_from_slice(&title[from..to]);
         }
-        assert_eq!(back, expected, "the title's bytes in the ranges, nothing else");
+        assert_eq!(
+            back, expected,
+            "the title's bytes in the ranges, nothing else"
+        );
     }
 
     /// What the feed's join costs where a range is announced again before the submission: the feed joins before the

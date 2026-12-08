@@ -150,15 +150,22 @@ pub(super) fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
 fn make(device: &ID3D12Device) -> windows::core::Result<Pass> {
     // SAFETY: the literal names are NUL-terminated; the code lives through the calls; the root signature is inside it.
     unsafe {
-        let code = crate::compiler::compile_named(SOURCE, s!("scatter"), s!("main"), s!("cs_5_1"), 0)?;
+        let code =
+            crate::compiler::compile_named(SOURCE, s!("scatter"), s!("main"), s!("cs_5_1"), 0)?;
         let bytes = code.bytes()?;
         let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
-        let pso: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::transmute_copy(&root),
-            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
-            ..Default::default()
-        })?;
-        crate::host::name(&pso, || "leonida: the fed graphics heap's copies as rows".into());
+        let pso: ID3D12PipelineState =
+            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: bytes.as_ptr().cast(),
+                    BytecodeLength: bytes.len(),
+                },
+                ..Default::default()
+            })?;
+        crate::host::name(&pso, || {
+            "leonida: the fed graphics heap's copies as rows".into()
+        });
         Ok(Pass { root, pso })
     }
 }
@@ -248,7 +255,12 @@ pub(super) struct Plan {
 /// The rows of a copy of `len` bytes from `offset` of its source to `at` of the card, `(source, card, length)` each:
 /// cut where the card's bytes pass a multiple of `chunk` (a multiple of 4), so that only the copy's own first and last
 /// words are written in part.
-pub(super) fn rows_of(offset: u64, at: u64, len: u64, chunk: u64) -> impl Iterator<Item = (u64, u64, u64)> {
+pub(super) fn rows_of(
+    offset: u64,
+    at: u64,
+    len: u64,
+    chunk: u64,
+) -> impl Iterator<Item = (u64, u64, u64)> {
     let end = at + len;
     let mut dst = at;
     std::iter::from_fn(move || {
@@ -269,7 +281,11 @@ pub(super) fn edge_masks(dst: u64, len: u64) -> [Option<(u64, u32)>; 2] {
     let end = dst + len;
     let part = |word: u64| {
         let (lo, hi) = (dst.max(word) - word, end.min(word + 4) - word);
-        let bytes = if hi - lo == 4 { u32::MAX } else { (1u32 << (8 * (hi - lo))) - 1 };
+        let bytes = if hi - lo == 4 {
+            u32::MAX
+        } else {
+            (1u32 << (8 * (hi - lo))) - 1
+        };
         Some((word, bytes << (8 * lo))).filter(|&(_, mask)| mask != u32::MAX)
     };
     let (first, last) = (dst & !3, (end - 1) & !3);
@@ -294,7 +310,12 @@ pub(super) fn copy_steps(runs: Vec<Vec<usize>>) -> Vec<Step> {
 /// stay copies, and the run's rows are one dispatch for each [`SOURCES`] sources they read (more where they are more
 /// than [`GROUPS_MOST`]). A copy past the card's last word or its source's keeps the send as copies. `Err` where the
 /// send goes as copies.
-pub(super) fn plan(items: &[Item], runs: &[Vec<usize>], card_bytes: u64, widths: &[u64]) -> Result<Plan, Kept> {
+pub(super) fn plan(
+    items: &[Item],
+    runs: &[Vec<usize>],
+    card_bytes: u64,
+    widths: &[u64],
+) -> Result<Plan, Kept> {
     let kept = || runs.iter().flatten().map(|&i| &items[i]);
     if kept().any(|it| it.heap && !it.arena) {
         return Err(Kept::Own);
@@ -308,8 +329,11 @@ pub(super) fn plan(items: &[Item], runs: &[Vec<usize>], card_bytes: u64, widths:
     }
     // The shader writes and reads whole words: a row ends on or before the last word of the card and of its source.
     let card_end = card_bytes & !3;
-    let mut plan =
-        Plan { steps: Vec::with_capacity(3 * runs.len()), rows: Vec::with_capacity(items.len()), ..Plan::default() };
+    let mut plan = Plan {
+        steps: Vec::with_capacity(3 * runs.len()),
+        rows: Vec::with_capacity(items.len()),
+        ..Plan::default()
+    };
     let mut grouped: Vec<(u32, Row)> = Vec::new();
     for run in runs {
         let mut copies = Vec::new();
@@ -328,7 +352,12 @@ pub(super) fn plan(items: &[Item], runs: &[Vec<usize>], card_bytes: u64, widths:
             plan.bytes += it.len;
             for (src, dst, len) in rows_of(it.offset, it.at, it.len, CHUNK) {
                 plan.masked += edge_masks(dst, len).iter().flatten().count() as u64;
-                let row = Row { src: src as u32, dst: dst as u32, len: len as u32, source: it.source as u32 };
+                let row = Row {
+                    src: src as u32,
+                    dst: dst as u32,
+                    len: len as u32,
+                    source: it.source as u32,
+                };
                 grouped.push(((it.source / SOURCES) as u32, row));
             }
         }
@@ -350,7 +379,11 @@ pub(super) fn plan(items: &[Item], runs: &[Vec<usize>], card_bytes: u64, widths:
             plan.rows.extend(same.iter().map(|&(_, row)| row));
             while first < plan.rows.len() {
                 let count = (plan.rows.len() - first).min(GROUPS_MOST as usize);
-                plan.steps.push(Step::Dispatch { first: first as u32, count: count as u32, group });
+                plan.steps.push(Step::Dispatch {
+                    first: first as u32,
+                    count: count as u32,
+                    group,
+                });
                 plan.dispatches += 1;
                 first += count;
             }
@@ -392,7 +425,12 @@ pub(super) struct Stage {
 /// (the shader's 16-byte blocks, [`SOURCE`]). Returns the staging and `items` read from it: the kept copies of the fed
 /// heap that are staged read source 0 (the staging buffer) at their place there, as arena pieces; a copy past its
 /// source's bytes reads a source there is none of (the plan refuses it).
-pub(super) fn stage(items: &[Item], runs: &[Vec<usize>], widths: &[u64], own_most: u64) -> (Stage, Vec<Item>) {
+pub(super) fn stage(
+    items: &[Item],
+    runs: &[Vec<usize>],
+    widths: &[u64],
+    own_most: u64,
+) -> (Stage, Vec<Item>) {
     let mut out = items.to_vec();
     // The kept copies of the fed heap to stage: (source, from, to, item).
     let mut wanted: Vec<(usize, u64, u64, usize)> = Vec::new();
@@ -419,10 +457,20 @@ pub(super) fn stage(items: &[Item], runs: &[Vec<usize>], widths: &[u64], own_mos
         }
         let (from, to) = (lo & !15, hi.next_multiple_of(16).min(widths[source]));
         let at = stage.bytes;
-        stage.copies.push(StageCopy { source, from, len: to - from, at });
+        stage.copies.push(StageCopy {
+            source,
+            from,
+            len: to - from,
+            at,
+        });
         stage.bytes = (at + to - from).next_multiple_of(16);
         for &(_, offset, _, i) in &wanted[k..j] {
-            out[i] = Item { source: 0, offset: at + (offset - from), arena: true, ..out[i] };
+            out[i] = Item {
+                source: 0,
+                offset: at + (offset - from),
+                arena: true,
+                ..out[i]
+            };
         }
         k = j;
     }
@@ -458,7 +506,12 @@ pub(super) fn check_ranges(copies: &[(u64, u64)], card_bytes: u64) -> Vec<(u64, 
     let mut spans: Vec<(u64, u64)> = copies
         .iter()
         .filter(|&&(_, len)| len != 0)
-        .map(|&(at, len)| ((at & !3).saturating_sub(4), ((at + len).next_multiple_of(4) + 4).min(end)))
+        .map(|&(at, len)| {
+            (
+                (at & !3).saturating_sub(4),
+                ((at + len).next_multiple_of(4) + 4).min(end),
+            )
+        })
         .filter(|&(from, to)| from < to)
         .collect();
     spans.sort_unstable();
@@ -469,7 +522,10 @@ pub(super) fn check_ranges(copies: &[(u64, u64)], card_bytes: u64) -> Vec<(u64, 
             _ => merged.push((from, to)),
         }
     }
-    merged.into_iter().map(|(from, to)| (from, to - from)).collect()
+    merged
+        .into_iter()
+        .map(|(from, to)| (from, to - from))
+        .collect()
 }
 
 /// What the card holds in `ranges` ([`check_ranges`], one after the other) once `copies` have run in queue order (a
@@ -514,7 +570,9 @@ pub(super) struct Compared {
 /// [`Compared`] of `before` and `after` (the read-backs) with `expected` and `held` ([`expected`]).
 pub(super) fn compare(before: &[u8], after: &[u8], expected: &[u8], held: &[bool]) -> Compared {
     let mut seen = Compared::default();
-    for (i, (((&was, &now), &want), &written)) in before.iter().zip(after).zip(expected).zip(held).enumerate() {
+    for (i, (((&was, &now), &want), &written)) in
+        before.iter().zip(after).zip(expected).zip(held).enumerate()
+    {
         if written && now != want {
             seen.differing += 1;
         } else if !written && now != was {
@@ -536,16 +594,31 @@ mod tests {
     #[test]
     fn the_checks_ranges_are_the_copies_words_and_one_more_on_each_side() {
         assert_eq!(check_ranges(&[(10, 5)], 1 << 16), [(4, 16)]);
-        assert_eq!(check_ranges(&[(10, 5), (12, 6), (30, 2), (60, 1)], 1 << 16), [(4, 32), (56, 12)]);
-        assert_eq!(check_ranges(&[(2, 3), (61, 2)], 66), [(0, 12), (56, 8)], "inside the card's words");
-        assert_eq!(check_ranges(&[(40, 8), (16, 8)], 1 << 16), [(12, 16), (36, 16)], "in order of place");
+        assert_eq!(
+            check_ranges(&[(10, 5), (12, 6), (30, 2), (60, 1)], 1 << 16),
+            [(4, 32), (56, 12)]
+        );
+        assert_eq!(
+            check_ranges(&[(2, 3), (61, 2)], 66),
+            [(0, 12), (56, 8)],
+            "inside the card's words"
+        );
+        assert_eq!(
+            check_ranges(&[(40, 8), (16, 8)], 1 << 16),
+            [(12, 16), (36, 16)],
+            "in order of place"
+        );
     }
 
     /// The check's bytes are the copies' last writes, from the copies in queue order (a later copy's over an earlier
     /// one's), and the bytes around them are marked as written by none.
     #[test]
     fn the_checks_bytes_are_the_copies_last_writes_and_the_rest_is_marked_unwritten() {
-        let sources: [Vec<u8>; 3] = [(0..64).collect(), (100..164).collect(), (200..216).collect()];
+        let sources: [Vec<u8>; 3] = [
+            (0..64).collect(),
+            (100..164).collect(),
+            (200..216).collect(),
+        ];
         let copies = [(10, 5), (12, 6), (30, 2)];
         let ranges = check_ranges(&copies, 1 << 16);
         assert_eq!(ranges, [(4, 32)]);
@@ -565,7 +638,11 @@ mod tests {
         }
         assert_eq!(bytes, want);
         assert_eq!(held, written);
-        assert_eq!(&bytes[6..14], &[0, 1, 110, 111, 112, 113, 114, 115], "the later copy over the earlier one");
+        assert_eq!(
+            &bytes[6..14],
+            &[0, 1, 110, 111, 112, 113, 114, 115],
+            "the later copy over the earlier one"
+        );
     }
 
     /// The comparison counts a byte a copy writes that differs from its bytes, and a byte no copy writes that changed
@@ -575,10 +652,34 @@ mod tests {
         let before = [9, 9, 9, 9, 9, 9];
         let expected = [0, 1, 2, 3, 0, 0];
         let held = [false, true, true, true, false, false];
-        assert_eq!(compare(&before, &[9, 1, 2, 3, 9, 9], &expected, &held), Compared::default());
-        assert_eq!(compare(&before, &[9, 1, 7, 3, 9, 9], &expected, &held), Compared { differing: 1, beside: 0, first: Some(2) });
-        assert_eq!(compare(&before, &[8, 1, 2, 3, 9, 5], &expected, &held), Compared { differing: 0, beside: 2, first: Some(0) });
-        assert_eq!(compare(&before, &[9, 1, 2, 4, 9, 0], &expected, &held), Compared { differing: 1, beside: 1, first: Some(3) });
+        assert_eq!(
+            compare(&before, &[9, 1, 2, 3, 9, 9], &expected, &held),
+            Compared::default()
+        );
+        assert_eq!(
+            compare(&before, &[9, 1, 7, 3, 9, 9], &expected, &held),
+            Compared {
+                differing: 1,
+                beside: 0,
+                first: Some(2)
+            }
+        );
+        assert_eq!(
+            compare(&before, &[8, 1, 2, 3, 9, 5], &expected, &held),
+            Compared {
+                differing: 0,
+                beside: 2,
+                first: Some(0)
+            }
+        );
+        assert_eq!(
+            compare(&before, &[9, 1, 2, 4, 9, 0], &expected, &held),
+            Compared {
+                differing: 1,
+                beside: 1,
+                first: Some(3)
+            }
+        );
     }
 
     /// xorshift, as `super::super::tests::runs_match_the_straightforward_rule_over_random_cases`.
@@ -594,7 +695,15 @@ mod tests {
 
     /// A copy of the fed heap out of arena number `source`.
     fn heap(source: usize, offset: u64, at: u64, len: u64) -> Item {
-        Item { to: 1, source, offset, at, len, heap: true, arena: true }
+        Item {
+            to: 1,
+            source,
+            offset,
+            at,
+            len,
+            heap: true,
+            arena: true,
+        }
     }
 
     /// The shader's work for one row (`SOURCE`'s `main`, as it loads and writes), on the CPU: `card` and `source` the
@@ -607,8 +716,15 @@ mod tests {
         let end = dst + len;
         let (first, past_src) = (src & !3, (src + len + 3) & !3);
         let load = |a: u32| {
-            assert!(a >= first && a + 4 <= past_src, "a load at {a}, outside the row's source words [{first}, {past_src})");
-            u32::from_le_bytes(source[a as usize..a as usize + 4].try_into().expect("a word"))
+            assert!(
+                a >= first && a + 4 <= past_src,
+                "a load at {a}, outside the row's source words [{first}, {past_src})"
+            );
+            u32::from_le_bytes(
+                source[a as usize..a as usize + 4]
+                    .try_into()
+                    .expect("a word"),
+            )
         };
         let (past, d0) = ((end + 3) & !3, dst & !3);
         let (mut body, mut body_end) = (past, past);
@@ -623,27 +739,44 @@ mod tests {
             let a = src + (b - dst);
             for w in 0..4 {
                 let word = load(a + 4 * w);
-                card[(b + 4 * w) as usize..(b + 4 * w + 4) as usize].copy_from_slice(&word.to_le_bytes());
+                card[(b + 4 * w) as usize..(b + 4 * w + 4) as usize]
+                    .copy_from_slice(&word.to_le_bytes());
             }
             blocks += 1;
             b += 16;
         }
         let head = (body - d0) / 4;
         for i in 0..head + (past - body_end) / 4 {
-            let d = if i < head { d0 + i * 4 } else { body_end + (i - head) * 4 };
+            let d = if i < head {
+                d0 + i * 4
+            } else {
+                body_end + (i - head) * 4
+            };
             let (lo, hi) = (d.max(dst), (d + 4).min(end));
             let (s, n) = (src + (lo - dst), hi - lo);
             let (o, a) = (s & 3, s & !3);
             let w0 = load(a);
             let w1 = if o + n > 4 { load(a + 4) } else { 0 };
             words += 1 + u32::from(o + n > 4);
-            let x = if o == 0 { w0 } else { (w0 >> (o * 8)) | (w1 << (32 - o * 8)) };
+            let x = if o == 0 {
+                w0
+            } else {
+                (w0 >> (o * 8)) | (w1 << (32 - o * 8))
+            };
             let p = lo - d;
             let v = x << (p * 8);
-            let mask = if n == 4 { u32::MAX } else { ((1u32 << (n * 8)) - 1) << (p * 8) };
+            let mask = if n == 4 {
+                u32::MAX
+            } else {
+                ((1u32 << (n * 8)) - 1) << (p * 8)
+            };
             let at = d as usize..d as usize + 4;
             let was = u32::from_le_bytes(card[at.clone()].try_into().expect("a word"));
-            let word = if mask == u32::MAX { v } else { (was & !mask) | (v & mask) };
+            let word = if mask == u32::MAX {
+                v
+            } else {
+                (was & !mask) | (v & mask)
+            };
             card[at].copy_from_slice(&word.to_le_bytes());
         }
         (blocks, words)
@@ -656,33 +789,91 @@ mod tests {
     fn a_row_whose_source_and_card_agree_on_16_moves_its_body_in_blocks() {
         let source: Vec<u8> = (0..256).map(|i| (i % 251 + 1) as u8).collect();
         let mut card = vec![0u8; 256];
-        assert_eq!(scatter_reference(&mut card, &source, Row { src: 35, dst: 3, len: 100, source: 0 }), (5, 6));
+        assert_eq!(
+            scatter_reference(
+                &mut card,
+                &source,
+                Row {
+                    src: 35,
+                    dst: 3,
+                    len: 100,
+                    source: 0
+                }
+            ),
+            (5, 6)
+        );
         assert_eq!(&card[3..103], &source[35..135]);
-        assert_eq!(scatter_reference(&mut card, &source, Row { src: 36, dst: 3, len: 100, source: 0 }).0, 0);
-        assert_eq!(scatter_reference(&mut card, &source, Row { src: 33, dst: 1, len: 20, source: 0 }), (0, 6));
+        assert_eq!(
+            scatter_reference(
+                &mut card,
+                &source,
+                Row {
+                    src: 36,
+                    dst: 3,
+                    len: 100,
+                    source: 0
+                }
+            )
+            .0,
+            0
+        );
+        assert_eq!(
+            scatter_reference(
+                &mut card,
+                &source,
+                Row {
+                    src: 33,
+                    dst: 1,
+                    len: 20,
+                    source: 0
+                }
+            ),
+            (0, 6)
+        );
     }
 
     /// A copy's rows hold its bytes in order, cut where the card passes a multiple of the chunk: a copy inside one
     /// chunk is one row, one that crosses k multiples is k + 1 rows, and the source moves with the card.
     #[test]
     fn a_copys_rows_hold_its_bytes_cut_where_the_card_passes_a_chunk() {
-        assert_eq!(rows_of(7, 100, 10, 4096).collect::<Vec<_>>(), [(7, 100, 10)]);
+        assert_eq!(
+            rows_of(7, 100, 10, 4096).collect::<Vec<_>>(),
+            [(7, 100, 10)]
+        );
         assert_eq!(
             rows_of(3, 100, 10_000, 4096).collect::<Vec<_>>(),
             [(3, 100, 3996), (3999, 4096, 4096), (8095, 8192, 1908)]
         );
-        assert_eq!(rows_of(0, 4096, 4096, 4096).collect::<Vec<_>>(), [(0, 4096, 4096)]);
-        assert_eq!(rows_of(5, 4095, 2, 4096).collect::<Vec<_>>(), [(5, 4095, 1), (6, 4096, 1)]);
+        assert_eq!(
+            rows_of(0, 4096, 4096, 4096).collect::<Vec<_>>(),
+            [(0, 4096, 4096)]
+        );
+        assert_eq!(
+            rows_of(5, 4095, 2, 4096).collect::<Vec<_>>(),
+            [(5, 4095, 1), (6, 4096, 1)]
+        );
         let mut next = random(0x5eed_0001);
         for _ in 0..2000 {
             let (offset, at, len) = (next() % 50_000, next() % 50_000, 1 + next() % 20_000);
             let rows: Vec<_> = rows_of(offset, at, len, CHUNK).collect();
-            assert_eq!(rows.iter().map(|r| r.2).sum::<u64>(), len, "the rows hold the copy's bytes");
+            assert_eq!(
+                rows.iter().map(|r| r.2).sum::<u64>(),
+                len,
+                "the rows hold the copy's bytes"
+            );
             let (mut src, mut dst) = (offset, at);
             for &(s, d, l) in &rows {
-                assert_eq!((s, d), (src, dst), "in order, the source moving with the card");
+                assert_eq!(
+                    (s, d),
+                    (src, dst),
+                    "in order, the source moving with the card"
+                );
                 assert!(l > 0 && l <= CHUNK, "at most a chunk: {l}");
-                assert_eq!(d / CHUNK, (d + l - 1) / CHUNK, "inside one chunk of the card");
+                assert_eq!(
+                    d / CHUNK,
+                    (d + l - 1) / CHUNK,
+                    "inside one chunk of the card"
+                );
                 (src, dst) = (src + l, dst + l);
             }
         }
@@ -694,7 +885,10 @@ mod tests {
     #[test]
     fn the_edge_words_and_their_masks_are_the_bytes_the_range_holds_of_them() {
         assert_eq!(edge_masks(5, 2), [Some((4, 0x00ff_ff00)), None]);
-        assert_eq!(edge_masks(2, 4), [Some((0, 0xffff_0000)), Some((4, 0x0000_ffff))]);
+        assert_eq!(
+            edge_masks(2, 4),
+            [Some((0, 0xffff_0000)), Some((4, 0x0000_ffff))]
+        );
         assert_eq!(edge_masks(8, 8), [None, None]);
         assert_eq!(edge_masks(3, 1), [Some((0, 0xff00_0000)), None]);
         assert_eq!(edge_masks(4, 5), [None, Some((8, 0x0000_00ff))]);
@@ -734,9 +928,19 @@ mod tests {
             };
             let before: Vec<u8> = (0..512).map(|_| next() as u8).collect();
             let mut expected = before.clone();
-            expected[dst as usize..(dst + len) as usize].copy_from_slice(&source[src as usize..(src + len) as usize]);
+            expected[dst as usize..(dst + len) as usize]
+                .copy_from_slice(&source[src as usize..(src + len) as usize]);
             let mut card = before;
-            let _ = scatter_reference(&mut card, &source, Row { src: src as u32, dst: dst as u32, len: len as u32, source: 0 });
+            let _ = scatter_reference(
+                &mut card,
+                &source,
+                Row {
+                    src: src as u32,
+                    dst: dst as u32,
+                    len: len as u32,
+                    source: 0,
+                },
+            );
             assert_eq!(card, expected, "src {src}, dst {dst}, len {len}");
         }
     }
@@ -762,7 +966,16 @@ mod tests {
                     ordered.reverse();
                 }
                 for (s, d, l) in ordered {
-                    let _ = scatter_reference(&mut card, &source, Row { src: s as u32, dst: d as u32, len: l as u32, source: 0 });
+                    let _ = scatter_reference(
+                        &mut card,
+                        &source,
+                        Row {
+                            src: s as u32,
+                            dst: d as u32,
+                            len: l as u32,
+                            source: 0,
+                        },
+                    );
                 }
                 assert_eq!(card, expected, "{rows:?}, reversed {order}");
             }
@@ -772,7 +985,14 @@ mod tests {
     /// The steps of a send all of whose copies stay copies: each run's copies, a barrier between two runs.
     #[test]
     fn copies_alone_are_their_runs_with_a_barrier_between_two() {
-        assert_eq!(copy_steps(vec![vec![0, 2], vec![1]]), [Step::Copies(vec![0, 2]), Step::Barrier, Step::Copies(vec![1])]);
+        assert_eq!(
+            copy_steps(vec![vec![0, 2], vec![1]]),
+            [
+                Step::Copies(vec![0, 2]),
+                Step::Barrier,
+                Step::Copies(vec![1])
+            ]
+        );
         assert_eq!(copy_steps(vec![vec![3]]), [Step::Copies(vec![3])]);
         assert!(copy_steps(Vec::new()).is_empty());
     }
@@ -790,16 +1010,39 @@ mod tests {
                 .map(|_| {
                     let len = 1 + next() % 9000;
                     if next().is_multiple_of(6) {
-                        let (to, at, len) = (2 + (next() % 2) as usize, next() % 64, 1 + next() % 16);
-                        Item { to, source: 0, offset: 0, at, len, heap: false, arena: true }
+                        let (to, at, len) =
+                            (2 + (next() % 2) as usize, next() % 64, 1 + next() % 16);
+                        Item {
+                            to,
+                            source: 0,
+                            offset: 0,
+                            at,
+                            len,
+                            heap: false,
+                            arena: true,
+                        }
                     } else {
-                        heap((next() % 6) as usize, next() % 100_000, next() % 30_000, len)
+                        heap(
+                            (next() % 6) as usize,
+                            next() % 100_000,
+                            next() % 30_000,
+                            len,
+                        )
                     }
                 })
                 .collect();
-            let runs = super::super::runs(&items.iter().map(|i| (i.to, i.at, i.len)).collect::<Vec<_>>());
+            let runs = super::super::runs(
+                &items
+                    .iter()
+                    .map(|i| (i.to, i.at, i.len))
+                    .collect::<Vec<_>>(),
+            );
             let plan = plan(&items, &runs, 64 << 10, &[1 << 20; 6]).expect("rows");
-            assert_eq!(plan.barriers as usize, runs.len().saturating_sub(1), "case {case}");
+            assert_eq!(
+                plan.barriers as usize,
+                runs.len().saturating_sub(1),
+                "case {case}"
+            );
             let mut per_run: Vec<Vec<Step>> = vec![Vec::new()];
             for step in plan.steps {
                 if step == Step::Barrier {
@@ -812,29 +1055,55 @@ mod tests {
             let mut rows_of_copy: Vec<u64> = vec![0; n];
             for (run, steps) in runs.iter().zip(&per_run) {
                 let others: Vec<usize> = run.iter().copied().filter(|&i| !items[i].heap).collect();
-                let copies: Vec<&Vec<usize>> =
-                    steps.iter().filter_map(|s| if let Step::Copies(c) = s { Some(c) } else { None }).collect();
+                let copies: Vec<&Vec<usize>> = steps
+                    .iter()
+                    .filter_map(|s| {
+                        if let Step::Copies(c) = s {
+                            Some(c)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
                 assert_eq!(copies.len(), usize::from(!others.is_empty()), "case {case}");
                 if let Some(c) = copies.first() {
                     assert_eq!(**c, others, "case {case}: the run's other copies, in order");
                 }
                 let mut spans: Vec<(u64, u64)> = Vec::new();
                 for step in steps {
-                    let &Step::Dispatch { first, count, group } = step else { continue };
+                    let &Step::Dispatch {
+                        first,
+                        count,
+                        group,
+                    } = step
+                    else {
+                        continue;
+                    };
                     assert!((1..=GROUPS_MOST).contains(&count), "case {case}");
                     for row in &plan.rows[first as usize..(first + count) as usize] {
-                        assert_eq!(row.source / SOURCES as u32, group, "case {case}: the dispatch's sources");
+                        assert_eq!(
+                            row.source / SOURCES as u32,
+                            group,
+                            "case {case}: the dispatch's sources"
+                        );
                         spans.push((u64::from(row.dst), u64::from(row.dst + row.len)));
                     }
                 }
                 spans.sort_unstable();
-                assert!(spans.windows(2).all(|w| w[0].1 <= w[1].0), "case {case}: rows of a run share no byte");
+                assert!(
+                    spans.windows(2).all(|w| w[0].1 <= w[1].0),
+                    "case {case}: rows of a run share no byte"
+                );
                 for &i in run.iter().filter(|&&i| items[i].heap) {
                     rows_of_copy[i] = items[i].len;
                 }
             }
             let bytes: u64 = plan.rows.iter().map(|r| u64::from(r.len)).sum();
-            assert_eq!(bytes, rows_of_copy.iter().sum::<u64>(), "case {case}: the rows hold the kept copies' bytes");
+            assert_eq!(
+                bytes,
+                rows_of_copy.iter().sum::<u64>(),
+                "case {case}: the rows hold the kept copies' bytes"
+            );
             assert_eq!(plan.bytes, bytes, "case {case}");
         }
     }
@@ -843,18 +1112,56 @@ mod tests {
     /// another class's copy writes the card buffer; a send of copies out of arenas does not.
     #[test]
     fn a_send_with_a_heap_copy_of_its_own_buffer_goes_as_copies() {
-        let own = Item { arena: false, ..heap(0, 0, 0, 64) };
-        let other = Item { heap: false, ..heap(0, 0, 128, 64) };
+        let own = Item {
+            arena: false,
+            ..heap(0, 0, 0, 64)
+        };
+        let other = Item {
+            heap: false,
+            ..heap(0, 0, 128, 64)
+        };
         let card = 1 << 16;
-        assert_eq!(plan(&[heap(0, 0, 0, 64), own], &[vec![0, 1]], card, &[1 << 20]).err(), Some(Kept::Own));
-        assert_eq!(plan(&[heap(0, 0, 0, 64), other], &[vec![0, 1]], card, &[1 << 20]).err(), Some(Kept::Other));
-        let two_cards = Item { to: 9, ..heap(0, 0, 128, 64) };
-        assert_eq!(plan(&[heap(0, 0, 0, 64), two_cards], &[vec![0, 1]], card, &[1 << 20]).err(), Some(Kept::Other));
-        assert_eq!(plan(&[heap(0, 0, 0, 64)], &[vec![0]], 1 << 32, &[1 << 20]).err(), Some(Kept::Other), "past 32 bits");
+        assert_eq!(
+            plan(&[heap(0, 0, 0, 64), own], &[vec![0, 1]], card, &[1 << 20]).err(),
+            Some(Kept::Own)
+        );
+        assert_eq!(
+            plan(&[heap(0, 0, 0, 64), other], &[vec![0, 1]], card, &[1 << 20]).err(),
+            Some(Kept::Other)
+        );
+        let two_cards = Item {
+            to: 9,
+            ..heap(0, 0, 128, 64)
+        };
+        assert_eq!(
+            plan(
+                &[heap(0, 0, 0, 64), two_cards],
+                &[vec![0, 1]],
+                card,
+                &[1 << 20]
+            )
+            .err(),
+            Some(Kept::Other)
+        );
+        assert_eq!(
+            plan(&[heap(0, 0, 0, 64)], &[vec![0]], 1 << 32, &[1 << 20]).err(),
+            Some(Kept::Other),
+            "past 32 bits"
+        );
         // The shader's loop steps 256 bytes a word at a time: a card within a chunk of 2^32 could wrap it.
         let near = u64::from(u32::MAX) - CHUNK + 1;
-        assert_eq!(plan(&[heap(0, 0, 0, 64)], &[vec![0]], near, &[1 << 20]).err(), Some(Kept::Other), "a chunk from 2^32");
-        let fine = plan(&[heap(0, 0, 0, 64), heap(0, 64, 64, 64)], &[vec![0, 1]], card, &[1 << 20]).expect("rows");
+        assert_eq!(
+            plan(&[heap(0, 0, 0, 64)], &[vec![0]], near, &[1 << 20]).err(),
+            Some(Kept::Other),
+            "a chunk from 2^32"
+        );
+        let fine = plan(
+            &[heap(0, 0, 0, 64), heap(0, 64, 64, 64)],
+            &[vec![0, 1]],
+            card,
+            &[1 << 20],
+        )
+        .expect("rows");
         assert_eq!((fine.copies, fine.rows.len(), fine.dispatches), (2, 2, 1));
     }
 
@@ -864,10 +1171,25 @@ mod tests {
     fn more_rows_than_a_dispatch_takes_go_in_several_from_their_first_row() {
         let items: Vec<Item> = (0..70_000u64).map(|i| heap(0, i, i * 2, 1)).collect();
         let plan = plan(&items, &[(0..70_000).collect()], 1 << 20, &[1 << 20]).expect("rows");
-        let dispatches: Vec<&Step> = plan.steps.iter().filter(|s| matches!(s, Step::Dispatch { .. })).collect();
+        let dispatches: Vec<&Step> = plan
+            .steps
+            .iter()
+            .filter(|s| matches!(s, Step::Dispatch { .. }))
+            .collect();
         assert_eq!(
             dispatches,
-            [&Step::Dispatch { first: 0, count: 65_535, group: 0 }, &Step::Dispatch { first: 65_535, count: 4_465, group: 0 }]
+            [
+                &Step::Dispatch {
+                    first: 0,
+                    count: 65_535,
+                    group: 0
+                },
+                &Step::Dispatch {
+                    first: 65_535,
+                    count: 4_465,
+                    group: 0
+                }
+            ]
         );
         assert_eq!((plan.rows.len(), plan.dispatches), (70_000, 2));
     }
@@ -880,10 +1202,27 @@ mod tests {
         let plan = plan(&items, &[(0..5).collect()], 1 << 16, &[1 << 20; 5]).expect("rows");
         assert_eq!(
             plan.steps,
-            [Step::Dispatch { first: 0, count: 4, group: 0 }, Step::Dispatch { first: 4, count: 1, group: 1 }]
+            [
+                Step::Dispatch {
+                    first: 0,
+                    count: 4,
+                    group: 0
+                },
+                Step::Dispatch {
+                    first: 4,
+                    count: 1,
+                    group: 1
+                }
+            ]
         );
-        assert_eq!(plan.rows.iter().map(|r| r.source).collect::<Vec<_>>(), [3, 2, 1, 0, 4]);
-        assert_eq!(plan.rows.iter().map(|r| r.dst).collect::<Vec<_>>(), [16, 32, 48, 64, 0]);
+        assert_eq!(
+            plan.rows.iter().map(|r| r.source).collect::<Vec<_>>(),
+            [3, 2, 1, 0, 4]
+        );
+        assert_eq!(
+            plan.rows.iter().map(|r| r.dst).collect::<Vec<_>>(),
+            [16, 32, 48, 64, 0]
+        );
     }
 
     /// A copy past the card's last word or its source's (each taken down to 4: the shader writes and reads whole words,
@@ -895,15 +1234,29 @@ mod tests {
         let rows = plan(&fine, &[(0..3).collect()], 70, &[4096, 1022]).expect("rows");
         assert_eq!(rows.copies, 3);
         let past_card = [heap(0, 0, 0, 16), heap(0, 0, 64, 5)];
-        assert_eq!(plan(&past_card, &[vec![0, 1]], 70, &[4096]).err(), Some(Kept::Past), "65..69 of a card of 70");
+        assert_eq!(
+            plan(&past_card, &[vec![0, 1]], 70, &[4096]).err(),
+            Some(Kept::Past),
+            "65..69 of a card of 70"
+        );
         let past_source = [heap(0, 0, 0, 16), heap(1, 1018, 24, 3)];
-        assert_eq!(plan(&past_source, &[vec![0, 1]], 70, &[4096, 1022]).err(), Some(Kept::Past), "1021 of a source of 1022");
+        assert_eq!(
+            plan(&past_source, &[vec![0, 1]], 70, &[4096, 1022]).err(),
+            Some(Kept::Past),
+            "1021 of a source of 1022"
+        );
     }
 
     /// The words written in part are counted: a row from 2 to 9 (two edges) and one on 4 at both ends (none).
     #[test]
     fn the_words_written_in_part_are_counted() {
-        let plan = plan(&[heap(0, 0, 2, 7), heap(0, 0, 16, 8)], &[vec![0, 1]], 64, &[4096]).expect("rows");
+        let plan = plan(
+            &[heap(0, 0, 2, 7), heap(0, 0, 16, 8)],
+            &[vec![0, 1]],
+            64,
+            &[4096],
+        )
+        .expect("rows");
         assert_eq!(plan.masked, 2);
     }
 
@@ -912,20 +1265,33 @@ mod tests {
     #[test]
     fn the_shader_compiles_and_its_pipeline_is_made() {
         let _turn = crate::indirect::tests::warp_turn();
-        let Some(device) = crate::inplace::tests::warp() else { return };
+        let Some(device) = crate::inplace::tests::warp() else {
+            return;
+        };
         assert!(pass(&device).is_some(), "the pass is made");
     }
 
     /// The value's variant: `staged` stages, `check` checks, `staged-check` both, `1` and others neither.
     #[test]
     fn the_switchs_value_asks_for_staging_and_the_check() {
-        let v = |staged, check| Variant { staged, check, queue: false };
+        let v = |staged, check| Variant {
+            staged,
+            check,
+            queue: false,
+        };
         assert_eq!(variant(Some("1")), v(false, false));
         assert_eq!(variant(Some("check")), v(false, true));
         assert_eq!(variant(Some("staged")), v(true, false));
         assert_eq!(variant(Some("staged-check")), v(true, true));
         assert_eq!(variant(None), v(false, false));
-        assert_eq!(variant(Some("queue")), Variant { staged: false, check: false, queue: true });
+        assert_eq!(
+            variant(Some("queue")),
+            Variant {
+                staged: false,
+                check: false,
+                queue: true
+            }
+        );
     }
 
     /// The staging copies one range for each source the kept copies of the fed heap read, two where its copies are
@@ -935,15 +1301,24 @@ mod tests {
     fn the_staging_copies_each_source_range_once_and_every_row_reads_its_bytes() {
         let mut next = random(0x5eed_0005);
         let widths = [1 << 20, (1 << 20) - 3, 1 << 20, 1 << 20, 1 << 20, 1 << 20];
-        let sources: Vec<Vec<u8>> =
-            (0..6).map(|k| (0..widths[k] as usize).map(|i| ((i * 7 + k * 13) % 251 + 1) as u8).collect()).collect();
+        let sources: Vec<Vec<u8>> = (0..6)
+            .map(|k| {
+                (0..widths[k] as usize)
+                    .map(|i| ((i * 7 + k * 13) % 251 + 1) as u8)
+                    .collect()
+            })
+            .collect();
         for case in 0..300 {
             let n = 1 + (next() % 30) as usize;
             let items: Vec<Item> = (0..n)
                 .map(|i| {
                     let source = (next() % 6) as usize;
                     // Near one another (one range), now and then far (a range of its own).
-                    let base = if next().is_multiple_of(5) { 600_000 } else { 1000 * source as u64 };
+                    let base = if next().is_multiple_of(5) {
+                        600_000
+                    } else {
+                        1000 * source as u64
+                    };
                     let len = 1 + next() % 3000;
                     let offset = (base + next() % 20_000).min(widths[source] - len);
                     heap(source, offset, 4096 * i as u64, len)
@@ -956,14 +1331,26 @@ mod tests {
             let mut buffer = vec![0u8; stage.bytes as usize];
             for c in &stage.copies {
                 assert!(c.from % 16 == 0 && c.at % 16 == 0, "case {case}: {c:?}");
-                assert!(c.from + c.len <= widths[c.source] && c.at + c.len <= stage.bytes, "case {case}: {c:?}");
-                buffer[c.at as usize..(c.at + c.len) as usize]
-                    .copy_from_slice(&sources[c.source][c.from as usize..(c.from + c.len) as usize]);
+                assert!(
+                    c.from + c.len <= widths[c.source] && c.at + c.len <= stage.bytes,
+                    "case {case}: {c:?}"
+                );
+                buffer[c.at as usize..(c.at + c.len) as usize].copy_from_slice(
+                    &sources[c.source][c.from as usize..(c.from + c.len) as usize],
+                );
             }
             for &i in &kept {
                 let (was, now) = (items[i], staged[i]);
-                assert_eq!((now.source, now.arena, now.at, now.len), (0, true, was.at, was.len), "case {case}");
-                assert_eq!(now.offset % 16, was.offset % 16, "case {case}: the place mod 16 stays");
+                assert_eq!(
+                    (now.source, now.arena, now.at, now.len),
+                    (0, true, was.at, was.len),
+                    "case {case}"
+                );
+                assert_eq!(
+                    now.offset % 16,
+                    was.offset % 16,
+                    "case {case}: the place mod 16 stays"
+                );
                 assert_eq!(
                     &buffer[now.offset as usize..(now.offset + now.len) as usize],
                     &sources[was.source][was.offset as usize..(was.offset + was.len) as usize],
@@ -971,13 +1358,20 @@ mod tests {
                 );
             }
             for i in (0..n).filter(|i| !kept.contains(i)) {
-                assert_eq!((staged[i].source, staged[i].offset), (items[i].source, items[i].offset), "left out");
+                assert_eq!(
+                    (staged[i].source, staged[i].offset),
+                    (items[i].source, items[i].offset),
+                    "left out"
+                );
             }
             // Ranges of one source are further apart than the gap.
             let mut by_source = stage.copies.clone();
             by_source.sort_by_key(|c| (c.source, c.from));
             for w in by_source.windows(2).filter(|w| w[0].source == w[1].source) {
-                assert!(w[1].from > w[0].from + w[0].len + STAGE_GAP - 32, "case {case}: {w:?}");
+                assert!(
+                    w[1].from > w[0].from + w[0].len + STAGE_GAP - 32,
+                    "case {case}: {w:?}"
+                );
             }
         }
     }
@@ -990,15 +1384,33 @@ mod tests {
         let close = [heap(0, 100, 0, 50), heap(0, 3000, 64, 50)];
         assert_eq!(
             stage(&close, &[vec![0, 1]], &widths, 1 << 30).0,
-            Stage { copies: vec![StageCopy { source: 0, from: 96, len: 2960, at: 0 }], bytes: 2960 }
+            Stage {
+                copies: vec![StageCopy {
+                    source: 0,
+                    from: 96,
+                    len: 2960,
+                    at: 0
+                }],
+                bytes: 2960
+            }
         );
         let far = [heap(0, 100, 0, 50), heap(0, 2 << 20, 64, 50)];
         assert_eq!(
             stage(&far, &[vec![0, 1]], &widths, 1 << 30).0,
             Stage {
                 copies: vec![
-                    StageCopy { source: 0, from: 96, len: 64, at: 0 },
-                    StageCopy { source: 0, from: 2 << 20, len: 64, at: 64 }
+                    StageCopy {
+                        source: 0,
+                        from: 96,
+                        len: 64,
+                        at: 0
+                    },
+                    StageCopy {
+                        source: 0,
+                        from: 2 << 20,
+                        len: 64,
+                        at: 64
+                    }
                 ],
                 bytes: 128
             }
@@ -1009,16 +1421,47 @@ mod tests {
     /// arena piece; a larger one is left as it was (the plan keeps the send as copies); a copy past its source's bytes is
     /// left for the plan to refuse.
     #[test]
-    fn an_own_buffer_copy_is_staged_up_to_the_most_and_one_past_its_source_keeps_the_send_as_copies() {
-        let own = |len| Item { arena: false, ..heap(1, 0, 4096, len) };
-        let (stage_small, small) = stage(&[heap(0, 8, 0, 40), own(1000)], &[vec![0, 1]], &[4096, 1000], 1024);
-        assert_eq!((small[1].arena, small[1].source, stage_small.copies.len()), (true, 0, 2));
-        let (_, large) = stage(&[heap(0, 8, 0, 40), own(2000)], &[vec![0, 1]], &[4096, 2000], 1024);
-        assert_eq!((large[1].arena, large[1].source, large[1].offset), (false, 1, 0), "left as it was");
-        assert_eq!(plan(&large, &[vec![0, 1]], 1 << 16, &[1 << 20]).err(), Some(Kept::Own));
+    fn an_own_buffer_copy_is_staged_up_to_the_most_and_one_past_its_source_keeps_the_send_as_copies()
+     {
+        let own = |len| Item {
+            arena: false,
+            ..heap(1, 0, 4096, len)
+        };
+        let (stage_small, small) = stage(
+            &[heap(0, 8, 0, 40), own(1000)],
+            &[vec![0, 1]],
+            &[4096, 1000],
+            1024,
+        );
+        assert_eq!(
+            (small[1].arena, small[1].source, stage_small.copies.len()),
+            (true, 0, 2)
+        );
+        let (_, large) = stage(
+            &[heap(0, 8, 0, 40), own(2000)],
+            &[vec![0, 1]],
+            &[4096, 2000],
+            1024,
+        );
+        assert_eq!(
+            (large[1].arena, large[1].source, large[1].offset),
+            (false, 1, 0),
+            "left as it was"
+        );
+        assert_eq!(
+            plan(&large, &[vec![0, 1]], 1 << 16, &[1 << 20]).err(),
+            Some(Kept::Own)
+        );
         let past = [heap(0, 8, 0, 40), heap(1, 990, 64, 20)];
         let (stage_past, staged) = stage(&past, &[vec![0, 1]], &[4096, 1000], 1024);
-        assert_eq!(stage_past.copies.len(), 1, "nothing staged of the copy past its source");
-        assert_eq!(plan(&staged, &[vec![0, 1]], 1 << 16, &[stage_past.bytes]).err(), Some(Kept::Past));
+        assert_eq!(
+            stage_past.copies.len(),
+            1,
+            "nothing staged of the copy past its source"
+        );
+        assert_eq!(
+            plan(&staged, &[vec![0, 1]], 1 << 16, &[stage_past.bytes]).err(),
+            Some(Kept::Past)
+        );
     }
 }
