@@ -746,7 +746,7 @@ pub fn capacities(blake3_hex: &str) -> Option<&'static Capacities> {
 #[derive(Debug, Clone, Copy)]
 pub struct RangeAllocator {
     pub blake3: &'static str,
-    /// the slot ensure(this, size, slot) -> usize` (`.pdata` 0xBC0380..0xBC0442, one caller at +0x82CD41): reads slot
+    /// The slot ensure, `(this, size, slot) -> usize` (`.pdata` 0xBC0380..0xBC0442, one caller at +0x82CD41): reads slot
     /// A's and slot B's sizes, frees and allocates on whichever is short, and ends in a tail call that reads the slot
     /// again. Wrapped whole, so the read, the helpers and the tail call are one step under the allocator's lock.
     pub slot_ensure: Function,
@@ -825,12 +825,18 @@ mod range_allocator_tests {
         assert!(f.rip_relative.is_empty());
     }
 
-    /// The two list heads are adjacent globals after the watermark, as the free-node patch assumes.
+    /// The allocator's globals where the build has them: the u32 capacity, the u16 watermark 0x12 bytes on, then the
+    /// two u16 list heads right after it, as the free-node patch and its one-shot line read them; and the slot ensure's
+    /// entry is its four pushes and the frame's allocation.
     #[test]
-    fn the_list_heads_are_adjacent() {
+    fn the_globals_and_the_entry_are_the_builds() {
         let r = range_allocator(BUILD).expect("the build's entry");
+        assert_eq!(r.capacity, 0x908_F01C);
+        assert_eq!(r.watermark, r.capacity + 0x12);
+        assert_eq!(r.head_a, r.watermark + 2);
         assert_eq!(r.head_b, r.head_a + 2);
-        assert!(r.watermark < r.head_a && r.capacity < r.watermark);
+        assert_eq!(&r.slot_ensure.entry[..8], &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28]);
+        assert_eq!((r.lock_object, r.lock, r.unlock), (0x76B_8E70, 0x4B40, 0x4D9_DAB0));
         assert!(range_allocator("00").is_none());
     }
 }

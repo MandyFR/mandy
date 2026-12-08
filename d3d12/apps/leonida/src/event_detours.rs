@@ -262,7 +262,7 @@ pub fn range_allocator(blake3_hex: &str, base: usize) {
     // SAFETY: as above; the patch replaces bytes it compares first with as many.
     match unsafe { leonida_loader::detour::patch(base + p.rva, p.old, p.new) } {
         Ok(()) => tracing::info!("hook: the range allocator's free-node check at title+{:#x} rejects the -1 link", p.rva),
-        Err(e) => tracing::warn!("hook: the range allocator's free-node check at title+{:#x} not patched: {e}", p.rva),
+        Err(e) => tracing::warn!("hook: the range allocator's free-node check at title+{:#x} not patched: {e}; {WITHOUT}", p.rva),
     }
 }
 
