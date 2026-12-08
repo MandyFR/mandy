@@ -1028,7 +1028,7 @@ fn watch_child(
             break STACK_OVERFLOW.into();
         }
         match status {
-            Ok(Some(status)) => return (made, Some(status.to_string())),
+            Ok(Some(status)) => return (made, Some(stopped_or(status.to_string()))),
             Err(error) => break error.to_string(),
             Ok(None) => {}
         }
@@ -1048,8 +1048,24 @@ fn watch_child(
     } else {
         why
     };
-    (made, Some(why))
+    (made, Some(stopped_or(why)))
 }
+
+/// The reason a process to make pipelines ended, as an interrupt ([`known::interrupted`]) when the player stopped
+/// the precompile: the launcher writes `LEONIDA_STOP_MARKER` before it ends the process tree with `taskkill /F`,
+/// whose exit code (1) cannot be told from a crash. Without the marker, `why` as it is.
+fn stopped_or(why: String) -> String {
+    let asked = std::env::var_os("LEONIDA_STOP_MARKER").is_some_and(|path| std::path::Path::new(&path).exists());
+    stopped_or_with(why, asked)
+}
+
+fn stopped_or_with(why: String, stop_asked: bool) -> String {
+    if stop_asked { STOPPED_BY_THE_PLAYER.to_owned() } else { why }
+}
+
+/// What an ending the player asked for is noted as: the exit code of an interrupt (STATUS_CONTROL_C_EXIT), which
+/// [`known::interrupted`] recognises everywhere a reason is read.
+const STOPPED_BY_THE_PLAYER: &str = "exit code: 0xc000013a";
 
 fn is_stack_overflow(line: &[u8]) -> bool {
     let line = line.trim_ascii();
@@ -1183,6 +1199,17 @@ fn make_here(dir: &Path, these: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// A process the player stopped from the launcher (its marker written before `taskkill /F`) ends as an
+    /// interrupt, whatever its exit code; without the marker its reason stays as it was.
+    #[test]
+    fn a_stop_the_player_asked_for_is_an_interrupt() {
+        let ended = stopped_or_with("exit code: 1".to_owned(), true);
+        assert!(known::interrupted(&ended), "{ended}");
+        assert_eq!(stopped_or_with("exit code: 1".to_owned(), false), "exit code: 1");
+        assert!(!known::interrupted(&stopped_or_with("exit code: 0xc0000005".to_owned(), false)));
+        assert!(failed_line("fp", &ended).is_none(), "no library failure either");
+    }
+
     use super::*;
 
     #[test]
