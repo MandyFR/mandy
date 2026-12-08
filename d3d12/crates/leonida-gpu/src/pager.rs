@@ -210,28 +210,43 @@ fn lower_budget() {
         );
         return;
     }
-    let mut categories = [[0u64; 2]; CATEGORIES];
-    for (i, c) in categories.iter_mut().enumerate() {
-        let at = (t.categories + i * 8) as *mut u64;
+    let mut before = [0u64; CATEGORIES];
+    for (i, budget) in before.iter_mut().enumerate() {
         // SAFETY: the title's ten budgets, eight bytes each, in its mapped
         // image; its init thread is in the pager's init and nothing reads
         // them before a hand-out.
-        unsafe {
-            c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
-            at.write_volatile(c[1]);
-        }
+        *budget = unsafe { ((t.categories + i * 8) as *const u64).read_volatile() };
+    }
+    let after = lowered(own, asked, before);
+    for (i, &budget) in after.iter().enumerate() {
+        // SAFETY: the title's ten budgets, as above.
+        unsafe { ((t.categories + i * 8) as *mut u64).write_volatile(budget) };
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
-    let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
+    let mb = |budgets: &[u64; CATEGORIES]| {
+        budgets.iter().map(|&b| format!("{:.1}", b as f64 / 1048576.0)).collect::<Vec<_>>().join(", ")
+    };
     tracing::info!(
         "streamed memory: the title's pool budget lowered from {} MB to {} MB (LEONIDA_EVENT_STREAM_BUDGET_MB), its category budgets from {} MB to {} MB",
         own >> 20,
         asked >> 20,
-        mb(0),
-        mb(1)
+        mb(&before),
+        mb(&after)
     );
+}
+
+/// The category budgets `categories` become when the launch's pool budget `asked` takes the place
+/// of the title's `own`: each in the same ratio, rounded down to 64 KiB, as the title counts its use
+/// (a small page is refused where the use equals the budget). The pool itself becomes `asked`; that
+/// `own` is not zero and `asked` is below it is [`lower_budget`]'s to check, so this stays a function
+/// of numbers, tested without a title (`tests::lowered_*`).
+fn lowered(own: u64, asked: u64, categories: [u64; CATEGORIES]) -> [u64; CATEGORIES] {
+    let mut lowered = [0u64; CATEGORIES];
+    for (at, &budget) in categories.iter().enumerate() {
+        lowered[at] = ((u128::from(budget) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
+    }
+    lowered
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
@@ -1194,5 +1209,30 @@ mod tests {
         // SAFETY: as above.
         assert!(!unsafe { alloc_map(refused.as_mut_ptr().cast()) });
         assert_eq!(STARVED.load(Relaxed) & 0xff, 1);
+    }
+
+    /// The category budgets a run showed (SH-B2500: a `-SeriesX` profile's pool of 6236 MB, a launch
+    /// asking for 2500 MB) worked out in 64 KiB pages: the same ratio, rounded down.
+    #[test]
+    fn lowered_categories_keep_the_ratio_in_64_kib_pages() {
+        const MIB: u64 = 1 << 20;
+        let before = [1855, 246, 200, 80, 100, 64, 8, 64, 1, 0].map(|mb| mb * MIB);
+        let after = lowered(6236 * MIB, 2500 * MIB, before).map(|b| b / 65536);
+        // (The run's line, in MB: 743.6, 98.6, 80.1, 32.1, 40.1, 25.6, 3.2, 25.6, 0.4, 0.0.)
+        assert_eq!(after, [11898, 1577, 1282, 513, 641, 410, 51, 410, 6, 0]);
+    }
+
+    /// Every budget comes back a whole number of the title's 64 KiB pages, none is ever raised, and one
+    /// so small that its share is under a page becomes none.
+    #[test]
+    fn lowered_categories_are_pages_and_never_raised() {
+        let before = [0, 100 << 10, 1 << 20, 6236 << 20, 0, 0, 0, 0, 0, 0];
+        let after = lowered(6236 << 20, 2500 << 20, before);
+        assert_eq!(after[0], 0, "none stays none");
+        assert_eq!(after[1], 0, "40 KiB of a 64 KiB page is none");
+        assert!(after.iter().all(|&b| b % 65536 == 0), "{after:?}");
+        for (i, &was) in before.iter().enumerate() {
+            assert!(after[i] <= was, "raised budget {i}: {was} -> {}", after[i]);
+        }
     }
 }
