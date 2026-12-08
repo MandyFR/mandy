@@ -1,13 +1,13 @@
 """Records and reads the video-memory demotions of a run (VRAM -> RAM), 10 s at a time.
 
 On a small card, once the video memory goes over budget Windows moves allocations out of VRAM into system memory
-without an error: the picture slows down and nothing says why. The studio behind a large title reads that from
-Windows' own ETW traces (the video memory manager's provider, Microsoft-Windows-DxgKrnl / VidMm) in WPA. This tool
-does the two halves for our runs with the tools Windows and the Windows ADK already provide; it never downloads
-anything.
+without an error: the picture slows down and nothing says why, as the published Windows memory notes describe. Windows
+reports it in its own ETW traces (the video memory manager's provider, Microsoft-Windows-DxgKrnl / VidMm), which WPA
+displays. This tool does the two halves for our runs with the tools Windows and the Windows ADK already provide; it
+never downloads anything.
 
     python -I scripts/vidmm_trace.py start [--profile GPU]
-    python -I scripts/vidmm_trace.py stop [--out vidmm-20261208-101500.etl]
+    python -I scripts/vidmm_trace.py stop [--out "%TEMP%\\vidmm-20261208-101500.etl"]
     python -I scripts/vidmm_trace.py report <trace.etl> [--process leonida.exe | --pid N] [--bucket 10]
 
 start / stop
@@ -16,7 +16,8 @@ start / stop
     collects Microsoft-Windows-DxgKrnl. Both need `wpr.exe` (Windows Performance Recorder, shipped with Windows 10/11;
     otherwise part of the Windows ADK) and, on almost every PC, an elevated terminal: the script says so and does not
     try to get the rights itself. Nothing is captured unless you run `start`; do not run either command while a
-    measured game run is going.
+    measured game run is going. Without `--out`, `stop` writes the trace to the system temp folder: a `.etl` can carry
+    game paths and names, so it must never land in the repository (`*.etl` is also git-ignored).
 
 report
     `report` turns the trace into a CSV of events, finds the eviction and demotion events of the game process and
@@ -27,7 +28,9 @@ report
     The output is numbers only: no path, no resource name, nothing from the game. Column names are matched loosely
     (a column whose header holds "timestamp", "event", "process"/"image", "bytes"/"size"/"length"), so an export from
     WPA or tracerpt works as long as it carries a time, an event name and a process (or a process id with `--pid`).
-    `tracerpt` does not export the image name; when only a process id is present, pass the game's `--pid`.
+    `tracerpt` does not export the image name; when only a process id is present, pass the game's `--pid`. The table
+    ends with a `dropped_rows` count: event rows for the process whose time could not be read are counted there, so a
+    window of zeros is never mistaken for an export that was silently ignored.
 
 Standard library only (`python -I`). All text this tool writes names newline="\\n".
 """
@@ -42,9 +45,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections import namedtuple
 
 BUCKET_SECONDS = 10
 DEFAULT_PROCESS = "leonida.exe"
+
+# One export's result: the 10 s buckets, and the event rows for the process whose time could not be read.
+Analysis = namedtuple("Analysis", ["buckets", "dropped"])
 
 # WPR/WPT live beside Windows or in the Windows ADK's Windows Performance Toolkit.
 ADK_DIRS = (
@@ -142,7 +149,7 @@ def cmd_stop(args):
     out = args.out
     if not out:
         stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-        out = f"vidmm-{stamp}.etl"
+        out = os.path.join(tempfile.gettempdir(), f"vidmm-{stamp}.etl")
     return subprocess.run([wpr, "-stop", out], check=False).returncode
 
 
@@ -163,8 +170,11 @@ def _read_text(path):
 
 
 def _delimiter(text):
-    first = text.splitlines()[0] if text.splitlines() else ""
-    return "\t" if first.count("\t") > first.count(",") else ","
+    """Tab vs comma, decided on the first non-empty line so a leading blank line does not pick the wrong one."""
+    for line in text.splitlines():
+        if line.strip():
+            return "\t" if line.count("\t") > line.count(",") else ","
+    return ","
 
 
 def _cell(row, index):
@@ -203,8 +213,10 @@ def _parse_time(value):
     s = value.strip()
     if not s:
         return None
-    if ":" in s:
-        parts = s.split(":")
+    # A timestamp may carry a date first ("12/08/2026 15:04:05.123"); the time is the last whitespace field.
+    token = s.rsplit(None, 1)[-1]
+    if ":" in token:
+        parts = token.split(":")
         if len(parts) != 3:
             return None
         try:
@@ -212,7 +224,7 @@ def _parse_time(value):
         except ValueError:
             return None
     try:
-        return float(s.replace(",", "."))
+        return float(token.replace(",", "."))
     except ValueError:
         return None
 
@@ -252,7 +264,11 @@ def _empty_bucket():
 
 
 def analyze_csv(path, process=DEFAULT_PROCESS, pid=None, bucket_seconds=BUCKET_SECONDS):
-    """10 s windows of eviction/demotion counts and bytes for one process, from a CSV export."""
+    """10 s windows of eviction/demotion counts and bytes for one process, from a CSV export.
+
+    Returns an Analysis: `buckets` keyed by window start, and `dropped`, the number of event rows for the process
+    whose time could not be read, so a table of zeros is never confused with an export that was silently ignored.
+    """
     if bucket_seconds <= 0:
         raise ValueError("bucket_seconds must be positive")
     text = _read_text(path)
@@ -281,6 +297,7 @@ def analyze_csv(path, process=DEFAULT_PROCESS, pid=None, bucket_seconds=BUCKET_S
         raise ExportFormatError("the export has no process column; use an export with a process name, or --pid")
 
     buckets = {}
+    dropped = 0
     for row in reader:
         kind = _category(_cell(row, columns["event"]))
         if kind is None:
@@ -292,6 +309,7 @@ def analyze_csv(path, process=DEFAULT_PROCESS, pid=None, bucket_seconds=BUCKET_S
             continue
         seconds = _parse_time(_cell(row, columns["time"]))
         if seconds is None:
+            dropped += 1
             continue
         start = int(seconds // bucket_seconds) * bucket_seconds
         bucket = buckets.setdefault(start, _empty_bucket())
@@ -300,7 +318,7 @@ def analyze_csv(path, process=DEFAULT_PROCESS, pid=None, bucket_seconds=BUCKET_S
         else:
             bucket["evictions"] += 1
         bucket["bytes"] += _parse_int(_cell(row, columns["bytes"]))
-    return buckets
+    return Analysis(buckets, dropped)
 
 
 def merge_buckets(into, more):
@@ -312,20 +330,25 @@ def merge_buckets(into, more):
     return into
 
 
-def format_table(buckets, bucket_seconds=BUCKET_SECONDS):
-    """The numbers-only table: one line per window plus a total, no path or resource name."""
-    if not buckets:
-        return "no eviction or demotion event for this process in the capture\n"
-    low, high = min(buckets), max(buckets)
-    lines = [f"{'window_s':>10}{'evictions':>12}{'demotions':>12}{'bytes_moved':>18}"]
-    total = _empty_bucket()
-    for start in range(low, high + bucket_seconds, bucket_seconds):
-        bucket = buckets.get(start, _empty_bucket())
-        lines.append(f"{start:>10}{bucket['evictions']:>12}{bucket['demotions']:>12}{bucket['bytes']:>18}")
-        total["evictions"] += bucket["evictions"]
-        total["demotions"] += bucket["demotions"]
-        total["bytes"] += bucket["bytes"]
-    lines.append(f"{'total':>10}{total['evictions']:>12}{total['demotions']:>12}{total['bytes']:>18}")
+def format_table(buckets, bucket_seconds=BUCKET_SECONDS, dropped=0):
+    """The numbers-only table: one window per line, a total, and the count of rows dropped for an unreadable time."""
+    header = f"{'window_s':>10}{'evictions':>12}{'demotions':>12}{'bytes_moved':>18}"
+    if buckets:
+        low, high = min(buckets), max(buckets)
+        lines = [header]
+        total = _empty_bucket()
+        for start in range(low, high + bucket_seconds, bucket_seconds):
+            bucket = buckets.get(start, _empty_bucket())
+            lines.append(f"{start:>10}{bucket['evictions']:>12}{bucket['demotions']:>12}{bucket['bytes']:>18}")
+            total["evictions"] += bucket["evictions"]
+            total["demotions"] += bucket["demotions"]
+            total["bytes"] += bucket["bytes"]
+        lines.append(f"{'total':>10}{total['evictions']:>12}{total['demotions']:>12}{total['bytes']:>18}")
+    elif dropped:
+        lines = [header, "no eviction or demotion event with a readable time for this process"]
+    else:
+        lines = [header, "no eviction or demotion event for this process in the capture"]
+    lines.append(f"{'dropped_rows':>10}{dropped:>12}")
     return "\n".join(lines) + "\n"
 
 
@@ -367,21 +390,24 @@ def cmd_report(args):
         exports, cleanup = export_etl(trace, args.wpa_profile)
     try:
         buckets = {}
+        dropped = 0
         used = 0
         first_error = None
         for export in exports:
             try:
-                merge_buckets(buckets, analyze_csv(export, args.process, args.pid, args.bucket))
+                analysis = analyze_csv(export, args.process, args.pid, args.bucket)
             except ExportFormatError as error:
                 first_error = first_error or error
                 continue
+            merge_buckets(buckets, analysis.buckets)
+            dropped += analysis.dropped
             used += 1
         if used == 0 and first_error is not None:
             raise first_error
     finally:
         if cleanup:
             shutil.rmtree(cleanup, ignore_errors=True)
-    sys.stdout.write(format_table(buckets, args.bucket))
+    sys.stdout.write(format_table(buckets, args.bucket, dropped))
     return 0
 
 
@@ -399,7 +425,7 @@ def build_parser():
     start.set_defaults(func=cmd_start)
 
     stop = sub.add_parser("stop", help="stop the capture and write the .etl (needs administrator)")
-    stop.add_argument("--out", help="output .etl (default vidmm-<timestamp>.etl)")
+    stop.add_argument("--out", help="output .etl (default: the temp folder, vidmm-<timestamp>.etl)")
     stop.set_defaults(func=cmd_stop)
 
     report = sub.add_parser("report", help="print the 10 s eviction/demotion table of an .etl or .csv export")

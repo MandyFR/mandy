@@ -25,6 +25,9 @@ RpfPreview/
 *.ogg
 *.wav
 *.navmesh-decode.json
+# ETW captures (scripts/vidmm_trace.py) can carry paths and names from the game; keep them out of the repo.
+*.etl
+*.etlx
 
 # ---- build output and caches ----
 /ucode.elf

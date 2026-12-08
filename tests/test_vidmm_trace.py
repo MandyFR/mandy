@@ -57,8 +57,9 @@ class AnalyzeTests(unittest.TestCase):
                 [30.0, "leonida.exe", "Present", 5],
             ],
         )
-        buckets = vidmm_trace.analyze_csv(path)
-        self.assertEqual(buckets, {
+        analysis = vidmm_trace.analyze_csv(path)
+        self.assertEqual(analysis.dropped, 0)
+        self.assertEqual(analysis.buckets, {
             0: {"evictions": 1, "demotions": 1, "bytes": 1048576 + 2048},
             10: {"evictions": 0, "demotions": 1, "bytes": 4096},
             20: {"evictions": 1, "demotions": 0, "bytes": 7},
@@ -74,23 +75,82 @@ class AnalyzeTests(unittest.TestCase):
                 [2.0, 99, "Demote", 200],
             ],
         )
-        buckets = vidmm_trace.analyze_csv(path, pid=4242)
-        self.assertEqual(buckets, {0: {"evictions": 0, "demotions": 1, "bytes": 100}})
+        analysis = vidmm_trace.analyze_csv(path, pid=4242)
+        self.assertEqual(analysis.buckets, {0: {"evictions": 0, "demotions": 1, "bytes": 100}})
 
     def test_tab_delimited_export_and_clock_times(self):
         path = self.path("tab.csv")
         with open(path, "w", encoding="utf-8", newline="") as f:
             f.write("TimeStamp\tProcess\tEvent Name\tBytes\n")
             f.write("00:00:11.500\tleonida.exe\tDemote\t512\n")
-        buckets = vidmm_trace.analyze_csv(path)
-        self.assertEqual(buckets, {10: {"evictions": 0, "demotions": 1, "bytes": 512}})
+        analysis = vidmm_trace.analyze_csv(path)
+        self.assertEqual(analysis.buckets, {10: {"evictions": 0, "demotions": 1, "bytes": 512}})
+
+    def test_tab_delimited_export_after_a_blank_line_is_not_read_as_csv(self):
+        path = self.path("tab-blank.csv")
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write("\n")
+            f.write("TimeStamp\tProcess\tEvent Name\tBytes\n")
+            f.write("1.500\tleonida.exe\tDemote\t512\n")
+        self.assertEqual(vidmm_trace._delimiter("\nTimeStamp\tProcess\tEvent\n"), "\t")
+        analysis = vidmm_trace.analyze_csv(path)
+        self.assertEqual(analysis.buckets, {0: {"evictions": 0, "demotions": 1, "bytes": 512}})
+
+    def test_timestamp_with_a_date_prefix_is_read(self):
+        path = self.path("dated.csv")
+        write_csv(
+            path,
+            ["TimeStamp", "Process", "Event", "Bytes"],
+            [
+                ["12/08/2026 15:04:05.123", "leonida.exe", "Demote", 64],
+                ["12/08/2026 00:00:01.000", "leonida.exe", "Evict", 8],
+            ],
+        )
+        analysis = vidmm_trace.analyze_csv(path)
+        self.assertEqual(analysis.dropped, 0)
+        self.assertEqual(analysis.buckets, {
+            0: {"evictions": 1, "demotions": 0, "bytes": 8},
+            54240: {"evictions": 0, "demotions": 1, "bytes": 64},
+        })
+
+    def test_unreadable_times_are_counted_not_silently_zeroed(self):
+        path = self.path("dropped.csv")
+        write_csv(
+            path,
+            ["TimeStamp", "Process", "Event", "Bytes"],
+            [
+                ["not-a-time", "leonida.exe", "Demote", 10],
+                ["4.0", "leonida.exe", "Demote", 20],
+            ],
+        )
+        analysis = vidmm_trace.analyze_csv(path)
+        self.assertEqual(analysis.dropped, 1)
+        self.assertEqual(analysis.buckets, {0: {"evictions": 0, "demotions": 1, "bytes": 20}})
+        table = vidmm_trace.format_table(analysis.buckets, dropped=analysis.dropped)
+        self.assertIn("dropped_rows", table)
+
+    def test_export_whose_times_all_fail_says_rows_were_dropped(self):
+        path = self.path("all-dropped.csv")
+        write_csv(path, ["TimeStamp", "Process", "Event", "Bytes"], [["bad", "leonida.exe", "Evict", 1]])
+        analysis = vidmm_trace.analyze_csv(path)
+        self.assertEqual(analysis.buckets, {})
+        self.assertEqual(analysis.dropped, 1)
+        table = vidmm_trace.format_table(analysis.buckets, dropped=analysis.dropped)
+        self.assertIn("dropped_rows", table)
+        self.assertNotIn("no eviction or demotion event for this process in the capture", table)
+
+    def test_zero_dropped_is_printed_too(self):
+        table = vidmm_trace.format_table({})
+        self.assertIn("dropped_rows", table)
 
     def test_table_is_numbers_only(self):
         path = self.path()
         write_csv(path, ["TimeStamp", "Process", "Event", "Bytes"], [[1.0, "leonida.exe", "Demote", 10]])
-        table = vidmm_trace.format_table(vidmm_trace.analyze_csv(path))
+        analysis = vidmm_trace.analyze_csv(path)
+        table = vidmm_trace.format_table(analysis.buckets, dropped=analysis.dropped)
         self.assertIn("window_s", table)
         self.assertIn("total", table)
+        self.assertIn("dropped_rows", table)
         self.assertNotIn("leonida", table.lower())
         self.assertNotIn(self.tmp.name, table)
 
@@ -126,6 +186,27 @@ class MissingToolTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("tracerpt", stderr.getvalue())
         self.assertIn("Windows ADK", stderr.getvalue())
+
+
+@unittest.skipUnless(os.name == "nt", "start/stop are Windows-only")
+class StopOutputTests(unittest.TestCase):
+    def test_stop_defaults_to_the_temp_folder_not_the_repository(self):
+        captured = {}
+
+        def fake_run(argv, check=False):
+            captured["argv"] = argv
+            return mock.Mock(returncode=0)
+
+        args = vidmm_trace.build_parser().parse_args(["stop"])
+        with mock.patch.object(vidmm_trace, "find_tool", return_value="wpr.exe"), \
+                mock.patch.object(vidmm_trace, "is_admin", return_value=True), \
+                mock.patch.object(vidmm_trace.subprocess, "run", side_effect=fake_run):
+            code = vidmm_trace.cmd_stop(args)
+        self.assertEqual(code, 0)
+        out = os.path.abspath(captured["argv"][-1])
+        self.assertTrue(out.lower().endswith(".etl"))
+        temp_root = os.path.abspath(tempfile.gettempdir())
+        self.assertEqual(os.path.commonpath([temp_root, out]), temp_root)
 
 
 class CommandLineTests(unittest.TestCase):
