@@ -71,8 +71,9 @@ pub(crate) struct Counters {
     cbv_copied: AtomicU64,
     submit_copies: AtomicU64,
     elsewhere: AtomicU64,
-    /// Table constant buffers read from title memory, by [`FROM`] reason, and
-    /// their bytes.
+    /// Table constant buffers read from title memory, by reason ([`FROM_OWNED`]: memory the GPU
+    /// owns, [`FROM_WRITTEN_PIECE`]: a piece a program writes, [`FROM_FLIGHTS`]: flights' writes),
+    /// and their bytes.
     constant_unread: [AtomicU64; REASONS],
     constant_unread_bytes: [AtomicU64; REASONS],
     seen: [AtomicU64; SEEN],
@@ -385,6 +386,23 @@ mod tests {
         assert!(line.contains("1 reads the GPU owns"), "{line}");
         assert!(line.contains("2 reads in a piece a program writes"), "{line}");
         assert!(line.contains("1 reads under flights' writes"), "{line}");
+        // The byte totals are MiB and say so: 256 + 128 + 128 + 64 bytes over one frame is 0.0 MiB.
+        assert!(line.contains("MiB"), "{line}");
+    }
+
+    /// The free count is the one the draw path calls, and it records nothing with the stats off: the
+    /// guard that saves the two atomics per unread constant. (`on()` reads the switch once, so a run with
+    /// it on cannot check this half; the counting half is `counts_add_up_and_reset` on a local `Counters`.)
+    #[test]
+    fn the_free_count_records_nothing_with_the_stats_off() {
+        if on() {
+            return;
+        }
+        constant_unread(FROM_OWNED, 64);
+        constant_unread(FROM_FLIGHTS, 128);
+        let s = COUNTERS.take();
+        assert_eq!(s.constant_unread, [0; REASONS]);
+        assert_eq!(s.constant_unread_bytes, [0; REASONS]);
     }
 
     #[test]
