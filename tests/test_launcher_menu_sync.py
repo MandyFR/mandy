@@ -255,6 +255,12 @@ class AdvancedOnlyTests(unittest.TestCase):
 
 
 class BetaCopyTests(unittest.TestCase):
+    def setUp(self):
+        # The beta flow as it works when a beta is offered (BETA_AVAILABLE); NoBetaTests covers none offered.
+        patcher = patch.object(launcher, "BETA_AVAILABLE", True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_the_copy_in_use_has_its_own_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             home, beta = os.path.join(tmp, "repo"), os.path.join(tmp, "repo-beta")

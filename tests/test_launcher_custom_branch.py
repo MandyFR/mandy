@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -24,6 +25,12 @@ def settings(**changes):
 
 
 class CustomBranchTests(unittest.TestCase):
+    def setUp(self):
+        # The beta flow as it works when a beta is offered (BETA_AVAILABLE); NoBetaTests covers none offered.
+        patcher = patch.object(launcher, "BETA_AVAILABLE", True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_only_a_valid_branch_other_than_main_and_beta_is_custom(self):
         self.assertEqual(launcher.custom_branch(f"  {BRANCH} "), BRANCH)
         for name in ("", "  ", "main", "beta", "a b", "-x", "x..y"):

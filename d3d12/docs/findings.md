@@ -2934,7 +2934,7 @@ and `written` (pages it reported).
   -1 ms of the frame's median on an RTX 3090** (2026-12-08, n=1 each side). The guard is that a hole filled without a
   hook goes back through "untold". Merged into beta2 (`083df7f19e`), with the guard looking at the held holes once in
   8 frames (`LEONIDA_HOLES_LOOK_EVERY`); its gates are below, and the beta turns it on by default
-  (`beta-defaults.txt`).
+  (`defaults.txt`).
 - So the axis is how much is watched, not where watched memory lies: a class split would have moved memory the copy
   layer already handles cheaply (8.1 MB a frame), and what the frame waits for is the asking.
 

@@ -17,7 +17,7 @@ launcher's main/beta menu ([launcher.md](launcher.md), "main or beta").
 ## What goes in
 
 - Pull requests that compile and pass their tests, preferably accepted by an independent reviewer.
-- Everything really under test is on by default, so that it is tested: a switch in `beta-defaults.txt` (at the
+- Everything really under test is on by default, so that it is tested: a switch in `defaults.txt` (at the
   root, on this branch only), or a beta-only rule in `d3d12/scripts/play-nvidia.ps1` when a switch is not enough
   (the AMD rules below). Pure diagnostics may stay optional.
 - Anything that cannot be on for everyone (it needs hardware or files many players lack) is a player's choice,
@@ -30,7 +30,7 @@ launcher's main/beta menu ([launcher.md](launcher.md), "main or beta").
 
 ### Beta-defaults and beta-only rules
 
-- `play-nvidia.ps1` reads `beta-defaults.txt` (one `NAME=value` per line, `#` for comments) and sets each name only
+- `play-nvidia.ps1` reads `defaults.txt` (one `NAME=value` per line, `#` for comments) and sets each name only
   when the start does not set it already. A value the player sets wins (`-More`, the launcher's Advanced mode, the
   F1 menu's file), so `NAME=0` turns one off. The start prints "Beta defaults ..." with what it set.
 - A rule the file cannot express goes in `play-nvidia.ps1` on beta only, in a block that starts with a
@@ -53,7 +53,7 @@ launcher's main/beta menu ([launcher.md](launcher.md), "main or beta").
    - `d3d12/docs/switches.md`: regenerate it with `python -I tools/d3d12_switches.py --out d3d12/docs/switches.md`.
    - A conflict in code: leave the pull request out, or fit it (see above) and say how in the merge message.
 4. Add its row to the table in `BETA.md`: the pull request, its head, what it does, whether it is on by default
-   here, and how to turn it off. Add its switch to `beta-defaults.txt` if it needs one, and add a line to "This
+   here, and how to turn it off. Add its switch to `defaults.txt` if it needs one, and add a line to "This
    build".
 5. Run the checks below.
 6. Push with a normal `git push`. Never `--force`: players' copies take the update as a fast-forward.
@@ -69,7 +69,7 @@ Lighter than for `main`, but every push:
   `tests/test_docs_links.py` and `tests/test_text_write_line_endings.py`.
 - No game data: `python -I scripts/check_no_game_data.py <changed files>`.
 - A start that changes nothing: `scripts\play-d3d12.ps1 -DryRun` prints the settings the start would run with,
-  beta-defaults and beta-only rules included, and stops.
+  defaults and beta-only rules included, and stops.
 - When a merge resolved a conflict in code: the crate tests of the parts it touched (`cargo test --locked -p <crate>`).
 
 ## Keeping beta in step with main
@@ -78,7 +78,7 @@ Lighter than for `main`, but every push:
   message `beta: merge main <sha>` (the pull requests it brings may follow in brackets). Note it in "This build".
   Beta players get `main`'s fixes and launcher changes this way: the beta copy runs the beta branch's launcher.
 - A beta pull request whose head is now in `main` leaves the `BETA.md` table for the "Now in main" section (with
-  the commit it was merged in), and its switch leaves `beta-defaults.txt`.
+  the commit it was merged in), and its switch leaves `defaults.txt`.
 
 ## Closing a pull request that is in beta
 
@@ -99,7 +99,7 @@ conflict with `main` all continue on the same branch and the same discussion. If
 carries the head into a new branch and names the old pull request in the new one.
 
 Why this way: the open list is then the work that is *not* in beta yet, which is the list a maintainer triages; the
-list of what beta carries is `BETA.md`, where `beta-defaults.txt` and the switches agree with it. Keeping both lists
+list of what beta carries is `BETA.md`, where `defaults.txt` and the switches agree with it. Keeping both lists
 open meant the same change appeared in two places and the forge counted a hundred pull requests nobody had to act
 on.
 
@@ -108,7 +108,7 @@ on.
 When a feature under test hurts players, take it off the defaults at once. Example: the heap twin (#3399) cost
 about 40 % of the frame rate on an RTX 3090.
 
-1. Remove its line from `beta-defaults.txt` (a comment there may say why).
+1. Remove its line from `defaults.txt` (a comment there may say why).
 2. Mark it **no** in the "On by default here?" column of `BETA.md`, with the reason, and say how to turn it on to test.
 3. Push. A beta-only rule in `play-nvidia.ps1` is turned off by removing its block.
 
