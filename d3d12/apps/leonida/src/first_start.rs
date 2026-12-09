@@ -31,16 +31,19 @@ enum Due {
     GaveUp,
 }
 
+/// Each attempt writes `started <id>` before it begins and `done <id>` once it ended well: an attempt that failed,
+/// crashed, ran out of memory or was closed leaves its `started` alone, and counts as one that failed.
 fn due(note: &str, id: &str) -> Due {
-    let mut failed = 0;
+    let mut tried = 0;
     for line in note.lines() {
         match line.split_once(' ') {
             Some(("done", x)) if x.trim() == id => return Due::Done,
-            Some(("failed", x)) if x.trim() == id => failed += 1,
+            // (`failed` is what an earlier build wrote for an attempt that returned an error.)
+            Some(("started" | "failed", x)) if x.trim() == id => tried += 1,
             _ => {}
         }
     }
-    if failed >= TRIES { Due::GaveUp } else { Due::Make }
+    if tried >= TRIES { Due::GaveUp } else { Due::Make }
 }
 
 /// The shipped list: beside the exe, or in the source tree's `d3d12` folder a built exe sits two folders below
@@ -49,7 +52,11 @@ fn shipped() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
     let near = [dir.join(LIST), dir.join("..").join("..").join(LIST)];
-    near.into_iter().find(|p| p.is_file())
+    let found = near.iter().find(|p| p.is_file()).cloned();
+    if found.is_none() {
+        tracing::info!(beside = %dir.display(), "no shipped pipeline list ({LIST}) beside the exe or in its source tree: the first start's precompile does not apply");
+    }
+    found
 }
 
 /// In the cache's pipelines folder, beside the book it records: a second install with a cache of its own makes the
@@ -98,6 +105,8 @@ pub(crate) fn ensure(game: &Path) {
         std::env::set_var("LEONIDA_PIPELINE_RECIPES", &list);
         std::env::set_var("LEONIDA_WARM_AUTO_USED", "0");
     }
+    // Before anything: a crash or a closed window leaves this line, and counts as a failed attempt ([`due`]).
+    note(&path, &format!("started {id}"));
     let made = crate::translate::precompile(vec![from.clone()], None)
         .and_then(|()| crate::warm::run(None, None, false, false, None, false, &[from]));
     match made {
@@ -105,10 +114,7 @@ pub(crate) fn ensure(game: &Path) {
             note(&path, &format!("done {id}"));
             say!("The pipeline list is made: later starts make only what is missing.");
         }
-        Err(e) => {
-            note(&path, &format!("failed {id}"));
-            say!("The pipeline list's precompile failed ({e:#}); the next start tries again.");
-        }
+        Err(e) => say!("The pipeline list's precompile failed ({e:#}); the next start tries again."),
     }
 }
 
@@ -132,7 +138,11 @@ pub(crate) fn before_title(game: &Path) {
         return;
     }
     let Ok(exe) = std::env::current_exe() else { return };
-    match std::process::Command::new(exe).arg("first-start").arg(game).status() {
+    // Its lines go where this run's go: from the launcher (through the play script, which runs this same step
+    // first and shows its progress in the launcher's output) they are in the launcher, never in a window of their own.
+    let mut child = std::process::Command::new(exe);
+    child.arg("first-start").arg(game);
+    match child.status() {
         Ok(_) => {}
         Err(e) => say!("The pipeline list's precompile could not be started ({e}); the game starts without it."),
     }
@@ -152,5 +162,10 @@ mod tests {
         assert_eq!(due("failed a\ndone a\n", "a"), Due::Done);
         assert_eq!(due("done a\r\n", "a"), Due::Done, "a line ending of Windows");
         assert_eq!(due("nonsense\n", "a"), Due::Make);
+        // An attempt that crashed or was closed leaves only its `started` line.
+        assert_eq!(due("started a\n", "a"), Due::Make);
+        assert_eq!(due("started a\nstarted a\n", "a"), Due::GaveUp);
+        assert_eq!(due("started a\ndone a\n", "a"), Due::Done);
+        assert_eq!(due("started b\nstarted b\n", "a"), Due::Make, "another list's attempts");
     }
 }
