@@ -23,7 +23,7 @@ tempfile.workspace = true
 [features]
 # Lets `LEONIDA_LOG` enable debug and trace output.
 diagnostics = []
-# Modules ported from VODKA (skuza-oss/vodka, GPL-3.0), off by default.
+# Modules ported from an earlier port (GPL-3.0), off by default.
 vodka = []
 
 [lints]

@@ -38,11 +38,11 @@ diagnostics = []
 # NVIDIA DLSS for the title's upscale (`LEONIDA_UPSCALE=dlss`); needs the DLSS
 # SDK (NVIDIA/DLSS: include, lib/Windows_x86_64) at `LEONIDA_DLSS_SDK`.
 dlss = []
-# Ray Reconstruction ported from VODKA (skuza-oss/vodka, GPL-3.0): off by default. Turning it on needs the L0
+# Ray Reconstruction ported from an earlier port (GPL-3.0): off by default. Turning it on needs the L0
 # layer it rests on (HostList::list7 and the note_* hooks, resource::held_texture/host_side, HostTexture::layouts,
-# the dlss RR functions); see PORT-VODKA.md. Until then the module is in the tree but never compiled.
+# the dlss RR functions); see the porting plan. Until then the module is in the tree but never compiled.
 rr = ["dlss"]
-# Modules ported from VODKA (skuza-oss/vodka, GPL-3.0), off by default: the autonomous ones land here, then the
+# Modules ported from an earlier port (GPL-3.0), off by default: the autonomous ones land here, then the
 # rest as they are wired.
 vodka = []
 # mimalloc as the process allocator (off by default: the system allocator).

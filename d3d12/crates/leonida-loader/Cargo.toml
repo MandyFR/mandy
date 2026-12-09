@@ -35,7 +35,7 @@ tempfile.workspace = true
 [features]
 # Debugging switches (scheduled stack dumps and the like).
 diagnostics = []
-# Modules ported from VODKA (skuza-oss/vodka, GPL-3.0), off by default.
+# Modules ported from an earlier port (GPL-3.0), off by default.
 vodka = []
 
 [lints]

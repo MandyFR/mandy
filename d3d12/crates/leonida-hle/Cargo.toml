@@ -62,7 +62,7 @@ tempfile.workspace = true
 # Debugging switches (scripted keys and the like).
 diagnostics = ["leonida-gpu/diagnostics", "leonida-loader/diagnostics", "dep:windows", "dep:windows-core"]
 mimalloc = ["leonida-gpu/mimalloc"]
-# Modules ported from VODKA (skuza-oss/vodka, GPL-3.0), off by default.
+# Modules ported from an earlier port (GPL-3.0), off by default.
 vodka = ["leonida-core/vodka", "leonida-game/vodka", "leonida-gpu/vodka"]
 
 [lints]

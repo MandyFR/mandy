@@ -32,6 +32,9 @@ mod native_actions;
 #[allow(dead_code)] // not wired yet
 mod rainrange;
 #[cfg(feature = "vodka")]
+#[allow(dead_code, unused_imports)] // not wired yet: nothing calls the menu's entry points
+mod settings;
+#[cfg(feature = "vodka")]
 #[allow(dead_code)] // not wired yet
 mod vehicle;
 

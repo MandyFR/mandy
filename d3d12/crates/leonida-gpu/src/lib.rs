@@ -68,6 +68,20 @@ mod vmcalls;
 #[cfg(feature = "vodka")]
 #[allow(dead_code)] // not wired yet: only `title_sleep` is taken so far
 pub mod framewaits;
+#[cfg(all(windows, feature = "vodka"))]
+mod pending;
+/// The layer's switches whose subsystem is not ported yet (`pending`): the
+/// settings menu asks by these names, and each one answers that the option
+/// is not in this build. Replaced by the real module as it lands.
+#[cfg(all(windows, feature = "vodka", not(feature = "dlss")))]
+pub use pending::dlss;
+#[cfg(all(windows, feature = "vodka", not(feature = "rr")))]
+pub use pending::rr;
+#[cfg(all(windows, feature = "vodka"))]
+pub use pending::{
+    ask_display_mode, display_mode_status, dlssfg, on_every_report, on_report, overlay, reflex,
+    sharpen,
+};
 #[cfg(feature = "rr")]
 mod rr;
 #[cfg(feature = "rr")]
