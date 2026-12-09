@@ -96,12 +96,13 @@ _PURE_GLSL_EXT = frozenset((
 
 def _parse_line(line: str):
     """Return (res_id_or_None, opname, args_list) for one SPIR-V assembly line, or None if blank/comment."""
-    if '"' not in line:
-        semi = line.find(";")
-        toks = (line[:semi] if semi >= 0 else line).split()
-    else:
-        # Lines with quotes only appear in module header (OpExtension, OpEntryPoint, OpName, OpString).
+    semi = line.find(";")
+    if semi >= 0:
+        line = line[:semi]
+    if '"' in line:
+        # Keep string-bearing instructions verbatim; this is not a string tokenizer.
         return None
+    toks = line.split()
     if not toks:
         return None
     if len(toks) >= 3 and toks[1] == "=":
@@ -1299,21 +1300,13 @@ def optimize(spvasm: str, max_passes: int = 4) -> str:
             elif op == "OpVariable" and res and len(args) >= 2 and args[1] in ("PushConstant", "Input"):
                 readonly_global_vars.add(res)
         else:
-            # The function optimizer parses operands later. This scan only
-            # needs result IDs and function boundaries.
-            if '"' in raw:
-                continue
-            head = raw.split(";", 1)[0].split(None, 3)
-            if not head:
-                continue
-            if len(head) >= 3 and head[1] == "=":
-                all_module_ids.add(head[0])
-                op = head[2]
-            else:
-                op = head[0]
-            if op == "OpFunctionEnd":
-                func_ranges.append((fn_start, i + 1))
-                fn_start = None
+            parsed = _parse_line(raw)
+            if parsed is not None:
+                if parsed[0] is not None:
+                    all_module_ids.add(parsed[0])
+                if parsed[1] == "OpFunctionEnd":
+                    func_ranges.append((fn_start, i + 1))
+                    fn_start = None
 
     if not func_ranges:
         return spvasm

@@ -16,7 +16,7 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -2492,6 +2492,36 @@ mod relay_tests {
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
+/// The pool's size, byte total and smallest kept capacity, for
+/// [`give_back`]'s cap outside the lock. Written under the lock wherever
+/// the pool changes, read without it. They may be a change behind; that
+/// only sends a return down the locked path, or drops a buffer the pool
+/// could have kept, and the pool is a cache of empty buffers.
+static POOL_COUNT: AtomicUsize = AtomicUsize::new(0);
+static POOL_BYTES: AtomicUsize = AtomicUsize::new(0);
+static POOL_SMALLEST: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// How much snapshot memory the pool keeps in all (see [`give_back`]).
+const POOL_KEPT_BYTES: usize = 512 << 20;
+
+/// What the lock-side cap in [`give_back`] would do with a buffer no bigger
+/// than the smallest the pool keeps, while the pool is full: drop it. The
+/// pool is full at its kept count, or past its kept bytes. (The sort there
+/// is stable and the buffer would go last, and the kept ones are all at
+/// least the smallest.)
+fn droppable(capacity: usize, count: usize, bytes: usize, smallest: usize, most: usize) -> bool {
+    capacity <= smallest && (count >= most || bytes >= POOL_KEPT_BYTES)
+}
+
+/// The pool's figures for the cap outside the lock, under its lock.
+fn pool_figures(pool: &[Vec<u8>]) -> (usize, usize, usize) {
+    (
+        pool.len(),
+        pool.iter().map(Vec::capacity).sum(),
+        pool.iter().map(Vec::capacity).min().unwrap_or(usize::MAX),
+    )
+}
+
 /// An empty buffer with room for `n` bytes, from the pool if it has one
 /// of about that size: a small copy's snapshot took the 174 MB buffer kept
 /// for the big heap's, which then got another, until eight of them were
@@ -2509,6 +2539,11 @@ fn pooled(n: usize) -> Vec<u8> {
         Some(i) => pool.swap_remove(i),
         None => Vec::with_capacity(n),
     };
+    let (count, bytes, smallest) = pool_figures(&pool);
+    POOL_COUNT.store(count, Ordering::Relaxed);
+    POOL_BYTES.store(bytes, Ordering::Relaxed);
+    POOL_SMALLEST.store(smallest, Ordering::Relaxed);
+    drop(pool);
     v.clear();
     v
 }
@@ -2531,22 +2566,55 @@ fn snapshots_kept() -> usize {
 /// the largest, and of those the largest one and the next ones up to `KEPT`
 /// bytes in all.
 fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
+    // (The cap outside the lock: a buffer the capping below would drop is
+    // dropped here, without the lock or the sort. A return measured 0.55 us
+    // with the pool full, 0.045 us dropped here, and a frame returns some
+    // hundreds.)
+    if droppable(
+        v.capacity(),
+        POOL_COUNT.load(Ordering::Relaxed),
+        POOL_BYTES.load(Ordering::Relaxed),
+        POOL_SMALLEST.load(Ordering::Relaxed),
+        snapshots_kept(),
+    ) {
+        return;
+    }
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
     let (mut kept, mut total) = (0, 0usize);
     for v in pool.iter().take(snapshots_kept()) {
         total = total.saturating_add(v.capacity());
-        if kept > 0 && total > KEPT {
+        if kept > 0 && total > POOL_KEPT_BYTES {
             break;
         }
         kept += 1;
     }
     // (Given back to the kernel without the lock: milliseconds.)
     let gone = pool.split_off(kept);
+    let (count, bytes, smallest) = pool_figures(&pool);
+    POOL_COUNT.store(count, Ordering::Relaxed);
+    POOL_BYTES.store(bytes, Ordering::Relaxed);
+    POOL_SMALLEST.store(smallest, Ordering::Relaxed);
     drop(pool);
     drop(gone);
+}
+
+#[test]
+fn a_full_pool_would_drop_a_small_return() {
+    let over = POOL_KEPT_BYTES + 1;
+    // Not full either way: kept however small.
+    assert!(!droppable(1, 3, 8192, 4096, 8));
+    // Full by count, and no bigger than the smallest kept: dropped.
+    assert!(droppable(4096, 8, 8192, 4096, 8));
+    assert!(droppable(2048, 9, 8192, 4096, 8));
+    // Full by bytes alone: dropped.
+    assert!(droppable(4096, 2, over, 4096, 8));
+    assert!(droppable(4096, 2, POOL_KEPT_BYTES, 4096, 8));
+    // Full but bigger than the smallest kept: it may take a kept place.
+    assert!(!droppable(8192, 8, over, 4096, 8));
+    // Nothing kept at all: everything is dropped.
+    assert!(droppable(1 << 20, 0, 0, usize::MAX, 0));
 }
 
 const NOT_WATCHED: u8 = 2;

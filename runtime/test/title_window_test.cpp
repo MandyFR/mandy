@@ -16,6 +16,18 @@
 
 namespace {
 
+// A window station without WSF_VISIBLE is a service station: there is no desktop behind it, so none of the windows below
+// is ever shown, and the lookup's premise (a visible, unowned, largest-client-area window) cannot be built at all. The
+// file says so and skips rather than failing on a control it cannot create.
+bool station_has_a_display() {
+    const HWINSTA station = GetProcessWindowStation();
+    if (!station) return false;
+    USEROBJECTFLAGS flags{};
+    DWORD needed = 0;
+    if (!GetUserObjectInformationW(station, UOI_FLAGS, &flags, sizeof(flags), &needed)) return false;
+    return (flags.dwFlags & WSF_VISIBLE) != 0;
+}
+
 struct Windows {
     HWND title = nullptr;    // visible, unowned, the largest client area: the title's window
     HWND small = nullptr;    // visible, unowned, smaller
@@ -32,6 +44,10 @@ HWND make(const wchar_t* name, DWORD ex_style, DWORD style, int width, int heigh
 }  // namespace
 
 int main() {
+    if (!station_has_a_display()) {
+        std::printf("title_window_test: skipped: this session's window station has no display\n");
+        return 77;
+    }
     WNDCLASSW window_class{};
     window_class.lpfnWndProc = DefWindowProcW;
     window_class.hInstance = GetModuleHandleW(nullptr);

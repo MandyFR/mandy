@@ -808,13 +808,12 @@ fn log_memory() {
     let kept = crate::pipeline::kept();
     tracing::info!(
         "memory kept beside the lines below: {} shader containers {:.0} MB, {} translations \
-         {:.0} MB; the pipeline library's file {:.0} MB (its last save wrote {:.0} MB)",
+         {:.0} MB; the last pipeline save found {:.0} MB of blobs written",
         kept[0],
         mb(kept[1]),
         kept[2],
         mb(kept[3]),
         mb(kept[4]),
-        mb(kept[5]),
     );
     tracing::info!(
         "memory of textures: {} title textures have no host copy yet ({:.0} MB of title memory); \
@@ -973,8 +972,7 @@ fn log_memory() {
          made by the host, {} preludes made for them, private bytes grew {:.0} MB while \
          lists were made; twins of depth textures: {:.0} MB; host copies of \
          placed textures whose title memory is not mapped any more (estimate): {:.0} MB, of \
-         them still shown by a descriptor slot {:.0} MB; the pipeline library's mapped file \
-         let go from memory so far: {:.0} MB; our own blocks of 32 MB and more, in MB: {}",
+         them still shown by a descriptor slot {:.0} MB; our own blocks of 32 MB and more, in MB: {}",
         views[6],
         views[7],
         views[3],
@@ -986,7 +984,6 @@ fn log_memory() {
         mb(census[7]),
         mb(census[8]),
         mb(census[9]),
-        mb(kept[6]),
         big_blocks(),
     );
     // The view table's entries by kind: how many of each are occupied

@@ -1806,6 +1806,12 @@ fn the_autopilot_mod_loads_shows_its_indicator_and_takes_its_keys() {
     assert_eq!(choices[0].0, "Destination");
     assert_eq!(choices[1], ("Driving style", 3, 1));
     assert_eq!(choices[2].0, "Vehicle to spawn");
+    // Its indicator is drawn, its texts included, well within what the overlay takes in a frame: a command
+    // over that is dropped, and the smooth corners and the light are made of many small ones.
+    let drawn = fake.overlay.borrow().last().unwrap().clone();
+    assert!(drawn.iter().any(|c| matches!(c, Cmd::Text { .. })), "{}", drawn.len());
+    let most = leonida_menu::overlay::MAX_COMMANDS / 2;
+    assert!(drawn.len() < most, "{} commands drawn, {most} allowed", drawn.len());
 }
 
 #[test]

@@ -208,7 +208,7 @@ pub(super) fn frame_generation() -> Fg {
         return Fg { running: FgRun::Dlss(per, facts::dlss_g()), off_reason: None };
     }
     let dlss_asked = std::env::var("LEONIDA_FRAME_GEN").ok().and_then(|v| v.trim().parse::<u32>().ok()).is_some_and(|n| n > 1);
-    let fsr_asked = std::env::var("LEONIDA_FSR_FRAMEGEN").is_ok_and(|v| v.trim() == "1");
+    let fsr_asked = std::env::var("LEONIDA_FSR_FRAMEGEN").is_ok_and(|v| matches!(v.trim(), "1" | "4" | "auto"));
     let rt = crate::fg::left_off_with_rt();
     let off_reason = if dlss_asked && rt && !crate::fg::active() {
         Some("RT".to_owned())
@@ -224,13 +224,31 @@ pub(super) fn frame_generation() -> Fg {
     } else {
         None
     };
+    // NVIDIA's driver Smooth Motion, turned on by the launcher with the menu's choice (`LEONIDA_MENU_SMOOTH_MOTION`):
+    // the driver makes its frames, so this process can only tell that it was asked for.
+    if off_reason.is_none() && !dlss_asked && !fsr_asked && std::env::var("LEONIDA_MENU_SMOOTH_MOTION").is_ok_and(|v| v.trim() == "1") {
+        return Fg { running: FgRun::Smooth, off_reason: None };
+    }
     Fg { running: FgRun::Off, off_reason }
 }
 
-/// The upscaler of ours that runs, if it is DLSS (a stretch has no badge;
-/// the title's own upscale is not ours).
-pub(super) fn upscaler() -> Option<leonida_menu::hud::Tech> {
-    facts::dlss_upscales().then(facts::dlss)
+/// The upscaler that made the last picture: ours as noted by the upscale (DLSS with its model, AMD's FSR 4 with the
+/// provider it runs, the stretch), else the title's own (FSR 3.1 where it upscales through FidelityFX). None while F3
+/// shows nothing (nothing is noted then).
+pub(super) fn upscaler() -> Option<leonida_menu::hud::Up> {
+    use leonida_menu::hud::Up;
+    if !facts::upscale_wanted() {
+        return None;
+    }
+    Some(match facts::upscale() {
+        Some((facts::Ran::Dlss, ..)) => Up::Dlss(facts::dlss(), facts::dlss_45(&std::env::var("LEONIDA_DLSS_PRESET").unwrap_or_default())),
+        Some((facts::Ran::Fsr4, ..)) => Up::Fsr(facts::fsr4_version()),
+        Some((facts::Ran::Stretch, ..)) => Up::Simple,
+        None => {
+            let series_s = crate::console::current() == crate::console::Console::SeriesS;
+            if facts::own_is_fsr(series_s, std::env::var("LEONIDA_FSR_UPSCALER").ok().as_deref()) { Up::GameFsr } else { Up::Own }
+        }
+    })
 }
 
 /// How often the numbers change.
@@ -259,7 +277,7 @@ pub(super) struct Hud {
     /// the picture height it was painted for (0: not yet).
     banner: Painter,
     banner_overlay: trainer::Overlay,
-    banner_for: u32,
+    banner_for: (u32, Option<(u32, u32)>),
 }
 
 // SAFETY: as `trainer::Overlay`: free-threaded objects, used under the presenter's lock.
@@ -279,7 +297,7 @@ impl Hud {
             logged: now,
             banner: Painter::new("diagnostic banner painter"),
             banner_overlay: trainer::Overlay::idle(),
-            banner_for: 0,
+            banner_for: (0, None),
         }
     }
 
@@ -287,8 +305,9 @@ impl Hud {
     pub(super) fn frame(&mut self, height: u32) {
         // The diagnostic banner, painted once for each picture height (in
         // the classic look too).
-        if diag_mode() && height > 0 && self.banner_for != height {
-            self.banner_for = height;
+        let shown = leonida_menu::shown::get();
+        if diag_mode() && height > 0 && self.banner_for != (height, shown) {
+            self.banner_for = (height, shown);
             let lang = leonida_menu::i18n::current();
             self.banner.submit(Box::new(move |fonts| {
                 hud::layers(hud::paint_diag_banner(lang, height, fonts), hud::scale(height))

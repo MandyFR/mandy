@@ -27,6 +27,8 @@ mod aftermath;
 #[cfg(all(windows, feature = "aftermath"))]
 mod pix;
 #[cfg(windows)]
+mod antilag;
+#[cfg(windows)]
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
@@ -89,6 +91,26 @@ pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic
 /// Leonida: the game window holds the mouse for mouse look (leonida-hle `gameinput`): its window procedures hide the
 /// cursor over the client area while this is set.
 pub static MOUSE_CAPTURED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Leonida: the mouse wheel's turns over the game window while the F1 menu is open (`WM_MOUSEWHEEL`'s delta, added up
+/// by the window procedures, taken by host/menu.rs); the title does not see them.
+pub static MENU_WHEEL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Leonida: what a window procedure does with mouse message `message` (`wparam` its word parameter) while the F1
+/// menu is open: the wheel is the menu's (added to [`MENU_WHEEL`]), and no mouse message reaches the title. True: it
+/// was handled here (the procedure returns 0 without passing it on).
+pub fn menu_takes_mouse(message: u32, wparam: usize) -> bool {
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_MOUSEWHEEL: u32 = 0x020A;
+    const WM_MOUSEHWHEEL: u32 = 0x020E;
+    if !SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    if message == WM_MOUSEWHEEL {
+        let delta = i32::from((wparam >> 16) as u16 as i16);
+        MENU_WHEEL.fetch_add(delta, std::sync::atomic::Ordering::Relaxed);
+    }
+    (WM_MOUSEMOVE..=WM_MOUSEHWHEEL).contains(&message)
+}
 pub mod aspect;
 #[cfg(windows)]
 pub mod streamline;
@@ -253,6 +275,8 @@ mod stall;
 #[cfg(windows)]
 pub mod shader_cache;
 #[cfg(windows)]
+mod shader_replace;
+#[cfg(windows)]
 mod memory;
 #[cfg(windows)]
 mod byteviews;
@@ -290,6 +314,8 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(windows)]
+pub use host::chosen_card_memory;
 /// Reserves early write-watched arena space in [2^37, 2^40) and, when
 /// [`title_range::keep`] is not holding [4 GiB, 2^37 - 64 KiB), the low-window
 /// upload pool fallback; call after [`title_range::keep`] and before libraries

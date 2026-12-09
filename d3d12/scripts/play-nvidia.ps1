@@ -476,19 +476,66 @@ $console = if ($SeriesX) { 'series-x' } else { 'series-s' }
 # The render scale of each DLSS mode (rendered lines over output lines; the layer picks DLSS's own mode by it).
 $dlssScale = @{ quality = '0.6667'; balanced = '0.6'; performance = '0.5'; ultra = '0.3333' }
 if ($DlssDir) { $settings.LEONIDA_DLSS_DIR = $DlssDir }
+# Leonida: the size in pixels of the screen the game's window opens on (LEONIDA_MONITOR's display, else the primary
+# one), its display mode, as leonida.exe reads it (leonida-hle's lifecycle.rs, screen_size); $null when not read.
+function Get-ScreenSize {
+    try {
+        if (-not ('Leonida.Screen' -as [type])) {
+            Add-Type -Namespace Leonida -Name Screen -MemberDefinition @'
+[DllImport("user32.dll", CharSet = CharSet.Unicode)]
+static extern bool EnumDisplaySettingsW(string device, int mode, ref DevMode dm);
+[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+struct DevMode {
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName;
+    public short SpecVersion; public short DriverVersion; public short Size; public short DriverExtra; public int Fields;
+    public int PositionX; public int PositionY; public int DisplayOrientation; public int DisplayFixedOutput;
+    public short Color; public short Duplex; public short YResolution; public short TTOption; public short Collate;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string FormName;
+    public short LogPixels; public int BitsPerPel; public int PelsWidth; public int PelsHeight;
+    public int DisplayFlags; public int DisplayFrequency; public int ICMMethod; public int ICMIntent; public int MediaType;
+    public int DitherType; public int Reserved1; public int Reserved2; public int PanningWidth; public int PanningHeight;
+}
+public static int[] Size(string device) {
+    var dm = new DevMode(); dm.Size = (short)Marshal.SizeOf(typeof(DevMode));
+    if (!EnumDisplaySettingsW(device, -1, ref dm) || dm.PelsWidth <= 0 || dm.PelsHeight <= 0) return null;
+    return new int[] { dm.PelsWidth, dm.PelsHeight };
+}
+'@
+        }
+        $monitor = "$($settings.LEONIDA_MONITOR)$($More.LEONIDA_MONITOR)"
+        $size = $null
+        if ($monitor -match '^\s*([1-9]\d*)\s*$') { $size = [Leonida.Screen]::Size("\.\DISPLAY$($Matches[1])") }
+        # (A $null string reaches the method as an empty one: [NullString] for the primary display.)
+        if (-not $size) { $size = [Leonida.Screen]::Size([NullString]::Value) }
+        $size
+    } catch { $null }
+}
+# Leonida: the output the runtime's auto makes for the screen (leonida-loader's resolution.rs, for_screen): the largest
+# size it writes that fits in the screen both ways, by area, else 1280x720; $null when the screen is not read.
+function Get-AutoOutput {
+    $screen = Get-ScreenSize
+    if (-not $screen) { return $null }
+    $sizes = @(@(3840, 2160), @(3440, 1440), @(2560, 1440), @(1920, 1080), @(1664, 936), @(1280, 720))
+    $fit = @($sizes | Where-Object { $_[0] -le $screen[0] -and $_[1] -le $screen[1] } | Sort-Object { $_[0] * $_[1] } -Descending)
+    if ($fit.Count) { , $fit[0] } else { , @(1280, 720) }
+}
 if ($Resolution -or $Lowest) {
     # The older path: a render scale and the title's own upscaler (rendered height over output height). -Lowest sets
     # the lowest scale of the title's own dynamic resolution instead, which picks the scale above it by itself.
     $height = if ($Resolution) { $Resolution } else { $Lowest }
+    # The output the runtime makes, which the height is a share of (leonida-loader's resolution.rs): LEONIDA_RESOLUTION
+    # set to a size or native (-More, else the F1 menu's file); else LEONIDA_OUTPUT from -More; else (unset or auto) the
+    # screen's size as the closest one the loader writes (Get-AutoOutput); else the console's own. Nothing is forced
+    # here: the output follows the screen with or without DLSS (a 3840x2160 output for a 2560x1440 screen ran at 1-2 fps).
     $outHeight = if ($SeriesX) { 2160 } else { 1080 }
-    # Series X at 1440 lines or fewer: the title's own output is 2560x1440 (LEONIDA_OUTPUT, the loader's hooks.rs),
-    # not 3840x2160 shrunk into the window afterwards. The frame takes as long (it is not the pixels': 2026-11-27),
-    # the picture was the same in the runs of that day, and the card and the PC hold about 1.5 GB less.
-    # -More @{LEONIDA_OUTPUT='3840x2160'} is the 4K output as before.
-    if ($SeriesX -and [int]$height -le 1440 -and -not $More.ContainsKey('LEONIDA_OUTPUT')) {
-        $settings.LEONIDA_OUTPUT = '2560x1440'
-        $outHeight = 1440
-    }
+    $askedOutput = if ($More.ContainsKey('LEONIDA_RESOLUTION')) { "$($More.LEONIDA_RESOLUTION)" }
+        elseif ((Test-Path (Join-Path $root 'leonida-settings.txt')) -and
+            ((Get-Content (Join-Path $root 'leonida-settings.txt') -Raw) -match '(?m)^\s*LEONIDA_RESOLUTION\s*=\s*(\S*)')) { $Matches[1] }
+        else { '' }
+    if ($askedOutput -match '^\s*(\d+)[xX](\d+)\s*$') { $outHeight = [int]$Matches[2] }
+    elseif ($askedOutput -match '^\s*native\s*$') { }
+    elseif ($More.ContainsKey('LEONIDA_OUTPUT') -and "$($More.LEONIDA_OUTPUT)" -match '^\s*\d+[xX](\d+)\s*$') { $outHeight = [int]$Matches[1] }
+    elseif ($auto = Get-AutoOutput) { $outHeight = $auto[1] }
     if ([int]$height -gt $outHeight) {
         Write-Host "That console outputs ${outHeight}p: ${height}p is above it."
         exit 1
@@ -541,7 +588,11 @@ if (-not $FrameGen -and -not $NoFrameGen -and -not (@($CardMask) -contains 'NoFr
         # The fixed 28 held the rendered frames to 14 wherever the title made more: Series S on an RTX 4070
         # Laptop renders about 25 a second, and the 28 cap showed 28 where some 50 could be shown.
         # -More @{LEONIDA_FG_LIMIT_FPS='28'}: the fixed limit, as before.
-        $settings.LEONIDA_FG_LIMIT_FPS = 'auto'
+        # 200 since 2026-12-09 (OreoFR; the runtime's default when unset too, fg.rs DEFAULT_LIMIT_FPS): 'auto' kept the
+        # rendered frames at the rate they had just come at. RTX 4070 Laptop, Series S, DLSS Quality, generation 2x,
+        # autopilot 300 s: 16 to 17 rendered a second with 'auto', 21.7 (about 43 shown) with 200, 23.4 without
+        # generation. The other ports of the title set no limit. -More @{LEONIDA_FG_LIMIT_FPS='auto'}: the followed limit.
+        $settings.LEONIDA_FG_LIMIT_FPS = '200'
     }
 }
 if ($Fullscreen) { $settings.LEONIDA_FULLSCREEN = '1' }
@@ -771,6 +822,35 @@ foreach ($entry in (Read-SettingsFile (Join-Path (Split-Path $root) 'beta-defaul
     if (-not $settings.ContainsKey($entry.Key)) { $settings[$entry.Key] = $entry.Value; $betaApplied += "$($entry.Key)=$($entry.Value)" }
 }
 if ($betaApplied) { Write-Host "Beta defaults (beta-defaults.txt; a value you set yourself wins): $($betaApplied -join ', ')" }
+# Leonida: LEONIDA_RT_QUALITY=auto|low|medium|high|ultra (-More, the F1 menu's file or the environment; off by default): the
+# title's ray-traced shadows at that quality, the sun's never below Medium (leonida-loader
+# title_settings.rs writes them into the title's settings block at each apply; after the dilih fork, GPL-3.0). The
+# title's rays then run on the card's ray-tracing cores, as with -HardwareRT.
+$rtQuality = if ($settings.ContainsKey('LEONIDA_RT_QUALITY')) { "$($settings.LEONIDA_RT_QUALITY)" } else { "$env:LEONIDA_RT_QUALITY" }
+$rtQuality = $rtQuality.Trim().ToLowerInvariant()
+# Begin of the ray tracing quality auto block.
+# auto: off on cards of 8 GB or less (an RTX 4070 Laptop, 2026-12-08: the Medium floor took 14.8 to 11.4-11.9
+# frames/s, 1 GB more of shared GPU memory and three times the frames over 100 ms), medium above; off when the card's
+# memory is unknown.
+if ($rtQuality -eq 'auto') {
+    $rtQuality = if ($vram -gt [uint64](8.5 * 1GB)) { 'medium' } else { 'off' }
+    Write-Host "Ray tracing quality auto: $rtQuality ($([math]::Round($vram / 1GB, 1)) GB card)."
+    if ($rtQuality -eq 'off') { $settings.Remove('LEONIDA_RT_QUALITY') }
+}
+# End of the ray tracing quality auto block.
+if ($rtQuality -in 'low', 'medium', 'high', 'ultra') {
+    $settings.LEONIDA_RT_QUALITY = $rtQuality
+    if ($settings.LEONIDA_HW_RT -ne '1') {
+        $settings.LEONIDA_HW_RT = '1'; $settings.LEONIDA_AMBIENT = '0'; $settings.Remove('LEONIDA_AMBIENT_MOST')
+        $settings.LEONIDA_RT_RESOLVE = '1'; $settings.LEONIDA_ACTIVATE_RAYS = '1'
+        # The rays-off path's every-ray-a-miss, and -RayTracing's own builder, which -HardwareRT replaces too.
+        $settings.Remove('LEONIDA_BVH_MISS'); $settings.Remove('LEONIDA_BVH_BUILDER')
+    }
+    Write-Host "Ray tracing quality: $rtQuality (sun shadows Medium at least), on the card's ray-tracing cores."
+} elseif ($rtQuality -and $rtQuality -notin 'off', '0') {
+    Write-Host "LEONIDA_RT_QUALITY=$rtQuality is not off, auto, low, medium, high or ultra: ray tracing stays as the other settings say."
+    $settings.Remove('LEONIDA_RT_QUALITY')
+}
 # Beta branch only (BETA.md, #3403): the relay off on AMD cards. The play set above says LEONIDA_RELAY=2 on every card,
 # and a value set always wins in the runtime (shadow.rs, relay_wanted), so #3403's AMD default could never act: when an
 # AMD card is among the cards the title may run on (-Adapter's, else all) and nobody chose the relay (-Quality, -More or
@@ -1100,6 +1180,7 @@ if ($settings.LEONIDA_FRAME_GEN) { $extras += ", frame generation $($settings.LE
 if ($settings.LEONIDA_FSR_FRAMEGEN -in '1', '4', 'auto') { $extras += ", FSR frame generation 2x ($($settings.LEONIDA_FSR_FRAMEGEN))" }
 if ($settings.LEONIDA_BVH_BUILDER -eq '1') { $extras += ', ray tracing' }
 if ($settings.LEONIDA_HW_RT -eq '1') { $extras += ', hardware ray tracing (trial)' }
+if ($settings.LEONIDA_RT_QUALITY -in 'low', 'medium', 'high', 'ultra') { $extras += " at $($settings.LEONIDA_RT_QUALITY) quality" }
 Write-Host "Series $(if ($console -eq 'series-x') { 'X' } else { 'S' }), $picture$extras. F1 in the game: settings."
 if ($DryRun) {
     $settings.GetEnumerator() | Sort-Object Name | ForEach-Object { Write-Output "$($_.Name)=$($_.Value)" }
@@ -1122,7 +1203,7 @@ if ($smooth) {
 Get-ChildItem (Join-Path (Split-Path $leonida) '*.old-*') -ErrorAction SilentlyContinue | Remove-Item -ErrorAction SilentlyContinue
 
 # (Other settings left over in this window go; where your files are stays.)
-$paths = 'LEONIDA_CONFIG', 'LEONIDA_GAME_DIR', 'LEONIDA_CACHE_DIR', 'LEONIDA_DATA_DIR', 'LEONIDA_PYTHON'
+$paths = 'LEONIDA_CONFIG', 'LEONIDA_GAME_DIR', 'LEONIDA_CACHE_DIR', 'LEONIDA_DATA_DIR', 'LEONIDA_PYTHON', 'LEONIDA_STOP_MARKER'
 Get-ChildItem Env:LEONIDA_* | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 # Begin of the warm auto-used block.
 # Leonida: LEONIDA_WARM_AUTO_USED=1 (beta defaults, -More or the menu; off otherwise) makes the precompile warm only the
@@ -1348,7 +1429,7 @@ if (-not $NoPrecompile) {
             }
         }
         try {
-            & $leonida @warmArgs | Where-Object { $_ -match 'pipelines known|^\d+ of |made in|pipeline library|PIPELINE_RECIPES' } |
+            & $leonida @warmArgs | Where-Object { $_ -match 'pipelines known|^\d+ of |made in|pipeline library|pipeline blobs|PIPELINE_RECIPES' } |
                 ForEach-Object { Write-Host "  $_" }
         } catch {
             # As for `shaders` above: a runtime that cannot be run is reported by the start, not here.
@@ -1423,15 +1504,18 @@ if (-not $DryRun -and $env:LEONIDA_NV_PROFILE -ne '0' -and $leonida -and (Test-P
 }
 # End of the NVIDIA shader cache size block.
 # Begin of the NVIDIA shader heap block.
-# Leonida: with ray tracing on (LEONIDA_BVH_BUILDER=1: the launcher's ray tracing box, -RayTracing or -HardwareRT,
-# the F1 menu's file or the launcher's Advanced variables), NVIDIA's shader heap of 512 MiB fills up at some 2,100-
-# 2,700 pipelines and the device is lost (0x887A0005, Darner's finding). On such a start, when the heap is not
-# raised yet (`leonida nv-profile --check`), Windows' administrator prompt asks to raise it in a driver profile of
-# Mandy's own (`leonida nv-profile --mb`: 1 GiB on cards of 8 GB or less, where it comes out of the textures'
-# memory, 2 GiB above); the game starts whatever the answer, and a declined prompt comes again at the next such
-# start. A start without ray tracing takes the profile this script set away again (one more prompt); a profile
-# made by other means (NVIDIA Profile Inspector) is never touched. LEONIDA_NV_PROFILE=0: never asked.
+# Leonida: NVIDIA's shader heap of 512 MiB fills up (at some 2,100-2,700 pipelines with ray tracing) and the device is lost
+# (0x887A0005, Darner's finding); ray tracing gets there first, a long session without it too. On every start on an
+# NVIDIA card whose heap is not raised yet (`leonida nv-profile --check`), Windows' administrator prompt asks to
+# raise it in a driver profile of Mandy's own (`leonida nv-profile --mb`: 1 GiB on cards of 8 GB or less, where it
+# comes out of the textures' memory, 2 GiB above); the game starts whatever the answer, and a declined prompt comes
+# again at the next start. The profile stays until `leonida nv-profile --remove`; a profile made by other means
+# (NVIDIA Profile Inspector) is never touched. Other cards: `--check` answers 2 (no NVIDIA driver) and nothing is
+# asked. A declined prompt (the launcher's or Windows' own) leaves nv-heap-declined.txt and is not asked again
+# until that file is deleted; LEONIDA_NV_HEAP_ASK=0 (the launcher's No) skips it for one start without turning the
+# shader cache size check above off, as LEONIDA_NV_PROFILE=0 does. LEONIDA_NV_PROFILE=0: never asked.
 $nvMark = Join-Path $env:LOCALAPPDATA 'Leonida\nv-profile-set.txt'
+$nvDeclined = Join-Path $env:LOCALAPPDATA 'Leonida\nv-heap-declined.txt'
 if ($null -eq $nvElevate) {
     # The profile is written by leonida.exe itself, elevated: its exit code, or $null when the prompt was declined.
     $nvElevate = {
@@ -1442,31 +1526,30 @@ if ($null -eq $nvElevate) {
         } catch { $null }
     }
 }
-if (-not $DryRun -and $env:LEONIDA_NV_PROFILE -ne '0' -and $leonida -and (Test-Path $leonida)) {
-    if ("$($settings['LEONIDA_BVH_BUILDER'])" -eq '1') {
-        # 'Continue' while its error stream is thrown away, as for `nv-profile --cache` above (Windows PowerShell 5.1).
-        $stopWas = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-        $nvCheckCode = 0
-        try { $null = & $leonida nv-profile --check 2>$null; $nvCheckCode = $LASTEXITCODE } catch {
-            # As above: the start below says that the runtime could not be started.
-        } finally { $ErrorActionPreference = $stopWas }
-        if ($nvCheckCode -eq 1) {
-            $nvMb = if ($vram -gt 8GB) { 2048 } else { 1024 }
-            Write-Host "Ray tracing: NVIDIA's shader heap is 512 MiB, and ray tracing fills it (device lost, 0x887A0005). Windows asks to raise it to $nvMb MiB ..."
-            $nvCode = & $nvElevate @('nv-profile', '--mb', "$nvMb")
-            if ($nvCode -eq 0) {
-                New-Item -ItemType Directory -Force (Split-Path $nvMark) | Out-Null
-                Set-Content -Path $nvMark -Value "$nvMb" -Encoding ascii
-                Write-Host "  NVIDIA's shader heap is $nvMb MiB for this game from now on (a start without ray tracing takes it away)."
-            } else {
-                Write-Host "  Not raised (declined or refused): the game starts as before."
+if (-not $DryRun -and $env:LEONIDA_NV_PROFILE -ne '0' -and $env:LEONIDA_NV_HEAP_ASK -ne '0' -and
+    -not (Test-Path $nvDeclined) -and $leonida -and (Test-Path $leonida)) {
+    # 'Continue' while its error stream is thrown away, as for `nv-profile --cache` above (Windows PowerShell 5.1).
+    $stopWas = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    $nvCheckCode = 0
+    try { $null = & $leonida nv-profile --check 2>$null; $nvCheckCode = $LASTEXITCODE } catch {
+        # As above: the start below says that the runtime could not be started.
+    } finally { $ErrorActionPreference = $stopWas }
+    if ($nvCheckCode -eq 1) {
+        $nvMb = if ($vram -gt 8GB) { 2048 } else { 1024 }
+        Write-Host "NVIDIA's shader heap is 512 MiB, and the game fills it (device lost, 0x887A0005). Windows asks to raise it to $nvMb MiB ..."
+        $nvCode = & $nvElevate @('nv-profile', '--mb', "$nvMb")
+        if ($nvCode -eq 0) {
+            New-Item -ItemType Directory -Force (Split-Path $nvMark) | Out-Null
+            Set-Content -Path $nvMark -Value "$nvMb" -Encoding ascii
+            Write-Host "  NVIDIA's shader heap is $nvMb MiB for this game from now on (``leonida nv-profile --remove`` takes it away)."
+        } else {
+            if ($null -eq $nvCode) {
+                New-Item -ItemType Directory -Force (Split-Path $nvDeclined) | Out-Null
+                Set-Content -Path $nvDeclined -Value 'declined' -Encoding ascii
             }
+            Write-Host "  IMPORTANT: Not raised (declined or refused). A lost device (0x887A0005) is to be expected, above all with ray tracing." -ForegroundColor Yellow
+            Write-Host "  A declined prompt is not asked again: the launcher's Tools > Ask again about NVIDIA shader memory (or deleting $nvDeclined) brings it back." -ForegroundColor Yellow
         }
-    } elseif (Test-Path $nvMark) {
-        Write-Host "No ray tracing: Windows asks to take Mandy's NVIDIA shader heap profile away again ..."
-        $nvCode = & $nvElevate @('nv-profile', '--remove')
-        if ($nvCode -eq 0) { Remove-Item -LiteralPath $nvMark -Force -ErrorAction SilentlyContinue; Write-Host "  Taken away: the driver's own settings apply." }
-        else { Write-Host "  Left as it is (declined or refused)." }
     }
 }
 # End of the NVIDIA shader heap block.

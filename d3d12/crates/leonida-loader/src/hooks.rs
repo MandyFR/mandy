@@ -418,6 +418,108 @@ fn output_aspect_patches(store: &[u8], output: (u32, u32)) -> Option<Vec<OwnedPa
     ])
 }
 
+// Leonida: the output size on either console (`LEONIDA_RESOLUTION`, `crate::resolution`). The same places as the
+// Series S output and the output aspect above (the console's UI pool, the settings code and its jump, the SDR mode
+// row for a size the title does not list), each checked against its stock bytes before anything is written. Overlap:
+// it covers what `series_s_output_patches` writes for 2560x1440 and 3840x2160 on Series S, and keeps its fix found in
+// runs on top (the other consoles' render-target pool and 64 KiB-page heap, [`SERIES_S_LARGER`], at 3840x2160 with
+// DLSS, and above 1920x1080 without a DLSS scene pinned).
+
+/// The patches for `out`, given the bytes `store` now at [`SETTINGS_STORE`]: `None` when they are not the stock ones.
+/// All or none ([`apply_all`]): the console's UI pool for two 3840x2160 legacy surfaces and two targets of the output
+/// (Series S: `mov eax` at [`UI_POOL_S`]; Series X: `mov ecx` at [`SCANOUT_RESERVATION`], 64 MiB as shipped), the SDR
+/// mode row when the title does not list the size, the settings code in the padding and the store's jump to it, and
+/// on Series S [`SERIES_S_LARGER`] when the plan says so.
+fn resolution_patches(store: &[u8], out: &crate::resolution::Output) -> Option<Vec<OwnedPatch>> {
+    let [cave, jump] = settings_patches(
+        store,
+        out.width,
+        out.height,
+        ["resolution: the settings code in the padding", "resolution: the settings store jumps to it"],
+    )?;
+    let mut patches = resolution_own_patches(out);
+    // The settings code after the pool and the mode row, the budgets last, as listed above.
+    let at = patches.iter().position(|p| SERIES_S_LARGER.iter().any(|l| l.rva == p.rva)).unwrap_or(patches.len());
+    patches.splice(at..at, [cave, jump]);
+    Some(patches)
+}
+
+/// [`resolution_patches`] without the settings code and its jump: the UI pool, the mode row and the budgets.
+fn resolution_own_patches(out: &crate::resolution::Output) -> Vec<OwnedPatch> {
+    let size = (out.width, out.height);
+    let mut patches = Vec::with_capacity(6);
+    let (rva, opcode, stock) = if out.series_s {
+        (UI_POOL_S, 0xB8, crate::resolution::ui_pool((1920, 1080)))
+    } else {
+        (SCANOUT_RESERVATION, 0xB9, scanout_pool_bytes(3840, 2160))
+    };
+    let pool = |bytes: u32| [&[opcode][..], &bytes.to_le_bytes()].concat();
+    patches.push(OwnedPatch {
+        what: "resolution: the UI pool for two 3840x2160 legacy surfaces and two targets of the output",
+        rva,
+        expect: pool(stock),
+        new: pool(crate::resolution::ui_pool(size)),
+    });
+    if out.mode_row {
+        let pair = |w: u32, h: u32| [w.to_le_bytes(), h.to_le_bytes()].concat();
+        patches.push(OwnedPatch {
+            what: "resolution: the SDR mode row, the output's size the title does not list",
+            rva: OUTPUT_ROW,
+            expect: pair(3840, 2160),
+            new: pair(out.width, out.height),
+        });
+    }
+    if out.full_temporal {
+        // The other port's native ultrawide output (`ultrawide_output`, GPL-3.0-or-later): the temporal scene scale
+        // from the stock 2/3 to 1.0, checked with the rest.
+        patches.push(OwnedPatch {
+            what: "resolution: the temporal scene scale 1.0 at the native ultrawide output",
+            rva: TEMPORAL_SCALE,
+            expect: (2.0f32 / 3.0).to_le_bytes().to_vec(),
+            new: 1.0f32.to_le_bytes().to_vec(),
+        });
+    }
+    if out.series_s && out.larger_budgets {
+        patches.extend(
+            SERIES_S_LARGER
+                .iter()
+                .map(|p| OwnedPatch { what: p.what, rva: p.rva, expect: p.expect.to_vec(), new: p.new.to_vec() }),
+        );
+    }
+    patches
+}
+
+/// `out` as written when a render scale is asked for or not (`asked`: [`RENDER_SCALE_ENV`] or
+/// [`RENDER_SCALE_MIN_ENV`]): that scale is written to the temporal scale itself, so the ultrawide output's 1.0
+/// ([`crate::resolution::Output::full_temporal`]) is left out then.
+fn resolution_with_scale_asked(out: &crate::resolution::Output, asked: bool) -> crate::resolution::Output {
+    let mut out = *out;
+    if out.full_temporal && asked {
+        out.full_temporal = false;
+        tracing::info!(
+            "{}: the render scale asked for decides the scene, not the ultrawide output's temporal scale of 1.0",
+            crate::resolution::ENV
+        );
+    }
+    out
+}
+
+/// Writes `out` (`LEONIDA_RESOLUTION`) into the image at `base`. Returns how many places were written; 0 when they
+/// could not all be (then nothing is).
+///
+/// # Safety
+/// As `disarm_watchdog`.
+unsafe fn resolution(base: usize, out: &crate::resolution::Output) -> usize {
+    // SAFETY: the store is inside the mapped image of this build; only read here.
+    let store = unsafe { std::slice::from_raw_parts((base + SETTINGS_STORE) as *const u8, SETTINGS_STORE_LEN) }.to_vec();
+    let Some(patches) = resolution_patches(&store, out) else {
+        tracing::warn!("{}: the settings store is not the stock one; the console's own output stays", crate::resolution::ENV);
+        return 0;
+    };
+    // SAFETY: forwarded from this function's contract.
+    unsafe { apply_all(base, &patches) }
+}
+
 /// The Series X render-target heap at `mb` MiB, the heap table's total grown by as much (Darner's `prepare_rt_heap`).
 /// Both or neither ([`apply_all`]).
 fn series_x_rt_heap_patches(mb: u32) -> Vec<OwnedPatch> {
@@ -481,6 +583,127 @@ unsafe fn series_s_output(base: usize, output: crate::series_s_output::Output) -
     }
     // SAFETY: forwarded from this function's contract.
     unsafe { apply_all(base, &patches) }
+}
+
+/// Leonida: the budgets a pinned render scale of 1.0 outgrows on every console at a 3840x2160 output (DLAA), past
+/// the other consoles' sizes that [`SERIES_S_LARGER`] gives Series S. Seen on an RTX 5090 (2026-12-07), one after
+/// the other once the one before was larger: the render-target pool's allocation fails (the breakpoint at 0x2219650);
+/// then the 64 KiB-page heap's check at 0x2473e83 meets a resource of 1293 MiB (0x50d40000) and stops the title at
+/// 0x2473e88; then, with a larger heap, its page list overruns (below). With the three, a lap of the autopilot
+/// benchmark ran at 3840x2160 into DLSS's DLAA mode.
+///
+/// The render-target pool, the third size of each console's row (see [`SERIES_S_TARGET_POOL`]): 2199 MiB, made
+/// 4095 MiB on both rows (Series S' holds 2199 MiB by then).
+const NATIVE_TARGET_POOLS: [Patch<'static>; 2] = [
+    Patch {
+        what: "scale 1.0: the render-target pool 4095 MiB (Series S' row)",
+        rva: 0x6186268,
+        expect: &[0x00, 0x00, 0x70, 0x89, 0x00, 0x00, 0x00, 0x00],
+        new: &[0x00, 0x00, 0xF0, 0xFF, 0x00, 0x00, 0x00, 0x00],
+    },
+    Patch {
+        what: "scale 1.0: the render-target pool 4095 MiB (the other consoles' row)",
+        rva: 0x61862b8,
+        expect: &[0x00, 0x00, 0x70, 0x89, 0x00, 0x00, 0x00, 0x00],
+        new: &[0x00, 0x00, 0xF0, 0xFF, 0x00, 0x00, 0x00, 0x00],
+    },
+];
+
+/// The 64 KiB-page heap ([`SERIES_S_TRANSIENT_HEAP`]): 0x2c60 pages on both consoles by then (Series S' `mov eax`
+/// and the others' `mov esi` before the `cmovne`), made 0x5100 (1296 MiB), the 1293 MiB resource and a little.
+const NATIVE_HEAPS: [Patch<'static>; 2] = [
+    Patch {
+        what: "scale 1.0: the 64 KiB-page heap 1296 MiB (Series S)",
+        rva: 0x1d488ac,
+        expect: &[0xB8, 0x60, 0x2C, 0x00, 0x00],
+        new: &[0xB8, 0x00, 0x51, 0x00, 0x00],
+    },
+    Patch {
+        what: "scale 1.0: the 64 KiB-page heap 1296 MiB (the other consoles)",
+        rva: 0x1d488b1,
+        expect: &[0xBE, 0x60, 0x2C, 0x00, 0x00],
+        new: &[0xBE, 0x00, 0x51, 0x00, 0x00],
+    },
+];
+
+/// The heap's page list: `XMemAllocatePhysicalPages` (called at 0x5eb27a7) writes 8 bytes a page into the `.data`
+/// array at 0x75eaee0, which holds about 1 GiB of pages before the table at 0x760b030 (its count, then entries of
+/// 0x50 read by the loop at 0x5524010, which faults on the count a larger heap wrote over). The array's address is
+/// taken by four `lea` (r8 for the allocation, r11 for three readers), the whole of it: they take a list of
+/// [`NATIVE_PAGE_LIST_BYTES`] of its own (8 GiB of pages) within rel32 reach instead.
+const NATIVE_PAGE_LIST: usize = 0x75eaee0;
+const NATIVE_PAGE_LIST_LEAS: [(usize, u8); 4] = [
+    (0x5eb278d, 0x05),
+    (0x2473fa1, 0x1d),
+    (0x2474079, 0x1d),
+    (0x24740ec, 0x1d),
+];
+const NATIVE_PAGE_LIST_BYTES: usize = 0x10_0000;
+
+/// Whether a pinned scale needs the native budgets: 1.0 (the only scale they were seen to be needed at).
+fn needs_native_budgets(scale: f32) -> bool {
+    scale > 0.99
+}
+
+/// The patches of the native budgets for an image at `base` whose page list goes to `list`.
+fn native_patches(base: usize, list: usize) -> Vec<OwnedPatch> {
+    let mut patches: Vec<OwnedPatch> = NATIVE_TARGET_POOLS
+        .iter()
+        .chain(&NATIVE_HEAPS)
+        .map(|p| OwnedPatch {
+            what: p.what,
+            rva: p.rva,
+            expect: p.expect.to_vec(),
+            new: p.new.to_vec(),
+        })
+        .collect();
+    for (rva, modrm) in NATIVE_PAGE_LIST_LEAS {
+        let lea = |disp: i64| {
+            let mut bytes = vec![0x4c, 0x8d, modrm];
+            bytes.extend_from_slice(&(disp as i32).to_le_bytes());
+            bytes
+        };
+        patches.push(OwnedPatch {
+            what: "scale 1.0: the heap's page list, a larger one of its own",
+            rva,
+            expect: lea(NATIVE_PAGE_LIST as i64 - (rva as i64 + 7)),
+            new: lea(list as i64 - (base + rva + 7) as i64),
+        });
+    }
+    patches
+}
+
+/// Writes the native budgets into the image at `base`, its page list moved to `list` (zeroed, writable,
+/// [`NATIVE_PAGE_LIST_BYTES`] long, within rel32 reach of the image): all or none. Returns how many places were
+/// written.
+///
+/// # Safety
+/// As `disarm_watchdog`; `list` as above.
+unsafe fn native_budgets(base: usize, list: usize) -> usize {
+    // SAFETY: forwarded from this function's contract.
+    unsafe { apply_all(base, &native_patches(base, list)) }
+}
+
+/// [`NATIVE_PAGE_LIST_BYTES`] of fresh read-write memory within rel32 reach of the image at `base` (the first free
+/// 64 KiB place in the 1 GiB above `image_end`); 0 if none.
+fn native_page_list(base: usize, image_end: usize) -> usize {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+    };
+    let start = (base + image_end + 0xffff) & !0xffff;
+    (0..0x4000usize)
+        .map(|step| start + step * 0x1_0000)
+        // SAFETY: asks for fresh memory at a hint; null when the place is taken.
+        .map(|want| unsafe {
+            VirtualAlloc(
+                want as _,
+                NATIVE_PAGE_LIST_BYTES,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        } as usize)
+        .find(|&got| got != 0)
+        .unwrap_or(0)
 }
 
 /// The upscaler choice: `mov eax, 6` (own upscaler) then `cmovne eax, ecx`
@@ -783,6 +1006,8 @@ struct Levers {
     series_s: Option<crate::series_s_output::Output>,
     /// Leonida: the Series X output `crate::output_aspect` decided on (`LEONIDA_OUTPUT_ASPECT`).
     aspect: Option<(u32, u32)>,
+    /// Leonida: the output size `crate::resolution` decided on (`LEONIDA_RESOLUTION`).
+    resolution: Option<crate::resolution::Output>,
 }
 
 impl Levers {
@@ -798,6 +1023,7 @@ impl Levers {
             }),
             series_s: crate::series_s_output::asked(),
             aspect: crate::output_aspect::asked(),
+            resolution: crate::resolution::asked(),
         }
     }
 
@@ -809,6 +1035,7 @@ impl Levers {
             && self.output.is_none()
             && self.series_s.is_none()
             && self.aspect.is_none()
+            && self.resolution.is_none()
     }
 }
 
@@ -817,15 +1044,53 @@ impl Levers {
 /// # Safety
 /// As `disarm_watchdog`.
 unsafe fn apply_levers(base: usize, levers: &Levers) -> usize {
-    let Levers { scale, min, own, fsr, output, series_s, aspect } = levers;
+    let Levers { scale, min, own, fsr, output, series_s, aspect, resolution: asked_size } = levers;
     let (own, fsr) = (*own, *fsr);
     let mut applied = 0;
+    let mut scale = scale.clone();
+    let (mut output, mut series_s, mut aspect) = (output.clone(), *series_s, *aspect);
+    // Leonida: the output size (`LEONIDA_RESOLUTION`) first. It wins over the older output switches, which write the
+    // same places for another recipe: those are left out whenever it is asked for, written or not. Written, a scene
+    // scale it pins (Series S with DLSS) is the pinned scale.
+    if let Some(out) = asked_size {
+        if output.is_some() || series_s.is_some() || aspect.is_some() {
+            tracing::warn!(
+                "{} wins over {OUTPUT_ENV} / {OUTPUT_1440_ENV} / {} / {}: those are left out",
+                crate::resolution::ENV,
+                crate::series_s_output::ENV,
+                crate::output_aspect::ENV
+            );
+            (output, series_s, aspect) = (None, None, None);
+        }
+        let out = &resolution_with_scale_asked(out, scale.is_some() || min.is_some());
+        // SAFETY: forwarded from this function's contract.
+        let done = unsafe { resolution(base, out) };
+        if done > 0 {
+            tracing::warn!(
+                width = out.width,
+                height = out.height,
+                series_s = out.series_s,
+                scale = ?out.scale,
+                larger_budgets = out.larger_budgets,
+                full_temporal = out.full_temporal,
+                "{}: experimental, the title outputs this size",
+                crate::resolution::ENV
+            );
+            if out.mode_row {
+                // The display mode reported and the interface's place follow it, as for the output aspect.
+                crate::output_aspect::set_applied((out.width, out.height));
+            }
+            if let Some(pinned) = out.scale {
+                scale = Some(pinned.to_string());
+            }
+        }
+        applied += done;
+    }
     // Leonida: the Series S output first. Written, its scene scale (at most 1280x720) is the pinned scale, in place of
     // any asked for; not written, nothing of it is and the scale asked for stays.
-    let mut scale = scale.clone();
     if let Some(out) = series_s {
         // SAFETY: forwarded from this function's contract.
-        let done = unsafe { series_s_output(base, *out) };
+        let done = unsafe { series_s_output(base, out) };
         if done > 0 {
             let (w, h) = out.scene();
             tracing::warn!(
@@ -843,9 +1108,8 @@ unsafe fn apply_levers(base: usize, levers: &Levers) -> usize {
     // [`OUTPUT_1440_ENV`], which patch the same mode row and UI pool for another recipe: those are left out whenever
     // an aspect is asked for, written or not. Its scene scale is the pinned one unless the player asked for a render
     // scale ([`RENDER_SCALE_ENV`] or [`RENDER_SCALE_MIN_ENV`]), which then decides the scene.
-    let mut output = output.clone();
     let mut aspect_written = None;
-    if let Some(asked) = *aspect {
+    if let Some(asked) = aspect {
         if output.is_some() {
             tracing::warn!(
                 "{} wins over {OUTPUT_ENV} / {OUTPUT_1440_ENV}: those are left out",
@@ -977,6 +1241,33 @@ unsafe fn apply_levers(base: usize, levers: &Levers) -> usize {
     if let Some(top) = ceiling {
         // SAFETY: forwarded from this function's contract.
         applied += unsafe { series_s_budgets(base, top) };
+    }
+    // A pinned 1.0: the budgets that outgrows on every console, after Series S' above (their bytes expect those).
+    // The list is asked for only when the image holds the budgets' bytes, so an image they do not fit costs nothing.
+    let holds = |p: &Patch<'_>| {
+        // SAFETY: the offsets are inside the mapped image of this build (every patch here reads them); only read.
+        unsafe {
+            std::slice::from_raw_parts((base + p.rva) as *const u8, p.expect.len()) == p.expect
+        }
+    };
+    if pinned_scale.is_some_and(needs_native_budgets)
+        && NATIVE_TARGET_POOLS.iter().chain(&NATIVE_HEAPS).all(holds)
+    {
+        // SAFETY: the image at `base` is mapped with its headers: `e_lfanew` at +0x3c, then `SizeOfImage` at +0x50 of
+        // the NT headers.
+        let image_end = unsafe {
+            let nt = base + std::ptr::read_unaligned((base + 0x3c) as *const u32) as usize;
+            std::ptr::read_unaligned((nt + 0x50) as *const u32) as usize
+        };
+        let list = native_page_list(base, image_end);
+        if list == 0 {
+            tracing::warn!(
+                "render scale 1.0: no memory near the image for the heap's page list: the budgets left as they are"
+            );
+        } else {
+            // SAFETY: forwarded from this function's contract; `list` is fresh, zeroed and as long as needed.
+            applied += unsafe { native_budgets(base, list) };
+        }
     }
     applied
 }
@@ -1429,6 +1720,55 @@ mod tests {
         assert_eq!(at(&bytes, &SERIES_S_TARGET_POOL), SERIES_S_TARGET_POOL.expect);
     }
 
+    /// The native budgets: only a pinned 1.0 asks for them; the pools and heaps take their new sizes, the four
+    /// `lea` reach the list given, and one place holding other bytes leaves every one as it was. On an image of
+    /// zeros with the places written (as far as the pool's second row), the list inside it.
+    #[test]
+    fn the_native_budgets_are_written_all_or_none_and_the_page_list_moves() {
+        assert!(needs_native_budgets(1.0));
+        assert!(!needs_native_budgets(0.75));
+        assert!(!needs_native_budgets(2.0 / 3.0));
+        let fixed = || NATIVE_TARGET_POOLS.iter().chain(&NATIVE_HEAPS);
+        let image = || {
+            let mut bytes = vec![0u8; NATIVE_TARGET_POOLS[1].rva + 8];
+            for p in fixed() {
+                bytes[p.rva..p.rva + p.expect.len()].copy_from_slice(p.expect);
+            }
+            for (rva, modrm) in NATIVE_PAGE_LIST_LEAS {
+                let disp = (NATIVE_PAGE_LIST as i64 - (rva as i64 + 7)) as i32;
+                bytes[rva..rva + 3].copy_from_slice(&[0x4c, 0x8d, modrm]);
+                bytes[rva + 3..rva + 7].copy_from_slice(&disp.to_le_bytes());
+            }
+            bytes
+        };
+        let mut bytes = image();
+        let base = bytes.as_mut_ptr() as usize;
+        let list = base + 0x100_0000;
+        // SAFETY: the buffer holds every place written and the list's place; only its own bytes change.
+        assert_eq!(unsafe { native_budgets(base, list) }, 8);
+        for p in fixed() {
+            assert_eq!(&bytes[p.rva..p.rva + p.new.len()], p.new, "{}", p.what);
+        }
+        for (rva, modrm) in NATIVE_PAGE_LIST_LEAS {
+            assert_eq!(&bytes[rva..rva + 3], &[0x4c, 0x8d, modrm]);
+            let disp = i32::from_le_bytes(bytes[rva + 3..rva + 7].try_into().unwrap()) as i64;
+            assert_eq!((base + rva + 7) as i64 + disp, list as i64, "{rva:#x}");
+        }
+        // The sizes: 4095 MiB, 0x5100 pages, and a list for 8 GiB of 64 KiB pages at 8 bytes each.
+        assert_eq!(u64::from_le_bytes(NATIVE_TARGET_POOLS[0].new.try_into().unwrap()), 0xFFF0_0000);
+        assert_eq!(u32::from_le_bytes(NATIVE_HEAPS[1].new[1..5].try_into().unwrap()), 0x5100);
+        assert_eq!(NATIVE_PAGE_LIST_BYTES / 8 * 0x1_0000, 8 << 30);
+        // One `lea` holds other bytes: nothing is written.
+        let mut bytes = image();
+        bytes[NATIVE_PAGE_LIST_LEAS[2].0 + 3] ^= 1;
+        let base = bytes.as_mut_ptr() as usize;
+        // SAFETY: as above.
+        assert_eq!(unsafe { native_budgets(base, base + 0x100_0000) }, 0);
+        for p in fixed() {
+            assert_eq!(&bytes[p.rva..p.rva + p.expect.len()], p.expect, "{}", p.what);
+        }
+    }
+
     /// The levers give Series S its budgets for the highest scale the title can render at: a pinned one, else the
     /// 1.0 its own upscaler may rise to there. Run through `apply_levers`, as `resolution_levers` does after its
     /// checks, on an image of zeros with the two places written (as far as the FSR vtable slot the levers read).
@@ -1754,6 +2094,50 @@ mod tests {
 
     /// Bytes at the store that are not the stock ones (here zeros) give no patch at all, and through the levers
     /// nothing is written and the scale asked for stays.
+    #[test]
+    fn the_resolution_patches_by_console_and_size() {
+        use crate::resolution::{Plan, asked_size, plan};
+        let out = |size: &str, series_s: bool, dlss: bool| match plan(&asked_size(Some(size), None, None, None, None), series_s, dlss, false, None) {
+            Plan::On(o) => o,
+            other => panic!("{other:?}"),
+        };
+        let places = |o: &crate::resolution::Output| resolution_own_patches(o).iter().map(|p| p.rva).collect::<Vec<_>>();
+        let pool = |p: &OwnedPatch| u32::from_le_bytes(p.new[1..5].try_into().unwrap());
+        // Series S, 2560x1440 with DLSS: its own pool (mov eax, 82 MiB) grown to 94 MiB, nothing else.
+        let o = out("2560x1440", true, true);
+        assert_eq!(places(&o), [UI_POOL_S]);
+        let p = &resolution_own_patches(&o)[0];
+        assert_eq!((p.expect[0], u32::from_le_bytes(p.expect[1..5].try_into().unwrap()), pool(p)), (0xB8, 0x0520_0000, 0x05E0_0000));
+        // Series S, 3840x2160: the budgets found in runs go with it.
+        assert_eq!(places(&out("3840x2160", true, true)), [UI_POOL_S, SERIES_S_TARGET_POOL.rva, SERIES_S_TRANSIENT_HEAP.rva]);
+        // Series S, 1280x720: a smaller pool (72 MiB), the stock budgets.
+        let o = out("1280x720", true, false);
+        assert_eq!((places(&o), pool(&resolution_own_patches(&o)[0])), (vec![UI_POOL_S], 0x0480_0000));
+        // Series X: its own pool (mov ecx, 64 MiB), the mode row for 3440x1440 only, never Series S' budgets.
+        let o = out("2560x1440", false, true);
+        let p = &resolution_own_patches(&o)[0];
+        assert_eq!((places(&o), p.expect.clone(), pool(p)), (vec![SCANOUT_RESERVATION], vec![0xB9, 0, 0, 0, 4], 0x05E0_0000));
+        // 3440x1440: the mode row, and the other port's temporal scale of 1.0 unless a scene scale is pinned (Series S
+        // with DLSS) or a render scale asked for.
+        let o = out("3440x1440", false, false);
+        assert_eq!(places(&o), [SCANOUT_RESERVATION, OUTPUT_ROW, TEMPORAL_SCALE]);
+        let p = resolution_own_patches(&o).pop().unwrap();
+        assert_eq!((p.expect, p.new), ([0xAB, 0xAA, 0x2A, 0x3F].to_vec(), 1.0f32.to_le_bytes().to_vec()));
+        assert_eq!(places(&resolution_with_scale_asked(&o, true)), [SCANOUT_RESERVATION, OUTPUT_ROW]);
+        assert_eq!(resolution_with_scale_asked(&o, false), o);
+        assert_eq!(places(&out("3440x1440", true, true)), [UI_POOL_S, OUTPUT_ROW]);
+        assert_eq!(
+            places(&out("3440x1440", true, false)),
+            [UI_POOL_S, OUTPUT_ROW, TEMPORAL_SCALE, SERIES_S_TARGET_POOL.rva, SERIES_S_TRANSIENT_HEAP.rva]
+        );
+        // Not the stock settings store: nothing at all.
+        assert!(resolution_patches(&[0; SETTINGS_STORE_LEN], &out("1920x1080", false, true)).is_none());
+        // The pool of the older Series S output and of the output aspect is this one.
+        for size in crate::resolution::SIZES {
+            assert_eq!(ui_pool(size.0, size.1), crate::resolution::ui_pool(size));
+        }
+    }
+
     #[test]
     fn the_series_s_output_needs_the_stock_settings_store() {
         assert!(series_s_output_patches(&[0; SETTINGS_STORE_LEN], 2560, 1440).is_none());

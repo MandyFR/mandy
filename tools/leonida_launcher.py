@@ -180,13 +180,19 @@ ADAPTER = re.compile(r"^[\w #.()+-]{0,64}$")                         # part of a
 # The window shapes Settings offers (-Aspect); "" is the script's default, 16:9. A shape saved otherwise (W:H, a
 # decimal) is kept and shown as it is.
 ASPECTS = ("", "auto", "21:9", "32:9", "16:10")
+# The Ray tracing choice: play-nvidia.ps1's LEONIDA_RT_QUALITY (off, the default; auto: off on cards of 8 GB or less,
+# medium above; low to ultra: the title's ray-traced shadows at that quality on the card's ray-tracing cores, the sun's
+# never below Medium, the lamps at the chosen level: leonida-loader title_settings.rs).
+RT_QUALITIES = ("off", "auto", "low", "medium", "high", "ultra")
+RT_QUALITY_VARIABLE = "LEONIDA_RT_QUALITY"
+# What play-nvidia.ps1's auto comes to: medium on a card of more than 8.5 GiB, off otherwise (and when unknown).
+RT_AUTO_MEMORY = int(8.5 * 1024 ** 3)
 DEFAULTS: dict = {
     "game_dir": "",
     "data_dir": "",
     "mods_dir": "",
     "dlss": True,            # off = -NoDlss
-    "ray_tracing": False,    # -RayTracing
-    "hardware_rt": False,    # -HardwareRT (a trial, in place of -RayTracing)
+    "rt_quality": "off",     # LEONIDA_RT_QUALITY (-More); an older launcher.json's ray_tracing/hardware_rt: normalise
     "fsr4": True,            # beta, AMD cards fsr4_card names: off = LEONIDA_UPSCALE=stretch (no FSR 4)
     "smooth_motion": False,  # -SmoothMotion
     "precompile": True,      # off = -NoPrecompile
@@ -201,7 +207,7 @@ DEFAULTS: dict = {
     "frame_gen": 0,          # -FrameGen <n>, 0 = the script's own choice (2x on RTX 40 and 50 with NVIDIA's files)
     "no_frame_gen": False,   # -NoFrameGen: none at all (with frame_gen 0)
     "fsr_frame_gen": False,  # -FsrFrameGen: AMD's FSR 3 frame generation instead of DLSS's
-    "fg_limit": "",          # LEONIDA_FG_LIMIT_FPS: "" = auto (the runtime's default), "0" = none, or shown frames a second
+    "fg_limit": "",          # LEONIDA_FG_LIMIT_FPS: "" = the default (200 shown a second since 2026-12-09), "auto" = follows the PC, "0" = none, or shown frames a second
     "aspect": "",            # -Aspect <shape>, empty = 16:9
     "present_scale": "",     # -PresentScale, with -Aspect; empty = the script's default (fit)
     "adapter": "",           # -Adapter <part of the card's name, or #index>
@@ -235,14 +241,14 @@ DEFAULTS: dict = {
 }
 # The remembered answer to "Install the build tools?".
 # The frame limits Settings offers (LEONIDA_FG_LIMIT_FPS); "" leaves the runtime's own, which follows the PC.
-FG_LIMITS = ("", "30", "40", "60", "0")
+FG_LIMITS = ("", "auto", "30", "40", "60", "0")
 # The languages the window is translated into (tools/launcher_i18n/<code>.json); "" follows the system.
 LANGUAGES = ("", "en", "fr", "es", "pt", "de")
 CHANNELS = ("", "main", "beta")   # the status corner's branch menu (channel_repo)
 # The options with a fixed set of values, and the others whose text has to match a pattern.
 CHOICES: dict = {"resolution": RESOLUTIONS, "dlss_mode": DLSS_MODES, "frame_gen": FRAME_GEN,
                  "present_scale": PRESENT_SCALES, "language": LANGUAGES, "fg_limit": FG_LIMITS,
-                 "channel": CHANNELS}
+                 "channel": CHANNELS, "rt_quality": RT_QUALITIES}
 PATTERNS: dict = {"aspect": ASPECT, "adapter": ADAPTER,
                   "mouse_speed": re.compile(r"^(\d{1,2}(\.\d{1,2})?)?$")}
 
@@ -276,6 +282,11 @@ def normalise(data: object) -> dict:
             settings[key] = value.strip() if isinstance(value, str) and PATTERNS[key].match(value.strip()) else default
         else:
             settings[key] = value if isinstance(value, str) else default
+    if "rt_quality" not in data:
+        # A launcher.json from before the Ray tracing choice: its -RayTracing or -HardwareRT checkbox on is Medium
+        # (the sun's and the lamps' floor), both off is Off.
+        settings["rt_quality"] = "medium" if data.get("hardware_rt") is True or data.get("ray_tracing") is True \
+            else "off"
     if settings["series_s"]:
         settings["series_x"] = False
     if not settings["precompile"]:
@@ -735,10 +746,6 @@ def switch_args(settings: dict) -> list[str]:
         args.append("-FsrFrameGen")
     elif settings["frame_gen"]:
         args += ["-FrameGen", str(settings["frame_gen"])]
-    if settings.get("hardware_rt"):
-        args.append("-HardwareRT")
-    elif settings["ray_tracing"]:
-        args.append("-RayTracing")
     if settings["smooth_motion"]:
         args.append("-SmoothMotion")
     if not settings["precompile"]:
@@ -862,6 +869,8 @@ def extra_variables(settings: dict, extra: dict | None = None) -> dict:
         values["LEONIDA_MOUSE_SENSITIVITY"] = settings["mouse_speed"]
     if settings.get("mouse_invert_y"):
         values["LEONIDA_MOUSE_INVERT_Y"] = "1"
+    if settings.get("rt_quality", "off") != "off":   # Ray tracing: play-nvidia.ps1 resolves auto and turns the rays on
+        values[RT_QUALITY_VARIABLE] = settings["rt_quality"]
     values.update(parse_advanced(settings.get("advanced", ""))[0])
     if settings.get("dred"):
         values["LEONIDA_D3D12_DRED"] = "light"
@@ -1418,6 +1427,7 @@ MENU_LABELS = {
     "LEONIDA_FPS_CAP": "Frame rate cap",
     "LEONIDA_BVH_BUILDER": "Ray tracing (real lighting)",
     "LEONIDA_HW_RT": "Hardware ray tracing (trial)",
+    "LEONIDA_RT_QUALITY": "Ray tracing",
     "LEONIDA_DLSS_PRESET": "DLSS model",
     "LEONIDA_DLSS_SHARPNESS": "DLSS sharpness",
     "LEONIDA_MENU_SMOOTH_MOTION": "Smooth Motion",
@@ -1432,7 +1442,7 @@ MENU_ON_OFF = {"LEONIDA_FSR_FRAMEGEN", "LEONIDA_FULLSCREEN", "LEONIDA_FPS_LINE",
 MENU_NAMED_VALUES = {"dlss": "DLSS", "series-s": "Series S", "series-x": "Series X"}
 # The Settings controls whose choice a variable of the menu file also makes (play-nvidia.ps1's $switchSettings).
 MENU_FOR_OPTION = {"fg_mode": ("LEONIDA_FRAME_GEN", "LEONIDA_FSR_FRAMEGEN"), "dlss": ("LEONIDA_UPSCALE",),
-                   "rt": ("LEONIDA_BVH_BUILDER", "LEONIDA_HW_RT"), "profile": ("LEONIDA_MENU_CONSOLE",),
+                   "rt": ("LEONIDA_RT_QUALITY", "LEONIDA_HW_RT", "LEONIDA_BVH_BUILDER"), "profile": ("LEONIDA_MENU_CONSOLE",),
                    "smooth_motion": ("LEONIDA_MENU_SMOOTH_MOTION",), "aspect": ("LEONIDA_ASPECT",),
                    "present_scale": ("LEONIDA_PRESENT_SCALE",)}
 
@@ -1558,7 +1568,7 @@ MENU_SYNC_KEYS = {
     "dlss": ("dlss",),
     "smooth_motion": ("smooth_motion",),
     "fg_mode": ("no_frame_gen", "fsr_frame_gen", "frame_gen"),
-    "rt": ("hardware_rt", "ray_tracing"),
+    "rt": ("rt_quality",),
     "aspect": ("aspect",),
     "present_scale": ("present_scale",),
 }
@@ -1568,7 +1578,7 @@ MENU_SYNC_SWITCHES = {
     "dlss": ("NoDlss", "Dlss"),
     "smooth_motion": ("SmoothMotion",),
     "fg_mode": ("FrameGen", "NoFrameGen", "FsrFrameGen"),
-    "rt": ("HardwareRT", "RayTracing"),
+    "rt": (),   # LEONIDA_RT_QUALITY goes through -More, no switch: without a time kept, the menu's
     "aspect": ("Aspect",),
     "present_scale": ("PresentScale",),
 }
@@ -1630,13 +1640,18 @@ def menu_to_launcher(option: str, menu: dict, settings: dict) -> dict | None:
             return {"fsr_frame_gen": False}
         return None
     if option == "rt":
-        hw, bvh = get("LEONIDA_HW_RT"), get("LEONIDA_BVH_BUILDER")
+        quality, hw, bvh = get(RT_QUALITY_VARIABLE), get("LEONIDA_HW_RT"), get("LEONIDA_BVH_BUILDER")
+        quality = quality.lower() if quality is not None else None
+        if quality in RT_QUALITIES and quality != "off":
+            return {"rt_quality": quality}
+        if quality not in (None, "", "off", "0"):
+            return None   # a value play-nvidia.ps1 does not take
         if hw == "1":
-            return {"hardware_rt": True, "ray_tracing": False}
+            return {"rt_quality": "medium"}   # the menu's Ray tracing On: Settings' Medium, as an older launcher.json
         if bvh == "1":
             return None   # software ray tracing: no longer a choice of Settings
-        if hw in ("", "0") or (hw is None and bvh in ("", "0")):
-            return {"hardware_rt": False, "ray_tracing": False}
+        if quality is not None or hw in ("", "0") or (hw is None and bvh in ("", "0")):
+            return {"rt_quality": "off"}
         return None
     if option == "aspect":
         value = get("LEONIDA_ASPECT")
@@ -1673,7 +1688,11 @@ def launcher_to_menu(option: str, settings: dict, card: dict | None = None) -> d
             n = settings.get("frame_gen") or 0
             out = {"LEONIDA_FRAME_GEN": str(n) if n else None, "LEONIDA_FSR_FRAMEGEN": ""}
     elif option == "rt":
-        out = {"LEONIDA_HW_RT": "1" if settings.get("hardware_rt") else "", "LEONIDA_BVH_BUILDER": ""}
+        # The quality's line (out for Off); the menu's Ray tracing row off, since play-nvidia.ps1 turns the rays on
+        # itself for low to ultra (and auto above 8 GB), and nothing of the older software path.
+        quality = settings.get("rt_quality", "off")
+        out = {RT_QUALITY_VARIABLE: None if quality == "off" else quality, "LEONIDA_HW_RT": "",
+               "LEONIDA_BVH_BUILDER": ""}
     elif option == "aspect":
         out = {"LEONIDA_ASPECT": settings.get("aspect", "")}
     elif option == "present_scale":
@@ -3107,6 +3126,32 @@ def build_tools_present(cargo=cargo_path, msvc=msvc_present) -> bool:
 NV_PROFILE_SET, NV_PROFILE_NOT_SET, NV_PROFILE_NO_NVIDIA = 0, 1, 2
 
 
+def nv_heap_mark() -> str:
+    """The file a declined shader heap prompt leaves (the launcher's, or Windows' own in play-nvidia.ps1): while it
+    is there neither asks again; deleting it asks again at the next start."""
+    return os.path.join(os.environ.get("LOCALAPPDATA", ""), "Leonida", "nv-heap-declined.txt")
+
+
+def nv_heap_decline() -> None:
+    """Remembers a No to the shader heap prompt (see nv_heap_mark); a folder that cannot be written asks again."""
+    try:
+        os.makedirs(os.path.dirname(nv_heap_mark()), exist_ok=True)
+        with open(nv_heap_mark(), "w", encoding="utf-8", newline="\n") as f:
+            f.write("declined\n")
+    except OSError:
+        pass
+
+
+def nv_heap_ask_again() -> bool:
+    """The tools page's "Ask again about NVIDIA shader memory": takes the remembered No away (nv_heap_mark), so the
+    next PLAY asks again. True when there was a No to take away."""
+    try:
+        os.remove(nv_heap_mark())
+        return True
+    except OSError:
+        return False
+
+
 def nv_profile_answer(repo: str, flag: str, run=subprocess.run) -> int | None:
     """What `leonida nv-profile <flag>` (`--cache` or `--check`) answers with its exit code: NV_PROFILE_SET (0),
     NV_PROFILE_NOT_SET (1) or NV_PROFILE_NO_NVIDIA (2); None without a runtime built here, on a runtime too old to
@@ -3897,7 +3942,7 @@ def launch_snapshot(settings: dict, card: dict | None = None) -> str:
 
 # The settings play-nvidia.ps1 decides frame generation with ray tracing from (after the menu merge and -More).
 LAUNCH_KEYS = ("LEONIDA_HW_RT", "LEONIDA_BVH_BUILDER", "LEONIDA_FG_WITH_RT", "LEONIDA_FRAME_GEN",
-               "LEONIDA_FSR_FRAMEGEN")
+               "LEONIDA_FSR_FRAMEGEN", RT_QUALITY_VARIABLE)
 # play-nvidia.ps1's $switchSettings for those keys and the console: a switch named in -Chosen (changed since the last
 # PLAY) takes them from the F1 menu's file. A switch not listed takes none: -HardwareRT is not in the script's table,
 # so the menu file's LEONIDA_HW_RT wins over the Ray tracing control even when it was changed since the last PLAY.
@@ -3931,10 +3976,8 @@ def launch_values(settings: dict, menu: dict, windows: bool = WINDOWS) -> dict:
             values.pop(name, None)
         sources[name] = source
 
-    if "HardwareRT" in passed:   # the script's -HardwareRT, else -RayTracing
-        put("LEONIDA_HW_RT", "1", "launcher")
-    elif "RayTracing" in passed:
-        put("LEONIDA_BVH_BUILDER", "1", "launcher")
+    if settings.get("rt_quality", "off") != "off":   # Ray tracing's choice, passed in -More (extra_variables)
+        put(RT_QUALITY_VARIABLE, settings["rt_quality"], "launcher")
     if passed.get("FrameGen") not in (None, True):
         put("LEONIDA_FRAME_GEN", str(passed["FrameGen"]), "launcher")
     if "FsrFrameGen" in passed:
@@ -3947,9 +3990,11 @@ def launch_values(settings: dict, menu: dict, windows: bool = WINDOWS) -> dict:
     for name, value in menu.items():
         if name in LAUNCH_KEYS and name not in chosen and name not in more:
             put(name, str(value).strip(), "menu")
+    typed = parse_advanced(settings.get("advanced", ""))[0]
     for name, value in more.items():
         if name in LAUNCH_KEYS:
-            put(name, str(value), "advanced")
+            # Ray tracing's own -More entry stays the launcher's; the same name typed in the advanced options wins.
+            put(name, str(value), "launcher" if name == RT_QUALITY_VARIABLE and name not in typed else "advanced")
     # A -More name counts as chosen now in the script too: the menu's value of it is dropped (the console's as well).
     kept = {k: v for k, v in menu.items() if k not in more}
     return {"console": effective_console(settings, kept, windows), **values, "from": sources}
@@ -4004,10 +4049,17 @@ def saved_fg_mode(settings: dict) -> str:
     return "off" if settings.get("no_frame_gen") else ("fsr" if settings.get("fsr_frame_gen") else "dlss")
 
 
+def rt_quality_runs(quality: str | None, vram: int) -> bool:
+    """Whether play-nvidia.ps1 turns the rays on for LEONIDA_RT_QUALITY=`quality` on a card of `vram` bytes: low to
+    ultra always, auto above RT_AUTO_MEMORY (0, unknown: off, as the script)."""
+    quality = (quality or "").strip().lower()
+    return quality in ("low", "medium", "high", "ultra") or (quality == "auto" and vram > RT_AUTO_MEMORY)
+
+
 def settings_rules(values: dict, card: dict, launch: dict) -> tuple[dict, dict]:
     """Settings' greying and notes from the controls' values, the card (card_facts) and what the next PLAY's script
     will hold (launch_values: the console, ray tracing, frame generation and LEONIDA_FG_WITH_RT after the F1 menu's
-    file and Advanced), so that the greying, the notes and the launch agree. `values`: rt ("off"/"hw"), dlss (bool),
+    file and Advanced), so that the greying, the notes and the launch agree. `values`: rt (RT_QUALITIES), dlss (bool),
     dlss_mode ("" = Auto), fg_mode ("dlss"/"fsr"/"off"), aspect, precompile_all. Returns ({control: enabled}, notes):
     "fg_dlss" is the DLSS button of the frame generation mode, and the notes are {"fg": (text, warning) or None,
     "nvidia": text or None, "rt": text or None}. Nothing here changes a value: a greyed control keeps its own."""
@@ -4015,7 +4067,8 @@ def settings_rules(values: dict, card: dict, launch: dict) -> tuple[dict, dict]:
     dlss_on = bool(values.get("dlss"))
     fg_mode = values.get("fg_mode", "dlss")
     sources = launch.get("from", {})
-    hardware = launch.get("LEONIDA_HW_RT") == "1"
+    hw_set = launch.get("LEONIDA_HW_RT") == "1"
+    hardware = hw_set or rt_quality_runs(launch.get(RT_QUALITY_VARIABLE), card.get("vram", 0))
     software = launch.get("LEONIDA_BVH_BUILDER") == "1"
     state = fg_with_rt(hardware or software, launch.get("console", ""), card.get("vram", 0),
                        launch.get("LEONIDA_FG_WITH_RT"))
@@ -4050,14 +4103,10 @@ def settings_rules(values: dict, card: dict, launch: dict) -> tuple[dict, dict]:
     # Muted notes under the Ray tracing control when the F1 menu's file or Advanced decides it, not the control.
     rt_lines = []
     where = sources.get("LEONIDA_HW_RT")
-    if where == "menu" and hardware:
+    if where == "menu" and hw_set:
         rt_lines.append(t("Hardware ray tracing is on from the F1 menu"))
-    elif where == "advanced" and hardware:
+    elif where == "advanced" and hw_set:
         rt_lines.append(t("Hardware ray tracing is on from Advanced"))
-    elif where == "menu" and values.get("rt") == "hw":
-        rt_lines.append(t("Hardware ray tracing is off from the F1 menu"))
-    elif where == "advanced" and values.get("rt") == "hw":
-        rt_lines.append(t("Hardware ray tracing is off from Advanced"))
     where = sources.get("LEONIDA_BVH_BUILDER")
     if software and where in ("menu", "advanced"):
         rt_lines.append(t("Ray tracing is on from the F1 menu") if where == "menu"
@@ -4431,7 +4480,8 @@ def _bug_report_module():
 
 
 def bug_report_text(settings: dict, repo: str = REPO, logs: str | None = None, windows: bool = WINDOWS,
-                    git=_git, system: str | None = None, card: dict | None = None, channel: str | None = None) -> str:
+                    git=_git, system: str | None = None, card: dict | None = None, channel: str | None = None,
+                    crash: tuple | None = None) -> str:
     """What "Copy info for a bug report" puts on the clipboard (tools/bug_report_info.py): the commit (leonida_version),
     Windows, the card the runtime's newest play log in the logs folder names, the play settings in effect (the profile
     the next PLAY runs, the switches it passes, the LEONIDA_* values it sets) and that log's last error lines, scrubbed.
@@ -4439,7 +4489,8 @@ def bug_report_text(settings: dict, repo: str = REPO, logs: str | None = None, w
     chosen card) makes the switches the ones PLAY passes on it (for_card): no DLSS shown for an AMD or Intel card
     (#3336); without it an NVIDIA card is assumed, as card_facts does when nothing was read. With a game folder, the
     game file check's line at the end, with the first files that differ (file_check_info_lines; all of them are in Copy
-    my info and the play log), then the last full check's (Tools > Check game files: full_check_info_lines)."""
+    my info and the play log), then the last full check's (Tools > Check game files: full_check_info_lines). `crash`:
+    crash_inputs' (events, crashes.log) when the caller has read them already."""
     info = _bug_report_module()
     menu = read_menu_settings(repo) if windows else {}
     values = launch_values(settings, menu, windows)
@@ -4456,13 +4507,46 @@ def bug_report_text(settings: dict, repo: str = REPO, logs: str | None = None, w
         values["console"], switch_args(for_card(settings, card or {})), variables, head, tail,
         nvidia=(card or {}).get("nvidia", True), branch=head_branch(repo, git),
         beta=beta_built_line(repo) if (CHANNEL if channel is None else channel) == "beta" else None,
-        launch=info.launch_result(info.newest_logs(folder)[1]))
+        launch=info.launch_result(info.newest_logs(folder)[1]), **crash_fields(info, path, crash, settings, windows))
     full = full_check_info_lines(folder, FILE_CHECK_SHOWN)
     if not game_exe_present(settings.get("game_dir", "")):
         return text + "".join(line + "\n" for line in full)
     check = check_game_files(settings, repo)
     files = [check["note"] + (":" if check["problems"] else ""), *file_check_list(check["problems"]), *full]
     return text + "".join(line + "\n" for line in files if line)
+
+
+def crash_inputs(settings: dict, windows: bool = WINDOWS) -> tuple[list, str | None]:
+    """What a crash left outside the play log: Windows' Application Error events (bug_report_info.
+    parse_app_error_events; Windows only, [] elsewhere) and the newest crashes.log of the runtime's data folders
+    (<data>/<title id>/crashes.log, d3d12/apps/leonida/src/run.rs), None without one."""
+    info = _bug_report_module()
+    events = info.parse_app_error_events(info.read_app_error_events()) if windows else []
+    folders = [runtime_dir(settings, "LEONIDA_DATA_DIR", windows)]
+    if windows:
+        folders.append(os.path.join(channel_data_root(settings), "data"))
+    return events, info.newest_crashes_log(dict.fromkeys(folders))
+
+
+def crash_fields(info, play_log: str | None, crash: tuple | None, settings: dict, windows: bool) -> dict:
+    """build_report's `crash` and `crash_log` arguments: the runtime's newest crash Windows logged since the play log
+    started (or within a day), and the lines of crashes.log. `crash` is crash_inputs' result, read here when None."""
+    events, crashes = crash if crash is not None else crash_inputs(settings, windows)
+    event = info.recent_crash(events, info.log_started(play_log))
+    return {"crash": info.crash_line(event) if event else None, "crash_log": info.count_lines(crashes)}
+
+
+def save_bug_pack(settings: dict, card: dict | None = None, folder: str | None = None, logs: str | None = None,
+                  windows: bool = WINDOWS, crash: tuple | None = None, now: float | None = None) -> str:
+    """What "Save logs for a bug report" does: one zip in Downloads (else the Desktop) with only the copied info
+    (info.txt), the newest play log, crashes.log when there is one and Windows' Application Error events of the
+    runtime. Its path. Reads logs and the event log: not on the window's thread."""
+    info = _bug_report_module()
+    crash = crash if crash is not None else crash_inputs(settings, windows)
+    text = bug_report_text(settings, logs=logs, windows=windows, card=card, crash=crash)
+    play_log = info.newest_play_log(logs if logs is not None else logs_dir())
+    events = info.event_text(info.runtime_crashes(crash[0])[:5])
+    return info.write_bug_pack(folder or info.bug_pack_folder(), text, play_log, crash[1], events, now)
 
 
 def enable_dpi_awareness(windows: bool = WINDOWS) -> None:
@@ -5352,10 +5436,21 @@ def game_running(windows: bool = WINDOWS) -> bool:
 
 # ---------------------------------------------------------------- processes
 
+# The file stop_tree writes before it ends a process tree (LEONIDA_STOP_MARKER, passed to every process spawn starts):
+# `leonida warm` reads it when one of its processes ends, so a precompile the player stopped is an interrupt there,
+# not a crash of the pipeline it was making (taskkill /F leaves exit code 1, which says nothing of who ended it).
+STOP_MARKER = os.path.join(tempfile.gettempdir(), f"leonida-stop-{os.getpid()}.flag")
+
+
 def stop_tree(process: subprocess.Popen) -> None:
     """Ends the process and everything it started."""
     if process.poll() is not None:
         return
+    try:
+        with open(STOP_MARKER, "w", encoding="utf-8", newline="\n") as marker:
+            marker.write(f"stopped by the launcher {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+    except OSError:
+        pass
     if WINDOWS:
         subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True, check=False,
                        creationflags=subprocess.CREATE_NO_WINDOW)
@@ -5389,6 +5484,9 @@ def quiet_child(windows: bool = WINDOWS, shown=console_window_shown) -> dict:
 
 def spawn(command: list[str], cwd: str) -> subprocess.Popen:
     kwargs: dict = {}
+    with contextlib.suppress(OSError):
+        os.remove(STOP_MARKER)   # a stop asked of an earlier process is not this one's
+    kwargs["env"] = {**os.environ, "LEONIDA_STOP_MARKER": STOP_MARKER}
     if WINDOWS:
         kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
     else:
@@ -7233,6 +7331,8 @@ def run_gui() -> int:
             ttk.Button(buttons, text=t("Copy my info"), command=self.copy_info).pack(side="left", padx=(px(8), 0))
             ttk.Button(buttons, text=t("Copy info for a bug report"), command=self.copy_report).pack(
                 side="left", padx=(px(8), 0))
+            ttk.Button(buttons, text=t("Save logs for a bug report"), command=self.save_logs).pack(
+                side="left", padx=(px(8), 0))
             box = tk.Frame(out, bg=PANEL)
             box.grid(row=out.next_row, column=0, columnspan=2, sticky="nsew", padx=px(16), pady=(px(8), px(16)))
             out.rowconfigure(out.next_row, weight=1)
@@ -7408,7 +7508,7 @@ def run_gui() -> int:
                 v["fg_mode"].set(saved_fg_mode(s))
                 self.set_choice_value("frame_gen", str(s["frame_gen"]))
             elif option == "rt" and "rt" in v:
-                v["rt"].set("hw" if s["hardware_rt"] else "off")
+                self.set_choice_value("rt", s["rt_quality"])
             elif option in ("aspect", "present_scale"):
                 self.set_choice_value(option, s[option])
 
@@ -7893,7 +7993,7 @@ def run_gui() -> int:
             # Beta, an AMD card FSR 4 is made for, and the FSR 4 switch off: the picture stretched as before.
             if CHANNEL == "beta" and not settings.get("fsr4", True) and any(fsr4_card(n) for n in card.get("names") or []):
                 extra = {**(extra or {}), "LEONIDA_UPSCALE": "stretch"}
-            # Ray tracing on an NVIDIA card: why its shader heap matters, asked before the script's own prompt.
+            # An NVIDIA card: why its shader heap matters, asked before the script's own prompt.
             heap = self.ask_shader_heap(settings, card)
             if heap:
                 extra = {**(extra or {}), **heap}
@@ -8234,6 +8334,9 @@ def run_gui() -> int:
                 if kind == "report":
                     self.show_report(value)
                     continue
+                if kind == "bugpack":
+                    self.show_bug_pack(*value)
+                    continue
                 if kind == "deps":
                     self.show_deps(value)
                     continue
@@ -8437,24 +8540,50 @@ def run_gui() -> int:
                               "graphics when no upscaler was chosen. Off: the picture is stretched as before."))
 
         def ask_shader_heap(self, settings, card):
-            """PLAY with ray tracing on an NVIDIA card whose shader heap is still the driver's 512 MiB: says why it
-            matters and asks. Yes: the start goes on and play-nvidia.ps1 has Windows ask for the administrator
+            """PLAY on an NVIDIA card whose shader heap is still the driver's 512 MiB, with ray tracing or without:
+            says why it matters and asks. Other cards answer NV_PROFILE_NO_NVIDIA and are never asked, nor is a player who said No
+            before (nv_heap_mark) or set LEONIDA_NV_PROFILE=0 or LEONIDA_NV_HEAP_ASK=0 in the advanced variables. Yes: the start goes on and play-nvidia.ps1 has Windows ask for the administrator
             rights to raise it (`leonida nv-profile --mb`). No: this start goes on without asking (LEONIDA_NV_PROFILE=0).
             The extra variables for the start (None: nothing to add)."""
-            if not WINDOWS or not (settings.get("hardware_rt") or settings.get("ray_tracing")):
+            if not WINDOWS or os.path.isfile(nv_heap_mark()):
+                return None
+            typed = parse_advanced(settings.get("advanced", ""))[0]
+            if "0" in (typed.get("LEONIDA_NV_PROFILE", "").strip(), typed.get("LEONIDA_NV_HEAP_ASK", "").strip()):
                 return None
             if card.get("known") and not card.get("nvidia"):
                 return None
             if nv_profile_answer(REPO, "--check") != NV_PROFILE_NOT_SET:
                 return None
             size = "2 GB" if (card.get("vram") or 0) > 8 * 1024 ** 3 else "1 GB"
+            # A player who said No here lost the device after 31 minutes (08/12): the question says plainly what
+            # No costs, Yes is the default button, and a No gets one warning that says how to be asked again.
             yes = messagebox.askyesno(
-                t("Ray tracing"),
-                t("Ray tracing fills NVIDIA's shader memory (512 MB by default), and the game can then stop with a "
-                  "lost device (0x887A0005).\n\nMandy can raise it to {size} for this game, in a driver profile of "
-                  "its own. Windows asks for administrator rights once; nothing else changes, and a start without "
-                  "ray tracing takes it away again.\n\nRaise it now?", size=size))
-            return None if yes else {"LEONIDA_NV_PROFILE": "0"}
+                t("IMPORTANT: NVIDIA shader memory"),
+                t("IMPORTANT: without this, the game is likely to crash.\n\nNVIDIA's driver gives this game only "
+                  "512 MB of shader memory. The game fills it (with ray tracing within minutes, without it after a "
+                  "longer session) and then stops with a lost device (0x887A0005).\n\nMandy raises it to {size} for "
+                  "this game only. Click Yes, then Yes again when Windows asks for administrator rights. Nothing "
+                  "else on your PC changes.\n\nRaise it now? (Strongly recommended)", size=size),
+                icon="warning", default="yes")
+            if yes:
+                return None
+            messagebox.showwarning(
+                t("IMPORTANT: NVIDIA shader memory"),
+                t("Not raised: a lost device (0x887A0005) is to be expected, above all with ray tracing.\n\nTo be "
+                  "asked again: Tools > Ask again about NVIDIA shader memory."))
+            # Not LEONIDA_NV_PROFILE=0: that one also turns off the shader cache size check before the precompile.
+            nv_heap_decline()
+            return {"LEONIDA_NV_HEAP_ASK": "0"}
+
+        def ask_heap_again(self):
+            """Tools page: a player who said No to ask_shader_heap's question gets it again at the next PLAY."""
+            if nv_heap_ask_again():
+                messagebox.showinfo(t("Ask again about NVIDIA shader memory"),
+                                    t("The next PLAY asks again about NVIDIA's shader memory."))
+            else:
+                messagebox.showinfo(t("Ask again about NVIDIA shader memory"),
+                                    t("Mandy was not told No: it asks at PLAY while NVIDIA's shader memory is still "
+                                      "512 MB."))
 
         def build_d3d12_row(self, card):
             px = self.px
@@ -8861,6 +8990,34 @@ def run_gui() -> int:
                 self.lines.put(("report", None, text))
             self.set_status_note(t("Reading the newest log ..."))
             threading.Thread(target=work, daemon=True).start()
+
+        def save_logs(self):
+            self.collect_settings()
+            settings = dict(self.settings)
+            card = self.card_now()
+
+            def work():
+                try:
+                    self.lines.put(("bugpack", None, (save_bug_pack(settings, card=card), None)))
+                except Exception as exc:   # a full disk or an unreadable log must not take the launcher down
+                    self.lines.put(("bugpack", None, (None, exc)))
+            self.set_status_note(t("Saving the logs ..."))
+            threading.Thread(target=work, daemon=True).start()
+
+        def show_bug_pack(self, path, error):
+            if error is not None:
+                self.status_var.set(t(self.state))
+                messagebox.showerror(t("Save logs for a bug report"),
+                                     t("Could not save the logs: {error}", error=error))
+                return
+            self.status_var.set(t("Saved: {path}", path=path))
+            if WINDOWS:
+                try:
+                    subprocess.Popen(["explorer", "/select,", path])
+                except OSError:
+                    pass
+            messagebox.showinfo(t("Save logs for a bug report"), t("Saved: {path}", path=path) + "\n\n" + t(
+                "The logs may name folders of your PC: send this zip privately (a DM), not in a public channel."))
 
         def show_report(self, text):
             self.root.clipboard_clear()
@@ -9325,7 +9482,7 @@ def run_gui() -> int:
                         small=t("Series X: pick one for DLSS"), width=16,
                         tip=t("Auto: Series S uses DLSS by itself, Series X uses the game's own upscaler. A mode makes "
                               "DLSS draw the picture from that share of the lines, on Series X too (-Dlss)."))
-            self.select(picture, "resolution", s["resolution"], t("Resolution"),
+            self.select(picture, "resolution", s["resolution"], t("Render scale"),
                         [("", t("Default"))] + [(r, r) for r in RESOLUTIONS if r],
                         tip=t("Lines the game renders. Left out with a DLSS mode."))
             # -Aspect and -PresentScale (play-nvidia.ps1: the window's shape; the game still draws 16:9).
@@ -9358,7 +9515,8 @@ def run_gui() -> int:
                               "makes 2x. On Series X a number also brings DLSS in (Quality unless a DLSS mode is "
                               "chosen)."))
             self.select(frames, "fg_limit", s["fg_limit"], t("Frame limit"),
-                        [("", t("Auto")), ("30", "30"), ("40", "40"), ("60", "60"), ("0", t("No limit"))],
+                        [("", t("Default")), ("auto", t("Auto")), ("30", "30"), ("40", "40"), ("60", "60"),
+                         ("0", t("No limit"))],
                         small=t("Auto follows your PC"), width=10,
                         tip=t("Auto: the limit follows what your PC holds, so frames come evenly. A number holds the "
                               "frames shown to it; No limit leaves them free."))
@@ -9377,9 +9535,17 @@ def run_gui() -> int:
             self.card_end(frames)
 
             rays = self.card(inner, 2, 0, t("Ray tracing"), t("Off by default"))
-            self.segmented(rays, "rt", "hw" if s["hardware_rt"] else "off", t("Ray tracing"),
-                           [("off", t("Off")), ("hw", t("Hardware"))],
-                           tip=t("On the card's ray-tracing cores (-HardwareRT). Needs a card that has them."))
+            # LEONIDA_RT_QUALITY (extra_variables): play-nvidia.ps1 resolves Auto and runs the rays on the card's
+            # ray-tracing cores for Low to Ultra.
+            rt_help = t("Auto: off on cards with 8 GB or less (it costs about a fifth of the frame rate there), "
+                        "Medium above. Sun shadows never below Medium.")
+            self.select(rays, "rt", s["rt_quality"], t("Ray tracing"),
+                        [("off", t("Off")), ("auto", t("Auto (recommended)")), ("low", t("Low")),
+                         ("medium", t("Medium")), ("high", t("High")), ("ultra", t("Ultra"))],
+                        width=16, tip=rt_help)
+            help_line = self.rule_note(rays)
+            help_line.configure(text=rt_help)
+            help_line.grid()
             self.rt_note = self.rule_note(rays)
             self.card_end(rays)
 
@@ -9606,7 +9772,7 @@ def run_gui() -> int:
             v = getattr(self, "vars", {})
             if "rt" not in v or "precompile_all" not in v:
                 return
-            values = {"rt": v["rt"].get(), "dlss": bool(v["dlss"].get()),
+            values = {"rt": self.choices.get("rt", {}).get(v["rt"].get(), "off"), "dlss": bool(v["dlss"].get()),
                       "dlss_mode": self.choices.get("dlss_mode", {}).get(v["dlss_mode"].get(), ""),
                       "fg_mode": v["fg_mode"].get(),
                       "aspect": self.choices.get("aspect", {}).get(v["aspect"].get(), "") if "aspect" in v else "",
@@ -9720,9 +9886,7 @@ def run_gui() -> int:
                 elif key == "frame_gen":
                     settings["frame_gen"] = int(value) if value.isdigit() else 0
                 elif key == "rt":
-                    # Software ray tracing is no longer offered: a choice saved by an older launcher is dropped.
-                    settings["hardware_rt"] = value == "hw"
-                    settings["ray_tracing"] = False
+                    settings["rt_quality"] = value if value in RT_QUALITIES else "off"
                 else:
                     settings[key] = value.strip() if isinstance(value, str) else value
             return normalise(settings)
@@ -10921,8 +11085,14 @@ def run_gui() -> int:
                      (t("Copy info for a bug report"),
                       t("Version, card, settings and the last errors of the newest log, to paste in a report"),
                       self.copy_report),
+                     (t("Save logs for a bug report"),
+                      t("The newest play log, crashes.log and Windows' crash record in one zip, in Downloads"),
+                      self.save_logs),
                      (t("Clear shader cache"), t("Deletes the shaders and pipelines made so far; your saves stay"),
                       self.clear_cache),
+                     (t("Ask again about NVIDIA shader memory"),
+                      t("Brings back the question about raising NVIDIA's shader memory at the next PLAY"),
+                      self.ask_heap_again),
                      (t("Check game files (full, a few minutes)"),
                       t("Reads every game file and compares its SHA-256 with the list; the result goes in Copy info"),
                       self.full_check),

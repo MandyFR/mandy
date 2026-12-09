@@ -911,9 +911,7 @@ impl HostPipeline {
             let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
             let made = super::library::pipeline(
                 library.name(&name).as_deref(),
-                // SAFETY: the description points at live data.
-                |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
-                // SAFETY: as above; the blob lives through the call.
+                // SAFETY: the description points at live data; the blob lives through the call.
                 |blob| unsafe { host.device.CreateComputePipelineState(&super::library::compute_with(&desc, blob)) },
             );
             let pso = match made {
@@ -1110,9 +1108,7 @@ impl HostPipeline {
             }
             super::library::pipeline(
                 library_name,
-                // SAFETY: the description points at live data.
-                |library, name| unsafe { library.LoadGraphicsPipeline(name, desc) },
-                // SAFETY: as above; the blob lives through the call.
+                // SAFETY: the description points at live data; the blob lives through the call.
                 |blob| unsafe { host.device.CreateGraphicsPipelineState(&super::library::graphics_with(desc, blob)) },
             )
         };
@@ -1225,9 +1221,7 @@ pub(super) fn stream_pipeline<S>(
     }
     super::library::pipeline(
         name,
-        // SAFETY: the stream holds whole subobjects pointing at live data.
-        |library, name| unsafe { library.LoadPipeline(name, &desc) },
-        // SAFETY: as above; the copy of the stream is of its bits (raw
+        // SAFETY: the stream holds whole subobjects pointing at live data; the copy of the stream is of its bits (raw
         // pointers and plain descriptions, never dropped), the blob lives
         // through the call.
         |blob| unsafe {
@@ -1761,7 +1755,7 @@ mod tests {
         mesh_pipeline(&host.device, &root, MeshStages { amplify: None, ms: code(&ms), ps: code(&ps) }, &g, false, Some(&name)).expect("made again");
         assert!(
             super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
-            "the mesh pipeline was compiled again instead of loaded from the library"
+            "the mesh pipeline was compiled again instead of made from its blob"
         );
     }
 
@@ -1910,7 +1904,7 @@ mod tests {
             .expect("depth-bounds PSO made again");
         assert!(
             super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
-            "the depth-bounds pipeline was compiled again instead of loaded from the library"
+            "the depth-bounds pipeline was compiled again instead of made from its blob"
         );
 
         // Execute two draws against a depth buffer cleared to 0.5:

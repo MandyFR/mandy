@@ -17,6 +17,7 @@ import tempfile
 import time
 import unittest
 from unittest.mock import patch
+import unittest.mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -115,12 +116,56 @@ class CommandTests(unittest.TestCase):
 
     def test_every_option_maps_to_its_switch(self):
         command = launcher.play_command(
-            settings(data_dir="E:/d", dlss=False, ray_tracing=True, smooth_motion=True, precompile=False,
+            settings(data_dir="E:/d", dlss=False, smooth_motion=True, precompile=False,
                      series_x=True, quality=True, resolution="1440", capture=True, log=True),
             repo="R", windows=True)
-        self.assertEqual(command[6:], ["-Game", "D:/Games/TheGame", "-Data", "E:/d", "-NoDlss", "-RayTracing",
+        self.assertEqual(command[6:], ["-Game", "D:/Games/TheGame", "-Data", "E:/d", "-NoDlss",
                                        "-SmoothMotion", "-NoPrecompile", "-SeriesX", "-Quality",
                                        "-Resolution", "1440", "-Capture", "-Log"])
+
+    def test_ray_tracing_is_its_quality_in_more_and_no_switch(self):
+        # The Ray tracing choice is play-nvidia.ps1's LEONIDA_RT_QUALITY: no -RayTracing or -HardwareRT any more.
+        self.assertEqual(launcher.DEFAULTS["rt_quality"], "off")
+        self.assertEqual(launcher.RT_QUALITIES, ("off", "auto", "low", "medium", "high", "ultra"))
+        self.assertNotIn("LEONIDA_RT_QUALITY", launcher.extra_variables(settings()))
+        for quality in launcher.RT_QUALITIES[1:]:
+            s = settings(rt_quality=quality)
+            self.assertEqual(launcher.switch_args(s), [])
+            self.assertEqual(launcher.extra_variables(s)["LEONIDA_RT_QUALITY"], quality)
+            command = launcher.play_command(s, repo="R", windows=True)
+            self.assertIn(f"LEONIDA_RT_QUALITY='{quality}'", command[-1])
+            self.assertNotIn("HardwareRT", command[-1])
+            self.assertNotIn("RayTracing", command[-1])
+            linux = launcher.play_command(s, repo="/r", windows=False)
+            self.assertIn(f"LEONIDA_RT_QUALITY={quality}", linux)
+        # A value typed in the advanced options wins over the choice.
+        typed = settings(rt_quality="low", advanced="LEONIDA_RT_QUALITY=ultra")
+        self.assertEqual(launcher.extra_variables(typed)["LEONIDA_RT_QUALITY"], "ultra")
+        # Anything else is the default, Off.
+        self.assertEqual(launcher.normalise({"rt_quality": "extreme"})["rt_quality"], "off")
+        self.assertEqual(launcher.normalise({"rt_quality": True})["rt_quality"], "off")
+
+    def test_an_older_launcher_json_keeps_its_ray_tracing(self):
+        # ray_tracing (-RayTracing) or hardware_rt (-HardwareRT) on: Medium; both off or absent: Off.
+        for old, want in [({"hardware_rt": True}, "medium"), ({"ray_tracing": True}, "medium"),
+                          ({"hardware_rt": True, "ray_tracing": True}, "medium"),
+                          ({"hardware_rt": False, "ray_tracing": False}, "off"), ({}, "off"),
+                          ({"hardware_rt": "yes"}, "off")]:
+            got = launcher.normalise(old)
+            self.assertEqual(got["rt_quality"], want, old)
+            self.assertNotIn("hardware_rt", got)
+            self.assertNotIn("ray_tracing", got)
+        # A saved choice wins over the older keys left beside it.
+        self.assertEqual(launcher.normalise({"rt_quality": "off", "hardware_rt": True})["rt_quality"], "off")
+        self.assertEqual(launcher.normalise({"rt_quality": "ultra", "ray_tracing": False})["rt_quality"], "ultra")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "launcher.json")
+            Path(path).write_text('{"hardware_rt": true, "ray_tracing": false}', encoding="utf-8")
+            self.assertEqual(launcher.load_settings(path)["rt_quality"], "medium")
+            launcher.save_settings(launcher.load_settings(path), path)
+            saved = json.loads(Path(path).read_text(encoding="utf-8"))
+            self.assertEqual(saved["rt_quality"], "medium")
+            self.assertNotIn("hardware_rt", saved)
 
     def test_the_newer_switches(self):
         got = launcher.switch_args(settings(series_s=True, series_x=True, dlss_mode="balanced", frame_gen=3,
@@ -168,7 +213,7 @@ class CommandTests(unittest.TestCase):
 
     def test_switches_exist_in_the_script(self):
         text = (ROOT / "scripts" / "play-d3d12.ps1").read_text(encoding="utf-8")
-        every = settings(dlss=False, ray_tracing=True, smooth_motion=True, precompile=False, series_x=True,
+        every = settings(dlss=False, smooth_motion=True, precompile=False, series_x=True,
                          quality=True, resolution="720", capture=True, log=True, aspect="32:9",
                          present_scale="fit", adapter="#1", frame_gen=2)
         newer = settings(series_s=True, dlss_mode="quality", precompile_all=True)
@@ -2259,7 +2304,9 @@ def rule_values(**changes):
 def launch(console="series-x", rt="hw", frame_gen=0, advanced="", menu=None, last=None, fg_mode="dlss", **extra):
     """launch_values (Windows) of the launcher's settings for those choices and the F1 menu's file `menu`. The switches
     are those of the last PLAY (nothing changed since) unless `last` gives the settings the last PLAY had."""
-    s = settings(series_s=console == "series-s", hardware_rt=rt == "hw", frame_gen=frame_gen, advanced=advanced,
+    # "hw": the Ray tracing choice on (Medium, the quality an older launcher's hardware ray tracing became).
+    quality = "medium" if rt == "hw" else (rt if rt in launcher.RT_QUALITIES else "off")
+    s = settings(series_s=console == "series-s", rt_quality=quality, frame_gen=frame_gen, advanced=advanced,
                  no_frame_gen=fg_mode == "off", fsr_frame_gen=fg_mode == "fsr", **extra)
     s["last_switches"] = json.dumps(launcher.switch_args(s if last is None else last))
     return launcher.launch_values(s, menu or {}, windows=True)
@@ -2489,9 +2536,12 @@ class LaunchValuesTests(unittest.TestCase):
         # Advanced wins over the menu file, both ways.
         self.assertTrue(self.greyed(rt="off", advanced="LEONIDA_HW_RT=1", menu={"LEONIDA_HW_RT": ""}))
         self.assertFalse(self.greyed(rt="off", advanced="LEONIDA_HW_RT=0", menu={"LEONIDA_HW_RT": "1"}))
+        # The Ray tracing choice on: play-nvidia.ps1 turns the rays on for its quality whatever LEONIDA_HW_RT says.
         enabled, notes = rules(self.CARD8, frame_gen=2, advanced="LEONIDA_HW_RT=0")
-        self.assertTrue(enabled["fg_mode"])
-        self.assertEqual(notes["rt"], "Hardware ray tracing is off from Advanced")
+        self.assertFalse(enabled["fg_mode"])
+        self.assertIsNone(notes["rt"])
+        # A quality typed in Advanced does the same with the choice Off.
+        self.assertTrue(self.greyed(rt="off", advanced="LEONIDA_RT_QUALITY=low"))
 
     def test_ray_tracing_off_everywhere_greys_nothing(self):
         for menu in ({}, {"LEONIDA_HW_RT": ""}, {"LEONIDA_BVH_BUILDER": "", "LEONIDA_FG_WITH_RT": "0"}):
@@ -2500,30 +2550,48 @@ class LaunchValuesTests(unittest.TestCase):
             self.assertEqual((notes["fg"], notes["rt"]), (None, None), menu)
 
     def test_a_switch_changed_since_the_last_play_wins_over_the_f1_menu(self):
-        # play-nvidia.ps1's -RayTracing takes LEONIDA_BVH_BUILDER: an older launcher's software ray tracing at the
-        # last PLAY, Off now, drops the menu's value; unchanged, the menu's stands.
-        older = settings(ray_tracing=True, frame_gen=2)
-        self.assertFalse(self.greyed(rt="off", menu={"LEONIDA_BVH_BUILDER": "1"}, last=older))
+        # The Ray tracing choice passes no switch (LEONIDA_RT_QUALITY in -More): the menu's software builder stands.
         self.assertTrue(self.greyed(rt="off", menu={"LEONIDA_BVH_BUILDER": "1"}))
         # The profile: Series S chosen since the last PLAY wins over the menu's Series X (the 20 GB rule is Series X's).
-        before = settings(frame_gen=2, hardware_rt=True)
+        before = settings(frame_gen=2, rt_quality="medium")
         self.assertFalse(self.greyed(console="series-s", menu={"LEONIDA_MENU_CONSOLE": "series-x"}, last=before))
         self.assertTrue(self.greyed(console="series-s", menu={"LEONIDA_MENU_CONSOLE": "series-x"}))
         self.assertEqual(launch("series-s", menu={"LEONIDA_MENU_CONSOLE": "series-x"}, last=before)["console"],
                          "series-s")
         # Frame generation: -FrameGen 2 chosen now replaces the menu's Off (an empty value), unchanged it does not.
-        values = launch(frame_gen=2, menu={"LEONIDA_FRAME_GEN": ""}, last=settings(hardware_rt=True))
+        values = launch(frame_gen=2, menu={"LEONIDA_FRAME_GEN": ""}, last=settings(rt_quality="medium"))
         self.assertEqual((values["LEONIDA_FRAME_GEN"], values["from"]["LEONIDA_FRAME_GEN"]), ("2", "launcher"))
         self.assertNotIn("LEONIDA_FRAME_GEN", launch(frame_gen=2, menu={"LEONIDA_FRAME_GEN": ""}))
 
     def test_hardware_rt_is_not_in_the_scripts_switch_table(self):
         # $switchSettings has no HardwareRT: the menu file's LEONIDA_HW_RT stands even over a control changed since
         # the last PLAY, either way (the launch does the same; see the cross-check of this change).
-        before = settings(hardware_rt=True, frame_gen=2)
+        before = settings(rt_quality="medium", frame_gen=2)
         self.assertTrue(self.greyed(rt="off", menu={"LEONIDA_HW_RT": "1"}, last=before))
+        # The choice on: its quality turns the rays on over the menu's Ray tracing Off.
         enabled, notes = rules(self.CARD8, frame_gen=2, menu={"LEONIDA_HW_RT": ""}, last=settings(frame_gen=2))
-        self.assertTrue(enabled["fg_mode"])
-        self.assertEqual(notes["rt"], "Hardware ray tracing is off from the F1 menu")
+        self.assertFalse(enabled["fg_mode"])
+        self.assertIsNone(notes["rt"])
+
+    def test_the_ray_tracing_choice_runs_as_the_script_resolves_it(self):
+        # LEONIDA_RT_QUALITY from the launcher, then the menu's file for a choice Off, then Advanced.
+        values = launch(rt="high")
+        self.assertEqual((values["LEONIDA_RT_QUALITY"], values["from"]["LEONIDA_RT_QUALITY"]), ("high", "launcher"))
+        values = launch(rt="off", menu={"LEONIDA_RT_QUALITY": "ultra"})
+        self.assertEqual((values["LEONIDA_RT_QUALITY"], values["from"]["LEONIDA_RT_QUALITY"]), ("ultra", "menu"))
+        values = launch(rt="low", advanced="LEONIDA_RT_QUALITY=ultra")
+        self.assertEqual((values["LEONIDA_RT_QUALITY"], values["from"]["LEONIDA_RT_QUALITY"]), ("ultra", "advanced"))
+        # Auto: off on 8 GB (frame generation free), on above (the 20 GB rule of Series X greys it).
+        self.assertFalse(self.greyed(rt="auto"))
+        card12 = launcher.card_facts(card_class(("NVIDIA GeForce RTX 4070 SUPER", 12)))
+        self.assertFalse(rules(card12, frame_gen=2, rt="auto")[0]["fg_mode"])
+        self.assertTrue(rules(card12, frame_gen=2, rt="off")[0]["fg_mode"])
+        for quality in ("low", "medium", "high", "ultra"):
+            self.assertTrue(self.greyed(rt=quality), quality)
+        self.assertTrue(launcher.rt_quality_runs("auto", 9 * 1024 ** 3))
+        self.assertFalse(launcher.rt_quality_runs("auto", 8 * 1024 ** 3))
+        self.assertFalse(launcher.rt_quality_runs("auto", 0))
+        self.assertFalse(launcher.rt_quality_runs("off", 24 * 1024 ** 3))
 
     def test_the_menu_files_unlock_and_frame_generation(self):
         values = launch(frame_gen=2, menu={"LEONIDA_FG_WITH_RT": "1"})
@@ -2545,7 +2613,8 @@ class LaunchValuesTests(unittest.TestCase):
         values = launcher.launch_values(s, {"LEONIDA_HW_RT": "1", "LEONIDA_MENU_CONSOLE": "series-x"}, windows=False)
         self.assertNotIn("LEONIDA_HW_RT", values)
         self.assertEqual(values["console"], "series-s")
-        self.assertEqual(launcher.launch_values(settings(hardware_rt=True), {}, windows=False)["LEONIDA_HW_RT"], "1")
+        self.assertEqual(launcher.launch_values(settings(rt_quality="high"), {}, windows=False)["LEONIDA_RT_QUALITY"],
+                         "high")
 
     def test_the_switch_table_is_the_scripts(self):
         script = (ROOT / "d3d12" / "scripts" / "play-nvidia.ps1").read_text(encoding="utf-8")
@@ -4729,11 +4798,11 @@ class AutoPresetTests(unittest.TestCase):
                          "Series X, DLSS Quality, no frame generation (24 GB card, 64 GB of RAM)")
         self.assertEqual(launcher.auto_summary(self.pick(4, ram_gb=16, name="AMD Radeon RX 6500 XT")),
                          "Series S, no DLSS, 540 lines, no frame generation (4 GB card, 16 GB of RAM)")
-        old = settings(series_s=False, dlss_mode="balanced", hardware_rt=True, log=True)
+        old = settings(series_s=False, dlss_mode="balanced", rt_quality="high", log=True)
         got = launcher.apply_auto(old, self.pick(4, name="AMD Radeon RX 6500 XT"), windows=True)
         self.assertEqual(launcher.switch_args(got)[:3], ["-SeriesS", "-NoDlss", "-NoFrameGen"])
         self.assertIn("-Resolution", launcher.switch_args(got))
-        self.assertTrue(got["hardware_rt"] and got["log"])            # what Auto does not pick stays
+        self.assertTrue(got["rt_quality"] == "high" and got["log"])            # what Auto does not pick stays
         self.assertEqual(got["game_dir"], "D:/Games/TheGame")
         x = launcher.apply_auto(settings(series_s=True), self.pick(16), windows=True)
         self.assertNotIn("-SeriesX", launcher.switch_args(x))          # Windows: Series X is the script's default
@@ -5083,6 +5152,62 @@ class BetaCopyUpdateTests(unittest.TestCase):
             self.assertEqual(self.run_git(beta, "rev-parse", "--abbrev-ref", "@{u}"), "origin/beta")
             backups = self.run_git(beta, "branch", "--list", "backup/before-update-*", "--format=%(objectname)")
             self.assertIn(old, backups.split())
+
+
+class StopMarkerTest(unittest.TestCase):
+    """A stop the player asks for is written down before the process tree is ended, so `leonida warm` can tell it
+    from a crash (taskkill /F leaves exit code 1); a new spawn clears it and hands its path to the child."""
+
+    def test_stop_tree_writes_the_marker_before_it_ends_the_tree(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(launcher, "STOP_MARKER", os.path.join(tmp, "stop.flag")):
+            seen = []
+            process = unittest.mock.Mock()
+            process.poll.return_value = None
+            process.pid = 1234
+            with patch.object(launcher.subprocess, "run", side_effect=lambda *a, **k: seen.append(os.path.exists(launcher.STOP_MARKER))),                     patch.object(launcher.os, "killpg", side_effect=lambda *a: seen.append(os.path.exists(launcher.STOP_MARKER)), create=True),                     patch.object(launcher.os, "getpgid", return_value=1, create=True):
+                launcher.stop_tree(process)
+            self.assertEqual(seen, [True])
+
+    def test_spawn_clears_an_old_marker_and_passes_its_path(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(launcher, "STOP_MARKER", os.path.join(tmp, "stop.flag")):
+            with open(launcher.STOP_MARKER, "w", encoding="utf-8", newline="\n") as f:
+                f.write("old\n")
+            with patch.object(launcher.subprocess, "Popen") as popen:
+                launcher.spawn(["x"], tmp)
+            self.assertFalse(os.path.exists(launcher.STOP_MARKER))
+            self.assertEqual(popen.call_args.kwargs["env"]["LEONIDA_STOP_MARKER"], launcher.STOP_MARKER)
+
+
+class ShaderHeapAskAgainTests(unittest.TestCase):
+    # A player who said No to the shader heap prompt was never asked again: only deleting
+    # %LOCALAPPDATA%\Leonida\nv-heap-declined.txt by hand brought the question back.
+    def test_ask_again_removes_the_no(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"LOCALAPPDATA": tmp}):
+            launcher.nv_heap_decline()
+            self.assertTrue(os.path.isfile(launcher.nv_heap_mark()))
+            self.assertTrue(launcher.nv_heap_ask_again())
+            self.assertFalse(os.path.exists(launcher.nv_heap_mark()))
+
+    def test_ask_again_without_a_no(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"LOCALAPPDATA": tmp}):
+            self.assertFalse(launcher.nv_heap_ask_again())
+
+    def test_the_tools_page_has_the_button_in_every_language(self):
+        source = Path(launcher.__file__).read_text(encoding="utf-8")
+        self.assertIn('t("Ask again about NVIDIA shader memory")', source)
+        # The question is a warning with Yes as the default button (a player said No and lost the device, 08/12).
+        self.assertIn('icon="warning", default="yes")', source)
+        for lang in ("de", "es", "fr", "pt"):
+            table = json.loads((Path(launcher.__file__).parent / "launcher_i18n" / f"{lang}.json").read_text(
+                encoding="utf-8"))
+            for text in ("IMPORTANT: NVIDIA shader memory",
+                         "Not raised: a lost device (0x887A0005) is to be expected, above all with ray tracing.\n\nTo be "
+                         "asked again: Tools > Ask again about NVIDIA shader memory.",
+                         "Ask again about NVIDIA shader memory",
+                         "Brings back the question about raising NVIDIA's shader memory at the next PLAY",
+                         "The next PLAY asks again about NVIDIA's shader memory.",
+                         "Mandy was not told No: it asks at PLAY while NVIDIA's shader memory is still 512 MB."):
+                self.assertIn(text, table, lang)
 
 
 if __name__ == "__main__":

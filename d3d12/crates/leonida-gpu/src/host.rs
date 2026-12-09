@@ -901,7 +901,6 @@ fn sweep() {
         send::trim();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
-    crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
@@ -2058,6 +2057,8 @@ fn create() -> windows::core::Result<Host> {
         // The listed static samplers, before anything else makes one: their
         // places in the driver's table are then the same in every run.
         crate::pipeline::places::start(&device);
+        // `LEONIDA_ANTILAG2`: asked for with the device made, the driver's DLLs loaded with it.
+        crate::antilag::start(&device);
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
@@ -2227,6 +2228,16 @@ static DEVICE_VENDOR: OnceLock<Option<u32>> = OnceLock::new();
 /// The vendor of the card the device is on if it is made, else the one it will be asked of.
 fn vendor_in_effect(made: Option<Option<u32>>, predicted: impl FnOnce() -> Option<u32>) -> Option<u32> {
     made.unwrap_or_else(predicted)
+}
+
+/// Leonida: the dedicated memory in bytes (`DedicatedVideoMemory`) of the card the host device will be made on, as
+/// `Host::new` chooses it (`LEONIDA_ADAPTER`, else the high-performance card), asked before any device is made: for the
+/// output size's auto at the start (`leonida_loader::resolution::for_screen_on`). `None`: not known.
+pub fn chosen_card_memory() -> Option<u64> {
+    let adapter = chosen_adapter_logged(false)?;
+    // SAFETY: a plain query on the adapter.
+    let memory = unsafe { adapter.GetDesc1() }.ok()?.DedicatedVideoMemory as u64;
+    (memory > 0).then_some(memory)
 }
 
 /// The vendor of the card the device will be on, before it is made: the chosen card's, unless that
@@ -7663,6 +7674,7 @@ mod hud;
 mod trainer;
 // Leonida: our overlays on a layer of their own under frame generation (`LEONIDA_HUD_AFTER_FG`).
 mod ui_layer;
+mod menu_blur;
 mod place;
 mod send;
 // Leonida: what the texture block puts ahead of a submission's lists (`LEONIDA_EVENT_MEMORY`).
@@ -16842,6 +16854,12 @@ impl Meter {
                 crate::descriptor::host::KEEP_BY_LIST[1].load(Ordering::Relaxed)
             );
             tracing::info!(
+                "shape numbers of the placed views the title wrote (LEONIDA_SHAPE_CACHE), since the start: {} found in \
+                 the writing thread's cache, {} asked of the table",
+                crate::descriptor::SHAPE_CACHE_COUNTS[0].load(Ordering::Relaxed),
+                crate::descriptor::SHAPE_CACHE_COUNTS[1].load(Ordering::Relaxed)
+            );
+            tracing::info!(
                 "slots of textures made while lists sent before them ran, shown once those had run (LEONIDA_SHOW_NEW_LATER={}), since the start: {}",
                 u8::from(crate::descriptor::host::show_new_later()),
                 crate::descriptor::host::NEW_LATER.load(Ordering::Relaxed)
@@ -17486,6 +17504,12 @@ impl Host {
                 ui_layer::Path::Buffer => None,
                 _ => p.ui_layer.begin(self, copy, shown, format),
             };
+            // Leonida: while the F1 menu is open the game's picture behind it is blurred and darkened, in the buffer
+            // itself (the real frame under frame generation), before the overlays (`menu_blur`).
+            p.menu.backdrop(self, copy, &back, shown, format);
+            // Leonida: the F1 menu and F3's pictures are scaled for the size the picture is shown at on screen, so
+            // they take the same room whatever the buffer's size (`menu::shown_size`, `leonida_menu::shown`).
+            leonida_menu::shown::set(menu::shown_size());
             let target = layer.as_ref().unwrap_or(&back);
             p.panel.draw(self, copy, target, shown, format);
             p.hud.draw(self, copy, target, shown, format);
@@ -18681,6 +18705,10 @@ extern "system" fn window_proc(
         unsafe { SetCursor(None) };
         return LRESULT(1);
     }
+    // Leonida: while the F1 menu is open, the wheel scrolls it (`crate::MENU_WHEEL`).
+    if crate::menu_takes_mouse(message, wparam.0) {
+        return LRESULT(0);
+    }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
@@ -18737,7 +18765,7 @@ fn pump() {
 #[cfg(test)]
 mod trail {
     /// The trail keeps the newest things, and the report made when the
-    /// host device is removed says them and the pipeline library's state
+    /// host device is removed says them and the pipeline makings running
     /// (no card is asked for any of it).
     #[test]
     fn the_removal_report_says_the_newest_things_done() {
@@ -18746,7 +18774,7 @@ mod trail {
         }
         let text = super::removal_context();
         assert!(text.contains("the submitting thread was"));
-        assert!(text.contains("pipeline library: no call running"));
+        assert!(text.contains("pipeline calls: none running"));
         assert!(text.contains(&format!("thing {} done", super::TRAIL_MOST + 4)));
         assert!(!text.contains("thing 4 done"), "the oldest entries are dropped");
     }

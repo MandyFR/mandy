@@ -113,7 +113,7 @@ mod wanted_tests {
 }
 
 /// `LEONIDA_FG_LIMIT_FPS=<n>`: Reflex holds the frames **shown** to n a second (its frame
-/// limit, `frameLimitUs`), so that they come evenly; unset or 0: no limit, as before. With
+/// limit, `frameLimitUs`), so that they come evenly; unset: 200 ([`DEFAULT_LIMIT_FPS`]); 0: no limit. With
 /// generation on, the limit counts the made frames too: n = 28 holds rendered frames to 14 a
 /// second, 71.4 ms apart (measured: 15 gave rendered frames 133.3 ms apart, 14 gave 142.9).
 ///
@@ -125,17 +125,31 @@ mod wanted_tests {
 /// slower than it still come late. After the pacing notes of Leandroazc/Azc-Low-End
 /// (`streamline/reflex.rs`, GPL-3.0), whose projects all left the limit at 0.
 fn limit_us() -> u32 {
-    let value = std::env::var("LEONIDA_FG_LIMIT_FPS").ok();
-    let fps = value.as_deref().and_then(|v| v.trim().parse::<f64>().ok());
-    if let Some(v) = value.as_deref()
-        && fps.is_none()
-        && !v.trim().is_empty()
-        && !v.trim().eq_ignore_ascii_case("auto")
-    {
-        tracing::warn!(value = v, "frame generation: LEONIDA_FG_LIMIT_FPS is neither a number nor auto; no frame limit");
-    }
-    limit_us_for(fps.unwrap_or(0.0))
+    limit_us_for(limit_fps(std::env::var("LEONIDA_FG_LIMIT_FPS").ok().as_deref()))
 }
+
+/// The frames shown a second the limit holds for a `LEONIDA_FG_LIMIT_FPS` value: unset or empty is
+/// [`DEFAULT_LIMIT_FPS`]; a number is that number (0: no limit); `auto` (the followed limit, [`Follow`]) and
+/// anything else start with no limit.
+fn limit_fps(value: Option<&str>) -> f64 {
+    let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else { return DEFAULT_LIMIT_FPS };
+    match v.parse::<f64>() {
+        Ok(fps) => fps,
+        Err(_) => {
+            if !v.eq_ignore_ascii_case("auto") {
+                tracing::warn!(value = v, "frame generation: LEONIDA_FG_LIMIT_FPS is neither a number nor auto; no frame limit");
+            }
+            0.0
+        }
+    }
+}
+
+/// The limit when `LEONIDA_FG_LIMIT_FPS` is unset (2026-12-09, OreoFR): 200 frames shown a second, which holds
+/// nothing back on today's cards. The followed limit (`auto`, the default from 2026-12-02) held the rendered frames
+/// at the rate they had just come at and kept them there: RTX 4070 Laptop, Series S, DLSS Quality, frame generation
+/// 2x, autopilot 300 s: 16 to 17 rendered frames a second with it, 21.7 (p10 17.7, about 43 shown) with 200, 23.4
+/// without generation. The other ports of the title set no limit at all.
+const DEFAULT_LIMIT_FPS: f64 = 200.0;
 
 /// [`limit_us`] for `fps` rendered frames a second (0 or less, or not a number: no limit).
 fn limit_us_for(fps: f64) -> u32 {
@@ -157,9 +171,12 @@ mod limit_tests {
     }
 
     #[test]
-    fn unset_and_auto_frame_limits_follow_the_render_rate() {
-        for value in [None, Some(""), Some(" \t "), Some("auto"), Some(" AuTo ")] {
+    fn only_auto_follows_the_render_rate() {
+        for value in [Some("auto"), Some(" AuTo ")] {
             assert!(uses_adaptive_limit(value), "expected an adaptive limit for {value:?}");
+        }
+        for value in [None, Some(""), Some(" \t ")] {
+            assert!(!uses_adaptive_limit(value), "an unset limit is the fixed default, not the followed one: {value:?}");
         }
     }
 
@@ -169,11 +186,22 @@ mod limit_tests {
             assert!(!uses_adaptive_limit(Some(value)), "expected an explicit limit setting for {value:?}");
         }
     }
+
+    #[test]
+    fn an_unset_limit_is_200_frames_shown_a_second() {
+        use super::limit_fps;
+        assert_eq!(limit_fps(None), 200.0);
+        assert_eq!(limit_fps(Some(" ")), 200.0);
+        assert_eq!(limit_fps(Some("28")), 28.0);
+        assert_eq!(limit_fps(Some("0")), 0.0);
+        assert_eq!(limit_fps(Some("auto")), 0.0);
+        assert_eq!(limit_us_for(limit_fps(None)), 5_000);
+    }
 }
 
-/// Whether the limit follows the rate this machine renders at ([`Follow`]): by default whenever frames are
-/// generated (`LEONIDA_FG_LIMIT_FPS` unset or `auto`), however generation was turned on (the launcher, `-FrameGen`,
-/// the F1 menu); a number fixes the frames shown a second instead, and `0` is no limit, as before. The fixed 28 of
+/// Whether the limit follows the rate this machine renders at ([`Follow`]): only with `LEONIDA_FG_LIMIT_FPS=auto`
+/// since 2026-12-09 (unset is the fixed [`DEFAULT_LIMIT_FPS`]), however generation was turned on (the launcher,
+/// `-FrameGen`, the F1 menu); a number fixes the frames shown a second instead, and `0` is no limit. The fixed 28 of
 /// the launcher (2026-11-28) was measured where the title rendered 14 to 15 frames a second (Series X, 1080 lines,
 /// RTX 4060 Ti); where it renders 25 (Series S, RTX 4070 Laptop) it held the rendered frames to 14, below what the
 /// card made without generation.
@@ -182,11 +210,9 @@ fn limit_follows() -> bool {
     *ON.get_or_init(|| uses_adaptive_limit(std::env::var("LEONIDA_FG_LIMIT_FPS").ok().as_deref()))
 }
 
+/// Only an explicit `auto` follows the render rate since 2026-12-09 ([`DEFAULT_LIMIT_FPS`]).
 fn uses_adaptive_limit(value: Option<&str>) -> bool {
-    value.is_none_or(|value| {
-        let value = value.trim();
-        value.is_empty() || value.eq_ignore_ascii_case("auto")
-    })
+    value.is_some_and(|value| value.trim().eq_ignore_ascii_case("auto"))
 }
 
 /// The followed limit's rules ([`Follow::next`]): the frames are held a little under their usual rate (their
@@ -1094,7 +1120,7 @@ fn init(device: &ID3D12Device) -> anyhow::Result<Fg> {
         tracing::info!("frame generation: Reflex sleeps where the title begins a frame and marks its own events (LEONIDA_FG_MARKERS=0: at our present)");
     }
     if limit_follows() && reflex_on() {
-        tracing::info!("frame generation: the frame limit follows the rate frames are rendered at (LEONIDA_FG_LIMIT_FPS unset or auto; a number fixes it)");
+        tracing::info!("frame generation: the frame limit follows the rate frames are rendered at (LEONIDA_FG_LIMIT_FPS=auto; unset is a fixed 200, a number fixes it)");
     }
     Ok(Fg { sl: s, state: Mutex::new(State::default()) })
 }

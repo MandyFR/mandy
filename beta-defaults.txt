@@ -14,10 +14,11 @@ LEONIDA_MIP_BIAS=1
 # in the log and the picture stays SDR, as before. LEONIDA_HDR=0 turns it off.
 LEONIDA_HDR=1
 
-# Memory batch (2026-12-05): the allocator trimmed now and then. With LEONIDA_TEXTURE_NO_WAIT=1 (set in
-# d3d12\scripts\play-nvidia.ps1, beta texture block) on an RTX 4070: the same frame rate, a shorter longest frame and
-# less video memory in two pairs. LEONIDA_ALLOCATOR_TRIM=0 turns it off.
-LEONIDA_ALLOCATOR_TRIM=1
+# The allocator trim off (2026-12-08): taking command allocators anew cost frames once the event memory and the held
+# holes were on. Release, autopilot, order 0,1,1,0, two pairs each: RTX 4070 Laptop 21.7 against 20.7 frames/s median
+# and 42 against 54.5 frames over 100 ms (300 s); RTX 3090 29.2 against 27.7 and 63.5 against 92 (480 s); the same
+# memory. It was on since the memory batch of 2026-12-05. LEONIDA_ALLOCATOR_TRIM=1 turns it back on.
+LEONIDA_ALLOCATOR_TRIM=0
 
 # Texture smoothing (2026-12-05, after Darner's launcher: 24 ms a pass, 8 ms a frame): a pass over textures stops after
 # 24 ms (250 by default) and all of a frame's passes together after 8 ms (#3291, off by default); what does not fit waits
@@ -96,3 +97,23 @@ LEONIDA_EVENT_MEMORY=1
 # (0x887A0005) or a wrong picture, LEONIDA_WAIT_RESIDENT=1 puts it back. To be measured 0 against 1 once the port
 # (views included) is complete.
 LEONIDA_WAIT_RESIDENT=0
+# Held holes on by default (2026-12-08, gates on three cards): a hole the write watch finds again in a plain
+# reservation or free memory is held, with no question to Windows about it until the runtime is told of a change
+# there; once in 8 frames the held holes a refresh reads are looked at in turn (LEONIDA_HOLES_LOOK_EVERY), so a
+# commit nobody told of is still found and its bytes taken (counted holes_filled_untold). Diagnostics builds, A/B
+# within the run, Dada's save, autopilot 480 s, event memory on: the submitting thread -3.9 ms a frame on an RTX 3090,
+# -4.7 ms on an RTX 4070 Laptop (frame -1.2 ms), -2.6 ms on an RTX 5090 at 4K (frame -1.8 ms); 0 holes filled
+# untold on all three. To watch: frames over 100 ms 10 -> 14 on the RTX 5090 (one run). The gates and their sources:
+# d3d12/docs/findings.md, "Held holes: the gates". LEONIDA_HOLES_KEPT=0 turns it off.
+LEONIDA_HOLES_KEPT=all
+
+# Pipeline tags on by default (2026-12-08, OreoFR): every run writes pipeline-tags.txt (keys and four numbers, no
+# shader) in the pipelines cache folder, so the list shipped with a release can be merged from many PCs
+# (d3d12/docs/pipeline-list.md). Nothing changes when the game starts: everything is still precompiled first. The lock
+# is taken once per new key and twice a frame (Enlighted, 4853). LEONIDA_PIPELINE_TAGS=0 turns it off.
+LEONIDA_PIPELINE_TAGS=1
+
+# AMD Anti-Lag 2.0 on by default (2026-12-08, added with the beta batch of the day): the code has it opt-in; it is
+# turned on here so that an AMD card tests it. On a card whose driver does not give the interface it only writes one
+# line in the log. LEONIDA_ANTILAG2=0 turns it off.
+LEONIDA_ANTILAG2=1

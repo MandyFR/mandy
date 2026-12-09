@@ -9,8 +9,15 @@ vehicle = sultan         # sultan | buffalo | dominator | sanchez (only these: a
 destination = roam       # roam | waypoint | saved | the name of a place of places.txt
 style = normal           # cautious | normal | aggressive
 
-# The benchmark: the player is moved to the start of circuit.txt in a spawned vehicle and the autopilot
-# drives laps of it, the same run every time. The frame rate of each lap goes to benchmark-report.txt.
+# The benchmark: the player is moved to the start of circuit.txt in a spawned vehicle, which is driven along
+# the line of that circuit, lap after lap, the same run every time. The frame rate of each lap goes to
+# benchmark-report.txt.
 autopilot_benchmark = false   # start the benchmark by itself once the player is in the world
-benchmark_laps = 2            # how many laps
+benchmark_laps = 1            # how many laps
 benchmark_exit = false        # end the title once the report is written
+# While the benchmark runs (true by default; false to turn one off, or on the F4 page):
+no_damages = true             # the vehicle and the player take no damage
+infinite_fuel = true          # the tank is kept full and cannot leak, the engine stays whole
+no_npc = true                 # no traffic and no people
+# To make a circuit.txt: the way driven goes to line-driven.txt when the benchmark ends.
+# benchmark_record = true

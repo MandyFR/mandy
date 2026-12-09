@@ -132,6 +132,11 @@ together: the 3840x2160 row, the reservation that fits it and the Settings viewp
 VIctory's native 1440p profile. `LEONIDA_OUTPUT_1440=1` is now the same with 2560x1440. A unit test checks the
 bytes each place holds against the 1.0.2.1 executable (`LEONIDA_GAME_DIR`).
 
+The output size is now `LEONIDA_RESOLUTION` (`d3d12/crates/leonida-loader/src/resolution.rs`): unset or `auto` it
+is the player's screen (the largest size the loader writes that fits in it, 3440x1440 on an ultrawide one), `native`
+the console's own, a size set by hand wins; an older switch set by hand (`LEONIDA_OUTPUT`, `LEONIDA_OUTPUT_1440`,
+`LEONIDA_OUTPUT_ASPECT`) keeps its own recipe over auto. play-nvidia.ps1 no longer sets `LEONIDA_OUTPUT` itself.
+
 What blocks calling it ultrawide, each needing a run:
 
 1. Whether the title takes a wide row as its output at all. With 1920x1080 in the row it made a 2560x1440 window

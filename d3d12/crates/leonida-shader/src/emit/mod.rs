@@ -100,6 +100,7 @@ mod lower;
 mod mesh_counts;
 pub mod mesh_vs;
 mod own_bits;
+mod rcp_rounding;
 #[cfg(all(test, windows))]
 mod permlane_tests;
 mod rect;
@@ -139,6 +140,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
+pub(crate) use container::hash as container_hash;
 pub use sampler::StaticSampler;
 pub use lower::{
     PixelMask, host_settings, mesh_as_compute, set_host_inline_rt, set_host_max_wave, set_host_mesh_shaders, set_host_nvidia,

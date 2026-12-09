@@ -1,26 +1,23 @@
 //! Compiled host pipelines kept on disk one file each: the driver's own blob
 //! of a pipeline (`ID3D12PipelineState::GetCachedBlob`), handed back to the
 //! driver when the same pipeline is made again (`CachedPSO`, a
-//! `D3D12_CACHED_PIPELINE_STATE`). `LEONIDA_PIPELINE_BLOBS` (on unless `0`): this store
-//! keeps the named host pipelines and the pipeline library
-//! ([`super::library`]) is neither loaded nor saved. On by default on this
-//! line (the test line, beta2); `0`: the library, as before. A first run
-//! with no blob folder yet fills it (the writer makes the folders).
+//! `D3D12_CACHED_PIPELINE_STATE`). This store is where the named host
+//! pipelines are kept ([`super::library`] names them). A first run with no
+//! blob folder yet fills it (the writer makes the folders).
 //!
-//! Why: the library is one file written whole at every save (1.3 GB and
-//! more), so it is not written while the title runs once it is larger than
-//! `LEONIDA_LIBRARY_PLAY_SAVE_MB`, and a run that ends badly loses every
-//! pipeline it compiled; its mapped pages read as zeros after a replace took
-//! three runs' devices (72, 73, 82). A blob is written once, by itself,
+//! Why: the D3D12 pipeline library earlier builds kept them in was one file
+//! written whole at every save (1.3 GB and more), so it was not written
+//! while the title ran once it was large, and a run that ended badly lost
+//! every pipeline it compiled; its mapped pages read as zeros after a
+//! replace took three runs' devices (72, 73, 82). A blob is written once, by itself,
 //! shortly after its pipeline is made, and nothing written is written again
 //! unless the driver refused it. The driver's own cache on disk (DXCache) is
 //! left as it is, beside this one.
 //!
-//! - Names: those of the library ([`super::library::name`]), static samplers
+//! - Names: [`super::library::name`], static samplers
 //!   included: on NVIDIA a pipeline with static samplers is kept only under
 //!   a name that holds their places, or not at all ([`super::places`]). A
-//!   blob is handed back as it was stored, the same hazard as a library
-//!   entry, so the same rule decides.
+//!   blob is handed back as it was stored ([`super::library::allows_static_samplers`]).
 //! - Files: under the cache folder, in a folder for the card and the driver
 //!   ([`BlobScope::folder`]), then a folder for the name's first two hex
 //!   digits, then `<name>.pso`. Each file is [`TAG`], the blob's length (u64,
@@ -51,29 +48,11 @@
 //!   state).
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-
-/// Whether `LEONIDA_PIPELINE_BLOBS` turns the blob store on: unset (on by
-/// default), or set to anything but `0`, `off` or `false`.
-fn switch(value: Option<&OsStr>) -> bool {
-    value.is_none_or(|v| {
-        let v = v.to_string_lossy();
-        let v = v.trim();
-        !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
-    })
-}
-
-/// Whether named host pipelines are kept as blobs (`LEONIDA_PIPELINE_BLOBS`, on
-/// unless `0`: then in the pipeline library, as before).
-pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| switch(std::env::var_os("LEONIDA_PIPELINE_BLOBS").as_deref()))
-}
 
 /// The card and driver a blob was made by: blobs of each are kept in a folder
 /// of their own ([`crate::host::Host::pipeline_identity`]).
@@ -293,13 +272,75 @@ fn remove_temporaries(dir: &Path) {
     }
 }
 
-/// This run's store: `None` while there is no host device, or with the
-/// switch off.
+/// Removes the blob folders beside `current` that the same card (same vendor and device in the name,
+/// [`BlobScope::folder`]) left under an earlier driver: the driver's version is in the folder's name, so after an
+/// update nothing reads them again (up to a gigabyte each). Another card's folders (another vendor or device) are
+/// left. One line `info` with what was freed, one `warn` per folder that could not be removed. Gives the bytes freed.
+fn remove_stale_folders(current: &Path) -> u64 {
+    let (Some(cache), Some(name)) = (current.parent(), current.file_name().and_then(|n| n.to_str())) else { return 0 };
+    let Some(mine) = folder_parts(name) else { return 0 };
+    let Ok(entries) = std::fs::read_dir(cache) else { return 0 };
+    let (mut freed, mut removed) = (0u64, 0usize);
+    for entry in entries.flatten() {
+        let other = entry.file_name();
+        let Some(other) = other.to_str() else { continue };
+        // Only a folder of the full form, of the same vendor and device, under another driver: Windows keeps one
+        // driver per vendor, so another driver's folder is an earlier one. A folder of the same driver with another
+        // hash is a second card of this model (another make, an external one): it is left.
+        let stale = folder_parts(other).is_some_and(|(vendor, device, driver)| {
+            vendor == mine.0 && device == mine.1 && driver != mine.2
+        });
+        if other == name || !stale || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let bytes = folder_bytes(&entry.path());
+        match std::fs::remove_dir_all(entry.path()) {
+            Ok(()) => {
+                freed += bytes;
+                removed += 1;
+            }
+            // Another instance started at the same time removed it first.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(error = %e, folder = other, mb = bytes >> 20, "pipeline blobs: an earlier driver's blob folder could not be removed (nothing reads it any more)"),
+        }
+    }
+    if removed > 0 {
+        tracing::info!(folders = removed, freed_mb = freed >> 20, "pipeline blobs: earlier drivers' blob folders of this card removed");
+    }
+    freed
+}
+
+/// The vendor, device and driver of a blob folder's name of the full form [`BlobScope::folder`] writes
+/// (`blobs-<4 hex>-<4 hex>-<16 hex>-<12 hex>`); `None` for any other name (a copy made by hand, a file).
+fn folder_parts(name: &str) -> Option<(&str, &str, &str)> {
+    let hex = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let mut parts = name.split('-');
+    let (Some("blobs"), Some(vendor), Some(device), Some(driver), Some(hash), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    (hex(vendor, 4) && hex(device, 4) && hex(driver, 16) && hex(hash, 12)).then_some((vendor, device, driver))
+}
+
+fn folder_bytes(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| match e.file_type() {
+                    Ok(t) if t.is_dir() => folder_bytes(&e.path()),
+                    Ok(_) => e.metadata().map_or(0, |m| m.len()),
+                    Err(_) => 0,
+                })
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+/// This run's store: `None` while there is no host device.
 pub(super) fn store() -> Option<&'static Store> {
     static STORE: OnceLock<Option<Store>> = OnceLock::new();
-    if !on() {
-        return None;
-    }
     STORE
         .get_or_init(|| {
             let host = crate::host::host()?;
@@ -312,11 +353,12 @@ pub(super) fn store() -> Option<&'static Store> {
             });
             match &dir {
                 Some(dir) => {
-                    tracing::info!(folder = %dir.display(), "pipeline blobs: host pipelines are kept as blobs (LEONIDA_PIPELINE_BLOBS=0: in the library)");
+                    tracing::info!(folder = %dir.display(), "pipeline blobs: host pipelines are kept as blobs");
                     let dir = dir.clone();
-                    let _ = std::thread::Builder::new()
-                        .name("leonida-pipeline-blobs-tidy".into())
-                        .spawn(move || remove_temporaries(&dir));
+                    let _ = std::thread::Builder::new().name("leonida-pipeline-blobs-tidy".into()).spawn(move || {
+                        remove_temporaries(&dir);
+                        remove_stale_folders(&dir);
+                    });
                 }
                 None => tracing::info!("pipeline blobs: no cache folder: blobs are kept in this run only"),
             }
@@ -651,17 +693,6 @@ mod tests {
     const NAME: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
 
     #[test]
-    fn the_switch_is_on_unless_turned_off() {
-        assert!(switch(None));
-        assert!(switch(Some(OsStr::new("1"))));
-        assert!(switch(Some(OsStr::new("yes"))));
-        assert!(!switch(Some(OsStr::new("0"))));
-        assert!(!switch(Some(OsStr::new(" 0 "))));
-        assert!(!switch(Some(OsStr::new("OFF"))));
-        assert!(!switch(Some(OsStr::new("false"))));
-    }
-
-    #[test]
     fn a_file_reads_back_as_its_blob() {
         let blob = b"a blob of the driver's".repeat(40);
         let bytes = file_bytes(&blob);
@@ -704,6 +735,30 @@ mod tests {
     }
 
     #[test]
+    fn an_earlier_drivers_folder_of_this_card_is_removed_and_others_stay() {
+        let cache = tempfile::tempdir().unwrap();
+        let current = cache.path().join("blobs-10de-2820-002000000010085c-2167387de750");
+        let old = cache.path().join("blobs-10de-2820-002000000010080a-0123456789ab");
+        // A second card of the same model and driver (another make): its own live folder.
+        let twin = cache.path().join("blobs-10de-2820-002000000010085c-cccccccccccc");
+        let other_card = cache.path().join("blobs-10de-2786-002000000010080a-aaaaaaaaaaaa");
+        let other_vendor = cache.path().join("blobs-1002-2820-002000000010080a-bbbbbbbbbbbb");
+        let hand_copy = cache.path().join("blobs-10de-2820-002000000010080a-0123456789ab - Copy");
+        for dir in [&current, &old, &twin, &other_card, &other_vendor, &hand_copy] {
+            std::fs::create_dir_all(dir.join("0f")).unwrap();
+            std::fs::write(dir.join("0f").join("x.pso"), vec![1u8; 4_096]).unwrap();
+        }
+        assert_eq!(super::remove_stale_folders(&current), 4_096);
+        assert!(!old.exists());
+        for kept in [&current, &twin, &other_card, &other_vendor, &hand_copy] {
+            assert!(kept.join("0f").join("x.pso").exists(), "{} must stay", kept.display());
+        }
+        assert_eq!(super::remove_stale_folders(&current), 0);
+        assert_eq!(super::folder_parts("names.txt"), None);
+        assert_eq!(super::folder_parts("blobs-10de-2820-not-hex"), None);
+    }
+
+    #[test]
     fn folders_differ_by_card_and_driver() {
         let a = BlobScope {
             description: "NVIDIA GeForce RTX 4070".into(),
@@ -742,7 +797,7 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
-        assert_eq!(beside, [OsStr::new(&format!("{NAME}.pso"))]);
+        assert_eq!(beside, [std::ffi::OsStr::new(&format!("{NAME}.pso"))]);
         // Not written over unless asked.
         let began = Instant::now();
         while store.waiting().contains_key(NAME) {
