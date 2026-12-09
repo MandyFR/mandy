@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::super::shader::{SLOT_TLAS_BASE, SLOT_TLAS_MAX, rq_op};
 use super::{Bin, Cast, Fields, Inst, Lower, Operand, Parts, Reg, Site, Stop, Term, V, Val, Why, pred};
+use super::super::bitcode::{Attr, Tag};
 use crate::ir::{EXEC, Program, Value};
 use crate::native::{HwStage, RootType};
 use crate::structure::{Atom, Bool, LaneExit};
@@ -7792,7 +7793,13 @@ impl<'a> Lower<'a> {
                 // A slot read as a structure must show one: its word in the table of view kinds. After
                 // an earlier port's d6fd4bf and tyr0nsur/Darner 84192255 (GPL-3.0).
                 if super::super::structure_slots() {
-                    let word = self.slot_table_word(idx);
+                    // Inside the table whatever the index: a root view has no bounds of its own, and a slot
+                    // past the table shows no structure (a miss), as `slot_word` reads it.
+                    let last = self.s.m.i32(super::super::shader::SLOT_STRIDES_COUNT - 1);
+                    let i32t = self.s.t.i32;
+                    let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[idx, last]);
+                    self.s.m.tag(slot, Tag::Clamp);
+                    let word = self.slot_table_word(slot);
                     let c = self.cur;
                     let kinds = self.s.m.i32(super::super::shader::VIEW_INTEGER | super::super::shader::VIEW_SIGNED);
                     let kind = self.s.m.bin(c, Bin::And, word, kinds);
