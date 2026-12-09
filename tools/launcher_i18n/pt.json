@@ -679,5 +679,6 @@
   "Translating the shaders": "Traduzindo os shaders",
   "{made} / {total} ({pct} %) - about {left} left": "{made} / {total} ({pct} %) - faltam cerca de {left}",
   "{pct} % - about {left} left": "{pct} % - faltam cerca de {left}",
-  "{made} / {total} steps": "{made} / {total} etapas"
+  "{made} / {total} steps": "{made} / {total} etapas",
+  "{total} pipelines to make": "{total} pipelines a preparar"
 }

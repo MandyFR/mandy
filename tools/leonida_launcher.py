@@ -816,6 +816,9 @@ PIPELINE_PROGRESS = re.compile(r"^\s*@progress pipelines (\d+) (\d+) (\d+)\s*$")
 SHADERS_PROGRESS = re.compile(r"^\s*@progress shaders (\d+) (\d+) (\d+)\s*$")
 # cargo's own progress line while it builds the runtime (CARGO_TERM_PROGRESS_WHEN=always: written with a carriage
 # return between two, no new line): "    Building [=====>   ] 120/345: leonida-gpu".
+# The precompile's line when its list is known ("94112 pipelines known, 36709 made before (...), 0 bad; 94112 to
+# make, 14 processes"): the bar turns to the pipelines at once, before the first is made (the slowest go first).
+PIPELINES_START = re.compile(r"pipelines known, \d+ made before .*; (\d+) to make, \d+ processes")
 CARGO_PROGRESS = re.compile(r"Building \[[^\]]*\] (\d+)/(\d+)")
 SHADER_PROGRESS = re.compile(r"^\s*(\d+) shaders in the cache, [\d.]+ s\s*$")
 def duration_text(seconds: int) -> str:
@@ -9340,6 +9343,11 @@ def run_gui() -> int:
                         else:
                             if PRECOMPILE_END.search(line):
                                 self.precompile_done()
+                            elif (start := PIPELINES_START.search(line)) and int(start.group(1)):
+                                total = int(start.group(1))
+                                self.precompile_progress(t("Preparing the pipelines"), 0.0,
+                                                         t("{total} pipelines to make",
+                                                           total=f"{total:,}".replace(",", " ")))
                             kept.append(line)
                     if kept:
                         self.append("".join(kept))
