@@ -2163,16 +2163,23 @@ mod host {
             if focused_window().is_some() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
-                let held: Vec<u8> = (0x08..=0xFE_u8)
-                    .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
-                    // Leonida: the keys the trainer menu reads, while it is open
-                    // (and so from the stand-in pad, which is made of these).
-                    .filter(|&vk| !leonida_menu::withheld_key(vk))
-                    // SAFETY: plain queries.
-                    .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
-                    .collect();
-                self.real_keys.extend(held.iter().map(|&vk| KeyState { virtual_key: vk, ..Default::default() }));
-                down.extend(held);
+                // Pushed straight onto `down`, with no vector of their own (from Darner e22666af,
+                // GPL-3.0, itself after an earlier port's change): only the scripted keys, which
+                // come first, can repeat a key found here, as each one is found once.
+                let scripted_keys = down.len();
+                for vk in 0x08..=0xFE_u8 {
+                    if !(0x10..=0x12).contains(&vk)
+                        && !down[..scripted_keys].contains(&vk)
+                        // Leonida: the keys the trainer menu reads, while it is open
+                        // (and so from the stand-in pad, which is made of these).
+                        && !leonida_menu::withheld_key(vk)
+                        // SAFETY: a plain query.
+                        && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0
+                    {
+                        down.push(vk);
+                        self.real_keys.push(KeyState { virtual_key: vk, ..Default::default() });
+                    }
+                }
                 // Leonida: the mouse buttons are the stand-in pad's triggers (right button LT, left button RT);
                 // not while the trainer menu is open (the F1 menu returned above). With mouse look on, only while
                 // the window holds the mouse, and not the click that took it.
