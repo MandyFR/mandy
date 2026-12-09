@@ -47,6 +47,8 @@
 *.bin
 # The one exception (docs/asset-policy.md): the BCPack format's constant tables.
 !/crates/leonida-formats/src/bcpack-tables.bin
+# And the shipped pipeline recipes: keys, stages, container hashes and states, no shader (docs/pipeline-list.md).
+!/pipeline-recipes.bin
 *.dat
 *.pak
 *.rpf

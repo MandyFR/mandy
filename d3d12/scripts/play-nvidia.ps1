@@ -1371,8 +1371,15 @@ if (-not $NoPrecompile) {
         $dxNoted = if ($pipelineDir) { Join-Path $pipelineDir 'driver-cache-files.txt' } else { $null }
         # Pipelines recorded in known-pipelines.bin that have yet to be drawn go into the driver's cache only.
         $warmArgs = @('warm')
-        # LEONIDA_PIPELINE_RECIPES (off by default): the shipped pipeline recipes are put into this PC's book first,
-        # with the containers found in the player's own shader archive (d3d12\docs\pipeline-list.md).
+        # LEONIDA_PIPELINE_RECIPES: the shipped pipeline recipes are put into this PC's book first, with the
+        # containers found in the player's own shader archive (d3d12\docs\pipeline-list.md). Unset, the recipes file
+        # the repository carries (d3d12\pipeline-recipes.bin) is taken when it is there; 0 leaves them out. A new
+        # player's first start then makes the pipelines of the whole list before playing (RTX 4070, 2026-12-09: about
+        # 33 min, then 23.6 frames a second against 12.8 and no pipeline made in the game).
+        $shippedRecipes = Join-Path $root 'pipeline-recipes.bin'
+        if (-not $env:LEONIDA_PIPELINE_RECIPES -and (Test-Path -LiteralPath $shippedRecipes)) {
+            $env:LEONIDA_PIPELINE_RECIPES = $shippedRecipes
+        }
         if ($env:LEONIDA_PIPELINE_RECIPES -and $env:LEONIDA_PIPELINE_RECIPES -ne '0') {
             $warmArgs += @('--shaders', $from)
         }
