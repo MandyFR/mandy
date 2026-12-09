@@ -1,3 +1,4 @@
+#![cfg(feature = "vodka")]
 //! The rules by hash's data entries (`src/emit/by_hash/*.rs`): each is data only, included from a
 //! table in `src/emit/by_hash.rs`, and every one exactly once.
 //!
