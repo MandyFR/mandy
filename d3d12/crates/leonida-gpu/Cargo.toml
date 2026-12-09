@@ -43,8 +43,9 @@ dlss = []
 # the dlss RR functions); see the porting plan. Until then the module is in the tree but never compiled.
 rr = ["dlss"]
 # Modules ported from an earlier port (GPL-3.0), off by default: the autonomous ones land here, then the
-# rest as they are wired.
-vodka = []
+# rest as they are wired. The translator's rules by hash come with them (`replace_code` before a program is
+# decoded).
+vodka = ["leonida-shader/vodka"]
 # The layer's own panel over the picture (`overlay`, `overlay/perf`): the tracking panel a build turns on with
 # `LEONIDA_HUD=1`. Off by default (nothing is drawn, no worker thread).
 hud = []

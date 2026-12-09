@@ -192,11 +192,15 @@ pub struct NativeProgram {
 }
 
 impl NativeProgram {
-    /// The code with each render target's export patched for its full
-    /// 32-bit format, so exports carry the shader's values unconverted (as
-    /// the console does at pipeline creation for that format).
+    /// The code with what a rule by hash replaces of it, then each render
+    /// target's export patched for its full 32-bit format, so exports carry
+    /// the shader's values unconverted (as the console does at pipeline
+    /// creation for that format). The rule runs first, on the code as stored,
+    /// which is what its key is ([`crate::emit::by_hash`]).
     pub fn patched_code(&self) -> Vec<u8> {
         let mut code = self.code.clone();
+        #[cfg(feature = "vodka")]
+        crate::emit::by_hash::replace_code(&mut code);
         if let StageIo::Ps { patches, .. } = &self.io {
             for p in patches {
                 let at = p.offset as usize * 4;

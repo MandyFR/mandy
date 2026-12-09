@@ -61,6 +61,10 @@ pub struct Container<'a> {
     pub digest: [u8; 16],
     pub version: (u16, u16),
     pub parts: Vec<Part<'a>>,
+    /// Every byte of the container as parsed (the size field's worth): the
+    /// hash a program is known by is the BLAKE3 of these bytes
+    /// ([`crate::emit::by_hash`]).
+    pub raw: &'a [u8],
 }
 
 const HEADER_SIZE: usize = 0x20;
@@ -105,6 +109,7 @@ impl<'a> Container<'a> {
             digest,
             version,
             parts,
+            raw: data,
         })
     }
 

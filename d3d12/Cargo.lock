@@ -442,6 +442,7 @@ dependencies = [
 name = "leonida-shader"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "thiserror",
  "windows",
  "windows-sys",

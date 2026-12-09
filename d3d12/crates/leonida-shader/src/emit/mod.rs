@@ -82,6 +82,9 @@
 
 mod bitcode;
 #[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet: `replace_code` runs; the form and lowering rules wait for their call sites
+pub(crate) mod by_hash;
+#[cfg(feature = "vodka")]
 #[allow(dead_code)] // not wired yet: the lowering keeps the emulation until the switch is added
 mod f16native;
 #[cfg(feature = "vodka")]
@@ -152,9 +155,11 @@ pub use bitcode::census;
 pub(crate) use container::hash as container_hash;
 pub use sampler::StaticSampler;
 pub use lower::{
-    PixelMask, host_settings, mesh_as_compute, set_host_inline_rt, set_host_max_wave, set_host_mesh_shaders, set_host_nvidia,
+    PixelMask, host_settings, host_uses_wave32, mesh_as_compute, set_host_inline_rt, set_host_max_wave, set_host_mesh_shaders, set_host_nvidia,
     set_host_amd, set_host_rdna, structure_slots, take_pack_why, with_pixel_mask,
 };
+#[cfg(feature = "vodka")]
+pub use by_hash::{code_key, rules_for};
 
 /// The row of its output signature a translated vertex or mesh program (`dxil`, as [`translate`]
 /// makes it) writes `SV_Position` in: where a pixel program translated for the console's sample
@@ -880,13 +885,16 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
-fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
-    let c = Container::parse(container)?;
+/// The program of `c` that [`translate`] translates: its vertex, pixel,
+/// compute or mesh program, as the console stores it (before [`crate::spill`]).
+/// The key of a code rule by hash is this program's code, as stored
+/// ([`by_hash::replace_code`]).
+fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
     let dxil = c
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
+    crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -897,7 +905,12 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         .ok_or(ShaderError::Unsupported {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
-        })?;
+        })
+}
+
+fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let c = Container::parse(container)?;
+    let native = translated_program(&c)?;
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
