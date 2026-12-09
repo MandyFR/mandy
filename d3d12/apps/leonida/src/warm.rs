@@ -1097,6 +1097,11 @@ fn make(dir: &Path, these: &str) -> Result<()> {
 fn make_here(dir: &Path, these: &str) -> Result<()> {
     let these: Vec<usize> = these.split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
     let cfg = leonida_core::Config::load()?;
+    // Each pipeline made here keeps its blob at once, as the game looks it up (the pipeline cache in use, the
+    // static samplers in the game's places), as the other ports keep one blob per pipeline they make: the
+    // precompile's work no longer waits for a second pass that makes every pipeline again for its blob. The store
+    // after the processes passes over those with a blob and writes the lists.
+    known::use_library(dir.to_path_buf());
     leonida_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
     let mut out = std::io::stdout();
     known::make(dir, &these, |n, came| {
@@ -1109,6 +1114,8 @@ fn make_here(dir: &Path, these: &str) -> Result<()> {
             std::process::exit(1);
         }
     });
+    // The blobs this process kept, written before it ends (not the lists: the store writes those).
+    known::flush_blobs();
     // Without what a run's end does (nothing to save, the host's threads).
     let _ = out.flush();
     std::process::exit(0)
