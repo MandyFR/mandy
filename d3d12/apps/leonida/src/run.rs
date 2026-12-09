@@ -69,27 +69,6 @@ fn resolution(console: Console) {
         .or_else(|| set("LEONIDA_OUTPUT_1440"))
         .or_else(|| set(leonida_loader::output_aspect::ENV));
     let asked = asked_size(var(ENV).as_deref(), alias.as_deref(), older, screen, card_memory);
-    // Leonida (OreoFR 2026-12-09): on Series X, auto capped to 2560x1440 for an 8 GB card goes through the older
-    // output recipe (`LEONIDA_OUTPUT`, leonida-loader's hooks.rs), which also moves the display mode reported and the
-    // interface's plane. Written as an output size the scene was 2560x1440 but the interface stayed a 3840x2160 plane
-    // of its own: RTX 4070 Laptop, DLSS Quality, autopilot 300 s: 7.7 rendered frames a second, the card 57 ms a frame
-    // behind; with LEONIDA_OUTPUT=2560x1440, one plane: 21.7.
-    const RECIPE_SIZE: (u32, u32) = (2560, 1440);
-    const RECIPE_ENV: &str = "LEONIDA_OUTPUT";
-    let asked = match asked {
-        Asked::Auto { size: RECIPE_SIZE, capped: true, .. } if !series_s && var(RECIPE_ENV).is_none() => {
-            // SAFETY: set before the title's threads start and before the loader reads its levers (as above).
-            unsafe { std::env::set_var(RECIPE_ENV, "2560x1440") };
-            if let Some(memory) = card_memory {
-                println!(
-                    "display        your screen: output 2560x1440, capped for a {} GB card through {RECIPE_ENV} (the interface follows it)",
-                    whole_gb(memory)
-                );
-            }
-            Asked::Older(RECIPE_ENV)
-        }
-        other => other,
-    };
     match &asked {
         Asked::Auto { size: (w, h), screen: (sw, sh), capped } => {
             let cap = match card_memory.filter(|_| *capped) {
