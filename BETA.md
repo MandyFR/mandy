@@ -13,6 +13,11 @@ its commit), plus the build below.
 
 ## This build
 
+- Updated on 2026-12-09 (batch 7): five runtime changes. #3379 leaves out the traced shadow passes when the BVH
+  builder is not there; #3402 makes other threads wait for the device-loss report (3 s, as Darner) before the run
+  ends; #2851 adds `LEONIDA_TITLE_MEMORY_SCALE` (1 to 2.5, unset 1); #3198 adds `LEONIDA_MIN_WORKING_SET_MB` (opt-in);
+  #3072 reads and detiles only the written levels of a write-watched texture (`LEONIDA_PARTIAL_DETILE`, off). Check:
+  the workspace's `cargo check --locked`.
 - Updated on 2026-12-09 (batch 6): three documentation pull requests fold measurements into `findings.md` (#3536: the
   process's memory, the thin lists' time, the masked twins' wait budget; #3528: an eight-core PC with an 8 GB card and
   16 GB of RAM; #3311: an 8 GB RTX 4060 through a night of gate runs), #3510 caps texture passes in `play-nvidia.ps1`'s
@@ -103,6 +108,11 @@ its commit), plus the build below.
 
 | Pull request | Head | What it does | On by default here? | How to turn it off |
 |---|---|---|---|---|
+| #3379 | `c42ae891a` | traced shadow passes are left out when the BVH builder is not there (they shaded nothing and clogged the cold pipeline queue) | yes (the behaviour when the switch is unset) | `LEONIDA_SKIP_RT_SHADOW=0` runs them anyway; `=1` leaves them out even with the builder |
+| #3402 | `191c904f8` | other threads wait for the device-loss report before the run ends, so the report is written (3,000 ms, as Darner) | yes (`LEONIDA_REMOVAL_WAIT_MS`, 3,000 when unset) | `LEONIDA_REMOVAL_WAIT_MS=0` |
+| #2851 | `737fcd3dc` | `LEONIDA_TITLE_MEMORY_SCALE=<x>` (1 to 2.5) tells the title it has that many times its console's memory, in whole 2 MiB pages | no: a number the player chooses (1 when unset, as before) | unset it again (or `=1`) |
+| #3198 | `c176e9716` | a minimum working set for the process on PCs with little RAM, asked for once at device creation (`LEONIDA_MIN_WORKING_SET_MB`) | no: opt-in (unset or 0: none, as before) | it is off unless set |
+| #3072 | `9c6a39587` | a write the write watch sees in a texture reads and detiles only the levels and layers on the pages written, not all of its memory (`LEONIDA_PARTIAL_DETILE`) | no: off by default | `LEONIDA_PARTIAL_DETILE=1` turns it on |
 | #3536 | `f9b35a794` | `findings.md`: the recent measurements folded in (the process's memory, the thin lists' time, the masked twins' wait budget), corrected against `main` | not a behaviour | no switch |
 | #3528 | `8f282af9c` | `findings.md`: an eight-core PC with an 8 GB card and 16 GB of RAM, through gate runs and switches | not a behaviour | no switch |
 | #3311 | `1bf14ce71` | `findings.md`: an 8 GB RTX 4060 through a night of gate runs, its switches measured | not a behaviour | no switch |
