@@ -13,6 +13,11 @@ its commit), plus the build below.
 
 ## This build
 
+- Updated on 2026-12-09 (batch 3): five pull requests closed as in beta. Two add files: #2985 (a GPU test record,
+  RTX 5050 on Windows 11) and #3665 (the group-packing times on the card in `findings.md`: k=2 or 4, not 8). The
+  three others are already in beta by their content, so their merge only records the head: #3419 (the game gate's
+  retry and driver control), #3429 (naming the module behind a missed heap view record) and #3539 (valid ambient
+  light channels kept). Nothing to rebuild and nothing changes for players: a record, documentation and tools only.
 - Updated on 2026-12-09: the launcher's second pass (`9e1f7c05d1`): `Jouer` gets a state dot and chips, label/value
   rows and a one-line update bar, `Sortie` a short toolbar, the rail drawn glyphs, and a `Runtimes` page with one card
   per component of `tools/runtimes.json` (Verify / Import / Folder, and a checked count). Pillow ships with the build
@@ -76,6 +81,11 @@ its commit), plus the build below.
 
 | Pull request | Head | What it does | On by default here? | How to turn it off |
 |---|---|---|---|---|
+| #2985 | `eed587858` | a GPU test record: NVIDIA GeForce RTX 5050 on Windows 11 | record only | no switch |
+| #3665 | `b04f7a3bf` | `findings.md`: group packing timed on the card (k=2 or 4, not 8), and what memory-heavy programs keep | not a behaviour | no switch |
+| #3419 | `a464a9f74` | tools: the game gate retries a pre-world launch and requires driver control for the world; docs and tests with it | tools only, always (already in beta by its content) | no switch |
+| #3429 | `f4b9b83b1` | d3d12-gpu: the module behind a missed heap view record is named, and copies carrying a tag off the slot grid are counted | diagnostics only (already in beta by its content) | no switch |
+| #3539 | `fac6e85d7` | leonida-gpu: the ambient light's valid channels are kept when a readback returns them | yes (it is the fix; already in beta by its content) | no switch |
 | #3399 | `4b9a9c1bd` | the title's graphics heap gets a write-only twin in the card's memory (needs resizable BAR) | **no** (turned off again on 2026-12-04: about 40 % fewer frames a second on an RTX 3090, the card reading the heap from upload memory) | it is off: `LEONIDA_HEAP_TWIN=1` turns it on to test it |
 | #3400 | `404daa462` | keeps 512 MB under Windows' video memory budget on cards under 7.5 GB | yes, on those cards only | `LEONIDA_VRAM_MARGIN_MB=0` |
 | #3415 | `6e80a61d1` | DLSS mip bias: the title's textures pick sharper mip levels to match the output size when DLSS upscales | yes (beta default), while DLSS upscales | `LEONIDA_MIP_BIAS=0` (`auto-soft` is milder); takes full effect from the next start |
