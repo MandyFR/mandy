@@ -1025,7 +1025,7 @@ void main(uint3 i : SV_DispatchThreadID) { o.Store(4 * i.x, 7 * i.x + 3); }
     }
 
     #[test]
-    fn a_folder_under_the_old_name_is_left_and_the_folder_is_not_marked() {
+    fn a_folder_under_the_old_name_is_left_and_the_folder_is_marked() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("host-pipelines.bin")).unwrap();
         assert_eq!(remove_old_library(dir.path()), 0);
