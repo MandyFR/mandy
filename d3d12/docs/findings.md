@@ -1388,7 +1388,8 @@ the card's own 55 ms.
   running yet", timeline d59). Two of the eight parked by turns of 4 s (`LEONIDA_THIN_PARK`), standing, two runs:
   the frame's median -0.83 +-0.16 ms (run d69) and -0.94 +-0.52 (d73), the submitting thread -0.49 +-0.12 and
   -0.74 +-0.62, the card's busy time -0.76 +-0.20 and -0.07 +-0.44. The launcher starts six
-  (`LEONIDA_THIN_THREADS=6`); four against six is not measured yet.
+  (`LEONIDA_THIN_THREADS=6`). Four against six and eight against six were measured later on an eight-core PC (see "An
+  eight-core PC with an 8 GB card and 16 GB of RAM"): there too six was as fast as eight or faster, and four slower.
 - **List threads: half the logical processors, 4 to 8** (2026-12-05, after Darner's `DARNER_THIN_THREADS` default).
   On an i9-13900K (32 logical) and an RTX 3090, by in-run A/B standing at a save's spawn point (DLSS Quality at
   2560x1440, no frame generation): 8 threads against 6 (two parked by turns, `LEONIDA_THIN_PARK`), +1.08 frames a
@@ -2492,6 +2493,117 @@ The measurements below are Darner's; none were made here (no AMD card on this si
   stretched upscale does (`list.rs`, `fg::tag_plain`). So the snapshot is not ported: a hypothesis from reading the
   code, to confirm on an RDNA 2 or 3 card with `LEONIDA_RELAY=0 LEONIDA_FSR_FRAMEGEN=1` (the 600-present line's
   `on` count above 0).
+
+## An eight-core PC with an 8 GB card and 16 GB of RAM (2026-12-04 to 2026-12-05)
+
+Ryzen 7 5700X (8 cores, 16 threads), RTX 3070 8 GB (driver 621.47), 16 GB of RAM with a 24 GB pagefile, Windows 11.
+Game gate runs of 600 s in the world from one save, the player standing, `-SeriesS -Dlss quality -NoFrameGen`, `main`
+at f4b0404e9 unless a build is named. "Steady" is log seconds 480-660 (one scene); "scene changes" is 300-460 (cuts
+and credits). A/B by turns of 4 s (`LEONIDA_AB`), the effect from paired blocks of phases, two runs each. Numbers of
+runs are small: read them as this PC's, not as a rule.
+
+- **Where the steady frame goes.** About 40 ms a frame. The card is idle about 10 ms of it (the A/B phase lines' "card
+  idle"): it waits for the submitting thread, which does not wait for the card. A sampled profile of `leonida-submit`
+  over the steady scene (`LEONIDA_PROFILE=480,650,10`, 15,129 samples; inclusive shares, they overlap): preparing and
+  sending submissions (`send_late`, `submit_for`) 84 %; the list ahead of the frame 17.6 %, 13.3 of it running that
+  list's own parts and 4.2 waiting for it; a submission's refreshes of host copies (`Batch::refresh_spans`) 15.8 %,
+  about 9.4 of it the submitting thread's own share (`Shadow::update`, `nothing_new`, `copy_mapped`) and about 4.7
+  asleep in `shadow::wide_help` until the wide threads' share is done; the host's own lists before the title's
+  (`card_before`) 15.1 %; the title's bytes under the flights' writes (`stale_under_flights`, 9.3 of it in
+  `merge_under_writes`) 10.2 %; asking the write watch (`watch::ask_once`) 10.0 %; the presents' planes 6.6 %;
+  `Shadow::update` 6.2 %. The four `leonida-wide` threads sleep 91 % of their samples; when they work it is the
+  refreshes (`Shadow::update`, `nothing_new`, `copy_mapped`).
+- **The game's threads, sampled from outside** (thread states four times a second, steady scene): the title's threads
+  use about 6.1 cores, the six list threads about 4.6 (running 80 % of the samples), the submitting thread 0.8
+  (running 73 %, ready without a core 3 %, waiting 23 %). On average about 2.1 threads of the process are ready with
+  no core.
+- **Six list threads, here too.** `LEONIDA_THIN_PARK` (two of six parked by turns): the steady frame +1.84 +-0.10 and
+  +1.70 +-0.24 ms with four (the submitting thread works 4.2 and 5.0 ms less, the card idles 2.6-2.7 ms more: the
+  lists become the wall). `LEONIDA_THIN_THREADS=8` with two of eight parked by turns: six against eight -0.53 +-0.15
+  and -0.20 +-0.20 ms. `LEONIDA_HELPER_PRIORITY` by turns (on minus off; it is on by default): -0.03 +-0.09 and -0.40
+  +-0.21 ms.
+- **Waiting awake for the wide threads does not help.** With a branch build (on `main` d99bb4d7a) where `LEONIDA_AB`
+  can switch `LEONIDA_WIDE_SPIN` (100 us in its on phases): the steady frame +1.48 +-2.28 and +0.19 +-0.12 ms; the
+  refreshes' time over the whole run -0.53 +-0.26 and +0.85 +-0.94 ms. The submitting thread's sleep in `wide_help`
+  (about 2 ms a frame) is waiting for the wide threads' work, not for them to wake.
+- **The write faults' wait for the guards' lock is not on the frame's path.** A census of the threads' kernel time
+  (steady scene): the title's threads spend 14.6 % of their processor time in the kernel, the busiest one 28 %. In a
+  timeline of 15 steady frames, 113 of the faults handled on the title's threads took over 1 ms; together they took
+  303 ms, 185 of it waiting for the guards' lock (`watch::guards_shared` under `open_faulted`). The port 6 line reads
+  6-10 ms a frame of that wait in the steady scene, and 13.5 on average in the scene changes (up to 62 in some
+  seconds). The cause is a convoy. The std `RwLock` lets no new reader in once a writer waits. The two writers that
+  wait for it most queue behind faults that hold the lock shared through a `VirtualProtect` (0.42 ms on average, up to
+  4.8). They are `title_memory_remapped`, about 8 to 11 a frame in the steady scene, and the submitting thread's
+  `written_since_taken`.
+  - **The switch.** A branch, `guard-remap-shared` on the fork, adds `LEONIDA_GUARD_REMAP_SHARED`; it is on `main`
+    9e571b7a8, and the runs measured its first commit, ad3aec6b1. The switch is off by default and A/B-able. It acts
+    only with renderer port #6 (`LEONIDA_PORT_GUARD=1`, which the launcher sets). With it, both writers take the lock
+    shared, and a mapping also takes its blocks' claims. A mapping falls back to the lock alone above 4,096 blocks
+    (256 MiB), or when its range holds memory known not to be a view.
+  - **By turns, two runs.** The faults' wait in the steady scene: 6.25 to 0.48 and 8.43 to 0.55 ms a frame (-92 and
+    -94 %). In the scene changes: 12.0 to 6.7 and 12.0 to 11.0 ms. The steady frame (on minus off): +0.02 +-0.18 and
+    -1.88 +-1.76 ms.
+  - **Whole runs A B B A for the scene changes** (B with the switch). Frame p90: 112.3 to 88.9 in the first pair, but
+    88.5 to 93.5 in the second. The wait for the list ahead: 25.5 to 22.8 and 18.6 to 16.6 ms. The steady median: 40.8
+    and 40.1 ms without the switch, against 40.6 and 41.6 with it.
+  - **Result.** The wait goes, but the frame does not change in a way these runs can see; no pull request. The next
+    bullet shows why: the steady frame does not wait on these faults, it waits on the runtime's frame fence.
+  - **Other switches.** `LEONIDA_GUARD_HOT=24`: the steady frame +0.25 +-0.13 and +0.20 +-0.15 ms (a little slower, as
+    the fork measured). `LEONIDA_COPY_BESIDE`: -0.13 +-0.18 and -0.00 +-0.12 ms.
+- **What the steady frame waits for: the runtime's frame fence.** The same wait was found first on a Ryzen 7 9800X3D
+  with an RTX 5070 Ti (#2707, #2940; in #2940 that PC was submit-bound, and a patch that let the title have three
+  frames under way instead of two broke both runs, so the limit cannot simply be raised). Here: a timeline of the
+  steady scene puts about half of the frame's chain in the title's own threads, outside the runtime's spans (18.5 of
+  about 36 ms a frame, over 15 frames; no runtime part above about 2 ms), led by one thread. The leading thread's part
+  of it is a wait, not the title's work.
+  - **What that thread runs.** In a run with the thread census and the timelines together, the title's busiest thread
+    was the one that led the chain. Windows' own CPU profile (`wpr`, 20 s of the steady scene, sampled user and kernel
+    stacks, some events lost; another run) has 9,988 samples of the title's busiest thread. 82 % of them are inside
+    one wait loop of the title's, 69 % on a single instruction of it. The loop reads a 64-bit value with
+    `monitorx`/`mwaitx` and sleeps between tries. Only 8.6 % of the samples are in the kernel, about half of that the
+    recorder's own stack walks. The census's 27 % kernel share for the same thread (from `GetThreadTimes`, charged by
+    clock tick) overstates a thread that sleeps this often; few of its kernel samples are faults.
+  - **What it waits for.** The loop is the title's limit on frames in flight. After it hands in frame N's token, it
+    waits until the previous frame's token is reached. A token is a queue and a fence value. The value is read through
+    the fence's slot 0x60, which on leonida's fence (a console method) is `gpu_address`: the address of the fence's
+    own value.
+  - **Measured from outside** (one run, a reader in another process reading the title's two tokens, its counts and the
+    fence's value about every millisecond; 1,158 frames in the steady scene). The fence is leonida's. In 98 % of
+    frames the wait ends within about 1 ms of the fence reaching the token. A token is reached 63.8 ms after it is
+    handed in (median; p10 56.3, p90 73.3), 1.5 frames. The thread stands a median 21.4 ms a frame waiting (p10 13.6,
+    p90 29.7), and zero in only one frame of 1,153. The frame's median is 42.5 ms.
+  - **So** on this PC the steady frame is paced by the frame fence: with two frames in flight, the thread that leads
+    the chain works about half of each frame and waits the other half for the fence to reach the previous frame's
+    token, about 64 ms (1.5 frames) after it was handed in. The faults' lock wait above did not move the frame.
+    Cutting the submitting thread's work did, by less than the cut. #3537's switch (`LEONIDA_CARD_ON_SENDER`, off by
+    default), by turns with three others, two runs: the submitting thread's work -1.79 +-0.42 and -1.85 +-0.22 ms a
+    frame, the token's time to the fence -1.49 +-0.33 and -1.97 +-0.46, the median frame -0.45 +-0.30 and -0.67
+    +-0.27 (see #3537).
+- **The texture passes' time caps in the scene changes.** In the scene changes the submitting thread waits for the
+  list ahead of the frame (its texture half, `State::heap_textures`) about 20 ms a frame on average. Against the
+  default: `LEONIDA_TEXTURE_STAGE_MS=8` with `LEONIDA_TEXTURE_CATCHUP=0`, two pairs, that wait 20.7 and 19.1 ms
+  against 6.7 and 7.8, the frame's mean 66.6 and 64.4 against 58.4 and 58.4 ms, p90 96.8 and 96.6 against 80.2 and
+  78.1; #3510's values (`LEONIDA_TEXTURE_STAGE_MS=24`, `LEONIDA_TEXTURE_FRAME_MS=8`), two pairs, 21.3 and 19.3 against
+  10.3 and 7.0 ms, p90 98.6 and 95.4 against 88.9 and 78.7. The steady scene is the same either way (the wait about 2
+  ms). The cost: more slots waiting (at most 3,300-5,400 against 7,700-11,900) and textures shown a little later after
+  they are asked for (0.11-0.13 frame on average against 0.16-0.18; the longest 2 frames in every run but one default
+  run, 6). With #3525's build (on later `main`) the frame ceiling alone (8 ms) by turns, six runs: in the scene
+  changes the wait 7.5-10.1 ms in its on phases against 14.7-20.0 in its off phases in four of them; in a fifth, one
+  wait of 758 ms in an on phase lifts the mean (19.9 against 18.2; medians 3.8 against 6.1); the sixth lost the device
+  in the scene changes.
+- **Memory.** The game's private memory is about 23.3 GB in the steady scene (peaks 23.4-24.6), about 6 GB of it in
+  RAM. At least about 9 GB of it is the runtime's (title memory copies about 4.4 GB, the card's memory on the PC side
+  about 4.8 GB); the other ~14 GB, the title's and the runtime's, was not split. The long frames come with paging:
+  over five runs, seconds with a frame over 100 ms read in 21,000 to 29,000 pages a second across the PC, against 800
+  to 1,600 in seconds with frames up to 60 ms (correlation of the second's worst frame with pages read in +0.31 to
+  +0.62). That is correlation: a scene change causes both. #3498's rolling trim (the pull request's build,
+  `LEONIDA_ROLL_TRIM=120`, A B B A) did not cut the long frames or the paging in the scene changes, and made the
+  steady frame 2.5-2.7 % slower ([comment
+  26950](https://clearfieldswimming.com/leonida/mandy/pulls/3498#issuecomment-26950)).
+- **#3434's blank picture** (the frames go on, the picture stays one flat colour from the credits on) came in 5 of the
+  51 runs of this save from the evening of 2026-12-04 on that got past the credits (judged from their screenshots), on
+  `main` f4b0404e9 and on branch builds (#3466, #3498, #3525, the spin branch), with and without the texture caps. The
+  night before, on older builds, it came far more often (#3434: 5 of 9).
 
 ## Exposure, shadow lift and the HDR state in F1/F3 (2026-12-05, D3D12-EXPOSURE-SHADOW-LIFT-HDR-STATE)
 
