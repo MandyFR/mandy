@@ -1905,9 +1905,40 @@ pub fn host_settings() -> [u32; 6] {
         super::shader::view_heap_limit(),
         super::shader::raw_views(),
         host_rdna(),
-        u32::from(host_inline_rt()),
+        // (Bit 1: [`structure_slots`], only with inline ray tracing; 0 when off, so the key is unchanged.)
+        u32::from(host_inline_rt()) | u32::from(host_inline_rt() && structure_slots()) << 1,
         u32::from(host_mesh_compute()),
     ]
+}
+
+static HOST_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that the host card is AMD's (PCI vendor 0x1002), for the fixes other ports of the
+/// title made for AMD's cards and that are on there by default ([`structure_slots`]).
+pub fn set_host_amd(on: bool) {
+    HOST_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`structure_slots`], for its thread only.
+    pub(super) static TEST_STRUCTURE_SLOTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LEONIDA_RT_STRUCTURE_SLOTS`: a ray query that picks its top-level structure from the view heap walks it
+/// only where the slot's word shows a host structure ([`super::VIEW_STRUCTURE`], written by the host), and
+/// takes any other slot as a miss. On by default on AMD cards only ([`set_host_amd`]); `0` off, any other
+/// value on. Another view read as a structure removed the device on AMD RDNA 2 at the world's entry. The
+/// host marks the slots with the same answer. After an earlier port's d6fd4bf and tyr0nsur/Darner 84192255
+/// (GPL-3.0).
+pub fn structure_slots() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_STRUCTURE_SLOTS.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| std::env::var_os("LEONIDA_RT_STRUCTURE_SLOTS").map(|v| v != "0"));
+    asked.unwrap_or_else(|| HOST_AMD.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 static HOST_INLINE_RT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -10310,6 +10341,18 @@ impl<'a> Lower<'a> {
     /// [`super::shader::SLOT_STRIDES`] without its sweep of the whole heap.
     fn twin_bias(&mut self, slot: V) -> V {
         let c = self.cur;
+        let word = self.slot_table_word(slot);
+        let shift = self.s.m.i32(super::shader::VIEW_BIAS_SHIFT);
+        let bits = self.s.m.bin(c, Bin::LShr, word, shift);
+        let fifteen = self.s.m.i32(super::shader::VIEW_BIAS_MASK >> super::shader::VIEW_BIAS_SHIFT);
+        self.s.m.bin(c, Bin::And, bits, fifteen)
+    }
+
+    /// The host's word for title slot `slot` (inside the heap already), read in the current block from
+    /// [`super::shader::SLOT_TABLE_STRIDES`]: the slot's stride and kind bits, its twin's bias, or a mark
+    /// ([`super::shader::VIEW_STRUCTURE`]).
+    pub(super) fn slot_table_word(&mut self, slot: V) -> V {
+        let c = self.cur;
         let i32t = self.s.t.i32;
         let slot = if super::shader::raw_views() > super::shader::SLOT_STRIDES_COUNT {
             let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
@@ -10325,11 +10368,7 @@ impl<'a> Lower<'a> {
         let (iu, mask, align) = (self.s.m.undef(i32t), self.s.m.i8(1), self.s.m.i32(4));
         let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[h, byte, iu, mask, align]);
         let f = self.s.m.extract(c, r, 0);
-        let word = self.as_int(f);
-        let shift = self.s.m.i32(super::shader::VIEW_BIAS_SHIFT);
-        let bits = self.s.m.bin(c, Bin::LShr, word, shift);
-        let fifteen = self.s.m.i32(super::shader::VIEW_BIAS_MASK >> super::shader::VIEW_BIAS_SHIFT);
-        self.s.m.bin(c, Bin::And, bits, fifteen)
+        self.as_int(f)
     }
 
     /// The heap handle of descriptor `src` at title heap index `index`: its
@@ -16643,6 +16682,22 @@ mod tests {
             vec![constants, root(RootType::Table, 4, 1)],
             vec![buffer],
         )
+    }
+
+    /// `LEONIDA_RT_STRUCTURE_SLOTS` off leaves the cache's key as it was (so a card that is not AMD's keeps its
+    /// translations); on, it changes it only where inline ray tracing runs.
+    #[test]
+    fn structure_slots_change_the_key_only_when_on_with_inline_rt() {
+        let settings = |on| {
+            let previous = super::TEST_STRUCTURE_SLOTS.replace(Some(on));
+            let s = super::host_settings();
+            super::TEST_STRUCTURE_SLOTS.set(previous);
+            s
+        };
+        let inline = super::host_inline_rt();
+        assert_eq!(settings(false)[4], u32::from(inline));
+        assert_eq!(settings(true)[4], if inline { 3 } else { 0 });
+        assert_eq!(settings(false)[..4], settings(true)[..4]);
     }
 
     #[test]

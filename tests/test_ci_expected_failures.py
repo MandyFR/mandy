@@ -45,12 +45,32 @@ class Judge(unittest.TestCase):
                 code, lines = cef.judge(["known"], status, ["known", "not_run"])
                 self.assertEqual(code, 1)
                 self.assertTrue(any(str(status) in line and line.startswith("::error::") for line in lines))
-                self.assertFalse(any("not_run passed" in line for line in lines))
+                self.assertFalse(any("not_run" in line and line.startswith("::notice::") for line in lines))
 
-    def test_expected_failure_that_passes_gets_a_notice(self):
+    def test_a_status_that_is_not_a_tests_failed_code_cannot_pass(self):
+        # pytest's 2 is an interrupted run: it writes a partial list, so a known failure on it proves nothing.
+        code, lines = cef.judge(["known"], 2, ["known", "not_run"])
+        self.assertEqual(code, 1)
+        self.assertTrue(any("exited with 2" in line and line.startswith("::error::") for line in lines))
+        self.assertFalse(any(line.startswith("::notice::") for line in lines))
+
+    def test_each_known_runner_failure_code_is_accepted(self):
+        for status in (1, 8):
+            with self.subTest(status=status):
+                self.assertEqual(cef.judge(["known"], status, ["known"])[0], 0)
+
+    def test_naming_a_runner_failure_code_replaces_the_known_ones(self):
+        code, lines = cef.judge(["known"], 8, ["known"], failure_codes=(7,))
+        self.assertEqual(code, 1)
+        self.assertTrue(any("exited with 8" in line and line.startswith("::error::") for line in lines))
+
+    def test_an_expected_failure_the_list_does_not_name_is_reported_absent(self):
         code, lines = cef.judge([], 0, ["xdxr_build_check"])
         self.assertEqual(code, 0)
-        self.assertEqual(lines, ["::notice::xdxr_build_check passed: drop it from the expected failures"])
+        self.assertEqual(
+            lines,
+            ["::notice::xdxr_build_check is not in the failure list: drop it from the expected failures"],
+        )
 
 
 class Main(unittest.TestCase):
@@ -113,6 +133,19 @@ class Main(unittest.TestCase):
             with contextlib.redirect_stderr(err):
                 self.assertEqual(cef.main([str(path), "x"]), 2)
         self.assertEqual(err.getvalue().count("\n"), 1)
+        self.assertIn("'x'", err.getvalue())
+
+    def test_the_failed_code_option_names_the_runner_status(self):
+        self.assertEqual(self.run_main("a\n", "7", "a", "--failed-code=7"), 0)
+        self.assertEqual(self.run_main("a\n", "8", "a", "--failed-code=7"), 1)
+
+    def test_a_non_integer_failed_code_is_one_error_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "failed.txt"
+            path.write_text("a\n", encoding="utf-8")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(cef.main([str(path), "1", "a", "--failed-code=x"]), 2)
         self.assertIn("'x'", err.getvalue())
 
 

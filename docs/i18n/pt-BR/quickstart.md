@@ -257,4 +257,4 @@ O [guia de testes em GPU](../../testing.md) explica como executar os testes sem 
 resultados, abra um pull request adicionando um arquivo em [`gpu-test-results/`](../../../gpu-test-results) no formato
 dos relatórios existentes.
 
-[coord]: https://github.com/ProjectLeonida/mandy/issues?q=is%3Aissue%20is%3Aopen%20in%3Atitle%20%22Coordinating%20who%20works%20on%20what%22
+[coord]: https://git.leonida.now/leonida/mandy/issues?state=open&q=Coordinating+who+works+on+what

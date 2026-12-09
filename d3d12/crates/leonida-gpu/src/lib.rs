@@ -28,6 +28,7 @@ mod aftermath;
 mod pix;
 #[cfg(windows)]
 mod antilag;
+mod amd_default;
 #[cfg(windows)]
 mod ambient;
 #[cfg(feature = "rr")]

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Starts Leonida's D3D12 runtime (d3d12/, a Windows program) on Linux under Wine, with the VKD3D-Proton that comes in
-# the package (scripts/fetch_vkd3d_proton.py puts it in vkd3d-proton/ beside this script), so nothing else needs to be
-# downloaded for Direct3D 12. Wine itself and a Vulkan driver (Mesa or NVIDIA's) are the system's.
+# the package (scripts/build_vkd3d_proton.py or scripts/fetch_vkd3d_proton.py puts it in vkd3d-proton/ beside this
+# script), so nothing else needs to be downloaded for Direct3D 12. Wine itself and a Vulkan driver (Mesa or NVIDIA's) are the system's.
 #
 #   ./play-linux.sh /path/to/your/game_scarlett_master.exe [--series-x]
 #
@@ -37,7 +37,10 @@ runtime=${LEONIDA_RUNTIME:-$here/leonida.exe}
 vkd3d=${LEONIDA_VKD3D:-$here/vkd3d-proton}
 [ -f "$runtime" ] || { echo "No $runtime (the Windows build of d3d12/)" >&2; exit 1; }
 for dll in d3d12.dll d3d12core.dll; do
-    [ -f "$vkd3d/$dll" ] || { echo "No $vkd3d/$dll: run scripts/fetch_vkd3d_proton.py when packaging" >&2; exit 1; }
+    [ -f "$vkd3d/$dll" ] || {
+        echo "No $vkd3d/$dll: run scripts/build_vkd3d_proton.py (NVIDIA needs it) or scripts/fetch_vkd3d_proton.py" >&2
+        exit 1
+    }
 done
 command -v wine >/dev/null 2>&1 || { echo "Wine is needed (your distribution's wine package, or Proton's)" >&2; exit 1; }
 
