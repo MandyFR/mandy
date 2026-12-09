@@ -13,6 +13,9 @@ its commit), plus the build below.
 
 ## This build
 
+- Updated on 2026-12-09 (later): the launcher's glass pass (`d0a18f30e9`): rounded cards and soft shadows drawn with
+  Pillow, a halo background, compact label/value rows, a footer that no longer clips, one caption instead of two, and
+  the Runtimes page in two columns. Without Pillow (or in `LEONIDA_LAUNCHER_FLAT=1`) it keeps the flat look.
 - Updated on 2026-12-09 (batch 3): five pull requests closed as in beta. Two add files: #2985 (a GPU test record,
   RTX 5050 on Windows 11) and #3665 (the group-packing times on the card in `findings.md`: k=2 or 4, not 8). The
   three others are already in beta by their content, so their merge only records the head: #3419 (the game gate's
