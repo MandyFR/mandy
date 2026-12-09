@@ -376,7 +376,7 @@ mod texback;
 #[cfg(windows)]
 pub use host::on_failure;
 #[cfg(windows)]
-pub use host::chosen_card_memory;
+pub use host::{chosen_card_has_hardware_rt, chosen_card_memory};
 #[cfg(windows)]
 pub use host::on_frame_thread;
 /// Reserves early write-watched arena space in [2^37, 2^40) and, when

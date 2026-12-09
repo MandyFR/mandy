@@ -33,6 +33,29 @@ fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()>
 /// title makes its window), as the closest size the loader can write (`resolution::for_screen`); `native`: the
 /// console's own. An older output switch set by hand (`LEONIDA_OUTPUT`, `LEONIDA_OUTPUT_1440`, `LEONIDA_OUTPUT_ASPECT`)
 /// keeps its own recipe over auto.
+/// Whether `LEONIDA_PREFER_HW_RT=1` turns `LEONIDA_HW_RT=1` on: asked (`prefer`), the title's own ray tracing asked
+/// for (`builder`: `LEONIDA_BVH_BUILDER=1`), `LEONIDA_HW_RT` not given either way (`hw_rt_set`), and the card running
+/// DXR 1.1 (`card`, asked only when the rest holds). Pure, for testing. (Idea after TrustNo1/Darner 75577da4
+/// `prefer_hardware_rt`, GPL-3.0: on an RTX 5080 at native 1440p with ray tracing, 16.3 and 12.1 fps with the
+/// shaders' own walk against 28.3 and 27.7 fps on the cores, Darner's numbers, not measured here.)
+fn prefers_hardware_rt(prefer: bool, builder: bool, hw_rt_set: bool, card: impl FnOnce() -> bool) -> bool {
+    prefer && builder && !hw_rt_set && card()
+}
+
+/// [`prefers_hardware_rt`] on this process's environment, set before the title starts. Off by default
+/// (`LEONIDA_PREFER_HW_RT` unset or any value but `1`): nothing is asked of the card and nothing set.
+#[cfg(windows)]
+fn prefer_hardware_rt_env() {
+    let prefer = std::env::var_os("LEONIDA_PREFER_HW_RT").is_some_and(|v| v == "1");
+    let builder = std::env::var_os("LEONIDA_BVH_BUILDER").is_some_and(|v| v == "1");
+    let hw_rt_set = std::env::var_os("LEONIDA_HW_RT").is_some();
+    if prefers_hardware_rt(prefer, builder, hw_rt_set, leonida_gpu::chosen_card_has_hardware_rt) {
+        // SAFETY: set before the title's threads start (as `resolution` sets its own).
+        unsafe { std::env::set_var("LEONIDA_HW_RT", "1") };
+        say!("LEONIDA_PREFER_HW_RT=1: the card runs DXR 1.1, ray tracing on its cores (LEONIDA_HW_RT=1)");
+    }
+}
+
 #[cfg(windows)]
 fn resolution(console: Console) {
     use leonida_loader::resolution::{AUTO_CAP_ENV, AUTO_ENV, Asked, ENV, Plan, ask, asked_size, for_screen_on, plan, whole_gb};
@@ -220,6 +243,9 @@ pub fn run(
     // Leonida: the output size (`LEONIDA_RESOLUTION`, or the older `LEONIDA_SERIES_S_OUTPUT` as its alias): it wins
     // over the older output switches in the loader.
     resolution(console);
+    // Leonida: `LEONIDA_PREFER_HW_RT=1` (off): the title's ray tracing on the card's ray-tracing cores where it has
+    // them, before anything reads `LEONIDA_HW_RT` (the HLE modules, the translator).
+    prefer_hardware_rt_env();
     // Leonida: the Series X output's shape (`LEONIDA_OUTPUT_ASPECT`, after Darner #143), decided the same way; the
     // display mode follows it once the loader has written it, and so does the interface's place in the picture.
     output_aspect(console);
@@ -1066,6 +1092,18 @@ mod absent_tests {
 #[cfg(all(test, windows))]
 mod tests {
     use std::sync::{Arc, Mutex};
+
+    /// `LEONIDA_PREFER_HW_RT=1` turns hardware ray tracing on only with the title's ray tracing asked
+    /// for, `LEONIDA_HW_RT` not given and a DXR 1.1 card; the card is not asked otherwise.
+    #[test]
+    fn hardware_rt_is_preferred_only_when_asked_and_the_card_has_it() {
+        use super::prefers_hardware_rt;
+        assert!(prefers_hardware_rt(true, true, false, || true));
+        assert!(!prefers_hardware_rt(true, true, false, || false), "no DXR 1.1: the shaders' walk stays");
+        for (prefer, builder, set) in [(false, true, false), (true, false, false), (true, true, true)] {
+            assert!(!prefers_hardware_rt(prefer, builder, set, || panic!("the card is not asked here")));
+        }
+    }
 
     #[test]
     fn loader_lock_is_reentrant_and_exclusive() {
