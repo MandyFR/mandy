@@ -182,7 +182,8 @@ fn parse_names(value: Option<&str>) -> (Vec<String>, Vec<String>) {
 /// - `LEONIDA_WAVE_WIDE_FOR=<hash>,<hash>`: the wave-wide form before the approximate ones for
 ///   these (as `LEONIDA_WAVE_WIDE=1`, for them alone, and not the paired form in its place).
 ///
-/// Both unset (the default): nothing changes. Only console wave64 compute programs that a host
+/// `LEONIDA_PAIRED_FOR` unset: the tiled shadow programs ([`SHADOW_PROGRAMS`]); `0` or empty,
+/// none. `LEONIDA_WAVE_WIDE_FOR` unset: none. Only console wave64 compute programs that a host
 /// of 32-lane waves does not take as they are have such forms; naming another changes nothing
 /// but its place in the cache. The named programs are translated again and kept apart
 /// ([`key_for`]); every other program keeps its translation, so trying a form on one program
@@ -202,6 +203,7 @@ fn forms_for(container: &[u8]) -> FormsFor {
             let value = std::env::var(switch).ok();
             let value = match (switch, value) {
                 ("LEONIDA_LDS_BOUNDS_EXEMPT", None) => FACE_PROGRAMS.join(","),
+                ("LEONIDA_PAIRED_FOR", None) => SHADOW_PROGRAMS.join(","),
                 (_, Some(v)) if v.trim() == "0" => String::new(),
                 (_, v) => v.unwrap_or_default(),
             };
@@ -222,6 +224,17 @@ fn forms_for(container: &[u8]) -> FormsFor {
     let is = |names: &[String]| names.iter().any(|h| hash.starts_with(h.as_str()));
     FormsFor { paired_first: is(paired), wide: is(wide), lds_unbounded: is(unbounded) }
 }
+
+/// The tiled shadow programs (`CS_ShadowRenderTiled*`, the first `MiscCB`) taken in the paired
+/// form by default (`LEONIDA_PAIRED_FOR` unset; `0` or empty: none). Measured on an RTX 4070,
+/// Series S, DLSS quality, 300 s (2026-12-09): 22.2 fps median and 20.1 for the slowest tenth
+/// against 20.8 and 17.9 without, shadows drawn the same. The list is the one an earlier port
+/// keeps for these programs (GPL-3.0).
+const SHADOW_PROGRAMS: [&str; 11] = [
+    "804b342cb4b9d1e9", "65de113e23fa4fdd", "466ec41d3f9d24c0", "56f3bf2d9388e5a7",
+    "31d703207b51549a", "240cb516c1af0bc3", "1d44a723bdebbf27", "b4b0427232707598",
+    "abd7a22106898c66", "ab5455fc6abb804f", "d7db57731ada919b",
+];
 
 /// The programs that use group-shared memory past the size their header gives: the face
 /// network's operations (matrix and dot products, reductions) and the two programs that rebuild
@@ -633,6 +646,14 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The default paired list is eleven shader names as the log gives them, none refused.
+    #[test]
+    fn the_shadow_programs_are_valid_names() {
+        let (named, refused) = parse_names(Some(&SHADOW_PROGRAMS.join(",")));
+        assert_eq!(named.len(), 11);
+        assert!(refused.is_empty(), "{refused:?}");
+    }
 
     #[test]
     fn a_program_with_ray_queries_comes_back_with_them_and_one_without_as_before() {
