@@ -45,6 +45,9 @@ rr = ["dlss"]
 # Modules ported from an earlier port (GPL-3.0), off by default: the autonomous ones land here, then the
 # rest as they are wired.
 vodka = []
+# The layer's own panel over the picture (`overlay`, `overlay/perf`): the tracking panel a build turns on with
+# `LEONIDA_HUD=1`. Off by default (nothing is drawn, no worker thread).
+hud = []
 # mimalloc as the process allocator (off by default: the system allocator).
 mimalloc = ["dep:mimalloc"]
 # NVIDIA Aftermath crash dumps (`LEONIDA_AFTERMATH=<folder>`) and PIX's

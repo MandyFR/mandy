@@ -14,6 +14,13 @@
 //! shown, the present reads one flag and nothing else is done; nothing runs
 //! on the recording threads. The performance panel is rasterized and
 //! uploaded by its own worker, so a present only records the copy.
+//!
+//! Built with the `hud` feature only (off by default: without it none of
+//! this is compiled and `pending::overlay` answers for the settings menu).
+//! `LEONIDA_HUD=1` shows the performance panel, which is the tracking panel
+//! this build is for, from the start; F7 shows and hides it while the title
+//! runs. The top banner follows the pipelines being made, and shows only
+//! while some are.
 
 mod font;
 pub mod perf;
@@ -171,6 +178,71 @@ pub(crate) fn hide_top() {
 /// Whether a panel is to be drawn.
 pub(crate) fn shown() -> bool {
     SHOWN.load(Ordering::Acquire)
+}
+
+/// Whether the tracking panel is on at the start: `LEONIDA_HUD=1`, or the earlier port's name for the same panel,
+/// `LEONIDA_PERF_OVERLAY=1`. Unset or `0` is off.
+pub(crate) fn wanted() -> bool {
+    crate::switch::on("LEONIDA_HUD") || crate::switch::on("LEONIDA_PERF_OVERLAY")
+}
+
+/// F7 was pressed since the last call, with one of our windows in front. (Not F9: with `LEONIDA_CAPTURE` set that
+/// key captures the next frame.)
+pub(crate) fn key_pressed() -> bool {
+    const VK_F7: i32 = 0x76;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    static DOWN: AtomicBool = AtomicBool::new(false);
+    // SAFETY: a plain query.
+    let down = unsafe { GetAsyncKeyState(VK_F7) } < 0;
+    if DOWN.swap(down, Ordering::Relaxed) || !down {
+        return false;
+    }
+    let mut process = 0;
+    // SAFETY: plain queries; room for the answer.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+    process == std::process::id()
+}
+
+/// The pipelines' progress in the middle of the top: the book's precompilation (`made` of `of`) while the title is
+/// held at its menu, else the driver's real compiles of the last two seconds and the pipelines still queued. A panel
+/// of its own, remade only when its figures change; nothing to say shows none.
+fn progress() {
+    /// The figures the banner last showed: precompiled and of, or `u64::MAX`, then compiling and queued.
+    static LAST: Mutex<Option<[u64; 4]>> = Mutex::new(None);
+    // Nothing while the tracking panel is hidden: the switch off reads one flag and shows no banner either.
+    let figures = if perf::showing() {
+        let (done, of) = crate::pipeline::precompile_progress().unzip();
+        [done.unwrap_or(u64::MAX), of.unwrap_or(0), crate::pipeline::compiling(), crate::pipeline::making()]
+    } else {
+        [u64::MAX, 0, 0, 0]
+    };
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if *last == Some(figures) {
+        return;
+    }
+    *last = Some(figures);
+    let quiet = figures[0] == u64::MAX && figures[2] == 0 && figures[3] == 0;
+    if quiet {
+        hide_top();
+        return;
+    }
+    let [done, of, compiling, queued] = figures;
+    let mut rows = vec![Row {
+        band: Band::Plain,
+        spans: vec![
+            Span { column: 0, text: "pipelines".to_owned(), tone: Tone::Heading },
+            Span { column: 11, text: if done == u64::MAX { format!("{compiling} compiling, {queued} queued") } else { format!("{done} / {of}") }, tone: Tone::Value },
+        ],
+    }];
+    if done != u64::MAX && of > 0 {
+        let share = |n: u64| (u128::from(n) * u128::from(u16::MAX) / u128::from(of)) as u16;
+        rows.push(Row {
+            band: Band::Meter { parts: vec![(share(done), accent_rgb())], mark: None, thick: 4 },
+            spans: Vec::new(),
+        });
+    }
+    show_at_top(Panel { columns: 34, rows });
 }
 
 /// A cell of the grid before scaling: the smoothed glyph (10 x 18) and a
@@ -738,6 +810,30 @@ fn picture(place: Place, drawn: u64, look_of: impl FnOnce(&Panel) -> Option<Look
 pub(crate) use copy::record;
 use copy::{CornerOutput, Prepared, prepare_corner};
 
+/// One present, with the overlay built in: F7 shows and hides the tracking panel, the panel's figures are taken for
+/// this frame, the top banner follows the pipelines, and the panels shown are copied into `back` (in the copy
+/// destination state, `size` of `format`), the list keeping their buffers until it has run.
+pub(crate) fn frame(
+    host: &crate::host::Host,
+    list: &crate::host::HostList,
+    back: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    size: (u32, u32),
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+) {
+    if key_pressed() {
+        perf::toggle();
+    }
+    perf::frame();
+    progress();
+    if shown()
+        && let Some(buffers) = record(host, &list.list, back, format, size.0, size.1)
+    {
+        for buffer in buffers {
+            list.keep(&buffer);
+        }
+    }
+}
+
 /// The copy of the drawn panel into the back buffer (D3D12).
 mod copy {
     use std::sync::Mutex;
@@ -809,7 +905,7 @@ mod copy {
     ) -> Option<Prepared> {
         let pitch = (u64::from(picture.width) * texel.bytes() as u64)
             .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
+        let (buffer, data) = host.upload_buffer_in(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
         let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
             Offset: 0,
             Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -927,6 +1023,32 @@ mod copy {
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
         Some(buffer.clone())
+    }
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::wanted;
+
+    /// `LEONIDA_HUD=1` or the earlier name, and `0` off: the names no other test reads.
+    #[test]
+    fn the_tracking_panel_reads_both_names_and_zero_is_off() {
+        // SAFETY: this test owns these two names; no other test reads them.
+        unsafe {
+            std::env::remove_var("LEONIDA_HUD");
+            std::env::remove_var("LEONIDA_PERF_OVERLAY");
+        }
+        assert!(!wanted(), "unset is off");
+        unsafe { std::env::set_var("LEONIDA_HUD", "1") };
+        assert!(wanted());
+        unsafe { std::env::set_var("LEONIDA_HUD", "0") };
+        assert!(!wanted(), "0 is off");
+        unsafe { std::env::set_var("LEONIDA_PERF_OVERLAY", "1") };
+        assert!(wanted(), "the earlier name shows the same panel");
+        unsafe {
+            std::env::remove_var("LEONIDA_HUD");
+            std::env::remove_var("LEONIDA_PERF_OVERLAY");
+        }
     }
 }
 

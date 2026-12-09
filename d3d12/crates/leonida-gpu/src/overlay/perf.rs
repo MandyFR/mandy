@@ -7,10 +7,12 @@
 //! for its longest frame, how busy the card is and what a frame copies, the
 //! process's and the card's memory (the card's as use / the limit of the
 //! kept textures / budget), what of the card's memory each of the layer's
-//! pools holds (`crate::hostmem`), and the host pipelines made and being
-//! made. Toggled with F9 (`leonida_hle`'s
-//! gameinput), shown from the start with `LEONIDA_PERF_OVERLAY=1`. The
-//! settings menu, in the middle, shows beside it.
+//! pools holds (`crate::hostmem`), the host pipelines made and being made,
+//! the upscaler that made the last picture and the build (`crate::host`).
+//! Toggled with F7 (the present reads the key and nothing else is done while
+//! it is hidden), shown from the start with `LEONIDA_HUD=1` (the earlier
+//! name, `LEONIDA_PERF_OVERLAY=1`, does the same). The settings menu, in the
+//! middle, shows beside it.
 //!
 //! Hidden, a present reads one atomic here. Shown, each of the title's
 //! frames at the host's present notes its time ([`frame`]), and four times a
@@ -30,9 +32,14 @@ fn toggles() -> u32 {
     if t != UNREAD {
         return t;
     }
-    let on = std::env::var("LEONIDA_PERF_OVERLAY").is_ok_and(|v| !matches!(v.trim(), "" | "0"));
+    let on = super::wanted();
     let _ = TOGGLES.compare_exchange(UNREAD, u32::from(on), Ordering::AcqRel, Ordering::Acquire);
     TOGGLES.load(Ordering::Acquire)
+}
+
+/// Whether the panel shows now.
+pub(crate) fn showing() -> bool {
+    toggles() % 2 == 1
 }
 
 /// Shows the panel if it is hidden, hides it if it shows.
@@ -60,18 +67,6 @@ pub(crate) fn presented() {
 /// frame generation adds to it.
 pub(crate) fn presented_more(n: u64) {
     PRESENTS.fetch_add(n, Ordering::Relaxed);
-}
-
-/// The frame line's figures of its last second, as f32 bits (NaN before
-/// the first): the card's busy share in percent, and the megabytes of title
-/// memory a frame copied.
-static BUSY: AtomicU32 = AtomicU32::new(u32::MAX);
-static COPIED: AtomicU32 = AtomicU32::new(u32::MAX);
-
-/// The frame line's figures of the second just counted (`host`'s meter).
-pub(crate) fn second(busy_percent: f64, copied_mb: f64) {
-    BUSY.store((busy_percent as f32).to_bits(), Ordering::Relaxed);
-    COPIED.store((copied_mb as f32).to_bits(), Ordering::Relaxed);
 }
 
 pub(crate) use sampler::frame;
@@ -121,7 +116,7 @@ mod sampler {
 
     use super::super::{Band, CornerOutput, Panel, Place as OverlayPlace, Prepared, Row, Span, Tone, mark_shown, prepare_corner};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, Ordering, PRESENTS, TOGGLES, toggles};
+    use super::{Ordering, PRESENTS, TOGGLES, toggles};
 
     /// The panel's width in characters. The graph has a bar for each three
     /// pixels of it before scaling ([`GRAPH`] frames).
@@ -463,9 +458,9 @@ mod sampler {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
             // was given while frame generation runs.
-            let each = crate::dlssfg::generated_each();
+            let each = crate::fg::shown_per_frame();
             let shown = match (self.presents.front(), self.presents.back()) {
-                (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
+                (Some(&(t0, c0)), Some(&(t1, c1))) if each > 1 && t1 > t0 => {
                     Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
                 }
                 _ => None,
@@ -527,11 +522,6 @@ mod sampler {
                     rows.push(line(label, "-", Tone::Dim));
                 }
             }
-            // The card's last second, from the frame line.
-            let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
-            if !busy.is_nan() {
-                rows.push(line("GPU", format!("{busy:.0}%  {copied:.0} MB/frame"), Tone::Value));
-            }
             // Memory: the process's private memory in the PC's physical
             // memory (`crate::host::private_resident`); the card's own memory in
             // use, the target the layer aims to stay under
@@ -548,13 +538,23 @@ mod sampler {
                     rows.push(line("shared", format!("{:.1} / {:.1} GB", gb(g[1][1]), gb(g[1][0])), over(g[1])));
                 }
             }
-            // Host pipelines made and loaded so far; and, while any is being
-            // made, those being made now and those queued behind them (the
-            // queue's count holds both).
-            let [made, loaded, making, waiting] = crate::pipeline::host_counts();
-            rows.push(line("pipelines", format!("{}", made + loaded), Tone::Value));
-            if waiting > 0 {
-                rows.push(line("compiling", format!("{making} now, {} queued", waiting.saturating_sub(making)), Tone::Fixed));
+            // What made the last picture (`crate::host::upscaler_line`), and the build.
+            let upscaler = crate::host::upscaler_line();
+            if !upscaler.is_empty() {
+                rows.push(line("upscaler", upscaler, Tone::Value));
+            }
+            rows.push(line("build", crate::host::build(), Tone::Dim));
+            // Host pipelines made or loaded so far; then the making: the book's precompilation's count of what is
+            // made of how many it holds, or the driver's real compiles of the last two seconds and the queue behind
+            // them (which also holds the pipelines that load at once, hence both figures).
+            let made = crate::pipeline::made();
+            let compiling = crate::pipeline::compiling();
+            let queued = crate::pipeline::making();
+            rows.push(line("pipelines", format!("{made}"), Tone::Value));
+            if let Some((done, of)) = crate::pipeline::precompile_progress() {
+                rows.push(line("precompiling", format!("{done} / {of}"), Tone::Fixed));
+            } else if compiling > 0 || queued > 0 {
+                rows.push(line("compiling", format!("{compiling} now, {queued} queued"), Tone::Fixed));
             }
             Panel { columns: COLUMNS, rows }
         }

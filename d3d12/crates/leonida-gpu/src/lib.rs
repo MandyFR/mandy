@@ -77,11 +77,16 @@ mod pending;
 pub use pending::dlss;
 #[cfg(all(windows, feature = "vodka", not(feature = "rr")))]
 pub use pending::rr;
+#[cfg(all(windows, feature = "vodka", not(feature = "hud")))]
+pub use pending::overlay;
 #[cfg(all(windows, feature = "vodka"))]
 pub use pending::{
-    ask_display_mode, display_mode_status, dlssfg, on_every_report, on_report, overlay, reflex,
-    sharpen,
+    ask_display_mode, display_mode_status, dlssfg, on_every_report, on_report, reflex, sharpen,
 };
+/// The layer's panels over the picture: the performance panel and the tracking panel a build shows with
+/// `LEONIDA_HUD=1` (feature `hud`).
+#[cfg(all(windows, feature = "hud"))]
+pub mod overlay;
 #[cfg(feature = "rr")]
 mod rr;
 #[cfg(feature = "rr")]
