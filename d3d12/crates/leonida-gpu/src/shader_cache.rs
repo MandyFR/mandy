@@ -201,12 +201,7 @@ fn forms_for(container: &[u8]) -> FormsFor {
     let [paired, wide, unbounded] = NAMED.get_or_init(|| {
         ["LEONIDA_PAIRED_FOR", "LEONIDA_WAVE_WIDE_FOR", "LEONIDA_LDS_BOUNDS_EXEMPT"].map(|switch| {
             let value = std::env::var(switch).ok();
-            let value = match (switch, value) {
-                ("LEONIDA_LDS_BOUNDS_EXEMPT", None) => FACE_PROGRAMS.join(","),
-                ("LEONIDA_PAIRED_FOR", None) => SHADOW_PROGRAMS.join(","),
-                (_, Some(v)) if v.trim() == "0" => String::new(),
-                (_, v) => v.unwrap_or_default(),
-            };
+            let value = named_value(switch, value);
             let (named, refused) = parse_names(Some(&value));
             if !refused.is_empty() {
                 tracing::warn!(switch, ?refused, "not shader hashes (8 to 64 hex digits each): left out");
@@ -225,11 +220,24 @@ fn forms_for(container: &[u8]) -> FormsFor {
     FormsFor { paired_first: is(paired), wide: is(wide), lds_unbounded: is(unbounded) }
 }
 
+/// The list a switch of [`forms_for`] stands for: unset, its default (the face programs for
+/// `LEONIDA_LDS_BOUNDS_EXEMPT`, the shadow programs for `LEONIDA_PAIRED_FOR`, none for the
+/// others); `0` or empty, none; else the value as given. Pure, for testing.
+fn named_value(switch: &str, value: Option<String>) -> String {
+    match (switch, value) {
+        ("LEONIDA_LDS_BOUNDS_EXEMPT", None) => FACE_PROGRAMS.join(","),
+        ("LEONIDA_PAIRED_FOR", None) => SHADOW_PROGRAMS.join(","),
+        (_, Some(v)) if v.trim() == "0" => String::new(),
+        (_, v) => v.unwrap_or_default(),
+    }
+}
+
 /// The tiled shadow programs (`CS_ShadowRenderTiled*`, the first `MiscCB`) taken in the paired
-/// form by default (`LEONIDA_PAIRED_FOR` unset; `0` or empty: none). Measured on an RTX 4070,
-/// Series S, DLSS quality, 300 s (2026-12-09): 22.2 fps median and 20.1 for the slowest tenth
-/// against 20.8 and 17.9 without, shadows drawn the same. The list is the one an earlier port
-/// keeps for these programs (GPL-3.0).
+/// form by default (`LEONIDA_PAIRED_FOR` unset; `0` or empty: none). Measured 2026-12-09:
+/// RTX 4070, Series S, DLSS quality, 300 s: 22.2 fps median and 20.1 for the slowest tenth against
+/// 20.8 and 17.9 without, shadows drawn the same; RTX 5090, Series X, ray tracing medium: the large
+/// black shadow squares around the cars are gone, fps the same. The list is the one an earlier
+/// port keeps for these programs (GPL-3.0).
 const SHADOW_PROGRAMS: [&str; 11] = [
     "804b342cb4b9d1e9", "65de113e23fa4fdd", "466ec41d3f9d24c0", "56f3bf2d9388e5a7",
     "31d703207b51549a", "240cb516c1af0bc3", "1d44a723bdebbf27", "b4b0427232707598",
@@ -653,6 +661,19 @@ mod tests {
         let (named, refused) = parse_names(Some(&SHADOW_PROGRAMS.join(",")));
         assert_eq!(named.len(), 11);
         assert!(refused.is_empty(), "{refused:?}");
+    }
+
+    /// Unset, the paired list is the shadow programs; `0` or empty, none; a list replaces them.
+    /// The wave-wide list has no default.
+    #[test]
+    fn the_paired_list_defaults_to_the_shadow_programs() {
+        assert_eq!(named_value("LEONIDA_PAIRED_FOR", None), SHADOW_PROGRAMS.join(","));
+        assert_eq!(named_value("LEONIDA_PAIRED_FOR", Some("0".into())), "");
+        assert_eq!(named_value("LEONIDA_PAIRED_FOR", Some(" 0 ".into())), "");
+        assert_eq!(named_value("LEONIDA_PAIRED_FOR", Some(String::new())), "");
+        assert_eq!(named_value("LEONIDA_PAIRED_FOR", Some("abcdef0123".into())), "abcdef0123");
+        assert_eq!(named_value("LEONIDA_WAVE_WIDE_FOR", None), "");
+        assert_eq!(named_value("LEONIDA_LDS_BOUNDS_EXEMPT", None), FACE_PROGRAMS.join(","));
     }
 
     #[test]
