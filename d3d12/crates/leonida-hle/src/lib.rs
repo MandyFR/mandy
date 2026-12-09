@@ -19,6 +19,25 @@ pub use leonida_gpu::frame_phase;
 pub mod modules;
 mod registry;
 pub mod runtime;
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet: nothing calls it until the port's later steps
+mod firstperson;
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet
+mod mouselook;
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet
+mod native_actions;
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet
+mod rainrange;
+/// The layer's settings for the title: the settings file beside the saves, the values the title's own apply takes,
+/// and the menu over the game (F10). Read at [`runtime::set_title`].
+#[cfg(feature = "vodka")]
+pub mod settings;
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet
+mod vehicle;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
@@ -28,6 +47,10 @@ pub use leonida_gpu::replay;
 
 #[cfg(windows)]
 pub use leonida_gpu::pipeline::known as known_pipelines;
+#[cfg(windows)]
+pub use leonida_gpu::pipeline::tags as pipeline_tags;
+#[cfg(windows)]
+pub use leonida_gpu::reserve_upload_space;
 
 use leonida_loader::{ImportResolver, Provenance, Resolution};
 use leonida_pe::ImportSymbol;

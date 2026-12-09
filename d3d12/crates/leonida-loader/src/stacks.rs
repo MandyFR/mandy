@@ -172,7 +172,11 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
             std::ptr::null_mut(),
         )
     };
-    if status != 0 || info.teb.is_null() {
+    // A thread id recycled since it was listed may name another process's thread: its TEB is not in our
+    // address space, and reading it would fault.
+    // SAFETY: no preconditions.
+    let ours = info.client_id[0] == unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessId() } as usize;
+    if status != 0 || info.teb.is_null() || !ours {
         // SAFETY: suspended above.
         unsafe { ResumeThread(thread) };
         return (frames, (0, 0, 0));

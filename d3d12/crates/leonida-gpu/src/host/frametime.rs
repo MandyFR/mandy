@@ -83,8 +83,7 @@ pub(super) struct Stalls {
     pub(super) commit_left_gb: f64,
 }
 
-/// The last line's numbers, for the panel.
-#[cfg(feature = "diagnostics")]
+/// The last line's numbers, for the panel (in every build, as the panel is).
 pub(super) static LAST: std::sync::Mutex<Option<Stalls>> = std::sync::Mutex::new(None);
 
 /// The frame-rate meter's part: frame times, and the totals the next line
@@ -112,8 +111,12 @@ impl Meter {
 
     /// A frame was presented at `now`.
     pub(super) fn presented(&mut self, now: Instant) {
+        // The profiler's frame (`leonida-tracy`, nothing without its feature).
+        leonida_tracy::frame_mark();
         if let Some(last) = self.last.replace(now) {
             self.times.push((now - last).as_secs_f32() * 1000.0);
+            // A long frame names the compiles in the game it overlapped (`LEONIDA_PIPELINE_TAGS`).
+            crate::pipeline::tags::note_presented(last, now);
         }
     }
 
@@ -150,7 +153,6 @@ impl Meter {
             stalls.resident_ms,
             stalls.commit_left_gb
         );
-        #[cfg(feature = "diagnostics")]
         if let Ok(mut last) = LAST.lock() {
             *last = Some(stalls);
         }
@@ -172,17 +174,19 @@ fn short(ms: f32) -> String {
 /// threads, over the panel's half second; the rest over the five-second
 /// line), each at most 40 characters of the panel's font.
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-pub(super) fn panel_lines(s: &Stalls, pipeline_wait_ms: f64) -> [String; 5] {
+/// `pipeline_wait_ms`: the diagnostics' measure of the waits for pipelines; `None` in a release build, whose line
+/// then shows the resident waits alone.
+pub(super) fn panel_lines(s: &Stalls, pipeline_wait_ms: Option<f64>) -> [String; 5] {
     let t = &s.times;
     let (p50, p95, p99, max) = (short(t.p50), short(t.p95), short(t.p99), short(t.longest));
     [
         format!("P50 {p50}  P95 {p95}  P99 {p99}  MAX {max}"),
         format!("OVER 100 MS {}  OVER 1 S {}", t.over_100, t.over_1s),
         format!("PIPES PENDING {}  MADE/S {:.1}", s.queued, s.made_per_s),
-        format!(
-            "WAITS PIPES {pipeline_wait_ms:.1}  RESIDENT {:.1} MS",
-            s.resident_ms
-        ),
+        match pipeline_wait_ms {
+            Some(ms) => format!("WAITS PIPES {ms:.1}  RESIDENT {:.1} MS", s.resident_ms),
+            None => format!("RESIDENT {:.1} MS", s.resident_ms),
+        },
         format!("COMMIT LEFT {:.1} GB", s.commit_left_gb),
     ]
 }
@@ -265,7 +269,7 @@ mod tests {
                 resident_ms: 999.9,
                 commit_left_gb: 99.9,
             };
-            for line in panel_lines(&s, 9999.9) {
+            for line in panel_lines(&s, Some(9999.9)) {
                 assert!(
                     line.len() <= 40,
                     "{line:?} is longer than the panel's 40 columns"

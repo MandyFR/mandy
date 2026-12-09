@@ -165,6 +165,17 @@ class IndirectCensusTest(unittest.TestCase):
         self.assertEqual(rows[1]["issue"], "inconsistent census totals or cadence")
         self.assertNotIn("host_frames", rows[1])
 
+    def test_card_side_passes_are_read_apart_and_lines_without_them_still_are(self):
+        line = ("indirect-clamp: frames=300 passes=12 per_frame=0 batched=8 single=4 with_count=2 "
+                "by_reason{count=2, records=0, in_place=0, card_side=1, off=1, no_batch=0, no_room=0} "
+                "by_kind{draw=8, indexed=0, dispatch=4, mesh=0}")
+        self.assertEqual(indirect_census.census_counts(line)["by_reason"]["card_side"], 1)
+        # A runtime from before card-side copies were counted apart (their passes are in in_place).
+        older = line.replace("card_side=1, off=1", "off=2")
+        self.assertNotIn("card_side", indirect_census.census_counts(older)["by_reason"])
+        with self.assertRaises(ValueError):
+            indirect_census.census_counts(line.replace("card_side=1, off=1", "card_side=1, off=2"))
+
     def test_impossible_counted_subtotals_are_rejected(self):
         too_few = census_row(300, counted=1)
         not_counted = census_row(600, counted=4).replace("off=2, no_batch=0", "off=0, no_batch=2")

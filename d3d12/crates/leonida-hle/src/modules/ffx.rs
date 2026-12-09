@@ -6,7 +6,9 @@
 //! upscaler's passes are compute pipelines in a container we do not
 //! translate: its output stayed black. `ffxDispatch` alone is taken here:
 //! an upscale dispatch becomes a plain stretch of the colour input
-//! (`leonida_gpu::list::upscale_stretch`); anything else, and an upscale we
+//! (`leonida_gpu::list::upscale_stretch`), DLSS (`LEONIDA_UPSCALE=dlss`) or, on
+//! AMD cards, AMD's PC FSR 4 (`LEONIDA_UPSCALE=fsr4`, `leonida_gpu`'s
+//! `fsr4.rs`, after Darner commit 5345be7); anything else, and an upscale we
 //! could not stretch, goes to the title's DLL.
 //!
 //! The structures are the public FidelityFX API's (`ffx_api.h`,
@@ -161,6 +163,9 @@ extern "system" fn dispatch(context: *mut *mut c_void, desc: *const Header) -> u
             }
             #[cfg(windows)]
             {
+                // Leonida: the choice taken at the start or, with `LEONIDA_LIVE_UPSCALER=1`, at the title's last frame
+                // reset (`leonida_loader::upscaler_reset`).
+                let upscale = leonida_loader::upscaler_reset::upscale();
                 let up = leonida_gpu::list::Upscale {
                     colour: d.colour.resource as u64,
                     depth: d.depth.resource as u64,
@@ -175,8 +180,11 @@ extern "system" fn dispatch(context: *mut *mut c_void, desc: *const Header) -> u
                     near: d.camera_near,
                     far: d.camera_far,
                     frame_ms: d.frame_time_delta,
-                    dlss: std::env::var_os("LEONIDA_UPSCALE").is_some_and(|v| v == "dlss"),
+                    dlss: upscale.as_deref() == Some("dlss"),
                     mv_jittered: context_mv_jittered(),
+                    // AMD's PC FSR 4 (`leonida_gpu`'s `fsr4.rs`, AMD cards only), else the stretch.
+                    fsr4: upscale.as_deref() == Some("fsr4"),
+                    fov: d.camera_fov,
                 };
                 if leonida_gpu::list::upscale(d.list, &up) {
                     return 0;
@@ -241,11 +249,15 @@ fn context_mv_jittered() -> bool {
     CONTEXT_MV_JITTERED.load(Ordering::Relaxed) == 2
 }
 
+/// Notes the flags of the title's upscale context: its jitter flag for DLSS and frame generation
+/// ([`context_mv_jittered`]), and all of them for the PC FSR 4 context (`leonida_gpu`'s `fsr4.rs`, whose
+/// creation keeps the title's input flags, the jitter one among them), so both follow the same flags.
 fn note_context_flags(flags: u32) {
     CONTEXT_MV_JITTERED.store(
         if flags & FLAG_MV_JITTER_CANCELLATION != 0 { 2 } else { 1 },
         Ordering::Relaxed,
     );
+    leonida_gpu::list::note_upscale_create_flags(flags);
 }
 
 /// The fixed sizes (render, upscale) the console's upscaler makes a context for: it
@@ -359,6 +371,8 @@ fn create_real(
         // SAFETY: an upscale context's description, by its type; the title's own memory,
         // which nothing else reads during its call.
         let d = unsafe { std::ptr::read_unaligned(desc.cast::<CreateUpscale>()) };
+        // What the title says of its inputs (HDR, inverted depth, jittered motion vectors, ...): DLSS and frame
+        // generation follow its jitter flag, the PC FSR 4 context takes them all (`note_context_flags`).
         note_context_flags(d.flags);
         let asked = (d.max_render, d.max_upscale);
         if let Some(stand_in) = sizes_to_stand_in(asked.0, asked.1) {

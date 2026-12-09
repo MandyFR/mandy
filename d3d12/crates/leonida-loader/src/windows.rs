@@ -55,10 +55,19 @@ pub struct BindReport {
 ///
 /// `dir` receives derived game data, so it must be outside the repository.
 pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
+    map_image(prepared, dir, false)
+}
+
+/// Maps the Series X executable with its 1080p or 1440p UI profile when requested.
+pub fn load_series_x(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
+    map_image(prepared, dir, true)
+}
+
+fn map_image(prepared: &PreparedImage, dir: &Path, series_x: bool) -> Result<LoadedImage> {
     leonida_core::ensure_outside_repo(dir)?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join(prepared.file_name());
-    write_if_changed(&path, &prepared.bytes)?;
+    write_if_changed(&path, &prepared.bytes, &prepared.prepared_hash)?;
 
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: `wide` is a NUL-terminated path. The image has no entry point
@@ -86,6 +95,11 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     if !loaded.info.is_dll() {
         // SAFETY: just mapped, and no title code has run.
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
+        // Leonida: what must change the title's code before any hook of ours copies or compares it
+        // (`before_hooks`: the recording threads' arrays, which move the operands that address them).
+        if let Some(early) = BEFORE_HOOKS.get() {
+            early(loaded.base(), &prepared.original_hash.to_hex());
+        }
     }
     // LOCAL (leonida-perf, via our wt5): title patches, each checked against the 1.0.2.1 hash and its bytes. The
     // watchdog's is on unless LEONIDA_NO_WATCHDOG=0 (see `hooks::watchdog_disarmed`).
@@ -95,7 +109,7 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         tracing::info!(applied, "title watchdog hooks ({})", crate::hooks::NO_WATCHDOG_ENV);
     }
     // SAFETY: just mapped, and no title code has run.
-    let levers = unsafe { crate::hooks::resolution_levers(loaded.base(), &prepared.original_hash) };
+    let levers = unsafe { crate::hooks::resolution_levers(loaded.base(), &prepared.original_hash, series_x) };
     if levers > 0 {
         tracing::warn!(
             applied = levers,
@@ -118,6 +132,138 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     if stepped > 0 {
         tracing::info!(places = stepped, "game step ({})", crate::hooks::MAX_STEP_ENV);
     }
+    // Leonida: the texture detail (`LEONIDA_TEXTURE_DETAIL=1|2`): a detour of the title's band
+    // choice for streamed textures. Nothing is placed at 0.
+    // SAFETY: just mapped, and no title code has run.
+    let detail = unsafe { crate::texture_detail::place(loaded.base(), &prepared.original_hash) };
+    if detail {
+        tracing::info!(levels = crate::texture_detail::current(), "texture detail ({})", crate::texture_detail::TEXTURE_DETAIL_ENV);
+    }
+    // Leonida: the write-combined heap committed as the title allocates from it (`LEONIDA_WC_ON_DEMAND=1`):
+    // two detours of the title's allocator class, placed only for the 1.0.2.1 hash and the entries' bytes.
+    // SAFETY: just mapped, and no title code has run.
+    if unsafe { crate::wcdemand::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("write-combined heap on demand ({})", crate::wcdemand::WC_ON_DEMAND_ENV);
+    }
+    // Leonida: the texture block's replacements (`LEONIDA_EVENT_MEMORY`): the pieces' functions, the streaming pager's five
+    // entries and the mips' functions, placed together or not at all, only for the 1.0.2.1 hash and all entries' bytes.
+    // SAFETY: just mapped, and no title code has run.
+    if !loaded.info.is_dll() && unsafe { crate::event_textures::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("pieces, streaming pager and mips replaced ({})", crate::heap_events::EVENT_MEMORY_ENV);
+    }
+    // Leonida: the title's streaming pager heard (`LEONIDA_STREAMED_FINALS=1`): three detours that run
+    // the title's functions as they were, placed only for the 1.0.2.1 hash and the functions' first bytes.
+    // SAFETY: just mapped, and no title code has run.
+    if !loaded.info.is_dll() && unsafe { crate::streamed::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("streamed chunks heard as final ranges ({})", crate::streamed::STREAMED_FINALS_ENV);
+    }
+    // Leonida: the engine's root shader resource view setters heard (`LEONIDA_ROOT_SIZES=1`): two detours that run the
+    // title's functions as they were, placed only for the 1.0.2.1 hash and both entries' bytes.
+    // SAFETY: just mapped, and no title code has run.
+    if !loaded.info.is_dll() && unsafe { crate::rootsize::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("root view sizes heard from the engine's setters ({})", crate::rootsize::ROOT_SIZES_ENV);
+    }
+    // Leonida: the title's buffer object events heard (`LEONIDA_BUFOBJ_FINALS=1`): four detours that run the title's
+    // functions as they were, placed only for the 1.0.2.1 hash and all four entries' bytes.
+    // SAFETY: just mapped, and no title code has run.
+    if !loaded.info.is_dll() && unsafe { crate::bufobj::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("buffer object locks heard: final between unlocks ({})", crate::bufobj::BUFOBJ_FINALS_ENV);
+    }
+    // Leonida: the graphics heap's write-back announcements heard and counted (`LEONIDA_HEAP_EVENTS=1`): a detour of
+    // `xmem_cache_writeback_range` that runs it as it was, placed only for the 1.0.2.1 hash and the entry's bytes.
+    // SAFETY: just mapped, and no title code has run.
+    let write_back_heard = !loaded.info.is_dll() && unsafe { crate::heapevents::place(loaded.base(), &prepared.original_hash) };
+    if write_back_heard {
+        tracing::info!("heap write-backs heard ({} or {})", crate::heapevents::HEAP_EVENTS_ENV, crate::heapfeed::HEAP_FEED_ENV);
+    }
+    // Leonida: the fed graphics heap's other announcements heard (`LEONIDA_HEAP_FEED=1`): detours that run the title's
+    // functions as they were, placed only for the 1.0.2.1 hash and every entry's bytes.
+    // SAFETY: just mapped, and no title code has run.
+    if !loaded.info.is_dll() && unsafe { crate::heapfeed::place(loaded.base(), &prepared.original_hash, write_back_heard) } {
+        tracing::info!("the graphics heap's announcements heard, all {} hooks in ({})", crate::heapfeed::HOOKS_HEARD, crate::heapfeed::HEAP_FEED_ENV);
+    }
+    // Leonida: the alias pool enlarged (`LEONIDA_ALIAS_POOL=1`): the page count of its allocation and
+    // its table of page numbers, placed only for the 1.0.2.1 hash and the bytes they replace.
+    // SAFETY: just mapped, and no title code has run.
+    if unsafe { crate::alias_pool::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("alias pool enlarged ({})", crate::alias_pool::ALIAS_POOL_ENV);
+    }
+    // Leonida: faults of the title's own code (`title_fixes.rs`): the audio mix's lock given back when it has no
+    // output stream (on unless `LEONIDA_AUDIO_MIX_UNLOCK=0`), the rain height range read with its view
+    // (`LEONIDA_RAIN_RANGE=1`); placed only for the 1.0.2.1 hash and the bytes they replace.
+    if !loaded.info.is_dll() {
+        // SAFETY: just mapped, and no title code has run.
+        let fixed = unsafe { crate::title_fixes::place(loaded.base(), &prepared.original_hash) };
+        if fixed > 0 {
+            tracing::info!(
+                fixed,
+                "title fixes ({}, {})",
+                crate::title_fixes::AUDIO_MIX_UNLOCK_ENV,
+                crate::title_fixes::RAIN_RANGE_ENV
+            );
+        }
+    }
+    // Leonida: the menu's upscaler taken at the title's frame reset (`LEONIDA_LIVE_UPSCALER=1`), placed only for the
+    // 1.0.2.1 hash and the bytes the hooks replace.
+    // SAFETY: just mapped, and no title code has run.
+    if !loaded.info.is_dll() && unsafe { crate::upscaler_reset::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("upscaler changes while running ({})", crate::upscaler_reset::LIVE_UPSCALER_ENV);
+    }
+    // Leonida: the title's texture streaming events counted (`LEONIDA_TEX_EVENTS=check`), for `leonida_gpu::texcheck`;
+    // placed only for the 1.0.2.1 hash and the bytes the hooks replace.
+    // SAFETY: just mapped, and no title code has run.
+    if !loaded.info.is_dll() && unsafe { crate::mip_counts::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("texture events counted ({}=check)", crate::mip_counts::TEX_EVENTS_ENV);
+    }
+    // Leonida: the title's ray-traced shadows at a chosen quality (`LEONIDA_RT_QUALITY`, off by default): a detour of
+    // `frame_settings_mgr_apply`, placed only for the 1.0.2.1 hash and the function's first bytes.
+    // SAFETY: just mapped, and no title code has run.
+    if !loaded.info.is_dll() && unsafe { crate::title_settings::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("ray tracing quality written at each settings apply ({})", crate::title_settings::RT_QUALITY_ENV);
+    }
+    // Leonida: the view finish job spared listed objects the frame's instance map lacks
+    // (`LEONIDA_VIEW_FINISH_GUARD=1`): a detour placed only for the 1.0.2.1 hash and the job's first bytes.
+    // SAFETY: just mapped, and no title code has run.
+    if !loaded.info.is_dll() && unsafe { crate::view_finish_guard::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("view finish guard ({})", crate::view_finish_guard::VIEW_FINISH_GUARD_ENV);
+    }
+    // Leonida: the title's announcements that its graphics heap is written told to the GPU layer's fed heap
+    // (`LEONIDA_EVENT_MEMORY`): its detours, placed only for the 1.0.2.1 hash and each function's first bytes (the
+    // heap is not fed if one is missing); excludes `LEONIDA_VIEW_FINISH_GUARD`.
+    // SAFETY: just mapped, and no title code has run.
+    if !loaded.info.is_dll() && unsafe { crate::heap_events::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("heap events ({})", crate::heap_events::EVENT_MEMORY_ENV);
+    }
+    // Leonida: the title's creations, locks and releases of buffers told to the GPU layer's buffer objects
+    // (`LEONIDA_EVENT_MEMORY`): placed only for the 1.0.2.1 hash and each function's first bytes.
+    // SAFETY: just mapped, and no title code has run.
+    if !loaded.info.is_dll() && unsafe { crate::wcheap_events::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("buffer object events ({})", crate::heap_events::EVENT_MEMORY_ENV);
+    }
+    // Leonida: the title's root view setters told to the GPU layer's root view sizes (`LEONIDA_EVENT_MEMORY`).
+    // SAFETY: just mapped, and no title code has run.
+    if !loaded.info.is_dll() && unsafe { crate::rootsize_events::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("root view size events ({})", crate::heap_events::EVENT_MEMORY_ENV);
+    }
+    // Leonida: the title's CPU views of the textures the card writes read through the GPU layer's readback buffers
+    // (`LEONIDA_EVENT_MEMORY`): seven functions replaced and one call retargeted, all or none, only for the 1.0.2.1 hash
+    // and every entry's bytes; none placed, `LEONIDA_TEXTURE_BACK` serves those textures as before.
+    // SAFETY: just mapped, and no title code has run.
+    if !loaded.info.is_dll() && unsafe { crate::event_copyback::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("copies back's replacements ({})", crate::heap_events::EVENT_MEMORY_ENV);
+    }
+    // Leonida: the title's freed view slots told to the GPU layer (`LEONIDA_VIEW_SLOT_RETURN=1`): a
+    // detour of `desc_view_pool_free`, placed only for the 1.0.2.1 hash and the function's first bytes.
+    // SAFETY: just mapped, and no title code has run.
+    if unsafe { crate::view_slot_return::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("freed view slots told to the GPU layer ({})", crate::view_slot_return::VIEW_SLOT_RETURN_ENV);
+    }
+    // Leonida: the mouse turning the camera 1:1 (`LEONIDA_KEYBOARD=1`): an entry hook of the title's
+    // look input, placed only for the 1.0.2.1 hash and the function's first bytes.
+    // SAFETY: just mapped, and no title code has run.
+    if !loaded.info.is_dll() && unsafe { crate::keyboard_look::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("mouse look 1:1 ({})", crate::keyboard_look::KEYBOARD_ENV);
+    }
     // Leonida: the game patches after VI-Patch (`vipatch.rs`, docs/vi_patch.md), for the title's executable
     // only (its DLLs come here too): 60 frames a second always, the others by their switches.
     if !loaded.info.is_dll() {
@@ -137,6 +283,16 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     );
     crate::threads::mapped(&loaded);
     Ok(loaded)
+}
+
+/// Run by [`load`] for the title's executable right after its TLS is redirected and before the loader's own
+/// hooks, with the image's base and its original BLAKE3 hash in hex.
+static BEFORE_HOOKS: std::sync::OnceLock<fn(usize, &str)> = std::sync::OnceLock::new();
+
+/// Asks [`load`] to run `early` on the title's executable before any hook is placed in it (once; a later call
+/// is ignored). For changes that rewrite operands other hooks compare or copy.
+pub fn before_hooks(early: fn(usize, &str)) {
+    let _ = BEFORE_HOOKS.set(early);
 }
 
 /// Maps the DLLs the title ships in `title_dir` that `main` imports,
@@ -227,8 +383,8 @@ impl ImportResolver for WithTitleDlls<'_> {
     }
 }
 
-fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
-    crate::publish::write_if_changed(path, bytes)
+fn write_if_changed(path: &Path, bytes: &[u8], hash: &blake3::Hash) -> Result<()> {
+    crate::publish::write_content_addressed(path, bytes, hash)
         .with_context(|| format!("publishing {}", path.display()))
 }
 
@@ -330,26 +486,11 @@ impl LoadedImage {
         Ok(report)
     }
 
-    /// Protects and restores each slot on its own: import tables can sit in
+    /// Protects and restores each page once: import tables can sit in
     /// sections with different protections (delay-load tables in `.didat`).
     fn write_slots(&self, slots: &[(u32, usize)]) -> Result<()> {
-        for &(rva, address) in slots {
-            let slot = (self.base() + rva as usize) as *mut u64;
-            let mut old = 0;
-            // SAFETY: the parser only yields slots inside the image.
-            if unsafe { VirtualProtect(slot as *const c_void, 8, PAGE_READWRITE, &mut old) } == 0 {
-                bail!(
-                    "VirtualProtect(IAT slot {rva:#x}) failed: {}",
-                    std::io::Error::last_os_error()
-                );
-            }
-            // SAFETY: inside the image, now writable, 8-byte aligned by the PE format.
-            unsafe { slot.write_volatile(address as u64) };
-            let mut ignored = 0;
-            // SAFETY: restoring the protection we just changed.
-            unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
-        }
-        Ok(())
+        // SAFETY: the parser only yields slots inside the image.
+        unsafe { write_slots_os(self.base(), slots) }
     }
 
     /// Calls the image's TLS callbacks with `reason` (e.g. `DLL_PROCESS_ATTACH`).
@@ -474,5 +615,175 @@ impl LoadedImage {
         crate::threads::unmapped(self.base());
         // SAFETY: guaranteed by the caller.
         unsafe { FreeLibrary(self.module) };
+    }
+}
+
+/// # Safety
+/// Every `(rva, _)` must refer to an in-bounds 8-byte IAT slot inside `base`.
+unsafe fn write_slots_os(base: usize, slots: &[(u32, usize)]) -> Result<()> {
+    let mut protect = |addr: *const c_void, len: usize, new_prot: u32| -> Result<u32> {
+        let mut old = 0;
+        // SAFETY: `addr..addr+len` lies inside the mapped image.
+        if unsafe { VirtualProtect(addr, len, new_prot, &mut old) } == 0 {
+            bail!(
+                "VirtualProtect(IAT {addr:p}, {len}) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok(old)
+    };
+    // SAFETY: forwarded from caller.
+    unsafe { write_slots_with(base, slots, &mut protect) }
+}
+
+/// Writes `slots` (`(rva, address)` pairs) into `base`, batching `protect`
+/// calls per 4 KiB page while preserving each page's original protection.
+/// Adjacent pages can sit in sections with different protections (e.g. `.didat`).
+///
+/// # Safety
+/// Every `(rva, _)` must refer to an in-bounds 8-byte slot inside `base`.
+unsafe fn write_slots_with(
+    base: usize,
+    slots: &[(u32, usize)],
+    mut protect: impl FnMut(*const c_void, usize, u32) -> Result<u32>,
+) -> Result<()> {
+    const PAGE: usize = 4096;
+    let mut ordered = slots.to_vec();
+    ordered.sort_by_key(|&(rva, _)| rva);
+    let mut start = 0;
+    while start < ordered.len() {
+        let first = base + ordered[start].0 as usize;
+        // An unaligned slot straddling a page boundary cannot be covered by one 4 KiB call.
+        if (first & (PAGE - 1)) > PAGE - 8 {
+            let old = protect(first as *const c_void, 8, PAGE_READWRITE)?;
+            // SAFETY: caller guarantees the slot lies inside the mapped image, now writable.
+            unsafe { (first as *mut u64).write_unaligned(ordered[start].1 as u64) };
+            let _ = protect(first as *const c_void, 8, old);
+            start += 1;
+            continue;
+        }
+        let page = first & !(PAGE - 1);
+        let mut end = start + 1;
+        while end < ordered.len() {
+            let addr = base + ordered[end].0 as usize;
+            if (addr & !(PAGE - 1)) != page || (addr & (PAGE - 1)) > PAGE - 8 {
+                break;
+            }
+            end += 1;
+        }
+        let old = protect(page as *const c_void, PAGE, PAGE_READWRITE)?;
+        for &(rva, address) in &ordered[start..end] {
+            let slot = (base + rva as usize) as *mut u64;
+            // SAFETY: every slot in `start..end` lies completely inside `[page, page + PAGE)`.
+            unsafe { slot.write_volatile(address as u64) };
+        }
+        let _ = protect(page as *const c_void, PAGE, old);
+        start = end;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READONLY,
+        VirtualAlloc, VirtualFree, VirtualQuery,
+    };
+
+    #[test]
+    fn write_slots_batches_virtual_protect_per_page() {
+        // Ensure we have a 4 KiB-aligned 2-page slice inside a larger allocation.
+        let mut raw = vec![0u8; 4096 * 3];
+        let misalign = (raw.as_ptr() as usize) & 4095;
+        let offset = (4096 - misalign) & 4095;
+        let base = raw.as_mut_ptr() as usize + offset;
+
+        // 20 unsorted slots across 2 pages (10 on page 0, 10 on page 1, including last aligned slot 0xFF8).
+        let mut slots = Vec::new();
+        for i in 0..10u32 {
+            let rva1 = 0x1000 + (9 - i) * 16;
+            let rva0 = if i == 0 { 0xFF8 } else { i * 16 };
+            slots.push((rva1, 0x2000_0000 + i as usize));
+            slots.push((rva0, 0x1000_0000 + i as usize));
+        }
+        // Duplicate RVA: later entry must still win (stable sort).
+        slots.push((0x10, 0xDEAD_BEEF));
+
+        let mut calls = Vec::new();
+        // SAFETY: all RVAs are in-bounds inside our 2-page aligned buffer at `base`.
+        unsafe {
+            write_slots_with(base, &slots, |addr, len, prot| {
+                let page_idx = (addr as usize - base) / 4096;
+                calls.push((addr as usize - base, len, prot));
+                Ok(if page_idx == 0 { PAGE_READONLY } else { 0x10 + page_idx as u32 })
+            })
+            .unwrap();
+        }
+
+        // Expect exactly 4 protect calls: (RW + restore) for page 0, then (RW + restore) for page 1.
+        assert_eq!(
+            calls,
+            vec![
+                (0x0000, 4096, PAGE_READWRITE),
+                (0x0000, 4096, PAGE_READONLY),
+                (0x1000, 4096, PAGE_READWRITE),
+                (0x1000, 4096, 0x11),
+            ]
+        );
+        // Verify all written values, including duplicate RVA overwrite.
+        let read_u64 = |rva: u32| unsafe { ((base + rva as usize) as *const u64).read_volatile() };
+        assert_eq!(read_u64(0xFF8), 0x1000_0000);
+        assert_eq!(read_u64(0x10), 0xDEAD_BEEF);
+        for i in 2..10u32 {
+            assert_eq!(read_u64(i * 16), (0x1000_0000 + i as usize) as u64);
+        }
+        for i in 0..10u32 {
+            assert_eq!(read_u64(0x1000 + (9 - i) * 16), (0x2000_0000 + i as usize) as u64);
+        }
+    }
+
+    #[test]
+    fn write_slots_os_updates_readonly_pages_and_restores_protection() {
+        // SAFETY: reserving and committing 2 pages of private memory for this test.
+        let ptr = unsafe {
+            VirtualAlloc(std::ptr::null(), 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+        };
+        assert!(!ptr.is_null(), "VirtualAlloc failed");
+        let base = ptr as usize;
+        let mut old = 0;
+        // SAFETY: `ptr..ptr+8192` is our committed allocation.
+        assert_ne!(unsafe { VirtualProtect(ptr, 8192, PAGE_READONLY, &mut old) }, 0);
+
+        let slots = [
+            (0x1008u32, 0x2222_3333_4444_5555usize),
+            (0x0000u32, 0x1111_2222_3333_4444usize),
+            (0x0FF8u32, 0xAAAA_BBBB_CCCC_DDDDusize),
+            // Unaligned slot straddling page 0 -> page 1 boundary.
+            (0x0FFCu32, 0x5566_7788_99AA_BBCCusize),
+        ];
+        // SAFETY: all slots lie within our 8192-byte committed allocation.
+        unsafe { write_slots_os(base, &slots) }.unwrap();
+
+        let read_unaligned =
+            |rva: u32| unsafe { ((base + rva as usize) as *const u64).read_unaligned() };
+        assert_eq!(read_unaligned(0x0000), 0x1111_2222_3333_4444);
+        assert_eq!(read_unaligned(0x0FFC), 0x5566_7788_99AA_BBCC);
+        assert_eq!(read_unaligned(0x1008), 0x2222_3333_4444_5555);
+
+        for page_offset in [0usize, 4096] {
+            let mut mbi = MEMORY_BASIC_INFORMATION::default();
+            let got = unsafe {
+                VirtualQuery(
+                    (base + page_offset) as *const c_void,
+                    &mut mbi,
+                    std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            assert!(got > 0);
+            assert_eq!(mbi.Protect, PAGE_READONLY, "page {page_offset:#x} protection not restored");
+        }
+        // SAFETY: releasing our VirtualAlloc region.
+        assert_ne!(unsafe { VirtualFree(ptr, 0, MEM_RELEASE) }, 0);
     }
 }

@@ -1,3 +1,4 @@
+
 //! XTaskQueue and XAsync: the runtime's callback queues and async-call
 //! blocks, served as the task-queue provider's object from `QueryApiImpl`.
 //!
@@ -28,6 +29,8 @@ pub const PROVIDER: Guid = Guid {
 
 pub const E_PENDING: HRESULT = 0x8000_000A_u32 as i32;
 pub const E_ABORT: HRESULT = 0x8000_4004_u32 as i32;
+pub const E_UNEXPECTED: HRESULT = 0x8000_FFFF_u32 as i32;
+pub const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 pub const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
 pub const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as i32;
 pub const E_NOT_SUFFICIENT_BUFFER: HRESULT = 0x8007_007A_u32 as i32;
@@ -153,24 +156,59 @@ impl Port {
 /// new one starts whenever more tasks wait than workers idle, so a callback
 /// that blocks on another never starves it. Workers stay for reuse.
 struct Pool {
-    /// Queued tasks and the number of idle workers.
-    state: Mutex<(VecDeque<Task>, usize)>,
+    /// Queued tasks, the number of idle workers and the number of workers.
+    state: Mutex<(VecDeque<Task>, usize, usize)>,
     ready: Condvar,
 }
 
-static POOL: Pool = Pool {
-    state: Mutex::new((VecDeque::new(), 0)),
-    ready: Condvar::new(),
-};
+static POOL: Pool = Pool::new();
+
+/// Starts a pool worker running the given loop, or says why it could not.
+type Spawn = fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()>;
+
+fn spawn_thread(work: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    std::thread::Builder::new().spawn(work).map(drop)
+}
 
 impl Pool {
+    const fn new() -> Pool {
+        Pool {
+            state: Mutex::new((VecDeque::new(), 0, 0)),
+            ready: Condvar::new(),
+        }
+    }
+
     fn submit(&'static self, task: Task) {
+        self.submit_with(task, spawn_thread);
+    }
+
+    fn submit_with(&'static self, task: Task, spawn: Spawn) {
         let mut state = lock(&self.state);
         state.0.push_back(task);
-        if state.0.len() > state.1 {
-            std::thread::spawn(move || self.work());
-        } else {
+        if state.0.len() <= state.1 {
             self.ready.notify_one();
+            return;
+        }
+        // Counted before it starts, so a worker never sees itself missing.
+        state.2 += 1;
+        if let Err(e) = spawn(Box::new(move || self.work())) {
+            state.2 -= 1;
+            if state.2 > 0 {
+                // A refused thread (out of resources) leaves the task queued
+                // for a worker that frees up; a panic here would abort the
+                // process.
+                tracing::error!("xasync: no thread for a pool worker ({e}); the task waits for a busy one");
+                self.ready.notify_one();
+                return;
+            }
+            // No worker at all would ever take it: run it here instead. Only
+            // this task can be queued, as every earlier one ran the same way.
+            tracing::error!("xasync: no thread for the first pool worker ({e}); the task runs on the caller's thread");
+            let task = state.0.pop_back();
+            drop(state);
+            if let Some(task) = task {
+                task.run(false);
+            }
         }
     }
 
@@ -240,7 +278,7 @@ impl Queue {
             delayed.insert(id, task);
         }
         let queue = self.clone();
-        std::thread::spawn(move || {
+        let spawned = std::thread::Builder::new().spawn(move || {
             std::thread::sleep(Duration::from_millis(delay_ms.into()));
             // Gone if the queue was terminated meanwhile, which canceled it.
             let task = lock(&queue.delayed).remove(&id);
@@ -248,6 +286,14 @@ impl Queue {
                 queue.deliver(port, task);
             }
         });
+        if let Err(e) = spawned {
+            // No thread to wait out the delay: deliver now rather than abort.
+            tracing::error!("xasync: no thread for a delayed callback ({e}); delivered without its delay");
+            let task = lock(&self.delayed).remove(&id);
+            if let Some(task) = task {
+                self.deliver(port, task);
+            }
+        }
         S_OK
     }
 
@@ -727,6 +773,8 @@ fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_
 }
 
 pub fn XAsyncGetStatus(block: *mut AsyncBlock, wait: bool) -> HRESULT {
+    // (A wait for the call is a wait, not work of ours: the timeline has it.)
+    let _ours = (!wait).then(|| leonida_core::title_stats::enter(leonida_core::title_stats::Cat::HleXasync));
     if block.is_null() {
         return E_INVALIDARG;
     }
@@ -738,6 +786,7 @@ pub fn XAsyncGetStatus(block: *mut AsyncBlock, wait: bool) -> HRESULT {
 }
 
 pub fn XAsyncGetResultSize(block: *mut AsyncBlock, out: *mut usize) -> HRESULT {
+    let _ours = leonida_core::title_stats::enter(leonida_core::title_stats::Cat::HleXasync);
     if block.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
@@ -771,6 +820,7 @@ pub fn XAsyncGetResult(
     buffer: *mut c_void,
     used: *mut usize,
 ) -> HRESULT {
+    let _ours = leonida_core::title_stats::enter(leonida_core::title_stats::Cat::HleXasync);
     if block.is_null() {
         return E_INVALIDARG;
     }
@@ -871,31 +921,50 @@ pub fn pending_with(
     work: impl FnOnce() -> Result<Vec<u8>, HRESULT> + Send + 'static,
 ) -> HRESULT {
     type Data = Mutex<(Option<Box<dyn FnOnce() -> Result<Vec<u8>, HRESULT> + Send>>, Vec<u8>)>;
+    // The state is shared with the worker thread: a cancel completes the call
+    // (and cleans it up) while the thread may still be inside `work`.
     extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
-        // SAFETY: the runtime passes valid provider data; the context is the
-        // boxed state until cleanup frees it.
+        // SAFETY: the runtime passes valid provider data; the context is one
+        // strong count of the `Arc` made in `pending_with`.
         let data = unsafe { &*data };
-        let state = data.context.cast::<Data>();
+        let state = data.context.cast::<Data>().cast_const();
         match op {
-            // SAFETY: boxed in `pending_with`; nothing runs after cleanup.
-            OP_CLEANUP => drop(unsafe { Box::from_raw(state) }),
+            // SAFETY: that count is given back here; a worker holds its own.
+            OP_CLEANUP => drop(unsafe { Arc::from_raw(state) }),
             OP_BEGIN => {
-                // SAFETY: as above; cleanup waits for completion.
-                let work = unsafe { &*state }.lock().unwrap_or_else(|e| e.into_inner()).0.take();
-                let (block, state) = (data.block as usize, state as usize);
-                std::thread::spawn(move || {
+                // SAFETY: the context's count is alive until cleanup.
+                let state = unsafe {
+                    Arc::increment_strong_count(state);
+                    Arc::from_raw(state)
+                };
+                let work = state.lock().unwrap_or_else(|e| e.into_inner()).0.take();
+                // The call this thread belongs to, not the block's address: the
+                // title may begin another call on the block once this one is over.
+                let Some(call) = call(data.block) else {
+                    // Begin files the call before this runs; failing the
+                    // begin completes the block rather than leaving it pending.
+                    return E_UNEXPECTED;
+                };
+                let block = data.block as usize;
+                // A refused thread fails the begin, which completes the call
+                // with the error; a panic here would abort the process (this
+                // is an `extern "system"` function).
+                let spawned = std::thread::Builder::new().spawn(move || {
                     let result = work.map_or(Err(E_ABORT), |work| work());
                     let (hr, len) = match &result {
                         Ok(bytes) => (S_OK, bytes.len()),
                         Err(hr) => (*hr, 0),
                     };
                     if let Ok(bytes) = result {
-                        // SAFETY: the call is pending, so its state lives.
-                        let state = unsafe { &*(state as *const Data) };
                         state.lock().unwrap_or_else(|e| e.into_inner()).1 = bytes;
                     }
-                    XAsyncComplete(block as *mut AsyncBlock, hr, len);
+                    // A call already canceled is left alone (`done`), before the block is read.
+                    complete_call(&call, block as *mut AsyncBlock, hr, len);
                 });
+                if let Err(e) = spawned {
+                    tracing::error!("xasync: no thread for a pending call ({e}); the call fails");
+                    return E_OUTOFMEMORY;
+                }
             }
             // SAFETY: as above; the runtime checked the buffer's size.
             OP_GET_RESULT => unsafe {
@@ -908,12 +977,12 @@ pub fn pending_with(
         }
         S_OK
     }
-    let state: Box<Data> = Box::new(Mutex::new((Some(Box::new(work)), Vec::new())));
-    let context = Box::into_raw(state);
+    let state: Arc<Data> = Arc::new(Mutex::new((Some(Box::new(work)), Vec::new())));
+    let context = Arc::into_raw(state).cast_mut();
     let hr = XAsyncBegin(block, context.cast(), identity, std::ptr::null(), Some(provider));
     if hr < 0 {
         // SAFETY: refused before the call existed; still ours.
-        drop(unsafe { Box::from_raw(context) });
+        drop(unsafe { Arc::from_raw(context.cast_const()) });
     }
     hr
 }
@@ -1146,6 +1215,27 @@ mod tests {
             if canceled { 100 } else { context as u32 },
             Ordering::SeqCst,
         );
+    }
+
+    #[test]
+    fn a_pool_with_no_thread_runs_the_task_on_the_caller() {
+        static INLINE: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn mark(context: *mut c_void, canceled: bool) {
+            assert!(!canceled);
+            INLINE.fetch_add(context as u32, Ordering::SeqCst);
+        }
+        fn refuse(_: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+            Err(std::io::Error::from(std::io::ErrorKind::OutOfMemory))
+        }
+        // A pool of its own, so the shared one keeps its workers.
+        let pool: &'static Pool = Box::leak(Box::new(Pool::new()));
+        pool.submit_with(Task::new(3 as *mut c_void, mark), refuse);
+        assert_eq!(INLINE.load(Ordering::SeqCst), 3, "ran before submit returned");
+        pool.submit_with(Task::new(4 as *mut c_void, mark), refuse);
+        assert_eq!(INLINE.load(Ordering::SeqCst), 7);
+        let state = lock(&pool.state);
+        assert!(state.0.is_empty(), "nothing left waiting for a worker");
+        assert_eq!(state.2, 0, "no worker counted");
     }
 
     #[test]
@@ -1382,6 +1472,41 @@ mod tests {
         XAsyncCancel(&mut block);
         assert_eq!(XAsyncGetStatus(&mut block, false), E_ABORT);
         XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn a_canceled_pending_call_does_not_complete_the_next_one_on_its_block() {
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let (ended, ended_rx) = std::sync::mpsc::channel::<()>();
+        let mut block = AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        let id = std::ptr::dangling::<c_void>();
+        assert_eq!(
+            pending_with(&mut block, id, move || {
+                let _ = gate.recv();
+                let _ = ended.send(());
+                Ok(vec![1, 2, 3])
+            }),
+            S_OK
+        );
+        assert_eq!(XAsyncGetStatus(&mut block, false), E_PENDING);
+        // The dialog is still open: cancel frees the call's state and the
+        // title begins another call on the same block.
+        XAsyncCancel(&mut block);
+        assert_eq!(XAsyncGetStatus(&mut block, false), E_ABORT);
+        let mut next = Reuse::default();
+        let none = std::ptr::null();
+        assert_eq!(XAsyncBegin(&mut block, std::ptr::from_mut(&mut next).cast(), none, none.cast(), Some(next_call)), S_OK);
+        // The first call's thread ends now, on freed state and a reused block.
+        release.send(()).unwrap();
+        ended_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(XAsyncGetStatus(&mut block, false), E_PENDING);
+        XAsyncCancel(&mut block);
     }
 
     #[test]

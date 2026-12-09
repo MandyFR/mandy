@@ -97,6 +97,8 @@ pub(crate) mod stat {
     pub(crate) const REST: usize = 12;
     /// Counts: pieces merged, those with a new byte, their 4 KiB pages,
     /// those with a new byte, blocks of 32 bytes with a new byte, dwords put.
+    /// With `LEONIDA_FETCH_PARTS` a fetched sub-range is one "piece" here;
+    /// the card line's fetched/merged bytes are that experiment's source.
     pub(crate) const PIECES: usize = 13;
     pub(crate) const NEW_PIECES: usize = 14;
     pub(crate) const PAGES: usize = 15;
@@ -626,6 +628,26 @@ fn taken() -> bool {
 /// those of them the copy was noted as up to date with.
 static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Keep the sole owner of each block, or null if any piece was incomplete or
+/// came through another copy. The worker jobs already arrive in block order;
+/// callers landing pieces serially can also visit a block again later.
+fn index_landed(landed: &mut Vec<(usize, *const crate::shadow::Shadow)>) {
+    // The usual job contains at most one landing per block, already ordered.
+    if landed.is_sorted_by(|a, b| a.0 < b.0) {
+        return;
+    }
+    landed.sort_unstable_by_key(|entry| entry.0);
+    landed.dedup_by(|later, first| {
+        if later.0 != first.0 {
+            return false;
+        }
+        if later.1 != first.1 {
+            first.1 = std::ptr::null();
+        }
+        true
+    });
+}
+
 impl Notes {
     /// At the end of a job: what it wrote beside the guards is noted.
     pub(crate) fn flush(&mut self) {
@@ -636,12 +658,18 @@ impl Notes {
         let (now, blocks) = crate::watch::landed_beside(&self.pages, &self.spans);
         TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);
         if taken() {
-            for (block, before) in blocks {
-                let mut through = self.landed.iter().filter(|l| l.0 == block).map(|l| l.1);
-                let Some(copy) = through.next() else {
-                    continue;
+            index_landed(&mut self.landed);
+            for (i, (block, before)) in blocks.into_iter().enumerate() {
+                // The journal returns blocks in piece order. An unordered job can
+                // revisit one later; preserve the order of all its notifications.
+                let copy = match self.landed.get(i) {
+                    Some(&(key, copy)) if key == block => copy,
+                    _ => match self.landed.binary_search_by_key(&block, |entry| entry.0) {
+                        Ok(j) => self.landed[j].1,
+                        Err(_) => continue,
+                    },
                 };
-                if !copy.is_null() && through.all(|other| other == copy) {
+                if !copy.is_null() {
                     // SAFETY: the job holds its copies until this is done.
                     let copy = unsafe { &*copy };
                     TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now)), Ordering::Relaxed);
@@ -792,6 +820,14 @@ unsafe fn piece_at(
         }
         blocks += done.new;
         dwords += done.dwords;
+        // What went into title memory goes to the fed graphics heap too (`crate::heap_feed`): the card buffer there
+        // is not the copy the shaders wrote.
+        if done.dwords > 0 {
+            crate::heap_feed::ours(title + from, n, crate::heap_feed::Ours::Land);
+            // And to the heap fed by the title's announcements (`crate::heapfeed`), where a buffer object of the class leaves it.
+            crate::event_bufobj::layer_writes(title + from, n);
+            crate::heapfeed::layer_wrote(title + from, n);
+        }
         if done.dwords > 0 && cells != [0u64; 8] {
             landed.push(((title + from) / PAGE, cells));
         }

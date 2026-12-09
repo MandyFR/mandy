@@ -975,6 +975,9 @@ if(BUILD_TESTING)
     endif()
     target_link_libraries(title_window_test PRIVATE user32)
     add_test(NAME title_window COMMAND title_window_test)
+    # A session whose window station has no display never shows the windows this looks for: the test says so and
+    # answers 77. Its neighbour present_window already skips the same way.
+    set_tests_properties(title_window PROPERTIES SKIP_RETURN_CODE 77)
 
     add_executable(d3d12_xs_placed_depth_test test/d3d12_xs_placed_depth_test.cpp)
     target_include_directories(d3d12_xs_placed_depth_test PRIVATE shims)
@@ -1728,6 +1731,8 @@ if(BUILD_TESTING)
   # When a held console memory wait may go without its value (src/list_value_progress.h), on hand-built states.
   add_executable(list_value_progress_test test/list_value_progress_test.cpp)
   add_test(NAME list_value_progress COMMAND list_value_progress_test)
+  add_executable(skip_graphics_and_gate_timeout_test test/skip_graphics_and_gate_timeout_test.cpp)
+  add_test(NAME skip_graphics_and_gate_timeout COMMAND skip_graphics_and_gate_timeout_test)
   add_executable(shader_fixture_path_test test/shader_fixture_path_test.cpp)
   add_test(NAME shader_fixture_path COMMAND shader_fixture_path_test)
   add_executable(resource_tiling_test test/resource_tiling_test.cpp)
@@ -2036,6 +2041,9 @@ if(BUILD_TESTING)
     add_test(NAME xgameruntime_offline COMMAND xgameruntime_offline_test)
     add_test(NAME xgameruntime_offline_hdr COMMAND xgameruntime_offline_test)
     set_tests_properties(xgameruntime_offline_hdr PROPERTIES ENVIRONMENT "LEONIDA_HDR=1")
+    # A service window station cannot hold a display power request (ERROR_NOT_SUPPORTED), and the checks that need
+    # one are left out there: the test then reports 77 so the run says it skipped rather than failed.
+    set_tests_properties(xgameruntime_offline xgameruntime_offline_hdr PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME xgameruntime_user_gamertag COMMAND xgameruntime_user_test --expect-gamertag Tester42)
     set_tests_properties(xgameruntime_user_gamertag PROPERTIES ENVIRONMENT "LEONIDA_GAMERTAG=Tester42")
     # Longer than getenv_s's old 64-byte buffer: still the "Player" fallback (and its message), not a silent one.
@@ -5364,7 +5372,7 @@ if(TARGET Vulkan::Headers)
     add_test(NAME arena_size COMMAND arena_size_test)
     # Staged DEVICE_LOCAL GPU address arena policy and exact byte-range dirty tracker (src/arena_staging.h).
     add_executable(arena_staging_test test/arena_staging_test.cpp)
-    target_link_libraries(arena_staging_test PRIVATE Vulkan::Headers)
+    target_link_libraries(arena_staging_test PRIVATE Vulkan::Headers Threads::Threads)
     if(WIN32 AND MSVC)
       target_compile_options(arena_staging_test PRIVATE /W4 /permissive- /utf-8)
     endif()

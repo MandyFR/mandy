@@ -61,6 +61,10 @@ pub struct Container<'a> {
     pub digest: [u8; 16],
     pub version: (u16, u16),
     pub parts: Vec<Part<'a>>,
+    /// Every byte of the container as parsed (the size field's worth): the
+    /// hash a program is known by is the BLAKE3 of these bytes
+    /// ([`crate::emit::by_hash`]).
+    pub raw: &'a [u8],
 }
 
 const HEADER_SIZE: usize = 0x20;
@@ -105,6 +109,7 @@ impl<'a> Container<'a> {
             digest,
             version,
             parts,
+            raw: data,
         })
     }
 
@@ -131,8 +136,8 @@ pub(crate) fn u64_at(data: &[u8], at: usize) -> Result<u64, ShaderError> {
         .ok_or(ShaderError::Malformed("truncated"))
 }
 
-/// Builds a container from parts (tests and the host checks, `emit::host`).
-#[cfg(any(test, feature = "host"))]
+/// Builds a container from parts (tests, the host checks, `emit::host`, and the
+/// runtime, which wraps the pieces of a deserialized compute pipeline).
 pub fn build(parts: &[(FourCC, &[u8])]) -> Vec<u8> {
     let table = HEADER_SIZE + 4 * parts.len();
     let total = table + parts.iter().map(|(_, d)| 8 + d.len()).sum::<usize>();

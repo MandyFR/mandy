@@ -4,6 +4,17 @@ This is Leonida's Direct3D 12 runtime: it builds as `leonida.exe`, takes `LEONID
 still work) and is launched by Leonida's `scripts/play-d3d12.ps1` on Windows and `scripts/play-linux.sh` on Linux
 (with VKD3D-Proton bundled, `docs/linux.md`).
 
+**Runtime shaders on Wine.** Put the matching x64 `dxcompiler.dll` and `dxil.dll` from one
+[Microsoft DirectX Shader Compiler release](https://github.com/microsoft/DirectXShaderCompiler/releases)
+next to the Windows executable actually launched (`leonida.exe`, or the file selected by `LEONIDA_RUNTIME`;
+for Rust tests, next to their `.exe` in `target/.../deps/`). The Linux launcher installs VKD3D-Proton into
+its prefix separately; do not put the DXC pair in the prefix's System32 directory. If the prefix overrides
+either DLL to builtin-only, prefer the native pair (`WINEDLLOVERRIDES='dxcompiler,dxil=n'`).
+Wine's built-in FXC can compile a shader without preserving its embedded root signature. When the app-local
+DXC pair is absent or cannot be loaded, the runtime warns once and falls back to FXC (affected passes may
+still fail); once DXC is loaded, shader compile errors are reported directly without retrying FXC.
+Native Windows continues to use the system FXC and does not require either DLL.
+
 It grew from the VIctory runtime: Marvisak/VIctory, through trustno1-coder/VIctory-NVIDIA (merged into Leonida at
 `bafb0e25b`) and the forks credited below. Like them it is GPL-3.0-or-later (`LICENSE`). Leonida renamed it and adds
 its own work on top; everything below this section is trustno1-coder/VIctory-NVIDIA's README as it came, with the
@@ -27,6 +38,7 @@ measurements and what is still wrong in the picture are in the [top-level README
 | What it fixes | Setting (default) | Where | Credit |
 | --- | --- | --- | --- |
 | A 540p picture | DLSS, the default of `scripts/play-d3d12.ps1` since the renderer merged at `00698e1e8`: the title renders its own 1280x720 on Series S and DLSS takes it to 1920x1080 in place of the title's upscaler (`d3d12/Get-NVIDIA-DLSS.cmd` fetches NVIDIA's files once). Before that: `-Resolution native`, the title's own upscaler at 1:1 | `scripts/play-nvidia.ps1`, `crates/leonida-gpu/src/dlss.rs` | DLSS: avatarmanz/VIctory-7900XTX pull request 203 through trustno1-coder/VIctory-NVIDIA `6395727` |
+| The 4K picture costing the card's own memory on the DLSS path | `LEONIDA_OUTPUT` (a typed `-Dlss` leaves it at 3840x2160; `-More @{LEONIDA_OUTPUT='2560x1440'}`, or that line in `leonida-settings.txt` with `-Dlss` left out of the switches, takes it to 2560x1440): on an RTX 5080 the DLSS path at 3840x2160 filled the card's own 15,209 MB budget, peak 15,673 MB, with 404 of 80,896 frames over 100 ms and 27.2 fps shown under 2x generation; the same start at 2560x1440 peaked at 12,933 MB, 16 of 8,072 frames over 100 ms, 29.5 fps shown. The picture's height, not the render scale, is what decides whether the pool fits | `scripts/play-nvidia.ps1`, `crates/leonida-gpu/src/dlss.rs` | Leonida's own measurements, 2026-12-02, RTX 5080 on driver 621.47 |
 | A soft world | `LEONIDA_DLSS_SHARPNESS` (F1 menu, live). `LEONIDA_SHARPEN`, Leonida's own sharpening of the game plane, lived in the compose pass the merged renderer replaced and is gone with it | `crates/leonida-gpu/src/dlss.rs` | trustno1-coder/VIctory-NVIDIA `6395727` |
 | Black skin, faces and clothes | `LEONIDA_PAGE_WRITES` (bits 1, 2 and 8): textures picked by index that were uploaded before DirectStorage or a plain read filled them are uploaded again | `crates/leonida-gpu/src/watch.rs` | fxceless/victory-fork `e4245f3` |
 | Skin that turns black later and stays so | `LEONIDA_HEAP_RECHECK_EVERY` (300 frames; 0 off): uploaded textures picked by index are looked at again on a slow beat after the first five looks | `crates/leonida-gpu/src/draw.rs` | fxceless/victory-fork, after RyanCase94 `920423a9` |
@@ -65,9 +77,23 @@ measurements and what is still wrong in the picture are in the [top-level README
 | No trainer menu | `LEONIDA_MENU` (on; 0 off): F4 (or RB + d-pad Left) opens an in-game menu beside the F1 settings and the F3 panel; arrows or numpad 8/2/4/6 move, Enter or 5 selects, Backspace or 0 goes back; `LEONIDA_MENU_OPEN=1` starts it open. DLSS sharpness, the frame-rate cap and the FPS panel (the renderer's own settings, shared with the F1 menu), screenshots, frame recording and the title's clock rate work; script features (god mode, vehicles, weather, ...) wait for the title's natives. Built and unit-tested, not yet tried in the running title (`docs/mod-menu.md`) | `crates/leonida-menu`, `crates/leonida-gpu/src/host/trainer.rs` | Leonida's own; the classic single-player trainer layout, no code or art from one |
 | No Lua mods | `LEONIDA_LUA` (on; 0 off, no thread): Lua 5.4 mods in `mods\<name>\` (`mod.json` with `"script": "main.lua"`, `LEONIDA_MODS` names the folder) run in a sandbox on a thread of their own, with the `leonida` API (version 1): frame, key and menu events, an overlay, the live settings (frame cap, DLSS sharpness, panel), pages in the F4 menu under Mods (and Reload Lua mods), keys held for the title, and checked reads, writes and pattern scans of the title's memory; a failing mod is switched off alone. `mods\example_lua` ships disabled. Not the title's own script functions (god mode, vehicles, weather: none can be called). Built and unit-tested, not yet tried in the running title (`docs/lua-modding.md`) | `crates/leonida-lua`, `crates/leonida-menu/src/{overlay,mods}.rs`, `crates/leonida-gpu/src/host/trainer.rs` | Leonida's own; Lua 5.4 through the `mlua` crate (MIT) |
 | A pipeline the NVIDIA driver refuses as out of memory | Each pipeline worker has a 64 MB stack (on Windows: reserved address space, committed only as used; under Wine the default stack, since Wine commits the whole of it): the driver compiles pipelines on the worker, and NVIDIA's compiler (`nvgpucomp64.dll`) recursed past the default 2 MB on a world compute program ("thread has overflowed its stack", `0xc00000fd`), after which the pipeline was refused and its dispatches dropped (test `pipeline_workers_reserve_a_64_mb_stack`) | `crates/leonida-gpu/src/pipeline/make.rs` | Peppacodes, edsuuu/VI-BR-PORT `d09c31b4` (the original, seen on an RTX 5080) and `72903b29` ("Port of d09c31b4") |
-| No frame generation on RTX 20 and 30 cards (DLSS's runs on RTX 40 and 50 only) | `LEONIDA_FSR_FRAMEGEN=1` (off; `-FsrFrameGen`, or FSR 3 FRAME GEN in the F1 menu from the next start, off and on again while it runs) with AMD's signed `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_framegeneration_dx12.dll` in `amd-sdk\FidelityFX\bin` (`LEONIDA_FIDELITYFX_DIR`): the swap chain is FidelityFX's frame interpolation swap chain, given the depth and motion vectors DLSS frame generation is given, and one frame is generated between each two rendered; on Series S the base plane is the colour without the interface. Never with DLSS frame generation or ray tracing | `crates/leonida-gpu/src/fsr.rs`, `crates/leonida-gpu/src/fg.rs`, `scripts/play-nvidia.ps1` | trustno1-coder/VIctory-NVIDIA `29d8dbf` (`crates/victory-gpu/src/streamline/fsr.rs`, GPL-3.0) |
+| No frame generation on RTX 20 and 30 cards (DLSS's runs on RTX 40 and 50 only) | `LEONIDA_FSR_FRAMEGEN=1` (off; `-FsrFrameGen`, or FSR FRAME GEN in the F1 menu from the next start, off and on again while it runs; `=4`: FSR 4's generator 4.0.2 where the card is offered it (RDNA 4), else FSR 3.1's; `=auto`: FSR 4 on AMD cards, after TrustNo1/Darner `5b835457d`/`a48bcd47a`) with AMD's signed `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_framegeneration_dx12.dll` in `amd-sdk\FidelityFX\bin` (`LEONIDA_FIDELITYFX_DIR`): the swap chain is FidelityFX's frame interpolation swap chain, given the depth and motion vectors DLSS frame generation is given, and one frame is generated between each two rendered; on Series S the base plane is the colour without the interface. Never with DLSS frame generation or ray tracing | `crates/leonida-gpu/src/fsr.rs`, `crates/leonida-gpu/src/fg.rs`, `scripts/play-nvidia.ps1` | trustno1-coder/VIctory-NVIDIA `29d8dbf` (`crates/victory-gpu/src/streamline/fsr.rs`, GPL-3.0) |
+| The title's upscale on AMD cards is a plain stretch (its own FidelityFX passes are slow translated) | `LEONIDA_UPSCALE=fsr4` (off; AMD cards only, an experiment that needs AMD testers: [FSR 4 on AMD cards](#fsr-4-on-amd-cards-experimental)): AMD's signed PC `amd_fidelityfx_upscaler_dx12.dll` (FidelityFX SDK v2.4.0, `scripts\get-amd-fidelityfx.ps1 -Upscaler`) makes the output from the title's colour, depth, motion vectors and jitter, with the newest FSR 4 its DLL offers for the card (FP8 on RDNA 4, INT8 on RDNA 2 and 3), else FSR 3.1. On any other card, or without the DLL, its signature or a context, the upscale stays a stretch with one line in the log | `crates/leonida-gpu/src/fsr4.rs`, `crates/leonida-gpu/src/list.rs`, `crates/leonida-hle/src/modules/ffx.rs` | TrustNo1/Darner `5345be7` by ggwp (`crates/darner-hle/src/modules/fidelityfx/pc.rs`, GPL-3.0-or-later), itself adapted from Marvisak/VIctory PR #2751 |
 | Exits while loading or entering the world when Windows committed memory hits its limit (32 GB RAM without paging, or 48 GB RAM on Series X with Windows' ~5 GB automatic page file), or black cutscenes under 8 GB VRAM pressure | [docs/windows-memory.md](docs/windows-memory.md): checking Windows' committed-memory counter and Event Viewer event 2004 (`Resource-Exhaustion-Detector`), enabling paging (`Win32_PageFileUsage`) or setting a fixed 32 GB page file on 48 GB hosts so the `residency.rs` commit throttle stays in charge above the ~58.8 GB Series X commit, and a measured Series S starting profile for 8 GB GPUs (`LEONIDA_FPS_CAP`, `LEONIDA_PIPELINE_WORKERS`, `LEONIDA_CARD_ROOM_FOR_TARGETS_MB`, `LEONIDA_THIN`, `LEONIDA_JOIN_PARTS`) | [docs/windows-memory.md](docs/windows-memory.md), `crates/leonida-gpu/src/residency.rs` | mattiolocoding, trustno1-coder/VIctory-NVIDIA `f8eab8b0`, `19cc6f0c`, `7448ece3`, `1db4ceac`; Series X page-file measurements from [#3109](https://github.com/ProjectLeonida/mandy/issues/3109) (AquariusD0312) |
+| A white window under Windows Terminal | Nothing to set: the picture goes to the title's own window (the one our window procedure hook marked, `leonida.wndproc`), not to the first visible window of the process. Started under a pseudoconsole, the process also owns a visible 0x0 `PseudoConsoleWindow`; when it sat above the title's window in z-order, the swap chain was made for it and the title's window stayed white. Test `the_titles_window_wins_over_a_pseudo_console_above_it` | `crates/leonida-gpu/src/host.rs` | trustno1-coder/VIctory-NVIDIA `3f054e46`, by JRamos1993 |
 
+
+## Card times and the profiler
+
+`LEONIDA_CARD_TIMES=1` records timestamps in the title's command lists and in the host lists of our own, and
+prints, behind the frame line and every five seconds, the card's time a frame by what ran: the graphics queue's
+sum and the marks a full list did not take, the heaviest kinds of work (the time between lists included, with its
+parts), and the draws summed by the program of their last stage. The names it prints for shader programs are
+their stage and hash (`vertex 0123456789abcdef`). `LEONIDA_SHADER_NAMES=<file>` names them: one line per program,
+its hash and its name separated by a tab, read once. Timestamps are also what the Tracy profiler's GPU timeline
+shows when it is connected; the report is the same data without it. The title lists' sums are landed by the late
+path: run with `LEONIDA_LATE_WAIT=1` (or `LEONIDA_RELAY=1`) as well, or no flight lands and the report has no
+lists to sum.
 
 ## Shaders and pipelines are made before the title starts
 
@@ -89,7 +115,9 @@ On a Radeon RX 9070 XT with driver 32.0.32029.2010, some compute pipelines fault
 `LEONIDA_SEPARATE_SIZE_HANDLES=1` gives buffer size queries their own heap handles.
 The shader cache distinguishes this setting and rebuilds translations on the next run.
 A prior warm run can leave failed keys in `pipelines/warm-bad.txt` under the cache directory.
-With Leonida closed, move that file aside to retry those pipelines with the new setting.
+With `LEONIDA_WARM_BAD_FP` on, a line with `fp=` is tried again by itself under the new setting, and a
+line of a precompile that was stopped (`exit code: 0xc000013a`) keeps nothing out. To retry the
+pipelines of the other lines with the new setting, move that file aside with Leonida closed.
 
 ## Game runs with the same input every time
 
@@ -540,19 +568,29 @@ presets up to 1440p output 2560x1440 by default, and the 2160p preset
 outputs 3840x2160. The render scale is the world height divided by that
 preset's output height.
 
+Series S can also output 2560x1440 or 3840x2160 through DLSS, experimental and off by default:
+`-SeriesSOutput 1440|2160` on `play-nvidia.ps1` (with `-SeriesS` on `scripts\play-d3d12.ps1`), or
+`LEONIDA_SERIES_S_OUTPUT=1440|2160`. The loader writes the output size into the title's video settings and grows its
+Series S UI pool to fit (`leonida-loader/src/hooks.rs`, each place checked against the 1.0.2.1 executable first), and
+the scene is held to 1280x720 at most: DLSS performance at 1440, ultra performance at 2160. At 2160 the title also gets
+the Series X render-target pool (2199 MB) and 64 KiB-page heap (710 MB). Without DLSS the Series S title stops at boot
+with a scene of 1080 lines or more, so the scripts refuse that start and the runtime keeps 1920x1080. Video memory:
+Darner's one 4K run peaked at 5.6 GB; on a card under 10 GB the script says so. After Darner (TrustNo1/Darner,
+GPL-3.0-or-later) commits f3080a5, d55c9fd and cb07682 by Jesper-Andersson; not run in game here yet.
+
 | Script | Console | World drawn at | Render scale | Tested on the RTX 5070 |
 |---|---|---|---|---|
-| `play-S-1080p.ps1` | Series S | 1920x1080 | 1.0 | not yet; it crashed at start until the loader gave Series S larger budgets (below), and runs since on an RTX 3060 (11-22 fps in the world) |
-| `play-S-720p.ps1` | Series S | 1280x720 | 0.667 | not yet |
+| `play-S-1080p.ps1` | Series S | 1920x1080 | 1.0 | not yet on the 5070; it crashed at start until the loader gave Series S larger budgets (below), and runs since on an RTX 3060 (11-22 fps in the world). On an RTX 5080 about 27 fps shown (26.6 fps over 78 s, the median of the window medians 35.7 ms, no frame over 100 ms), the card's own memory 2.3 GB |
+| `play-S-720p.ps1` | Series S | 1280x720 | 0.667 | not yet on the 5070; on an RTX 5080 about 27 fps shown (two starts, 26.6 and 26.9 fps over 78 and 88 s, the median of the window medians 35.7 ms both, no frame over 100 ms), the card's own memory about 1.8 GB of 15,209 |
 | `play-S-540p.ps1` | Series S | 960x540 | 0.5 | yes: the default, about 18-22 fps |
-| `play-S-480p.ps1` | Series S | 853x480 | 0.444 | not yet |
+| `play-S-480p.ps1` | Series S | 853x480 | 0.444 | not yet on the 5070; on an RTX 5080 about 27 fps shown (two starts, 26.9 fps each over 88 s, the median of the window medians 35.7 ms both, no frame over 100 ms), the card's own memory 1.7 GB. Same as 720p: the generation cap of 28 is what holds these, not the card |
 | `play-X-2160p.ps1` | Series X | 3840x2160 | 1.0 | yes, about 6 fps |
-| `play-X-1440p.ps1` | Series X | 2560x1440 | 1.0 | not yet |
-| `play-X-1080-1440p.ps1` | Series X | 1920x1080 to 2560x1440, picked by the title's own dynamic resolution (`-Lowest 1080`) | 0.75 to 1.0 | not yet (on an RTX 4060 Ti about 13% shorter frames than 1440p: 57.0 and 59.6 ms against 66.0 and 67.9) |
+| `play-X-1440p.ps1` | Series X | 2560x1440 | 1.0 | not yet on the 5070; on an RTX 5080 about 32 fps in the world (62 windows over 317 s, the median of the window medians 31.4 ms, 38 of 10,195 frames over 100 ms, none over 1 s but the 3.4 s of the first stream), the card's own memory 13,899 MB of its 15,209 MB budget |
+| `play-X-1080-1440p.ps1` | Series X | 1920x1080 to 2560x1440, picked by the title's own dynamic resolution (`-Lowest 1080`) | 0.75 to 1.0 | not yet on the 5070 (on an RTX 4060 Ti about 13% shorter frames than 1440p: 57.0 and 59.6 ms against 66.0 and 67.9); on an RTX 5080 about 27 fps shown (26.6 fps over 78 s, the median of the window medians 35.7 ms, no frame over 100 ms), the card's own memory 1.9 GB - the same cadence as the fixed presets, so on this card the dynamic range costs nothing and gains nothing against the 1440p preset |
 | `play-X-1080p.ps1` | Series X | 1920x1080 | 0.75 | about 7 fps in the Series X baseline |
-| `play-X-720p.ps1` | Series X | 1280x720 | 0.5 | not yet |
-| `play-X-540p.ps1` | Series X | 960x540 | 0.375 | not yet |
-| `play-X-480p.ps1` | Series X | 853x480 | 0.3333 | not yet |
+| `play-X-720p.ps1` | Series X | 1280x720 | 0.5 | not yet on the 5070; on an RTX 5080 about 27 fps shown (two starts, 26.8 fps each over 88 s, the median of the window medians 35.7 ms both, no frame over 100 ms), the card's own memory 1.9 GB. The three 720p and 480p starts land within 0.3 fps of each other, so between render scale 0.444 and 0.667 the frame time is set by the one thread and the 28 fps generation cap, not by the card |
+| `play-X-540p.ps1` | Series X | 960x540 | 0.375 | not yet on the 5070; on an RTX 5080 about 27 fps shown (26.5 fps over 78 s, the median of the window medians 35.7 ms, no frame over 100 ms), the card's own memory 3.2 GB |
+| `play-X-480p.ps1` | Series X | 853x480 | 0.3333 | not yet on the 5070; on an RTX 5080 the median of the window medians 37.1 ms (941 frames over 70 s, the first window's 227 ms is the boot, nothing over 100 ms after it), the card's own memory 6.1 GB. Its average is below the 540p start's because its first window is still streaming |
 
 What to expect:
 
@@ -590,7 +628,11 @@ What to expect:
   The 3072 MiB cap from [PR #6](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/6)
   let eligible title memory windows use CPU-mapped VRAM while the card had room.
   The launcher sets it by itself on PCs with under 48 GB of RAM (Windows lets
-  the card share half the RAM), unless the card has under 6 GB, and leaves it
+  the card share half the RAM), unless the card the runtime takes has under
+  6 GB of its own, or under 11.5 GB on a PC with 20 GB or more (there the
+  card's memory is what the textures lack: on an RTX 3080 10 GB with 32 GB,
+  twice the textures stayed alive without the windows,
+  [docs/findings.md](docs/findings.md)), and leaves it
   off otherwise. It only takes effect where the card has GPU upload heaps
   (resizable BAR, and a Windows and driver that offer it): without them the
   runtime logs once that the cap does nothing. Pass a cap in
@@ -602,6 +644,32 @@ If the menu works but loading a scene or entering the world closes the game, see
 the [Windows memory troubleshooting guide](docs/windows-memory.md). It covers
 committed-memory and page-file sizing on 32 GB and 48 GB RAM systems (including
 the ~58.8 GB Series X commit target) as well as 8 GB VRAM GPUs.
+
+### FSR 4 on AMD cards (experimental)
+
+On an AMD card the title's upscale (Series S) can be made by AMD's own PC FSR 4
+upscaler instead of the plain stretch. It is off by default and has not been run
+in the game yet: it needs testers with an RDNA 2, 3 or 4 card (RX 6000, 7000 or
+9000, or a Radeon 680M/780M/890M/8060S).
+
+1. Fetch AMD's DLLs once, the upscaler included (about 85 MB, from AMD's GitHub,
+   checked by size, hash, SHA-256 and AMD's signature):
+   `Get-AMD-FidelityFX.cmd -Upscaler` (or `scripts\get-amd-fidelityfx.ps1 -Upscaler`).
+2. Start Series S as usual with the upscale asked of FSR 4:
+   `scripts\play-nvidia.ps1 -Log -More @{LEONIDA_UPSCALE='fsr4'}`.
+3. In the log (`-Log` prints where: `%LOCALAPPDATA%\Leonida\logs\play-*.log`), look for `FSR 4: AMD's upscaler loaded` (which card, which
+   providers the DLL offers and which was picked), `FSR 4: context made` and
+   `FSR 4: first upscale recorded`. A line starting `FSR 4:` with "stays a
+   stretch" says why it did not run; the game then goes on stretched.
+
+Report on the pull request, or in the coordination issue under
+`D3D12-FSR4-PC-UPSCALER`: the card and driver, those `FSR 4:` lines, the fps
+with and without `LEONIDA_UPSCALE='fsr4'` at the same place, and a screenshot of
+each. If the picture is wrong (ghosting, smearing, wrong brightness), a second
+run with the context's flags set by hand helps tell why:
+`-More @{LEONIDA_UPSCALE='fsr4'; LEONIDA_FSR4_FLAGS='0x68'}` (`ffx_upscale.h`'s
+flags: 0x68 is inverted depth, automatic exposure and dynamic resolution;
+unset: the title's own, which the log's `FSR 4: context made` line shows).
 
 ### More than one card, and other cards
 
@@ -681,13 +749,34 @@ commits taken from elsewhere name the commit and its author.
   copied beside its recording (003e55a), and what the submitting thread waits for translated first
   (ac97e48); the views of tables read in place left as brought up to date while the list's epoch stands
   (1d52e85, `LEONIDA_ENTRY_ONCE`, on), and, off unless asked for, the per-thread caches of views and placed
-  textures' answers (242d0c6) and a list keeping its dynamic slots' resources once (1641cb6).
+  textures' answers (242d0c6) and a list keeping its dynamic slots' resources once (1641cb6); the profiler's
+  card time zones and `CardRow` (`cardzones`, reference 459db13).
 - **[crossducking/RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN)** (GPL-3.0): tables made afresh
   known by what they hold (its wave 15 notes; written anew here, `LEONIDA_CONTENT_TABLES`, off).
+- **[RicerBoy/DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot)** (larp-DILIH, GPL-3.0): the NVIDIA
+  driver shader cache's views taken out of the working set (`LEONIDA_DRIVER_CACHE_TRIM`); for the title's ray-traced
+  shadow quality (`LEONIDA_RT_QUALITY`, `leonida-loader/src/title_settings.rs`), the sun's Medium floor
+  (`crates/larp-hle/src/settings.rs`) and the preset table (`launcher/Launcher.cs`), written anew here (the lamps
+  also held at Medium).
+- **[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)** (GPL-3.0-or-later), by gamingwithhomie and cnf:
+  the title memory kept by the title's own announcements (`LEONIDA_EVENT_MEMORY`), including the heap's copy queue;
+  for `LEONIDA_RT_QUALITY` (`leonida-loader/src/title_settings.rs`, written anew here), the settings block's apply
+  function, its entry bytes and the ray-tracing fields' offsets (its `crates/larp-game/src/hooks.rs` and
+  `settings.rs`); the idea of rounding a reciprocal a rounding reads to the nearest float (commit 9b3d8db by
+  Dr.Jumbled; `leonida-shader/src/emit/rcp_rounding.rs`, written anew here); with the owner's written agreement to
+  credit them here and in no file header.
 - **[XCL](https://github.com/xcl-dev/xcl)** (GPL-2.0-only) by ivall and the XCL team: its decoder of the console
   CPU's instructions (`insn.rs`, unchanged as `leonida-loader/src/console_insn_decode.rs`) and its emulation of
   those a PC's CPU lacks (`eh.rs` `emulate_console_only`, in `console_insn.rs`) are ported here; it was also read
   for how the same title behaves under another layer.
+- **[D3D12 Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator)** by AMD (MIT, v3.3.0 as
+  released): vendored unchanged in `crates/leonida-gpu/d3d12ma/` with its `LICENSE.txt` and `NOTICES.txt`, for the
+  placement of textures in heaps (`texheap`, with the layer's C functions over it in `shim.cpp`).
+- **TrustNo1/Darner** (GPL-3.0-or-later): the hit triangles' real positions under hardware ray tracing
+  (`LEONIDA_HW_RT_POSITIONS`, off): the translator's read of a hit vertex from a pool of positions and the pool,
+  its ranges and the pass that writes the copies (Darner 75577da4), adapted to this tree's host side.
+- **recklessfish/CNF-Larp** (GPL-3.0-or-later): the layout of that pool of positions, its instance arrays and the
+  pass that writes the copies, which Darner took from it.
 - This fork's changes were made with [Claude Code](https://claude.com/claude-code).
 
 ## License

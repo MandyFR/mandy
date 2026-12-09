@@ -775,12 +775,14 @@ fn log_memory() {
     let stagings = crate::texture::let_go();
     let census = crate::resource::census();
     let kinds: Vec<u64> = crate::resource::KINDS.iter().map(|k| k.load(Relaxed)).collect();
-    let card = crate::host::host()
+    // The host device as made already: a log line does not make it (from
+    // Darner d130dbc6, GPL-3.0, itself after an earlier port's fix).
+    let card = crate::host::made_host()
         .and_then(|h| h.video_memory())
         .unwrap_or_default();
     // Everything the system says of the two memory groups, beside the
     // budget and use the lines below print.
-    if let Some(h) = crate::host::host() {
+    if let Some(h) = crate::host::made_host() {
         h.log_video_memory("with the memory line");
     }
     // What the device itself holds of it, counted where it is made and
@@ -808,13 +810,12 @@ fn log_memory() {
     let kept = crate::pipeline::kept();
     tracing::info!(
         "memory kept beside the lines below: {} shader containers {:.0} MB, {} translations \
-         {:.0} MB; the pipeline library's file {:.0} MB (its last save wrote {:.0} MB)",
+         {:.0} MB; the last pipeline save found {:.0} MB of blobs written",
         kept[0],
         mb(kept[1]),
         kept[2],
         mb(kept[3]),
         mb(kept[4]),
-        mb(kept[5]),
     );
     tracing::info!(
         "memory of textures: {} title textures have no host copy yet ({:.0} MB of title memory); \
@@ -973,8 +974,7 @@ fn log_memory() {
          made by the host, {} preludes made for them, private bytes grew {:.0} MB while \
          lists were made; twins of depth textures: {:.0} MB; host copies of \
          placed textures whose title memory is not mapped any more (estimate): {:.0} MB, of \
-         them still shown by a descriptor slot {:.0} MB; the pipeline library's mapped file \
-         let go from memory so far: {:.0} MB; our own blocks of 32 MB and more, in MB: {}",
+         them still shown by a descriptor slot {:.0} MB; our own blocks of 32 MB and more, in MB: {}",
         views[6],
         views[7],
         views[3],
@@ -986,7 +986,6 @@ fn log_memory() {
         mb(census[7]),
         mb(census[8]),
         mb(census[9]),
-        mb(kept[6]),
         big_blocks(),
     );
     // The view table's entries by kind: how many of each are occupied
@@ -1134,6 +1133,7 @@ pub(crate) fn recorded_op(
     }
     add(C::RecordCalls, 1);
     add(C::RecordNs, ns);
+    leonida_core::title_stats::add(leonida_core::title_stats::Cat::ListCall, 1, ns);
     if !RECORDED_SINCE.load(Relaxed) && !RECORDED_SINCE.swap(true, Relaxed) {
         let began = now_us().saturating_sub(ns / 1000);
         add(C::UntilRecordUs, began.saturating_sub(PRESENTED_AT.load(Relaxed)));
@@ -1348,7 +1348,7 @@ pub(crate) fn log(frames: f64) {
     );
     tracing::info!(
         "waits for the write trackers' locks per frame, all threads (number, time): {}",
-        crate::watch::lock_waits(frames as f64)
+        crate::watch::lock_waits(frames)
     );
     if let Some(line) = crate::host::fronts_line() {
         tracing::info!("{line}");

@@ -45,6 +45,7 @@
 //! line.
 
 use std::collections::VecDeque;
+use std::sync::atomic::Ordering::{Acquire, Release};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -574,7 +575,7 @@ impl Work for Job {
             &Ask::Wait(fence, value) => crate::fence::completed(fence as This) >= value,
             Ask::Value(wait) => super::value_met(wait),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
-            &Ask::Alias(number) => ALIAS_DONE.load(Relaxed) >= number,
+            &Ask::Alias(number) => ALIAS_DONE.load(Acquire) >= number,
         }
     }
 
@@ -837,6 +838,7 @@ fn started() -> bool {
             // SAFETY: this thread's own priority.
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
             crate::cores::keep_on_fast_cores("leonida-submit");
+            leonida_tracy::thread_name("leonida-submit");
             OURS.set(true);
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| LANE.serve()));
             if ended.is_err() {
@@ -880,6 +882,8 @@ static ALIAS: Mutex<(VecDeque<(u64, AliasWork)>, bool)> = Mutex::new((VecDeque::
 static ALIAS_MORE: Condvar = Condvar::new();
 /// How many were asked for, and how many are done.
 static ALIAS_SENT: AtomicU64 = AtomicU64::new(0);
+/// Stored with `Release` once the page tables are written, read with
+/// `Acquire`: a thread that sees the mappings done sees them.
 static ALIAS_DONE: AtomicU64 = AtomicU64::new(0);
 static ALIAS_WAITERS: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 /// Since the last frame-rate line: batches done, and the microseconds they took the mapping thread.
@@ -931,7 +935,7 @@ fn alias_worker() {
         ALIAS_STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         {
             let _held = ALIAS_WAITERS.0.lock().unwrap_or_else(|e| e.into_inner());
-            ALIAS_DONE.store(number, Relaxed);
+            ALIAS_DONE.store(number, Release);
         }
         ALIAS_WAITERS.1.notify_all();
         LANE.wake();
@@ -940,12 +944,12 @@ fn alias_worker() {
 
 /// Until the mappings numbered `number` are done.
 fn alias_wait(number: u64) {
-    if ALIAS_DONE.load(Relaxed) >= number {
+    if ALIAS_DONE.load(Acquire) >= number {
         return;
     }
     let _waiting = crate::timeline::span("the line: waiting for page mappings");
     let mut held = ALIAS_WAITERS.0.lock().unwrap_or_else(|e| e.into_inner());
-    while ALIAS_DONE.load(Relaxed) < number {
+    while ALIAS_DONE.load(Acquire) < number {
         held = ALIAS_WAITERS.1.wait_timeout(held, Duration::from_millis(2)).unwrap_or_else(|e| e.into_inner()).0;
     }
 }

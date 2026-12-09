@@ -7,6 +7,9 @@ tool puts the 64-bit d3d12.dll and d3d12core.dll of one pinned release, with its
 source is, into the package folder, so a Linux player needs nothing else for D3D12 (scripts/play-linux.sh installs
 them into Leonida's own Wine prefix). Every download is checked against the SHA-256 pinned below.
 
+On NVIDIA, 3.1's dxil-spirv gives some of the title's shaders invalid SPIR-V and the driver crashes on them:
+scripts/build_vkd3d_proton.py builds the pinned master commit that fixes it, into the same folder layout.
+
 Standard library only (Python 3.14 or newer: compression.zstd reads the release's .tar.zst).
 
     python -I scripts/fetch_vkd3d_proton.py --out dist/linux/vkd3d-proton

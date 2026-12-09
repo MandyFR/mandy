@@ -110,6 +110,27 @@ unless you add the `x86_64-pc-windows-msvc` Rust target or pass a prebuilt stati
 `-DLEONIDA_XMA2_DECODER_LIB=<path>`, built yourself from this checkout's `runtime/xma_decoder` with the command in
 [runtime/xma_decoder/README.md](../runtime/xma_decoder/README.md).
 
+### The D3D12 runtime (`leonida.exe`)
+
+`leonida.exe` cross-builds without xwin, with [llvm-mingw](https://github.com/mingw-w64/llvm-mingw)'s `bin` first on
+`PATH` and Rust's `x86_64-pc-windows-gnullvm` target for the pinned toolchain. From `d3d12/`:
+
+```sh
+rustup target add x86_64-pc-windows-gnullvm
+export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS="-C target-feature=+crt-static"
+cargo build --release --target x86_64-pc-windows-gnullvm -p leonida
+```
+
+It exports `D3D12SDKVersion` and `D3D12SDKPath` and delay-loads `d3d12.dll` as the MSVC build does
+(`d3d12/apps/leonida/build.rs`); `d3d12/apps/leonida/tests/agility.rs` checks both under Wine:
+
+```sh
+CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUNNER=wine \
+  cargo test --target x86_64-pc-windows-gnullvm -p leonida --test agility
+```
+
+Point `LEONIDA_RUNTIME` of `scripts/play-linux.sh` at `d3d12/target/x86_64-pc-windows-gnullvm/release/leonida.exe`.
+
 ### Which Wine
 
 Both runtimes keep the title's graphics memory write-watched (`MEM_WRITE_WATCH`;
@@ -145,6 +166,22 @@ lower both columns.
 `ntdll.so` found, when `wine --version` is older than 10.7), or when the kernel is older than 6.7. It still starts
 the game. `LEONIDA_WINE_CHECK=0` leaves the line out. Ubuntu 24.04 ships Wine 9.0 and Debian 13 ships 10.0. There,
 put Proton's `files/bin` or a Wine 11 build first on `PATH`.
+
+### VKD3D-Proton for the D3D12 runtime
+
+`scripts/play-linux.sh` runs the `d3d12/` runtime under Wine with the VKD3D-Proton in `vkd3d-proton/` beside it.
+On NVIDIA, use a source build of a pinned master commit:
+
+```sh
+python3 -I scripts/build_vkd3d_proton.py --out dist/linux/vkd3d-proton
+```
+
+It needs git, meson, ninja, glslang and MinGW-w64 (`sudo apt install meson ninja-build glslang-tools mingw-w64
+mingw-w64-tools`) and takes about three minutes. The 3.1 release (`scripts/fetch_vkd3d_proton.py`) translates some
+of the title's shaders to SPIR-V that `spirv-val` rejects, and NVIDIA's driver crashes on those in
+`vkCreateGraphicsPipelines` or `vkCreateComputePipelines`. The rewritten dxil-spirv structurizer in the pinned
+commit gives valid SPIR-V for all of them. Once a release carries it, `fetch_vkd3d_proton.py` moves to that release
+and the source build is no longer needed.
 
 ### Why there is no native Linux `gta6rt`
 

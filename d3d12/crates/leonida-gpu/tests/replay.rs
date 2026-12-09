@@ -187,13 +187,21 @@ fn mesh(device: &ID3D12Device, blend: D3D12_BLEND_DESC) -> Option<(Made, ID3D12C
             SizeInBytes: size_of::<Stream>(),
             pPipelineStateSubobjectStream: (&raw mut stream).cast(),
         };
-        let library: ID3D12PipelineLibrary1 = device
-            .cast::<ID3D12Device1>()
-            .unwrap()
-            .CreatePipelineLibrary::<ID3D12PipelineLibrary>(&[])
-            .unwrap()
-            .cast()
-            .unwrap();
+        // An empty library as a null blob of length 0: the windows crate
+        // would pass an empty slice's dangling pointer, which VKD3D-Proton
+        // refuses with E_INVALIDARG (as `pipeline::library` does it).
+        let device1 = device.cast::<ID3D12Device1>().unwrap();
+        let mut raw = std::ptr::null_mut();
+        (Interface::vtable(&device1).CreatePipelineLibrary)(
+            device1.as_raw(),
+            std::ptr::null(),
+            0,
+            &ID3D12PipelineLibrary::IID,
+            &mut raw,
+        )
+        .ok()
+        .unwrap();
+        let library: ID3D12PipelineLibrary1 = ID3D12PipelineLibrary::from_raw(raw).cast().unwrap();
         {
             let made: ID3D12PipelineState = device
                 .cast::<ID3D12Device2>()
@@ -1593,6 +1601,40 @@ fn check(player: &mut Player, options: &Options, expected: &Outcome, what: &str)
     report
 }
 
+/// Whether this session shows windows at all. A service window station has no desktop, and there
+/// `ShowWindow` leaves `IsWindowVisible` 0 for every window, a plain `STATIC` one included and with
+/// `SW_SHOW` as well as `SW_SHOWNOACTIVATE` (measured: station `Service-0x0-…`). This test makes a
+/// swap chain for a window, so where no window can be shown at all it would be measuring the session
+/// instead of the recorder.
+fn session_shows_windows() -> bool {
+    // SAFETY: a plain window of this thread's own, destroyed before returning.
+    let made = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            w!("shown?"),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            64,
+            64,
+            None,
+            None,
+            None,
+            None,
+        )
+    };
+    let Ok(hwnd) = made else {
+        return false;
+    };
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let visible = IsWindowVisible(hwnd).as_bool();
+        let _ = DestroyWindow(hwnd);
+        visible
+    }
+}
+
 #[test]
 fn a_frame_is_recorded_and_replayed() {
     let debug = std::env::var_os("LEONIDA_TEST_D3D_DEBUG").is_some();
@@ -1610,6 +1652,14 @@ fn a_frame_is_recorded_and_replayed() {
         eprintln!("no adapter: skipped");
         return;
     };
+    // An adapter is not enough: a swap chain for an `HWND` also needs a desktop. A service window
+    // station has none, and there `CreateSwapChainForHwnd` answers `DXGI_ERROR_NOT_CURRENTLY_AVAILABLE`
+    // (0x887A0022) instead of a chain, which would be reported as a failure of this test rather than as
+    // a session that cannot present. Measured on the box this was written on, `Service-0x0-…` station.
+    if !session_shows_windows() {
+        eprintln!("no desktop: skipped (a swap chain for an HWND needs one)");
+        return;
+    }
     let own = table_of(&device);
     // Without the recorder.
     let without = {

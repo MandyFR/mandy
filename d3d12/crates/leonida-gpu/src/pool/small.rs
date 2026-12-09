@@ -116,13 +116,13 @@ fn take_with<B: Clone>(
     make: impl FnOnce() -> Option<B>,
 ) -> Option<(Piece, B, bool)> {
     match returned(pool, back).take_or_need(len, ALIGN, now(), Ripe::ALL) {
-        Taken::Piece(piece, memory, again, _) => return Some((piece, memory, again)),
+        Taken::Piece(piece, memory, used, _) => return Some((piece, memory, used != 0)),
         Taken::Refused => return None,
         Taken::NeedBlock => {}
     }
     let _grow = grow.lock().unwrap_or_else(|e| e.into_inner());
     match returned(pool, back).take_or_need(len, ALIGN, now(), Ripe::ALL) {
-        Taken::Piece(piece, memory, again, _) => return Some((piece, memory, again)),
+        Taken::Piece(piece, memory, used, _) => return Some((piece, memory, used != 0)),
         Taken::Refused => return None,
         Taken::NeedBlock => {}
     }
@@ -132,7 +132,7 @@ fn take_with<B: Clone>(
         Some(memory) => {
             pool.add(memory, 0);
             match pool.take_or_need(len, ALIGN, now(), Ripe::ALL) {
-                Taken::Piece(piece, memory, again, _) => Some((piece, memory, again)),
+                Taken::Piece(piece, memory, used, _) => Some((piece, memory, used != 0)),
                 _ => None,
             }
         }
@@ -494,15 +494,15 @@ mod tests {
         assert!(MINE.pool().take(64 << 10, ALIGN, 0, &mut make).is_none());
         assert_eq!(made, 1);
         let mut pool: Pool<u32> = Pool::new(KEPT);
-        let (a, _, again_a) = pool.take(64 << 10, ALIGN, 0, || Some(7)).unwrap();
+        let (a, _, used_a) = pool.take(64 << 10, ALIGN, 0, || Some(7)).unwrap();
         let (b, _, _) = pool.take(128 << 10, ALIGN, 0, || Some(8)).unwrap();
-        assert!(!again_a);
+        assert_eq!(used_a, 0);
         assert_eq!(pool.blocks(), 1);
         assert!(b.start >= a.start + a.len || a.start >= b.start + b.len);
         pool.give_at(a, 0);
-        let (c, _, again_c) = pool.take(64 << 10, ALIGN, 0, || Some(9)).unwrap();
+        let (c, _, used_c) = pool.take(64 << 10, ALIGN, 0, || Some(9)).unwrap();
         assert_eq!(c, a);
-        assert!(again_c, "a piece used before is said to be, and is zeroed");
+        assert_eq!(used_c, c.len, "the reused piece must be cleared");
         assert_eq!(pool.blocks(), 1);
         // Back's drop puts the piece in the queue, and the pool's next use
         // takes it from there.

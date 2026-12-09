@@ -284,6 +284,67 @@ fn reflect_most() -> f32 {
     set
 }
 
+/// A share of 0 to 1 (`None`: unset, empty or not a number in that range).
+fn share(set: &str) -> Option<f32> {
+    set.trim().parse().ok().filter(|v: &f32| v.is_finite() && (0.0..=1.0).contains(v))
+}
+
+/// Leonida: the share of the reflections kept by the rays-off path
+/// (`LEONIDA_REFLECT_MISS=<0 to 1>`; unset: 1, all of it, as before), applied
+/// right after `CS_UpdateHistory` before [`reflect_most`]'s bound. 0 is what
+/// the two other ports show without ray tracing tier 1.1: there the programs
+/// that trace are never dispatched (their structure view is not bound), so no
+/// missed ray ever brings the sky into the reflections.
+///
+/// Why: with `LEONIDA_BVH_MISS=1` every reflection ray of the title ends at the
+/// root of its walk (`emit/intersect.rs` `bvh`: the `MISS` words), so the
+/// title shades every one as a miss, with its sky (`CS_RayMiss*`), on every
+/// glossy texel whatever way it faces: car paint and white buses reflect the
+/// open sky along their sides and under them, where the title's own rays find
+/// the road and the car's shade (`-HardwareRT` shades them normally). The
+/// bound of [`reflect_most`] is one level for the whole picture (half the mean
+/// light of the screen): outdoors in daylight that is about the sky's level, so
+/// it hardly bites there. `LEONIDA_AB=<s>,LEONIDA_REFLECT_MISS` turns it on
+/// (the value asked, or 0) and off by turns.
+fn reflect_miss() -> f32 {
+    static SET: OnceLock<Option<f32>> = OnceLock::new();
+    let set = *SET.get_or_init(|| {
+        let v = share(&std::env::var("LEONIDA_REFLECT_MISS").unwrap_or_default());
+        if let Some(v) = v {
+            tracing::info!(share = v, "reflections of the rays-off path kept at that share (LEONIDA_REFLECT_MISS)");
+        }
+        v
+    });
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("LEONIDA_REFLECT_MISS") {
+        return if on { set.unwrap_or(0.0) } else { 1.0 };
+    }
+    set.unwrap_or(1.0)
+}
+
+/// Leonida: [`reflect_most`] bounds a reflection by the light around its own
+/// place on the screen (the stand-in's estimate there, the one the diffuse
+/// light is raised to) instead of the mean of the whole screen
+/// (`LEONIDA_REFLECT_LOCAL=1`; off by default). A car's side in its own shade
+/// then reflects no more than that shade has around it, not half the sunlit
+/// street's mean. `LEONIDA_AB=<s>,LEONIDA_REFLECT_LOCAL` turns it on and off by
+/// turns.
+fn reflect_local() -> bool {
+    static SET: OnceLock<bool> = OnceLock::new();
+    let set = *SET.get_or_init(|| crate::switch::on("LEONIDA_REFLECT_LOCAL"));
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("LEONIDA_REFLECT_LOCAL") {
+        return on;
+    }
+    set
+}
+
+/// Whether the reflections' guard after `CS_UpdateHistory` has anything to do:
+/// a bound (`most` > 0) or a share under 1.
+fn reflect_guarded(most: f32, miss: f32) -> bool {
+    most > 0.0 || miss < 1.0
+}
+
 /// The least diffuse light the estimate gives
 /// (`LEONIDA_AMBIENT_FLOOR=<level>`, with `LEONIDA_AMBIENT` a number; unset
 /// or 0: no floor), a warm fill shaded in creases as the constant stand-in
@@ -360,20 +421,33 @@ fn shade() -> [f32; 2] {
 const SOURCE: &str = r#"
 #if defined(PLACE) || defined(GATHER) || defined(RAISE)
 #define RESOLVE_DEPTH
-#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), DescriptorTable(SRV(t0))"
+#define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), DescriptorTable(SRV(t0))"
 #else
-#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #endif
+// (The depth-aware estimate's `grid`: cells as fine as the points, CX and CY
+// given before this text.)
+#ifndef FINE_GRID
 #define CX 64
 #define CY 36
+#endif
 #define CELLS (CX * CY)
 #define PX 160
 #define PY 90
+#ifdef DEPTH_WEIGHT
+// (The depth-aware estimate's `depth`.) From DEPTHS on, seven a cell: the
+// depth of each of the 25 places of the cell the keep reads, written by
+// `place` from the resolve's depth (0 until then).
+#define DEPTHS (2 * CELLS + 1)
+#endif
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float unused;
     float jump; float fresh; float dt; float lowest;
+    // The reflections' guard: the share of them kept, and 1 to bound them by the
+    // light around their own place rather than the whole screen's.
+    float miss; float local_bound; float spare0; float spare1;
 };
 // Cells: the light they send out (then, at CELLS, the slow mean), from
 // CELLS + 1 on where they are.
@@ -381,6 +455,14 @@ RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+
+// Negative or non-finite colour is no light in that channel.
+float clean_channel(float value) {
+    return asuint(value) < 0x7f800000u ? value : 0.0;
+}
+float3 clean_light(float3 value) {
+    return float3(clean_channel(value.r), clean_channel(value.g), clean_channel(value.b));
+}
 
 #ifdef RESOLVE_DEPTH
 Texture2D<float> depth : register(t0);
@@ -391,6 +473,17 @@ float3 seen(int2 p, float2 size) {
     float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
 }
+// The surface's facing at a texel, towards the eye, from the depth `step` texels
+// around (the side nearer in depth on each axis, as `raise` takes it).
+float3 facing(int2 p, float2 size, int step) {
+    float3 c = seen(p, size);
+    float3 l = seen(p + int2(-step, 0), size), r = seen(p + int2(step, 0), size);
+    float3 u = seen(p + int2(0, -step), size), d = seen(p + int2(0, step), size);
+    float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
+    float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
+    float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
+    return dot(n, c) > 0.0 ? -n : n;
+}
 #endif
 
 #ifdef KEEP
@@ -398,23 +491,62 @@ RWTexture2D<float3> radiance : register(u0);
 [RootSignature(RS)]
 [numthreads(8, 4, 1)]
 void keep(uint3 at : SV_DispatchThreadID) {
+#ifdef FINE_GRID
+    if (at.x >= CX || at.y >= CY) return;
+#endif
     uint w, h;
     radiance.GetDimensions(w, h);
     float3 sum = 0;
+#ifdef DEPTH_WEIGHT
+    // The places at the depth the cell is placed at count, those of what lies
+    // behind or before it hardly: a cell on a car's edge does not hold the
+    // sunlit street beyond it at the car's place. The weight is the one
+    // `raise` takes the four points around by. (No depth placed yet: all alike.)
+    uint cell = at.y * CX + at.x;
+    float ref = cells[CELLS + 1 + cell].z;
+    float whole = 0;
+#endif
     for (uint y = 0; y < 5; y++) for (uint x = 0; x < 5; x++) {
         uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
         float3 c = max(radiance[p], 0.0);
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
         // Lamps and glints count, but not for everything.
+#ifdef DEPTH_WEIGHT
+        uint s = y * 5 + x;
+        float z = cells[DEPTHS + cell * 7 + s / 4][s & 3];
+        float wgt = ref > 0.0 && z > 0.0 ? 1.0 / (0.02 + abs(z - ref) / ref) : 1.0;
+        sum += wgt * (c / max(1.0, dot(c, LUMA) / 20.0));
+        whole += wgt;
+#else
         sum += c / max(1.0, dot(c, LUMA) / 20.0);
+#endif
     }
+#ifdef DEPTH_WEIGHT
+    cells[cell] = float4(sum / max(whole, 1e-6), 1.0);
+#else
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
+#endif
 }
+#ifdef FINE_GRID
+// Six times the cells: one thread would take them in a row.
+groupshared float3 mean_part[256];
+[RootSignature(RS)]
+[numthreads(256, 1, 1)]
+void mean(uint3 lane : SV_GroupThreadID) {
+    float3 part = 0;
+    for (uint k = lane.x; k < CELLS; k += 256) part += cells[k].rgb;
+    mean_part[lane.x] = part;
+    GroupMemoryBarrierWithGroupSync();
+    if (lane.x != 0) return;
+    float3 sum = 0;
+    for (uint i = 0; i < 256; i++) sum += mean_part[i];
+#else
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void mean() {
     float3 sum = 0;
     for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
+#endif
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
     // (`jump` > 0: a change of more than that factor either way is
@@ -432,35 +564,78 @@ void mean() {
 [RootSignature(RS)]
 [numthreads(8, 4, 1)]
 void place(uint3 at : SV_DispatchThreadID) {
+#ifdef FINE_GRID
+    if (at.x >= CX || at.y >= CY) return;
+#endif
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(CX, CY)), size);
     cells[CELLS + 1 + at.y * CX + at.x] = float4(p, p.z * p.z);
+#ifdef DEPTH_WEIGHT
+    // The depth at each of the places the next keep reads (as it finds them,
+    // by their share of the picture).
+    uint cell = at.y * CX + at.x;
+    for (uint k = 0; k < 7; k++) {
+        float4 z4 = 0;
+        for (uint j = 0; j < 4; j++) {
+            uint s = k * 4 + j;
+            if (s < 25) {
+                float2 o = (float2(s % 5, s / 5) + 0.5) / 5.0;
+                z4[j] = seen(int2((float2(at.xy) + o) * size / float2(CX, CY)), size).z;
+            }
+        }
+        cells[DEPTHS + cell * 7 + k] = z4;
+    }
+#endif
 }
 #endif
 
 #ifdef GATHER
+groupshared float4 tile_pos[64];
+groupshared float3 tile_light[64];
 [RootSignature(RS)]
-[numthreads(8, 2, 1)]
-void gather(uint3 at : SV_DispatchThreadID) {
-    float2 size = float2(width, height);
-    float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
-    float r2 = 0.25 + 0.0025 * p.z * p.z;
+[numthreads(8, 8, 1)]
+void gather(uint3 at : SV_DispatchThreadID, uint lid : SV_GroupIndex) {
+    bool active = at.x < PX && at.y < PY;
+    float3 p = 0;
+    float3 n = 0;
+    float r2 = 0;
+    if (active) {
+        float2 size = float2(width, height);
+        int2 texel = int2((float2(at.xy) + 0.5) * size / float2(PX, PY));
+        p = seen(texel, size);
+        r2 = 0.25 + 0.0025 * p.z * p.z;
+        // (`LEONIDA_AMBIENT_COSINE`: the point's facing, over about a third of the grid's spacing.)
+        if (COSINE) n = facing(texel, size, max(int(size.x / float(PX * 3)), 1));
+    }
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
-    for (uint i = 0; i < CELLS; i++) {
-        float4 c = cells[CELLS + 1 + i];
-        float3 L = cells[i].rgb;
-        float3 d = c.xyz - p;
-        float dd = dot(d, d);
-        float w = c.w / (dd + r2);
-        float3 dir = d / sqrt(dd + 0.25 * r2);
-        whole += w;
-        toward += w * dir;
-        light += w * L;
-        red += w * L.r * dir;
-        green += w * L.g * dir;
-        blue += w * L.b * dir;
+    for (uint base = 0; base < CELLS; base += 64) {
+        uint idx = base + lid;
+        tile_pos[lid] = cells[CELLS + 1 + idx];
+        tile_light[lid] = cells[idx].rgb;
+        GroupMemoryBarrierWithGroupSync();
+        if (active) for (uint j = 0; j < 64; j++) {
+            float4 c = tile_pos[j];
+            float3 L = tile_light[j];
+            float3 d = c.xyz - p;
+            float dd = dot(d, d);
+            float w = c.w / (dd + r2);
+            float3 dir = d / sqrt(dd + 0.25 * r2);
+            // A surface takes light from what lies before it, by the cosine: not
+            // from its own plane (a sunlit road lit again by its own sunlit
+            // cells) nor from behind it. (A little of everything stays, so that
+            // a point no cell faces is not left with nothing.)
+            if (COSINE) w *= 0.02 + saturate(dot(d * rsqrt(max(dd, 1e-6)), n));
+            whole += w;
+            toward += w * dir;
+            light += w * L;
+            red += w * L.r * dir;
+            green += w * L.g * dir;
+            blue += w * L.b * dir;
+        }
+        GroupMemoryBarrierWithGroupSync();
     }
+    if (!active) return;
     whole = max(whole, 1e-6);
     light /= whole;
     toward /= whole;
@@ -523,12 +698,22 @@ RWTexture2D<uint> kept : register(u0);
 [numthreads(8, 8, 1)]
 void guard_reflect(uint3 at : SV_DispatchThreadID) {
     if (at.x >= width || at.y >= height) return;
-    float3 c = unpack(kept[at.xy]);
-    float y = dot(c, LUMA);
-    float peak = max(c.r, max(c.g, c.b));
-    c = lerp(c, y.xxx, saturate((peak / max(y, 1e-6) - 2.0) * 0.5));
-    float cap = unused * max(dot(cells[CELLS].rgb, LUMA), 0.05);
-    if (y > cap) c *= cap / y;
+    // (`miss`: the share kept, `LEONIDA_REFLECT_MISS`; 1 unless asked.)
+    float3 c = unpack(kept[at.xy]) * miss;
+    if (unused > 0.0) {
+        float y = dot(c, LUMA);
+        float peak = max(c.r, max(c.g, c.b));
+        c = lerp(c, y.xxx, saturate((peak / max(y, 1e-6) - 2.0) * 0.5));
+        float around = dot(cells[CELLS].rgb, LUMA);
+        if (local_bound > 0.5) {
+            // The stand-in's light around this place of the screen (`LEONIDA_REFLECT_LOCAL`).
+            uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(width, height) * float2(PX, PY)), uint2(PX - 1, PY - 1));
+            uint at0 = (q.y * PX + q.x) * 3;
+            around = clean_channel(dot(float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w), LUMA));
+        }
+        float cap = unused * max(around, 0.05);
+        if (y > cap) c *= cap / y;
+    }
     kept[at.xy] = pack(c);
 }
 #endif
@@ -593,7 +778,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
-    found = any((asuint(found) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(found, 0.0);
+    found = clean_light(found);
     // At least the floor (`LEONIDA_AMBIENT_FLOOR`), shaded in creases as the rest.
     found = max(found, float3(1.0, 0.98, 0.94) * lowest * open);
     float3 was = unpack(light[p]);
@@ -624,10 +809,123 @@ void raise(uint3 at : SV_DispatchThreadID) {
 #endif
 "#;
 
-/// Bytes of the cells' buffer and of the points'.
+/// The passes' root constants, in dwords (the `Set` buffer of [`SOURCE`]).
+const WORDS: u32 = 20;
+
+/// Bytes of the cells' buffer and of the points' (the cells' with the
+/// depth-aware parts off: [`Aware::cell_bytes`] sizes it).
+#[cfg(test)]
 const CELLS: u64 = 64 * 36;
+#[cfg(test)]
 const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
+
+/// Leonida: what of the depth-aware estimate is asked for
+/// (`LEONIDA_AMBIENT_DEPTH_AWARE`; off by default, read once when the passes
+/// are made). `1` (or `on`, `true`): `depth` alone; `all`: both parts;
+/// otherwise a comma list of `depth` and `grid`. Off, the passes are compiled from the same text as
+/// before and give the same picture.
+///
+/// Why: in the shade beside a sunlit place (a car under a bridge, a sunlit
+/// street beyond it) a light seam showed around the car's outline on the
+/// road and its sills were too bright; with `LEONIDA_AMBIENT=0` both went.
+/// Each of the 64x36 cells averages 25 places of the picture (about 30x30
+/// pixels at 1080p) whatever their depth, and is put at the place of its
+/// centre: a cell on the car's edge holds the sunlit street seen beyond the
+/// car, put at the car, and the points of the road and sills around it take
+/// it, being close to it.
+///
+/// - `depth`: each place a cell averages counts by how near its depth is to
+///   the cell's own (the weight `raise` takes the four points around by,
+///   `1 / (0.02 + |z - z_cell| / z_cell)`); `place` notes the depths of the
+///   25 places, from the resolve's depth, for the next keep.
+/// - `grid`: cells as fine as the 160x90 points (about 12x12 pixels at
+///   1080p), so a cell straddles less; the gather then reads six times the
+///   cells, about six times its card time.
+///
+/// TrustNo1/Darner's reflection estimate (`DARNER_AMBIENT_SPECULAR`, its
+/// `reflect_light`, GPL-3.0-or-later) is what pointed here: it takes the
+/// light at a texel between the four points around by that depth weight;
+/// this applies the same weight one step before, inside the cells.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) struct Aware {
+    /// Places of a cell weighted by their depth.
+    pub(crate) depth: bool,
+    /// 160x90 cells instead of 64x36.
+    pub(crate) grid: bool,
+}
+
+impl Aware {
+    const OFF: Aware = Aware { depth: false, grid: false };
+
+    /// Cells across and down.
+    fn grid_size(self) -> (u32, u32) {
+        if self.grid { (160, 90) } else { (64, 36) }
+    }
+
+    fn cells(self) -> u64 {
+        let (x, y) = self.grid_size();
+        u64::from(x) * u64::from(y)
+    }
+
+    /// Bytes of the cells' buffer: the cells' light and places, the slow mean
+    /// and, with `depth`, seven float4 of depths a cell.
+    fn cell_bytes(self) -> u64 {
+        let cells = self.cells();
+        (2 * cells + 1 + if self.depth { 7 * cells } else { 0 }) * 16
+    }
+
+    /// Groups of the keep and the place (8x4 threads, a cell each).
+    fn cell_groups(self) -> (u32, u32) {
+        let (x, y) = self.grid_size();
+        (x.div_ceil(8), y.div_ceil(4))
+    }
+
+    /// The defines put before [`SOURCE`] (none when off).
+    fn defines(self) -> String {
+        let mut text = String::new();
+        if self.grid {
+            text.push_str("#define FINE_GRID\n#define CX 160\n#define CY 90\n");
+        }
+        if self.depth {
+            text.push_str("#define DEPTH_WEIGHT\n");
+        }
+        text
+    }
+}
+
+/// [`Aware`] from the setting's text.
+fn parse_aware(set: &str) -> Aware {
+    let set = set.trim().to_ascii_lowercase();
+    match set.as_str() {
+        "" | "0" | "off" | "false" => return Aware::OFF,
+        // `1` is the cheap part alone: `grid` costs about six times the gather's card time, so it is asked for by
+        // name (or `all`), never turned on unseen.
+        "1" | "on" | "true" => return Aware { depth: true, grid: false },
+        "all" => return Aware { depth: true, grid: true },
+        _ => {}
+    }
+    let mut aware = Aware::OFF;
+    for part in set.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        match part {
+            "depth" => aware.depth = true,
+            "grid" => aware.grid = true,
+            other => tracing::warn!(part = other, "LEONIDA_AMBIENT_DEPTH_AWARE: not depth or grid, left out"),
+        }
+    }
+    aware
+}
+
+fn aware() -> Aware {
+    static SET: OnceLock<Aware> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let aware = parse_aware(&std::env::var("LEONIDA_AMBIENT_DEPTH_AWARE").unwrap_or_default());
+        if aware != Aware::OFF {
+            tracing::info!(depth = aware.depth, grid = aware.grid, "the stand-in's estimate is depth-aware (LEONIDA_AMBIENT_DEPTH_AWARE)");
+        }
+        aware
+    })
+}
 
 struct Pass {
     root: ID3D12RootSignature,
@@ -642,6 +940,8 @@ struct Pass {
     reflect: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
+    /// What the passes were made with ([`aware`]).
+    aware: Aware,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
@@ -668,26 +968,53 @@ fn colour_drops() -> (bool, bool) {
     *ON.get_or_init(|| (crate::switch::on("LEONIDA_AMBIENT_GREEN"), crate::switch::on("LEONIDA_AMBIENT_BLUE")))
 }
 
-/// The passes' source for the part `part`, with the magenta, green and blue drops and the near estimate on
-/// or off as `[magenta, green, blue, near]` says.
-fn source(part: &str, [magenta, green, blue, near]: [bool; 4]) -> String {
+/// Leonida: whether the estimate weighs the light of each cell by the cosine between the point's facing and
+/// the way to the cell (`LEONIDA_AMBIENT_COSINE=1`; off by default until a run has shown it). Without it a
+/// point takes the mean of the cells around it whatever way it faces, its own plane included: a sunlit road
+/// is lit again by the sunlit road around it (the light the cells keep is the direct light the surfaces send
+/// out), white-grey with broad soft patches of the 64x36 cells, and the road beside a car takes the dark
+/// underside of the car as its light, a broad soft shade far around it. A surface is lit by what lies before
+/// it: its own plane and what is behind it count for (almost) nothing.
+fn cosine() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("LEONIDA_AMBIENT_COSINE"))
+}
+
+/// The passes' source for the part `part`, with the magenta, green and blue drops, the near estimate and the
+/// cosine weighing on or off as `[magenta, green, blue, near, cosine]` says.
+fn source(part: &str, [magenta, green, blue, near, cosine]: [bool; 5]) -> String {
     format!(
         "#define {part}\n#define MAGENTA_DROP {}\n#define GREEN_DROP {}\n#define BLUE_DROP {}\n\
-         #define NEAR_FOUND {}\n{SOURCE}",
+         #define NEAR_FOUND {}\n#define COSINE {}\n{SOURCE}",
         u32::from(magenta),
         u32::from(green),
         u32::from(blue),
         u32::from(near),
+        u32::from(cosine),
     )
 }
 
+/// [`source`] with the depth-aware parts asked for ([`Aware`]); off, the same text.
+fn source_aware(part: &str, options: [bool; 5], aware: Aware) -> String {
+    let text = source(part, options);
+    if aware == Aware::OFF { text } else { format!("{}{text}", aware.defines()) }
+}
+
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
+    make_aware(device, buffer, aware())
+}
+
+fn make_aware(
+    device: &ID3D12Device,
+    buffer: impl Fn(u64) -> Option<ID3D12Resource>,
+    aware: Aware,
+) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut resolve_root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
         let (green, blue) = colour_drops();
-        let options = [crate::toggled!("LEONIDA_AMBIENT_MAGENTA"), green, blue, near_found()];
-        let code = crate::host::compile(&source(part, options), entry, s!("cs_5_1"))?;
+        let options = [crate::toggled!("LEONIDA_AMBIENT_MAGENTA"), green, blue, near_found(), cosine()];
+        let code = crate::host::compile(&source_aware(part, options, aware), entry, s!("cs_5_1"))?;
         let root = if matches!(part, "PLACE" | "GATHER" | "RAISE") { &mut resolve_root } else { &mut root };
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
@@ -720,8 +1047,9 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         air,
         reflect,
-        cells: made(CELL_BYTES)?,
+        cells: made(aware.cell_bytes())?,
         points: made(POINT_BYTES)?,
+        aware,
     })
 }
 
@@ -736,9 +1064,20 @@ fn pass() -> Option<&'static Pass> {
     .as_ref()
 }
 
-fn uav_barrier(list: &ID3D12GraphicsCommandList) {
-    let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
-    // SAFETY: an open list; the barrier names no resource.
+fn uav_barrier(list: &ID3D12GraphicsCommandList, resource: Option<&ID3D12Resource>) {
+    let barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: borrowed until ResourceBarrier returns; never released by the barrier.
+                pResource: resource.map_or(std::mem::ManuallyDrop::new(None), |r| unsafe {
+                    std::mem::transmute_copy(r)
+                }),
+            }),
+        },
+        ..Default::default()
+    };
+    // SAFETY: an open list; any named resource remains live through the call.
     unsafe { list.ResourceBarrier(&[barrier]) };
 }
 
@@ -779,7 +1118,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Alpha && (constant > 0.0 || alpha() == 0.0) {
         return false;
     }
-    if role == Role::Reflect && (constant > 0.0 || reflect_most() == 0.0) {
+    if role == Role::Reflect && (constant > 0.0 || !reflect_guarded(reflect_most(), reflect_miss())) {
         return false;
     }
     // The first two of each role (one count for all hid the later roles).
@@ -796,7 +1135,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 16];
+    let mut words = [0u32; WORDS as usize];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -813,16 +1152,20 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Resolve {
         words[15] = floor().to_bits();
     }
+    words[16] = reflect_miss().to_bits();
+    words[17] = if reflect_local() { 1.0f32 } else { 0.0 }.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
     // these views need; buffers the list keeps.
     unsafe {
-        uav_barrier(l);
+        if role != Role::Resolve {
+            uav_barrier(l, None);
+        }
         // The depth is bound only where it is read: a table nobody sets is
         // undefined on some drivers.
         l.SetComputeRootSignature(if views.depth.is_some() { &pass.resolve_root } else { &pass.root });
-        l.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, WORDS, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.image);
         l.SetComputeRootUnorderedAccessView(2, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(3, pass.points.GetGPUVirtualAddress());
@@ -832,24 +1175,34 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
-            uav_barrier(l);
         };
+        let (cx, cy) = pass.aware.cell_groups();
         match role {
             Role::Radiance => {
-                run(&pass.keep, 8, 9, 1);
+                run(&pass.keep, cx, cy, 1);
+                uav_barrier(l, Some(&pass.cells));
                 run(&pass.mean, 1, 1, 1);
+                uav_barrier(l, Some(&pass.cells));
                 KEPT.store(true, Ordering::Relaxed);
             }
             Role::Air | Role::Alpha => {
-                run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2))
+                run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2));
+                uav_barrier(l, None);
             }
-            Role::Reflect => run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
+            Role::Reflect => {
+                run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                uav_barrier(l, None);
+            }
             Role::Resolve => {
                 if constant == 0.0 {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    run(&pass.place, cx, cy, 1);
+                    uav_barrier(l, Some(&pass.cells));
+                    run(&pass.gather, 20, 12, 1);
                 }
+                // Synchronizes both `pass.points` (from `gather`) and the title's `views.image` UAV write before `raise`.
+                uav_barrier(l, None);
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                uav_barrier(l, None);
             }
         }
     }
@@ -868,6 +1221,37 @@ mod tests {
         assert_eq!(parse("0.8"), Set::Estimate(0.8));
         assert_eq!(parse("constant:0.3"), Set::Constant(0.3));
         assert_eq!(parse("constant:nan"), Set::Off);
+    }
+
+    #[test]
+    fn reflection_shares() {
+        assert_eq!(share(""), None);
+        assert_eq!(share("0"), Some(0.0));
+        assert_eq!(share(" 0.25 "), Some(0.25));
+        assert_eq!(share("1"), Some(1.0));
+        assert_eq!(share("1.5"), None);
+        assert_eq!(share("-0.1"), None);
+        assert_eq!(share("nan"), None);
+        assert_eq!(share("off"), None);
+    }
+
+    /// The guard runs for a bound or a share under 1, and not when neither is asked.
+    #[test]
+    fn reflection_guard_runs_when_asked() {
+        assert!(!reflect_guarded(0.0, 1.0));
+        assert!(reflect_guarded(0.5, 1.0));
+        assert!(reflect_guarded(0.0, 0.0));
+        assert!(reflect_guarded(0.0, 0.25));
+        assert!(reflect_guarded(0.5, 0.0));
+    }
+
+    /// The reflections' guard compiles with every option on and off (no device needed).
+    #[test]
+    fn the_reflection_guard_compiles() {
+        for options in [[true; 5], [false; 5]] {
+            let compiled = crate::host::compile(&source("REFLECT", options), s!("guard_reflect"), s!("cs_5_1"));
+            assert!(compiled.as_ref().is_ok_and(|code| !code.is_empty()), "{options:?}: {compiled:?}");
+        }
     }
 
     #[test]
@@ -894,9 +1278,99 @@ mod tests {
     /// needed, unlike [`the_passes_build`]).
     #[test]
     fn the_colour_drops_compile() {
-        for options in [[true; 4], [false; 4]] {
+        for options in [[true; 5], [false; 5]] {
             let compiled = crate::host::compile(&source("RAISE", options), s!("raise"), s!("cs_5_1"));
+            assert!(compiled.as_ref().is_ok_and(|code| !code.is_empty()), "{options:?}: {compiled:?}");
+            let compiled = crate::host::compile(&source("GATHER", options), s!("gather"), s!("cs_5_1"));
             assert!(compiled.as_ref().is_ok_and(|code| !code.is_empty()), "{options:?}: {compiled:?}");
         }
     }
+
+    /// A single lit cell in the final tile reaches every point, including the
+    /// two live rows in the last group (`90 % 8 == 2`). Unwritten points retain NaNs.
+    #[test]
+    fn gather_dispatches_the_partial_group() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_FLOAT;
+
+        let Some(host) = host() else { return };
+        let pass = make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+        let (upload, data) = host.upload_buffer(CELL_BYTES + POINT_BYTES).expect("upload");
+        let back = host.read_back_buffer(POINT_BYTES).expect("readback");
+        let list = host.new_list().expect("list");
+        // SAFETY: the upload mapping has CELL_BYTES + POINT_BYTES bytes.
+        unsafe {
+            std::ptr::write_bytes(data, 0, CELL_BYTES as usize);
+            std::ptr::write_bytes(data.add(CELL_BYTES as usize), 0xff, POINT_BYTES as usize);
+            let light = data.add(((CELLS - 1) * 16) as usize).cast::<f32>();
+            light.write_unaligned(0.25);
+            light.add(1).write_unaligned(0.5);
+            light.add(2).write_unaligned(1.0);
+            data.add(((2 * CELLS) * 16 + 12) as usize).cast::<f32>().write_unaligned(4096.0);
+
+            let heap: ID3D12DescriptorHeap = host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            }).expect("descriptor heap");
+            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_FLOAT,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+                },
+            };
+            // A null texture SRV supplies zero depth at every sample.
+            host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv), heap.GetCPUDescriptorHandleForHeapStart());
+            let l = &list.list;
+            l.ResourceBarrier(&[
+                crate::host::transition(&pass.cells, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+                crate::host::transition(&pass.points, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            l.CopyBufferRegion(&pass.cells, 0, &upload, 0, CELL_BYTES);
+            l.CopyBufferRegion(&pass.points, 0, &upload, CELL_BYTES, POINT_BYTES);
+            l.ResourceBarrier(&[
+                crate::host::transition(&pass.cells, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                crate::host::transition(&pass.points, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            ]);
+            l.SetDescriptorHeaps(&[Some(heap.clone())]);
+            l.SetComputeRootSignature(&pass.resolve_root);
+            let mut words = [0u32; 16];
+            words[4] = 0.1f32.to_bits();
+            words[5] = 0.45f32.to_bits();
+            words[6] = 160;
+            words[7] = 90;
+            l.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+            l.SetComputeRootUnorderedAccessView(2, pass.cells.GetGPUVirtualAddress());
+            l.SetComputeRootUnorderedAccessView(3, pass.points.GetGPUVirtualAddress());
+            l.SetComputeRootDescriptorTable(4, heap.GetGPUDescriptorHandleForHeapStart());
+            l.SetPipelineState(&pass.gather);
+            l.Dispatch(20, 12, 1);
+            l.ResourceBarrier(&[crate::host::transition(&pass.points, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            l.CopyBufferRegion(&back, 0, &pass.points, 0, POINT_BYTES);
+            list.close();
+            host.execute(&[&list]);
+            host.device.GetDeviceRemovedReason().expect("gather execution");
+            let mut mapped = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut mapped)).expect("map points");
+            let points = std::slice::from_raw_parts(mapped.cast::<f32>(), (POINT_BYTES / 4) as usize);
+            for (point, values) in points.chunks_exact(12).enumerate() {
+                for (channel, expected) in [0.25f32, 0.5, 1.0].into_iter().enumerate() {
+                    let value = &values[channel * 4..channel * 4 + 4];
+                    assert!(value[..3].iter().all(|v| v.is_finite() && v.abs() < 1e-5), "point {point}, channel {channel}: {value:?}");
+                    assert!((value[3] - expected).abs() < 1e-5, "point {point}, channel {channel}: {value:?}");
+                }
+            }
+            back.Unmap(0, None);
+        }
+    }
 }
+
+#[cfg(test)]
+#[path = "ambient/raise_readback.rs"]
+mod raise_readback;
+
+#[cfg(test)]
+#[path = "ambient/depth_aware.rs"]
+mod depth_aware;

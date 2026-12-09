@@ -58,13 +58,20 @@ Discord: https://discord.gg/GrandTheftPC · Telegram: https://t.me/mandyport
 | On AMD | Radeon RX 6800 (driver 32.0.21030.2001), 6 cores, 32 GB, the same Series X settings without frame generation, 2026-11-30: **14 to 16 frames a second walking downtown** (median frame 61 to 69 ms) and about 13 driving; the opening mission about 19. There the thread that hands the work to the card is the wall (about 50 ms of each frame) and the card waits on it about 20 to 30 ms a frame |
 | Goal | a steady 30 rendered frames a second at Series X settings. **Not reached yet**: the frame rate is what most of the work goes into |
 | What works | loading a save into the open world; walking, driving, the phone, the HUD, the map, the weapon wheel and the pause menu; sound; Xbox and PlayStation pads and keyboard and mouse, each with its own button prompts; saving |
-| Not measured | how far the story plays, and how long a session lasts |
+| Story | from testers' reports, 2026-11-30 to 2026-12-02: the opening and the first missions play. One run on an RTX 4070 played 1 h 36 min into the second chapter with `LEONIDA_D3D12_BACKGROUND=0` ([report](https://github.com/ProjectLeonida/mandy/issues/2821#issuecomment-7358970014)); one on a Radeon RX 6600 (Series S profile, `main` with local changes) finished a mission and saved its progress 66 minutes in ([report](https://github.com/ProjectLeonida/mandy/issues/2570#issuecomment-7295536756)). How far the story plays past that is not measured yet |
+| Session length | from the same reports: about an hour with no stop on that RX 6600, and 1 h 36 min on that RTX 4070. On NVIDIA cards under Windows, the card being removed (`0x887A0005`) was reported on RTX 30, 40 and 50 cards, 3 to 28 minutes in and twice after more than an hour ([#2821](https://github.com/ProjectLeonida/mandy/issues/2821), [#3068](https://github.com/ProjectLeonida/mandy/issues/3068)); those reports give the time to the stop, not how many sessions it stops. With `LEONIDA_D3D12_BACKGROUND=0`, which takes effect only in Windows Developer Mode (the log then shows `ok=true`), three testers, all with Developer Mode on, ran 30 to 96 minutes with no removal (RTX 4060 Laptop [report](https://github.com/ProjectLeonida/mandy/issues/2821#issuecomment-7352177565), RTX 4080 SUPER [report](https://github.com/ProjectLeonida/mandy/issues/2821#issuecomment-7356953828), RTX 4070 [report](https://github.com/ProjectLeonida/mandy/issues/2821#issuecomment-7358970014)); one of them saw noticeably more stutter with it. On one RTX 3090 the game's own hang watchdog ends the run 8 to 9.5 minutes in the world, after a stall on the card (three runs, [report](https://github.com/ProjectLeonida/mandy/issues/2570#issuecomment-7290796294)). How often a session crashes has not been counted across PCs |
 
 On 2026-11-27 the same spot measured 12 to 13 frames a second, and `main` of that morning about 10. Since then the
 heap's buffer spans are kept indexed as slots change (`LEONIDA_INDEX_HEAP_SPANS`, on by default since 2026-11-30):
 1.6 ms off the frame's median on the RTX 4060 Ti standing, and about 5 ms walking on the RX 6800.
 
 ## Playing it
+
+> **Before you start.** By following these steps you agree to use only copies of
+> the program that you obtained lawfully, and you confirm that you own or are
+> otherwise authorised to use the copy you point this build at. The project does
+> not help you obtain it and does not support unlawfully obtained copies. If
+> that is not the case, do not continue.
 
 ### What you need
 
@@ -132,6 +139,7 @@ Useful switches of `scripts\play-d3d12.ps1` (the launcher's Settings page has th
 | `-MotionBlur` | the game's own motion blur (off by default: at this frame rate it smears in blocks on camera turns) |
 | `-FrameGen 2`…`6` with `-Dlss quality\|balanced\|performance\|ultra` | DLSS makes the output and frame generation shows 2 to 6 times the frames |
 | `-SeriesS` | the lighter Series S profile (720p rendered, DLSS to 1080p) |
+| `-SeriesS -SeriesSOutput 1440\|2160` | experimental, off by default: the Series S profile outputs 2560x1440 or 3840x2160 instead of 1920x1080 (`LEONIDA_SERIES_S_OUTPUT`), DLSS from a scene of 1280x720 at most. DLSS only: refused without it (the game stops at boot otherwise). 2160 needs more video memory (5.6 GB peak in Darner's one run). After Darner (Jesper-Andersson) |
 | `-RayTracing` | the game's real ray tracing: slower, shaders build for minutes the first time, not with frame generation |
 | `-HardwareRT` | a trial, in place of `-RayTracing`: the game's rays on the card's ray-tracing hardware (DXR 1.1). Not with frame generation ([details](d3d12/docs/fork-ray-tracing.md)) |
 | `-NoPrecompile` | skip shader translation and pipeline warming before starting |
@@ -145,7 +153,7 @@ In the game: **F1** settings (frame generation, frame-rate cap, DLSS and more; l
 **F3** the numbers panel, **F4** the trainer menu. The game's own 30 frames a second cap is lifted to 60 by the
 loader (after [VI-Patch](docs/vi_patch.md)). Keyboard and mouse are laid out as in Grand Theft Auto V on PC: click in
 the window to give it the mouse, Esc pauses and frees it; the full key table is in
-[d3d12/README.md](d3d12/README.md#keyboard-and-mouse). Lua mods go in `mods\` ([docs/lua-modding.md](docs/lua-modding.md)).
+[d3d12/README.md](d3d12/README.md#keyboard-and-mouse). Lua mods go in `mods\` ([docs/lua-modding.md](docs/lua-modding.md)). Native mod DLLs (experimental) go in `%LOCALAPPDATA%\leonida\native-mods\` ([docs/native-mods.md](docs/native-mods.md)).
 
 On Linux the same runtime runs under Wine/Proton with VKD3D-Proton: `scripts/play-linux.sh` ([docs/linux.md](docs/linux.md)).
 It has not been measured by the maintainer.
@@ -240,6 +248,29 @@ The biggest open pieces:
 Read [CONTRIBUTING.md](CONTRIBUTING.md) first: work is claimed before a pull request is opened. Never attach game
 files, extracted assets, generated shaders or logs that quote them to issues or pull requests.
 
+## Contributors
+
+Thank you to everyone who has contributed to Leonida Continued!
+
+<a href="https://github.com/ProjectLeonida/mandy/graphs/contributors">
+  <img
+    src="https://contrib.rocks/image?repo=ProjectLeonida/mandy&max=1000&columns=20"
+    alt="Leonida Continued contributors"
+  />
+</a>
+
+[View the contributor graph on GitHub](https://github.com/ProjectLeonida/mandy/graphs/contributors)
+
+## Repacks and third-party distributions
+
+This project does not collaborate with, endorse or support groups that
+repackage it with proprietary code, assets, keys or cracks. A package that
+bundles any of those is not this project, and problems caused by one are out of
+scope. Do not ask for, link to or distribute such packages here.
+
+If you share a build, share this repository's source and let each user supply
+their own copy. Do not put proprietary files in a release archive.
+
 ## Credits
 
 - Leonida (`ItsNotRexed/Leonida`, now private) by NotRexed and contributors: the original project, which this
@@ -252,6 +283,13 @@ files, extracted assets, generated shaders or logs that quote them to issues or 
   [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD), the cool_fox renderer, and more;
   [d3d12/README.md](d3d12/README.md#credits) lists them, and every commit taken from elsewhere names the commit and
   its author.
+- [Darner](https://git.gtahub.st/TrustNo1/Darner) by TrustNo1 (GPL-3.0-or-later): the mouse look hook, FSR
+  upscaling and frame generation work and the Series S output sizes, among others (with their Darner commits in [d3d12/README.md](d3d12/README.md)).
+- [larp](https://github.com/gamingwithhomie/larp), the CNF build (GPL-3.0-or-later), and its GIMZZY fork: the
+  title's detours (alias pool, write-combined heap on demand, streamed chunks, texture detail, freed view slots),
+  the card budget and pool sharing, the card fetches behind the compare, pipeline warming and the input hold at the
+  menu, the counted-loop and ray-guard shader rules, the BCPack cache, the entry hooks, the mouse look and the DSP
+  ramp.
 - [XCL](https://github.com/xcl-dev/xcl) (GPL-2.0-only) by ivall and the XCL team: the decoder of the console
   CPU's instructions and the emulation of those a PC's CPU lacks are ported from it
   (`d3d12/crates/leonida-loader/src/console_insn.rs`, the decoder unchanged), and its Direct3D 12 work was read for

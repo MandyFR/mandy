@@ -14,8 +14,8 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -26,7 +26,25 @@ use crate::{HleExport, HleModule};
 mod family;
 mod hid;
 mod kbm;
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet
+pub(crate) mod menumouse;
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet
+pub mod mnk;
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet
+mod script;
+/// SDL3's pads, beside XInput's (`LEONIDA_SDL_PATH`): declared, not chosen: the host pads still come from XInput
+/// (`host`) until a build turns it on.
+#[cfg(all(windows, feature = "vodka"))]
+#[allow(dead_code)] // not wired yet
+mod sdl;
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet: the reading calls, the changes' follow-up and the presents are the parent's
+mod stats;
 mod tape;
+mod taps;
 
 pub use family::Family;
 pub use kbm::{PlayerContext, driving_controls, player_context, player_context_wanted, set_player_context};
@@ -102,6 +120,87 @@ const DEVICES: usize = MOUSE + 1;
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
+
+/// Whether a pad of the host's (not the keyboard's stand-in) has pressed
+/// anything since the start. `stats` reads it; [`Packets`] sets it.
+#[cfg(feature = "vodka")]
+static HOST_PAD_USED: AtomicBool = AtomicBool::new(false);
+/// Per host slot: the times the host's state for it changed (its packet
+/// number), since the last report. `stats` reads it; see [`HOST_PAD_USED`]
+/// for what feeds it.
+#[cfg(feature = "vodka")]
+static HOST_PACKETS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
+/// Per host slot: by how much its packet number rose since the last report
+/// (above [`HOST_PACKETS`]: the host's state changed more than once between
+/// two polls). `stats` reads it; see [`HOST_PAD_USED`].
+#[cfg(feature = "vodka")]
+static HOST_PACKET_STEPS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
+
+/// Whether anything on the pad is pressed or held off its rest.
+#[cfg(feature = "vodka")]
+impl PadState {
+    fn pressed(&self) -> bool {
+        self.buttons != 0
+            || [self.left_trigger, self.right_trigger, self.left_x, self.left_y, self.right_x, self.right_y]
+                .iter()
+                .any(|v| v.abs() > 0.25)
+    }
+}
+
+/// What a read of a host slot with a pad feeds besides its state, for
+/// either host source: the counts of its packet number ([`HOST_PACKETS`],
+/// [`HOST_PACKET_STEPS`]), a debug line per press and release, and
+/// [`HOST_PAD_USED`]. The host's own source feeds it from XInput; the SDL
+/// one (`sdl`) from its count of the changes it sees.
+#[cfg(feature = "vodka")]
+#[derive(Default)]
+struct Packets {
+    /// The packet number last seen per slot.
+    packet: [Option<u32>; PADS],
+    /// Per slot, what was down when last read: XInput's button bits, and
+    /// above them the two triggers past half way.
+    down: [u32; PADS],
+}
+
+#[cfg(feature = "vodka")]
+impl Packets {
+    /// A read of `slot`: its packet number (a count of the host state's
+    /// changes), what is down (in [`Packets::down`]'s layout), its state.
+    fn read(&mut self, slot: usize, packet: u32, down: u32, pad: &PadState) {
+        let steps = self.packet[slot].map_or(0, |before| packet.wrapping_sub(before));
+        if self.packet[slot] != Some(packet) {
+            self.packet[slot] = Some(packet);
+            HOST_PACKETS[slot].fetch_add(1, Ordering::Relaxed);
+            HOST_PACKET_STEPS[slot].fetch_add(u64::from(steps), Ordering::Relaxed);
+        }
+        // A line per press and release, with the log's own time: beside
+        // the kernel's time for the same event (`evtest` on the pad) it
+        // gives the delay below this read.
+        if down != self.down[slot] {
+            tracing::debug!(
+                "input edge: host slot {slot} buttons {:#06x} -> {:#06x}, triggers down (left, right) {:?} -> {:?}, \
+                 packet number up {steps}",
+                self.down[slot] & 0xffff,
+                down & 0xffff,
+                (self.down[slot] >> 16 & 1, self.down[slot] >> 17 & 1),
+                (down >> 16 & 1, down >> 17 & 1),
+            );
+            self.down[slot] = down;
+        }
+        if pad.pressed() {
+            menumouse::on_pad_activity();
+            if !HOST_PAD_USED.load(Ordering::Relaxed) {
+                HOST_PAD_USED.store(true, Ordering::Relaxed);
+                tracing::debug!(slot, "input: a host pad is in use, the keyboard no longer presses the pads");
+            }
+        }
+    }
+
+    /// `slot` was found empty: the next pad there starts a count of its own.
+    fn gone(&mut self, slot: usize) {
+        self.packet[slot] = None;
+    }
+}
 
 /// The keyboard's stand-in gamepad as it was before `kbm` (`LEONIDA_KBM=classic` brings it back): (virtual key,
 /// button), in Leonida's layout (the one its Vulkan runtime's
@@ -249,6 +348,46 @@ impl MouseLook {
     }
 }
 
+/// Leonida: where the mouse's motion goes while the window holds the pointer (`LEONIDA_KEYBOARD=1`,
+/// `leonida_loader::keyboard_look`).
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LookRoute {
+    /// The right stick's push, as before the switch.
+    Stick,
+    /// The camera, 1:1: the counts go to the look hook.
+    Camera(i64, i64),
+    /// The weapon wheel (Tab held): the mouse points the right stick, at this point of the unit disc.
+    Wheel((f32, f32)),
+}
+
+/// Which way the motion goes: only with the look hook in the title (`hooked`) does it leave the stick.
+#[cfg(any(windows, test))]
+fn look_route(hooked: bool, wheel_held: bool, wheel_at: (f32, f32), dx: i64, dy: i64) -> LookRoute {
+    if !hooked {
+        LookRoute::Stick
+    } else if wheel_held {
+        LookRoute::Wheel(wheel_step(wheel_at, dx, dy))
+    } else {
+        LookRoute::Camera(dx, dy)
+    }
+}
+
+/// While the weapon wheel is held the mouse points the right stick instead: the point `at` moved by
+/// the counts and brought back into the unit disc (x right, y up).
+#[cfg(any(windows, test))]
+fn wheel_step(at: (f32, f32), dx: i64, dy: i64) -> (f32, f32) {
+    let (x, y) = (at.0 + dx as f32 / 120.0, at.1 - dy as f32 / 120.0);
+    let length = x.hypot(y).max(1.0);
+    (x / length, y / length)
+}
+
+/// F2 frees the pointer and takes it back: the new state of "free" after a poll that saw the key `down`.
+#[cfg(any(windows, test))]
+fn f2_free(was_down: bool, down: bool, free: bool) -> bool {
+    free ^ (down && !was_down)
+}
+
 /// Host input, or a fake in tests.
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
@@ -264,6 +403,11 @@ trait Source: Send {
     }
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+    /// Leonida: the same, as a job that needs no access to the source, to run after its lock is let go (the
+    /// driver call of the rumble thread). None: the source needs itself for it, `rumble` is called.
+    fn rumble_job(&mut self, _slot: usize, _low: u16, _high: u16) -> Option<Box<dyn FnOnce() + Send>> {
+        None
+    }
     /// Leonida: start of a poll, before the pads are read.
     fn begin(&mut self) {}
     /// Leonida: end of a poll, with the keys and the mouse look stick it read: where the kind of input in use is
@@ -275,6 +419,17 @@ trait Source: Send {
         false
     }
 }
+
+/// Leonida: whether the title's `SetRumble` only leaves the motor levels (an atomic per pad) for a thread of
+/// our own to set on the host (`LEONIDA_RUMBLE_THREAD=1`; off by default: the call sets them itself, under the
+/// source's lock the poll thread takes every millisecond, and the driver call can hold the title's thread up).
+fn rumble_thread() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("LEONIDA_RUMBLE_THREAD").is_some_and(|v| v == "1"));
+    *ON
+}
+
+/// A level asked for and not yet set: [`RUMBLE_SET`], the low motor's level << 16, the high motor's.
+const RUMBLE_SET: u64 = 1 << 32;
 
 /// How often the pads are looked at between polls ([`pad_quick`]).
 const PAD_LOOK: Duration = Duration::from_millis(1);
@@ -531,6 +686,8 @@ struct State {
     kbm: kbm::Kbm,
     /// Leonida: the pads taped to a file or played back from one (`tape`).
     tape: Option<tape::Tape>,
+    /// Leonida: the stand-in pad's key and mouse presses the title has not read yet (`taps`).
+    taps: taps::Taps,
     /// When the last poll ran (its readings' timestamp).
     polled: u64,
 }
@@ -546,6 +703,12 @@ pub struct Hub {
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
+    /// Leonida: `SetRumble` leaves its levels in `rumble_wanted` ([`rumble_thread`]).
+    rumble_deferred: AtomicBool,
+    /// Leonida: per host pad, then (the last) every host pad of the one pad: the newest levels not set yet.
+    rumble_wanted: [AtomicU64; PADS + 1],
+    /// Leonida: the thread that sets them, woken by `SetRumble`.
+    rumble_thread: OnceLock<std::thread::Thread>,
 }
 
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -582,9 +745,13 @@ impl Hub {
                 running: Vec::new(),
                 kbm: kbm::Kbm::new(keys),
                 tape: None,
+                taps: taps::Taps::default(),
                 polled: 0,
             }),
             returned: Condvar::new(),
+            rumble_deferred: AtomicBool::new(rumble_thread()),
+            rumble_wanted: [const { AtomicU64::new(0) }; PADS + 1],
+            rumble_thread: OnceLock::new(),
         }));
         // SAFETY: just allocated and never freed; nothing else sees it yet.
         unsafe {
@@ -599,8 +766,25 @@ impl Hub {
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::with(source, one_pad(), kbm::Config::from_env());
+        // The input statistics' line with each of the runtime's reports (the counters `Packets` feeds).
+        #[cfg(all(windows, feature = "vodka"))]
+        leonida_gpu::on_every_report(stats::report);
         hub.state().tape = tape::Tape::from_env();
         hub.poll();
+        if hub.rumble_deferred.load(Ordering::Relaxed) {
+            let thread = std::thread::spawn(move || {
+                let mut logged = false;
+                loop {
+                    std::thread::park();
+                    // A panic (the Sony writer) is logged once and must not end the thread.
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hub.apply_rumble())).is_err() && !logged {
+                        logged = true;
+                        tracing::error!("rumble thread: setting the motors panicked; carrying on");
+                    }
+                }
+            });
+            let _ = hub.rumble_thread.set(thread.thread().clone());
+        }
         std::thread::spawn(move || {
             if !pad_quick() {
                 loop {
@@ -621,6 +805,39 @@ impl Hub {
         hub
     }
 
+    /// Leonida: sets on the host the levels `SetRumble` left (the newest of each pad, once). What a job can do
+    /// without the source runs after its lock is let go.
+    fn apply_rumble(&self) {
+        for (index, wanted) in self.rumble_wanted.iter().enumerate() {
+            let wanted = wanted.swap(0, Ordering::Relaxed);
+            if wanted & RUMBLE_SET == 0 {
+                continue;
+            }
+            let (low, high) = ((wanted >> 16) as u16, wanted as u16);
+            let mut jobs = Vec::new();
+            {
+                let mut source = lock(&self.source);
+                let mut set = |source: &mut Box<dyn Source>, slot: usize| match source.rumble_job(slot, low, high) {
+                    Some(job) => jobs.push(job),
+                    None => source.rumble(slot, low, high),
+                };
+                if index == PADS {
+                    // The one pad is every host pad.
+                    for slot in 0..PADS {
+                        if source.pad(slot).is_some() {
+                            set(&mut source, slot);
+                        }
+                    }
+                } else {
+                    set(&mut source, index);
+                }
+            }
+            for job in jobs {
+                job();
+            }
+        }
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         lock(&self.state)
     }
@@ -636,6 +853,9 @@ impl Hub {
             source.observe(&keys, look);
             (pads, keys, mouse, look)
         };
+        // Leonida: the settings menu (F10) takes the input while it is open.
+        #[cfg(feature = "vodka")]
+        let (pads, keys, mouse, look) = menu_input(self.one_pad, pads, keys, mouse, look);
         let events = self
             .state()
             .poll(&self.devices, self.one_pad, pads, keys, mouse, look);
@@ -677,6 +897,121 @@ impl Hub {
     }
 }
 
+/// What the title is handed while the book of pipelines is made at its menu (`held`): every connected pad at rest, no
+/// keys, no mouse look. Not held: as read.
+fn held_at_menu(
+    held: bool,
+    pads: [Option<PadState>; PADS],
+    keys: Vec<KeyState>,
+    look: (f32, f32),
+    mouse: Option<MouseState>,
+) -> ([Option<PadState>; PADS], Vec<KeyState>, (f32, f32), Option<MouseState>) {
+    if held {
+        // (A mouse that is there stays there, at rest.)
+        (pads.map(|p| p.map(|_| PadState::default())), Vec::new(), (0.0, 0.0), mouse.map(|_| MouseState::default()))
+    } else {
+        (pads, keys, look, mouse)
+    }
+}
+
+/// Leonida: the settings menu's share of a poll (`crate::settings`): the actions held on the title's pad and on the
+/// keyboard, and whether the menu takes the input. While it does, the title gets every pad at rest, no keys, no
+/// mouse and no look. `LEONIDA_SETTINGS_MENU=0` leaves the menu out (the keys then reach the title as before).
+#[cfg(feature = "vodka")]
+fn menu_input(
+    one_pad: bool,
+    pads: [Option<PadState>; PADS],
+    mut keys: Vec<KeyState>,
+    mouse: Option<MouseState>,
+    look: (f32, f32),
+) -> ([Option<PadState>; PADS], Vec<KeyState>, Option<MouseState>, (f32, f32)) {
+    use crate::settings as menu;
+    /// F10, F7, the arrows, Enter, Escape, Tab, Page Up and Page Down.
+    const KEYS: [(u8, u32); 11] = [
+        (0x79, menu::TOGGLE),
+        (0x76, menu::FIRST_PERSON),
+        (0x26, menu::UP),
+        (0x28, menu::DOWN),
+        (0x25, menu::LEFT),
+        (0x27, menu::RIGHT),
+        (0x0D, menu::CONFIRM),
+        (0x1B, menu::BACK),
+        (0x09, menu::NEXT_PAGE),
+        (0x21, menu::PREV_PAGE),
+        (0x22, menu::NEXT_PAGE),
+    ];
+    const BUTTONS: [(u32, u32); 8] = [
+        (UP, menu::UP),
+        (DOWN, menu::DOWN),
+        (LEFT, menu::LEFT),
+        (RIGHT, menu::RIGHT),
+        (A, menu::CONFIRM),
+        (B, menu::BACK),
+        (LEFT_SHOULDER, menu::PREV_PAGE),
+        (RIGHT_SHOULDER, menu::NEXT_PAGE),
+    ];
+    /// The layer's own key (the on-screen panel's, and the first-person option's): the title never gets it.
+    const LAYER_KEY: u8 = 0x76;
+    static ENABLED: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("LEONIDA_SETTINGS_MENU").is_none_or(|v| v != "0"));
+    if !*ENABLED {
+        return (pads, keys, mouse, look);
+    }
+    let pad = if one_pad {
+        pads.into_iter().flatten().reduce(merged)
+    } else {
+        pads.iter().flatten().copied().reduce(merged)
+    }
+    .unwrap_or_default();
+    let mut held = KEYS
+        .iter()
+        .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
+        .fold(0, |all, (_, action)| all | action);
+    held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
+    // The left stick as a d-pad.
+    for (on, action) in [
+        (pad.left_y > 0.5, menu::UP),
+        (pad.left_y < -0.5, menu::DOWN),
+        (pad.left_x < -0.5, menu::LEFT),
+        (pad.left_x > 0.5, menu::RIGHT),
+    ] {
+        if on {
+            held |= action;
+        }
+    }
+    let anything = !keys.is_empty() || pad.pressed();
+    let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+    let taken = menu::input_with_keys(held, anything, &raw_vks);
+    keys.retain(|key| key.virtual_key != LAYER_KEY);
+    mnk::MENU_OPEN.store(taken, Ordering::Relaxed);
+    if taken {
+        (pads.map(|p| p.map(|_| PadState::default())), Vec::new(), mouse.map(|_| MouseState::default()), (0.0, 0.0))
+    } else {
+        (pads, keys, mouse, look)
+    }
+}
+
+/// Leonida: the right stick a script pushes (`leonida.look` of the Lua mods): the two axes' `f32` bit patterns in
+/// one word, so that both are read as set together.
+static SCRIPTED_LOOK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Leonida: pushes the right stick from a script, each axis -1..1 (0, 0 lets it go; what is not a number is 0).
+/// Unlike a key, it can be pushed part of the way, so the view turns slowly and without steps.
+pub fn set_scripted_look(x: f32, y: f32) {
+    let axis = |v: f32| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
+    let bits = u64::from(axis(x).to_bits()) | u64::from(axis(y).to_bits()) << 32;
+    SCRIPTED_LOOK.store(bits, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The script's push, none while the title's input is held at the menu (`held_at_menu`).
+fn scripted_look(held: bool) -> (f32, f32) {
+    if held {
+        return (0.0, 0.0);
+    }
+    let bits = SCRIPTED_LOOK.load(std::sync::atomic::Ordering::Relaxed);
+    (f32::from_bits(bits as u32), f32::from_bits((bits >> 32) as u32))
+}
+
 impl State {
     fn poll(
         &mut self,
@@ -688,8 +1023,18 @@ impl State {
         look: (f32, f32),
     ) -> Vec<Event> {
         let now = now();
+        // Leonida: while the book of pipelines is made at the menu the title gets pads at rest and no keys, and
+        // the mouse does not turn the camera.
+        let held = leonida_gpu::PIPELINES_HOLD_INPUT.load(std::sync::atomic::Ordering::Relaxed);
+        let (pads, keys, look, mouse) = held_at_menu(held, pads, keys, look, mouse);
         // Leonida: mouse look turns the camera through the right stick of the pad the title plays with.
-        let look = PadState { right_x: look.0, right_y: look.1, ..Default::default() };
+        // Leonida: a script's own push on the right stick (`set_scripted_look`) goes the same way, added to it.
+        let scripted = scripted_look(held);
+        let look = PadState {
+            right_x: (look.0 + scripted.0).clamp(-1.0, 1.0),
+            right_y: (look.1 + scripted.1).clamp(-1.0, 1.0),
+            ..Default::default()
+        };
         let mut pads = pads;
         let pad_keys = keys;
         let keys: Vec<KeyState> = pad_keys
@@ -700,13 +1045,17 @@ impl State {
         let mut events = std::mem::take(&mut self.pending);
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
         // Leonida: the keys and mouse buttons as a pad, by the table of what the player is in (`kbm`).
-        let stand_in = merged(self.kbm.pad(&pad_keys, kbm::measured(now), now), look);
+        let any_pad = pads.iter().any(Option::is_some);
+        // A tap shorter than the time between two of the title's frames stays pressed until it is read (`taps`),
+        // while the title is handed the stand-in.
+        let typed = self.kbm.pad(&pad_keys, kbm::measured(now), now);
+        let typed = self.taps.poll(typed, !held && (one_pad || !any_pad), now);
+        let stand_in = merged(typed, look);
         // The pads the title is handed: slots 0-3, then the stand-in (`FALLBACK`).
         let mut seen: tape::Pads = [None; PADS + 1];
         if one_pad {
             seen[FALLBACK] = Some(pads.into_iter().flatten().fold(stand_in, merged));
         } else {
-            let any_pad = pads.iter().any(Option::is_some);
             if let Some(first) = pads.iter_mut().flatten().next() {
                 *first = merged(*first, look);
             }
@@ -868,7 +1217,7 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
-    let state = hub.state();
+    let mut state = hub.state();
     let newest = |i: usize| {
         state.slots[i]
             .history
@@ -893,7 +1242,18 @@ extern "system" fn current_reading(
         sequence = found.map(|r| r.sequence),
         "current reading"
     );
-    hand(out, found)
+    // Leonida: the stand-in pad's presses in this reading are read (`taps`).
+    let stand_in = found.and_then(|r| match r.value {
+        Value::Pad(p) if std::ptr::eq(r.device, &hub.devices[FALLBACK]) => Some(p),
+        _ => None,
+    });
+    let result = hand(out, found);
+    if result == S_OK
+        && let Some(pad) = stand_in
+    {
+        state.taps.read(&pad);
+    }
+    result
 }
 
 /// The reading after (`forward`) or before `reference` on its device.
@@ -1204,6 +1564,16 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         unsafe { *params }
     };
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
+    let hub = device.hub();
+    if hub.rumble_deferred.load(Ordering::Relaxed) {
+        // Leonida: only the levels are left, the newest wins; our thread sets them on the host.
+        let wanted = RUMBLE_SET | u64::from(speed(low)) << 16 | u64::from(speed(high));
+        hub.rumble_wanted[if one_pad { PADS } else { device.index }].store(wanted, Ordering::Relaxed);
+        if let Some(thread) = hub.rumble_thread.get() {
+            thread.unpark();
+        }
+        return;
+    }
     let mut source = lock(&device.hub().source);
     if one_pad {
         // The one pad is every host pad.
@@ -1375,7 +1745,8 @@ mod host {
     use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_ESCAPE, VK_F2, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+        VK_TAB,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -1428,6 +1799,23 @@ mod host {
         }
     }
 
+    /// Our button bits as XInput's, for the bus [`Packets`]' edge lines carry (`sdl` maps SDL's buttons the same
+    /// way).
+    #[cfg(feature = "vodka")]
+    pub(super) fn xinput_buttons(buttons: u32) -> u16 {
+        BUTTONS.iter().filter(|(_, bit)| buttons & bit != 0).fold(0, |all, (host, _)| all | host)
+    }
+
+    /// What is down in [`Packets`]' layout: XInput's button bits, and above them the two triggers past half way
+    /// (as the SDL source's), for the edge lines.
+    #[cfg(feature = "vodka")]
+    fn packets_down(pad: &XINPUT_GAMEPAD) -> u32 {
+        const TRIGGER_DOWN: u8 = 128;
+        u32::from(pad.wButtons)
+            | (u32::from(pad.bLeftTrigger >= TRIGGER_DOWN) << 16)
+            | (u32::from(pad.bRightTrigger >= TRIGGER_DOWN) << 17)
+    }
+
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
@@ -1439,6 +1827,15 @@ mod host {
         /// The click that took the mouse is not the title's: the left button counts again once it is up.
         swallow_left: bool,
         left_was: bool,
+        /// `LEONIDA_KEYBOARD=1`: F2 freed the pointer (it is not taken again by a click until F2 is pressed
+        /// again, which also takes it without one), F2 as the last poll saw it, and the weapon wheel's point.
+        free: bool,
+        f2_was: bool,
+        retake: bool,
+        /// Leonida: a menu (F1, the trainer's) opened while the window held the mouse: it is taken back without a
+        /// click when the menus close.
+        menu_freed: bool,
+        wheel_at: (f32, f32),
         look: MouseLook,
         stick: (f32, f32),
         sampled: Option<Instant>,
@@ -1461,6 +1858,9 @@ mod host {
         /// [`Source::pads_changed`] last saw them.
         xin_packet: [Option<u32>; PADS],
         sony_changes: u64,
+        /// What each read of a slot feeds the report (`Packets`).
+        #[cfg(feature = "vodka")]
+        packets: Packets,
     }
 
     /// `LEONIDA_MOUSE_LOOK=0` turns mouse look off (and with it the click that takes the mouse).
@@ -1521,12 +1921,14 @@ mod host {
             if self.captured {
                 self.captured = false;
                 leonida_gpu::MOUSE_CAPTURED.store(false, std::sync::atomic::Ordering::Relaxed);
+                leonida_loader::keyboard_look::set_captured(false);
                 // SAFETY: null frees the cursor.
                 unsafe { ClipCursor(std::ptr::null()) };
                 tracing::info!("mouse look: the mouse is free");
             }
             self.look = MouseLook::default();
             self.stick = (0.0, 0.0);
+            self.wheel_at = (0.0, 0.0);
         }
 
         /// Takes the mouse on a click in the window, gives it back on Esc, a menu or focus loss, and while it is
@@ -1541,7 +1943,23 @@ mod host {
             }
             let menus = leonida_menu::is_open()
                 || leonida_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
-            let Some(window) = window.filter(|_| look_enabled() && !menus) else {
+            // `LEONIDA_KEYBOARD=1`: F2 frees the pointer and takes it back (only the title's own window sees it).
+            if leonida_loader::keyboard_look::asked() {
+                let f2 = window.is_some() && down(VK_F2);
+                let was_free = self.free;
+                self.free = f2_free(self.f2_was, f2, self.free);
+                self.f2_was = f2;
+                self.retake = was_free && !self.free;
+                if self.free && !was_free {
+                    tracing::info!("mouse look: F2 freed the pointer");
+                }
+            }
+            if menus && self.captured {
+                self.menu_freed = true;
+            }
+            // Back from a menu that freed the mouse: taken again as a click would (in the window, not by F2's choice).
+            let back_from_menu = !menus && std::mem::take(&mut self.menu_freed) && !self.free;
+            let Some(window) = window.filter(|_| look_enabled() && !menus && !self.free) else {
                 self.release();
                 return None;
             };
@@ -1558,12 +1976,13 @@ mod host {
             if just_taken {
                 let inside = (client.left..client.right).contains(&point.x)
                     && (client.top..client.bottom).contains(&point.y);
-                if !(clicked && inside) {
+                if !((clicked || self.retake || back_from_menu) && inside) {
                     return None;
                 }
                 self.captured = true;
-                self.swallow_left = true;
+                self.swallow_left = clicked;
                 leonida_gpu::MOUSE_CAPTURED.store(true, std::sync::atomic::Ordering::Relaxed);
+                leonida_loader::keyboard_look::set_captured(true);
                 tracing::info!("mouse look: the window holds the mouse (Esc frees it)");
             } else if down(VK_ESCAPE) {
                 self.release();
@@ -1588,6 +2007,10 @@ mod host {
 
     /// Leonida: the buttons the trainer menu keeps from the title (XInput's bits), taken from a pad of ours.
     fn withhold(mut pad: PadState) -> PadState {
+        // Leonida: the F1 settings menu takes the whole pad while it is open.
+        if leonida_menu::pad_taken() {
+            return PadState::default();
+        }
         let mask = leonida_menu::withheld_pad();
         for (host, bit) in BUTTONS {
             if mask & host != 0 {
@@ -1601,6 +2024,8 @@ mod host {
         fn xinput_pad(&mut self, slot: usize) -> Option<PadState> {
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 self.xin_last[slot] = None;
+                #[cfg(feature = "vodka")]
+                self.packets.gone(slot);
                 return None;
             }
             let mut state = XINPUT_STATE::default();
@@ -1608,15 +2033,24 @@ mod host {
             if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
                 self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
                 self.xin_last[slot] = None;
+                #[cfg(feature = "vodka")]
+                self.packets.gone(slot);
                 return None;
             }
             self.empty_until[slot] = None;
             // Leonida: while the trainer menu (`leonida-menu`, F4) is open,
             // the buttons it reads are kept from the title.
             state.Gamepad.wButtons &= !leonida_menu::withheld_pad();
+            // Leonida: the F1 settings menu takes the whole pad while it is open (sticks and triggers too).
+            if leonida_menu::pad_taken() {
+                state.Gamepad = Default::default();
+            }
             #[allow(unused_mut)]
             let mut pad = convert(&state.Gamepad);
             self.xin_last[slot] = Some(pad);
+            // The counts of the packet number, the edge lines and "a host pad is in use" (`stats`).
+            #[cfg(feature = "vodka")]
+            self.packets.read(slot, state.dwPacketNumber, packets_down(&state.Gamepad), &pad);
             // The scripted keys (`LEONIDA_KEYS`) also press the first
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
@@ -1729,16 +2163,23 @@ mod host {
             if focused_window().is_some() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
-                let held: Vec<u8> = (0x08..=0xFE_u8)
-                    .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
-                    // Leonida: the keys the trainer menu reads, while it is open
-                    // (and so from the stand-in pad, which is made of these).
-                    .filter(|&vk| !leonida_menu::withheld_key(vk))
-                    // SAFETY: plain queries.
-                    .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
-                    .collect();
-                self.real_keys.extend(held.iter().map(|&vk| KeyState { virtual_key: vk, ..Default::default() }));
-                down.extend(held);
+                // Pushed straight onto `down`, with no vector of their own (from Darner e22666af,
+                // GPL-3.0, itself after an earlier port's change): only the scripted keys, which
+                // come first, can repeat a key found here, as each one is found once.
+                let scripted_keys = down.len();
+                for vk in 0x08..=0xFE_u8 {
+                    if !(0x10..=0x12).contains(&vk)
+                        && !down[..scripted_keys].contains(&vk)
+                        // Leonida: the keys the trainer menu reads, while it is open
+                        // (and so from the stand-in pad, which is made of these).
+                        && !leonida_menu::withheld_key(vk)
+                        // SAFETY: a plain query.
+                        && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0
+                    {
+                        down.push(vk);
+                        self.real_keys.push(KeyState { virtual_key: vk, ..Default::default() });
+                    }
+                }
                 // Leonida: the mouse buttons are the stand-in pad's triggers (right button LT, left button RT);
                 // not while the trainer menu is open (the F1 menu returned above). With mouse look on, only while
                 // the window holds the mouse, and not the click that took it.
@@ -1777,13 +2218,33 @@ mod host {
             self.sampled = Some(now);
             let held = self.capture(window);
             if let Some((dx, dy)) = held {
-                self.stick = self.look.step(dx, dy, dt, look_tune());
+                let hooked = leonida_loader::keyboard_look::active();
+                match look_route(hooked, down(VK_TAB), self.wheel_at, dx, dy) {
+                    LookRoute::Stick => self.stick = self.look.step(dx, dy, dt, look_tune()),
+                    LookRoute::Camera(dx, dy) => {
+                        leonida_loader::keyboard_look::push_motion(dx, dy);
+                        self.wheel_at = (0.0, 0.0);
+                        self.stick = (0.0, 0.0);
+                    }
+                    LookRoute::Wheel(at) => {
+                        self.wheel_at = at;
+                        self.stick = (at.0, at.1);
+                    }
+                }
             } else {
                 self.look = MouseLook::default();
+                self.wheel_at = (0.0, 0.0);
                 self.stick = (0.0, 0.0);
             }
             if !*ENABLED {
                 return None;
+            }
+            // Leonida: while the F1 menu is open its cursor is the menu's: the title's mouse is held still, no button
+            // down (the menu's window procedures keep the wheel and the mouse messages from it too).
+            if leonida_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+                self.previous_cursor = None;
+                self.mouse.buttons = 0;
+                return Some(self.mouse);
             }
             if let Some((dx, dy)) = held {
                 // Held: the cursor stays at the centre, so the motion is the sample's distance from it.
@@ -1832,18 +2293,29 @@ mod host {
             self.stick
         }
 
+        fn rumble_job(&mut self, slot: usize, low: u16, high: u16) -> Option<Box<dyn FnOnce() + Send>> {
+            if self.sony_slot() == Some(slot) {
+                return None;
+            }
+            Some(Box::new(move || xinput_rumble(slot, low, high)))
+        }
+
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             if self.sony_slot() == Some(slot) {
                 self.sony.rumble(low, high);
                 return;
             }
-            let speeds = XINPUT_VIBRATION {
-                wLeftMotorSpeed: low,
-                wRightMotorSpeed: high,
-            };
-            // SAFETY: a valid vibration; an empty slot just fails.
-            unsafe { XInputSetState(slot as u32, &speeds) };
+            xinput_rumble(slot, low, high);
         }
+    }
+
+    fn xinput_rumble(slot: usize, low: u16, high: u16) {
+        let speeds = XINPUT_VIBRATION {
+            wLeftMotorSpeed: low,
+            wRightMotorSpeed: high,
+        };
+        // SAFETY: a valid vibration; an empty slot just fails.
+        unsafe { XInputSetState(slot as u32, &speeds) };
     }
 
     /// Debugging aid: `LEONIDA_KEYS=<seconds>:<key>,...` holds each key for
@@ -2026,6 +2498,23 @@ mod host {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_title_is_held_at_rest_while_the_book_is_made() {
+        let pressed = PadState { buttons: 1, ..Default::default() };
+        let pads = [Some(pressed), None, None, None];
+        let moved = Some(MouseState { buttons: 1, position_x: 5, ..Default::default() });
+        let (held, keys, look, mouse) = held_at_menu(true, pads, Vec::new(), (0.5, 0.5), moved);
+        assert_eq!(mouse, Some(MouseState::default()), "the mouse stays, at rest");
+        assert_eq!(held[0], Some(PadState::default()), "a connected pad stays connected, at rest");
+        assert!(held[1].is_none(), "an absent pad stays absent");
+        assert!(keys.is_empty());
+        assert_eq!(look, (0.0, 0.0));
+        let (free, _, look, mouse) = held_at_menu(false, pads, Vec::new(), (0.5, 0.5), moved);
+        assert_eq!(mouse, moved);
+        assert_eq!(free[0], Some(pressed));
+        assert_eq!(look, (0.5, 0.5));
+    }
     use std::sync::Arc;
 
     use super::*;
@@ -2334,6 +2823,72 @@ mod tests {
     }
 
     #[test]
+    fn the_mouse_goes_to_the_stick_unless_the_look_hook_is_in_the_title() {
+        // `LEONIDA_KEYBOARD` off (the hook is not placed): the stick's push, Tab or not, as before.
+        assert_eq!(look_route(false, false, (0.0, 0.0), 5, 5), LookRoute::Stick);
+        assert_eq!(look_route(false, true, (0.3, 0.1), 5, 5), LookRoute::Stick);
+        // On: the camera, or the wheel while Tab is held.
+        assert_eq!(look_route(true, false, (0.0, 0.0), 5, -3), LookRoute::Camera(5, -3));
+        assert_eq!(look_route(true, true, (0.0, 0.0), 60, -60), LookRoute::Wheel((0.5, 0.5)));
+    }
+
+    #[test]
+    fn the_wheel_stays_in_the_unit_disc() {
+        let (x, y) = wheel_step((0.9, 0.0), 1200, 0);
+        assert!((x.hypot(y) - 1.0).abs() < 1e-6 && y == 0.0);
+        assert_eq!(wheel_step((0.0, 0.0), 0, 0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn f2_flips_the_pointer_on_a_press_and_not_while_held() {
+        assert!(f2_free(false, true, false));
+        assert!(f2_free(true, true, true));
+        assert!(f2_free(true, false, true));
+        assert!(!f2_free(false, true, true));
+        assert!(!f2_free(true, false, false));
+    }
+
+    #[test]
+    fn tab_is_the_wheel_key_and_f2_drives_no_pad_button() {
+        // The key the weapon wheel follows (Tab) is the left shoulder on foot; F2 is no pad input at all.
+        let (hub, host) = fake();
+        host.lock().unwrap().keys = vec![key(0x09), key(0x71)];
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r), PadState { buttons: LEFT_SHOULDER, ..Default::default() });
+        release(r);
+    }
+
+    #[test]
+    fn a_tap_between_two_reads_reaches_the_title_once() {
+        // Space pressed and let go between two polls the title reads nothing between: its current reading still
+        // has A, once.
+        let (hub, host) = fake();
+        host.lock().unwrap().keys = vec![key(0x20)];
+        hub.poll();
+        host.lock().unwrap().keys.clear();
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r).buttons, A);
+        release(r);
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r), PadState::default());
+        release(r);
+        // With a host pad in the title's hands the stand-in is gone, and so is an unread tap.
+        host.lock().unwrap().keys = vec![key(0x20)];
+        hub.poll();
+        host.lock().unwrap().keys.clear();
+        host.lock().unwrap().pads[0] = Some(PadState::default());
+        hub.poll();
+        host.lock().unwrap().pads[0] = None;
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r), PadState::default());
+        release(r);
+    }
+
+    #[test]
     fn keys_feed_the_keyboard_and_the_stand_in_pad() {
         let (hub, host) = fake();
         let log = Log::default();
@@ -2458,6 +3013,24 @@ mod tests {
         if let Some(Value::Keys(k)) = &state.slots[KEYBOARD].history.back().map(|r| &r.value) {
             assert!(k.iter().all(|k| k.virtual_key == b'D'));
         }
+    }
+
+    #[test]
+    fn deferred_rumble_is_set_once_and_the_newest_wins() {
+        let (hub, host) = fake();
+        let device: *const Device = &hub.devices[1];
+        // Off: the call sets it itself.
+        set_rumble(device, &[1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(host.lock().unwrap().rumble, [(1, u16::MAX, 0)]);
+        host.lock().unwrap().rumble.clear();
+        // On: nothing reaches the host until the thread's turn, then only the last levels, once.
+        hub.rumble_deferred.store(true, Ordering::Relaxed);
+        set_rumble(device, &[1.0, 1.0, 0.0, 0.0]);
+        set_rumble(device, &[0.0, 1.0, 0.0, 0.0]);
+        assert!(host.lock().unwrap().rumble.is_empty());
+        hub.apply_rumble();
+        hub.apply_rumble();
+        assert_eq!(host.lock().unwrap().rumble, [(1, 0, u16::MAX)]);
     }
 
     #[test]

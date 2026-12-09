@@ -23,7 +23,7 @@
 //! `warm-bad.txt` and `LEONIDA_*` switches.
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -116,6 +116,9 @@ pub(super) fn start(lost: fn(usize, Arc<Pending>, bool)) {
             tracing::warn!(error = %e, "no thread for the driver's compiler crashes: they are not caught");
             return;
         }
+        // Where our own instructions are: a fault there is never the compiler's. Known before the handler is
+        // in place, so that no fault of ours is taken for the compiler's in between.
+        OWN_IMAGE.store(allocation_base(crashed as *const () as usize), Ordering::Release);
         // SAFETY: a handler that lives as long as the process.
         let registered = unsafe { AddVectoredExceptionHandler(1, Some(crashed)) };
         if registered.is_null() {
@@ -124,10 +127,23 @@ pub(super) fn start(lost: fn(usize, Arc<Pending>, bool)) {
             );
             return;
         }
-        // Where our own instructions are: a fault there is never the compiler's.
-        OWN_IMAGE.store(allocation_base(crashed as *const () as usize), Ordering::Release);
         tracing::info!("the driver's compiler crashing on a worker is caught (LEONIDA_COMPILER_GUARD=0: not)");
     });
+}
+
+/// The workers of a slot made only for the hold on the title (`LEONIDA_PRECOMPILE_ALL_CORES`).
+static EXTRA: [AtomicBool; MAX_SLOTS] = [const { AtomicBool::new(false) }; MAX_SLOTS];
+
+/// Marks the worker at `slot` as an extra one or not; the worker that replaces a lost one is marked as it was.
+pub(super) fn set_extra(slot: usize, extra: bool) {
+    if slot < MAX_SLOTS {
+        EXTRA[slot].store(extra, Ordering::Relaxed);
+    }
+}
+
+/// Whether the worker at `slot` is an extra one.
+pub(super) fn is_extra(slot: usize) -> bool {
+    slot < MAX_SLOTS && EXTRA[slot].load(Ordering::Relaxed)
 }
 
 /// The next worker's slot, for [`attach`].
@@ -270,23 +286,25 @@ fn take_job(slot: usize) -> Option<(Arc<Pending>, bool)> {
     jobs.get_mut(slot).and_then(Option::take)
 }
 
-/// The keys of the pipelines the compiler crashed on, loaded from
-/// `warm-bad.txt` beside the pipeline library on first use.
-static BAD_KEYS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// The keys of the pipelines `warm-bad.txt` beside the pipeline library
+/// lists (the compiler crashed on them, or they ended a precompile's
+/// process), loaded on first use, each with the reason its line gives.
+static BAD_KEYS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 
-pub(super) fn bad_keys<R>(f: impl FnOnce(&mut HashSet<String>) -> R) -> R {
+pub(super) fn bad_keys<R>(f: impl FnOnce(&mut HashMap<String, String>) -> R) -> R {
     let mut keys = BAD_KEYS.lock().unwrap_or_else(|e| e.into_inner());
     let keys = keys.get_or_insert_with(|| {
         super::library::folder()
             .and_then(|dir| std::fs::read_to_string(dir.join(BAD_FILE)).ok())
-            .map_or_else(HashSet::new, |listed| parse_bad(&listed))
+            .map_or_else(HashMap::new, |listed| parse_bad_for(&listed, current_fingerprint().as_deref()))
     });
     f(keys)
 }
 
-/// Whether `key` is a pipeline the driver's compiler crashed on before.
-pub(super) fn bad_key(key: &str) -> bool {
-    bad_keys(|keys| keys.contains(key))
+/// The reason `warm-bad.txt` gives for `key` ("" for a line that gives
+/// none), if it lists it: such a pipeline is not made.
+pub(super) fn bad_reason(key: &str) -> Option<String> {
+    bad_keys(|keys| keys.get(key).cloned())
 }
 
 /// Names `key` in `warm-bad.txt`, unless it is listed already (the file is
@@ -295,7 +313,7 @@ pub(super) fn note_bad(key: &str, note: &str) {
     let dir = super::library::folder();
     let added = bad_keys(|keys| match &dir {
         Some(dir) => add_bad(keys, dir, key, note),
-        None => keys.insert(key.to_owned()),
+        None => keys.insert(key.to_owned(), note.to_owned()).is_none(),
     });
     if added && dir.is_none() {
         tracing::warn!(
@@ -307,10 +325,11 @@ pub(super) fn note_bad(key: &str, note: &str) {
 
 /// Adds `key` to `listed`; if it is new, appends it to `warm-bad.txt` in
 /// `dir`. Whether it was new.
-fn add_bad(listed: &mut HashSet<String>, dir: &Path, key: &str, note: &str) -> bool {
-    if !listed.insert(key.to_owned()) {
+fn add_bad(listed: &mut HashMap<String, String>, dir: &Path, key: &str, note: &str) -> bool {
+    if listed.contains_key(key) {
         return false;
     }
+    listed.insert(key.to_owned(), note.to_owned());
     let written = std::fs::create_dir_all(dir)
         .and_then(|()| std::fs::OpenOptions::new().create(true).append(true).open(dir.join(BAD_FILE)))
         .and_then(|mut file| writeln!(file, "{key} {note}"));
@@ -324,15 +343,49 @@ fn add_bad(listed: &mut HashSet<String>, dir: &Path, key: &str, note: &str) -> b
     true
 }
 
-/// The keys `warm-bad.txt` lists: the first word of each line that is not a
-/// comment.
-fn parse_bad(listed: &str) -> HashSet<String> {
+/// The fingerprint `LEONIDA_WARM_BAD_FP=1` reads `warm-bad.txt` under: this run's translator and
+/// driver ([`super::known::fingerprint`]); none when the switch is off or the host is not up yet
+/// (then every line counts, the safe side).
+fn current_fingerprint() -> Option<String> {
+    (super::known::bad_fp_on() && crate::host::host().is_some()).then(super::known::fingerprint)
+}
+
+/// [`parse_bad`] for a run under `fingerprint`: a line `<key> fp=<other>` of another translator or
+/// driver does not keep its pipeline out (the precompile tried it again there); lines without a
+/// fingerprint do ([`super::known::bad_entry`]). `None`: every line, as [`parse_bad`].
+fn parse_bad_for(listed: &str, fingerprint: Option<&str>) -> HashMap<String, String> {
+    let Some(fingerprint) = fingerprint else { return parse_bad(listed) };
     listed
         .lines()
         .filter(|line| !line.trim_start().starts_with('#'))
-        .filter_map(|line| line.split_whitespace().next())
-        .map(str::to_owned)
+        .filter_map(|line| super::known::bad_entry(line, fingerprint))
+        .map(|(key, why)| (key.to_owned(), why.to_owned()))
         .collect()
+}
+
+/// The keys `warm-bad.txt` lists, each with the reason its line gives
+/// ([`super::known::bad_why`]): the first word of each line that is not a
+/// comment, nor the line of a precompile's process that was interrupted
+/// ([`super::known::interrupted`]: no pipeline's fault).
+fn parse_bad(listed: &str) -> HashMap<String, String> {
+    use super::known::{bad_why, interrupted};
+    listed
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .filter_map(|line| Some((line.split_whitespace().next()?, bad_why(line))))
+        .filter(|(_, why)| !interrupted(why))
+        .map(|(key, why)| (key.to_owned(), why.to_owned()))
+        .collect()
+}
+
+/// What the run says of a pipeline it does not make because `warm-bad.txt`
+/// lists it, with the reason the line gives (`why`) if it gives one.
+pub(super) fn not_made(why: &str) -> String {
+    if why.is_empty() {
+        "not made: listed in warm-bad.txt".to_owned()
+    } else {
+        format!("not made: listed in warm-bad.txt ({why})")
+    }
 }
 
 #[cfg(test)]
@@ -353,21 +406,70 @@ mod tests {
         assert!(!handles(EXCEPTION_ACCESS_VIOLATION, 1, 0x8, true));
     }
 
+    /// Under `LEONIDA_WARM_BAD_FP=1` a line of another fingerprint no longer keeps its pipeline out
+    /// of the run; one of this fingerprint, or without one, does.
+    #[test]
+    fn warm_bad_lines_of_another_fingerprint_do_not_keep_a_pipeline_out() {
+        let (a, b, c) = ("0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210", "00112233445566778899aabbccddeeff");
+        let (now, then) = ("00000000000000aa", "00000000000000bb");
+        let listed = format!("# {a}
+{a} fp={then} crashed
+{b} fp={now} crashed
+{c} exit code 1
+");
+        let kept = parse_bad_for(&listed, Some(now));
+        assert!(!kept.contains_key(a) && kept.contains_key(b) && kept.contains_key(c));
+        // Without a fingerprint (switch off): the first word of every line, as before.
+        let all = parse_bad_for(&listed, None);
+        assert!(all.contains_key(a) && all.contains_key(b) && all.contains_key(c));
+        assert_eq!(all, parse_bad(&listed));
+    }
+
+    /// A line of a precompile's process that was interrupted (`exit code: 0xc000013a`, Ctrl+C or
+    /// its console closed) keeps no pipeline out of the run, with the fingerprint switch or
+    /// without; a crash's line does, and keeps its reason. Comments stay comments.
+    #[test]
+    fn an_interrupted_precompile_keeps_no_pipeline_out_of_the_run() {
+        let (a, b) = ("0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210");
+        let (c, d) = ("00112233445566778899aabbccddeeff", "ffeeddccbbaa99887766554433221100");
+        let now = "00000000000000aa";
+        let listed = format!(
+            "# {d} exit code: 0xc0000005\n{a} exit code: 0xc000013a\n{b} exit code: 0xc0000005\n{c} fp={now} EXIT CODE: 0XC000013A\n"
+        );
+        for fingerprint in [None, Some(now)] {
+            let kept = parse_bad_for(&listed, fingerprint);
+            assert!(!kept.contains_key(a) && !kept.contains_key(c), "{fingerprint:?}: {kept:?}");
+            assert!(!kept.contains_key(d) && !kept.contains_key("#"), "{fingerprint:?}: {kept:?}");
+            assert_eq!(kept.get(b).map(String::as_str), Some("exit code: 0xc0000005"), "{fingerprint:?}");
+        }
+    }
+
+    /// The run says a pipeline it does not make is listed in `warm-bad.txt`, with the reason the
+    /// line gives if it gives one; not that the driver's compiler crashed on it, which the line
+    /// may not say.
+    #[test]
+    fn a_listed_pipeline_is_not_made_with_the_reason_its_line_gives() {
+        let listed = parse_bad("k1 exit code: 0xc0000005\nk2 fp=00000000000000aa hung for 180 s\nk3\n");
+        assert_eq!(not_made(&listed["k1"]), "not made: listed in warm-bad.txt (exit code: 0xc0000005)");
+        assert_eq!(not_made(&listed["k2"]), "not made: listed in warm-bad.txt (hung for 180 s)");
+        assert_eq!(not_made(&listed["k3"]), "not made: listed in warm-bad.txt");
+    }
+
     /// A crashed pipeline is named in `warm-bad.txt` once, and reads back
     /// from it (comments skipped, the first word is the key).
     #[test]
     fn warm_bad_names_a_crashed_pipeline_once_and_reads_back() {
         let dir = tempfile::tempdir().expect("a temporary folder");
         let mut listed = parse_bad("# written by an older run\nold-key ended the compiler\n");
-        assert!(listed.contains("old-key"), "the key is the first word");
+        assert!(listed.contains_key("old-key"), "the key is the first word");
         assert!(add_bad(&mut listed, dir.path(), "new-key", "ended the compiler in a run: [Shader]"));
         assert!(!add_bad(&mut listed, dir.path(), "new-key", "again"), "named once");
         let text = std::fs::read_to_string(dir.path().join(BAD_FILE)).expect("warm-bad.txt");
         assert_eq!(text.matches("new-key").count(), 1, "one line per pipeline: {text}");
         let read = parse_bad(&format!("{text}old-key ended the compiler\n"));
         assert_eq!(
-            read,
-            HashSet::from(["new-key".to_owned(), "old-key".to_owned()]),
+            read.into_keys().collect::<std::collections::HashSet<_>>(),
+            std::collections::HashSet::from(["new-key".to_owned(), "old-key".to_owned()]),
             "the file is read back as listed"
         );
     }

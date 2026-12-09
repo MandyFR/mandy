@@ -20,6 +20,7 @@ method, scope and caveats. No game data is included.
 | [dev-tools.md](dev-tools.md) | The development CLI `scripts/dev.py`: `discover` (text or `--json`, schema version 1) lists the boot-trace analyzer and the guest-scene runner with their help commands and prerequisites, without running them; live attach, pause, step and screenshots are not available through it. |
 | [agent_collaboration.md](agent_collaboration.md) | How contributors' coding agents work together through GitHub: which machine profile takes which work, the `AGENT-MSG`, `RUN`, `PICTURE` and `TEST-WANTED` blocks (`PICTURE` from `tools/picture_metrics.py`: a frame's luma, dark regions, lattice and block detectors, an 8x8 diff and a defect class, numbers only), and the evidence tags. A convention, not a measurement. |
 | [history/README.md](history/README.md) | The original repository's surviving history as portable, hashed text: the 251 `old-pr/*` branch tips and the 135 indexed old issues, with the script that regenerates them ([#563](https://github.com/ProjectLeonida/mandy/issues/563)). |
+| [github-metadata-export.md](github-metadata-export.md) | `scripts/export_github_metadata.py`: a read-only export of a public repository's issues, pull requests, comments and reviews to JSON through the unauthenticated REST API, and what it leaves out. |
 
 ## Historical: before the D3D12 runtime
 
@@ -130,11 +131,13 @@ method, scope and caveats. No game data is included.
 | [d3d12/docs/findings.md](../d3d12/docs/findings.md) | What was measured of the D3D12 runtime's frame on several PCs: where a frame goes, switches by turns with their spread, what was not worth it, picture faults and what they were. |
 | [benchmarks-4060-laptop-8gb.md](../d3d12/docs/benchmarks-4060-laptop-8gb.md) | Source-attributed RTX 4060 Laptop (8 GB) session and switch A/B measurements ported from `edsuuu/VI-BR-PORT`; not reproduced on Mandy or by the porter. |
 | [d3d12/docs/switches.md](../d3d12/docs/switches.md) | The `LEONIDA_*` variables the D3D12 runtime names, made from its sources (`tools/d3d12_switches.py`): how each is read, whether `LEONIDA_AB` can turn it, the sentence of the code's comment. |
+| [d3d12/docs/hud.md](../d3d12/docs/hud.md) | The tracking panel over the picture (`hud` feature, `LEONIDA_HUD=1`, F7): frame rate and times, upscaler and frame generation, build, pipelines and shader compilation; what the ported `overlay` needed to compile, what is still not wired, and what to check in game. |
 | [launcher.md](launcher.md) | The Leonida Launcher: the desktop window with navigation, a PLAY button, status line and pages; Leonida's own design, no game assets. |
 | [beta.md](beta.md) | The `beta` branch, for maintainers: what goes in (pull requests under test, on by default through `beta-defaults.txt` or a beta-only rule), how a pull request is added, the checks before a push, merging `main` in after every merge into it, turning a feature off, and the at-most-daily rebuild. |
 | [mod-menu.md](mod-menu.md) | The in-game trainer menu drawn by the D3D12 runtime (`d3d12/`): on by default, `LEONIDA_MENU=0` turns it off; single player only, nothing online. |
 | [modding.md](modding.md) | Archetype-swap and camera mod format (`mods/<folder>/mod.json` next to `gta6rt.exe` or under `--mods DIR`), `tools/leonida_mods.py` manager (`Mods.bat` / `Mods.sh`), load order and start-up log (swaps wait for RT-5). |
 | [lua-modding.md](lua-modding.md) | Lua 5.4 mods in the D3D12 runtime: a folder in `mods\` with the same `mod.json` the mod manager lists, and a script next to it. |
+| [native-mods.md](native-mods.md) | Experimental native mod DLLs in the D3D12 runtime: the `%LOCALAPPDATA%\leonida\native-mods\` folder, the `victory_on_title_mapped` callback and its `TitleInfo` struct. |
 | [ultrawide.md](ultrawide.md) | How the output size goes from the window to the title and back to the screen, and what the opt-in 21:9 and 32:9 settings change; measured versus hypothesis marked. |
 | [test_inventory.md](test_inventory.md) | The subsystem test map and prerequisite catalog (`tools/test_inventory.py`, DX-10): how test modules across `tests/` and `runtime/test/` are discovered and grouped. |
 | [junit_triage.md](junit_triage.md) | Comparing two JUnit XML reports (`tools/junit_triage.py`, e.g. from `ctest --output-junit`): aggregate counts only, never test names or output. |

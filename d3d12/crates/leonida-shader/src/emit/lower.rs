@@ -589,6 +589,9 @@ struct Lower<'a> {
     /// With `exchange`: VGPR values every lane holds alike ([`lane_uniform`]); a first-lane
     /// read of one needs nothing from the other host wave.
     uniform: HashSet<Value>,
+    /// The `v_rcp_f32` results a rounding reads soon after, rounded to the nearest reciprocal
+    /// ([`super::rcp_rounding`], `rcp_nearest`).
+    rcp_rounded: HashSet<Value>,
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
     own_bits: super::own_bits::OwnBits,
@@ -644,6 +647,9 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: BTreeMap<usize, (V, Vec<(V, usize)>)>,
+    /// With `LEONIDA_COUNTED_LOOPS=1`: the passes a loop that counts to a literal makes, by header
+    /// (its limit is [`Self::loop_cap_for`]).
+    loop_passes: HashMap<usize, u32>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// Mesh loops whose latches jump back unconditionally and that stop at the limit through
@@ -672,6 +678,9 @@ struct Lower<'a> {
     rq_merge_phis: HashMap<usize, V>,
     /// `(tlas_root_slot, table_root_slot, table_dword)` of the lifted queries.
     tlas_srvs: Vec<(u8, u8, u32)>,
+    /// Per IR block whether one thread of the group runs it at most
+    /// ([`super::lds_exact::single_thread_blocks`]), once asked for.
+    one_thread: Option<Vec<bool>>,
 }
 
 /// The paired form: what the lowering keeps per console lane ([`Lower::swap_lanes`]).
@@ -1896,9 +1905,40 @@ pub fn host_settings() -> [u32; 6] {
         super::shader::view_heap_limit(),
         super::shader::raw_views(),
         host_rdna(),
-        u32::from(host_inline_rt()),
+        // (Bit 1: [`structure_slots`], only with inline ray tracing; 0 when off, so the key is unchanged.)
+        u32::from(host_inline_rt()) | u32::from(host_inline_rt() && structure_slots()) << 1,
         u32::from(host_mesh_compute()),
     ]
+}
+
+static HOST_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that the host card is AMD's (PCI vendor 0x1002), for the fixes other ports of the
+/// title made for AMD's cards and that are on there by default ([`structure_slots`]).
+pub fn set_host_amd(on: bool) {
+    HOST_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`structure_slots`], for its thread only.
+    pub(super) static TEST_STRUCTURE_SLOTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LEONIDA_RT_STRUCTURE_SLOTS`: a ray query that picks its top-level structure from the view heap walks it
+/// only where the slot's word shows a host structure ([`super::VIEW_STRUCTURE`], written by the host), and
+/// takes any other slot as a miss. On by default on AMD cards only ([`set_host_amd`]); `0` off, any other
+/// value on. Another view read as a structure removed the device on AMD RDNA 2 at the world's entry. The
+/// host marks the slots with the same answer. After an earlier port's d6fd4bf and tyr0nsur/Darner 84192255
+/// (GPL-3.0).
+pub fn structure_slots() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_STRUCTURE_SLOTS.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| std::env::var_os("LEONIDA_RT_STRUCTURE_SLOTS").map(|v| v != "0"));
+    asked.unwrap_or_else(|| HOST_AMD.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 static HOST_INLINE_RT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2294,10 +2334,24 @@ fn ticket_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_THREAD_TICKET").is_none_or(|v| v != "0"))
 }
 
+/// Whether a title-memory access of two to four dwords that runs past the end of its 64 KiB
+/// page reads (writes) its last dwords through the next page's copy ([`Lower::memory_group`]).
+/// `LEONIDA_PAGE_CROSS_OFF=1`: the whole access through the first page's copy, as before.
+fn page_cross_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PAGE_CROSS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_PAGE_CROSS_OFF").is_none_or(|v| v != "1"))
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`ticket_on`], for its thread only.
     pub(super) static TEST_THREAD_TICKET: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`page_cross_on`], for its thread only.
+    pub(super) static TEST_PAGE_CROSS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 pub(super) fn host_max_wave() -> u32 {
@@ -2306,6 +2360,13 @@ pub(super) fn host_max_wave() -> u32 {
         return lanes;
     }
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether lowering uses the forms for an adapter limited to 32 lanes
+/// ([`host_max_wave`]): the rules by hash that only a 32-lane host needs
+/// (`emit::by_hash`).
+pub fn host_uses_wave32() -> bool {
+    host_max_wave() == 32
 }
 
 #[cfg(test)]
@@ -3067,6 +3128,7 @@ impl<'a> Lower<'a> {
             local_ok: false,
             local_any: LOCAL_ANY.get(),
             uniform: HashSet::new(),
+            rcp_rounded: super::rcp_rounding::find(p),
             own_bits: match &exchange {
                 Some((_, false, _)) if !LOCAL_WAVES.get() && own_bits_on() => {
                     super::own_bits::find(p, x.st, std::env::var_os("LEONIDA_WAVE_WHY").is_some())
@@ -3119,6 +3181,7 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: BTreeMap::new(),
+            loop_passes: HashMap::new(),
             abort: None,
             exit_caps: HashMap::new(),
             pack,
@@ -3127,6 +3190,7 @@ impl<'a> Lower<'a> {
             lds_last: None,
             lane_scalars: if paired { paired::lane_scalars(p, x.res) } else { HashSet::new() },
             all_blocks: None,
+            one_thread: None,
         };
         if let Some((_, false, all)) = &this.exchange
             && !LOCAL_WAVES.get()
@@ -3881,14 +3945,24 @@ impl<'a> Lower<'a> {
         // Loop headers count iterations (`LOOP_LIMIT`). Not those of lifted
         // ray queries (no longer loops) nor blocks inside them (a callback's
         // own loops get their counters in `emit_ray_query`).
+        // With `LEONIDA_COUNTED_LOOPS=1` a loop that counts to a literal (`super::counted`)
+        // keeps its counter but gets the limit its passes ask for
+        // ([`Self::loop_cap_for`]), not the stage's alone.
+        let mut counted = None;
         for &b in &order {
             if self.rq.by_header.contains_key(&b) || self.rq.skipped_blocks.contains(&b) {
                 continue;
             }
-            let header = p.blocks[b]
-                .preds
-                .iter()
-                .any(|&q| self.block[q].is_some() && self.rpo[b] <= self.rpo[q]);
+            let back = |q: usize| self.block[q].is_some() && self.rpo[b] <= self.rpo[q];
+            let header = p.blocks[b].preds.iter().any(|&q| back(q));
+            if header && super::counted_loops() {
+                let passes = counted
+                    .get_or_insert_with(|| super::counted::Counted::new(p))
+                    .passes(b, back);
+                if let Some(n) = passes {
+                    self.loop_passes.insert(b, n);
+                }
+            }
             if header {
                 let blk = self.block[b].expect("reachable");
                 let phi = self.s.m.phi(blk, self.s.t.i32);
@@ -5058,10 +5132,106 @@ impl<'a> Lower<'a> {
         // refit climbs from children to parents): globally coherent.
         let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
         let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000 | coherent, 0));
-        let k64k = k(self, 0xFFFF);
+        let k64k = k(self, Self::MEMORY_PAGE_BYTES - 1);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
         (h, byte)
+    }
+
+    /// The size of a page of title memory: each has its own host copy ([`Lower::memory`]).
+    const MEMORY_PAGE_BYTES: u32 = 1 << 16;
+
+    /// Accesses a group of one to four aligned dwords of title memory at `lo`, `hi`. A group
+    /// that runs past the end of its page takes its last dwords from the next page's copy,
+    /// which need not follow the first in the host's views. DXIL needs a constant component
+    /// mask, so each possible split has its own pair of raw operations; only the crossing
+    /// path looks up the second page. `access` gets the handle, the byte and which of the
+    /// group's dwords it moves, and gives back the values it read (none for a store).
+    fn memory_group(
+        &mut self,
+        lo: V,
+        hi: V,
+        guard: Option<V>,
+        store: bool,
+        count: u8,
+        mut access: impl FnMut(&mut Self, V, V, std::ops::Range<u8>) -> Vec<V>,
+    ) -> Vec<V> {
+        let (handle, byte) = self.memory(lo, hi, guard, store);
+        if count == 1 || !page_cross_on() {
+            return access(self, handle, byte, 0..count);
+        }
+
+        let c = self.cur;
+        let page_mask = self.s.m.i32(Self::MEMORY_PAGE_BYTES - 1);
+        let within = self.s.m.bin(c, Bin::And, lo, page_mask);
+        let fast = self.s.m.new_block();
+        let split = self.s.m.new_block();
+        let join = self.s.m.new_block();
+        let last_start = self.s.m.i32(Self::MEMORY_PAGE_BYTES - 4 * u32::from(count));
+        let fits = self.s.m.cmp(c, pred::IULE, within, last_start);
+        self.s.m.terminate(c, Term::CondBr(fits, fast, split));
+
+        self.cur = fast;
+        let words = access(self, handle, byte, 0..count);
+        let mut paths = vec![(self.cur, words)];
+        self.s.m.terminate(self.cur, Term::Br(join));
+
+        self.cur = split;
+        // The last dword is on the second page. Keep the high word from
+        // the full addition and clear the offset to address its start.
+        let (last_lo, next_hi) = self.address_plus(lo, hi, 4 * i32::from(count - 1));
+        let page_start = self.s.m.i32(!(Self::MEMORY_PAGE_BYTES - 1));
+        let next_lo = self.s.m.bin(self.cur, Bin::And, last_lo, page_start);
+        let (next_handle, next_byte) = self.memory(next_lo, next_hi, guard, store);
+
+        for first in (1..count).rev() {
+            let next_case = if first > 1 {
+                let c = self.cur;
+                let last_start = self.s.m.i32(Self::MEMORY_PAGE_BYTES - 4 * u32::from(first));
+                let fits = self.s.m.cmp(c, pred::IULE, within, last_start);
+                let here = self.s.m.new_block();
+                let next_case = self.s.m.new_block();
+                self.s.m.terminate(c, Term::CondBr(fits, here, next_case));
+                self.cur = here;
+                Some(next_case)
+            } else {
+                None
+            };
+            let mut words = access(self, handle, byte, 0..first);
+            words.extend(access(self, next_handle, next_byte, first..count));
+            paths.push((self.cur, words));
+            self.s.m.terminate(self.cur, Term::Br(join));
+            if let Some(next_case) = next_case {
+                self.cur = next_case;
+            }
+        }
+
+        self.cur = join;
+        (0..paths[0].1.len())
+            .map(|k| {
+                let result = self.s.m.phi(join, self.s.t.i32);
+                self.s.m.set_phi(result, paths.iter().map(|(block, words)| (words[k], *block)).collect());
+                result
+            })
+            .collect()
+    }
+
+    /// One to four dwords of title memory at `lo`, `hi` ([`Lower::memory_group`]).
+    fn memory_load(&mut self, lo: V, hi: V, guard: Option<V>, count: u8) -> Vec<V> {
+        let iu = self.s.m.undef(self.s.t.i32);
+        let align = self.s.m.i32(4);
+        self.memory_group(lo, hi, guard, false, count, |l, handle, byte, words| {
+            let count = words.end - words.start;
+            let mask = l.s.m.i8((1u8 << count) - 1);
+            let c = l.cur;
+            let r = l.buffer_op(c, "rawBufferLoad.f32", Attr::ReadOnly, l.s.t.res_ret, 139, &[handle, byte, iu, mask, align]);
+            (0..count)
+                .map(|k| {
+                    let x = l.s.m.extract(c, r, u32::from(k));
+                    l.as_int(x)
+                })
+                .collect()
+        })
     }
 
     /// The title address in the root view `src` is built around, in a program
@@ -5164,20 +5334,8 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
-            let (h, byte) = self.memory(lo, hi, guard, false);
-            let c = self.cur;
-            let mask = self.s.m.i8((1u8 << n) - 1);
-            let r = self.buffer_op(
-                c,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                res,
-                139,
-                &[h, byte, iu, mask, align],
-            );
-            for k in 0..n {
-                let x = self.s.m.extract(c, r, u32::from(k));
-                let x = self.as_int(x);
+            let words = self.memory_load(lo, hi, guard, n);
+            for (k, x) in (0..n).zip(words) {
                 self.write(inst, Reg::V(reg + k), x, guard);
             }
             return Ok(());
@@ -5186,14 +5344,16 @@ impl<'a> Lower<'a> {
             let n = count(rest)?;
             let d = data.as_ref().ok_or("global store data")?;
             let vals = self.vgprs(inst, d, n)?;
-            let (h, byte) = self.memory(lo, hi, guard, true);
-            let mut args = vec![h, byte, iu];
-            args.extend(&vals);
-            args.resize(3 + 4, iu);
-            args.push(self.s.m.i8((1u8 << n) - 1));
-            args.push(align);
             let at = self.begin_guarded(guard);
-            self.buffer_op(self.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+            self.memory_group(lo, hi, None, true, n, |l, handle, byte, words| {
+                let mask = l.s.m.i8((1u8 << (words.end - words.start)) - 1);
+                let mut args = vec![handle, byte, iu];
+                args.extend(&vals[usize::from(words.start)..usize::from(words.end)]);
+                args.resize(3 + 4, iu);
+                args.extend([mask, align]);
+                l.buffer_op(l.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+                Vec::new()
+            });
             self.end_guarded(at, &[]);
             return Ok(());
         }
@@ -5333,7 +5493,7 @@ impl<'a> Lower<'a> {
         };
         let (mut lo, mut hi) = (word(self, 0)?, word(self, 1)?);
         let c = self.cur;
-        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let i32t = self.s.t.i32;
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             // An offset register counts up from the address.
             let so = self.operand(inst, &soffset)?;
@@ -5343,24 +5503,11 @@ impl<'a> Lower<'a> {
             hi = self.s.m.bin(c, Bin::Add, hi, carry);
             lo = sum;
         }
-        let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-            let (h, byte) = self.memory(lo, hi, None, false);
-            let c = self.cur;
-            let mask = self.s.m.i8((1u8 << n) - 1);
-            let r = self.buffer_op(
-                c,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                res,
-                139,
-                &[h, byte, iu, mask, align],
-            );
-            for k in 0..n {
-                let x = self.s.m.extract(c, r, u32::from(k));
-                let x = self.as_int(x);
+            let words = self.memory_load(lo, hi, None, n);
+            for (k, x) in (0..n).zip(words) {
                 self.write(inst, Reg::S(code + first + k), x, None);
             }
         }
@@ -5886,6 +6033,66 @@ impl<'a> Lower<'a> {
         let hi = self.s.m.bin(c, Bin::LShr, m, k32);
         self.s.flags |= flags::INT64;
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
+    }
+
+    /// `q`, the host's `1.0 / a` (within 2.5 ULP in D3D), moved to the reciprocal of `a` rounded
+    /// to the nearest float, as the console's `v_rcp_f32` gives it where a rounding reads it
+    /// ([`super::rcp_rounding`]). With `a = M·2^ea` and `q = Q·2^eq` (24-bit mantissas `M`, `Q`),
+    /// `q` is the nearest float to `1/a` when `M·(2Q - 1) ≤ 2T ≤ M·(2Q + 1)`, `T` being the power
+    /// of two `M·Q` stands for (2^46 or 2^47: `a·q` is about 1); each pass moves `q` one ULP toward
+    /// it, in exact 64-bit integers. Three passes cover the 2.5 ULP D3D allows. Zero, denormal,
+    /// infinite and NaN inputs, inputs of 2^126 and more (their reciprocal is denormal) and a `q`
+    /// that is not a normal float keep `q`.
+    fn rcp_nearest(&mut self, a: V, q: V) -> V {
+        let c = self.cur;
+        let i64t = self.s.m.int(64);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let ab = self.as_int(a);
+        let qb = self.as_int(q);
+        let (abs_mask, man_mask, hidden) = (k(self, 0x7FFF_FFFF), k(self, 0x007F_FFFF), k(self, 0x0080_0000));
+        let k23 = k(self, 23);
+        let k1 = k(self, 1);
+        let sign_bit = k(self, 0x8000_0000);
+        let sign = self.s.m.bin(c, Bin::And, qb, sign_bit);
+        let a_mag = self.s.m.bin(c, Bin::And, ab, abs_mask);
+        let mut q_mag = self.s.m.bin(c, Bin::And, qb, abs_mask);
+        // A normal input below 2^126 (biased exponent 1..=252), and a normal `q` (1..=254).
+        let normal = |l: &mut Self, mag: V, top: u32| {
+            let e = l.s.m.bin(c, Bin::LShr, mag, k23);
+            let e1 = l.s.m.bin(c, Bin::Sub, e, k1);
+            let span = l.s.m.i32(top - 1);
+            l.s.m.cmp(c, pred::IULE, e1, span)
+        };
+        let a_ok = normal(self, a_mag, 252);
+        let q_ok = normal(self, q_mag, 254);
+        let ok = self.s.m.bin(c, Bin::And, a_ok, q_ok);
+        let a_man = self.s.m.bin(c, Bin::And, a_mag, man_mask);
+        let a_man = self.s.m.bin(c, Bin::Or, a_man, hidden);
+        let m = self.s.m.cast(c, Cast::ZExt, a_man, i64t);
+        let threshold = self.s.m.int_const(i64t, 3 << 45);
+        let (two_t_lo, two_t_hi) = (self.s.m.int_const(i64t, 1 << 47), self.s.m.int_const(i64t, 1 << 48));
+        let one64 = self.s.m.int_const(i64t, 1);
+        for _ in 0..3 {
+            let q_man = self.s.m.bin(c, Bin::And, q_mag, man_mask);
+            let q_man = self.s.m.bin(c, Bin::Or, q_man, hidden);
+            let qq = self.s.m.cast(c, Cast::ZExt, q_man, i64t);
+            let mq = self.s.m.bin(c, Bin::Mul, m, qq);
+            let big = self.s.m.cmp(c, pred::IUGE, mq, threshold);
+            let two_t = self.s.m.select(c, big, two_t_hi, two_t_lo);
+            let two_mq = self.s.m.bin(c, Bin::Shl, mq, one64);
+            let lo = self.s.m.bin(c, Bin::Sub, two_mq, m);
+            let hi = self.s.m.bin(c, Bin::Add, two_mq, m);
+            let up = self.s.m.cmp(c, pred::IULT, hi, two_t);
+            let down = self.s.m.cmp(c, pred::IUGT, lo, two_t);
+            let plus = self.s.m.bin(c, Bin::Add, q_mag, k1);
+            let minus = self.s.m.bin(c, Bin::Sub, q_mag, k1);
+            let moved = self.s.m.select(c, down, minus, q_mag);
+            q_mag = self.s.m.select(c, up, plus, moved);
+        }
+        self.s.flags |= flags::INT64;
+        let bits = self.s.m.bin(c, Bin::Or, q_mag, sign);
+        let nearest = self.s.m.cast(c, Cast::Bitcast, bits, self.s.t.f32);
+        self.s.m.select(c, ok, nearest, q)
     }
 
     /// `0 × anything = 0`, as in D3D9.
@@ -6590,6 +6797,34 @@ impl<'a> Lower<'a> {
         self.exchange.as_ref().is_none_or(|(_, _, all)| all.get(b).copied().unwrap_or(false))
     }
 
+    /// Whether one thread of the group runs IR block `b` at most, in the forms `emit` tries before
+    /// it keeps the split form without skips ([`super::lds_exact::with_exact_first`]); cached.
+    /// (Only there: the split form took the program, so the skip around such a region is one the
+    /// code after it cannot see, `ir::without_skips`, and no scalar the region makes, a first lane
+    /// among them, is read past it, where the console wave's other lanes would see it too.)
+    fn one_thread_block(&mut self, b: usize) -> bool {
+        if !super::lds_exact::early() {
+            return false;
+        }
+        let StageIo::Cs(cs) = self.x.native.io else {
+            return false;
+        };
+        let (p, st) = (self.x.p, self.x.st);
+        self.one_thread
+            .get_or_insert_with(|| super::lds_exact::single_thread_blocks(p, st, cs.threads))
+            .get(b)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Whether the scalars `inst` writes, a first-lane read in a block [`Self::one_thread_block`]
+    /// holds, are read only in the blocks one thread runs ([`super::lds_exact::stays_inside`]): the
+    /// split form's premise, checked for the region the read is in.
+    fn stays_in_one_thread(&self, inst: &Inst) -> bool {
+        let made: Vec<_> = inst.writes.iter().map(|w| w.1).collect();
+        self.one_thread.as_deref().is_some_and(|single| super::lds_exact::stays_inside(self.x.p, single, &made))
+    }
+
     /// Whether IR block `b` lies outside every per-lane branch region (`all_lane_blocks`), cached.
     fn every_lane_block(&mut self, b: usize) -> bool {
         self.all_blocks
@@ -6951,7 +7186,8 @@ impl<'a> Lower<'a> {
             // still emitted with the lower maxima (drivers take them);
             // refuse them here if one hangs.
             // Experiment (`LEONIDA_MESH_OUTPUT_STRICT=1`): they are refused.
-            if !fits(mesh) && std::env::var_os("LEONIDA_MESH_OUTPUT_STRICT").is_some() {
+            // On only at `1` (`=0` used to turn it on too); after Darner (TrustNo1/Darner, GPL-3.0-or-later) #422.
+            if !fits(mesh) && std::env::var_os("LEONIDA_MESH_OUTPUT_STRICT").is_some_and(|v| v == "1") {
                 return Err("a mesh shader whose outputs pass the host's 32 KiB");
             }
             self.s.mesh = Some(mesh);
@@ -10112,6 +10348,18 @@ impl<'a> Lower<'a> {
     /// [`super::shader::SLOT_STRIDES`] without its sweep of the whole heap.
     fn twin_bias(&mut self, slot: V) -> V {
         let c = self.cur;
+        let word = self.slot_table_word(slot);
+        let shift = self.s.m.i32(super::shader::VIEW_BIAS_SHIFT);
+        let bits = self.s.m.bin(c, Bin::LShr, word, shift);
+        let fifteen = self.s.m.i32(super::shader::VIEW_BIAS_MASK >> super::shader::VIEW_BIAS_SHIFT);
+        self.s.m.bin(c, Bin::And, bits, fifteen)
+    }
+
+    /// The host's word for title slot `slot` (inside the heap already), read in the current block from
+    /// [`super::shader::SLOT_TABLE_STRIDES`]: the slot's stride and kind bits, its twin's bias, or a mark
+    /// ([`super::shader::VIEW_STRUCTURE`]).
+    pub(super) fn slot_table_word(&mut self, slot: V) -> V {
+        let c = self.cur;
         let i32t = self.s.t.i32;
         let slot = if super::shader::raw_views() > super::shader::SLOT_STRIDES_COUNT {
             let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
@@ -10127,11 +10375,7 @@ impl<'a> Lower<'a> {
         let (iu, mask, align) = (self.s.m.undef(i32t), self.s.m.i8(1), self.s.m.i32(4));
         let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[h, byte, iu, mask, align]);
         let f = self.s.m.extract(c, r, 0);
-        let word = self.as_int(f);
-        let shift = self.s.m.i32(super::shader::VIEW_BIAS_SHIFT);
-        let bits = self.s.m.bin(c, Bin::LShr, word, shift);
-        let fifteen = self.s.m.i32(super::shader::VIEW_BIAS_MASK >> super::shader::VIEW_BIAS_SHIFT);
-        self.s.m.bin(c, Bin::And, bits, fifteen)
+        self.as_int(f)
     }
 
     /// The heap handle of descriptor `src` at title heap index `index`: its
@@ -10817,19 +11061,23 @@ impl<'a> Lower<'a> {
             "v_mad_u64_u32" => {
                 // a * b + c, c and the result 64 bits wide; the carry out
                 // of the sum is this lane's bit of the mask it names.
+                //
+                // The sum is taken on 32-bit halves, as two chained 32-bit
+                // adds, not as one 64-bit add and a 64-bit unsigned compare:
+                // a 64-bit `icmp ult` on the sum was reported wrong on AMD's
+                // shader compiler for some operands. The product is at most
+                // (2^32 - 1)^2, so its high dword is at most 2^32 - 2 and the
+                // carry out of the high add is the whole carry of the sum.
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
                 let x = self.src64(inst, 2)?;
-                let i64t = self.s.m.int(64);
-                self.s.flags |= flags::INT64;
-                let a = self.s.m.cast(c, Cast::ZExt, a, i64t);
-                let b = self.s.m.cast(c, Cast::ZExt, b, i64t);
-                let product = self.s.m.bin(c, Bin::Mul, a, b);
-                let r = self.s.m.bin(c, Bin::Add, product, x);
-                let carry = self.s.m.cmp(c, pred::IULT, r, x);
+                let p_lo = self.s.m.bin(c, Bin::Mul, a, b);
+                let p_hi = self.mul_hi(a, b, false);
+                let (x_lo, x_hi) = self.split64(x);
+                let (lo, c_lo) = self.add_sub_carry(c, true, p_lo, x_lo, None);
+                let (hi, carry) = self.add_sub_carry(c, true, p_hi, x_hi, Some(c_lo));
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a 64-bit result");
                 };
-                let (lo, hi) = self.split64(r);
                 self.write(inst, Reg::V(reg), lo, guard);
                 self.write(inst, Reg::V(reg + 1), hi, guard);
                 if let Some(Operand::Scalar { code, .. }) = v.carry
@@ -11284,10 +11532,15 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
-                // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
+                // shortcut: the hardware reciprocal is approximate (1 ULP); this divides. Where a
+                // rounding reads a `v_rcp_f32` soon after, the quotient is moved to the nearest
+                // reciprocal (`rcp_nearest`); the integer divide's `v_rcp_iflag_f32` never is.
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
                 let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                let rounded = name == "v_rcp_f32"
+                    && inst.writes.iter().any(|&(reg, v)| reg != Reg::Scc && self.rcp_rounded.contains(&v));
+                let r = if rounded { self.rcp_nearest(a, r) } else { r };
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
@@ -11737,6 +11990,14 @@ impl<'a> Lower<'a> {
                         // scalars this way, inside a loop whose exit is per console wave).
                         static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                         if *OWN.get_or_init(|| std::env::var_os("LEONIDA_FIRSTLANE_OWN").is_some_and(|v| v == "1")) {
+                            return int(self, mine);
+                        }
+                        // A block one thread of the group runs (`lds_exact`): the console wave's
+                        // first lane is that thread, the one lane of its host wave, and the other
+                        // host wave has none here. Not under a guard of the instruction's own,
+                        // which may leave no lane (the console then reads lane 0). Nor when what it
+                        // reads is seen past the region, where the console wave's other lanes have it.
+                        if guard.is_none() && self.one_thread_block(self.cur_ir) && self.stays_in_one_thread(inst) {
                             return int(self, mine);
                         }
                         need(self.cur_ir);
@@ -15823,7 +16084,7 @@ impl<'a> Lower<'a> {
         let one = self.s.m.i32(1);
         let next = self.s.m.bin(c, Bin::Add, phi, one);
         self.s.m.tag(next, Tag::Counter);
-        let limit = self.loop_cap();
+        let limit = self.loop_cap_for(h);
         let limit = self.s.m.i32(limit);
         let t = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(t, Tag::Counter);
@@ -15845,7 +16106,7 @@ impl<'a> Lower<'a> {
     fn count_iteration(&mut self, to: usize, p: u8) -> V {
         let c = self.cur;
         let next = self.count_on(to);
-        let limit = self.loop_cap();
+        let limit = self.loop_cap_for(to);
         let limit = self.s.m.i32(limit);
         let over = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(over, Tag::Counter);
@@ -15886,6 +16147,19 @@ impl<'a> Lower<'a> {
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
             LOOP_LIMIT => 1 << 12,
             named => named,
+        }
+    }
+
+    /// The limit of loop `h`: the stage's ([`Self::loop_cap`]), or for a loop that counts to a literal
+    /// (`LEONIDA_COUNTED_LOOPS=1`) the passes it makes where they are more, but never past 8 times
+    /// the stage's (pixel 1,024, vertex and mesh 2,048, compute 32,768): the three pixel programs of
+    /// 1,024 samples a pixel found elsewhere fit, and two such loops nested stay bounded. A limit named by
+    /// `LEONIDA_SHADER_LOOP_LIMIT` is kept.
+    fn loop_cap_for(&self, h: usize) -> u32 {
+        let base = self.loop_cap();
+        match self.loop_passes.get(&h) {
+            Some(&n) if super::loop_limit() == LOOP_LIMIT => base.max(n.min(base * 8)),
+            _ => base,
         }
     }
 
@@ -15953,13 +16227,14 @@ impl<'a> Lower<'a> {
         // unmarked, a value without a DXIL form coming into it became zero without a
         // word (the looked-up tint of the material resolve programs, whose size
         // computation had no value, was zero in every lane that way).
-        // shortcut: only with `LEONIDA_STRICT_JOINS` set (the offline pack
+        // shortcut: only with `LEONIDA_STRICT_JOINS=1` (any other value, `0` included, leaves it off; after Darner,
+        // TrustNo1/Darner, GPL-3.0-or-later, #422) (the offline pack
         // listing sets it to count them): 40 programs that translate today
         // stop by name with it (vehicle paint pixel shaders at "the first
         // half of an interpolation", foliage mesh shaders); until those are
         // lowered they keep drawing with that zero.
         static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let strict = self.twin.is_some() || *STRICT.get_or_init(|| std::env::var_os("LEONIDA_STRICT_JOINS").is_some());
+        let strict = self.twin.is_some() || *STRICT.get_or_init(|| std::env::var_os("LEONIDA_STRICT_JOINS").is_some_and(|v| v == "1"));
         let mut work: Vec<Value> = if strict {
             self.read_phis.iter().copied().collect()
         } else {
@@ -16414,6 +16689,22 @@ mod tests {
             vec![constants, root(RootType::Table, 4, 1)],
             vec![buffer],
         )
+    }
+
+    /// `LEONIDA_RT_STRUCTURE_SLOTS` off leaves the cache's key as it was (so a card that is not AMD's keeps its
+    /// translations); on, it changes it only where inline ray tracing runs.
+    #[test]
+    fn structure_slots_change_the_key_only_when_on_with_inline_rt() {
+        let settings = |on| {
+            let previous = super::TEST_STRUCTURE_SLOTS.replace(Some(on));
+            let s = super::host_settings();
+            super::TEST_STRUCTURE_SLOTS.set(previous);
+            s
+        };
+        let inline = super::host_inline_rt();
+        assert_eq!(settings(false)[4], u32::from(inline));
+        assert_eq!(settings(true)[4], if inline { 3 } else { 0 });
+        assert_eq!(settings(false)[..4], settings(true)[..4]);
     }
 
     #[test]

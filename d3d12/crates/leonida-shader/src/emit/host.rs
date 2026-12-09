@@ -672,6 +672,9 @@ pub enum Root {
     /// A root UAV over a raw buffer of this many dwords, zeroed
     /// ([`Host::dispatch`] only; its contents come after the heap's UAVs).
     Uav(u32),
+    /// A root UAV over a raw buffer holding these dwords at the dispatch
+    /// ([`Host::dispatch`] only; read back as [`Root::Uav`] is).
+    UavData(Vec<u32>),
 }
 
 /// Bindings for [`Host::draw`]: root arguments and the heap contents.
@@ -937,7 +940,7 @@ impl Host {
                         list.SetGraphicsRootShaderResourceView(*param, b.GetGPUVirtualAddress());
                         keep.push(b);
                     }
-                    Root::View { .. } | Root::Uav(_) => {
+                    Root::View { .. } | Root::Uav(_) | Root::UavData(_) => {
                         return Err("a root CBV or UAV in a draw".into());
                     }
                 }
@@ -1569,6 +1572,30 @@ impl Host {
                             D3D12_RESOURCE_STATE_COPY_DEST,
                         )?;
                         uavs.push((b, None, *n, rb));
+                    }
+                    Root::UavData(data) => {
+                        let n = data.len() as u32;
+                        let bytes = u64::from(n) * 4;
+                        let b = make(
+                            D3D12_HEAP_TYPE_DEFAULT,
+                            &buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )?;
+                        let from = upload(data)?;
+                        list.CopyBufferRegion(&b, 0, &from, 0, bytes);
+                        list.ResourceBarrier(&[transition(
+                            &b,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        )]);
+                        keep.push(from);
+                        list.SetComputeRootUnorderedAccessView(*param, b.GetGPUVirtualAddress());
+                        let rb = make(
+                            D3D12_HEAP_TYPE_READBACK,
+                            &buffer(bytes, D3D12_RESOURCE_FLAG_NONE),
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )?;
+                        uavs.push((b, None, n, rb));
                     }
                 }
             }

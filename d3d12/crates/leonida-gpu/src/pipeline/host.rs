@@ -539,10 +539,31 @@ const QUADS: i32 = 32;
 /// as root descriptors, which have no size: a mesh shader's vertex fetch
 /// has no record limit, and a read past the copy reaches whatever the host
 /// placed after it (memory it has freed: the device is removed, upstream
-/// PR #493). `LEONIDA_ROOT_SRV_DIRECT=1` goes back to root descriptors.
+/// PR #493). `LEONIDA_ROOT_SRV_DIRECT=1` goes back to root descriptors; `=0`, as unset, keeps the tables
+/// (before, any value set, `0` too, went back to root descriptors: after TrustNo1/Darner #413).
 pub(crate) fn bounded_root_srvs() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LEONIDA_ROOT_SRV_DIRECT").is_none())
+    *ON.get_or_init(|| bounded_for(std::env::var_os("LEONIDA_ROOT_SRV_DIRECT").as_deref()))
+}
+
+/// [`bounded_root_srvs`] for a value of `LEONIDA_ROOT_SRV_DIRECT`: bounded unless it is set to something
+/// other than `0`.
+fn bounded_for(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v == "0")
+}
+
+#[cfg(test)]
+mod root_srv_direct_tests {
+    use super::bounded_for;
+    use std::ffi::OsStr;
+
+    /// Unset and `0` keep the bounded tables; `1` (any other value) goes back to root descriptors.
+    #[test]
+    fn zero_keeps_the_bounded_tables() {
+        assert!(bounded_for(None));
+        assert!(bounded_for(Some(OsStr::new("0"))));
+        assert!(!bounded_for(Some(OsStr::new("1"))));
+    }
 }
 
 /// One stage of a host pipeline and where its bindings go.
@@ -630,6 +651,9 @@ pub(crate) struct HostPipeline {
     pub(crate) rects: bool,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
+    /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
+    /// first mark and kept for the run.
+    pub(crate) card_name: std::sync::OnceLock<&'static str>,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -763,6 +787,12 @@ impl HostPipeline {
                     // address and its fault notes.
                     let ours = if uav {
                         slot == leonida_shader::emit::SLOT_FAULTS || slot == leonida_shader::emit::SLOT_MESH_OUT
+                            // (hit-triangle positions, `LEONIDA_HW_RT_POSITIONS=1`: the pool and
+                            // the instance arrays beside the structures)
+                            || (leonida_shader::emit::hw_rt_positions()
+                                && (slot == leonida_shader::emit::SLOT_HIT_POOL
+                                    || (leonida_shader::emit::SLOT_HIT_ARRAYS..=leonida_shader::emit::SLOT_TLAS_MAX)
+                                        .contains(&slot)))
                     } else {
                         slot == leonida_shader::emit::SLOT_STRIDES
                             || slot == leonida_shader::emit::SLOT_TABLE_STRIDES
@@ -887,10 +917,8 @@ impl HostPipeline {
             let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
             let made = super::library::pipeline(
                 library.name(&name).as_deref(),
-                // SAFETY: the description points at live data.
-                |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
-                // SAFETY: as above.
-                || unsafe { host.device.CreateComputePipelineState(&desc) },
+                // SAFETY: the description points at live data; the blob lives through the call.
+                |blob| unsafe { host.device.CreateComputePipelineState(&super::library::compute_with(&desc, blob)) },
             );
             let pso = match made {
                 Ok(pso) => pso,
@@ -914,6 +942,7 @@ impl HostPipeline {
                 root,
                 stages: bound,
                 name: format!("{shaders:?}"),
+                card_name: std::sync::OnceLock::new(),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -1006,6 +1035,7 @@ impl HostPipeline {
                 root,
                 stages: bound,
                 name: format!("{shaders:?}"),
+                card_name: std::sync::OnceLock::new(),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -1084,10 +1114,8 @@ impl HostPipeline {
             }
             super::library::pipeline(
                 library_name,
-                // SAFETY: the description points at live data.
-                |library, name| unsafe { library.LoadGraphicsPipeline(name, desc) },
-                // SAFETY: as above.
-                || unsafe { host.device.CreateGraphicsPipelineState(desc) },
+                // SAFETY: the description points at live data; the blob lives through the call.
+                |blob| unsafe { host.device.CreateGraphicsPipelineState(&super::library::graphics_with(desc, blob)) },
             )
         };
         let mut made = make(&desc, &name(rect_gs.as_ref()));
@@ -1134,6 +1162,7 @@ impl HostPipeline {
             root,
             stages: bound,
             name: format!("{shaders:?}"),
+            card_name: std::sync::OnceLock::new(),
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
@@ -1181,17 +1210,37 @@ pub(super) fn stream_pipeline<S>(
     name: Option<&str>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
+    // One pointer for both uses below.
+    let stream: *mut S = std::ptr::from_mut(stream);
     let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
         SizeInBytes: size_of::<S>(),
-        pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
+        pPipelineStateSubobjectStream: stream.cast(),
     };
     let device = device.cast::<ID3D12Device2>()?;
+    // The stream and a `CACHED_PSO` subobject after it, for a pipeline made
+    // from its blob ([`super::blobs`]): the stream's subobjects are each
+    // pointer-aligned ([`Sub`]), so the new one follows the last with no gap.
+    #[repr(C)]
+    struct WithBlob<S> {
+        stream: std::mem::ManuallyDrop<S>,
+        blob: Sub<D3D12_CACHED_PIPELINE_STATE>,
+    }
     super::library::pipeline(
         name,
-        // SAFETY: the stream holds whole subobjects pointing at live data.
-        |library, name| unsafe { library.LoadPipeline(name, &desc) },
-        // SAFETY: as above.
-        || unsafe { device.CreatePipelineState(&desc) },
+        // SAFETY: the stream holds whole subobjects pointing at live data; the copy of the stream is of its bits (raw
+        // pointers and plain descriptions, never dropped), the blob lives
+        // through the call.
+        |blob| unsafe {
+            let Some(blob) = blob else { return device.CreatePipelineState(&desc) };
+            let mut with = WithBlob {
+                stream: std::mem::ManuallyDrop::new(std::ptr::read(stream)),
+                blob: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, super::library::cached(Some(blob))),
+            };
+            device.CreatePipelineState(&D3D12_PIPELINE_STATE_STREAM_DESC {
+                SizeInBytes: size_of::<WithBlob<S>>(),
+                pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
+            })
+        },
     )
 }
 
@@ -1462,6 +1511,22 @@ pub(super) fn root_signature(
     } else {
         D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
     };
+    root_signature_with_flags(
+        device,
+        params,
+        samplers,
+        input
+            | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+            | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+    )
+}
+
+fn root_signature_with_flags(
+    device: &ID3D12Device,
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    flags: D3D12_ROOT_SIGNATURE_FLAGS,
+) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
         Version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1_1,
         Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
@@ -1470,9 +1535,7 @@ pub(super) fn root_signature(
                 pParameters: params.as_ptr(),
                 NumStaticSamplers: samplers.len() as u32,
                 pStaticSamplers: samplers.as_ptr(),
-                Flags: input
-                    | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                Flags: flags,
             },
         },
     };
@@ -1677,7 +1740,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ms = compile(&dxc, dir.path(), MS, "ms_6_5");
         let ps = compile(&dxc, dir.path(), PS, "ps_6_5");
-        let (root, root_blob) = root_signature(&host.device, &[], &[], false).unwrap();
+        // Empty root signature without SM 6.6 `*_HEAP_DIRECTLY_INDEXED` flags:
+        // these `ms_6_5`/`ps_6_5` shaders bind no descriptors, and unit tests
+        // run against inbox `d3d12.dll` (no Agility SDK export).
+        let (root, root_blob) = root_signature_with_flags(
+            &host.device,
+            &[],
+            &[],
+            D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+        )
+        .unwrap();
         let mut g = GraphicsState::default();
         // This pipeline has only a color target, with no depth buffer.
         g.depth.DepthEnable = false.into();
@@ -1689,7 +1761,7 @@ mod tests {
         mesh_pipeline(&host.device, &root, MeshStages { amplify: None, ms: code(&ms), ps: code(&ps) }, &g, false, Some(&name)).expect("made again");
         assert!(
             super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
-            "the mesh pipeline was compiled again instead of loaded from the library"
+            "the mesh pipeline was compiled again instead of made from its blob"
         );
     }
 
@@ -1773,7 +1845,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vs = compile(&dxc, dir.path(), VS, "vs_6_0");
         let ps = compile(&dxc, dir.path(), PS, "ps_6_0");
-        let (root, root_blob) = root_signature(&host.device, &[], &[], false).unwrap();
+        // Empty root signature without SM 6.6 `*_HEAP_DIRECTLY_INDEXED` flags: the
+        // `vs_6_0`/`ps_6_0` shaders bind no descriptors, and unit tests run against
+        // inbox `d3d12.dll` (which rejects SM 6.6 root signature flags on Windows 10).
+        let (root, root_blob) = root_signature_with_flags(
+            &host.device,
+            &[],
+            &[],
+            D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+        )
+        .unwrap();
 
         let mut g = GraphicsState::default();
         // Subobject 21 (`DEPTH_STENCIL1`) with `DepthBoundsTestEnable = true`,
@@ -1829,7 +1910,7 @@ mod tests {
             .expect("depth-bounds PSO made again");
         assert!(
             super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
-            "the depth-bounds pipeline was compiled again instead of loaded from the library"
+            "the depth-bounds pipeline was compiled again instead of made from its blob"
         );
 
         // Execute two draws against a depth buffer cleared to 0.5:
@@ -2116,7 +2197,12 @@ mod tests {
         let ps = compile(&dxc, dir.path(), PS, "ps_6_0");
 
         let run_parallel_depth_bounds_check = |device: &ID3D12Device, label: &'static str| {
-            let Ok((root, _)) = root_signature(device, &[], &[], false) else {
+            let Ok((root, _)) = root_signature_with_flags(
+                device,
+                &[],
+                &[],
+                D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+            ) else {
                 eprintln!("{label}: root signature unavailable; skipped");
                 return;
             };

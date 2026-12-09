@@ -9,7 +9,7 @@ issue][claims] helps more.
 
 This page collects the setup steps and the problems testers have run into so far.
 
-[claims]: https://github.com/ProjectLeonida/mandy/issues?q=is%3Aissue%20is%3Aopen%20in%3Atitle%20%22Coordinating%20who%20works%20on%20what%22
+[claims]: https://git.leonida.now/leonida/mandy/issues?state=open&q=Coordinating+who+works+on+what
 
 ## Quick start on Windows
 
@@ -36,6 +36,16 @@ problems testers have hit; the steps below link to them.
    fails there, build from a "Developer PowerShell for VS 2022" instead:
    `cmake -S runtime -B runtime\build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DLEONIDA_REQUIRE_VULKAN=ON`, then
    `cmake --build runtime\build`.
+
+   **Those two commands need a Visual Studio developer environment**: `build_runtime.ps1` sets it up
+   itself, typing them into a plain PowerShell does not. There the build stops at
+   `LNK1181: cannot open input file 'kernel32.lib'`; loading it first is one line -
+   `& "<VS install>\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64`, with `<VS install>`
+   the one the installer used: the **Build Tools** edition is under `Program Files (x86)`, while an
+   edition installed with the IDE is under `Program Files`, and neither path works for both. If in doubt,
+   `& "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`
+   prints it - **with `-products *`, because without it `vswhere` only looks at installs that came with
+   the IDE and prints nothing on a machine that has the Build Tools edition alone.**
 3. Run the suite twice, once as your GPU runs it and once with wave64 emulation (this matters on NVIDIA and Intel,
    whose subgroups are 32 wide, see [GPUs with 32-wide subgroups](#gpus-with-32-wide-subgroups-nvidia-intel-apple)):
 
@@ -161,6 +171,18 @@ python -I scripts/red_green.py <pull request number>
   and the report says so; a second crash gives `compiler crashed`. Run it again later, or on another machine.
 - `red does not build` is the case the fork-CI steps above call "does not build without the pull request's new
   file": the test needs the new code, which does not show that it catches the bug.
+- `green fails` can be **your machine**, not the pull request, when the red side has no result for the
+  test: a test that fails on `main` alone and that the red side never runs (its build failed, it was not
+  constructed, or the test exists only on the green side) reads `green fails` whatever the change does.
+  When the red side does run it, the same failure lands in `fail_on_both` and the verdict stays `red then
+  green`, so this only bites the cases with no red-side result. The usual one here is a device test on an
+  integrated GPU, because the crate's tests make their device with `D3D12CreateDevice(None, ..)`; run the
+  crate's tests on `main` and compare before reading the verdict. #2995 and the crate switches it adds are
+  the way out.
+- `red not constructible: the pull request changes no test` is also what a **merged** pull request
+  reads: for a merge-commit merge (this repository uses them; a squash merge would still leave a diff) its
+  merge base is then its own head, so there is nothing left to compare. Check
+  `gh pr view <n> --json state` before concluding anything about the tests.
 - `--mutate` also checks that the tests catch the change itself, what verifiers do by hand by removing a line of the
   fix. After the green side, it undoes each hunk of the pull request's Rust, Python and PowerShell code outside the
   tests and `#[cfg(test)]` code and runs the tests again. A hunk is `caught` when a test that went red then green
@@ -865,7 +887,11 @@ MoltenVK runs on it with 32-wide subgroups, so the wave64 and "32 lanes on reque
 has no floating-point `std::from_chars`. A test known to fail on MoltenVK is listed in the step's `EXPECTED_FAILURES`
 with the pull request or coordination-issue finding that tracks it; it still runs, and
 `scripts/ci_expected_failures.py` fails the step on any other failure. It takes `FAILED_LIST EXIT_STATUS [EXPECTED ...]`,
-answers `--help`, and reports a list it cannot read or a non-numeric status as one line with exit code 2.
+answers `--help`, and reports a list it cannot read or a non-numeric status as one line with exit code 2. It also fails
+the step when the runner's status is not 0 and not one it knows means "tests failed" (`1` for pytest and unittest, `8`
+for ctest; `--failed-code=N` names another): an interrupted runner writes a partial failure list, and an expected
+failure on it must not turn the step green. An expected failure the list does not name gets a notice that says it is
+absent from the list, not that it ran and passed.
 
 ## GPUs without fragment barycentrics (NVIDIA Volta, Pascal and older)
 

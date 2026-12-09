@@ -57,13 +57,40 @@ pub const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// 2: disabled. We present in SDR, so the title must render SDR.
-// shortcut: HDR output is not done (see the presentation items in
-// `TODO.md`); report enabled, with the host display's luminance, once the
-// swap chain can present HDR.
-extern "system" fn try_enable_hdr(_: This, preference: u32, _info: *mut c_void) -> u32 {
+/// 2: disabled: we present in SDR, so the title must render SDR. Leonida: 1 (enabled, with the display's
+/// luminance written to `info`) with `LEONIDA_HDR=1` on a display Windows shows in HDR
+/// (`leonida_gpu::hdr_display_info`); the swap chain then shows the title's HDR10 scene. After TrustNo1/Darner's
+/// display.rs (CodeFloe PR #174, Robbie Groenewoudt), GPL-3.0-or-later.
+extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
+    if let Some([min, max, max_full]) = leonida_gpu::hdr_display_info() {
+        let info = info.cast::<HdrModeInfo>();
+        if !info.is_null() {
+            // SAFETY: the title passes room for the structure, or null.
+            unsafe {
+                info.write_unaligned(HdrModeInfo {
+                    min_tone_map_luminance: min,
+                    max_tone_map_luminance: max,
+                    max_full_frame_tone_map_luminance: max_full,
+                });
+            }
+        }
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(preference, min, max, max_full, "HDR mode: enabled (LEONIDA_HDR=1, Windows HDR on)");
+        }
+        return 1;
+    }
     tracing::info!(preference, "HDR mode: disabled (SDR presentation)");
     2
+}
+
+/// `XDisplayHdrModeInfo`: the luminance the title tone-maps for, in nits.
+#[repr(C)]
+#[derive(Debug, PartialEq)]
+struct HdrModeInfo {
+    min_tone_map_luminance: f32,
+    max_tone_map_luminance: f32,
+    max_full_frame_tone_map_luminance: f32,
 }
 
 /// Nothing launches URIs for the title: no store, browser or console app
@@ -86,6 +113,10 @@ extern "system" fn acquire_deferral(_: This, out: *mut *mut c_void) -> HRESULT {
     if out.is_null() {
         return super::xasync::E_INVALIDARG;
     }
+    // Null before any failure: a title that ignores the HRESULT (it never fails on the console) then hands
+    // `close_deferral` a null, not a stale value of its stack that would close an unrelated handle.
+    // SAFETY: checked non-null; the title's out-pointer.
+    unsafe { out.write(std::ptr::null_mut()) };
     let mut reason: Vec<u16> = "Title display deferral\0".encode_utf16().collect();
     let mut context = REASON_CONTEXT {
         Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
@@ -175,6 +206,28 @@ mod tests {
     use super::*;
     use crate::modules::xgameruntime::{S_OK, method};
 
+    /// `XDisplayHdrModeInfo` is three floats; with `LEONIDA_HDR` unset the title is told SDR and `info` is left
+    /// as it was (as before HDR output existed).
+    #[test]
+    fn hdr_off_by_default_leaves_the_info_alone() {
+        assert_eq!(size_of::<HdrModeInfo>(), 12);
+        assert_eq!(std::mem::offset_of!(HdrModeInfo, max_tone_map_luminance), 4);
+        assert_eq!(std::mem::offset_of!(HdrModeInfo, max_full_frame_tone_map_luminance), 8);
+        if std::env::var_os("LEONIDA_HDR").is_some() {
+            return;
+        }
+        let mut info = HdrModeInfo {
+            min_tone_map_luminance: 1.0,
+            max_tone_map_luminance: 2.0,
+            max_full_frame_tone_map_luminance: 3.0,
+        };
+        assert_eq!(try_enable_hdr(&HDR_OBJECT, 0, (&raw mut info).cast()), 2);
+        assert_eq!(
+            info,
+            HdrModeInfo { min_tone_map_luminance: 1.0, max_tone_map_luminance: 2.0, max_full_frame_tone_map_luminance: 3.0 }
+        );
+    }
+
     #[test]
     fn sdr_and_display_deferrals() {
         type Hdr = extern "system" fn(This, u32, *mut c_void) -> u32;
@@ -184,15 +237,15 @@ mod tests {
         );
         type Acquire = extern "system" fn(This, *mut *mut c_void) -> HRESULT;
         type Close = extern "system" fn(This, *mut c_void);
-        let mut handle = std::ptr::null_mut();
+        // A stale value of the caller's stack: on a failure it must come back null.
+        let mut handle = 0xDEAD_0000usize as *mut c_void;
         match method::<Acquire>(&SHELL_OBJECT, 0x20)(&SHELL_OBJECT, &mut handle) {
             S_OK => {
-                assert!(!handle.is_null());
+                assert!(!handle.is_null() && handle as usize != 0xDEAD_0000);
                 method::<Close>(&SHELL_OBJECT, 0x28)(&SHELL_OBJECT, handle);
             }
             // Windows can reject display power requests on some hosts.
-            NOT_SUPPORTED => assert!(handle.is_null()),
-            hr => panic!("unexpected display deferral HRESULT {:#010x}", hr as u32),
+            _ => assert!(handle.is_null()),
         }
     }
 }

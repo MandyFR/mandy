@@ -181,6 +181,26 @@ class MenuChoiceTests(unittest.TestCase):
         self.assertNotIn("LEONIDA_FRAME_GEN", ran["settings"])
         self.assertEqual(self.saved(), {})
 
+    def test_a_typed_ray_tracing_path_replaces_the_menus_other_one(self):
+        # -HardwareRT runs in place of -RayTracing: a saved software builder would run beside typed hardware rays.
+        hardware = {"LEONIDA_HW_RT": "1", "LEONIDA_AMBIENT": "0", "LEONIDA_RT_RESOLVE": "1",
+                    "LEONIDA_ACTIVATE_RAYS": "1"}
+        self.menu.write_text("LEONIDA_BVH_BUILDER=1\r\nLEONIDA_AMBIENT=1\r\nLEONIDA_PANEL=1\r\n", encoding="utf-8")
+        ran = self.start(hardware, typed=["HardwareRT"])
+        self.assertEqual(ran["settings"]["LEONIDA_HW_RT"], "1")
+        self.assertEqual(ran["settings"]["LEONIDA_AMBIENT"], "0")
+        self.assertNotIn("LEONIDA_BVH_BUILDER", ran["settings"])
+        self.assertEqual(self.saved(), {"LEONIDA_PANEL": "1"})
+        self.menu.write_text("LEONIDA_HW_RT=1\r\n", encoding="utf-8")
+        ran = self.start({"LEONIDA_BVH_BUILDER": "1", "LEONIDA_AMBIENT": "0"}, typed=["RayTracing"])
+        self.assertEqual(ran["settings"]["LEONIDA_BVH_BUILDER"], "1")
+        self.assertNotIn("LEONIDA_HW_RT", ran["settings"])
+        self.assertEqual(self.saved(), {})
+        # The menu's restart replays the switches of the start before: the hardware rays it saved stay.
+        self.menu.write_text("LEONIDA_HW_RT=1\r\n", encoding="utf-8")
+        ran = self.start({"LEONIDA_BVH_BUILDER": "1", "LEONIDA_AMBIENT": "0"}, typed=["RayTracing"], restart=True)
+        self.assertEqual(ran["settings"]["LEONIDA_HW_RT"], "1")
+
 
 @unittest.skipUnless(os.name == "nt", "Windows PowerShell launcher")
 class MenuRestartArgsTests(unittest.TestCase):
@@ -210,7 +230,9 @@ class MenuRestartArgsTests(unittest.TestCase):
             )
             for saved, args, scale, upscaler, own in cases:
                 with self.subTest(saved=saved, args=args):
-                    menu.write_text(f"LEONIDA_UPSCALE={saved}\n", encoding="utf-8")
+                    # The output pinned at 1920x1080: -Resolution's scale is a share of the output, which follows
+                    # the screen of the PC running this otherwise (the F1 rework's auto output resolution).
+                    menu.write_text(f"LEONIDA_RESOLUTION=1920x1080\nLEONIDA_UPSCALE={saved}\n", encoding="utf-8")
                     res = subprocess.run([*command, f"{launch} {args}"], env=env, capture_output=True, text=True, encoding="utf-8",
                                          errors="replace", timeout=60)
                     self.assertEqual(res.returncode, 0, res.stderr)
@@ -269,8 +291,8 @@ class MenuRestartArgsTests(unittest.TestCase):
                 (with_dlss, here, "-Resolution 720 -MenuRestart", False, "dlss", None),
                 (without, here - {"sdk"}, "-Resolution 720 -MenuRestart", False, "stretch", "1"),
                 (without, here, "-Resolution 720 -NoDlss -MenuRestart", False, "stretch", "1"),
-                # Only the diag build is made here.
-                (without, here, "-Resolution 720 -MenuRestart -Build release", False, "stretch", "1"),
+                # The release build (the launcher's PLAY) is made again with DLSS too.
+                (without, here, "-Resolution 720 -MenuRestart -Build release", True, "dlss", None),
                 # The build alone is not DLSS: without NVIDIA's own file the start still falls back.
                 (without, here - {"dll"}, "-Resolution 720 -MenuRestart", True, "stretch", "1"),
                 # Without cargo nothing can be built: the launcher says so and the build that is here runs.
@@ -286,7 +308,8 @@ class MenuRestartArgsTests(unittest.TestCase):
                         elif file.exists():
                             file.unlink()
                     if "menu" in there:
-                        menu.write_text("LEONIDA_UPSCALE=dlss\n", encoding="utf-8")
+                        # The output pinned at 1920x1080, as above: it follows the screen otherwise.
+                        menu.write_text("LEONIDA_RESOLUTION=1920x1080\nLEONIDA_UPSCALE=dlss\n", encoding="utf-8")
                     elif menu.exists():
                         menu.unlink()
                     env["PATH"] = (str(tools) + os.pathsep if "cargo" in there else "") + no_cargo

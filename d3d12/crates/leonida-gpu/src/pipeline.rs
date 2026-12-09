@@ -74,6 +74,10 @@ pub(crate) struct Shader {
     /// This shader's masked twins, one for each form asked for.
     #[cfg(windows)]
     masked_twins: Mutex<Vec<Arc<Shader>>>,
+    /// Whether it is a stage of the structure builder ([`of_builder`]),
+    /// found once: the container is not parsed again at each pipeline.
+    #[cfg(windows)]
+    of_builder: OnceLock<bool>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -94,22 +98,19 @@ static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None)
 /// kept and the bytes of their host code. None of them is ever let go.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// What the shader table and the pipeline library keep in memory:
-/// containers and their bytes, translations and their bytes, the bytes of
-/// the library's file (kept whole while the library lives) and what its
-/// last save wrote.
+/// What the shader table keeps in memory, and what the pipeline saves
+/// wrote: containers and their bytes, translations and their bytes, and
+/// the bytes of blobs the last pipeline save found written.
 #[cfg(windows)]
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-pub(crate) fn kept() -> [u64; 7] {
+pub(crate) fn kept() -> [u64; 5] {
     use std::sync::atomic::Ordering::Relaxed;
     [
         KEPT[0].load(Relaxed),
         KEPT[1].load(Relaxed),
         KEPT[2].load(Relaxed),
         KEPT[3].load(Relaxed),
-        library::BLOB.load(Relaxed),
         library::SAVED.load(Relaxed),
-        library::TRIMMED_BYTES.load(Relaxed),
     ]
 }
 
@@ -130,14 +131,40 @@ pub(crate) fn program_name(container: &[u8]) -> Option<String> {
     None
 }
 
+/// Whether every shader translates, making the translation now if it is not made (it is kept for the
+/// first draw). Methods 0x218 and 0x1c8 answer `E_NOTIMPL` for a pipeline where this is false, so the
+/// title keeps its own fallback. Where there is no translator (not Windows) it is true.
+fn translate_all(shaders: &[Arc<Shader>]) -> bool {
+    #[cfg(windows)]
+    {
+        shaders.iter().all(|s| s.translated().is_some())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = shaders;
+        true
+    }
+}
+
+/// `translates` on `shaders`, false if it panics: the methods run on the title's thread in an
+/// `extern "system"` function, where a panic of the translator would end the process.
+fn translates_guarded(translates: &dyn Fn(&[Arc<Shader>]) -> bool, shaders: &[Arc<Shader>]) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| translates(shaders))).unwrap_or_else(|_| {
+        tracing::error!("the translator panicked on a deserialized pipeline's shader; answered as not translated");
+        false
+    })
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
+    let mut made = false;
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    shaders
+    let shader = shaders
         .get_or_insert_with(HashMap::new)
         .entry(*full.as_bytes())
         .or_insert_with(|| {
+            made = true;
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             Arc::new(Shader {
@@ -152,9 +179,20 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 mask: None,
                 #[cfg(windows)]
                 masked_twins: Mutex::new(Vec::new()),
+                #[cfg(windows)]
+                of_builder: OnceLock::new(),
             })
         })
-        .clone()
+        .clone();
+    drop(shaders);
+    // Method 0x1c8 finds a stage's container by its fingerprint (only with the switch at 3).
+    #[cfg(windows)]
+    if made && stage != "compute" && deserialized::graphics_enabled() {
+        deserialized_graphics::note_container(&shader);
+    }
+    #[cfg(not(windows))]
+    let _ = made;
+    shader
 }
 
 /// A translated shader and the console resources its code reads.
@@ -213,6 +251,7 @@ impl Shader {
             translated: OnceLock::new(),
             mask: None,
             masked_twins: Mutex::new(Vec::new()),
+            of_builder: OnceLock::new(),
         });
         let ps_dxil = ps.and_then(Shader::translated).map(|t| t.host.dxil.as_slice());
         let dxil = match leonida_shader::emit::mesh_vs(&layout, ps_dxil) {
@@ -257,8 +296,19 @@ impl Shader {
             })),
             mask: None,
             masked_twins: Mutex::new(Vec::new()),
+            of_builder: OnceLock::new(),
         });
         Some((cs, vs, layout))
+    }
+
+    /// `<hash>.<stage>[.mask<row>]`: this shader's files are named so
+    /// ([`Self::translated`]).
+    pub(crate) fn stem(&self) -> String {
+        let masked = match self.mask {
+            Some(m) => format!(".mask{}", m.position_row.map_or_else(String::new, |r| r.to_string())),
+            None => String::new(),
+        };
+        format!("{}.{}{masked}", self.hash, self.stage)
     }
 
     /// The translation, made on first use; a shader that does not
@@ -266,22 +316,26 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
-                let done = translate(&self.container, self.mask);
+                let mut done = translate(&self.container, self.mask);
                 // `LEONIDA_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("LEONIDA_SHADER_SAVE") {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
-                    // (A masked twin's beside it: `<hash>.pixel.mask<row>`.)
-                    let masked = match self.mask {
-                        Some(m) => format!(".mask{}", m.position_row.map_or_else(String::new, |r| r.to_string())),
-                        None => String::new(),
-                    };
-                    let stem = format!("{}.{}{masked}", self.hash, self.stage);
+                    let stem = self.stem();
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
                     if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                        // Not where `LEONIDA_SHADER_REPLACE` reads from: a program of the
+                        // player's own is not written over.
+                        if !crate::shader_replace::same_folder(&dir) {
+                            let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                        }
                     }
+                }
+                // `LEONIDA_SHADER_REPLACE=<dir>`: a program of the player's own in place of the
+                // translation, when there is one that fits
+                if let Ok(t) = &mut done {
+                    crate::shader_replace::apply(self, t);
                 }
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -337,6 +391,7 @@ impl Shader {
             translated: OnceLock::new(),
             mask: Some(mask),
             masked_twins: Mutex::new(Vec::new()),
+            of_builder: OnceLock::new(),
         });
         twins.push(twin.clone());
         twin
@@ -457,12 +512,14 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
     if shader.stage != "compute" {
         return false;
     }
-    let Ok(c) = Container::parse(&shader.container) else {
-        return false;
-    };
-    c.part(FourCC::DXIL)
-        .and_then(|part| leonida_shader::native_programs(part.data).ok())
-        .is_some_and(|programs| programs.iter().any(leonida_shader::spill::is_spilled))
+    *shader.of_builder.get_or_init(|| {
+        let Ok(c) = Container::parse(&shader.container) else {
+            return false;
+        };
+        c.part(FourCC::DXIL)
+            .and_then(|part| leonida_shader::native_programs(part.data).ok())
+            .is_some_and(|programs| programs.iter().any(leonida_shader::spill::is_spilled))
+    })
 }
 
 /// `LEONIDA_BVH_QUARANTINE=1`: what the structure builder's stages store
@@ -943,6 +1000,37 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Leonida: pipelines the driver really compiled (a making of 20 ms or more) in about the last two seconds: what
+/// the panel and the fps pill show as compiling. [`making`] counts the queue, which also holds pipelines that load
+/// from the driver's cache or the library at once, so a count of it showed hundreds "compiling" on a warm cache.
+#[cfg(windows)]
+pub(crate) fn compiling() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static AT_MS: AtomicU64 = AtomicU64::new(0);
+    static COUNT_AT: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let count = library::COMPILED.load(Relaxed);
+    if now.saturating_sub(AT_MS.load(Relaxed)) >= 2000 {
+        LAST.store(count.saturating_sub(COUNT_AT.swap(count, Relaxed)), Relaxed);
+        AT_MS.store(now, Relaxed);
+    }
+    // Those since the last window too, so that a compile shows at once.
+    LAST.load(Relaxed).max(count.saturating_sub(COUNT_AT.load(Relaxed)))
+}
+
+/// Made and to make of the book's pipelines while the title is held at its menu (the precompilation switch).
+#[cfg(windows)]
+pub(crate) fn precompile_progress() -> Option<(u64, u64)> {
+    make::precompile_progress()
+}
+
+/// Graphics pipelines kept after they were made (`LEONIDA_COMMIT_BREAKDOWN`).
+#[cfg(windows)]
+pub(crate) fn kept_graphics_count() -> u64 {
+    make::kept_graphics()
+}
+
 /// Host pipelines created or loaded from the library since the start.
 #[cfg(windows)]
 pub(crate) fn made() -> u64 {
@@ -985,9 +1073,34 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
     static HASHES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("LEONIDA_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_hashes(&value).into_iter().collect()
+        let mut hashes: std::collections::HashSet<String> = parse_skip_hashes(&value).into_iter().collect();
+        if distant_rt_shadows_left_out(std::env::var_os("LEONIDA_DISTANT_RT_SHADOWS").as_deref()) {
+            hashes.extend(DISTANT_SHADOW_PASSES.iter().map(|h| (*h).to_owned()));
+            tracing::info!("LEONIDA_DISTANT_RT_SHADOWS=0: the four distant ray-traced shadow passes are left out");
+        }
+        hashes
     });
     first_listed(hashes, &p.shaders)
+}
+
+/// The distant ray-traced shadow passes (wave32 compute programs whose ray
+/// queries are lifted with `LEONIDA_HW_RT=1`) that Darner's testers saw draw
+/// dark stripes and a black circle in far shadows, and that Darner leaves out
+/// by default since 2026-12-08 (TrustNo1/Darner 2c04cc3c and e5bd929e,
+/// `DISTANT_SHADOW_PASSES`, GPL-3.0). Hashes as `LEONIDA_SKIP_PIPELINES`
+/// takes them; all four are among `scripts/rt_off_hashes.txt`'s.
+#[cfg(any(windows, test))]
+const DISTANT_SHADOW_PASSES: [&str; 4] = ["a1b20bc47e3c9597", "e8c962358d862e3f", "17829ac71aab4e8d", "afeea48bbb9913ad"];
+
+/// `LEONIDA_DISTANT_RT_SHADOWS=0`: [`DISTANT_SHADOW_PASSES`] are left out, as
+/// `LEONIDA_SKIP_PIPELINES` would leave them (added to its set, whatever the
+/// launcher put there). Unset or any other value: they run, as before (Darner
+/// leaves them out unless its F1 row asks for them; here that would change
+/// the picture of every hardware ray-tracing run, so it is asked for). Pure,
+/// for testing.
+#[cfg(any(windows, test))]
+fn distant_rt_shadows_left_out(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "0")
 }
 
 /// The hash of the first of `shaders` that `hashes` lists.
@@ -1148,15 +1261,17 @@ fn hand_out(
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
     #[cfg(windows)]
-    let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
+    let host = make::adopt(make::Pending::new(shaders.clone(), graphics));
     #[cfg(windows)]
     known::note(host.key(), &shaders, host.graphics.as_deref());
     #[cfg(windows)]
     make::early(&host);
     #[cfg(windows)]
     let builder = of_builder(&shaders);
+    // Kept only where the builder can run: with it off nothing reads the
+    // list, and each entry held its host pipeline past the title's release.
     #[cfg(windows)]
-    if builder {
+    if builder && builder_allowed() {
         // Another stage: the group is looked at again at its next dispatch.
         let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
         b.pipelines.push(host.clone());
@@ -1274,6 +1389,32 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
     }
 }
 
+/// The bytes of a subobject of type `kind` that are read: its type and its
+/// data, without the padding to 8 bytes at its end (a title may leave that
+/// out of the last one). Stages: the bytecode at +8; graphics states: the
+/// description at +4 (+8 for the input layout) that `GraphicsState::read`
+/// takes; others: the type alone.
+fn subobject_read(kind: u32) -> usize {
+    match kind {
+        1..=6 | 23 | 24 => 24,
+        8 => 4 + 328,
+        10 => 4 + 44,
+        11 => 4 + 52,
+        21 => 4 + 56,
+        12 => 8 + 16,
+        15 => 4 + 36,
+        17 => 4 + 8,
+        _ => 8,
+    }
+}
+
+/// Whether the read bytes of a subobject of type `kind` at `at` lie inside a
+/// stream of `stream` bytes: a cut last one is not read past the title's
+/// stream, a whole one without its end padding still is.
+fn subobject_fits(kind: u32, at: usize, stream: usize) -> bool {
+    at.checked_add(subobject_read(kind)).is_some_and(|end| end <= stream)
+}
+
 /// Device method: a pipeline from a stream; the shaders are kept, and the
 /// graphics state for the host pipeline.
 pub(crate) extern "system" fn create_stream(
@@ -1307,6 +1448,16 @@ pub(crate) extern "system" fn create_stream(
             );
             break;
         };
+        if !subobject_fits(kind, at, desc.size) {
+            tracing::warn!(
+                kind,
+                at,
+                size,
+                stream = desc.size,
+                "pipeline subobject past the end of the stream; the rest is ignored"
+            );
+            break;
+        }
         if let Some(stage) = stage {
             // SAFETY: a shader subobject has its bytecode at +8; the title's
             // own stream need not be aligned for a `Bytecode`.
@@ -1314,7 +1465,7 @@ pub(crate) extern "system" fn create_stream(
             shaders.extend(copy(stage, &code));
         }
         #[cfg(windows)]
-        // SAFETY: a whole subobject of this kind lies at `at`.
+        // SAFETY: a whole subobject of this kind lies at `at` (`subobject_fits`).
         unsafe {
             graphics.read(kind, desc.stream.add(at))
         };
@@ -1346,6 +1497,27 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
+mod deserialized;
+pub(crate) use deserialized::deserialize_compute;
+#[cfg(windows)]
+mod deserialized_graphics;
+#[cfg(windows)]
+pub(crate) use deserialized_graphics::deserialize_graphics;
+/// Device method 0x1c8 where there is no host to build for: it fails as it always did.
+#[cfg(not(windows))]
+pub(crate) extern "system" fn deserialize_graphics(
+    this: This,
+    desc: *const u8,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    crate::device::unknown_pipeline::<0x1c8>(this, desc, iid, out)
+}
+mod graphics_registers;
+#[cfg(windows)]
+mod blobs;
+#[cfg(windows)]
+pub(crate) use blobs::BlobScope;
 #[cfg(windows)]
 mod guard;
 #[cfg(windows)]
@@ -1353,34 +1525,31 @@ pub(crate) mod host;
 #[cfg(windows)]
 pub mod known;
 #[cfg(windows)]
+pub mod tags;
+#[cfg(windows)]
 mod library;
 #[cfg(windows)]
 mod make;
 #[cfg(windows)]
 pub(crate) mod places;
 
-/// Lets the pipeline library's mapped file go from memory when no pipeline
-/// has loaded for a while (`library::trim`); called by the host's sweep.
-#[cfg(windows)]
-pub(crate) fn trim_library() {
-    library::trim();
-}
-
-/// The pipeline library's part of the report when the host device is
+/// The pipeline makings' part of the report when the host device is
 /// removed (`library::removal_note`).
 #[cfg(windows)]
 pub(crate) fn library_removal_note() -> String {
     library::removal_note()
 }
 
-/// Keeps compiled host pipelines, and the list of title pipelines to start
-/// early, in `dir` (a folder of the cache) across runs.
+/// Keeps compiled host pipelines (as blobs), and the list of title pipelines
+/// to start early, in `dir` (a folder of the cache) across runs. The old
+/// pipeline library's file there is removed the first time.
 #[cfg(windows)]
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     library::use_pipeline_cache(dir);
 }
 
-/// Saves the pipeline cache now if anything was added (at the end of a run).
+/// Saves the pipeline cache now (at the end of a run): waits for the blob
+/// writer and writes the lists if anything changed.
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
     library::save(true);
@@ -1518,6 +1687,21 @@ mod kept_tests {
 
 #[cfg(test)]
 mod tests {
+    /// `LEONIDA_DISTANT_RT_SHADOWS`: `0` leaves the four passes out; unset or
+    /// any other value runs them, as before. The four are full hashes the
+    /// skip list takes.
+    #[test]
+    fn distant_rt_shadows_are_left_out_only_when_asked() {
+        use std::ffi::OsStr;
+        assert!(!super::distant_rt_shadows_left_out(None));
+        assert!(super::distant_rt_shadows_left_out(Some(OsStr::new("0"))));
+        for on in ["1", "", "off"] {
+            assert!(!super::distant_rt_shadows_left_out(Some(OsStr::new(on))), "{on:?}");
+        }
+        #[cfg(windows)]
+        assert_eq!(super::parse_skip_hashes(&super::DISTANT_SHADOW_PASSES.join(",")).len(), 4);
+    }
+
     #[cfg(windows)]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
@@ -1530,6 +1714,149 @@ mod tests {
 
     use super::*;
     use crate::object::{S_OK, slot};
+
+    /// `LEONIDA_SHADER_REPLACE`: a file of the name `LEONIDA_SHADER_SAVE` gives a shader's
+    /// translation gives the shader its code, and nothing else of the translation changes. (A
+    /// `dxil.dll` is asked: without one no file is used, and there is nothing to see here.)
+    /// A translation as [`Shader::translated`] is given one, beside its code: the test pixel
+    /// program's, for a compute program of the thread group `group`.
+    #[cfg(windows)]
+    fn translated_of(group: [u32; 3]) -> Translated {
+        Translated {
+            host: leonida_shader::emit::test_programs::color_ps([0.0; 4]),
+            threads: Some(group),
+            used: Vec::new(),
+            tables: crate::draw::TablePlan::new(&[], &[]),
+            stores: false,
+            stores_by_address: false,
+            stores_past_views: false,
+            writes: false,
+            pack: None,
+            pack_logged: Default::default(),
+            picks: Default::default(),
+            bound: Default::default(),
+        }
+    }
+
+    /// A shader of the stage `stage` and the hash `hash`, with a container of nothing: only its
+    /// name is asked for here.
+    #[cfg(windows)]
+    fn shader_named(stage: &'static str, hash: &str) -> Arc<Shader> {
+        Arc::new(Shader {
+            stage,
+            hash: hash.to_owned(),
+            container: Vec::new(),
+            ambient: None,
+            translated: OnceLock::new(),
+            mask: None,
+            masked_twins: Mutex::new(Vec::new()),
+            of_builder: OnceLock::new(),
+        })
+    }
+
+    /// `LEONIDA_SHADER_REPLACE`: a file of the name `LEONIDA_SHADER_SAVE` gives a shader's
+    /// translation gives the shader its code, and nothing else of the translation changes, but
+    /// that of its code the most is taken. (A `dxil.dll` is asked: without one no file is used,
+    /// and there is nothing to see here.)
+    #[cfg(windows)]
+    #[test]
+    fn a_program_of_the_players_own_takes_the_translation_place_by_its_saved_name() {
+        use crate::shader_replace::Found;
+        use leonida_shader::emit::test_programs::dxc_made;
+        const COMPUTE: &str = "RWStructuredBuffer<uint> out_ : register(u0);
+[numthreads(64,2,1)]
+void main(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) {
+    out_[g.x * 128 + t.y * 64 + t.x] = t.x;
+}";
+        let group = [64, 2, 1];
+        let dir = tempfile::tempdir().unwrap();
+        let Some(dxc) = crate::shader_replace::dxc::for_tests() else {
+            return;
+        };
+        let file = dxc_made(&dxc, dir.path(), COMPUTE, "cs_6_0", &[]);
+        let shader = shader_named("compute", "0123456789abcdef");
+        // As `LEONIDA_SHADER_SAVE` leaves it: `<hash>.<stage>.dxil`.
+        std::fs::write(dir.path().join("0123456789abcdef.compute.dxil"), &file).unwrap();
+        let mut replaced = translated_of(group);
+        let found = crate::shader_replace::apply_from(dir.path(), &shader, &mut replaced);
+        let was = translated_of(group);
+        if let Found::Refused(why) = &found {
+            // Only without a `dxil.dll` is a fitting file left, and said so.
+            assert!(why.contains("no dxil.dll"), "{found:?}");
+            assert_eq!(replaced.host.dxil, was.host.dxil, "the translation is used");
+            return;
+        }
+        assert!(
+            matches!(found, Found::Code(n) if n == replaced.host.dxil.len()),
+            "{found:?}"
+        );
+        assert_eq!(replaced.host.dxil, file, "what was checked is what D3D12 gets");
+        // Everything but the code is the translation's.
+        assert_eq!(
+            leonida_shader::emit::HostShader { dxil: was.host.dxil.clone(), ..replaced.host.clone() },
+            was.host
+        );
+        assert_eq!(replaced.threads, was.threads);
+        // Of code that is not the translation's the most is taken: that it stores, by address,
+        // past views and through views it picks, so that what it writes is waited for and sent back.
+        assert!(
+            replaced.stores && replaced.stores_by_address && replaced.stores_past_views && replaced.writes,
+            "taken as a program that stores"
+        );
+        assert!(
+            crate::picked::picks(&shader, &replaced.picks),
+            "taken as one that stores through a picked view, without asking"
+        );
+    }
+
+    /// A program translated to run several console groups to a host group is not replaced: its
+    /// dispatch is not the console's. Without a file nothing is said.
+    #[cfg(windows)]
+    #[test]
+    fn a_program_whose_dispatch_is_packed_is_not_replaced() {
+        use crate::shader_replace::Found;
+        let group = [64, 2, 1];
+        let packed = || Translated {
+            pack: Some(crate::draw::PackWords { k: 2, param: 0, words: [0, 1, 2] }),
+            ..translated_of(group)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let shader = shader_named("compute", "0123456789abcdef");
+        let mut not = packed();
+        assert_eq!(crate::shader_replace::apply_from(dir.path(), &shader, &mut not), Found::None);
+        std::fs::write(dir.path().join("0123456789abcdef.compute.dxil"), b"a file, whatever is in it").unwrap();
+        let mut not = packed();
+        let found = crate::shader_replace::apply_from(dir.path(), &shader, &mut not);
+        assert!(matches!(&found, Found::Refused(why) if why.contains("packed")), "{found:?}");
+        // The translation's, as it was.
+        assert_eq!(not.host.dxil, translated_of(group).host.dxil);
+        assert!(!not.stores && !not.stores_by_address && !not.stores_past_views && !not.writes);
+    }
+
+    /// A compute program whose console thread group is not known (a mesh program's form on a host
+    /// without mesh shaders) is not replaced: its dispatch cannot be held to the file's group. A
+    /// program of another stage is not asked for one.
+    #[cfg(windows)]
+    #[test]
+    fn a_compute_program_whose_group_is_not_known_is_not_replaced() {
+        use crate::shader_replace::Found;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("0123456789abcdef.compute.dxil"), b"a file").unwrap();
+        std::fs::write(dir.path().join("0123456789abcdef.pixel.dxil"), b"a file").unwrap();
+        let unknown = || Translated { threads: None, ..translated_of([64, 2, 1]) };
+        let compute = shader_named("compute", "0123456789abcdef");
+        let mut not = unknown();
+        let found = crate::shader_replace::apply_from(dir.path(), &compute, &mut not);
+        assert!(
+            matches!(&found, Found::Refused(why) if why.contains("thread group is not known")),
+            "{found:?}"
+        );
+        assert!(!not.stores && !not.writes, "the translation's, as it was");
+        let pixel = shader_named("pixel", "0123456789abcdef");
+        let mut asked = unknown();
+        let found = crate::shader_replace::apply_from(dir.path(), &pixel, &mut asked);
+        assert_eq!(found, Found::Refused("not a DXBC container".into()), "{found:?}");
+    }
 
     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {
         pipeline(p)
@@ -1756,5 +2083,63 @@ mod tests {
             shaders(odd_p),
             [("mesh", ms.to_vec()), ("pixel", ps.to_vec())]
         );
+    }
+
+    /// A last subobject cut by the stream's size is not read past the
+    /// stream: the pixel shader whose bytecode lies past `size` is left out
+    /// (it was read from beyond the title's stream).
+    #[test]
+    fn a_subobject_cut_by_the_stream_size_is_not_read() {
+        let ps = [4u8; 5];
+        let mut stream = [0u8; 24];
+        stream[..4].copy_from_slice(&2u32.to_le_bytes());
+        stream[8..16].copy_from_slice(&(ps.as_ptr() as u64).to_le_bytes());
+        stream[16..24].copy_from_slice(&(ps.len() as u64).to_le_bytes());
+        let ask = |size: usize| {
+            let desc = StreamDesc { size, stream: stream.as_ptr() };
+            let mut p = std::ptr::null();
+            assert_eq!(create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+            shaders(p)
+        };
+        assert_eq!(ask(24), [("pixel", ps.to_vec())]);
+        assert!(ask(16).is_empty());
+        assert!(subobject_fits(2, 0, 24));
+        assert!(!subobject_fits(2, 8, 24));
+        assert!(!subobject_fits(2, usize::MAX - 4, usize::MAX));
+    }
+
+    /// A last subobject whole but without its padding to 8 bytes at the end
+    /// is still read: a sample description of 4 + 8 bytes (16 with padding).
+    #[cfg(windows)]
+    #[test]
+    fn a_last_subobject_without_its_end_padding_is_read() {
+        let mut stream = [0u8; 12];
+        stream[..4].copy_from_slice(&17u32.to_le_bytes());
+        stream[4..8].copy_from_slice(&4u32.to_le_bytes());
+        let desc = StreamDesc { size: 12, stream: stream.as_ptr() };
+        let mut p = std::ptr::null();
+        assert_eq!(create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+        assert_eq!(pipeline(p).host.graphics.as_deref().unwrap().samples.Count, 4);
+    }
+
+    /// What `subobject_read` counts is what `GraphicsState::read` reads.
+    #[cfg(windows)]
+    #[test]
+    fn the_read_bytes_are_the_descriptions() {
+        use std::mem::size_of;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        assert_eq!(subobject_read(8), 4 + size_of::<D3D12_BLEND_DESC>());
+        assert_eq!(subobject_read(10), 4 + size_of::<D3D12_RASTERIZER_DESC>());
+        assert_eq!(subobject_read(11), 4 + size_of::<D3D12_DEPTH_STENCIL_DESC>());
+        assert_eq!(subobject_read(21), 4 + size_of::<D3D12_DEPTH_STENCIL_DESC1>());
+        assert_eq!(subobject_read(12), 8 + size_of::<D3D12_INPUT_LAYOUT_DESC>());
+        assert_eq!(subobject_read(15), 4 + size_of::<D3D12_RT_FORMAT_ARRAY>());
+        assert_eq!(subobject_read(17), 4 + size_of::<DXGI_SAMPLE_DESC>());
+        for kind in 0..=24 {
+            if let Some((size, _)) = subobject(kind) {
+                assert!(subobject_read(kind) <= size, "{kind}");
+            }
+        }
     }
 }

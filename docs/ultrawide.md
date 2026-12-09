@@ -127,10 +127,20 @@ Read from the 1.0.2.1 executable (offsets are RVAs; none of this is measured in 
   for 7:3 by whatever uses that function. The constant 16/9 at 0x615a1c0 is loaded by at least seven more
   instructions (0x73c7a7, 0x19148bc, 0x28c07bd, 0x3108ddd, 0x32be281, 0x3b6c5f5, 0x4163240), none of them read yet.
 
-`LEONIDA_OUTPUT=WIDTHxHEIGHT` (`d3d12/crates/leonida-loader/src/hooks.rs`, EXPERIMENTAL) changes the first three
-together: the 3840x2160 row, the reservation that fits it and the Settings viewport pointed at the row, after
-VIctory's native 1440p profile. `LEONIDA_OUTPUT_1440=1` is now the same with 2560x1440. A unit test checks the
-bytes each place holds against the 1.0.2.1 executable (`LEONIDA_GAME_DIR`).
+On Series X, `LEONIDA_OUTPUT=1920x1080` and `LEONIDA_OUTPUT=2560x1440` request the selected output and a
+3840x2160 legacy UI layout in the title's settings. The title uses its stock display modes and Settings preview
+viewport. Its UI pool holds two 4K legacy surfaces and two targets at the output size. `LEONIDA_OUTPUT_1440=1`
+selects the 1440p profile. The 3840x2160 output uses the stock Series X settings. The reduced-output profiles
+follow VIctory's `native_1440p.rs`.
+
+Other non-stock sizes through `LEONIDA_OUTPUT=WIDTHxHEIGHT` remain experimental. They change the 3840x2160 row,
+the reservation that fits it and the Settings viewport pointed at the row. A unit test checks the bytes these
+changes expect against the 1.0.2.1 executable (`LEONIDA_GAME_DIR`).
+
+The output size is now `LEONIDA_RESOLUTION` (`d3d12/crates/leonida-loader/src/resolution.rs`): unset or `auto` it
+is the player's screen (the largest size the loader writes that fits in it, 3440x1440 on an ultrawide one), `native`
+the console's own, a size set by hand wins; an older switch set by hand (`LEONIDA_OUTPUT`, `LEONIDA_OUTPUT_1440`,
+`LEONIDA_OUTPUT_ASPECT`) keeps its own recipe over auto. play-nvidia.ps1 no longer sets `LEONIDA_OUTPUT` itself.
 
 What blocks calling it ultrawide, each needing a run:
 
@@ -149,3 +159,58 @@ To try it: `scripts/play-d3d12.ps1 -Game <folder> -Aspect 21:9 -More @{LEONIDA_O
 `hook applied` three times (`output: ...`), then either the swap chain's size (`presenting to a window`, 5040x2160:
 the title took the row) or the title's stop at its check. With a wide output the frame of a 21:9 window is the
 picture, so no bars are drawn.
+
+### `LEONIDA_OUTPUT_ASPECT`: the Series X output at 1440 lines in another shape
+
+After Darner (TrustNo1/Darner, GPL-3.0-or-later) #143 (merge 1cbf922), whose runs found that the title draws a wider
+view by itself once its output size and display size agree: no field-of-view patch. Off by default; unset or empty
+changes nothing. Series X only: on Series S it is refused with a line in the log. Not run in game here yet.
+
+| value | output | scene without a render scale asked for | budgets |
+|---|---|---|---|
+| `16:9` | 2560x1440 (listed by the title: the mode row stays) | 2560x1440 | stock |
+| `16:10` | 2304x1440 | 2304x1440 | stock |
+| `4:3` | 1920x1440 | 1920x1440 | stock |
+| `21:9` | 3440x1440 | 2580x1080 (1080 lines at the output's shape) | stock |
+| `32:9` | 5120x1440 | 3413x960 (the title's own 2/3) | stock |
+
+What the loader writes (`d3d12/crates/leonida-loader/src/hooks.rs`, `output_aspect_patches`; the decisions are pure
+functions in `output_aspect.rs`), all or none, each place checked against its stock value first:
+
+- the settings code in the padding at 0x55ff285 and the store's jump to it (0x1d70b98, checked by Darner's hash), as
+  `LEONIDA_SERIES_S_OUTPUT` already does: legacy UI flag 1, legacy UI size 3840x2160, and the output size;
+- the UI pool, `mov ecx` at 0x247ad4a: two 3840x2160 legacy surfaces and two targets of the output, rounded to 2 MiB,
+  so less than 0x1FFFFF is left over. This is what `LEONIDA_OUTPUT` missed: its pool held two output surfaces only,
+  with no legacy flag, and tripped the check at 0x247af2d;
+- the SDR mode row at 0x615c100, replaced by the output only when the title does not list it (every shape but 16:9).
+  The console then reports it as its display mode (`LEONIDA_DISPLAY_MODE`, set by `apps/leonida/src/run.rs`), so the
+  title's window, UI targets and upscaler are the output's size. With the stock row a 3440x1440 output got a
+  2560x1440 window and upscaler (a seam at 74% of the width in Darner's reports);
+- the temporal scene scale at 0x28f1e7e, through the render-scale lever: the scene's height over the output's.
+
+Precedence: `LEONIDA_OUTPUT_ASPECT` wins over `LEONIDA_OUTPUT` and `LEONIDA_OUTPUT_1440`, which are left out (logged).
+`LEONIDA_RENDER_SCALE` or `LEONIDA_RENDER_SCALE_MIN`, when set, decide the scene in place of the table above.
+`LEONIDA_DISPLAY_MODE` is replaced by the output when the row is (logged).
+
+Budgets. A scene of more pixels than 2560x1440 needs a larger render-target heap and scene pool (Darner's
+`wide_scene`: 3200 MB / 1100 MB up to 3440x1440, 8000 MB / 1600 MB above). The scene pool grows only with its array of
+units moved to a new section (Darner's `relocate_unit_array`), which is not ported. So without a render scale asked
+for, every shape gets a scene the stock budgets hold (table above). With a render scale that makes the scene wider:
+up to the 21:9 class the render-target heap is grown to 3200 MB (and the heap table's total with it) while the scene
+pool stays 710 MB, so the title may stop at its pool check (0x2473e88); above it (32:9 at 1080 lines or more) the
+16:9 budgets are kept. Both are logged.
+
+The interface. With the legacy UI flag set the title presents its interface as a 3840x2160 plane of its own over the
+output-sized scene, and the composer (`d3d12/crates/leonida-gpu/src/compose.rs`) put it over the whole picture,
+stretched. Once the loader has written the aspect, `apps/leonida/src/run.rs` sets `LEONIDA_OUTPUT_ASPECT_SIZE` to the
+output size (and removes a value left over otherwise); with a shape other than 16:9 the composer then puts the 16:9
+plane in the middle at its own shape: the full height in a wider output (21:9: 440 pixels each side at 3440x1440),
+the full width in a taller one (16:10, 4:3), the scene showing beside it (Darner's
+`Placement::center_legacy_ui`). The place is compiled into a second pixel program (`OVER_BOX`), made once at the
+first present that needs it; the root signature and the stock program are unchanged, so with the switch off or at
+16:9 the composer is byte for byte the one it was. Frame generation is not affected: with two planes DLSS-G is given
+no interface plane and FSR 3 the scene plane only (`host.rs` `present_planes`, `fg.rs` `present_start`).
+
+Not in this step (Darner has them; each needs its own port): removing the cinema bars and the menu sides, the F1 menu
+row, the Streamline UI tag (Mandy tags no interface plane yet), and the frontend viewport by the output's size
+(Mandy's `draw.rs` does not have Darner's 2560x1440 legacy-canvas viewport fix it builds on).

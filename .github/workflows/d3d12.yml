@@ -110,9 +110,10 @@ jobs:
       - name: Replay test (diagnostics)
         timeout-minutes: 15
         run: cargo test -p leonida-gpu --features diagnostics --test replay --locked
-      # Report only until host.rs and lower.rs are split under the limit; make it blocking then.
-      - name: Asset policy (report)
-        continue-on-error: true
+      # Every xtask test blocks, the asset policy included: it stayed a report only while host.rs and lower.rs were
+      # over the per-file limit and amplify_dxil.rs held one long hex-literal run, and those are fixed on main.
+      - name: Tests, asset policy included (no GPU, no game data)
+        timeout-minutes: 10
         run: cargo test -p xtask --locked
       # Report only until the existing findings are fixed; make it blocking (-D warnings) then.
       - name: Clippy (report)

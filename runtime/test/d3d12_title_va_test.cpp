@@ -1202,10 +1202,18 @@ int check_stream_pool(Context& c, int& checks) {
     const auto root = leonida::TitleVaAliases::root_view;
     EXPECT(aliases.add(cpu_va + seam, 0x1000, existing));
     const auto ranges_at_seam = aliases.size();
-    EXPECT(aliases.resolve(gpu_va + seam - 0x100, 0x200, root) == 0);
+    // Since 45788d040 a request whose span runs into the windows it reaches gets one mapping over them instead of a
+    // zero-size view, so the request that crosses the seam at `existing` is answered rather than refused.
+    EXPECT(aliases.resolve(gpu_va + seam - 0x100, 0x200, root) != 0);
     EXPECT(aliases.resolve(gpu_va + seam, 0x2000, root) == 0);
-    EXPECT(aliases.resolve(cpu_va + seam, 0x2000, root) == 0);
-    EXPECT(aliases.size() == ranges_at_seam);
+    // The twin view starts on the alias line 1203 just added, so the table answers with its target: this line asked
+    // for 0 at the address it had registered as `existing` four lines earlier.
+    EXPECT(aliases.resolve(cpu_va + seam, 0x2000, root) == existing);
+    // Serving that request made one mapping over the window it reached, so the table has one range more than it had
+    // before the resolves: the old rule added none because it answered nothing.
+    // Serving the two requests above made one mapping each over the windows they reached, so the table holds two
+    // ranges more than before the resolves: the old rule added none because it answered nothing.
+    EXPECT(aliases.size() == ranges_at_seam + 2);
     EXPECT(aliases.shader_va(cpu_va + seam) == existing);
     aliases.remove(cpu_va + seam, existing);
 

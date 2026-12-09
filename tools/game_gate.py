@@ -3,12 +3,14 @@
     python -I tools/game_gate.py state <run dir>     # JSON on stdout: what the supervisor stops on
     python -I tools/game_gate.py summary <run dir>   # writes <run dir>/summary.json; exit 0 PASS, 1 FAIL, 2 ERROR
     python -I tools/game_gate.py summary <run dir> --archive  # also writes a verified run.zip beside the summary
+    python -I tools/game_gate.py retry <run dir> [within s] [attempt]   # JSON: whether the gate may start it again
 
 Standard library only. It reads run.json and events.jsonl (written by the gate script), launcher.txt (the play
 script's output: the precompile lines), leonida.log (the runtime's log) and data/*/crashes.log. The local summary
 can include caller-supplied labels and arguments. The archive is generated from numeric telemetry.
 Schema and rules: docs/game_gate.md.
 """
+import bisect
 import csv
 import datetime as dt
 import glob
@@ -26,6 +28,9 @@ import zlib
 SCHEMA = "leonida-gate-summary/1"
 # The runtime's first 3D frames draw hundreds of times a frame; its menus and loading screens a few dozen
 # (capture.rs uses the same threshold). Two frame lines in a row, so a single busy menu frame does not count.
+# This is where the menu ends and the title's opening scene begins, not where the player gets control: the opening
+# cinematic draws thousands of times a frame too. `Run.world` uses it for the world only in a run without the gate
+# driver (an older run) or as the menu time of one with it.
 WORLD_DRAWS = 500
 WORLD_LINES = 2
 # Warm: this long in the world with no pipeline being made and no wait for one that ran out. (Draws dropped for
@@ -41,6 +46,10 @@ ALIVE_S = 30.0
 # The memory stop: the PC under its commit floor this long (5 s memory lines).
 COMMIT_LOW_S = 20.0
 DEVICE_LOST = 0x887A0005
+# The startup retry: a run that never started and never drew anything, gone within this long, may be started once
+# more (a transient device loss, or a launcher that never got a game process). Two attempts in all, never more.
+RETRY_WITHIN_S = 30.0
+RETRY_ATTEMPTS = 2
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 LINE = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?)Z\s+([A-Z]+)\s+([\w:]+): (.*)$")
@@ -66,9 +75,27 @@ VIDEO = re.compile(r"^video memory as the system counts it, [^:]*: the card's ow
 WAITS = re.compile(r"^memory, what waits to be let go: (\d+) objects let go that wait for the submissions that may use "
                    r"them \(LEONIDA_BURY_LAG\), (\d+) retired objects, landed host lists and lists' fronts handed to the "
                    r"thread that lets them go")
+# The walls of the frame (docs/measuring_fps.md, section 4: the frame stands at the longest of the card, the submitting
+# thread and the title), from lines the runtime writes every second in every build: the card's clock (how long the
+# card had nothing of ours queued, of that how long the submitting thread was still working on it, the rest the title
+# had not submitted, and how long that thread stood waiting for the card), and, with LEONIDA_ASYNC_SUBMIT=1 or
+# LEONIDA_THIN=1, how long the submitting thread worked. The frame line, every fifth second, splits that second's
+# submitting into preparing, waiting for the GPU and copying back.
+CLOCK = re.compile(r"^the card's clock per frame: nothing of ours queued ([\d.]+) ms \(the card about (\d+)% busy by this "
+                   r"count\), ([\d.]+) ms of that while the submitting thread was working \(the card idle behind us\), the "
+                   r"rest while the title had not submitted; the submitting thread stood waiting for the card ([\d.]+) ms")
+WORKED = re.compile(r"; that thread worked ([\d.]+) ms; threads of the title waited ([\d.]+) ms for room in the line, "
+                    r"([\d.]+) ms at presents")
+PARTS = re.compile(r" ms/frame \(([\d.]+) preparing: [^;]*; ([\d.]+) on the GPU; ([\d.]+) copying back ")
+# A second whose card was busy at least this much of it is the card's; below, the card's idle time says whom it waited
+# for: the submitting thread (idle behind us) or the title (the rest).
+CARD_BUSY_PCT = 90
 SERIES = "memory.csv"
 SERIES_COLUMNS = ("t_s", "private_mb", "in_memory_mb", "pc_free_mb", "pc_commit_left_mb", "vram_budget_mb",
                   "vram_in_use_mb", "shared_in_use_mb", "waiting_objects", "reaper_queue")
+WALLS = "walls.csv"
+WALLS_COLUMNS = ("t_s", "card_idle_ms", "card_busy_pct", "card_idle_behind_submit_ms", "card_idle_for_title_ms",
+                 "submit_stood_for_card_ms", "submit_worked_ms", "title_at_presents_ms", "wall")
 
 # The runtime's own words this parser reads, and where they are written: tests/test_game_gate.py checks that
 # each is still there, so a reworded line fails the test, not the next gate.
@@ -84,6 +111,7 @@ SOURCES = {
     "host GPU failure: ": "d3d12/crates/leonida-gpu/src/host.rs",
     "host command list did not close": "d3d12/crates/leonida-gpu/src/host.rs",
     "Leonida: panic on thread": "d3d12/crates/leonida-loader/src/crash.rs",
+    "unix time {now}, process {}": "d3d12/crates/leonida-loader/src/crash.rs",
     "Leonida: {what} {:#010x} at {}{detail}": "d3d12/crates/leonida-loader/src/crash.rs",
     "unhandled exception": "d3d12/crates/leonida-loader/src/crash.rs",
     "shaders in the cache, {} do not translate, {:.0} s": "d3d12/apps/leonida/src/translate.rs",
@@ -101,6 +129,14 @@ SOURCES = {
     "(LEONIDA_BURY_LAG), {handed} retired objects, landed host lists and lists' fronts handed to the thread that "
     "lets them go": "d3d12/crates/leonida-gpu/src/census.rs",
     "crate::census::log();": "d3d12/crates/leonida-gpu/src/copystat.rs",
+    "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), "
+    "{behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title "
+    "had not submitted; the submitting thread stood waiting for the card {stood:.1} ms": "d3d12/crates/leonida-gpu/src/host.rs",
+    "card_clock_line(frames, ms);": "d3d12/crates/leonida-gpu/src/host.rs",
+    "; that thread worked {:.1} ms; threads of the title waited {:.1} ms for room in the line, {:.1} ms at presents":
+        "d3d12/crates/leonida-gpu/src/queue/behind.rs",
+    " ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB, textures {texture_ms:.1} ms "
+    "{texture_mb:.1} MB; {gpu:.1} on the GPU; {back_ms:.1} copying back {back_mb:.1} MB)": "d3d12/crates/leonida-gpu/src/host.rs",
 }
 
 
@@ -150,10 +186,15 @@ class Run:
         self.memory = []        # (t, private MB, in memory MB, PC free MB, PC left to commit MB)
         self.video = []         # (t, card budget MB, card in use MB, shared budget MB, shared in use MB)
         self.waits = []         # (t, objects waiting for their submissions, the reaper's queue)
+        self.clock = []         # (t, card idle ms, card busy %, idle behind the submitting thread ms, it stood for the card ms)
+        self.worked = []        # (t, the submitting thread worked ms, the title waited at presents ms) (ASYNC_SUBMIT or THIN)
+        self.parts = []         # (t, preparing ms, waiting for the GPU ms, copying back ms) (the frame line)
         self.settings = None    # from the runtime's settings line
         self.suspend = None
         self.ended_at = None
         self.relaunched = False
+        self.gate_driver = False  # the gate driver mod loaded (its GATE loaded line)
+        self.gate_control = None  # t of its GATE CONTROL: the first time it proved the player moves
         self.crashes = []       # dicts: kind, at_s, ...
         self.last_at = None
         self.read_log(read_lines(os.path.join(folder, "leonida.log")))
@@ -177,6 +218,15 @@ class Run:
             f = FRAME.search(text)
             if f:
                 self.frames.append((t, float(f.group(1)), float(f.group(3)), float(f.group(4)), int(f.group(5))))
+                p = PARTS.search(text)
+                if p:
+                    self.parts.append((t,) + tuple(float(x) for x in p.groups()))
+            elif text.startswith("the card's clock per frame") and CLOCK.match(text):
+                idle, busy, behind, stood = CLOCK.match(text).groups()
+                self.clock.append((t, float(idle), int(busy), float(behind), float(stood)))
+            elif "; that thread worked " in text and WORKED.search(text):
+                worked, _room, at_presents = WORKED.search(text).groups()
+                self.worked.append((t, float(worked), float(at_presents)))
             elif text.startswith("memory: ") and MEMORY.match(text):
                 self.memory.append((t,) + tuple(int(x) for x in MEMORY.match(text).groups()))
             elif text.startswith("video memory as the system counts it") and VIDEO.match(text):
@@ -185,6 +235,8 @@ class Run:
                 self.waits.append((t,) + tuple(int(x) for x in WAITS.match(text).groups()))
             elif text.startswith("a pipeline not made within its wait"):
                 self.missed.append(t)
+            elif target == "lua" and text.startswith("GATE "):
+                self.read_gate_line(text, t)
             elif target == "settings":
                 self.settings = parse_settings(text)
             elif text.endswith("; ending the title"):
@@ -193,6 +245,14 @@ class Run:
             elif text.startswith("relaunched"):
                 self.relaunched = True
             self.read_crash_line(text, t)
+
+    def read_gate_line(self, text, t):
+        """The gate driver's own lines (docs/lua-modding.md, "The gate's driver mod"). Any GATE line says the driver
+        was in use; GATE CONTROL is the first movement it proved. GATE MENU, PRESS, PROBE, MARK and SHOT are for a
+        person reading the log."""
+        self.gate_driver = True
+        if text.startswith("GATE CONTROL") and self.gate_control is None:
+            self.gate_control = t
 
     def read_crash_line(self, text, t):
         if "host GPU failure" in text:
@@ -232,13 +292,28 @@ class Run:
     def event(self, name):
         return next((e for e in self.events if e.get("event") == name), None)
 
-    def world_at(self):
+    def menu_at(self):
+        """When the title's menu ended: the first of two frame lines in a row with WORLD_DRAWS draws or more. That
+        is the opening scene's start in the runs seen so far, not gameplay: the scene draws thousands a frame too.
+        None when the log never leaves the menu's few draws."""
         run = 0
         for i, (t, _fps, draws, _dropped, _making) in enumerate(self.frames):
             run = run + 1 if draws >= WORLD_DRAWS else 0
             if run == WORLD_LINES:
                 return self.frames[i - WORLD_LINES + 1][0]
         return None
+
+    def world(self):
+        """(time, source) of the world, or (None, source): the gate driver's GATE CONTROL when it logged one, else
+        the draw threshold. The draw threshold is only the world in a run without the driver (an older run, where
+        it is all there is): a run with the driver but no GATE CONTROL is still in the menu or its opening scene,
+        and `source` is `draws` only to say which fallback saw it."""
+        if self.gate_control is not None:
+            return self.gate_control, "gate_control"
+        menu = self.menu_at()
+        if menu is None:
+            return None, None
+        return (None, "draws") if self.gate_driver else (menu, "draws")
 
     def warm_at(self, world):
         """The first time in the world from which WARM_QUIET_S passed with nothing being made or waited for in vain."""
@@ -340,10 +415,12 @@ def memory_alarm(run):
 
 
 def state(run):
-    world = run.world_at()
+    world, source = run.world()
     last = run.last_at
     return {
         "world_at_s": world,
+        "world_source": source,
+        "menu_at_s": run.menu_at(),
         "world_s": (last - world) if world is not None and last is not None else 0.0,
         "warm_at_s": run.warm_at(world),
         "last_line_s": last,
@@ -354,17 +431,43 @@ def state(run):
     }
 
 
-def fps_block(run, world, end):
-    """Frame statistics over the world from AFTER_WORLD_S on, to `end`."""
-    out = {"source": None, "basis": f"world+{AFTER_WORLD_S:.0f}s", "frames": 0, "median": None, "p5": None,
-           "frame_p95_ms": None, "end_median": None, "under_2_at_s": None, "longest_present_gap_s": None,
-           "longest_gap_at_s": None, "draws_median": None}
-    if world is None or end is None:
+def retry_reason(run, summary, within=RETRY_WITHIN_S, attempt=1, attempts=RETRY_ATTEMPTS):
+    """Why this run may be started again, or None.
+
+    Only a run that never reached the world and never drew a frame line may retry: `not_started` or a device loss
+    among its first `within` seconds. Anything that reached the world or drew is a real failure: retrying it would
+    hide it. The second attempt never retries, so there are at most `attempts` launches.
+    """
+    if attempt >= attempts:
+        return None
+    if summary["times"]["world_at_s"] is not None or run.frames:
+        return None
+    reasons = summary["verdict"]["reasons"]
+    if "not_started" not in reasons and "device_lost" not in reasons:
+        return None
+    at = summary["times"]["exit_at_s"]
+    if at is None:
+        at = run.last_at
+    if at is None or at > within:
+        return None
+    return "device_lost" if "device_lost" in reasons else "not_started"
+
+
+def fps_block(run, world, menu, end):
+    """Frame statistics over the world from AFTER_WORLD_S on, to `end`. `world` is None unless the gate driver
+    proved control; then `menu` (the menu's end) is the anchor and the basis says so: a menu's or an opening
+    scene's frame rate is not the world's."""
+    real = world is not None
+    anchor = world if real else menu
+    out = {"source": None, "basis": f"{'world' if real else 'menu'}+{AFTER_WORLD_S:.0f}s", "frames": 0,
+           "median": None, "p5": None, "frame_p95_ms": None, "end_median": None, "under_2_at_s": None,
+           "longest_present_gap_s": None, "longest_gap_at_s": None, "draws_median": None}
+    if anchor is None or end is None:
         return out
-    begin = world + AFTER_WORLD_S
+    begin = anchor + AFTER_WORLD_S
     draws = [d for t, _f, d, _x, _m in run.frames if begin <= t < end]
     out["draws_median"] = statistics.median(draws) if draws else None
-    shown = [t for t in run.presents if world <= t <= end]
+    shown = [t for t in run.presents if anchor <= t <= end]
     if len(shown) >= 2:
         out["source"] = "presents"
         gaps = [(b - a, a) for a, b in zip(shown, shown[1:])]
@@ -434,25 +537,34 @@ def memory_rows(run):
     return rows
 
 
-def write_series(run, folder):
-    """Writes memory.csv beside summary.json when the run has memory lines; returns its name or None. Without them
-    it removes a memory.csv already there (a folder summarized again), so no old rows sit beside `series: null`.
+def write_sidecar(folder, name, columns, rows):
+    """Writes the CSV `name` beside summary.json when there are rows; returns its name or None. Without rows it
+    removes a file of that name already there (a folder summarized again), so no old rows sit beside a null name.
     A file it cannot write or remove (open in another program) is said on stderr: the summary is written anyway."""
-    path = os.path.join(folder, SERIES)
-    rows = memory_rows(run)
+    path = os.path.join(folder, name)
     try:
         if not rows:
             if os.path.exists(path):
                 os.remove(path)
             return None
         with open(path, "w", encoding="utf-8", newline="") as f:
-            out = csv.DictWriter(f, fieldnames=SERIES_COLUMNS, lineterminator="\n")
+            out = csv.DictWriter(f, fieldnames=columns, lineterminator="\n")
             out.writeheader()
             out.writerows(rows)
     except OSError as e:
-        print(f"{SERIES} not written or removed: {e.__class__.__name__}: {e.strerror or e}", file=sys.stderr)
+        print(f"{name} not written or removed: {e.__class__.__name__}: {e.strerror or e}", file=sys.stderr)
         return None
-    return SERIES
+    return name
+
+
+def write_series(run, folder):
+    """memory.csv, one row per memory line (`write_sidecar`)."""
+    return write_sidecar(folder, SERIES, SERIES_COLUMNS, memory_rows(run))
+
+
+def write_walls(run, folder):
+    """walls.csv, one row per card's clock line (`write_sidecar`)."""
+    return write_sidecar(folder, WALLS, WALLS_COLUMNS, walls_rows(run))
 
 
 def memory_block(run, world=None, end=None):
@@ -489,8 +601,66 @@ def memory_block(run, world=None, end=None):
     return out
 
 
+def wall_of(busy, idle, behind):
+    """Which wall held a second, from the card's clock: the card's when it was busy CARD_BUSY_PCT or more of it;
+    otherwise whoever the card stood idle behind longer, the submitting thread or the title."""
+    if busy >= CARD_BUSY_PCT:
+        return "card"
+    return "submit" if behind >= idle - behind else "title"
+
+
+def walls_rows(run):
+    """One row per card's clock line, with the submitting thread's line written with it (`walls.csv`)."""
+    rows = []
+    # The two lines come from the same meter line, so they are paired by time; both lists are in time order.
+    worked_at = [w[0] for w in run.worked]
+    for t, idle, busy, behind, stood in run.clock:
+        i = bisect.bisect_left(worked_at, t)
+        w = min((run.worked[j] for j in (i - 1, i) if 0 <= j < len(run.worked)), key=lambda w: abs(w[0] - t),
+                default=None)
+        w = w if w is not None and abs(w[0] - t) <= 0.5 else None
+        rows.append({"t_s": round(t, 3), "card_idle_ms": idle, "card_busy_pct": busy,
+                     "card_idle_behind_submit_ms": behind, "card_idle_for_title_ms": round(max(0.0, idle - behind), 1),
+                     "submit_stood_for_card_ms": stood, "submit_worked_ms": w[1] if w else None,
+                     "title_at_presents_ms": w[2] if w else None, "wall": wall_of(busy, idle, behind)})
+    return rows
+
+
+def walls_block(run, world, end):
+    """Medians per frame over the world from AFTER_WORLD_S on, to `end` (the basis of `fps`), of the card's clock, the
+    submitting thread's work and the frame line's split of it, and the seconds each wall held."""
+    out = {"source": None, "basis": f"world+{AFTER_WORLD_S:.0f}s", "lines": 0, "wall": None,
+           "seconds": {"card": 0, "submit": 0, "title": 0}, "card_idle_ms": None, "card_busy_pct": None,
+           "card_idle_behind_submit_ms": None, "card_idle_for_title_ms": None, "submit_stood_for_card_ms": None,
+           "submit_worked_ms": None, "title_at_presents_ms": None, "preparing_ms": None, "gpu_wait_ms": None,
+           "copying_back_ms": None, "series": WALLS if run.clock else None}
+    if world is None or end is None:
+        return out
+    begin = world + AFTER_WORLD_S
+
+    def median(values):
+        values = [v for v in values if v is not None]
+        return round(float(statistics.median(values)), 1) if values else None
+
+    rows = [r for c, r in zip(run.clock, walls_rows(run)) if begin <= c[0] < end]
+    if rows:
+        out["source"], out["lines"] = "card's clock lines", len(rows)
+        for r in rows:
+            out["seconds"][r["wall"]] += 1
+        # The wall that held the most seconds; a tie goes to the first of card, submit, title.
+        out["wall"] = max(("card", "submit", "title"), key=lambda k: out["seconds"][k])
+        for key in ("card_idle_ms", "card_busy_pct", "card_idle_behind_submit_ms", "card_idle_for_title_ms",
+                    "submit_stood_for_card_ms", "submit_worked_ms", "title_at_presents_ms"):
+            out[key] = median(r[key] for r in rows)
+    parts = [p for p in run.parts if begin <= p[0] < end]
+    for i, key in enumerate(("preparing_ms", "gpu_wait_ms", "copying_back_ms"), start=1):
+        out[key] = median(p[i] for p in parts)
+    return out
+
+
 def summary(run):
-    world = run.world_at()
+    world, world_source = run.world()
+    menu = run.menu_at()
     stop = run.stop_at()
     end = stop if stop is not None else run.last_at
     game_exit = run.event("game_exited")
@@ -499,7 +669,9 @@ def summary(run):
     min_world = float(run.meta.get("world_seconds", 300))
     reason = (run.event("stop_requested") or {}).get("reason")
     world_s = (end - world) if world is not None and end is not None else 0.0
-    fps = fps_block(run, world, end)
+    # A real world window: the driver's control, or the draw threshold of an older run without the driver.
+    real_world = world_source == "gate_control" or (world_source == "draws" and not run.gate_driver)
+    fps = fps_block(run, world if world_source == "gate_control" else None, menu, end)
     code = exited.get("exit_code") if exited else None
     if code is not None and code & 0xFFFFFFFF == DEVICE_LOST:
         run.crashes.append({"kind": "device_lost", "at_s": exited["t_s"]})
@@ -525,7 +697,7 @@ def summary(run):
         fails.append("fault_before_stop")
     if exited_before_stop and not run.crashes:
         fails.append("exited_before_stop")
-    if fps["longest_present_gap_s"] is not None and fps["longest_present_gap_s"] > GAP_FAIL_S:
+    if real_world and fps["longest_present_gap_s"] is not None and fps["longest_present_gap_s"] > GAP_FAIL_S:
         fails.append("present_gap")
     if reason == "memory":
         # Stopped before memory ran out: the run was on its way to a crash, not short by choice.
@@ -558,13 +730,16 @@ def summary(run):
 
     return {
         "schema": SCHEMA,
-        "run": {key: run.meta.get(key) for key in ("name", "started_utc", "commit", "dirty", "untracked", "exe_sha16",
-                                                    "built_with", "gpu", "driver", "play_args", "world_seconds",
-                                                    "max_minutes")},
+        "run": {key: run.meta.get(key) for key in (
+            "name", "started_utc", "commit", "dirty", "untracked", "exe_sha16", "built_with", "gpu", "driver",
+            "play_args", "world_seconds", "max_minutes", "attempt", "display_awake", "video_idle_ac", "video_idle_dc",
+            "standby_idle_ac", "standby_idle_dc", "idle_s", "keep_awake")},
         "settings": run.settings or {},
         "precompile": run.precompile,
         "times": {
+            "menu_s": round(menu, 3) if menu is not None else None,
             "world_at_s": round(world, 3) if world is not None else None,
+            "world_source": world_source,
             "warm_at_s": round(run.warm_at(world), 3) if run.warm_at(world) is not None else None,
             "stop_at_s": round(stop, 3) if stop is not None else None,
             "world_s": round(world_s, 3),
@@ -573,6 +748,7 @@ def summary(run):
         "fps": fps,
         "pipelines": {"missed_waits": len(run.missed), "making_max": max((m for *_, m in run.frames), default=0)},
         "memory": dict(memory_block(run, world, end), stop_limits=run.meta.get("memory_stop")),
+        "walls": walls_block(run, world, end),
         "crash": {
             "kind": crash_kind,
             "at_s": round(first["at_s"], 3) if first and first["at_s"] is not None else None,
@@ -631,12 +807,14 @@ def verify_run_archive(path, checksums):
 
 
 def write_run_archive(run, folder):
-    # Construct every entry from parsed numeric fields. Never walk the run folder or copy raw log text.
-    samples = (
+    # Construct every entry from parsed numeric fields and fixed labels.
+    samples = [
         ("frame-samples.csv", ("t_s", "fps", "draws", "dropped", "pipelines_making"), run.frames),
         ("presents.csv", ("t_s",), ((t,) for t in run.presents)),
         (SERIES, SERIES_COLUMNS, memory_rows(run)),
-    )
+    ]
+    if run.clock:
+        samples.append((WALLS, WALLS_COLUMNS, walls_rows(run)))
     checksums = {}
     with tempfile.NamedTemporaryFile(dir=folder, prefix=".run-", suffix=".partial", delete=False) as staged:
         path = staged.name
@@ -644,7 +822,7 @@ def write_run_archive(run, folder):
         with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             for name, columns, rows in samples:
                 with tempfile.SpooledTemporaryFile(max_size=4 * 1024 * 1024) as stream:
-                    archive_csv(stream, columns, rows, dictionaries=name == SERIES)
+                    archive_csv(stream, columns, rows, dictionaries=name in (SERIES, WALLS))
                     stream.seek(0)
                     checksums[name] = archive_digest(stream)
                     stream.seek(0)
@@ -661,7 +839,8 @@ def write_run_archive(run, folder):
 
 def main(argv):
     archive = len(argv) == 4 and argv[1] == "summary" and argv[3] == "--archive"
-    if not archive and (len(argv) != 3 or argv[1] not in ("state", "summary")):
+    if not archive and (len(argv) < 3 or argv[1] not in ("state", "summary", "retry")
+                        or (argv[1] != "retry" and len(argv) != 3)):
         print(__doc__.strip(), file=sys.stderr)
         return 2
     run = Run(argv[2])
@@ -669,13 +848,23 @@ def main(argv):
         print(json.dumps(state(run)))
         return 0
     out = summary(run)
+    if argv[1] == "retry":
+        within = float(argv[3]) if len(argv) > 3 else RETRY_WITHIN_S
+        attempt = int(argv[4]) if len(argv) > 4 else 1
+        why = retry_reason(run, out, within, attempt)
+        print(json.dumps({"retry": why is not None, "why": why, "attempt": attempt, "within_s": within}))
+        return 0
     # `series` names the file only when it was written.
     out["memory"]["series"] = write_series(run, argv[2])
+    out["walls"]["series"] = write_walls(run, argv[2])
     with open(os.path.join(argv[2], "summary.json"), "w", encoding="utf-8", newline="\n") as f:
         json.dump(out, f, indent=2)
         f.write("\n")
     v = out["verdict"]
-    print(f"{v['result']}: {out['times']['world_s']:.0f} s in the world"
+    # An older run without the driver has only the draw threshold; it is still the only world time there is.
+    in_world = out["times"]["world_source"] == "gate_control" or (out["times"]["world_source"] == "draws"
+                                                                  and not run.gate_driver)
+    print(f"{v['result']}: {out['times']['world_s']:.0f} s {'in the world' if in_world else 'in the menu'}"
           + (f"; {', '.join(v['reasons'])}" if v["reasons"] else "")
           + (f" (warnings: {', '.join(v['warnings'])})" if v["warnings"] else ""))
     if archive:

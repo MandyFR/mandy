@@ -27,6 +27,9 @@ mod app;
 pub mod font;
 #[cfg(windows)]
 pub mod gdi;
+pub mod hud;
+pub mod i18n;
+mod i18n_table;
 pub mod input;
 pub mod knobs;
 pub mod model;
@@ -34,12 +37,15 @@ pub mod mods;
 pub mod overlay;
 pub mod paint;
 pub mod png;
+pub mod settings;
+pub mod shown;
 #[cfg(windows)]
-mod poll;
+pub mod poll;
+pub mod style;
 pub mod tree;
 
 pub use app::{
-    App, Frame, VISIBLE, enabled, frame, is_open, preview, scale_for, set_height, start,
-    system_fonts, withheld_key, withheld_pad,
+    App, Frame, VISIBLE, enabled, frame, is_open, pad_taken, preview, scale_for, set_height, set_settings_pad,
+    start, system_fonts, withheld_key, withheld_pad,
 };
 pub use knobs::{DRAW, LUA_DRAW, SHOT, work};

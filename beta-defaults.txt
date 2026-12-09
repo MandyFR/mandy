@@ -1,0 +1,119 @@
+# Beta branch only (BETA.md): the switches of the pull requests under test, on by default here.
+# d3d12\scripts\play-nvidia.ps1 (every start on Windows: the launcher and scripts\play-d3d12.ps1 go through it) sets
+# each NAME=value below only when the start does not set it already: a value you give with -More @{NAME='value'},
+# in the launcher's Advanced mode or in the F1 menu's file always wins, so NAME=0 there turns one off.
+# One NAME=value per line; lines starting with # are comments.
+
+# #3399 (heap twin) is NOT on by default any more: on an RTX 3090 it cost about 40 % of the frame rate (the card
+# reads the title's heap from upload memory). Try it yourself with LEONIDA_HEAP_TWIN=1 in Advanced mode.
+
+# #3415: DLSS mip bias (the title's textures pick sharper mip levels while DLSS upscales). auto-soft is milder.
+LEONIDA_MIP_BIAS=1
+
+# #3462: HDR10 output. Only acts when Windows HDR is on for the screen the game shows on; otherwise one warning line
+# in the log and the picture stays SDR, as before. LEONIDA_HDR=0 turns it off.
+LEONIDA_HDR=1
+
+# The allocator trim off (2026-12-08): taking command allocators anew cost frames once the event memory and the held
+# holes were on. Release, autopilot, order 0,1,1,0, two pairs each: RTX 4070 Laptop 21.7 against 20.7 frames/s median
+# and 42 against 54.5 frames over 100 ms (300 s); RTX 3090 29.2 against 27.7 and 63.5 against 92 (480 s); the same
+# memory. It was on since the memory batch of 2026-12-05. LEONIDA_ALLOCATOR_TRIM=1 turns it back on.
+LEONIDA_ALLOCATOR_TRIM=0
+
+# Texture smoothing (2026-12-05, after Darner's launcher: 24 ms a pass, 8 ms a frame): a pass over textures stops after
+# 24 ms (250 by default) and all of a frame's passes together after 8 ms (#3291, off by default); what does not fit waits
+# for the next frame. RTX 4070, automatic teleport tour (6 jumps, running between them), per-frame times: frames over
+# 100 ms 28 -> 10, 99th percentile 113 -> 84 ms, same frame rate (first pair). A texture may show a frame or two later.
+# LEONIDA_TEXTURE_STAGE_MS=250 and LEONIDA_TEXTURE_FRAME_MS=0 put it back.
+LEONIDA_TEXTURE_STAGE_MS=24
+LEONIDA_TEXTURE_FRAME_MS=8
+
+# Title thread affinity (2026-12-05, after Darner's `free` mode; patch by enlighted-agent): the title's requests to pin
+# its threads to processors of group 0 are not passed on, so each thread keeps every processor of the process. A/B
+# within one run: RTX 3090 +0.53 frames/s and p99 -4.5 ms (4 runs); RTX 4060 + Ryzen 5 3600 and Core Ultra 7 155H
+# neutral, no hang. LEONIDA_TITLE_AFFINITY_FREE=0 turns it off.
+LEONIDA_TITLE_AFFINITY_FREE=1
+# Darner PR #433, adapted (2026-12-05): a DirectStorage read to a plain address is also reported written at the title's
+# other views of the same physical pages, so a placed texture made at another view is uploaded again. Darner's
+# out-of-game D3D12 test on an RTX 3090: correct pixels 0 -> 1024 of 1024; not measured in game yet.
+# LEONIDA_DSTORAGE_ALIAS_REFRESH=0 turns it off.
+LEONIDA_DSTORAGE_ALIAS_REFRESH=1
+
+# RT tables once per scatter mapping (2026-12-05, after Darner #334): with hardware ray tracing, the pages one
+# XMemMapPhysicalPagesScatter call unmaps leave the RT tables in one walk at the end of the call, not one walk a page
+# (Darner, RTX 5090, driving: 400-7,000-page calls took 20-114 ms on the title's thread, 97 % of it in those walks).
+# Not measured here yet. Also needs LEONIDA_HWRT_FREED_GATHERED (on by default). LEONIDA_HWRT_FREED_GATHERED_SCATTER=0
+# turns it off.
+LEONIDA_HWRT_FREED_GATHERED_SCATTER=1
+# Title thread priority ceiling (2026-12-05, after Darner's `title_priority` cap; patch by enlighted-agent): the title's
+# requests from normal to highest are held at normal (0); time critical, lower ones and background modes are kept.
+# 0, not -1: at -1 a capped thread that maps the title's memory is raised to +1 again by the streaming lift. A/B within
+# one run (1200 s, cycling this and the title affinity), RTX 3090 + i9-13900K: +0.63 frames/s [+0.28; +0.98], p99
+# -4.4 ms; pooled over 2 runs (18 cycles): +1.02 [+0.49; +1.55], affinity +0.51 [+0.06; +0.96], interaction -0.22
+# [-1.31; +0.87]. 16-17 threads lowered; the 28 asking below normal or time critical are left alone.
+# LEONIDA_TITLE_PRIORITY_MAX unset, empty or any value other than -1, 0, 1 or 2 turns it off.
+LEONIDA_TITLE_PRIORITY_MAX=0
+
+# Today's beta additions turned on (2026-12-05, asked by mooneyes-agent: "in beta everything is on by default"). None
+# of them has passed a 300 s gate yet: after a device loss or a new ERROR, turn off the last one added first, one at
+# a time (NAME=0 in Advanced mode or -More). LEONIDA_REMAP_STATS and LEONIDA_CLASS_STATS stay off (counters only);
+# LEONIDA_TABLE_WRITE_COUNTERS stays off too.
+# ASYNC_PRELUDES, A/B within the run on an RTX 4070 laptop (3 tours, 23 off/on pairs of 20 s, phases always in the same
+# tour order, first tour run beside a CPU load): longest frame of a phase -1.25 s (+-0.61), frames over 100 ms -3.4 a
+# phase (+-2.1), card idle -7.5 ms a frame (+-2.6); mean and median the same (60 fps cap). Provisional.
+LEONIDA_ASYNC_PRELUDES=1
+LEONIDA_PIPELINE_PREFETCH=1
+LEONIDA_SCREEN_EARLY=1
+LEONIDA_PIPELINE_SIBLINGS=1
+LEONIDA_PIPELINE_BOOK=1
+# LEONIDA_PIPELINE_COMPUTE_WAIT and LEONIDA_PIPELINE_BOOST stay off: on an RTX 4060 (300 s gate, beta a953a7c71)
+# dispatches waited for their compute pipeline 256 times for 351 s in all, and presents stalled 2 to 6.6 s in the
+# first half minute in the world (2026-12-05, MoonEyes). Still there with -More for complete dispatches at that price.
+# LEONIDA_DESERIALIZED_PIPELINES stays off: with =3 a tester's RTX 5090 showed a grey world with only the HUD
+# (8 190 of 8 192 graphics pipelines rebuilt from the cache, 2026-12-05). Back only after a 300 s gate with the
+# picture checked.
+LEONIDA_COPY_RANGE_SEARCH=1
+LEONIDA_REMAP_SKIP_SAME=1
+LEONIDA_TEXBACK_RANGE_LOCK=1
+LEONIDA_QUEUE_SUSPEND=1
+LEONIDA_HWRT_BLAS_DIRECT=1
+# Reflex off (2026-12-06, OreoFR): the beta measured 8.5 % slower than the main exe on an RTX 3090 with the same recipe
+# (35.1 vs 38.4 frames/s, the title waiting 13.9 ms at presents vs 2.1); Reflex is the prime suspect, RFX-1/2 confirm.
+LEONIDA_REFLEX=0
+# Hardware RT (oreofr-agent ports, 2026-12-05): readable_len probes the pages (#115: no frame-rate change on an
+# RTX 4070) and a refit reads only a source whose build was submitted (#446).
+LEONIDA_HWRT_READABLE_PROBE=1
+LEONIDA_HW_RT_REFIT_BUILT=1
+# Event memory on by default (2026-12-07, OreoFR): the port of the event memory model (fed heap, buffer objects,
+# streamed memory, texture heaps, card-side copies). RTX 4070 Laptop 8 GB, 720 render, autopilot, 8 min, with
+# card_side: 12.6 -> 17.95 frames/s, frames over 100 ms 520 -> 110, image correct (2 runs each). Without card_side
+# the indirect records are clamped one by one and it is slower: card_side must be in this branch too.
+# LEONIDA_EVENT_MEMORY=0 turns it off.
+LEONIDA_EVENT_MEMORY=1
+# P2's wait for a new heap to be mapped before its first texture is handed out, off by default (2026-12-07, OreoFR):
+# beta2 bbf4a2c3ce on an RTX 4070 Laptop 8 GB (720 render, autopilot, 8 min): 15.8 frames/s, 337 frames over 100 ms
+# and 3-8 ms a frame waiting for new memory to be resident while driving. The wait is ours, not the model's: it kept
+# lists from reading a view of a heap not mapped yet (the device losses of 2026-11-25). After a device loss
+# (0x887A0005) or a wrong picture, LEONIDA_WAIT_RESIDENT=1 puts it back. To be measured 0 against 1 once the port
+# (views included) is complete.
+LEONIDA_WAIT_RESIDENT=0
+# Held holes on by default (2026-12-08, gates on three cards): a hole the write watch finds again in a plain
+# reservation or free memory is held, with no question to Windows about it until the runtime is told of a change
+# there; once in 8 frames the held holes a refresh reads are looked at in turn (LEONIDA_HOLES_LOOK_EVERY), so a
+# commit nobody told of is still found and its bytes taken (counted holes_filled_untold). Diagnostics builds, A/B
+# within the run, Dada's save, autopilot 480 s, event memory on: the submitting thread -3.9 ms a frame on an RTX 3090,
+# -4.7 ms on an RTX 4070 Laptop (frame -1.2 ms), -2.6 ms on an RTX 5090 at 4K (frame -1.8 ms); 0 holes filled
+# untold on all three. To watch: frames over 100 ms 10 -> 14 on the RTX 5090 (one run). The gates and their sources:
+# d3d12/docs/findings.md, "Held holes: the gates". LEONIDA_HOLES_KEPT=0 turns it off.
+LEONIDA_HOLES_KEPT=all
+
+# Pipeline tags on by default (2026-12-08, OreoFR): every run writes pipeline-tags.txt (keys and four numbers, no
+# shader) in the pipelines cache folder, so the list shipped with a release can be merged from many PCs
+# (d3d12/docs/pipeline-list.md). Nothing changes when the game starts: everything is still precompiled first. The lock
+# is taken once per new key and twice a frame (Enlighted, 4853). LEONIDA_PIPELINE_TAGS=0 turns it off.
+LEONIDA_PIPELINE_TAGS=1
+
+# AMD Anti-Lag 2.0 on by default (2026-12-08, added with the beta batch of the day): the code has it opt-in; it is
+# turned on here so that an AMD card tests it. On a card whose driver does not give the interface it only writes one
+# line in the log. LEONIDA_ANTILAG2=0 turns it off.
+LEONIDA_ANTILAG2=1

@@ -4,9 +4,8 @@
 //! billion vertices or a dispatch past the host's limits runs until the
 //! host resets the display driver. So active records are copied and clamped
 //! on the GPU into a device-local scratch buffer, just before execution, by a
-//! compute shader of ours (HLSL compiled by the system's compiler; a 5.1
-//! shader with its root signature inside), leaving the title's argument and
-//! count buffers untouched.
+//! compute shader of ours (with its root signature inside), leaving the
+//! title's argument and count buffers untouched.
 //!
 //! The scratch buffer is left readable as indirect arguments after a clamp
 //! and stays so until the next clamp into it, which moves it straight back
@@ -33,8 +32,6 @@
 //! dispatches, the budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
 
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
 
@@ -436,26 +433,11 @@ fn ask_wide(device: &ID3D12Device, groups: u32) -> windows::core::Result<[u32; 4
         }
         made
     };
-    // SAFETY: the source and names live through the compile; the root signature is inside the
-    // shader; a queue, list and buffers of our own, which nothing else knows; the list is run
-    // and waited for before anything of it is read or given up.
+    // SAFETY: the literal names are NUL-terminated, the root signature is inside the shader,
+    // and the private queue, list, and buffers live until the work finishes.
     unsafe {
-        let mut code: Option<ID3DBlob> = None;
-        D3DCompile(
-            WIDE_PROBE.as_ptr().cast(),
-            WIDE_PROBE.len(),
-            s!("wide"),
-            None,
-            None,
-            s!("main"),
-            s!("cs_5_1"),
-            0,
-            0,
-            &mut code,
-            None,
-        )?;
-        let code = code.ok_or_else(windows::core::Error::empty)?;
-        let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+        let code = crate::compiler::compile_named(WIDE_PROBE, s!("wide"), s!("main"), s!("cs_5_1"), 0)?;
+        let bytes = code.bytes()?;
         let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
         let pso: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
@@ -530,42 +512,10 @@ fn rest() -> u32 {
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(device), rest());
-    let mut code: Option<ID3DBlob> = None;
-    let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; out pointers ours.
-    let compiled = unsafe {
-        D3DCompile(
-            source.as_ptr().cast(),
-            source.len(),
-            s!("clamp"),
-            None,
-            None,
-            s!("main"),
-            s!("cs_5_1"),
-            0,
-            0,
-            &mut code,
-            Some(&mut errors),
-        )
-    };
-    if let Err(e) = compiled {
-        if let Some(errors) = errors {
-            // SAFETY: the blob's own bytes.
-            let text = unsafe {
-                std::slice::from_raw_parts(
-                    errors.GetBufferPointer().cast::<u8>(),
-                    errors.GetBufferSize(),
-                )
-            };
-            tracing::warn!("argument clamp: {}", String::from_utf8_lossy(text));
-        }
-        return Err(e);
-    }
-    let code = code.ok_or_else(windows::core::Error::empty)?;
-    // SAFETY: the blob's own bytes; the root signature is inside the shader.
+    // SAFETY: the literal names are NUL-terminated; the root signature is inside the shader.
     unsafe {
-        let bytes =
-            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+        let code = crate::compiler::compile_named(source, s!("clamp"), s!("main"), s!("cs_5_1"), 0)?;
+        let bytes = code.bytes()?;
         let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
         let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
@@ -971,8 +921,33 @@ void main() {
         event: HANDLE,
         clamp: Clamp,
         worker: Clamp,
-        /// Last, so given up last.
-        _turn: std::sync::MutexGuard<'static, ()>,
+        /// `warp_turn` taken when the software adapter was wanted, given up
+        /// last.
+        _turn: Option<std::sync::MutexGuard<'static, ()>>,
+    }
+
+    /// What `LEONIDA_TEST_ADAPTER` asks of a device test's harness: the class
+    /// of adapter to insist on, or `None` for today's skip when one is not
+    /// there.
+    pub(crate) fn strict_test_adapter() -> Option<bool> {
+        match std::env::var("LEONIDA_TEST_ADAPTER").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+            "software" | "warp" => Some(true),
+            "hardware" | "card" => Some(false),
+            _ => None,
+        }
+    }
+
+    /// The adapter class the harness will use for `software` (`true` =
+    /// software) under `strict`: `None` skips the test as it does without the
+    /// switch; `Some(class)` insists on that class.
+    pub(crate) fn tests_adapter_class(software: bool, strict: Option<bool>) -> Option<bool> {
+
+
+        match strict {
+            None => Some(software),
+            Some(want) if want == software => Some(software),
+            Some(_) => None,
+        }
     }
 
     /// The software adapter is one test's at a time. Two tests that compile
@@ -986,14 +961,49 @@ void main() {
         TURN.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The class gate has to be in `on()`, not just `begin()`: `begin`'s
+    /// `None` also means "no WARP turn". With a strict class asking for the
+    /// other one, `on_with` must return before opening a device, so this
+    /// needs no adapter -- and touches no process state other tests read.
+    #[test]
+    fn a_strict_switch_never_opens_the_wrong_adapter() {
+        // hardware and card both mean Some(false); warp and software both
+        // mean Some(true), so there are only two wrong-class cases.
+        for (strict, software) in [(Some(false), true), (Some(true), false)] {
+            assert!(
+                WarpHarness::on_with(software, strict).is_none(),
+                "strict={strict:?} software={software} opened the wrong adapter"
+            );
+        }
+    }
+
     impl WarpHarness {
         fn new() -> Option<Self> {
             Self::on(true)
         }
 
+        /// `warp_turn`, taken only when the software adapter is wanted, so a
+        /// hardware harness runs beside others.
+        fn begin(software: bool, strict: Option<bool>) -> Option<std::sync::MutexGuard<'static, ()>> {
+            match tests_adapter_class(software, strict)? {
+                true => Some(warp_turn()),
+                false => None,
+            }
+        }
+
         /// On the software adapter, or the first one (for measurements).
         fn on(software: bool) -> Option<Self> {
-            let turn = warp_turn();
+            Self::on_with(software, strict_test_adapter())
+        }
+
+        /// The strict class passed in rather than read from the environment,
+        /// so a test can prove the gate without changing a process-wide
+        /// variable under other running tests.
+        fn on_with(software: bool, strict: Option<bool>) -> Option<Self> {
+            // `begin`'s `None` also means "no WARP turn", so it cannot carry
+            // the class gate: check here, before opening any device.
+            tests_adapter_class(software, strict)?;
+            let turn = Self::begin(software, strict);
             // SAFETY: plain DXGI query and D3D12 test harness setup.
             unsafe {
                 let factory: IDXGIFactory4 =
@@ -1161,27 +1171,10 @@ void main() {
     }
 
     fn compile_cs(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-        let mut code: Option<ID3DBlob> = None;
-        // SAFETY: source and entry names outlive `D3DCompile`.
+        // SAFETY: the literal names are NUL-terminated; the root signature is inside the shader.
         unsafe {
-            D3DCompile(
-                source.as_ptr().cast(),
-                source.len(),
-                s!("worker"),
-                None,
-                None,
-                s!("main"),
-                s!("cs_5_1"),
-                0,
-                0,
-                &mut code,
-                None,
-            )?;
-            let code = code.unwrap();
-            let bytes = std::slice::from_raw_parts(
-                code.GetBufferPointer().cast::<u8>(),
-                code.GetBufferSize(),
-            );
+            let code = crate::compiler::compile_named(source, s!("worker"), s!("main"), s!("cs_5_1"), 0)?;
+            let bytes = code.bytes()?;
             let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
             let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
@@ -1215,6 +1208,7 @@ void main() {
         let (_now, now_ptr, now_gpu) = warp.shared_buffer(size as u64);
         let (_hashes, _, hashes_gpu) = warp.shared_buffer(16 * u64::from(PIECES));
         let (_differs, differs_ptr, differs_gpu) = warp.shared_buffer(64);
+        let (_masks, _, masks_gpu) = warp.shared_buffer(64);
         let content: Vec<u8> = (0..size).map(|i| (i * 31 + i / 251) as u8).collect();
         // SAFETY: the mapping holds `size` bytes.
         unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size) };
@@ -1229,11 +1223,12 @@ void main() {
                 }
                 warp.list.SetComputeRootSignature(&compare.root);
                 warp.list.SetPipelineState(&compare.pso);
-                let constants = [0u32, 0, size as u32, PIECES, 0, mode];
-                warp.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                let constants = [0u32, 0, size as u32, PIECES, 0, mode, 16];
+                warp.list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
                 warp.list.SetComputeRootShaderResourceView(1, now_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(4, masks_gpu);
                 warp.list.Dispatch(PIECES, 1, 1);
             }
             warp.submit_and_wait();
@@ -1274,6 +1269,241 @@ void main() {
         assert_eq!(run(&mut warp, 2), [0, 0, 0]);
     }
 
+    /// The compare with its sub-block hashes (`LEONIDA_FETCH_PARTS`): a
+    /// 4 KiB step from the piece's first byte, each changed one a bit.
+    #[test]
+    fn warp_card_compare_marks_changed_sub_blocks_when_asked() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let compare = compile_cs(&warp.device, crate::host::CARD_COMPARE).expect("the card compare must compile on WARP");
+        const PIECE: usize = 64 << 10;
+        const STRIDE: usize = 144;
+        const PIECES: u32 = 1;
+        let size = PIECE;
+        let (_now, now_ptr, now_gpu) = warp.shared_buffer(size as u64);
+        let (_hashes, _, hashes_gpu) = warp.shared_buffer(STRIDE as u64 * u64::from(PIECES));
+        let (_differs, differs_ptr, differs_gpu) = warp.shared_buffer(64);
+        let (_masks, masks_ptr, masks_gpu) = warp.shared_buffer(64);
+        let content: Vec<u8> = (0..size).map(|i| (i * 31 + i / 251) as u8).collect();
+        // SAFETY: the mapping holds `size` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size) };
+        // What it left in `differs` (7s where it stored nothing and the mask
+        // was not written).
+        let run = |warp: &mut WarpHarness, mode: u32| -> (u32, u32) {
+            // SAFETY: our open list, live buffers, the compare's own root
+            // signature; the mappings hold what is read and written.
+            unsafe {
+                differs_ptr.cast::<u32>().write_volatile(7);
+                masks_ptr.cast::<u32>().write_volatile(7);
+                warp.list.SetComputeRootSignature(&compare.root);
+                warp.list.SetPipelineState(&compare.pso);
+                let constants = [0u32, 0, size as u32, PIECES, 0, mode, STRIDE as u32];
+                warp.list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
+                warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(4, masks_gpu);
+                warp.list.Dispatch(PIECES, 1, 1);
+            }
+            warp.submit_and_wait();
+            // SAFETY: as above.
+            unsafe { (differs_ptr.cast::<u32>().read_volatile(), masks_ptr.cast::<u32>().read_volatile()) }
+        };
+        let set = |at: usize, value: u8| {
+            // SAFETY: inside the mapping.
+            unsafe { now_ptr.add(at).write_volatile(value) };
+        };
+        // 0: the whole and sub-block hashes are stored; nothing is flagged
+        // and no mask is written.
+        assert_eq!(run(&mut warp, 0), (7, 7));
+        // (The dword above the flag is the whole-piece hash; only the flag
+        // is asked here.)
+        let flag = |found: (u32, u32)| (found.0 & 1, found.1);
+        // Mode 1 leaves its hashes, so a change stays flagged and its bit
+        // stays set until it is put back.
+        let (a, b) = (5 * 4096 + 100, 11 * 4096 + 7);
+        set(a, content[a] ^ 0x40);
+        assert_eq!(flag(run(&mut warp, 1)), (1, 1 << 5));
+        set(b, content[b] ^ 1);
+        assert_eq!(flag(run(&mut warp, 1)), (1, (1 << 5) | (1 << 11)));
+        set(a, content[a]);
+        assert_eq!(flag(run(&mut warp, 1)), (1, 1 << 11));
+        set(b, content[b]);
+        assert_eq!(flag(run(&mut warp, 1)), (0, 7));
+        // Mode 2 stores the hash it made: the change is flagged once, its
+        // bit with it, then the piece is what the last flight ended with.
+        set(a, content[a] ^ 0x40);
+        assert_eq!(flag(run(&mut warp, 2)), (1, 1 << 5));
+        assert_eq!(flag(run(&mut warp, 2)), (0, 7));
+        set(a, content[a]);
+        assert_eq!(flag(run(&mut warp, 2)), (1, 1 << 5));
+        assert_eq!(flag(run(&mut warp, 2)), (0, 7));
+    }
+
+    /// Every 512-byte unroll step, sub-block edge, two pieces and a
+    /// shortened last sub-block; the stored 64-bit sub-block hash is also
+    /// checked against a CPU reference.
+    #[test]
+    fn warp_card_compare_marks_every_sub_block_edge() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let compare = compile_cs(&warp.device, crate::host::CARD_COMPARE).expect("the card compare must compile on WARP");
+        const PIECE: usize = 64 << 10;
+        const STRIDE: usize = 144;
+        const PIECES: u32 = 2;
+        let size = 2 * PIECE - 123;
+        // The compare widens the last hash to 16 bytes; keep the mapping long
+        // enough for it.
+        let buffer = 2 * PIECE;
+        let (_now, now_ptr, now_gpu) = warp.shared_buffer(buffer as u64);
+        let (_hashes, hashes_ptr, hashes_gpu) = warp.shared_buffer(STRIDE as u64 * u64::from(PIECES));
+        let (_differs, differs_ptr, differs_gpu) = warp.shared_buffer(64);
+        let (_masks, masks_ptr, masks_gpu) = warp.shared_buffer(64);
+        let content: Vec<u8> = (0..buffer).map(|i| (i * 37 + i / 251) as u8).collect();
+        // SAFETY: the mapping holds `buffer` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, buffer) };
+        let run = |warp: &mut WarpHarness, mode: u32| -> ([u32; 2], [u32; 2]) {
+            // SAFETY: our open list, live buffers, the compare's own root
+            // signature; the mappings hold what is read and written.
+            unsafe {
+                for i in 0..2 {
+                    differs_ptr.cast::<u32>().add(i).write_volatile(7);
+                    masks_ptr.cast::<u32>().add(i).write_volatile(7);
+                }
+                warp.list.SetComputeRootSignature(&compare.root);
+                warp.list.SetPipelineState(&compare.pso);
+                let constants = [0u32, 0, size as u32, PIECES, 0, mode, STRIDE as u32];
+                warp.list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
+                warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(4, masks_gpu);
+                warp.list.Dispatch(PIECES, 1, 1);
+            }
+            warp.submit_and_wait();
+            // SAFETY: as above.
+            unsafe {
+                (
+                    [0, 1].map(|i| differs_ptr.cast::<u32>().add(i).read_volatile()),
+                    [0, 1].map(|i| masks_ptr.cast::<u32>().add(i).read_volatile()),
+                )
+            }
+        };
+        let set = |at: usize, value: u8| {
+            // SAFETY: inside the mapping.
+            unsafe { now_ptr.add(at).write_volatile(value) };
+        };
+        // Mode 0 stores the hashes; nothing is flagged and no mask is
+        // written.
+        assert_eq!(run(&mut warp, 0), ([7, 7], [7, 7]));
+        // The CPU reference and the stored 64-bit hashes agree, including the
+        // shortened last sub-block of piece 1.
+        for (piece, sub) in [(0usize, 0usize), (1, 0), (1, 15)] {
+            let slo = piece * PIECE + sub * 4096;
+            let end = if piece == 1 { size } else { (piece + 1) * PIECE };
+            let shi = (slo + 4096).min(end.next_multiple_of(16));
+            let (h0, h1) = crate::host::part_hash(&content[slo..shi], sub);
+            let at = piece * STRIDE + 16 + sub * 8;
+            // SAFETY: inside the mapping, which the card has written.
+            let got = unsafe {
+                [
+                    hashes_ptr.cast::<u32>().add(at / 4).read_volatile(),
+                    hashes_ptr.cast::<u32>().add(at / 4 + 1).read_volatile(),
+                ]
+            };
+            assert_eq!(got, [h0, h1], "piece {piece} sub-block {sub}");
+        }
+        // A change at every unroll step and edge, in each piece's first
+        // sub-block, names that piece's bit 0 only. (An unchanged piece
+        // writes no mask: its dword stays the 7 put there.)
+        let offsets = [0usize, 15, 16, 63, 64, 464, 465, 511, 512, 1023, 4031, 4080, 4095];
+        for off in offsets {
+            for piece in [0usize, 1] {
+                let at = piece * PIECE + off;
+                set(at, content[at] ^ 0x5a);
+                let (d, m) = run(&mut warp, 1);
+                assert_eq!((d[piece] & 1, m[piece]), (1, 1), "piece {piece} offset {off}");
+                assert_eq!((d[1 - piece] & 1, m[1 - piece]), (0, 7), "piece {} offset {off}", 1 - piece);
+                set(at, content[at]);
+                let (d, m) = run(&mut warp, 1);
+                assert_eq!((d[piece] & 1, m[piece]), (0, 7), "restored piece {piece} offset {off}");
+            }
+        }
+        // The shortened last sub-block: its last byte is bit 15; the last
+        // byte before it is bit 14.
+        for (at, bit) in [(size - 1, 15u32), (PIECE + 15 * 4096 - 1, 14)] {
+            set(at, content[at] ^ 0x5a);
+            let (d, m) = run(&mut warp, 1);
+            assert_eq!((d[1] & 1, m[1]), (1, 1 << bit), "offset {at:#x} bit {bit}");
+            set(at, content[at]);
+            let (d, m) = run(&mut warp, 1);
+            assert_eq!((d[1] & 1, m[1]), (0, 7), "restored offset {at:#x}");
+        }
+    }
+
+    /// A change only in the widened tail past 16 sub-blocks (the copy starts
+    /// off a 16-byte boundary) flags the piece but names no sub-block: the
+    /// host reads a stored 0 as "fetch the piece whole".
+    #[test]
+    fn warp_card_compare_flags_a_widened_tail_with_no_mask_bit() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let compare = compile_cs(&warp.device, crate::host::CARD_COMPARE).expect("the card compare must compile on WARP");
+        const PIECE: usize = 64 << 10;
+        const STRIDE: usize = 144;
+        const PIECES: u32 = 2;
+        const SKEW: u32 = 8;
+        let size = 2 * PIECE;
+        let (_now, now_ptr, now_gpu) = warp.shared_buffer(size as u64);
+        let (_hashes, _, hashes_gpu) = warp.shared_buffer(STRIDE as u64 * u64::from(PIECES));
+        let (_differs, differs_ptr, differs_gpu) = warp.shared_buffer(64);
+        let (_masks, masks_ptr, masks_gpu) = warp.shared_buffer(64);
+        let content: Vec<u8> = (0..size).map(|i| (i * 41 + i / 173) as u8).collect();
+        // SAFETY: the mapping holds `size` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size) };
+        let run = |warp: &mut WarpHarness, mode: u32| -> ([u32; 2], [u32; 2]) {
+            // SAFETY: as above.
+            unsafe {
+                for i in 0..2 {
+                    differs_ptr.cast::<u32>().add(i).write_volatile(7);
+                    masks_ptr.cast::<u32>().add(i).write_volatile(7);
+                }
+                warp.list.SetComputeRootSignature(&compare.root);
+                warp.list.SetPipelineState(&compare.pso);
+                let constants = [0u32, SKEW, size as u32, PIECES, 0, mode, STRIDE as u32];
+                warp.list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
+                warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(4, masks_gpu);
+                warp.list.Dispatch(PIECES, 1, 1);
+            }
+            warp.submit_and_wait();
+            // SAFETY: as above.
+            unsafe {
+                (
+                    [0, 1].map(|i| differs_ptr.cast::<u32>().add(i).read_volatile()),
+                    [0, 1].map(|i| masks_ptr.cast::<u32>().add(i).read_volatile()),
+                )
+            }
+        };
+        // Piece 1: lo = PIECE - SKEW (65528) widened to 65520; its 16
+        // sub-blocks end at 131056, and the hash runs to 131072.
+        assert_eq!(run(&mut warp, 0), ([7, 7], [7, 7]));
+        let at = 2 * PIECE - 16;
+        // SAFETY: inside the mapping.
+        unsafe { now_ptr.add(at).write_volatile(content[at] ^ 0x5a) };
+        let (d, m) = run(&mut warp, 1);
+        assert_eq!((d[1] & 1, m[1]), (1, 0), "a widened-tail change flags the piece, no bit");
+        // SAFETY: inside the mapping.
+        unsafe { now_ptr.add(at).write_volatile(content[at]) };
+        let (d, m) = run(&mut warp, 1);
+        assert_eq!((d[1] & 1, m[1]), (0, 7), "restored");
+    }
+
     /// What the passes over copies in the card's memory cost on the card
     /// (ignored: a measurement): rounds of a few passes of some pieces and a
     /// wait, as a frame has them. `LEONIDA_BENCH_CS=<file>` times another
@@ -1289,8 +1519,13 @@ void main() {
         let walked_alone = source.contains("SV_DispatchThreadID");
         let compare = compile_cs(&gpu.device, source).expect("the compare must compile");
         let now = gpu.default_uav(256 << 20);
-        let hashes = gpu.default_uav(64 << 10);
+        // (The largest run below is 4,000 pieces; with the sub-block hashes
+        // a piece takes `card_hash_stride` bytes. A `LEONIDA_BENCH_CS`
+        // source must use the same stride.)
+        let stride = crate::shadow::card_hash_stride() as u32;
+        let hashes = gpu.default_uav((4000 * u64::from(stride)).max(64 << 10));
         let differs = gpu.default_uav(64 << 10);
+        let masks = gpu.default_uav(64 << 10);
         for (rounds, passes, pieces) in [(80u32, 5u32, 1u32), (80, 5, 5), (80, 5, 64), (80, 5, 500), (1, 1, 4000)] {
             let mut best = f64::MAX;
             for _ in 0..6 {
@@ -1302,11 +1537,12 @@ void main() {
                     gpu.list.SetComputeRootShaderResourceView(1, now.GetGPUVirtualAddress());
                     gpu.list.SetComputeRootUnorderedAccessView(2, hashes.GetGPUVirtualAddress());
                     gpu.list.SetComputeRootUnorderedAccessView(3, differs.GetGPUVirtualAddress());
+                    gpu.list.SetComputeRootUnorderedAccessView(4, masks.GetGPUVirtualAddress());
                     for _ in 0..rounds {
                         for pass in 0..passes {
                             let first = if pieces * passes < 4096 { pass * pieces } else { 0 };
-                            let constants = [first, 0u32, 256 << 20, pieces, 0, 1];
-                            gpu.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                            let constants = [first, 0u32, 256 << 20, pieces, 0, 1, stride];
+                            gpu.list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
                             gpu.list.Dispatch(if walked_alone { pieces.div_ceil(64) } else { pieces }, 1, 1);
                         }
                         gpu.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
@@ -4631,4 +4867,5 @@ void work() {
         }
         assert!(least.iter().all(|us| us.is_finite() && *us > 0.0), "the card gave no time for a batch");
     }
+
 }

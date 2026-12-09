@@ -154,6 +154,8 @@ def kind(uses, name):
         return "on, `0` turns it off"
     if re.search(rf"(asked!|switch::on)\(\s*{quoted}", text):
         return "off unless set and not `0`"
+    if re.search(rf"on_off\(\s*(?:std::env::)?var\(\s*{quoted}", text):
+        return "off unless `1`"
     return "see the code"
 
 

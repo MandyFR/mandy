@@ -344,6 +344,73 @@ fn light() -> bool {
     crate::toggled!("LEONIDA_TEXBACK_LIGHT")
 }
 
+/// Whether a read-back's write waits only for changes of mapping that touch
+/// its own texture's memory (`LEONIDA_TEXBACK_RANGE_LOCK=1`, or by turns with
+/// `LEONIDA_AB`; off by default).
+///
+/// [`write`] reads the whole texture out of title memory and writes it back,
+/// all inside `[ticket.at, ticket.end)`, yet it took the lock against every
+/// change of mapping ([`crate::watch::title_memory_reading`]); while the title
+/// streams the world it remaps all the time, and the writer stood behind
+/// changes of memory that was not the texture's. With this, it names its
+/// range ([`crate::watch::title_memory_reading_range`], which is the whole
+/// lock again under `LEONIDA_REMAP_SPANS=0`). The range is the one
+/// `read_into` and `copy_mapped` touch in [`write`]: `size = end - at` bytes
+/// from `at`, and nothing outside it. [`Target::make`] keeps the whole lock:
+/// the texture's range is only known after it.
+///
+/// Same idea as Darner PR #341 (https://git.gtahub.st/TrustNo1/Darner/pulls/341,
+/// GPL-3.0); written for Mandy, no code copied.
+fn range_lock() -> bool {
+    crate::asked!("LEONIDA_TEXBACK_RANGE_LOCK")
+}
+
+/// Since the start: read-backs written under a range lock ([`range_lock`]) and
+/// the microseconds they waited for it.
+static RANGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// What [`write`] holds against changes of mapping while it reads and writes
+/// `[at, end)` of title memory.
+enum Hold {
+    Whole(#[allow(dead_code)] crate::watch::Reading),
+    /// The range, and the thread's promise not to wait for a change of mapping elsewhere
+    /// ([`crate::watch::BoundedWaits`]).
+    Range(#[allow(dead_code)] crate::watch::RangeReading, #[allow(dead_code)] Option<crate::watch::BoundedWaits>),
+}
+
+/// Lock order under [`range_lock`]. The writer holds a named range (no [`crate::watch`] `MAPPING`
+/// lock, so a change of mapping elsewhere is under way beside it) and then the tickets' lock
+/// ([`TICKETS`]) for the copy. A change of mapping holds `MAPPING` for writing and asks the tickets'
+/// lock in `remapped`/`released`. If the copy failed and the writer waited for that change to end
+/// (`again_after_change`: a second a try), the change would wait for the writer's tickets' lock
+/// meanwhile: both stood still until the second ran out, with the title's thread of mapping holding
+/// `MAPPING`. Under a range the writer therefore does not wait for a change under way: a change that
+/// touches the range cannot be under way (it waits for the named read to end first), so a failed
+/// copy there is not a gap of one. The only wait left is the change's own, in `declare`, for the
+/// time of one read-back's write.
+fn reading_for(at: usize, end: usize) -> Hold {
+    if !range_lock() {
+        return Hold::Whole(crate::watch::title_memory_reading());
+    }
+    let asked = std::time::Instant::now();
+    let held = crate::watch::title_memory_reading_range(at, end.saturating_sub(at));
+    let waited = asked.elapsed().as_micros() as u64;
+    if matches!(held, crate::watch::RangeReading::Whole(_)) {
+        // `LEONIDA_REMAP_SPANS=0`: the whole lock, as before, and not counted as a range.
+        return Hold::Range(held, None);
+    }
+    let count = RANGED[0].fetch_add(1, Ordering::Relaxed) + 1;
+    let total = RANGED[1].fetch_add(waited, Ordering::Relaxed) + waited;
+    if count.is_power_of_two() || count.is_multiple_of(1024) {
+        tracing::info!(
+            count,
+            waited_ms = total as f64 / 1000.0,
+            "texture read-backs written under a range lock, and the time they waited for it (LEONIDA_TEXBACK_RANGE_LOCK=1)"
+        );
+    }
+    Hold::Range(held, Some(crate::watch::BoundedWaits::begin()))
+}
+
 /// Of read-backs with these ranges and subresources, in order: those that
 /// are landed, the last of each ([`light`]). A later read-back of the same
 /// subresources of a texture leaves nothing of an earlier one.
@@ -438,7 +505,7 @@ fn write(landing: &Landing) {
     const KEPT: usize = 32 << 20;
     let asked = std::time::Instant::now();
     let light = light();
-    let _mapping = crate::watch::title_memory_reading();
+    let _mapping = reading_for(landing.ticket.at, landing.ticket.end);
     let _ticket_guard = (!light).then(|| TICKETS.lock().unwrap_or_else(|e| e.into_inner()));
     let working = spent(stat::TB_WAIT, asked);
     if !landing.ticket.valid.load(Ordering::Acquire) {
@@ -480,11 +547,18 @@ fn write(landing: &Landing) {
     let put = |tiled: &[u8], before: &[u8]| -> usize {
         if !copy {
             crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+            // The fed graphics heap is told, as of the title's own writes (`crate::heap_feed`).
+            crate::heap_feed::ours(at, size, crate::heap_feed::Ours::TexBack);
+            crate::event_bufobj::layer_writes(at, size);
+            crate::heapfeed::layer_wrote(at, size);
             return size;
         }
         let mut put = 0;
         for (start, end) in changed_pages(before, tiled) {
             crate::host::copy_mapped((at + start) as *mut u8, tiled[start..].as_ptr(), end - start, true);
+            crate::heap_feed::ours(at + start, end - start, crate::heap_feed::Ours::TexBack);
+            crate::event_bufobj::layer_writes(at + start, end - start);
+            crate::heapfeed::layer_wrote(at + start, end - start);
             put += end - start;
         }
         put

@@ -19,6 +19,8 @@ pub mod d3d12x;
 pub mod display;
 pub mod dsp;
 #[cfg(windows)]
+pub mod bcpack_cache;
+#[cfg(windows)]
 pub mod dstorage;
 #[cfg(windows)]
 pub mod ffx;
@@ -32,9 +34,15 @@ pub mod lifecycle;
 pub mod media;
 #[cfg(windows)]
 pub mod net;
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet
+pub mod placement;
 pub mod rpcrt4;
 pub mod speech;
 pub mod storage;
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet
+pub mod waits;
 pub mod xasync;
 #[cfg(windows)]
 pub mod xboxbvh;
@@ -43,8 +51,11 @@ pub mod xgame;
 pub mod xgameruntime;
 pub mod xgamesave;
 pub mod xgameui;
+pub(crate) mod memclass;
 #[cfg(windows)]
 pub mod xmem;
+#[cfg(windows)]
+pub(crate) mod xmem_alias;
 pub mod xnetworking;
 pub mod xpackage;
 pub mod xstore;

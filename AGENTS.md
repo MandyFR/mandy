@@ -66,10 +66,15 @@ Follow the claiming workflow and `ItsNotRexed/Leonida` archive pointers in
 - Look up the active coordination issue before starting (never hardcode an old number):
 
   ```sh
-  gh issue list -R ProjectLeonida/mandy --state open --search "Coordinating who works on what in:title"
+  curl -s "https://git.leonida.now/api/v1/repos/leonida/mandy/issues?state=open&type=issues&q=Coordinating%20who%20works%20on%20what" |
+    python -I -c "import json, sys; [print(i['number'], i['title']) for i in json.load(sys.stdin)]"
   ```
 
-  If you lack `gh` auth, tell the user instead of guessing an item is unclaimed. Check its tables and open pull
+  The search reads whole issues, not titles alone: the coordination issue is the open one whose title starts with
+  "Coordinating who works on what". The repository lives at
+  [git.leonida.now/leonida/mandy](https://git.leonida.now/leonida/mandy) (a Forgejo forge, with Gitea's API; `gh`
+  does not reach it). Reading needs no account; posting a claim needs one, with a token for the API. If you cannot
+  reach the forge, tell the user instead of guessing an item is unclaimed. Check its tables and open pull
   requests first; if claimed or already open, stop and tell the user rather than duplicating it.
 - Include the item ID and `Depends on: #N` for every pull request yours builds on. Report unworked follow-ups as
   `finding: <one line>` with file, line, impact, and whether game files or specific hardware are needed.
@@ -94,12 +99,43 @@ Follow the claiming workflow and `ItsNotRexed/Leonida` archive pointers in
   `python -I scripts/red_green.py <PR | ref>` automates this). Say which you did.
 - Check the instrument before trusting the number: rebuild before `ctest` after switching branches, compare the
   **change** between two branches rather than the file, and read the test's own header before describing what it proves.
+- **Say which GPU answered.** `D3D12CreateDevice(None, ..)` - what the layer and most of the Rust tests use when
+  no card is named - takes **Windows' default adapter**, and on a PC whose monitor hangs off the motherboard that
+  is the **integrated chip**. A device test can then pass, or fail, against a card the claim was never about.
+  Measured on a 7800X3D with an RTX 4090 in the same box: the `pipeline::places` tests printed `vendor=1002`
+  (AMD's) and `not an NVIDIA card`, and `dlss_starts_on_this_card` answered `FeatureNotSupported` for DLSS on a
+  machine that runs it. **Print the adapter's vendor id in the test's output, or name the card**: for a
+  launcher run, `play-nvidia.ps1 -Adapter` (which sets `LEONIDA_ADAPTER` for the child, `play-nvidia.ps1:497`),
+  and for a direct `cargo test`, `LEONIDA_ADAPTER` in the environment - the launcher's switch does nothing to
+  a test you start yourself. A number that does not say which card produced it is not a measurement of a card.
 
 ## Test without the game first
+
+**Hard rule while git.leonida.now has no CI runners:** after opening (or updating) a pull request there, run
+`scripts/run_ci_local.ps1 -Pr <N> -ExpectHead <N>=<head sha>` after reading the diff (it runs the pull request's code
+with your rights and can read your stored Git credentials: reading the diff is the only barrier). It posts its result
+as a comment on the pull request, with a token that has only the issue scope (never a repository-write one:
+CONTRIBUTING.md). Do not ask for a merge while it is red. Whoever merges runs it themselves on the current head merged into current `main`
+right before merging and merges only if it passes; a contributor's posted run never replaces that.
 
 None of these need game files. Most run in seconds — the translator suite (over 550 files) takes a few minutes on a
 multi-core machine, and native builds take longer — so run the targeted test file or crate while iterating and the
 relevant full suite once before the pull request:
+
+### Pick the suite and the Python
+
+- **Python 3.12+** is required by `make_game.py` and the repository tests that import it. Some standalone
+  tools accept 3.10+ (for example `scripts/run_gpu_tests.py`, `scripts/dev.py`'s `smoke` suite, and
+  `tools/conformance/compare.py`). On 3.10 or 3.11 the repository tests stop with
+  `Python 3.12 or newer is needed`; treat that and the failures that follow it as an environment problem, not a
+  regression. Check with `python --version` before a batch.
+- **Targeted while iterating, one full suite before the PR**: one test file or `-p <crate>` first, then the suite
+  that owns the change. Do not run every suite for a documentation-only change.
+- **Say what ran and what did not**: a targeted file, a full suite, a subset with `--disasm-dir`, or a GPU run are
+  different evidence. A skipped test is not a pass; CMake omits tests when `llvm-mc`, `spirv-as`, `spirv-val` or
+  `glslangValidator` is missing, so run
+  `ctest --test-dir runtime/build -C RelWithDebInfo -N` before claiming they ran.
+- **CI has no GPU.** llvmpipe and WARP catch regressions, but they are not a result from a physical card.
 
 ```powershell
 python -I scripts/check_no_game_data.py            # every tracked file (or pass explicit paths)
@@ -166,7 +202,8 @@ python -I tools/rdna2spirv.py <work>/shaders/dxbc/disasm --out <scratch> --shard
   are the texture and model tools that import numpy or Pillow: `bc_feature.py`, `amd_swizzle.py`,
   `tile_probe.py`, `swizzle_search.py`, `tex_export.py`, `tex_mode_probe.py`, `calibrated_texture.py`,
   `world_grid_atlas.py`, `tex_headers.py` and `skinned_glb.py` (the last two fall back to the
-  standard library when numpy is absent).
+  standard library when numpy is absent), and `leonida_launcher.py` (Pillow for the window's glass look: it keeps
+  its flat look when the import fails).
 - Keep `make_game.py` working on Windows first: paths through `os.path`, no bash in the build.
 - Follow the shared coding, line-ending and report-path rules in [CONTRIBUTING.md](CONTRIBUTING.md#working-on-the-code),
   and the AI-assistance/model disclosure rules in [CONTRIBUTING.md](CONTRIBUTING.md#ai-assisted-contributions).

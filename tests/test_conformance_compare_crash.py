@@ -49,6 +49,18 @@ class UnexpectedExceptionTest(unittest.TestCase):
         self.assertEqual(code, C.EXIT_ERROR)
         self.assertIn(str(SCRIPT.parents[2]), err.getvalue())
 
+    def test_raw_traceback_needs_exactly_one(self):
+        # COMPARE.md documents `=1`; a value of `0` is off, not "set to something",
+        # as the other LEONIDA_* switches already read it.
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {"LEONIDA_COMPARE_RAW_TRACEBACK": "0"}), \
+                mock.patch.object(C, "command_inspect", crash), contextlib.redirect_stderr(err):
+            code = C.main(["inspect", "--image", "unused.png"])
+        self.assertEqual(code, C.EXIT_ERROR)
+        text = err.getvalue()
+        self.assertIn("<repo>/tools/conformance/compare.py", text.replace(os.sep, "/"))
+        self.assertNotIn(str(SCRIPT.parents[2]), text)
+
     def test_selftest_unexpected_failure_cleans_scratch_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
             for failure in ("first print", "fixture work"):

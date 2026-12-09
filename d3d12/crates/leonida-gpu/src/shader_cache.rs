@@ -64,6 +64,8 @@ fn build() -> [u8; 32] {
         // executable had cached with the switch unset.
         for name in [
             "LEONIDA_BVH_MISS",
+            // Darner: a running minimum of hit distances kept below the committed hit.
+            "LEONIDA_HWRT_MIN_T",
             // LOCAL: colours and image stores with NaN made 0.
             "LEONIDA_NAN_SCRUB",
             // LOCAL (fxceless #1216): constant buffer slots marked.
@@ -133,6 +135,38 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     host_shader_as(container, None)
+}
+
+/// The screen effects the settings ask to keep in the translation, set
+/// once before the first shader is translated
+/// (`leonida_hle::settings::screen_effect_kept` answers with the file's
+/// choice). The translator rules that read them — the final composite's
+/// vignette, its depth of field, the heat haze, the darker edges — are
+/// ported with the rest of the translator's screen-effect replacements;
+/// until then the choice is kept and changes no translation.
+static KEEP_VIGNETTE: AtomicBool = AtomicBool::new(true);
+static KEEP_DEPTH_OF_FIELD: AtomicBool = AtomicBool::new(true);
+static KEEP_DARK_EDGES: AtomicBool = AtomicBool::new(true);
+static KEEP_HEAT_HAZE: AtomicBool = AtomicBool::new(true);
+
+/// Keeps the final composite's vignette in, or takes it out.
+pub fn ask_vignette(keep: bool) {
+    KEEP_VIGNETTE.store(keep, Ordering::Relaxed);
+}
+
+/// Keeps the depth of field in, or takes it out.
+pub fn ask_depth_of_field(keep: bool) {
+    KEEP_DEPTH_OF_FIELD.store(keep, Ordering::Relaxed);
+}
+
+/// Keeps the darker edges in, or takes them out.
+pub fn ask_dark_edges(keep: bool) {
+    KEEP_DARK_EDGES.store(keep, Ordering::Relaxed);
+}
+
+/// Keeps the heat haze in, or takes it out.
+pub fn ask_heat_haze(keep: bool) {
+    KEEP_HEAT_HAZE.store(keep, Ordering::Relaxed);
 }
 
 /// The translation of a pixel shader container for draws under the console's sample mask, in
@@ -312,8 +346,8 @@ fn paired_override(container: &[u8], mut shader: HostShader) -> HostShader {
     shader
 }
 
-/// The cache entry's converter: the build and the container in, the
-/// encoded translation out. `ran` tells a miss from a hit.
+/// The cache entry's converter: the container in (the key also has the build),
+/// the encoded translation out. `ran` tells a miss from a hit.
 struct Translate<F> {
     translate: F,
     ran: AtomicBool,
@@ -329,7 +363,7 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
+        let shader = (self.translate)(input).map_err(anyhow::Error::msg)?;
         Ok(encode(&shader))
     }
 }
@@ -340,14 +374,16 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], container].concat();
+    // (The key hashes the build and the container as one input, as it did when
+    // they were joined here: entries made then are found, and the container is
+    // not copied for every shader. After TrustNo1/Darner `4bd2494da5`.)
     let converter = Translate {
         translate,
         ran: AtomicBool::new(false),
     };
     for _ in 0..2 {
         let path = cache
-            .get_or_convert(&converter, &input)
+            .get_or_convert_parts(&converter, &[&build[..], container], container)
             .map_err(|e| format!("{e:#}"))?;
         if let Some(shader) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
             let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
@@ -748,6 +784,26 @@ mod tests {
         }
     }
 
+    /// Entries made when the build and the container were joined into one
+    /// input are still found, and the translator is given the container alone.
+    #[test]
+    fn reads_shader_cache_entries_written_with_joined_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [7u8; 32];
+        let container = [0x5a; 2048];
+        let translate = |_: &[u8]| -> Result<HostShader, String> {
+            panic!("an existing entry should not be translated");
+        };
+        let converter = Translate { translate, ran: AtomicBool::new(false) };
+        let joined = [&build[..], &container[..]].concat();
+        let path = cache.path_for(&leonida_pipeline::CacheKey::new(&converter, &joined));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, encode(&shader())).unwrap();
+
+        assert_eq!(cached(&cache, &build, &container, translate), Ok(shader()));
+    }
+
     #[test]
     fn translations_come_back_from_the_cache() {
         let dir = tempfile::tempdir().unwrap();
@@ -755,7 +811,8 @@ mod tests {
         let build = [7u8; 32];
         let container = b"a console container".as_slice();
         let runs = AtomicU64::new(0);
-        let translate = |_: &[u8]| {
+        let translate = |input: &[u8]| {
+            assert_eq!(input, container, "the translator is given the container alone");
             runs.fetch_add(1, Ordering::Relaxed);
             Ok(shader())
         };

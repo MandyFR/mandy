@@ -60,7 +60,8 @@
 #include <vector>
 
 #include "d3d12_xs_device.h"          // console_value_met, ListValueStats
-#include "../src/list_value_progress.h"  // leonida::list_value_progress: which held gate may go without its value
+#include "../src/list_value_progress.h"
+#include "../src/gate_timeout.h"  // leonida::list_value_progress: which held gate may go without its value
 #include "../src/queue_holds.h"       // leonida::queue_holds::any_progress: async/active/GPU queue work
 #include "../src/title_page_watch.h"  // leonida::kernel_writes::store
 #include "../src/value_write_sink.h"  // leonida::value_sink: the arena and xmem's PAGE_NOACCESS pages
@@ -1162,6 +1163,22 @@ private:
         namespace lvp = leonida::list_value_progress;
         const auto now = Clock::now();
         const std::uint64_t now_ms = GetTickCount64();
+        static const std::uint64_t gate_timeout_ms = []() -> std::uint64_t {
+            char buf[32]{};
+            std::size_t n = 0;
+            if (getenv_s(&n, buf, sizeof(buf), "LEONIDA_GATE_TIMEOUT_MS") != 0 || n <= 1) return 0;
+            return leonida::gate_timeout::parse_ms(buf);
+        }();
+        if (gate_timeout_ms > 0 && !gates_.empty()) {
+            std::vector<leonida::gate_timeout::Entry> entries;
+            entries.reserve(gates_.size());
+            for (const auto& g : gates_) entries.push_back({g.queue.get(), bool(g.action), g.held_ms});
+            const std::size_t oldest = leonida::gate_timeout::choose_fifo_gate(entries, now_ms, gate_timeout_ms);
+            if (oldest < gates_.size()) {
+                note_released(gates_[oldest], Reason::stalled, now);
+                return oldest;
+            }
+        }
         lvp::Activity activity;
         activity.releasing = landed_any || pending_releases_.load(std::memory_order_acquire) != 0;
         activity.title_submitting =

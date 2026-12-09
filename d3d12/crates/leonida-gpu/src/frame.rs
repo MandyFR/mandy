@@ -305,11 +305,17 @@ fn set_handles(handles: &[usize]) {
 
 /// Waits for one of `handles` (or all of them), up to `limit`; the index of
 /// the one that ended it. Without handles to wait on (not Windows) it only sleeps.
+/// Milliseconds of a wait, rounded up: 0.7 ms truncated to 0 made a wait
+/// with handles end at once, before the tick it waited for.
+fn millis_up(limit: Duration) -> u128 {
+    limit.as_nanos().div_ceil(1_000_000)
+}
+
 fn wait_handles(handles: &[usize], all: bool, limit: Duration) -> Option<usize> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::{INFINITE, WaitForMultipleObjects};
-        let ms = u32::try_from(limit.as_millis())
+        let ms = u32::try_from(millis_up(limit))
             .ok()
             .filter(|&m| m != INFINITE)
             .unwrap_or(INFINITE);
@@ -337,7 +343,7 @@ fn wait_handles(handles: &[usize], all: bool, limit: Duration) -> Option<usize> 
 }
 
 /// Frames begun so far (frame waits that ended).
-pub(crate) fn current() -> u64 {
+pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
@@ -489,8 +495,16 @@ pub(crate) extern "system" fn wait(
         // (its sleep and simulation start with `LEONIDA_FG_MARKERS=1`).
         #[cfg(windows)]
         crate::fg::frame_begins();
+        // Leonida: `LEONIDA_ANTILAG2`: the driver's call for the frame, made where the frame begins.
+        #[cfg(windows)]
+        crate::antilag::frame_begins();
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+        // Leonida: the driver cache's trim starts with the title's first frame (`LEONIDA_DRIVER_CACHE_TRIM`).
+        #[cfg(windows)]
+        if frame == 1 {
+            crate::drivercache::start();
+        }
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };
@@ -528,6 +542,15 @@ pub(crate) extern "system" fn statistics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wait shorter than a millisecond is not cut to none.
+    #[test]
+    fn wait_milliseconds_round_up() {
+        assert_eq!(millis_up(Duration::from_micros(700)), 1);
+        assert_eq!(millis_up(Duration::from_millis(16)), 16);
+        assert_eq!(millis_up(Duration::from_micros(16_001)), 17);
+        assert_eq!(millis_up(Duration::ZERO), 0);
+    }
 
     #[test]
     fn waits_end_on_ticks_and_count_frames() {

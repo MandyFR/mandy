@@ -322,8 +322,7 @@ fn pipeline(
                 desc.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
                 library::pipeline(
                     name,
-                    |library, name| library.LoadGraphicsPipeline(name, &desc),
-                    || device.CreateGraphicsPipelineState(&desc),
+                    |blob| device.CreateGraphicsPipelineState(&library::graphics_with(&desc, blob)),
                 )
             }
             "s" => {
@@ -349,8 +348,7 @@ fn pipeline(
                 };
                 library::pipeline(
                     name,
-                    |library, name| library.LoadComputePipeline(name, &desc),
-                    || device.CreateComputePipelineState(&desc),
+                    |blob| device.CreateComputePipelineState(&library::compute_with(&desc, blob)),
                 )
             }
         }
@@ -489,12 +487,12 @@ fn draw(probe: &Probe, root: &ID3D12RootSignature, pso: &ID3D12PipelineState) ->
 ///   written to the list as an earlier run would have (before `host`).
 /// - `number=<n>`: the code of the pipelines after it differs by it.
 /// - `pipe=<kind>:<samplers>`: a pipeline of the kind ([`pipeline`]) with
-///   those static samplers, from the library or made as a host pipeline of
+///   those static samplers, from its blob or made as a host pipeline of
 ///   the title is ([`library_use`], `library::pipeline`), then run. With
-///   `!` after the kind it is kept in the library under its plain name
+///   `!` after the kind it is kept under its plain name
 ///   whatever its use: what a later run then loads tells whether the
 ///   samplers have their places of this run there.
-/// - `save`: the library saved, as at the end of a run.
+/// - `save`: the pipelines saved (the blob writer waited for), as at the end of a run.
 #[test]
 #[ignore = "the processes of the tests beside it; alone it does nothing"]
 fn a_run() {
@@ -700,6 +698,11 @@ fn a_run() {
             other => panic!("no step {other}"),
         }
     }
+    println!(
+        "PLACES counters made={} loaded={}",
+        library::MADE.load(Ordering::Relaxed),
+        library::LOADED.load(Ordering::Relaxed)
+    );
     let places = PLACES.get().and_then(Option::as_ref);
     println!(
         "PLACES places={}",
@@ -739,6 +742,9 @@ struct Ran {
     nvidia: bool,
     /// Of the check: `none` (no places kept), `unasked`, `same`, `differ`.
     places: String,
+    /// The process's [`library::MADE`] and [`library::LOADED`] at its end.
+    made: u64,
+    loaded: u64,
     pipes: Vec<Pipe>,
 }
 
@@ -774,6 +780,8 @@ fn run(dir: &Path, mode: Option<&str>, steps: &str) -> Option<Ran> {
     let mut ran = Ran {
         nvidia: false,
         places: String::new(),
+        made: 0,
+        loaded: 0,
         pipes: Vec::new(),
     };
     let mut card = false;
@@ -790,6 +798,10 @@ fn run(dir: &Path, mode: Option<&str>, steps: &str) -> Option<Ran> {
                 read: words[6].split(',').map(|k| k.parse().unwrap()).collect(),
                 asked: words[7].parse().unwrap(),
             }),
+            "counters" => {
+                ran.made = words[1].strip_prefix("made=").unwrap().parse().unwrap();
+                ran.loaded = words[2].strip_prefix("loaded=").unwrap().parse().unwrap();
+            }
             "debug" => panic!("the debug layer, in the run of {steps}: {line}"),
             word => match word.split_once('=') {
                 Some(("vendor", vendor)) => {
@@ -876,6 +888,107 @@ fn a_stored_pipeline_reads_through_the_places_of_the_run_that_stored_it() {
     assert_eq!(skipped.places, "none");
 }
 
+/// The save-and-reload path across a restart: a run makes a synthetic
+/// pipeline by name and leaves through the end-of-run save; a fresh process
+/// on the same folder makes that name from its blob instead of compiling it
+/// again. #3103's second ask, and the falsifier for "the save/reload path
+/// actually works" (the first finding was `warm`-precompiled pipelines
+/// still compiled in play). Needs a card, like the tests around it.
+///
+/// The `!` is a test-only bypass: on NVIDIA `library::allows_static_samplers`
+/// is false, so the title does not keep a pipeline with static samplers
+/// under its plain name (the driver would restore it with the places of the
+/// process that stored it). It is safe here because `Places::learn` writes
+/// `1,2p,3w` to the list and makes them at the places the next run's list
+/// gives them, so the plainly named pipeline reads through its own samplers
+/// in the second run too. The save/load itself is vendor-neutral, so this
+/// test has no `nvidia` guard.
+///
+/// The child returns after `library::save(true)`, which waits for the blob
+/// writer, as the title calls it from `lifecycle::end` before
+/// `TerminateProcess`; this test does not exercise the window/device
+/// lifecycle, `known::flush_on_exit`, the pipeline worker pool, or an
+/// in-play save.
+#[test]
+#[ignore = "on the card, in processes of its own; see the module's notes"]
+fn a_stored_pipeline_is_loaded_by_the_next_process() {
+    let dir = tempfile::tempdir().unwrap();
+    // The blob files under the folder of the card and the driver.
+    let blobs = |dir: &Path| -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        for scope in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if !scope.file_name().to_string_lossy().starts_with("blobs-") {
+                continue;
+            }
+            for fan in std::fs::read_dir(scope.path()).into_iter().flatten().flatten() {
+                for file in std::fs::read_dir(fan.path()).into_iter().flatten().flatten() {
+                    if file.path().extension().is_some_and(|e| e == "pso") {
+                        found.push(file.path());
+                    }
+                }
+            }
+        }
+        found
+    };
+    // One synthetic pipeline, kept under its plain name (`!`) so that its
+    // blob, not the driver's own cache, is what a later process can have it
+    // from. `save` is the end of the run.
+    let steps = "host;pipe=c!:1,2p,3w;save";
+    let Some(stored) = run(dir.path(), None, steps) else {
+        return;
+    };
+    println!("stored: {stored:?}");
+    // The end-of-run save waited for the writer; this run made the pipeline and loaded none.
+    assert!(!blobs(dir.path()).is_empty(), "no blob written by the end of the run");
+    assert_eq!(stored.pipes.len(), 1, "one `pipe` step, one line: {stored:?}");
+    let first = &stored.pipes[0];
+    assert!(
+        !first.loaded && first.wrong == 0,
+        "the first run made its pipeline: {stored:?}"
+    );
+    assert_eq!(stored.loaded, 0);
+    // A fresh process, the same folder: the same name is made from its
+    // blob. `LOADED` rises by one, and `MADE` by one less than in the first
+    // run (the unnamed pipeline each run makes for comparison).
+    let Some(loaded) = run(dir.path(), None, "host;pipe=c!:1,2p,3w") else {
+        panic!("the card did not come back for the second run");
+    };
+    println!("loaded: {loaded:?}");
+    let second = loaded.pipes.first().expect("the second run's pipe line");
+    assert!(
+        second.loaded,
+        "the second run made the pipeline again: {loaded:?}"
+    );
+    assert_eq!(loaded.loaded, stored.loaded + 1, "LOADED rose for the name");
+    assert_eq!(
+        stored.made,
+        loaded.made + 1,
+        "MADE rose in the first run only"
+    );
+    assert_eq!(second.wrong, 0, "{loaded:?}");
+    assert_eq!(read(&loaded), [&[1, 2, 3][..]]);
+    // The control: delete only the blob files (not skip `save`, which would
+    // take the producer away as well) and ask for the same name. It must be
+    // made now: `LOADED` stays 0 and `MADE` is what the first run's was.
+    for file in blobs(dir.path()) {
+        std::fs::remove_file(&file).expect("the blob file to delete");
+    }
+    let Some(made_again) = run(dir.path(), None, "host;pipe=c!:1,2p,3w") else {
+        panic!("the card did not come back for the control run");
+    };
+    println!("made again without the blob: {made_again:?}");
+    assert_eq!(made_again.loaded, 0, "nothing loaded: {made_again:?}");
+    assert_eq!(
+        made_again.made, stored.made,
+        "made as the first run did: {made_again:?}"
+    );
+    assert_eq!(made_again.pipes.len(), 1);
+    assert!(
+        !made_again.pipes[0].loaded,
+        "made again: {made_again:?}"
+    );
+}
+
 /// How the driver gives out places, read through a stored pipeline whose
 /// sixteen samplers had places 0 to 15: in a later run each reads whatever
 /// is at its place now.
@@ -929,6 +1042,53 @@ fn the_table_of_static_samplers() {
     // The table is the device's, and a process has one device for a card:
     // what was made with another handle before the host's is there.
     assert_eq!(table("make=20,21;host").1, after(&[20, 21]));
+}
+
+/// Which places a driver gives a loaded pipeline's static samplers when three
+/// more are made before it is loaded: the model above says it gives them back -
+/// its root signature goes and the place with it, so the next samplers take the
+/// lowest free ones - and on an RTX 4090 with 621.24 they stay where they are.
+///
+/// It measures the driver, not the model: [`super::Places::check`] is what asks
+/// the driver at run time, and `LEONIDA_LIBRARY_STATIC_SAMPLERS=1` takes the
+/// plain path before [`super::Places`] is consulted, so this says nothing about
+/// either. Run it on a card with 616.64 and on one with a newer driver and it
+/// shows where the behaviour changed.
+#[test]
+#[ignore = "on the card, in processes of its own; see the module's notes"]
+fn a_loaded_pipeline_keeps_its_places_or_loses_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(stored) = run(dir.path(), Some("1"), "host;pipe=c:0-15;save") else {
+        return;
+    };
+    assert_eq!(stored.pipes[0].read, (0..16).collect::<Vec<_>>());
+    let ran = run(dir.path(), Some("1"), "host;make=22,20,21;pipe=c:0-15").expect("the card again");
+    if !ran.nvidia {
+        println!("not an NVIDIA card: it keeps no table of static samplers");
+        return;
+    }
+    let table = ran.pipes.last().unwrap();
+    assert!(table.loaded);
+    // The two answers a driver may give: the sixteen where the first run left
+    // them, or the three samplers made since in the lowest places with the
+    // sixteen pushed three on - the second is what `the_table_of_static_samplers`
+    // records for 616.64 at its own `host;make=22,20,21` step.
+    let kept: Vec<i32> = (0..16).collect();
+    let gave: Vec<i32> = [22, 20, 21].into_iter().chain(0..13).collect();
+    println!(
+        "a loaded pipeline {} its places: 0 to 15 hold {:?} after three samplers are made before it",
+        if table.read == kept {
+            "keeps"
+        } else {
+            "gives back"
+        },
+        table.read
+    );
+    assert!(
+        table.read == kept || table.read == gave,
+        "places 0 to 15 hold neither the samplers they held ({kept:?}) nor the 616.64 answer ({gave:?}): {:?}",
+        table.read
+    );
 }
 
 /// The driver's own cache on disk keeps a pipeline with the places of its

@@ -123,6 +123,7 @@ struct VulkanDeviceInfo {
     bool device_checkpoints = false;
     bool device_diagnostics_config = false;
     bool device_markers = false;  // VK_AMD_buffer_marker enabled for LEONIDA_DEVICE_MARKERS=1
+    bool synchronization2_extension = false;  // VK_KHR_synchronization2 enabled (a Vulkan 1.2 device), not core 1.3
     bool separate_depth_stencil_layouts = true;
     bool depth_range_unrestricted = false;  // VK_EXT_depth_range_unrestricted enabled on this device.
     bool store_op_none = true;              // VK_ATTACHMENT_STORE_OP_NONE supported (1.3 core or load_store_op_none).

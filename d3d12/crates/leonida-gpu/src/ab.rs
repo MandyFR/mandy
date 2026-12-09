@@ -78,9 +78,34 @@ fn tail_line(frames: &[f32]) -> String {
     format!("tail: p99={p99:.1}ms max={max:.1}ms over100={over}")
 }
 
+/// What other crates hung on the switches that change ([`on_change`]).
+static HOOKS: Mutex<Vec<fn(&str, bool)>> = Mutex::new(Vec::new());
+
+/// `hook` is told every change of a switch that changes while the title runs, once it changed,
+/// with the switch and its new value: for what another crate keeps by such a switch and a look
+/// at each use cannot follow (where the title's threads run, `leonida-hle`).
+pub(crate) fn on_change(hook: fn(&str, bool)) {
+    HOOKS.lock().unwrap_or_else(|e| e.into_inner()).push(hook);
+}
+
+/// Tells `hooks` of each of `switches` whose bit differs between `was` and `will`.
+fn tell(hooks: &[fn(&str, bool)], switches: &[String], was: u32, will: u32) {
+    for (n, switch) in switches.iter().enumerate() {
+        if (was ^ will) >> n & 1 != 0 {
+            hooks.iter().for_each(|hook| hook(switch, will >> n & 1 != 0));
+        }
+    }
+}
+
 /// Whether the switch of that number is on now.
 pub(crate) fn on(bit: u32) -> bool {
     BITS.load(Relaxed) >> bit & 1 != 0
+}
+
+/// For tests: the switches on from now, a bit each, as a phase's change sets them ([`presented`]).
+#[cfg(test)]
+pub(crate) fn set_on_for_test(bits: u32) {
+    BITS.store(bits, Relaxed);
 }
 
 /// What the run has seen of the phase under way.
@@ -125,19 +150,27 @@ pub(crate) fn load<const N: usize>(total: &[AtomicU64; N]) -> [u64; N] {
 }
 
 /// The frame lines' counters a phase reports, in the order of [`names`]: asking about title memory
-/// (`crate::watch::ask_totals`), the title's faults (`crate::watch::fault_totals`) and the
-/// submitting thread's preparing (`crate::host::split_totals`).
+/// (`crate::watch::ask_totals`), the title's faults (`crate::watch::fault_totals`), the
+/// submitting thread's preparing (`crate::host::split_totals`) and the texture passes skipped or
+/// cut short (`crate::draw::texture_cut_totals`).
 fn snapshot() -> Vec<u64> {
     let mut all = Vec::new();
     all.extend(crate::watch::ask_totals());
     all.extend(crate::watch::fault_totals());
     all.extend(crate::host::split_totals());
+    all.extend(crate::draw::texture_cut_totals());
     all
 }
 
 /// Their names: those ending in `_ns` are nanoseconds.
 fn names() -> Vec<&'static str> {
-    crate::watch::ASK_NAMES.iter().chain(&crate::watch::FAULT_NAMES).chain(&crate::host::SPLIT_NAMES).copied().collect()
+    crate::watch::ASK_NAMES
+        .iter()
+        .chain(&crate::watch::FAULT_NAMES)
+        .chain(&crate::host::SPLIT_NAMES)
+        .chain(&crate::draw::TEXTURE_CUT_NAMES)
+        .copied()
+        .collect()
 }
 
 /// A phase's counters line: each counter that moved between the snapshots `from` and `to`, per
@@ -205,9 +238,21 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     let Some(asked) = asked() else {
         return;
     };
-    let now = std::time::Instant::now();
+    presented_in(asked, std::time::Instant::now(), &PHASE, &BITS, &HOOKS, change);
+}
+
+/// [`presented`] for the switch list `asked` at `now`, with the phase under way `phases`, the
+/// switches' bits `on_now` and the hooks `hung` (in a test, its own).
+fn presented_in(
+    asked: &Asked,
+    now: std::time::Instant,
+    phases: &Mutex<Option<Phase>>,
+    on_now: &AtomicU32,
+    hung: &Mutex<Vec<fn(&str, bool)>>,
+    change: impl Fn(&str, bool, bool),
+) {
     let drawn = crate::draw::drawn();
-    let mut phase = PHASE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut phase = phases.lock().unwrap_or_else(|e| e.into_inner());
     let p = phase.get_or_insert_with(|| Phase {
         started: now,
         number: 0,
@@ -276,12 +321,16 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     for (n, switch) in asked.switches.iter().enumerate() {
         change(switch, was >> n & 1 != 0, will >> n & 1 != 0);
     }
-    BITS.store(will, Relaxed);
+    on_now.store(will, Relaxed);
     (p.number, p.began, p.draws) = (number, now, 0);
     p.frames.clear();
     p.shown.clear();
     p.idle_from = None;
     p.worked_from = None;
+    drop(phase);
+    // Once the switches changed, and out of the phase's lock: the other crates' hooks.
+    let hooks = hung.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    tell(&hooks, &asked.switches, was, will);
 }
 
 #[cfg(test)]
@@ -369,5 +418,65 @@ mod tests {
         );
         assert_eq!(counters_line(&listed, &[1, 1, 1], &[1, 1, 1], 4), "none moved");
         assert_eq!(names().len(), snapshot().len(), "a name for each counter");
+    }
+
+    /// What [`noted_told`] was told, in order.
+    static TOLD: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+
+    fn noted_told(switch: &str, on: bool) {
+        TOLD.lock().unwrap().push((switch.to_owned(), on));
+    }
+
+    /// A hook hears of the switches whose bit changed, with their new value, and of no other.
+    #[test]
+    fn hooks_hear_only_the_switches_that_changed() {
+        let switches = ["LEONIDA_A", "LEONIDA_B", "LEONIDA_X"].map(String::from);
+        tell(&[noted_told], &switches, 0b011, 0b110);
+        assert_eq!(*TOLD.lock().unwrap(), [("LEONIDA_A".to_owned(), false), ("LEONIDA_X".to_owned(), true)]);
+    }
+
+    /// The phase under way, the switches' bits and what the hook heard (with those bits and
+    /// whether the phase's lock was free) in [`a_present_that_begins_a_phase_tells_the_hooks_once`].
+    static PHASES: Mutex<Option<Phase>> = Mutex::new(None);
+    static ON_NOW: AtomicU32 = AtomicU32::new(0);
+    static HEARD: Mutex<Vec<(String, bool, u32, bool)>> = Mutex::new(Vec::new());
+
+    fn heard(switch: &str, on: bool) {
+        HEARD.lock().unwrap().push((switch.to_owned(), on, ON_NOW.load(Relaxed), PHASES.try_lock().is_ok()));
+    }
+
+    /// The present that begins another phase tells the hooks of the switch that changed, once,
+    /// with its new value, once it changed and outside the phase's lock; `change` is told
+    /// before it changed. The presents within a phase tell them nothing.
+    #[test]
+    fn a_present_that_begins_a_phase_tells_the_hooks_once() {
+        use std::time::Duration;
+        let asked = parse("2,LEONIDA_A").unwrap();
+        let hung = Mutex::new(vec![heard as fn(&str, bool)]);
+        let changes = Mutex::new(Vec::new());
+        let start = std::time::Instant::now();
+        let present = |ms| {
+            presented_in(&asked, start + Duration::from_millis(ms), &PHASES, &ON_NOW, &hung, |switch, was, will| {
+                changes.lock().unwrap().push((switch.to_owned(), was, will, ON_NOW.load(Relaxed)))
+            })
+        };
+        present(0);
+        present(1000);
+        present(1900);
+        assert!(HEARD.lock().unwrap().is_empty(), "nothing within the first phase");
+        assert!(changes.lock().unwrap().is_empty());
+        present(2100);
+        assert_eq!(
+            *HEARD.lock().unwrap(),
+            [("LEONIDA_A".to_owned(), true, 1, true)],
+            "the change, the switch on already, the phase's lock free"
+        );
+        assert_eq!(*changes.lock().unwrap(), [("LEONIDA_A".to_owned(), false, true, 0)], "change told before");
+        present(2200);
+        present(3900);
+        assert_eq!(HEARD.lock().unwrap().len(), 1, "told once");
+        present(4100);
+        assert_eq!(HEARD.lock().unwrap()[1], ("LEONIDA_A".to_owned(), false, 0, true), "and the change back");
+        assert_eq!(changes.lock().unwrap()[1], ("LEONIDA_A".to_owned(), true, false, 1));
     }
 }

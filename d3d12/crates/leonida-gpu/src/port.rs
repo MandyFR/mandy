@@ -116,6 +116,25 @@ pub(crate) fn wanted(at: u64, len: u64) -> bool {
 /// memory is one stretch of a section: a buffer placed in the region's
 /// heap. `None` leaves the caller to do what it did before.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
+    // In the fed part of the graphics heap (`crate::heap_feed`, `LEONIDA_HEAP_FEED=1`, every hook in): placed in the
+    // fed buffer in the card's memory, whether or not this port is on.
+    if let Some(placed) = crate::heap_feed::place_for(start, len, window) {
+        return Some(placed);
+    }
+    // In the twinned part of the graphics heap (`crate::heap_twin`, `LEONIDA_HEAP_TWIN=1`): placed in the
+    // twin in the card's memory, whether or not this port is on.
+    if let Some(placed) = crate::heap_twin::place_for(start, len, window) {
+        return Some(placed);
+    }
+    // In the fed part of the graphics heap (`crate::heapfeed`, `LEONIDA_EVENT_MEMORY`): placed in its card
+    // buffer, whether or not this port is on.
+    if let Some(placed) = crate::heapfeed::place_for(start, len, window) {
+        return Some(placed);
+    }
+    // A buffer object of the class (`crate::event_bufobj`, `LEONIDA_EVENT_MEMORY`): placed in its own card side.
+    if let Some(placed) = crate::objfeed::place_for(start, len, window) {
+        return Some(placed);
+    }
     if !wanted(start, len) {
         return None;
     }
@@ -168,7 +187,7 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
     let buffer = crate::inplace::place(device, &region.heap, at - region.start, end - at).map_err(|e| (6, format!("no buffer placed in the region: {e}")))?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at })
+    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at, card_side: false })
 }
 
 /// Opens the stretch around `[at, end)` (64 KiB aligned) as a heap through
@@ -377,6 +396,7 @@ mod tests {
             let (start, len) = (base + K as u64 + 0x40, 5 * K as u64);
             let placed = place_in(&device, start, len).unwrap_or_else(|e| panic!("not placed: {e:?}"));
             assert_eq!(placed.bias, 0x40);
+            assert!(!placed.card_side, "renderer port 1: the title's memory, read in place");
             let mut rig = crate::inplace::Rig::new(&device).unwrap();
             for (i, b) in std::slice::from_raw_parts_mut(start as *mut u8, len as usize).iter_mut().enumerate() {
                 *b = (i * 7 + 3) as u8;
@@ -390,6 +410,7 @@ mod tests {
             let second = place_in(&device, base + 6 * K as u64, 100).unwrap_or_else(|e| panic!("not placed: {e:?}"));
             assert_eq!(REGIONS.lock().unwrap().len(), regions, "one region for the stretch");
             assert_eq!(second.bias, 0);
+            assert!(!second.card_side, "renderer port 1: the title's memory, read in place");
             // The title's views may change under the heap.
             drop((placed, second));
             forget(base as usize, 8 * K);

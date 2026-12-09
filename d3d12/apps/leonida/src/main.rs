@@ -3,6 +3,7 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+mod advisor;
 mod agility;
 mod census;
 mod inspect;
@@ -13,6 +14,14 @@ mod native_scan;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 #[cfg(windows)]
+mod event_detours;
+#[cfg(windows)]
+mod event_mips;
+#[cfg(windows)]
+mod event_pieces;
+#[cfg(windows)]
+mod event_tables;
+#[cfg(windows)]
 mod game_actions;
 #[cfg(windows)]
 mod player;
@@ -22,9 +31,15 @@ mod player_context;
 mod player_find;
 mod run;
 mod shader;
+#[cfg(windows)]
+mod subrender;
 mod translate;
 #[cfg(windows)]
+mod recipes;
+#[cfg(windows)]
 mod warm;
+#[cfg(windows)]
+mod first_start;
 
 use std::path::PathBuf;
 
@@ -45,6 +60,30 @@ use crate::out::say;
 struct Cli {
     #[command(subcommand)]
     command: Command,
+}
+
+/// `leonida pipeline-recipes`.
+#[cfg(windows)]
+#[derive(Subcommand)]
+enum RecipesCommand {
+    /// Write the recipes of the pipeline cache folders' books and learned lists, merged, one per key, with the
+    /// tags of their `pipeline-tags.txt`: keys, stages, container hashes, masked rows and graphics states only.
+    Export {
+        /// The file to write (`pipeline-recipes.bin`).
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Pipeline cache folders (`cache-2/pipelines`), one per PC or run.
+        #[arg(required = true)]
+        dirs: Vec<PathBuf>,
+    },
+    /// Count the recipes a player's files can describe (as a new player's start would), writing nothing.
+    Check {
+        /// The recipes file.
+        file: PathBuf,
+        /// The player's `shaders.rpf` or game folder.
+        #[arg(required = true)]
+        shaders: Vec<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -145,7 +184,7 @@ enum Command {
         exes: Vec<String>,
     },
     /// Make the host pipelines of every pipeline the title ever created
-    /// (runs with `LEONIDA_PIPELINE_BOOK=1` write them down), so that the
+    /// (runs write them down unless `LEONIDA_PIPELINE_BOOK=0`), so that the
     /// driver's cache on disk has them before a run needs one: once per change
     /// of the translator or the driver. Goes on where it was stopped.
     #[cfg(windows)]
@@ -168,6 +207,32 @@ enum Command {
         /// (With --these: the process that puts them into the pipeline library.)
         #[arg(long, hide = true)]
         store: bool,
+        /// The player's shader archive (`shaders.rpf`) or game folder, where the containers of the pipeline
+        /// recipes are found (`LEONIDA_PIPELINE_RECIPES`, off by default).
+        #[arg(long)]
+        shaders: Vec<PathBuf>,
+    },
+    /// Pipeline recipes (`pipeline-recipes.bin`): the descriptions of known pipelines, without their shaders.
+    #[cfg(windows)]
+    #[command(subcommand)]
+    PipelineRecipes(RecipesCommand),
+    /// Write the shippable list of pipeline keys (`LEONIDA_PIPELINE_TAGS`): the keys of the data folders'
+    /// `pipeline-tags.txt`, with their settings, runs, compile times and flags, merged. Keys only: no shader,
+    /// no compiled pipeline, no record of the book is read.
+    /// The first start with the shipped pipeline list: translates the game's shaders and makes every pipeline of
+    /// the list, once per list (`run` does it by itself before the title; this is the same step alone).
+    #[cfg(windows)]
+    FirstStart {
+        /// The title's executable (its folder holds shaders.rpf).
+        game: PathBuf,
+    },
+    #[cfg(windows)]
+    PipelineList {
+        /// The file to write (`pipeline-list.txt`).
+        out: PathBuf,
+        /// Pipeline cache folders (`cache-2/pipelines`), one per PC or run.
+        #[arg(required = true)]
+        dirs: Vec<PathBuf>,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -192,7 +257,7 @@ enum Command {
     /// Run a captured frame's GPU work again (diagnostics builds; see
     /// docs/replay.md).
     #[cfg(all(windows, feature = "diagnostics"))]
-    Replay(replay::Replay),
+    Replay(Box<replay::Replay>),
     /// Show the resolved configuration and check it.
     Config,
 }
@@ -209,7 +274,45 @@ enum Console {
     SeriesS,
 }
 
+/// Hides the console Windows made for this process alone: started from Explorer, a shortcut, or a
+/// parent without a console, leonida.exe (a console program) gets an empty black window beside the
+/// game. Its lines still go to the run's .log file. Left as it is when the console is shared (a
+/// terminal, a script's console: more than one process attached) or when stdout is a pipe or a
+/// file (play-nvidia.ps1, the launcher), so the command line works as before.
+/// `LEONIDA_SHOW_CONSOLE=1` keeps the console window shown.
+#[cfg(windows)]
+fn hide_own_console() {
+    if std::env::var_os("LEONIDA_SHOW_CONSOLE").is_some_and(|v| !v.is_empty() && v != "0") {
+        return;
+    }
+    unsafe extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        fn GetConsoleWindow() -> isize;
+        fn GetStdHandle(which: u32) -> isize;
+        fn GetConsoleMode(handle: isize, mode: *mut u32) -> i32;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn ShowWindow(window: isize, show: i32) -> i32;
+    }
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const SW_HIDE: i32 = 0;
+    let mut list = [0u32; 2];
+    let mut mode = 0u32;
+    // SAFETY: plain queries on this process's own console; a null window is skipped.
+    unsafe {
+        let window = GetConsoleWindow();
+        let alone = GetConsoleProcessList(list.as_mut_ptr(), list.len() as u32) == 1;
+        let console_out = GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &mut mode) != 0;
+        if window != 0 && alone && console_out {
+            ShowWindow(window, SW_HIDE);
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    hide_own_console();
     // Which Direct3D 12 runtime Windows loads (the Agility SDK beside the exe, or its own),
     // before anything uses Direct3D 12: it reads the version then.
     #[cfg(windows)]
@@ -217,6 +320,9 @@ fn main() -> Result<()> {
     // Leonida's settings names (LEONIDA_X for LEONIDA_X), before any thread starts.
     let renamed = leonida::apply_settings_names();
     leonida_core::logging::init("info");
+    // With the `tracy` feature, the profiler client (nothing without it).
+    leonida_tracy::start();
+    leonida_tracy::thread_name("leonida: main");
     // The audio recorder `run` starts for `LEONIDA_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if leonida_hle::modules::audio::capture::child() {
@@ -263,7 +369,22 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these, store } => warm::run(jobs, limit, again, used, these, store),
+        Command::Warm { jobs, limit, again, used, these, store, shaders } => {
+            warm::run(jobs, limit, again, used, these, store, &shaders)
+        }
+        #[cfg(windows)]
+        Command::PipelineRecipes(RecipesCommand::Export { out, dirs }) => recipes::export(&out, &dirs),
+        #[cfg(windows)]
+        Command::PipelineRecipes(RecipesCommand::Check { file, shaders }) => recipes::check(&file, &shaders),
+        #[cfg(windows)]
+        Command::FirstStart { game } => first_start::run(&game),
+        #[cfg(windows)]
+        Command::PipelineList { out, dirs } => {
+            let dirs: Vec<&std::path::Path> = dirs.iter().map(PathBuf::as_path).collect();
+            let n = leonida_hle::pipeline_tags::export(&dirs, &out).map_err(|e| anyhow::anyhow!("writing {}: {e}", out.display()))?;
+            println!("{n} pipeline keys written to {} (keys and their numbers only)", out.display());
+            Ok(())
+        }
         #[cfg(windows)]
         Command::NvProfile { mb, remove, check, cache, exes } => {
             use leonida_gpu::nvprofile;
@@ -302,17 +423,25 @@ fn main() -> Result<()> {
             console,
             title_args,
         } => {
+            // The first start with the shipped pipeline list makes every pipeline of it before the title, whatever
+            // started this exe (first_start.rs).
+            #[cfg(windows)]
+            first_start::before_title(&exe);
             // The addresses translated shaders reach, held for the title's memory before a
             // library in the process takes them (`LEONIDA_TITLE_RANGE`).
             #[cfg(windows)]
             leonida_gpu::title_range::keep();
+            // Early write-watched arena space in [2^37, 2^40) (`LEONIDA_LOW_EARLY_MB`) and
+            // low-window upload pool fallback when `title_range` is not holding the range.
+            #[cfg(windows)]
+            leonida_hle::reserve_upload_space();
             leonida_hle::runtime::set_title_args(title_args);
             // What this run was started with, in its log.
             leonida_hle::runtime::log_settings(&leonida::settings_line(std::env::vars(), &renamed));
             run::run(&exe, unimplemented, strict, execute, console)
         }
         #[cfg(all(windows, feature = "diagnostics"))]
-        Command::Replay(options) => replay::run(options),
+        Command::Replay(options) => replay::run(*options),
         Command::Config => show_config(),
     }
 }

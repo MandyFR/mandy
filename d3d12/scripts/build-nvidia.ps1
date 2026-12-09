@@ -1,22 +1,26 @@
-# Builds the layer the way scripts\play-nvidia.ps1 expects it (the diag profile with diagnostics: the F1 menu,
-# the F3 panel and several NVIDIA settings are diagnostics switches).
+# Builds the layer the way scripts\play-nvidia.ps1 expects it. By default the diag profile with diagnostics (crash
+# tracing DRED, F9 captures, F4 screenshots, debug-level logs) into target\diag; -Build release the release profile
+# without them into target\release, the build the launcher's PLAY runs (its Diagnostic mode runs the diag one).
 #   scripts\build-nvidia.ps1            with DLSS when nvidia-sdk\DLSS is there (Get-NVIDIA-DLSS.cmd fetches it),
 #                                       without it otherwise
+#   scripts\build-nvidia.ps1 -Build release   the release build, same DLSS rule
 #   scripts\build-nvidia.ps1 -NoDlss    without DLSS even then
 #   scripts\build-nvidia.ps1 -DlssSdk <your checkout of github.com/NVIDIA/DLSS>
 # A build with DLSS links NVIDIA's loader library: it is for your own use, not for passing on.
 param(
     [string]$DlssSdk,
-    [switch]$NoDlss
+    [switch]$NoDlss,
+    [ValidateSet('diag', 'release')][string]$Build = 'diag'
 )
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if (-not $DlssSdk) { $DlssSdk = Join-Path $root 'nvidia-sdk\DLSS' }
 # mimalloc is the process allocator: with the system heap a quarter of the submitting thread's running time was
 # in the heap (profile of 2026-11-27), and the same view took 95 ms a frame against 78 with it.
-$features = 'diagnostics,mimalloc'
+$diagnostics = if ($Build -eq 'diag') { 'diagnostics,' } else { '' }
+$features = "${diagnostics}mimalloc"
 if (-not $NoDlss -and (Test-Path (Join-Path $DlssSdk 'lib\Windows_x86_64\x64\nvsdk_ngx_d.lib'))) {
     $env:LEONIDA_DLSS_SDK = (Resolve-Path $DlssSdk).Path
-    $features = 'diagnostics,dlss,mimalloc'
+    $features = "${diagnostics}dlss,mimalloc"
     Write-Host "Building with DLSS (SDK: $env:LEONIDA_DLSS_SDK)"
 } else {
     Write-Host 'Building without DLSS (Get-NVIDIA-DLSS.cmd fetches its files; without them the picture is stretched to the screen)'
@@ -56,7 +60,7 @@ if ($env:OS -eq 'Windows_NT' -and -not $env:VCINSTALLDIR) {
 # installs rustup for the msvc host) leonida.exe came out a GNU build: about 128 MB, mostly DWARF debug information,
 # against about 22, with no export table and d3d12.dll loaded at start instead of on first use (apps\leonida\build.rs
 # gives the exports and the delay-load to the msvc linker only), so Direct3D 12 cannot take the Agility SDK from the
-# D3D12 folder. There the msvc target is built, and its exe and pdb are copied to target\diag, where play-nvidia.ps1,
+# D3D12 folder. There the msvc target is built, and its exe and pdb are copied to target\<build>, where play-nvidia.ps1,
 # play-d3d12.ps1 and the launcher take it (beside the D3D12 folder). rustc is asked in the d3d12 folder, so
 # rust-toolchain.toml picks its toolchain as it does cargo's; when rustc cannot say, the build is the plain one.
 $msvc = 'x86_64-pc-windows-msvc'
@@ -85,15 +89,15 @@ try {
                 exit 1
             }
         }
-        Write-Host "This Rust builds for $rustHost, not MSVC: building the $msvc target, then copying leonida.exe to target\diag"
+        Write-Host "This Rust builds for $rustHost, not MSVC: building the $msvc target, then copying leonida.exe to target\$Build"
         $targetArgs = @('--target', $msvc)
     }
-    cargo build --locked --profile diag -p leonida --features $features @targetArgs
+    cargo build --locked --profile $Build -p leonida --features $features @targetArgs
 } finally { Pop-Location }
 if ($LASTEXITCODE -eq 0 -and $targetArgs) {
-    $from = [IO.Path]::Combine($root, 'target', $msvc, 'diag')
-    $to = [IO.Path]::Combine($root, 'target', 'diag')
-    # cargo's own leonida.exe and leonida.pdb in target\diag are hard links to its files in deps: each is removed
+    $from = [IO.Path]::Combine($root, 'target', $msvc, $Build)
+    $to = [IO.Path]::Combine($root, 'target', $Build)
+    # cargo's own leonida.exe and leonida.pdb in target\<build> are hard links to its files in deps: each is removed
     # first, so the copy does not write the msvc build through it into cargo's file.
     $exe = Join-Path $to 'leonida.exe'
     $built = Join-Path $from 'leonida.exe'
@@ -121,6 +125,6 @@ if ($LASTEXITCODE -eq 0 -and $targetArgs) {
         } catch { Write-Host "leonida.pdb was not copied to $to (leonida.exe was): $($_.Exception.Message)" }
     }
 }
-if ($LASTEXITCODE -eq 0) { Set-Content -Path (Join-Path $root 'target\diag\built-with.txt') -Value $features -Encoding ascii }
-if ($LASTEXITCODE -eq 0) { Write-Host "Built: $(Join-Path $root 'target\diag\leonida.exe'). Next: scripts\play-nvidia.ps1 -Exe <your copy's executable>" }
+if ($LASTEXITCODE -eq 0) { Set-Content -Path (Join-Path $root "target\$Build\built-with.txt") -Value $features -Encoding ascii }
+if ($LASTEXITCODE -eq 0) { Write-Host "Built: $(Join-Path $root "target\$Build\leonida.exe"). Next: scripts\play-nvidia.ps1 -Build $Build -Exe <your copy's executable>" }
 exit $LASTEXITCODE

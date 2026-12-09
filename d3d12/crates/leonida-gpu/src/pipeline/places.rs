@@ -50,8 +50,14 @@
 //! Only on NVIDIA: the other drivers' pipelines keep their names and the
 //! library. `LEONIDA_LIBRARY_STATIC_SAMPLERS=0`: none of this; pipelines
 //! with static samplers are made by the driver every run, as before.
-//! `=1`: they are kept in the library under their plain names, with no
-//! care for the places (for comparison: that is the fault).
+//! `=1`: they are kept under their plain names, with no care for the
+//! places (for comparison: that is the fault).
+//!
+//! Pipelines are kept as blobs ([`super::blobs`]), handed back to the driver
+//! as they were stored, the same hazard as an entry of the D3D12 pipeline
+//! library this was first measured with: pipelines with static samplers are
+//! kept under the names above, or not at all, and the check loads its small
+//! pipelines from their blobs ([`Kept`]).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -63,7 +69,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{Interface, s};
 
-use super::library::Library;
+use super::library::Kept;
 
 /// The list of static samplers, in the folder of the pipeline library.
 const FILE: &str = "static-samplers.txt";
@@ -505,7 +511,7 @@ impl Places {
 
     /// Whether the places are those the library's pipelines were made with:
     /// looked at once ([`Places::check`]), with the first pipeline that asks.
-    pub(super) fn same(&self, device: &ID3D12Device, library: &Library) -> bool {
+    pub(super) fn same(&self, device: &ID3D12Device, library: Kept) -> bool {
         *self.same.get_or_init(|| {
             let began = std::time::Instant::now();
             let ms = || began.elapsed().as_secs_f64() * 1e3;
@@ -545,7 +551,7 @@ impl Places {
     /// made now (from code that differs by a number, so that it is not the
     /// loaded one again) writes. One that is not in the library yet is made
     /// and, if all the others agree, stored.
-    fn check(&self, device: &ID3D12Device, library: &Library) -> windows::core::Result<Checked> {
+    fn check(&self, device: &ID3D12Device, library: Kept) -> windows::core::Result<Checked> {
         let probe = Probe::new(device)?;
         // The code stored and the code made now, for each kind of sampler.
         let mut codes: [Option<[Vec<u8>; 2]>; 2] = [None, None];
@@ -598,9 +604,12 @@ impl Places {
             let name =
                 super::library::name("static sampler place", upto.as_bytes(), &[&stored[..]], "");
             // SAFETY: the descriptions point at live data.
-            match library.load(&name, |library, name| unsafe {
-                library.LoadComputePipeline(name, &desc(stored))
-            }) {
+            match library.load(
+                &name,
+                |blob| unsafe {
+                    device.CreateComputePipelineState(&super::library::compute_with(&desc(stored), blob))
+                },
+            ) {
                 Some(pso) => {
                     // SAFETY: as above.
                     let made: ID3D12PipelineState =
@@ -628,7 +637,16 @@ impl Places {
         let wrote = if runs.is_empty() {
             Vec::new()
         } else {
-            probe.run(&runs, 2 * (last + 2))?
+            match probe.run(&runs, 2 * (last + 2)) {
+                Ok(wrote) => wrote,
+                Err(e) => {
+                    if stuck() {
+                        // The card may still run them ([`Probe::execute`]).
+                        std::mem::forget(runs);
+                    }
+                    return Err(e);
+                }
+            }
         };
         for n in loaded {
             let at = |slot: usize| &wrote[slot * SLOT..slot * SLOT + COMPARED];
@@ -729,6 +747,18 @@ pub(super) struct Run {
     pub(super) root: ID3D12RootSignature,
     pub(super) pso: ID3D12PipelineState,
     pub(super) constants: [u32; 4],
+}
+
+/// How long [`Probe::execute`] waits for the card before it keeps what the
+/// list uses for good and goes on.
+const STUCK_AFTER: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// A list of the probe was given up on ([`STUCK_AFTER`]): its callers keep
+/// what it uses instead of letting it go.
+static STUCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn stuck() -> bool {
+    STUCK.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Runs small compute pipelines over textures of known contents on a queue
@@ -833,7 +863,12 @@ impl Probe {
                 );
             }
             probe._textures.extend(textures);
-            probe.execute(&list)?;
+            if let Err(e) = probe.execute(&list) {
+                if stuck() {
+                    std::mem::forget((uploads, allocator));
+                }
+                return Err(e);
+            }
             drop((uploads, allocator));
             Ok(probe)
         }
@@ -863,16 +898,57 @@ impl Probe {
             self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
             let value = self.fence.GetCompletedValue().wrapping_add(1);
             self.queue.Signal(&self.fence, value)?;
-            let event = CreateEventW(None, false, false, None)?;
-            let waited = self
-                .fence
-                .SetEventOnCompletion(value, event)
-                .map(|()| WaitForSingleObject(event, 30_000));
-            let _ = windows::Win32::Foundation::CloseHandle(event);
+            // The list's allocator, buffers and pipelines are let go by the
+            // callers once this returns: not while the card may still read
+            // them (an early return at 30 s freed them under it, a page fault
+            // that removes the whole device). So the wait goes on until the
+            // card is through or the device is removed (its fence is then at
+            // the end); without an event the fence is polled. Past
+            // `STUCK_AFTER` (a card that never ends the list and is never
+            // removed: timeout detection off) the thread goes on, and what
+            // the list uses is kept for good instead ([`stuck`]).
+            let event = CreateEventW(None, false, false, None).ok();
+            let armed = event.filter(|e| self.fence.SetEventOnCompletion(value, *e).is_ok());
+            let began = std::time::Instant::now();
+            let mut said = false;
+            let mut gave_up = false;
+            while self.fence.GetCompletedValue() < value && self.device.GetDeviceRemovedReason().is_ok() {
+                match armed {
+                    Some(e) => {
+                        WaitForSingleObject(e, 1_000);
+                    }
+                    None => std::thread::sleep(std::time::Duration::from_millis(1)),
+                }
+                if !said && began.elapsed() >= std::time::Duration::from_secs(30) {
+                    said = true;
+                    tracing::warn!("the static sampler check waits for the card past 30 s; its resources are kept until it is through");
+                }
+                if began.elapsed() >= STUCK_AFTER {
+                    gave_up = true;
+                    break;
+                }
+            }
+            if gave_up {
+                STUCK.store(true, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(
+                    s = STUCK_AFTER.as_secs(),
+                    "the static sampler check gave up waiting for the card; what its list uses is kept, not let go under the card"
+                );
+                std::mem::forget((
+                    list.clone(),
+                    self.queue.clone(),
+                    self.fence.clone(),
+                    self.views.clone(),
+                    self._textures.clone(),
+                ));
+                // (The event stays open: it may still be signalled.)
+                return Err(windows::core::Error::empty());
+            }
+            if let Some(e) = event {
+                let _ = windows::Win32::Foundation::CloseHandle(e);
+            }
             // A removed device's fence is at the end already.
-            if waited? != windows::Win32::Foundation::WAIT_OBJECT_0
-                || self.fence.GetCompletedValue() != value
-            {
+            if self.fence.GetCompletedValue() != value {
                 return Err(self
                     .device
                     .GetDeviceRemovedReason()
@@ -1043,7 +1119,7 @@ impl Probe {
             D3D12_RESOURCE_FLAG_NONE,
             D3D12_RESOURCE_STATE_COPY_DEST,
         )?;
-        let (_allocator, list) = self.list()?;
+        let (allocator, list) = self.list()?;
         // SAFETY: an open list; every object it names lives until it has
         // run; the read-back buffer holds `bytes` bytes.
         unsafe {
@@ -1065,7 +1141,13 @@ impl Probe {
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             list.CopyResource(&back, &wrote);
-            self.execute(&list)?;
+            if let Err(e) = self.execute(&list) {
+                if stuck() {
+                    std::mem::forget((allocator, wrote, back));
+                }
+                return Err(e);
+            }
+            drop(allocator);
             let mut data = std::ptr::null_mut();
             back.Map(0, None, Some(&mut data))?;
             let read = std::slice::from_raw_parts(data.cast::<[u32; 4]>(), slots * SLOT).to_vec();
@@ -1181,8 +1263,8 @@ pub(super) fn library_use(host: &crate::host::Host, samplers: &[D3D12_STATIC_SAM
     if !places.writes {
         return Use::Skip;
     }
-    match super::library::host_library() {
-        Some(library) if places.same(&host.device, library) => Use::Placed(key),
+    match super::library::kept() {
+        Some(kept) if places.same(&host.device, kept) => Use::Placed(key),
         _ => Use::Skip,
     }
 }

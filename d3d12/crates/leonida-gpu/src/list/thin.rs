@@ -83,6 +83,9 @@ impl Front {
         {
             recording.abandoned.store(true, Release);
         }
+        // Never handed over: the upload blocks and works of ours named in
+        // them are let go of here, or nobody would.
+        let_go_of_boxes(&self.words);
         self.words.clear();
     }
 
@@ -343,6 +346,11 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        // Streams not translated: what they name of ours is let go of (those
+        // translated, `kept`, gave it to the list or ran it).
+        for chunk in &inner.chunks {
+            let_go_of_boxes(chunk);
+        }
         give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
         if inner.back != 0 {
             if !inner.closed {
@@ -351,6 +359,24 @@ impl Drop for Recording {
                 super::close(inner.back as This);
             }
             held(&BACKS).push(inner.back);
+        }
+    }
+}
+
+/// Drops the boxes a stream that will not be translated names (`UPLOAD`'s
+/// blocks, `EXTERNAL`'s works, unrun), as [`translate`] would have taken them.
+fn let_go_of_boxes(stream: &[u64]) {
+    let mut i = 0;
+    while i < stream.len() {
+        let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        let Some(w) = stream.get(i + 1..i + 1 + len) else { break };
+        i += 1 + len;
+        if op == UPLOAD {
+            // SAFETY: made by `allocate_upload`, named once, never translated.
+            drop(unsafe { Box::from_raw(w[0] as *mut Upload) });
+        } else if op == EXTERNAL {
+            // SAFETY: made by `put_external`, named once, never translated.
+            drop(unsafe { Box::from_raw(w[0] as *mut super::External) });
         }
     }
 }
@@ -393,18 +419,45 @@ fn take_ready(ready: &mut VecDeque<Arc<Recording>>) -> Option<Arc<Recording>> {
 /// against all of them. They leave the cores to the title's threads, which wait for a core on the frame's chain (a
 /// timeline standing, run d59: 3.2 ms a frame "woken, not running yet"), while the eight stand idle 39 % of the time
 /// (profile `list-d58`). A parked thread polls the switch and never waits for work, so no wake-up is taken by one that
-/// would not work.
+/// would not work. None is parked where that would leave none (as many threads as it parks, or fewer).
 fn parked(i: usize, threads: usize) -> bool {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let n = *N.get_or_init(|| std::env::var("LEONIDA_THIN_PARK_N").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2usize));
     n > 0 && n < threads && i + n >= threads && crate::asked!("LEONIDA_THIN_PARK")
 }
 
+/// How many threads translate lists ([`start`]): `LEONIDA_THIN_THREADS` (1 to 32) when it is a number, else half
+/// the logical processors, 4 to 8 (`asked`: the variable; `logical`: the processors; [`default_threads`]).
+fn thread_count(asked: Option<&str>, logical: Option<usize>) -> usize {
+    asked.and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| default_threads(logical)).clamp(1, 32)
+}
+
+/// Half the `logical` processors, 4 to 8 (4 where their count is not known). More threads than the cores can run beside
+/// the title's take cores from its threads; fewer leave lists waiting.
+///
+/// On an i9-13900K (32 logical) and an RTX 3090, by in-run A/B standing at a save's spawn point (DLSS Quality at
+/// 2560x1440, no frame generation; 2026-12-05): 8 threads against 6, +1.08 frames a second [+0.81, +1.36] over 23 pairs
+/// of 30 s phases (two runs), and 10 against 8 no more (8 came out +0.20 [+0.01, +0.40] ahead over 13 cycles with the
+/// drift taken out, +0.34 [-0.08, +0.77] without; 95 % intervals, Student's t over the pairs' differences). On a Ryzen
+/// 5 7600X (12 logical) and an RTX 4060 Ti, 6 against 8 by parking two of them: the frame's median -0.83 and -0.94 ms
+/// (2026-11-29; the launcher's 6 since). On a Core Ultra 7 155H (22 logical), 6 against 8 by whole runs in turn: no
+/// difference seen (27.6 and 27.55 frames a second).
+///
+/// This is TrustNo1/Darner's `DARNER_THIN_THREADS` default, half the logical processors
+/// (<https://git.gtahub.st/TrustNo1/Darner>, darner-gpu list/thin.rs as of a3c19c865, GPL-3.0-or-later), with its floor
+/// raised from 2 to 4: below 12 logical processors nothing is measured here, and the one deeper cut that is, 3 threads
+/// against 8 on the 7600X, made the frame some 4 ms slower on the mean (docs/findings.md).
+fn default_threads(logical: Option<usize>) -> usize {
+    logical.map_or(4, |n| (n / 2).clamp(4, 8))
+}
+
 fn start() {
-    let threads = std::env::var("LEONIDA_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    let logical = std::thread::available_parallelism().ok().map(std::num::NonZeroUsize::get);
+    let threads = thread_count(std::env::var("LEONIDA_THIN_THREADS").ok().as_deref(), logical);
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("leonida-list");
+            leonida_tracy::thread_name(&format!("leonida-list-{i}"));
             crate::queue::no_drain_here();
             loop {
                 if parked(i, threads) {
@@ -434,7 +487,11 @@ fn start() {
             tracing::warn!(error = %e, "a thread less to translate lists");
         }
     }
-    tracing::info!(threads, "list calls are written down and translated by threads of ours (LEONIDA_THIN=1)");
+    tracing::info!(
+        threads,
+        logical = logical.unwrap_or(0),
+        "list calls are written down and translated by threads of ours (LEONIDA_THIN=1)"
+    );
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left
@@ -539,8 +596,6 @@ plain! {
     GRAPHICS_TABLE graphics_table = state::graphics_table, (slot: u32, handle: u64);
     COMPUTE_CONSTANT compute_constant = state::compute_constant, (slot: u32, value: u32, offset: u32);
     GRAPHICS_CONSTANT graphics_constant = state::graphics_constant, (slot: u32, value: u32, offset: u32);
-    COMPUTE_VIEW compute_view = state::compute_view, (slot: u32, address: u64);
-    GRAPHICS_VIEW graphics_view = state::graphics_view, (slot: u32, address: u64);
     SET_PIPELINE set_pipeline = super::set_pipeline, (pipeline: This);
     DRAW draw = state::draw, (vertices: u32, instances: u32, first: u32, first_instance: u32);
     DRAW_INDEXED draw_indexed = state::draw_indexed, (indices: u32, instances: u32, first: u32, base: i32, first_instance: u32);
@@ -590,6 +645,29 @@ const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 const UPSCALE: u64 = after(17);
 const EXTERNAL: u64 = after(18);
+const COMPUTE_VIEW: u64 = after(19);
+const GRAPHICS_VIEW: u64 = after(20);
+
+/// Root views: the engine's size for the view is taken on the title's thread, where its setter ran
+/// (`crate::rootsize::bound`), and written down with the call.
+extern "system" fn compute_view(this: This, slot: u32, address: u64) {
+    let size = crate::rootsize::bound(true, address);
+    front(this).put(COMPUTE_VIEW, &[u64::from(slot), address, size]);
+}
+extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
+    let size = crate::rootsize::bound(false, address);
+    front(this).put(GRAPHICS_VIEW, &[u64::from(slot), address, size]);
+}
+/// Root shader resource views: as above, with the size the engine's setter stored for the view
+/// (`crate::event_rootsize`) taken first.
+extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
+    let size = state::srv_size(true, address);
+    front(this).put(COMPUTE_VIEW, &[u64::from(slot), address, size]);
+}
+extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
+    let size = state::srv_size(false, address);
+    front(this).put(GRAPHICS_VIEW, &[u64::from(slot), address, size]);
+}
 
 /// Writes down work of ours at this place of a title list's stream
 /// ([`super::external`]); gives it back if the list is not written down.
@@ -887,6 +965,8 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
             }
             INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
+            COMPUTE_VIEW => state::compute_view_sized(list, w[0] as u32, w[1], w[2]),
+            GRAPHICS_VIEW => state::graphics_view_sized(list, w[0] as u32, w[1], w[2]),
             VERTEX_BUFFERS => {
                 let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
                 state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
@@ -1000,8 +1080,8 @@ const MINE: [(usize, *const ()); 50] = [
     (40, graphics_constants as *const ()),
     (41, compute_view as *const ()),
     (42, graphics_view as *const ()),
-    (43, compute_view as *const ()),
-    (44, graphics_view as *const ()),
+    (43, compute_srv as *const ()),
+    (44, graphics_srv as *const ()),
     (45, compute_view as *const ()),
     (46, graphics_view as *const ()),
     (47, index_buffer as *const ()),
@@ -1029,6 +1109,26 @@ const MINE: [(usize, *const ()); 50] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Works of ours named in a stream that is never translated are let go
+    /// of, not leaked (a list released in the middle of its recording).
+    #[test]
+    fn a_stream_never_translated_lets_go_of_what_it_names() {
+        let seen = Arc::new(());
+        let kept = seen.clone();
+        let work: super::super::External = Box::new(move |_| {
+            let _ = &kept;
+            true
+        });
+        let mut front = Front::default();
+        front.recording = Some(Arc::new(Recording::new(0)));
+        front.put(VIEWPORTS, &[0]);
+        front.put(EXTERNAL, &[Box::into_raw(Box::new(work)) as u64]);
+        assert_eq!(Arc::strong_count(&seen), 2);
+        front.recording = None;
+        drop(front);
+        assert_eq!(Arc::strong_count(&seen), 1, "the work was dropped");
+    }
 
     /// Every method of the tables that records is written down too: what is
     /// left in both tables alike records nothing.
@@ -1110,5 +1210,23 @@ mod tests {
         let order: Vec<Arc<Recording>> = std::iter::from_fn(|| take_ready(&mut ready)).collect();
         let at = |r: &Arc<Recording>| order.iter().position(|o| Arc::ptr_eq(o, r));
         assert_eq!([at(&waited), at(&first), at(&second)], [Some(0), Some(1), Some(2)]);
+    }
+
+    /// Without `LEONIDA_THIN_THREADS`, half the logical processors translate lists, 4 to 8; the variable wins,
+    /// held to 1 to 32, and one that is not a number counts as not given.
+    #[test]
+    fn list_threads_are_half_the_logical_processors_from_4_to_8_unless_asked() {
+        let by = |logical| thread_count(None, Some(logical));
+        assert_eq!([4, 6, 8, 10, 12, 14, 16, 20, 22, 24, 32].map(by), [4, 4, 4, 5, 6, 7, 8, 8, 8, 8, 8]);
+        assert_eq!([1, 2, 3, 5, 9, 11, 64].map(by), [4, 4, 4, 4, 4, 5, 8]);
+        assert_eq!(thread_count(None, None), 4, "their count not known");
+        assert_eq!(thread_count(Some(" 6 "), Some(32)), 6);
+        assert_eq!(thread_count(Some("10"), Some(12)), 10);
+        assert_eq!(thread_count(Some("0"), Some(32)), 1);
+        assert_eq!(thread_count(Some("99"), Some(32)), 32);
+        assert_eq!(thread_count(Some("many"), Some(12)), 6, "not a number");
+        assert_eq!(thread_count(Some("-1"), Some(32)), 8, "not a count");
+        assert_eq!(thread_count(Some(""), Some(32)), 8, "empty");
+        assert_eq!(thread_count(Some("2"), Some(32)), 2, "fewer than the floor when asked");
     }
 }

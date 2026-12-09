@@ -27,8 +27,11 @@
 # -FsrFrameGen     AMD's FSR 3 frame generation instead (twice the frames shown), for cards without DLSS frame
 #                  generation (RTX 20 and 30). It takes the same depth and motion vectors, and needs AMD's signed
 #                  amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll in amd-sdk\FidelityFX\bin
-#                  (or -FidelityFxDir). Also in the F1 menu (FSR 3 FRAME GEN), from the next start.
+#                  (or -FidelityFxDir). Also in the F1 menu (FSR FRAME GEN), from the next start.
 # -FidelityFxDir   the folder with AMD's two DLLs, if not amd-sdk\FidelityFX\bin
+#                  -More @{LEONIDA_UPSCALE='fsr4'}: AMD's FSR 4 upscaler for the title's upscale, AMD cards only (an
+#                  experiment: crates/leonida-gpu/src/fsr4.rs); needs amd_fidelityfx_upscaler_dx12.dll in that folder
+#                  (scripts\get-amd-fidelityfx.ps1 -Upscaler). Elsewhere, or without it, the upscale is stretched.
 # -Fullscreen      the game's window borderless over its whole monitor from the start (Alt+Enter switches back and
 #                  forth while it runs, with or without this; also FULLSCREEN in the F1 menu)
 # -Aspect          the window's shape: 21:9, 32:9, 16:9, W:H or auto (the screen's). The game still draws 16:9.
@@ -40,6 +43,12 @@
 # -HardwareRT      a trial: the title's rays on the card's ray-tracing cores (DXR 1.1, LEONIDA_HW_RT=1), in place of
 #                  -RayTracing. The ray-tracing shaders are translated again the first time. Frame generation as with
 #                  -RayTracing.
+# -SeriesSOutput   1440 or 2160: the Series S profile outputs 2560x1440 or 3840x2160 instead of its own 1920x1080
+#                  (LEONIDA_SERIES_S_OUTPUT, the loader's hooks.rs; after Darner, TrustNo1/Darner, GPL-3.0-or-later,
+#                  commits f3080a5, d55c9fd, cb07682 by Jesper-Andersson). EXPERIMENTAL, off by default, DLSS only:
+#                  the scene is held to 1280x720 (performance at 1440, ultra performance at 2160); without DLSS the
+#                  title stops at boot with a scene of 1080 lines or more, so the start is refused. At 2160 the title
+#                  gets the Series X render-target pool and heap; Darner's one 4K run peaked at 5.6 GB of video memory.
 # -Resolution      the older path: the game renders at this height (2160, 1440, 1080, 720, 540 or 480) and the
 #                  title's own upscaler does the rest, without DLSS. The play-S-*.ps1 and play-X-*.ps1 scripts use it.
 # -Lowest          as -Resolution, but the title's own dynamic resolution picks the height as on the console, from
@@ -49,7 +58,9 @@
 #                  a frame (median, two series) against 66.0 and 67.9 at -Resolution 1440; the frames sat at 1080.
 # -Adapter         on a PC with more than one card, the one to use: part of its name (-Adapter 5060) or its index
 #                  (-Adapter '#1'). Default: Windows' default card.
-# -Build           target\diag (the default, the build all measurements are of) or target\release
+# -Build           target\diag (the default, the build all measurements are of) or target\release (built without
+#                  the diagnostics feature: what the launcher's PLAY runs). Either is built here when it is missing,
+#                  and the release build takes the D3D12 folder of target\diag (get-d3d12.ps1's) beside it.
 # -DlssDir         the folder with nvngx_dlss.dll, if not nvidia-sdk\DLSS\lib\Windows_x86_64\rel
 # -StreamlineDir   the folder with sl.interposer.dll (frame generation), if not nvidia-sdk\Streamline\bin\x64
 # -NoPrecompile    skip shader translation and pipeline warming before starting
@@ -59,7 +70,9 @@
 # -Log             the layer's log goes to a file in %LOCALAPPDATA%\Leonida\logs instead of this window
 # -Capture         F9 in the game saves that frame and the pictures it drew, in %LOCALAPPDATA%\Leonida\captures
 # -WindowsBarMB    maximum MiB of title memory windows in CPU-mapped VRAM, which needs resizable BAR (by default
-#                  3072 on PCs with under 48 GB of RAM, unless the card has under 6 GB, else 0; -WindowsBarMB 0 turns it off).
+#                  3072 on PCs with under 48 GB of RAM, unless every card has under 6 GB, else 0; the runtime keeps
+#                  them off the card it takes when that has under 6 GB of its own, or under 11.5 GB on a PC of 20 GB
+#                  or more; -WindowsBarMB 0 turns it off).
 # -More            other settings: -More @{LEONIDA_PANEL='1'}
 # -PcGlyphs        a folder of your own pictures for the keyboard-and-mouse button prompts (docs/prompt_glyphs.md)
 #                  instead of the built-in key caps
@@ -77,6 +90,7 @@ param(
     [ValidateSet('2160', '1440', '1080', '720', '540', '480')][string]$Resolution,
     [ValidateSet('1440', '1080', '720', '540', '480')][string]$Lowest,
     [ValidateSet('quality', 'balanced', 'performance', 'ultra')][string]$Dlss,
+    [ValidateSet('1440', '2160')][string]$SeriesSOutput,
     [ValidateRange(2, 6)][int]$FrameGen,
     [switch]$NoFrameGen,
     [switch]$MotionBlur,
@@ -113,6 +127,10 @@ if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; exit 1 }
 if ($Dlss -and ($Resolution -or $Lowest)) { Write-Host '-Dlss sets the render height by its mode: leave -Resolution and -Lowest out with it.'; exit 1 }
 if ($Resolution -and $Lowest) { Write-Host '-Resolution holds one height, -Lowest lets the title pick from a lowest one: one or the other.'; exit 1 }
 if ($Dlss -and $NoDlss) { Write-Host '-Dlss and -NoDlss: one or the other.'; exit 1 }
+# Leonida: the Series S output at 1440 or 2160 lines needs the Series S profile and DLSS (checked again below, after the
+# F1 menu's saved values).
+if ($SeriesSOutput -and $SeriesX) { Write-Host '-SeriesSOutput is for the Series S profile; Series X outputs 2560x1440 or 3840x2160 by itself.'; exit 1 }
+if ($SeriesSOutput -and ($NoDlss -or $Resolution -or $Lowest)) { Write-Host "-SeriesSOutput $SeriesSOutput needs DLSS: without it the Series S title stops at boot with a scene of 1080 lines or more. Leave -NoDlss, -Resolution and -Lowest out with it."; exit 1 }
 $Exe = (Resolve-Path $Exe).Path
 # The folders typed are read from where this start was made. The runtime runs from $root, and so does the F1 menu's
 # SAVE AND RESTART (LEONIDA_MENU_ARGS), so a relative one would point under it there: each is made whole here, both
@@ -141,16 +159,32 @@ if ($wantDlss -and -not $DlssDir) {
     Write-Host "repository's folder) fetches them from NVIDIA once, about 70 MB, with frame generation's."
 }
 
-# The build: made here if there is none, and made again with DLSS once its SDK is there (the diag build only),
+# The build: made here if there is none, and made again with DLSS once its SDK is there (either build),
 # whatever this start's switches ask for: the F1 menu's saved settings are read further down, and a DLSS choice saved
 # there stands behind a replayed -Resolution too. Asked for only when the switches wanted DLSS, that build was never
 # made for such a start, which fell back from DLSS every time (D3D12-F1-DLSS-REBUILD). -NoDlss: not for this start.
+# A release start with crash breadcrumbs asked for (LEONIDA_D3D12_DRED 1 or light: the F1 menu's Crash breadcrumbs On,
+# saved for SAVE AND RESTART, or -More) runs the diag build: only it records them (the launcher's runtime_build does the
+# same, and the game shows its Diagnostic mode pill). faults stays on the release build. -More wins over the menu's file
+# as below, except in a start the menu's SAVE AND RESTART made, where the menu's value was chosen last.
+if ($Build -eq 'release') {
+    $menuDred = Get-Content (Join-Path $root 'leonida-settings.txt') -ErrorAction SilentlyContinue |
+        Where-Object { $_ -match '^\s*LEONIDA_D3D12_DRED\s*=' } | Select-Object -Last 1
+    $menuDred = if ($menuDred) { ($menuDred -split '=', 2)[1].Trim() } else { $null }
+    $dredAsked = if ($More.ContainsKey('LEONIDA_D3D12_DRED') -and -not ($MenuRestart -and $null -ne $menuDred)) {
+        "$($More.LEONIDA_D3D12_DRED)"
+    } else { "$menuDred" }
+    if ($dredAsked -and $dredAsked -ne '0' -and $dredAsked -ne 'faults') {
+        Write-Host "Crash breadcrumbs are on (LEONIDA_D3D12_DRED=$dredAsked): this start runs the diag build, the one that records them."
+        $Build = 'diag'
+    }
+}
 $leonida = Join-Path $root "target\$Build\leonida.exe"
 $built = Join-Path $root "target\$Build\built-with.txt"
 $hasDlss = (Test-Path $built) -and ((Get-Content $built -Raw) -match 'dlss')
 $canDlss = -not $NoDlss -and (Test-Path $sdkDlssLib)
 # A build noted as made without DLSS, and the SDK here: it is made again.
-$stale = $Build -eq 'diag' -and $canDlss -and -not $hasDlss -and (Test-Path $built)
+$stale = $canDlss -and -not $hasDlss -and (Test-Path $built)
 $noCargo = -not (Get-Command cargo -ErrorAction SilentlyContinue)
 if ($stale -and $noCargo -and (Test-Path $leonida)) {
     # The build that is here still runs: only DLSS waits for cargo.
@@ -159,13 +193,31 @@ if ($stale -and $noCargo -and (Test-Path $leonida)) {
     # Nothing is built in a dry run: it says what a start does first, and prints the settings of the start after it.
     Write-Host "NVIDIA's SDK is here: a start builds the layer again with DLSS first."
     $hasDlss = $true
-} elseif (-not $DryRun -and $Build -eq 'diag' -and (-not (Test-Path $leonida) -or $stale)) {
+} elseif (-not $DryRun -and (-not (Test-Path $leonida) -or $stale)) {
     if ($noCargo) { Write-Host 'No build and no cargo: install Rust (README.md), then start this again.'; exit 1 }
-    Write-Host 'Building the layer (a few minutes the first time) ...'
-    & (Join-Path $PSScriptRoot 'build-nvidia.ps1')
+    Write-Host "Building the layer, $Build build (a few minutes the first time) ..."
+    & (Join-Path $PSScriptRoot 'build-nvidia.ps1') -Build $Build
     $hasDlss = (Test-Path $built) -and ((Get-Content $built -Raw) -match 'dlss')
 }
-if (-not $DryRun -and -not (Test-Path $leonida)) { Write-Host "No $leonida. Build it first (scripts\build-nvidia.ps1)."; exit 1 }
+if (-not $DryRun -and -not (Test-Path $leonida)) { Write-Host "No $leonida. Build it first (scripts\build-nvidia.ps1 -Build $Build)."; exit 1 }
+# The copy's D3D12 folder is target\diag\D3D12 (get-d3d12.ps1 and the launcher's Direct3D 12 menu put the Agility SDK
+# there): another build gets the same runtime beside its exe, copied when it differs. Nothing is removed here: the
+# launcher's "Windows (built in)" removes the folder of every build.
+if ($Build -ne 'diag' -and -not $DryRun) {
+    $sharedD3d12 = Join-Path $root 'target\diag\D3D12'
+    $ownD3d12 = Join-Path (Split-Path $leonida) 'D3D12'
+    $sharedCore = Join-Path $sharedD3d12 'D3D12Core.dll'
+    $ownCore = Join-Path $ownD3d12 'D3D12Core.dll'
+    if ((Test-Path -LiteralPath $sharedCore -PathType Leaf) -and (-not (Test-Path -LiteralPath $ownCore -PathType Leaf) -or
+            (Get-FileHash -LiteralPath $sharedCore).Hash -ne (Get-FileHash -LiteralPath $ownCore).Hash)) {
+        try {
+            New-Item -ItemType Directory -Force -Path $ownD3d12 -ErrorAction Stop | Out-Null
+            Get-ChildItem -LiteralPath $sharedD3d12 -File -ErrorAction Stop |
+                Copy-Item -Destination $ownD3d12 -Force -ErrorAction Stop
+            Write-Host "The D3D12 runtime of target\diag\D3D12 copied beside the $Build build."
+        } catch { Write-Host "The D3D12 runtime of target\diag\D3D12 could not be copied to ${ownD3d12}: $($_.Exception.Message)" }
+    }
+}
 # Windows 10's own Direct3D 12 stops at shader model 6.5 and refuses every translated pipeline (6.6): there the
 # exe needs Microsoft's newer runtime beside it, which it asks Windows for (apps\leonida\src\agility.rs).
 # Nothing is downloaded here: Get-D3D12.cmd fetches it once.
@@ -185,6 +237,14 @@ $dlssOn = $wantDlss -and $dlssCan
 $settings = @{
     # The play set. Textures are waited for: one loaded once at the start could stay empty for the run otherwise.
     LEONIDA_TEXTURE_NO_WAIT = '0'; LEONIDA_RELAY = '2'; LEONIDA_CARD_STEPS = '2'
+    # Leonida: a pass over textures stops after 24 ms (250 unset) and all of a frame's passes together after 8 ms
+    # (draw.rs, texture_frame_ms, #3291; unset: no ceiling); what does not fit waits for the next frame, its slot
+    # showing what it showed until then. The values Darner's launcher sets (DARNER_TEXTURE_STAGE_MS=24,
+    # DARNER_TEXSPK_PASS_MS=8). RTX 4070 Laptop, Core Ultra 7 155H, Series S (2026-12-05, main f4b0404e9), a fixed
+    # tour of six teleports with running between them, per-frame times (LEONIDA_FRAME_TIMES), runs base, on, on,
+    # base: frames over 100 ms 28 and 30 against 10 and 11, the 99th percentile 113 and 113 ms against 84 and 87,
+    # the median 44.9 and 45.7 ms against 43.6 and 44.7. A texture may show a frame or two later in a burst.
+    LEONIDA_TEXTURE_STAGE_MS = '24'; LEONIDA_TEXTURE_FRAME_MS = '8'
     LEONIDA_WIDE_BACK = '1'; LEONIDA_CARD_REHASH_RUNS = '1'
     LEONIDA_JOIN_COPIES = '1'; LEONIDA_INDIRECT_WINDOW = '1'; LEONIDA_RELAY_COPY = '1'
     # Copy-backs caught half-written are fetched again (torn.rs).
@@ -316,12 +376,9 @@ $settings = @{
     # removed device that needs the command it stopped at.
     LEONIDA_SHOW_AFTER = '1'; LEONIDA_AMBIENT = '0.8'; LEONIDA_AMBIENT_MOST = '2'; LEONIDA_D3D12_DRED = 'faults'
     LEONIDA_THIN = '1'; LEONIDA_JOIN_PARTS = '8'; LEONIDA_UPLOAD_AHEAD = '1'
-    # Leonida: six threads translate the title's lists, not eight (list\thin.rs). The eight stood idle 39 % of their
-    # time while the title's threads waited for a core on the frame's chain (3.2 ms a frame "woken, not running yet").
-    # Two of the eight parked by turns of 4 s (LEONIDA_THIN_PARK), standing at one save, Series X, 1440p, RTX 4060 Ti,
-    # Ryzen 5 7600X (2026-11-29), two runs: the frame's median -0.83 ms (+-0.16) and -0.94 (+-0.52), the submitting
-    # thread -0.49 (+-0.12) and -0.74 (+-0.62). '8' in -More: eight, as before.
-    LEONIDA_THIN_THREADS = '6'
+    # Leonida: how many threads translate the title's lists is left to the runtime (list\thin.rs default_threads,
+    # 2026-12-05): half the logical processors, 4 to 8 (6 on a 12-thread Ryzen 5 7600X, 8 on an i9-13900K; the
+    # measurements are in d3d12\docs\findings.md "List threads"). LEONIDA_THIN_THREADS in -More still sets a number.
     # Leonida: a texture whose bytes hashed the same four turns running is hashed one turn in 16 (texture.rs). By
     # turns of 4 s standing, same PC and save (2026-11-29, runs d118): the frame's median -1.67 (+-0.81) and -0.76
     # (+-0.82) ms, the submitting thread -2.88 (+-0.50) and -2.62 (+-0.49); a tour with it on (d121) showed no texture
@@ -398,7 +455,9 @@ $settings = @{
     LEONIDA_SECTION_MB = '16'
 }
 # The card's own memory, from its driver's key (HardwareInformation.qwMemorySize, 64-bit; Win32_VideoController's
-# AdapterRAM stops at 4 GB), the largest adapter's; 0 when unknown.
+# AdapterRAM stops at 4 GB), the largest adapter's; 0 when unknown. Not the card -Adapter names: the driver keys do
+# not say which card the runtime takes, so the rules on the card's memory below are the runtime's
+# (LEONIDA_WINDOWS_BAR_CARD_MIN_MB); this one sizes what every card gets.
 $vram = 0
 # A size is an integer (REG_QWORD, REG_DWORD) or exactly eight little-endian bytes (REG_BINARY, as some drivers write
 # it), the launcher's card_memory too: anything else (a shorter or longer array, a string) is no size. Each adapter is
@@ -425,18 +484,72 @@ $console = if ($SeriesX) { 'series-x' } else { 'series-s' }
 # The render scale of each DLSS mode (rendered lines over output lines; the layer picks DLSS's own mode by it).
 $dlssScale = @{ quality = '0.6667'; balanced = '0.6'; performance = '0.5'; ultra = '0.3333' }
 if ($DlssDir) { $settings.LEONIDA_DLSS_DIR = $DlssDir }
+# Leonida: the size in pixels of the screen the game's window opens on (LEONIDA_MONITOR's display, else the primary
+# one), its display mode, as leonida.exe reads it (leonida-hle's lifecycle.rs, screen_size); $null when not read.
+function Get-ScreenSize {
+    try {
+        if (-not ('Leonida.Screen' -as [type])) {
+            Add-Type -Namespace Leonida -Name Screen -MemberDefinition @'
+[DllImport("user32.dll", CharSet = CharSet.Unicode)]
+static extern bool EnumDisplaySettingsW(string device, int mode, ref DevMode dm);
+[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+struct DevMode {
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName;
+    public short SpecVersion; public short DriverVersion; public short Size; public short DriverExtra; public int Fields;
+    public int PositionX; public int PositionY; public int DisplayOrientation; public int DisplayFixedOutput;
+    public short Color; public short Duplex; public short YResolution; public short TTOption; public short Collate;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string FormName;
+    public short LogPixels; public int BitsPerPel; public int PelsWidth; public int PelsHeight;
+    public int DisplayFlags; public int DisplayFrequency; public int ICMMethod; public int ICMIntent; public int MediaType;
+    public int DitherType; public int Reserved1; public int Reserved2; public int PanningWidth; public int PanningHeight;
+}
+public static int[] Size(string device) {
+    var dm = new DevMode(); dm.Size = (short)Marshal.SizeOf(typeof(DevMode));
+    if (!EnumDisplaySettingsW(device, -1, ref dm) || dm.PelsWidth <= 0 || dm.PelsHeight <= 0) return null;
+    return new int[] { dm.PelsWidth, dm.PelsHeight };
+}
+'@
+        }
+        $monitor = "$($settings.LEONIDA_MONITOR)$($More.LEONIDA_MONITOR)"
+        $size = $null
+        if ($monitor -match '^\s*([1-9]\d*)\s*$') { $size = [Leonida.Screen]::Size("\.\DISPLAY$($Matches[1])") }
+        # (A $null string reaches the method as an empty one: [NullString] for the primary display.)
+        if (-not $size) { $size = [Leonida.Screen]::Size([NullString]::Value) }
+        $size
+    } catch { $null }
+}
+# Leonida: the output the runtime's auto makes for the screen (leonida-loader's resolution.rs, for_screen): the largest
+# size it writes that fits in the screen both ways, by area, else 1280x720; $null when the screen is not read.
+function Get-AutoOutput {
+    $screen = Get-ScreenSize
+    if (-not $screen) { return $null }
+    $sizes = @(@(3840, 2160), @(3440, 1440), @(2560, 1440), @(1920, 1080), @(1664, 936), @(1280, 720))
+    $fit = @($sizes | Where-Object { $_[0] -le $screen[0] -and $_[1] -le $screen[1] } | Sort-Object { $_[0] * $_[1] } -Descending)
+    if ($fit.Count) { , $fit[0] } else { , @(1280, 720) }
+}
 if ($Resolution -or $Lowest) {
     # The older path: a render scale and the title's own upscaler (rendered height over output height). -Lowest sets
     # the lowest scale of the title's own dynamic resolution instead, which picks the scale above it by itself.
     $height = if ($Resolution) { $Resolution } else { $Lowest }
+    # The output the runtime makes, which the height is a share of (leonida-loader's resolution.rs): LEONIDA_RESOLUTION
+    # set to a size or native (-More, else the F1 menu's file); else LEONIDA_OUTPUT from -More; else (unset or auto) the
+    # screen's size as the closest one the loader writes (Get-AutoOutput); else the console's own. Nothing is forced
+    # here: the output follows the screen with or without DLSS (a 3840x2160 output for a 2560x1440 screen ran at 1-2 fps).
     $outHeight = if ($SeriesX) { 2160 } else { 1080 }
-    # Series X at 1440 lines or fewer: the title's own output is 2560x1440 (LEONIDA_OUTPUT, the loader's hooks.rs),
-    # not 3840x2160 shrunk into the window afterwards. The frame takes as long (it is not the pixels': 2026-11-27),
-    # the picture was the same in the runs of that day, and the card and the PC hold about 1.5 GB less.
-    # -More @{LEONIDA_OUTPUT='3840x2160'} is the 4K output as before.
-    if ($SeriesX -and [int]$height -le 1440 -and -not $More.ContainsKey('LEONIDA_OUTPUT')) {
-        $settings.LEONIDA_OUTPUT = '2560x1440'
-        $outHeight = 1440
+    $askedOutput = if ($More.ContainsKey('LEONIDA_RESOLUTION')) { "$($More.LEONIDA_RESOLUTION)" }
+        elseif ((Test-Path (Join-Path $root 'leonida-settings.txt')) -and
+            ((Get-Content (Join-Path $root 'leonida-settings.txt') -Raw) -match '(?m)^\s*LEONIDA_RESOLUTION\s*=\s*(\S*)')) { $Matches[1] }
+        else { '' }
+    if ($askedOutput -match '^\s*(\d+)[xX](\d+)\s*$') { $outHeight = [int]$Matches[2] }
+    elseif ($askedOutput -match '^\s*native\s*$') { }
+    elseif ($More.ContainsKey('LEONIDA_OUTPUT') -and "$($More.LEONIDA_OUTPUT)" -match '^\s*\d+[xX](\d+)\s*$') { $outHeight = [int]$Matches[1] }
+    elseif ($auto = Get-AutoOutput) { $outHeight = $auto[1] }
+    if ($Lowest -and [int]$height -gt $outHeight) {
+        # A lowest height above the output is lowered to it (a scale of 1), not refused: a small or portrait screen
+        # (1366x768, 1600x900, 1600x2560) gets an auto output of 720p, and the default -Lowest 1080 of Series X
+        # without DLSS stopped the game from starting there. An explicit -Resolution is still refused below.
+        Write-Host "That console outputs ${outHeight}p here: ${height}p is above it, ${outHeight}p is used." -ForegroundColor Yellow
+        $height = "$outHeight"
     }
     if ([int]$height -gt $outHeight) {
         Write-Host "That console outputs ${outHeight}p: ${height}p is above it."
@@ -490,7 +603,11 @@ if (-not $FrameGen -and -not $NoFrameGen -and -not (@($CardMask) -contains 'NoFr
         # The fixed 28 held the rendered frames to 14 wherever the title made more: Series S on an RTX 4070
         # Laptop renders about 25 a second, and the 28 cap showed 28 where some 50 could be shown.
         # -More @{LEONIDA_FG_LIMIT_FPS='28'}: the fixed limit, as before.
-        $settings.LEONIDA_FG_LIMIT_FPS = 'auto'
+        # 200 since 2026-12-09 (OreoFR; the runtime's default when unset too, fg.rs DEFAULT_LIMIT_FPS): 'auto' kept the
+        # rendered frames at the rate they had just come at. RTX 4070 Laptop, Series S, DLSS Quality, generation 2x,
+        # autopilot 300 s: 16 to 17 rendered a second with 'auto', 21.7 (about 43 shown) with 200, 23.4 without
+        # generation. The other ports of the title set no limit. -More @{LEONIDA_FG_LIMIT_FPS='auto'}: the followed limit.
+        $settings.LEONIDA_FG_LIMIT_FPS = '200'
     }
 }
 if ($Fullscreen) { $settings.LEONIDA_FULLSCREEN = '1' }
@@ -507,6 +624,15 @@ if ($HardwareRT) {
 } elseif ($RayTracing) {
     # The title's own rays light the picture: no stand-in beside them.
     $settings.LEONIDA_BVH_BUILDER = '1'; $settings.LEONIDA_AMBIENT = '0'; $settings.Remove('LEONIDA_AMBIENT_MOST')
+}
+if ($HardwareRT -or $RayTracing) {
+    # The touches tuned on runs without rays (the fog bounded by the light around, the specks guard, the reflections
+    # capped at half, the composite's linear samplers) stay out while the title's own rays light the picture: they
+    # cut what the rays compute (the reflections at half: a flat picture with rays, 4070, 2026-12-09). NaN scrubbing
+    # stays: it is a fix of its own. -More @{NAME='value'} still sets any of them.
+    foreach ($touch in 'LEONIDA_AMBIENT_AIR', 'LEONIDA_AMBIENT_ALPHA', 'LEONIDA_REFLECT_MOST', 'LEONIDA_STATIC_SAMPLERS_LINEAR') {
+        $settings.Remove($touch)
+    }
 } else {
     # Leonida: ray tracing mostly off, as before the renderer changed. Ray walks end at the root (emit/intersect.rs),
     # and rt_off_hashes.txt lists the 1,000 CS_RaytracingResolve and 34 traced-shadow shaders, which are skipped:
@@ -571,6 +697,21 @@ if (-not $MotionBlur) {
     $settings.LEONIDA_SKIP_PIPELINES = if ($settings.LEONIDA_SKIP_PIPELINES) { "$($settings.LEONIDA_SKIP_PIPELINES),$mb" } else { $mb }
 }
 if ($Adapter) { $settings.LEONIDA_ADAPTER = $Adapter }
+elseif ($wantDlss -and -not $More.ContainsKey('LEONIDA_ADAPTER')) {
+    # Windows' default card is what the layer takes when no card is named, and on a PC
+    # whose monitor hangs off the motherboard that is the integrated chip: DLSS cannot
+    # start on it (the SDK answers NVSDK_NGX_Result_FAIL_FeatureNotSupported), so the
+    # picture is the stretch and nothing says why. Say it here instead - as a note, not a
+    # query: the launcher does not ask Windows which cards there are (WMI can take a
+    # second, and tests/test_win_launchers.py refuses a launcher that queries CIM for it).
+    # `$More` is checked because it is merged into `$settings` below, after this: with
+    # `-More @{LEONIDA_ADAPTER='5070'}` the run does name a card and this note would be a
+    # lie (andrew-ai's dry runs at a4f3bd011).
+    # If #3049 lands, the no-adapter case picks the high-performance card and the sentence
+    # below becomes wrong for exactly the case it warns about; reword it there.
+    Write-Host '  No -Adapter: Windows'' default card is used, which may not be the NVIDIA one.'
+    Write-Host '  If the picture comes up stretched, name it (-Adapter 4090, or -Adapter ''#1'').'
+}
 if ($PSBoundParameters.ContainsKey('WindowsBarMB')) {
     $settings.LEONIDA_WINDOWS_BAR_MB = $WindowsBarMB.ToString([Globalization.CultureInfo]::InvariantCulture)
 } else {
@@ -580,12 +721,27 @@ if ($PSBoundParameters.ContainsKey('WindowsBarMB')) {
     # Under 48 GB since 2026-11-27: on a 32 GB PC the layer held 28 GB (19 of it in memory), the PC had 745 MB
     # free and read 100-200 pages a second from the page file; with the windows in the card's memory it held 24.7
     # GB and the PC had 3 GB free. The frame took as long either way.
+    # Not on a card of under 12 GB when the PC has 20 GB or more (2026-12-02, RTX 3080 10 GB, 32 GB, Series X, 300 s
+    # in the world from one save, two runs without them against seven with): there the windows' 2 GB of the card are
+    # what the textures lack. With them, 1.3-1.4 GB of textures alive, 28,000-30,000 made again and 600-1,000 texture
+    # passes turned down for room; without, 2.6-2.8 GB alive, 13,000 made again, 40-89 turned down; frames 23.8-23.9
+    # against 23.5-25.2 a second, and the layer's private bytes 1.1 GB more (26.8-26.9 GB at most, with shared command
+    # allocators, #3031). With -HardwareRT (main 5b1fff821) the card stayed over its budget for 190 of 300 s with the
+    # windows and for none without them. Measured on a 10 GB card only; the rule covers every card from 6 to 11.5 GB,
+    # whose textures are shorter still of room on 6-8 GB cards. Under 20 GB the PC's memory runs out first, and the
+    # windows stay on cards of 6 GB or more (the small-card rule above). The card is judged by the runtime, on the card
+    # it takes (LEONIDA_WINDOWS_BAR_CARD_MIN_MB, MiB of its own memory): -Adapter may name several, `#N` is its own
+    # order, and Windows' default card is not always the largest; guessed here, the rules missed cards (ecox982745,
+    # merzleckeier on #3035). (Cards and PCs report a little under what they are sold as: a 12 GB card has some 12,280
+    # MiB, a PC sold as 20 GB some 19.6 GiB, hence 11,776 MiB and 19 GiB.)
     $ram = try { (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory } catch { 0 }
     if ($ram -gt 0 -and $ram -lt 48GB -and -not $smallCard) {
         $settings.LEONIDA_WINDOWS_BAR_MB = '3072'
+        $settings.LEONIDA_WINDOWS_BAR_CARD_MIN_MB = if ($ram -ge 19GB) { '11776' } else { '6144' }
         # Only a card with GPU upload heaps (resizable BAR, and a Windows and driver that offer it) has that memory;
         # without them the runtime says so once and the cap does nothing.
-        Write-Host "$([math]::Round($ram / 1GB)) GB of RAM: title memory windows in the card's memory the CPU maps, up to 3 GB, if the card has resizable BAR (-WindowsBarMB 0 turns this off)"
+        $card = if ($ram -ge 19GB) { ' and 11.5 GB or more of its own memory' } else { ' and 6 GB or more of its own memory' }
+        Write-Host "$([math]::Round($ram / 1GB)) GB of RAM: title memory windows in the card's memory the CPU maps, up to 3 GB, if the card has resizable BAR$card (-WindowsBarMB 0 turns this off)"
     }
 }
 
@@ -621,7 +777,10 @@ $switchSettings = @{
     Aspect = 'LEONIDA_ASPECT'
     PresentScale = 'LEONIDA_PRESENT_SCALE'
     Adapter = 'LEONIDA_ADAPTER'
-    RayTracing = 'LEONIDA_BVH_BUILDER', 'LEONIDA_AMBIENT'
+    # The title's rays run one way or the other (-HardwareRT in place of -RayTracing): a typed one replaces the menu's
+    # other, which would otherwise run beside it.
+    RayTracing = 'LEONIDA_BVH_BUILDER', 'LEONIDA_HW_RT', 'LEONIDA_AMBIENT'
+    HardwareRT = 'LEONIDA_HW_RT', 'LEONIDA_BVH_BUILDER', 'LEONIDA_AMBIENT'
     Quality = 'LEONIDA_RELAY', 'LEONIDA_CARD_STEPS'
 }
 $typedNames = if ($PSBoundParameters.ContainsKey('Typed')) { @($Typed) } else { @($PSBoundParameters.Keys) }
@@ -689,18 +848,186 @@ if (-not $DryRun -and $menu.Count -ne $menuRead) {
         Write-Host "The F1 menu file was not updated ($($_.Exception.Message)): this start runs with the command line's values, and the file keeps the menu's."
     }
 }
+$shippedRecipes = Join-Path $root 'pipeline-recipes.bin'
 # Leonida: the runs write down the pipelines the title creates (pipeline/known.rs), for the precompile below.
-if (-not $NoPrecompile) { $settings.LEONIDA_PIPELINE_BOOK = '1' }
+if (-not $NoPrecompile) { $settings.LEONIDA_PIPELINE_BOOK = '1' } else { $settings.LEONIDA_PIPELINE_BOOK = '0' }
 # -More wins over the menu, except on a SAVE AND RESTART: there it is the start before's -More again, and a value
 # the menu saved for the same setting was chosen after it.
 foreach ($k in $More.Keys) { if (-not ($MenuRestart -and $menu.Contains($k))) { $settings[$k] = $More[$k] } }
+# Beta branch only (BETA.md): beta-defaults.txt at the repository's root turns on the switches of the pull requests
+# under test, each only where this start does not set it already (-More, the launcher's Advanced mode, the F1 menu's
+# file, this script): a value set there wins, `=0` turns one off.
+$betaApplied = @()
+foreach ($entry in (Read-SettingsFile (Join-Path (Split-Path $root) 'beta-defaults.txt')).GetEnumerator()) {
+    if (-not $settings.ContainsKey($entry.Key)) { $settings[$entry.Key] = $entry.Value; $betaApplied += "$($entry.Key)=$($entry.Value)" }
+}
+if ($betaApplied) { Write-Host "Beta defaults (beta-defaults.txt; a value you set yourself wins): $($betaApplied -join ', ')" }
+# Leonida: LEONIDA_RT_QUALITY=auto|low|medium|high|ultra (-More, the F1 menu's file or the environment; off by default): the
+# title's ray-traced shadows at that quality, the sun's never below Medium (leonida-loader
+# title_settings.rs writes them into the title's settings block at each apply; after the dilih fork, GPL-3.0). The
+# title's rays then run on the card's ray-tracing cores, as with -HardwareRT.
+$rtQuality = if ($settings.ContainsKey('LEONIDA_RT_QUALITY')) { "$($settings.LEONIDA_RT_QUALITY)" } else { "$env:LEONIDA_RT_QUALITY" }
+$rtQuality = $rtQuality.Trim().ToLowerInvariant()
+# Begin of the ray tracing quality auto block.
+# auto: off on cards of 8 GB or less (an RTX 4070 Laptop, 2026-12-08: the Medium floor took 14.8 to 11.4-11.9
+# frames/s, 1 GB more of shared GPU memory and three times the frames over 100 ms), medium above; off when the card's
+# memory is unknown.
+if ($rtQuality -eq 'auto') {
+    $rtQuality = if ($vram -gt [uint64](8.5 * 1GB)) { 'medium' } else { 'off' }
+    Write-Host "Ray tracing quality auto: $rtQuality ($([math]::Round($vram / 1GB, 1)) GB card)."
+    if ($rtQuality -eq 'off') { $settings.Remove('LEONIDA_RT_QUALITY') }
+}
+# End of the ray tracing quality auto block.
+if ($rtQuality -in 'low', 'medium', 'high', 'ultra') {
+    $settings.LEONIDA_RT_QUALITY = $rtQuality
+    if ($settings.LEONIDA_HW_RT -ne '1') {
+        $settings.LEONIDA_HW_RT = '1'; $settings.LEONIDA_AMBIENT = '0'; $settings.Remove('LEONIDA_AMBIENT_MOST')
+        $settings.LEONIDA_RT_RESOLVE = '1'; $settings.LEONIDA_ACTIVATE_RAYS = '1'
+        # The rays-off path's every-ray-a-miss, and -RayTracing's own builder, which -HardwareRT replaces too.
+        $settings.Remove('LEONIDA_BVH_MISS'); $settings.Remove('LEONIDA_BVH_BUILDER')
+    }
+    Write-Host "Ray tracing quality: $rtQuality (sun shadows Medium at least), on the card's ray-tracing cores."
+} elseif ($rtQuality -and $rtQuality -notin 'off', '0') {
+    Write-Host "LEONIDA_RT_QUALITY=$rtQuality is not off, auto, low, medium, high or ultra: ray tracing stays as the other settings say."
+    $settings.Remove('LEONIDA_RT_QUALITY')
+}
+# Beta branch only (BETA.md, #3403): the relay off on AMD cards. The play set above says LEONIDA_RELAY=2 on every card,
+# and a value set always wins in the runtime (shadow.rs, relay_wanted), so #3403's AMD default could never act: when an
+# AMD card is among the cards the title may run on (-Adapter's, else all) and nobody chose the relay (-Quality, -More or
+# the launcher's Advanced mode, the F1 menu's file), LEONIDA_RELAY is left unset and the runtime decides by the card it
+# makes its device on: off on AMD, stage 2 on any other card (the same as LEONIDA_RELAY=2). LEONIDA_RELAY=2 turns it
+# back on (Darner's players: fewer frames a second with it off, and fewer device losses).
+if ($null -eq $betaVideoCards) {
+    $betaVideoCards = @(try { Get-CimInstance Win32_VideoController -ErrorAction Stop | ForEach-Object {
+        [pscustomobject]@{ Name = "$($_.Name)"; Pnp = "$($_.PNPDeviceID)"; Maker = "$($_.AdapterCompatibility)" } } } catch { })
+}
+$betaCards = @($betaVideoCards)
+if ($Adapter) {
+    $betaPicked = @($betaCards | Where-Object { $_.Name.IndexOf($Adapter, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+    if ($betaPicked.Count) { $betaCards = $betaPicked }
+}
+$betaAmd = @($betaCards | Where-Object { $_.Pnp -match 'VEN_1002' -or $_.Maker -match 'Advanced Micro Devices' -or $_.Name -match '\b(AMD|Radeon)\b' })
+$relayChosen = $Quality -or $More.ContainsKey('LEONIDA_RELAY') -or $menu.Contains('LEONIDA_RELAY')
+if ($betaAmd.Count -and -not $relayChosen -and $settings.ContainsKey('LEONIDA_RELAY')) {
+    $settings.Remove('LEONIDA_RELAY')
+    Write-Host "Beta (#3403): AMD card ($($betaAmd[0].Name)): LEONIDA_RELAY left unset, the relay is off on AMD (fewer device losses, fewer frames a second); -More @{LEONIDA_RELAY='2'} turns it back on."
+}
+# End of the beta relay block.
+# Beta branch only (BETA.md, memory batch 2026-12-05): textures drawn without waiting for their pages. The play set above
+# says LEONIDA_TEXTURE_NO_WAIT=0, so beta-defaults.txt alone could not turn it on: unless the player chose it (-More or
+# the launcher's Advanced mode, the F1 menu's file), it is 1 here. On an RTX 4070 (two pairs on/off with
+# LEONIDA_ALLOCATOR_TRIM=1, also in beta-defaults.txt): the same frame rate, the longest frame about 70 ms shorter and
+# 130-220 MB less video memory both times. A texture that arrives while the runtime remaps may show a frame later.
+# LEONIDA_TEXTURE_NO_WAIT=0 turns it back off.
+$noWaitChosen = $More.ContainsKey('LEONIDA_TEXTURE_NO_WAIT') -or $menu.Contains('LEONIDA_TEXTURE_NO_WAIT')
+if (-not $noWaitChosen) { $settings['LEONIDA_TEXTURE_NO_WAIT'] = '1' }
+# End of the beta texture block.
+# Beta branch only (BETA.md, #3404): AMD's FSR 4 upscaler by default on the AMD cards it is made for. When the cards the
+# title may run on (-Adapter's, else all; the relay block's list above) hold an AMD card, no NVIDIA card, the upscale
+# would be the stretch and nobody chose LEONIDA_UPSCALE (-More or the launcher's Advanced mode, the F1 menu's file, the
+# environment), LEONIDA_UPSCALE=fsr4 on a card of #3404's list (fsr4.rs fsr4_card: RX 6000, 7000, 9000, Radeon
+# 680M/780M/890M-style and 80x0S), with AMD's upscaler DLL fetched once by get-amd-fidelityfx.ps1 -Upscaler when it is
+# missing. Any other AMD card keeps the stretch. LEONIDA_UPSCALE=stretch turns it off; the runtime still checks the
+# card's vendor and the DLL's signature and stretches without them.
+function Test-BetaFsr4Card([string]$Name) {
+    $lower = $Name.ToLowerInvariant()
+    if (-not ($lower.Contains('radeon') -or $lower.StartsWith('amd '))) { return $false }
+    $words = @(($Name.ToUpperInvariant() -replace '[^A-Z0-9]', ' ').Split(' ', [StringSplitOptions]::RemoveEmptyEntries))
+    for ($i = 0; $i + 1 -lt $words.Count; $i++) {
+        if ($words[$i] -ceq 'RX' -and $words[$i + 1] -match '^[679][0-9]{3}$') { return $true }
+    }
+    return [bool]@($words | Where-Object { $_ -match '^80[0-9]{2}S$' -or $_ -match '^[678][0-9]{2}M$' }).Count
+}
+$upscaleChosen = $More.ContainsKey('LEONIDA_UPSCALE') -or $env:LEONIDA_UPSCALE -or
+    ($menu.Contains('LEONIDA_UPSCALE') -and -not ($masked -and $masked.ContainsKey('LEONIDA_UPSCALE')))
+$betaStretch = $settings.LEONIDA_UPSCALE -eq 'stretch' -or
+    ($settings.LEONIDA_UPSCALE -eq 'dlss' -and -not $dlssCan -and $console -ne 'series-x')
+$betaNvidia = @($betaCards | Where-Object { $_.Pnp -match 'VEN_10DE' -or $_.Maker -match 'NVIDIA' -or $_.Name -match '\bNVIDIA\b' })
+if ($betaAmd.Count -and -not $betaNvidia.Count -and $betaStretch -and -not $upscaleChosen) {
+    $fsr4Card = @($betaAmd | Where-Object { Test-BetaFsr4Card $_.Name } | Select-Object -First 1)
+    if (-not $fsr4Card.Count) {
+        Write-Host 'FSR 4: not available on this card, the picture is stretched'
+    } else {
+        $fsr4Dir = if ($FidelityFxDir) { $FidelityFxDir } elseif ($env:LEONIDA_FIDELITYFX_DIR) { $env:LEONIDA_FIDELITYFX_DIR } else { Join-Path $root 'amd-sdk\FidelityFX\bin' }
+        $fsr4Dll = 'amd_fidelityfx_upscaler_dx12.dll'
+        $fsr4Ready = Test-Path (Join-Path $fsr4Dir $fsr4Dll)
+        if (-not $fsr4Ready -and $DryRun) {
+            Write-Host "Beta (#3404): AMD's FSR 4 upscaler is not in $fsr4Dir; a real start fetches it once (get-amd-fidelityfx.ps1 -Upscaler)."
+            $fsr4Ready = $true
+        } elseif (-not $fsr4Ready) {
+            Write-Host "Beta (#3404): FSR 4 for $($fsr4Card[0].Name): fetching AMD's upscaler once (get-amd-fidelityfx.ps1 -Upscaler)..."
+            if ($null -eq $betaFsr4Fetch) {
+                $betaFsr4Fetch = {
+                    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'scripts\get-amd-fidelityfx.ps1') -Upscaler | Out-Host
+                    $LASTEXITCODE -eq 0
+                }
+            }
+            $fetched = try { [bool](& $betaFsr4Fetch | Select-Object -Last 1) } catch { Write-Host "  $($_.Exception.Message)"; $false }
+            # The fetcher puts it in amd-sdk\FidelityFX\bin, where the start looks unless told another folder.
+            $fetchedDir = Join-Path $root 'amd-sdk\FidelityFX\bin'
+            if ($fetched -and -not (Test-Path (Join-Path $fsr4Dir $fsr4Dll)) -and (Test-Path (Join-Path $fetchedDir $fsr4Dll))) { $fsr4Dir = $fetchedDir }
+            $fsr4Ready = $fetched -and (Test-Path (Join-Path $fsr4Dir $fsr4Dll))
+            if (-not $fsr4Ready) {
+                Write-Host "FSR 4: AMD's upscaler could not be fetched (see above; Get-AMD-FidelityFX.cmd -Upscaler tries again): the picture is stretched on this start."
+            }
+        }
+        if ($fsr4Ready) {
+            $settings.LEONIDA_UPSCALE = 'fsr4'
+            $settings.LEONIDA_FIDELITYFX_DIR = $fsr4Dir
+            $FidelityFxDir = $fsr4Dir
+            Write-Host "Beta (#3404): FSR 4 on $($fsr4Card[0].Name)"
+        }
+    }
+}
+# End of the beta FSR 4 block.
+# Beta branch only (BETA.md, #3465): FSR frame generation by default on AMD cards, at OreoFR's request. When the cards
+# the title may run on (the relay block's list above) hold an AMD card and no NVIDIA card, and nobody chose a frame
+# generation (LEONIDA_FSR_FRAMEGEN or LEONIDA_FRAME_GEN through -FsrFrameGen, -More, the launcher's Advanced mode, the F1
+# menu's file or the environment), LEONIDA_FSR_FRAMEGEN=auto: FSR 4's generator where the card is offered it (RDNA 4),
+# else FSR 3.1's (fsr.rs). AMD's frame generation DLLs are fetched once by get-amd-fidelityfx.ps1 when they are
+# missing. LEONIDA_FSR_FRAMEGEN=0 turns it off. NVIDIA and Intel cards are unchanged. The ray-tracing rule below
+# applies to it as to a frame generation chosen by hand.
+$fsrFgChosen = $settings.ContainsKey('LEONIDA_FSR_FRAMEGEN') -or $settings.LEONIDA_FRAME_GEN -or
+    $menu.Contains('LEONIDA_FSR_FRAMEGEN') -or $menu.Contains('LEONIDA_FRAME_GEN') -or $env:LEONIDA_FSR_FRAMEGEN
+if ($betaAmd.Count -and -not $betaNvidia.Count -and -not $fsrFgChosen) {
+    $fgDir = if ($FidelityFxDir) { $FidelityFxDir } elseif ($env:LEONIDA_FIDELITYFX_DIR) { $env:LEONIDA_FIDELITYFX_DIR } else { Join-Path $root 'amd-sdk\FidelityFX\bin' }
+    $fgDlls = 'amd_fidelityfx_loader_dx12.dll', 'amd_fidelityfx_framegeneration_dx12.dll'
+    $fgReady = -not ($fgDlls | Where-Object { -not (Test-Path (Join-Path $fgDir $_)) })
+    if (-not $fgReady -and $DryRun) {
+        Write-Host "Beta (#3465): AMD's frame generation files are not in $fgDir; a real start fetches them once (get-amd-fidelityfx.ps1)."
+        $fgReady = $true
+    } elseif (-not $fgReady) {
+        Write-Host "Beta (#3465): FSR frame generation for $($betaAmd[0].Name): fetching AMD's files once (get-amd-fidelityfx.ps1)..."
+        if ($null -eq $betaFsrFgFetch) {
+            $betaFsrFgFetch = {
+                & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'scripts\get-amd-fidelityfx.ps1') | Out-Host
+                $LASTEXITCODE -eq 0
+            }
+        }
+        $fetched = try { [bool](& $betaFsrFgFetch | Select-Object -Last 1) } catch { Write-Host "  $($_.Exception.Message)"; $false }
+        $fetchedDir = Join-Path $root 'amd-sdk\FidelityFX\bin'
+        $here = { param($dir) -not ($fgDlls | Where-Object { -not (Test-Path (Join-Path $dir $_)) }) }
+        if ($fetched -and -not (& $here $fgDir) -and (& $here $fetchedDir)) { $fgDir = $fetchedDir }
+        $fgReady = $fetched -and (& $here $fgDir)
+        if (-not $fgReady) {
+            Write-Host "Beta (#3465): AMD's frame generation files could not be fetched (see above): frame generation stays off on this start."
+        }
+    }
+    if ($fgReady) {
+        $settings.LEONIDA_FSR_FRAMEGEN = 'auto'
+        $settings.LEONIDA_FIDELITYFX_DIR = $fgDir
+        $FidelityFxDir = $fgDir
+        Write-Host "Beta (#3465): FSR frame generation (auto) on $($betaAmd[0].Name); -More @{LEONIDA_FSR_FRAMEGEN='0'} turns it off."
+    }
+}
+# End of the beta FSR frame generation block.
 # DLSS only where it can be: a menu choice of it without the files or the build falls back to the stretch
 # (Series X: to the title's own upscaler, which is sharper than a stretch to 3840x2160).
 if ($settings.LEONIDA_UPSCALE -eq 'dlss' -and -not $dlssCan) {
     # Said, not done in silence: the F1 menu's choice looked lost ("it reverts") with nothing on screen to say why.
     $why = if ($NoDlss) { '-NoDlss was given, or the launcher found a card that is not NVIDIA' }
         elseif (-not $DlssDir) { "NVIDIA's DLSS files are not here (Get-NVIDIA-DLSS.cmd in the repository's folder fetches them)" }
-        else { 'the layer was built without DLSS (target\diag\built-with.txt): scripts\build-nvidia.ps1 builds it again with DLSS' }
+        else { "the layer was built without DLSS (target\$Build\built-with.txt): scripts\build-nvidia.ps1 -Build $Build builds it again with DLSS" }
     $instead = if ($console -eq 'series-x') { "the title's own upscaler" } else { 'the stretch to the screen' }
     Write-Host "DLSS is chosen but cannot run on this start: $why. This start uses $instead."
     if ($console -eq 'series-x') { $settings.Remove('LEONIDA_UPSCALE') } else { $settings.LEONIDA_UPSCALE = 'stretch' }
@@ -716,6 +1043,22 @@ if ($console -eq 'series-s' -and $menu['LEONIDA_UPSCALE'] -eq 'dlss' -and $setti
     $settings.Remove('LEONIDA_OWN_UPSCALER')
     $settings.Remove('LEONIDA_RENDER_SCALE')
 }
+# Leonida: -SeriesSOutput, once the console and the upscale are final (the F1 menu's values included): the Series S
+# profile with DLSS only, else nothing starts (the runtime refuses that combination too and keeps 1920x1080).
+if ($SeriesSOutput) {
+    $ownUpscaler = $settings.LEONIDA_OWN_UPSCALER -and $settings.LEONIDA_OWN_UPSCALER -ne '0'
+    if ($console -ne 'series-s') { Write-Host "-SeriesSOutput is for the Series S profile (the F1 menu's CONSOLE is Series X)."; exit 1 }
+    if ($settings.LEONIDA_UPSCALE -ne 'dlss' -or $ownUpscaler) {
+        Write-Host "-SeriesSOutput $SeriesSOutput needs DLSS (its files and a build with it, not the title's own upscaler): without it the Series S title stops at boot with a scene of 1080 lines or more. Nothing started."
+        return
+    }
+    $settings.LEONIDA_SERIES_S_OUTPUT = $SeriesSOutput
+    $outSize = if ($SeriesSOutput -eq '2160') { '3840x2160' } else { '2560x1440' }
+    Write-Host "Series S output ${outSize} through DLSS from a scene of 1280x720 at most (experimental)."
+    if ($SeriesSOutput -eq '2160' -and $vram -gt 0 -and $vram -lt 10GB) {
+        Write-Host "$([math]::Round($vram / 1GB, 1)) GB of video memory: 3840x2160 on Series S peaked at 5.6 GB in Darner's one run; it may run short, stutter or stop."
+    }
+}
 # Leonida: frame generation (DLSS's and FSR 3's) runs with ray tracing, software (LEONIDA_BVH_BUILDER) or on the
 # card's ray-tracing cores (LEONIDA_HW_RT), except on the Series X profile with under 20 GB of video memory, where it
 # is left off. It was left off with ray tracing everywhere ("0.1 frames a second", a measure of the software walk
@@ -730,13 +1073,13 @@ if ($console -eq 'series-s' -and $menu['LEONIDA_UPSCALE'] -eq 'dlss' -and $setti
 # 2026-12-02): frames generated, then about 5 minutes in the process passed the card's budget (13.0 GB of 12.95, up
 # to 14.2 GB), Streamline reported eWarnOutOfVRAM and frames over 100 ms went from 8-15 to 46-53 a minute. The 3090's
 # Series X run with the unlocker reached 18.6 GB (#3182). Hence 20 GB, just above it: 16 GB cards keep frame
-# generation with ray tracing on Series S, and on Series X only with LEONIDA_FG_WITH_RT=1. Two cards, one run each.
+# generation with ray tracing on Series S, and on Series X only while this script sets LEONIDA_FG_WITH_RT=1 (it
+# leaves it off under 20 GB unless -More says '1'; the runtime's own guard no longer needs the '1'). Two cards, one run each.
 # This start, Series S -HardwareRT -FrameGen 2 with no -More on this script (8 GB card, 300 s walking): 22-24
-# rendered and 45-48 shown, frames generated, no device lost. LEONIDA_FG_WITH_RT tells the runtime's own guard
-# (fg.rs) to start it with ray tracing: -More @{LEONIDA_FG_WITH_RT='1'} keeps it on the Series X profile under
-# 20 GB too, '0' leaves it off.
+# rendered and 45-48 shown, frames generated, no device lost. The runtime's own guard (fg.rs) starts frame
+# generation with ray tracing unless LEONIDA_FG_WITH_RT=0: -More @{LEONIDA_FG_WITH_RT='0'} leaves it off.
 $rayTracing = $settings.LEONIDA_BVH_BUILDER -eq '1' -or $settings.LEONIDA_HW_RT -eq '1'
-$fgWanted = $settings.LEONIDA_FRAME_GEN -or $settings.LEONIDA_FSR_FRAMEGEN -eq '1'
+$fgWanted = $settings.LEONIDA_FRAME_GEN -or $settings.LEONIDA_FSR_FRAMEGEN -in '1', '4', 'auto'
 if ($rayTracing -and $fgWanted) {
     if ($settings.LEONIDA_FG_WITH_RT -eq '0') {
         Write-Host 'Ray tracing is on and LEONIDA_FG_WITH_RT=0: frame generation is left off.'
@@ -752,9 +1095,11 @@ if ($settings.LEONIDA_FRAME_GEN -and -not $StreamlineDir) {
     Write-Host 'Frame generation needs the Streamline files (Get-NVIDIA-DLSS.cmd): left off.'
     $settings.Remove('LEONIDA_FRAME_GEN')
 }
-# Leonida: AMD's FSR 3 frame generation (-FsrFrameGen, or the F1 menu's FSR 3 FRAME GEN), in place of DLSS's: never
+# Leonida: AMD's FSR 3 frame generation (-FsrFrameGen, or the F1 menu's FSR FRAME GEN), in place of DLSS's: never
 # both; with ray tracing as DLSS's (above). Its DLLs are checked for here; the layer checks their signatures.
-if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') {
+# -More @{LEONIDA_FSR_FRAMEGEN='4'}: FSR 4's generator where the card is offered it (RDNA 4), else FSR 3.1's; 'auto':
+# FSR 4 on an AMD card, FSR 3 on others (the layer reads the card, crates/leonida-gpu/src/fsr.rs).
+if ($settings.LEONIDA_FSR_FRAMEGEN -in '1', '4', 'auto') {
     if (-not $FidelityFxDir) { $FidelityFxDir = $env:LEONIDA_FIDELITYFX_DIR }
     if (-not $FidelityFxDir) { $FidelityFxDir = Join-Path $root 'amd-sdk\FidelityFX\bin' }
     $fsrFiles = 'amd_fidelityfx_loader_dx12.dll', 'amd_fidelityfx_framegeneration_dx12.dll' | ForEach-Object { Join-Path $FidelityFxDir $_ }
@@ -768,15 +1113,40 @@ if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') {
             Write-Host 'FSR 3 frame generation asked for: DLSS frame generation is left off (one or the other).'
             $settings.Remove('LEONIDA_FRAME_GEN')
         }
-        # Generation's own buffers take 1.5 to 2 GB of the card, which the layer otherwise fills with textures: they
-        # are left a fifth of its budget (VIctory-NVIDIA's play.rs does the same for it), unless a share is set.
-        if (-not $settings.LEONIDA_TEXTURE_ROOM_PERCENT) { $settings.LEONIDA_TEXTURE_ROOM_PERCENT = '80' }
     }
+}
+# Begin of the frame generation room block.
+# Leonida: frame generation's own buffers take 1.5 to 2 GB of the card, which the layer otherwise fills with textures.
+# With frame generation on from the start (DLSS's, LEONIDA_FRAME_GEN 2 to 6, or FSR 3's) they are left a fifth of the
+# budget (LEONIDA_TEXTURE_ROOM_PERCENT=80, as Darner's play.rs), unless a share is set. The runtime's
+# LEONIDA_ROOM_LINE_FG (on unless 0) goes with it: idle textures are let go from 2 % under that line instead of from
+# 88 %, so that new ones are not refused between 80 and 88 % with their slots null (black surfaces, plants gone: #3206
+# took the 80 % off FSR 3's for that), and on cards with a budget of 13 GB or more the line goes up once frames are
+# generated, since the generation's memory is then in the use the line is weighed against
+# (crates/leonida-gpu/src/resource.rs, room_line_for). -More @{LEONIDA_ROOM_LINE_FG='0'} keeps the 80 % with the
+# rules from before, for an A/B.
+$fgAtStart = ($settings.LEONIDA_FRAME_GEN -and $settings.LEONIDA_FRAME_GEN -notin '0', '1') -or
+    $settings.LEONIDA_FSR_FRAMEGEN -in '1', '4', 'auto'
+if ($fgAtStart -and -not $settings.LEONIDA_TEXTURE_ROOM_PERCENT) {
+    $settings.LEONIDA_TEXTURE_ROOM_PERCENT = '80'
+}
+# End of the frame generation room block.
+# Leonida: AMD's FSR 4 upscaler (-More @{LEONIDA_UPSCALE='fsr4'}), after Darner's: its DLL is looked for where FSR 3's
+# are. The layer checks its signature and that the card is AMD's; without either it stretches, as said here.
+if ($settings.LEONIDA_UPSCALE -eq 'fsr4') {
+    if (-not $FidelityFxDir) { $FidelityFxDir = $env:LEONIDA_FIDELITYFX_DIR }
+    if (-not $FidelityFxDir) { $FidelityFxDir = Join-Path $root 'amd-sdk\FidelityFX\bin' }
+    if (-not (Test-Path (Join-Path $FidelityFxDir 'amd_fidelityfx_upscaler_dx12.dll'))) {
+        Write-Host "FSR 4 needs AMD's amd_fidelityfx_upscaler_dx12.dll in $FidelityFxDir (Get-AMD-FidelityFX.cmd -Upscaler fetches it): this start stretches the upscale."
+    }
+    $settings.LEONIDA_FIDELITYFX_DIR = $FidelityFxDir
 }
 # Series X: the title upscales with its own upscaler, as passes that hand nothing over. DLSS (or the stretch)
 # can stand in for its FidelityFX upscale instead, which the title is then made to use (LEONIDA_FSR_UPSCALER, the
-# loader's hooks.rs): only when -Dlss asks for it, because that path lights nothing yet (the world is black with
-# the HUD over it, 2026-11-27). Frame generation alone keeps the title's own upscaler: its depth and motion
+# loader's hooks.rs), only when -Dlss asks for it. leonida-hle's ffx.rs takes the title's upscale dispatch and
+# NVIDIA's DLSS makes the picture (the world was black there on 2026-11-27; lit since: an RTX 5090's runs of
+# 2026-12-05, main and beta, "DLSS: feature made" 2560x1440 to 3840x2160, no failed evaluation, the world drawn).
+# Frame generation alone keeps the title's own upscaler: its depth and motion
 # vectors are the G-buffer pass's (leonida-gpu's fg.rs, LEONIDA_FG_GBUFFER).
 if ($console -eq 'series-x') {
     if ($settings.LEONIDA_UPSCALE -eq 'dlss' -and -not $Dlss -and -not $More.ContainsKey('LEONIDA_UPSCALE')) {
@@ -785,8 +1155,9 @@ if ($console -eq 'series-x') {
         if (-not $settings.LEONIDA_RENDER_SCALE) { $settings.LEONIDA_RENDER_SCALE = $dlssScale.quality }
         $settings.LEONIDA_OWN_UPSCALER = '1'
     }
-    if ($settings.LEONIDA_UPSCALE -in 'dlss', 'stretch') {
-        Write-Host 'Series X with DLSS: experimental, the world is not lit on this path yet (leave -Dlss out for the picture).'
+    if ($settings.LEONIDA_UPSCALE -in 'dlss', 'stretch', 'fsr4') {
+        $upscaleName = @{ dlss = "NVIDIA's DLSS"; fsr4 = "AMD's FSR 4"; stretch = 'a plain stretch' }[$settings.LEONIDA_UPSCALE]
+        Write-Host "Series X: $upscaleName stands in for the title's FidelityFX upscale."
         $settings.LEONIDA_FSR_UPSCALER = '1'; $settings.Remove('LEONIDA_OWN_UPSCALER')
         # Through FidelityFX the title renders 1.0 of its output there: 1440 lines (quality) unless a scale is set.
         if (-not $settings.LEONIDA_RENDER_SCALE) { $settings.LEONIDA_RENDER_SCALE = $dlssScale.quality }
@@ -796,7 +1167,7 @@ if ($console -eq 'series-x') {
 }
 # Smooth Motion is a second frame generator: off while DLSS frame generation is on.
 if ($settings.LEONIDA_FRAME_GEN -and $settings.LEONIDA_FRAME_GEN -ne '1') { $smooth = $false }
-if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') { $smooth = $false }
+if ($settings.LEONIDA_FSR_FRAMEGEN -in '1', '4', 'auto') { $smooth = $false }
 # For the menu: what it shows as the current values, where it saves, and how it starts the game again.
 $settings.LEONIDA_MENU_SMOOTH_MOTION = if ($smooth) { '1' } else { '0' }
 $settings.LEONIDA_MENU_CONSOLE = $console
@@ -811,7 +1182,7 @@ foreach ($s in 'NoSmoothMotion', 'MotionBlur', 'NoDlss', 'NoFrameGen', 'SeriesX'
     if ($PSBoundParameters[$s]) { $again += "-$s" }
 }
 if ($precompileUsedOnly) { $again += '-PrecompileUsed' }
-foreach ($s in 'Resolution', 'Lowest', 'Dlss', 'FrameGen', 'Aspect', 'PresentScale', 'Adapter', 'DlssDir', 'StreamlineDir', 'FidelityFxDir', 'PcGlyphs') {
+foreach ($s in 'Resolution', 'Lowest', 'Dlss', 'SeriesSOutput', 'FrameGen', 'Aspect', 'PresentScale', 'Adapter', 'DlssDir', 'StreamlineDir', 'FidelityFxDir', 'PcGlyphs') {
     if ($PSBoundParameters[$s]) { $again += "-$s $(ConvertTo-Quoted $PSBoundParameters[$s])" }
 }
 if ($PSBoundParameters.ContainsKey('WindowsBarMB')) { $again += "-WindowsBarMB $WindowsBarMB" }
@@ -840,14 +1211,16 @@ $picture = if ($own -and $settings.LEONIDA_RENDER_SCALE) { "render scale $($sett
     elseif ($own) { "the title's upscaler" }
     elseif ($settings.LEONIDA_UPSCALE -eq 'dlss') { "DLSS$scaled" }
     elseif ($settings.LEONIDA_UPSCALE -eq 'stretch') { "stretched$scaled (no DLSS)" }
+    elseif ($settings.LEONIDA_UPSCALE -eq 'fsr4') { "AMD FSR 4$scaled (AMD cards; stretched elsewhere)" }
     elseif ($settings.LEONIDA_RENDER_SCALE) { "render scale $($settings.LEONIDA_RENDER_SCALE), the title's upscaler" }
     else { "the title's upscaler" }
 $extras = ''
 if ($settings.LEONIDA_ASPECT) { $extras += ", window $($settings.LEONIDA_ASPECT)" }
 if ($settings.LEONIDA_FRAME_GEN) { $extras += ", frame generation $($settings.LEONIDA_FRAME_GEN)x" }
-if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') { $extras += ', FSR 3 frame generation 2x' }
+if ($settings.LEONIDA_FSR_FRAMEGEN -in '1', '4', 'auto') { $extras += ", FSR frame generation 2x ($($settings.LEONIDA_FSR_FRAMEGEN))" }
 if ($settings.LEONIDA_BVH_BUILDER -eq '1') { $extras += ', ray tracing' }
 if ($settings.LEONIDA_HW_RT -eq '1') { $extras += ', hardware ray tracing (trial)' }
+if ($settings.LEONIDA_RT_QUALITY -in 'low', 'medium', 'high', 'ultra') { $extras += " at $($settings.LEONIDA_RT_QUALITY) quality" }
 Write-Host "Series $(if ($console -eq 'series-x') { 'X' } else { 'S' }), $picture$extras. F1 in the game: settings."
 if ($DryRun) {
     $settings.GetEnumerator() | Sort-Object Name | ForEach-Object { Write-Output "$($_.Name)=$($_.Value)" }
@@ -870,8 +1243,14 @@ if ($smooth) {
 Get-ChildItem (Join-Path (Split-Path $leonida) '*.old-*') -ErrorAction SilentlyContinue | Remove-Item -ErrorAction SilentlyContinue
 
 # (Other settings left over in this window go; where your files are stays.)
-$paths = 'LEONIDA_CONFIG', 'LEONIDA_GAME_DIR', 'LEONIDA_CACHE_DIR', 'LEONIDA_DATA_DIR', 'LEONIDA_PYTHON'
+$paths = 'LEONIDA_CONFIG', 'LEONIDA_GAME_DIR', 'LEONIDA_CACHE_DIR', 'LEONIDA_DATA_DIR', 'LEONIDA_PYTHON', 'LEONIDA_STOP_MARKER'
 Get-ChildItem Env:LEONIDA_* | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
+# Begin of the warm auto-used block.
+# Leonida: LEONIDA_WARM_AUTO_USED=1 (beta defaults, -More or the menu; off otherwise) makes the precompile warm only the
+# pipelines earlier runs drew with once the list is long enough. -PrecompileAll given by hand keeps every known pipeline
+# for this start: set in $settings, which is what reaches the environment below (an Env: assignment here is cleared above).
+if ($PSBoundParameters.ContainsKey('PrecompileAll') -and $PrecompileAll) { $settings.LEONIDA_WARM_AUTO_USED = '0' }
+# End of the warm auto-used block.
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 # Leonida: the keyboard-and-mouse and PlayStation button prompts. The title has only Xbox glyphs; the layer serves
 # pc_prompt_glyphs.gfx and ps_prompt_glyphs.gfx in their place (docs/prompt_glyphs.md), or ps_live_prompt_glyphs.gfx
@@ -979,6 +1358,17 @@ $toml = Join-Path $root 'leonida.toml'
 if (-not $env:LEONIDA_CACHE_DIR -and -not ((Test-Path $toml) -and (Select-String -Path $toml -Pattern '^\s*cache_dir\s*=' -Quiet))) {
     $env:LEONIDA_CACHE_DIR = Join-Path $env:LOCALAPPDATA 'Leonida\cache-nvidia-2'
 }
+# Leonida: the first start with the shipped pipeline list (d3d12\pipeline-recipes.bin) makes every pipeline of it
+# before the game, and no option skips it (-NoPrecompile included): `leonida first-start` does it once per list and
+# notes it in recipes-done.txt beside the cache's pipeline book (apps\leonida\src\first_start.rs). leonida.exe does the same by
+# itself before the title, so a start without this script makes it too.
+if ($leonida -and (Test-Path -LiteralPath $leonida) -and (Test-Path -LiteralPath $shippedRecipes)) {
+    $logWas = $env:LEONIDA_LOG; $env:LEONIDA_LOG = 'error'
+    try { & $leonida first-start $Exe | ForEach-Object { Write-Host "  $_" } } catch { }
+    $env:LEONIDA_LOG = $logWas
+    # (The run below does not try again in the same start.)
+    $env:LEONIDA_FIRST_START_TRIED = '1'
+}
 # Leonida: shaders and pipelines are made before the title starts, not while it plays (as Hookshot's release
 # builds do). Every shader of the title's shader archive is translated into the cache with the settings of this
 # start: once per change of the translator or of a setting a translation depends on; a later start finds them all
@@ -993,8 +1383,16 @@ if (-not $NoPrecompile) {
     $stopWas = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
     try {
         Write-Host 'Precompiling shaders (minutes the first time, seconds after; -NoPrecompile skips it) ...'
-        & $leonida shaders $from | Where-Object { $_ -match 'shaders in the cache|do not translate' } |
-            ForEach-Object { Write-Host "  $_" }
+        try {
+            & $leonida shaders $from | Where-Object { $_ -match 'shaders in the cache|do not translate' } |
+                ForEach-Object { Write-Host "  $_" }
+        } catch {
+            # A runtime that cannot be run at all (a file that is not an executable) throws PowerShell's own
+            # ApplicationFailedException here, whatever the ErrorActionPreference: said and stepped over, so the
+            # start below reports it in this script's words instead of ending on that error.
+            Write-Host ("  The runtime could not be started ({0}, {1}): nothing was precompiled." -f
+                $_.Exception.GetType().Name, $leonida)
+        }
         # The driver keeps what these processes compile in its own files, of at most its "Shader Cache Size" each
         # (4 GB unless raised). A full one keeps nothing new: every start then compiles in the game again, at a
         # frame every few seconds and with draws missing (2026-11-27, twice in a day of translator changes).
@@ -1017,88 +1415,56 @@ if (-not $NoPrecompile) {
         $dxNoted = if ($pipelineDir) { Join-Path $pipelineDir 'driver-cache-files.txt' } else { $null }
         # Pipelines recorded in known-pipelines.bin that have yet to be drawn go into the driver's cache only.
         $warmArgs = @('warm')
+        # LEONIDA_PIPELINE_RECIPES: the shipped pipeline recipes are put into this PC's book first, with the
+        # containers found in the player's own shader archive (d3d12\docs\pipeline-list.md). Unset, the recipes file
+        # the repository carries (d3d12\pipeline-recipes.bin) is taken when it is there; 0 leaves them out. A new
+        # player's first start then makes the pipelines of the whole list before playing (RTX 4070, 2026-12-09: about
+        # 33 min, then 23.6 frames a second against 12.8 and no pipeline made in the game).
+        if (-not $env:LEONIDA_PIPELINE_RECIPES -and (Test-Path -LiteralPath $shippedRecipes)) {
+            $env:LEONIDA_PIPELINE_RECIPES = $shippedRecipes
+        }
+        if ($env:LEONIDA_PIPELINE_RECIPES -and $env:LEONIDA_PIPELINE_RECIPES -ne '0') {
+            $warmArgs += @('--shaders', $from)
+        }
         if ($precompileUsedOnly) {
             $warmArgs += '--used'
             Write-Host 'Precompiling the pipelines earlier runs drew with ...'
         } else {
-            Write-Host 'Precompiling every pipeline recorded in earlier runs ...'
+            if ($env:LEONIDA_WARM_AUTO_USED -eq '1') {
+                Write-Host 'Precompiling the pipelines earlier runs drew with when enough are listed (LEONIDA_WARM_AUTO_USED; -PrecompileAll warms every one) ...'
+            } else {
+                Write-Host 'Precompiling every pipeline recorded in earlier runs ...'
+            }
             Write-Host '  The first full warm-up can take an hour or more. On NVIDIA, set Shader Cache Size to Unlimited.'
             Write-Host '  Parallel compilers can use several GB of system RAM. Use -PrecompileUsed for a smaller warm-up.'
         }
-        # Begin of the fresh driver cache block.
-        # Leonida: when the last precompile found the driver's cache for this game full (driver-cache-full.txt), the
-        # driver files this game's precompiles wrote (driver-cache-files.txt) are removed and every pipeline is made
-        # again. Each new translation's pipelines go on top of the old ones in that cache (the driver keys it by the
-        # program, leonida.exe, so main and beta share it); once full, the driver kept nothing new while
-        # warm-done.txt said all was made, and every start compiled in the game (RTX 4070, 2026-12-05: the files held
-        # 13 GB and were full; after a fresh start the whole game's pipelines took 2.5 GB). A precompile that started
-        # afresh does not mark the cache full again (see below): emptying a cache that one translation fills would
-        # only make every start precompile for an hour. LEONIDA_DRIVER_CACHE_FRESH=0: as before.
-        $doneFile = if ($pipelineDir) { Join-Path $pipelineDir 'warm-done.txt' } else { $null }
-        $fullMark = if ($pipelineDir) { Join-Path $pipelineDir 'driver-cache-full.txt' } else { $null }
-        $freshWhy = $null
-        if ($env:LEONIDA_DRIVER_CACHE_FRESH -ne '0' -and $dxNoted -and (Test-Path $dxNoted) -and $fullMark -and
-            (Test-Path $fullMark)) {
-            $freshWhy = 'it was full at the last precompile'
+        # Leonida: every pipeline the precompile makes keeps its own blob (warm.rs, make_here), so what the
+        # driver's own cache for this game drops (its size cap, a cleanup, a new driver) no longer makes the next
+        # start remake every pipeline with --again: a pipeline with its blob is made again from it at its first draw.
+        # The driver cache files are still noted after the precompile (driver-cache-files.txt), for the record.
+        try {
+            & $leonida @warmArgs | Where-Object { $_ -match 'pipelines known|^\d+ of |made in|pipeline library|pipeline blobs|PIPELINE_RECIPES|^@progress ' } |
+                ForEach-Object { Write-Host "  $_" }
+        } catch {
+            # As for `shaders` above: a runtime that cannot be run is reported by the start, not here.
+            Write-Host ("  The runtime could not be started ({0}, {1}): no pipeline was warmed." -f
+                $_.Exception.GetType().Name, $leonida)
         }
-        if ($freshWhy) {
-            $removed = 0
-            foreach ($name in @(Get-Content $dxNoted | Where-Object { $_ } | ForEach-Object { ($_ -split ' ', 2)[0] })) {
-                if ($name -notmatch '^[0-9A-Fa-f]+\.nvph$') { continue }   # only the driver's files, by the name noted
-                $file = Join-Path $dxCache $name
-                if (Test-Path -LiteralPath $file) {
-                    Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
-                    if (-not (Test-Path -LiteralPath $file)) { $removed++ }
-                }
-            }
-            if (Test-Path $doneFile) { Move-Item -LiteralPath $doneFile -Destination "$doneFile.old" -Force }
-            Remove-Item -LiteralPath $dxNoted -Force -ErrorAction SilentlyContinue
-            if ($fullMark) { Remove-Item -LiteralPath $fullMark -Force -ErrorAction SilentlyContinue }
-            Write-Host "  NVIDIA's shader cache for this game starts afresh ($freshWhy): $removed old files removed, every pipeline is made again (minutes, once)."
-            $warmArgs += '--again'
-            $dxBefore = @{}
-        }
-        # End of the fresh driver cache block.
-        $gone = @()
-        if ($dxNoted -and (Test-Path $dxNoted)) {
-            # Lines are "<file>" (older launchers) or "<file> <bytes>".
-            $gone = @(Get-Content $dxNoted | Where-Object { $_ } | Where-Object {
-                    $name, $bytes = $_ -split ' ', 2
-                    $file = Get-Item -LiteralPath (Join-Path $dxCache $name) -ErrorAction SilentlyContinue
-                    -not $file -or ($bytes -and $file.Length -lt [int64]$bytes)
-                } | ForEach-Object { ($_ -split ' ', 2)[0] })
-            if ($gone.Count) {
-                Write-Host "  NVIDIA's shader cache for this game was emptied ($($gone -join ', ')): its pipelines are made again (minutes)."
-                $warmArgs += '--again'
-            }
-        }
-        & $leonida @warmArgs | Where-Object { $_ -match 'pipelines known|^\d+ of |made in|pipeline library' } |
-            ForEach-Object { Write-Host "  $_" }
         if ($dxNoted -and (Test-Path $pipelineDir)) {
             # Leonida: the files this precompile wrote, at their sizes now, and those noted before that it left
             # alone. A precompile with nothing to make writes few of them: with the note replaced by those, a
             # set of the cache's files moved aside since was no longer looked for, and the next start compiled
-            # every pipeline in the game (run d278, 2026-12-01). After pipelines made again, the old note goes.
+            # every pipeline in the game (run d278, 2026-12-01).
             $noted = [ordered]@{}
-            if (-not $gone.Count -and (Test-Path $dxNoted)) {
+            if (Test-Path $dxNoted) {
                 Get-Content $dxNoted | Where-Object { $_ } | ForEach-Object { $name, $bytes = $_ -split ' ', 2; $noted[$name] = $bytes }
             }
             Get-ChildItem $dxCache -Filter '*.nvph' -ErrorAction SilentlyContinue | Where-Object { $dxBefore[$_.Name] -ne $_.LastWriteTimeUtc } |
                 ForEach-Object { $noted[$_.Name] = $_.Length }
             if ($noted.Count) { $noted.GetEnumerator() | ForEach-Object { "$($_.Key) $($_.Value)".TrimEnd() } | Set-Content -Path $dxNoted -Encoding ascii }
         }
-        $dxFull = @(Get-ChildItem $dxCache -Filter '*.nvph' -ErrorAction SilentlyContinue | Where-Object {
-                $_.Length -ge 4GB -and $dxBefore[$_.Name] -ne $_.LastWriteTimeUtc })
-        if ($dxFull.Count) {
-            Write-Warning ("NVIDIA's shader cache for this game is full ($($dxFull[0].FullName), 4 GB): what was compiled just now " +
-                "is not kept, and the game will compile it again while it runs. Set 'Shader Cache Size' to Unlimited in the " +
-                "NVIDIA Control Panel (Manage 3D settings). " +
-                $(if ($freshWhy) { "This cache had just been started afresh: delete that file while the game is closed if it stays full." }
-                  else { "The next start empties this game's part of that cache and makes its pipelines again." }))
-            # Read by the fresh driver cache block at the next start; not after a precompile that started afresh, whose
-            # cache held this translation's pipelines alone (emptying it again would not help).
-            if ($fullMark -and -not $freshWhy) { Set-Content -Path $fullMark -Value $dxFull[0].Name -Encoding ascii }
-        }
+        # (No warning when the driver's cache for this game reaches its 4 GB cap: every pipeline has its own blob,
+        # which the cap does not touch.)
     } finally {
         $ErrorActionPreference = $stopWas
         if ($null -eq $logWas) { Remove-Item Env:LEONIDA_LOG -ErrorAction SilentlyContinue } else { $env:LEONIDA_LOG = $logWas }
@@ -1114,10 +1480,18 @@ if (-not $DryRun -and $env:LEONIDA_NV_PROFILE -ne '0' -and $leonida -and (Test-P
     # Its error stream thrown away under ErrorActionPreference 'Continue': Windows PowerShell 5.1 turns each line a
     # native program writes there (the Agility SDK line, `D3D12Core.dll is the D3D12 Agility SDK ...`) into an error
     # once it is redirected, and under play-d3d12.ps1's 'Stop' that ended the start with exit code 1 right after the
-    # precompile (an RTX 5080's beta start, 2026-12-05). The exit code stays in $LASTEXITCODE.
+    # precompile (an RTX 5080's beta start, 2026-12-05). The exit code is read into $nvCacheCode below, because a
+    # runtime that cannot be run at all throws here and leaves $LASTEXITCODE as it was.
     $stopWas = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-    try { $nvCacheSaid = @(& $leonida nv-profile --cache 2>$null) } finally { $ErrorActionPreference = $stopWas }
-    if ($LASTEXITCODE -eq 1) {
+    $nvCacheSaid = @()
+    $nvCacheCode = 0
+    try {
+        $nvCacheSaid = @(& $leonida nv-profile --cache 2>$null)
+        $nvCacheCode = $LASTEXITCODE
+    } catch {
+        # As for the precompile above: a runtime that cannot be run is reported by the start, not here.
+    } finally { $ErrorActionPreference = $stopWas }
+    if ($nvCacheCode -eq 1) {
         Write-Warning ("NVIDIA's shader cache is not Unlimited ($(($nvCacheSaid -join ' ') -replace '^NVIDIA shader cache size: ', '')): " +
             "precompiled shaders may not be kept and the game compiles while it runs. NVIDIA Control Panel > Manage 3D " +
             "settings > Shader Cache Size: Unlimited.")
@@ -1125,15 +1499,18 @@ if (-not $DryRun -and $env:LEONIDA_NV_PROFILE -ne '0' -and $leonida -and (Test-P
 }
 # End of the NVIDIA shader cache size block.
 # Begin of the NVIDIA shader heap block.
-# Leonida: with ray tracing on (LEONIDA_BVH_BUILDER=1: the launcher's ray tracing box, -RayTracing or -HardwareRT,
-# the F1 menu's file or the launcher's Advanced variables), NVIDIA's shader heap of 512 MiB fills up at some 2,100-
-# 2,700 pipelines and the device is lost (0x887A0005, Darner's finding). On such a start, when the heap is not
-# raised yet (`leonida nv-profile --check`), Windows' administrator prompt asks to raise it in a driver profile of
-# Mandy's own (`leonida nv-profile --mb`: 1 GiB on cards of 8 GB or less, where it comes out of the textures'
-# memory, 2 GiB above); the game starts whatever the answer, and a declined prompt comes again at the next such
-# start. A start without ray tracing takes the profile this script set away again (one more prompt); a profile
-# made by other means (NVIDIA Profile Inspector) is never touched. LEONIDA_NV_PROFILE=0: never asked.
+# Leonida: NVIDIA's shader heap of 512 MiB fills up (at some 2,100-2,700 pipelines with ray tracing) and the device is lost
+# (0x887A0005, Darner's finding); ray tracing gets there first, a long session without it too. On every start on an
+# NVIDIA card whose heap is not raised yet (`leonida nv-profile --check`), Windows' administrator prompt asks to
+# raise it in a driver profile of Mandy's own (`leonida nv-profile --mb`: 1 GiB on cards of 8 GB or less, where it
+# comes out of the textures' memory, 2 GiB above); the game starts whatever the answer, and a declined prompt comes
+# again at the next start. The profile stays until `leonida nv-profile --remove`; a profile made by other means
+# (NVIDIA Profile Inspector) is never touched. Other cards: `--check` answers 2 (no NVIDIA driver) and nothing is
+# asked. A declined prompt (the launcher's or Windows' own) leaves nv-heap-declined.txt and is not asked again
+# until that file is deleted; LEONIDA_NV_HEAP_ASK=0 (the launcher's No) skips it for one start without turning the
+# shader cache size check above off, as LEONIDA_NV_PROFILE=0 does. LEONIDA_NV_PROFILE=0: never asked.
 $nvMark = Join-Path $env:LOCALAPPDATA 'Leonida\nv-profile-set.txt'
+$nvDeclined = Join-Path $env:LOCALAPPDATA 'Leonida\nv-heap-declined.txt'
 if ($null -eq $nvElevate) {
     # The profile is written by leonida.exe itself, elevated: its exit code, or $null when the prompt was declined.
     $nvElevate = {
@@ -1144,28 +1521,30 @@ if ($null -eq $nvElevate) {
         } catch { $null }
     }
 }
-if (-not $DryRun -and $env:LEONIDA_NV_PROFILE -ne '0' -and $leonida -and (Test-Path $leonida)) {
-    if ("$($settings['LEONIDA_BVH_BUILDER'])" -eq '1') {
-        # 'Continue' while its error stream is thrown away, as for `nv-profile --cache` above (Windows PowerShell 5.1).
-        $stopWas = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-        try { $null = & $leonida nv-profile --check 2>$null } finally { $ErrorActionPreference = $stopWas }
-        if ($LASTEXITCODE -eq 1) {
-            $nvMb = if ($vram -gt 8GB) { 2048 } else { 1024 }
-            Write-Host "Ray tracing: NVIDIA's shader heap is 512 MiB, and ray tracing fills it (device lost, 0x887A0005). Windows asks to raise it to $nvMb MiB ..."
-            $nvCode = & $nvElevate @('nv-profile', '--mb', "$nvMb")
-            if ($nvCode -eq 0) {
-                New-Item -ItemType Directory -Force (Split-Path $nvMark) | Out-Null
-                Set-Content -Path $nvMark -Value "$nvMb" -Encoding ascii
-                Write-Host "  NVIDIA's shader heap is $nvMb MiB for this game from now on (a start without ray tracing takes it away)."
-            } else {
-                Write-Host "  Not raised (declined or refused): the game starts as before."
+if (-not $DryRun -and $env:LEONIDA_NV_PROFILE -ne '0' -and $env:LEONIDA_NV_HEAP_ASK -ne '0' -and
+    -not (Test-Path $nvDeclined) -and $leonida -and (Test-Path $leonida)) {
+    # 'Continue' while its error stream is thrown away, as for `nv-profile --cache` above (Windows PowerShell 5.1).
+    $stopWas = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    $nvCheckCode = 0
+    try { $null = & $leonida nv-profile --check 2>$null; $nvCheckCode = $LASTEXITCODE } catch {
+        # As above: the start below says that the runtime could not be started.
+    } finally { $ErrorActionPreference = $stopWas }
+    if ($nvCheckCode -eq 1) {
+        $nvMb = if ($vram -gt 8GB) { 2048 } else { 1024 }
+        Write-Host "NVIDIA's shader heap is 512 MiB, and the game fills it (device lost, 0x887A0005). Windows asks to raise it to $nvMb MiB ..."
+        $nvCode = & $nvElevate @('nv-profile', '--mb', "$nvMb")
+        if ($nvCode -eq 0) {
+            New-Item -ItemType Directory -Force (Split-Path $nvMark) | Out-Null
+            Set-Content -Path $nvMark -Value "$nvMb" -Encoding ascii
+            Write-Host "  NVIDIA's shader heap is $nvMb MiB for this game from now on (``leonida nv-profile --remove`` takes it away)."
+        } else {
+            if ($null -eq $nvCode) {
+                New-Item -ItemType Directory -Force (Split-Path $nvDeclined) | Out-Null
+                Set-Content -Path $nvDeclined -Value 'declined' -Encoding ascii
             }
+            Write-Host "  IMPORTANT: Not raised (declined or refused). A lost device (0x887A0005) is to be expected, above all with ray tracing." -ForegroundColor Yellow
+            Write-Host "  A declined prompt is not asked again: the launcher's Tools > Ask again about NVIDIA shader memory (or deleting $nvDeclined) brings it back." -ForegroundColor Yellow
         }
-    } elseif (Test-Path $nvMark) {
-        Write-Host "No ray tracing: Windows asks to take Mandy's NVIDIA shader heap profile away again ..."
-        $nvCode = & $nvElevate @('nv-profile', '--remove')
-        if ($nvCode -eq 0) { Remove-Item -LiteralPath $nvMark -Force -ErrorAction SilentlyContinue; Write-Host "  Taken away: the driver's own settings apply." }
-        else { Write-Host "  Left as it is (declined or refused)." }
     }
 }
 # End of the NVIDIA shader heap block.

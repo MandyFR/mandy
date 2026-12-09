@@ -52,6 +52,55 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FROZEN = bool(getattr(sys, "frozen", False))
 
 
+# Without a console (Launcher.bat starts pythonw.exe once it found Python; the installed app is a window too), an
+# error before the window is up would vanish: it is written to the logs folder and shown in a message box.
+def error_log_path(environ=None, now: float | None = None) -> str:
+    """<LOCALAPPDATA>/Leonida/logs/launcher-error-<YYYYMMDD-HHMMSS>.log: logs_dir's folder (defined further down,
+    after this is needed)."""
+    environ = os.environ if environ is None else environ
+    if WINDOWS:
+        base = environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    else:
+        base = environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
+    return os.path.join(base, "Leonida", "logs", f"launcher-error-{stamp}.log")
+
+
+def report_startup_error(text: str, path: str | None = None, box=None) -> str:
+    """Writes `text` (a traceback) to the error log, and shows it in a message box when there is no console to read
+    it in (sys.stderr is None). Returns the log's path, "" when it could not be written."""
+    path = path or error_log_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8", newline="\n") as f:
+            f.write(text if text.endswith("\n") else text + "\n")
+    except OSError:
+        path = ""
+    if sys.stderr is not None:
+        print(text, file=sys.stderr)
+        return path
+    message = "The launcher stopped with an error" + (f" (saved in {path})" if path else "") + ":\n\n" + text[-1500:]
+    try:
+        if box is not None:
+            box(message)
+        elif WINDOWS:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, message, "Mandy Launcher", 0x10)   # MB_ICONERROR
+    except (AttributeError, OSError):
+        pass
+    return path
+
+
+def windowless_excepthook(kind, value, tb) -> None:
+    """sys.excepthook without a console: an error that ends the launcher (its imports included) is reported."""
+    import traceback
+    report_startup_error("".join(traceback.format_exception(kind, value, tb)))
+
+
+if sys.stderr is None:
+    sys.excepthook = windowless_excepthook
+
+
 def bundle_dir(frozen: bool = FROZEN, meipass: str | None = None, executable: str | None = None) -> str:
     """Where the launcher's own files are: tools/ from the repository, or the PyInstaller bundle when frozen (its
     _MEIPASS folder, else the exe's folder)."""
@@ -131,13 +180,19 @@ ADAPTER = re.compile(r"^[\w #.()+-]{0,64}$")                         # part of a
 # The window shapes Settings offers (-Aspect); "" is the script's default, 16:9. A shape saved otherwise (W:H, a
 # decimal) is kept and shown as it is.
 ASPECTS = ("", "auto", "21:9", "32:9", "16:10")
+# The Ray tracing choice: play-nvidia.ps1's LEONIDA_RT_QUALITY (off, the default; auto: off on cards of 8 GB or less,
+# medium above; low to ultra: the title's ray-traced shadows at that quality on the card's ray-tracing cores, the sun's
+# never below Medium, the lamps at the chosen level: leonida-loader title_settings.rs).
+RT_QUALITIES = ("off", "auto", "low", "medium", "high", "ultra")
+RT_QUALITY_VARIABLE = "LEONIDA_RT_QUALITY"
+# What play-nvidia.ps1's auto comes to: medium on a card of more than 8.5 GiB, off otherwise (and when unknown).
+RT_AUTO_MEMORY = int(8.5 * 1024 ** 3)
 DEFAULTS: dict = {
     "game_dir": "",
     "data_dir": "",
     "mods_dir": "",
     "dlss": True,            # off = -NoDlss
-    "ray_tracing": False,    # -RayTracing
-    "hardware_rt": False,    # -HardwareRT (a trial, in place of -RayTracing)
+    "rt_quality": "off",     # LEONIDA_RT_QUALITY (-More); an older launcher.json's ray_tracing/hardware_rt: normalise
     "fsr4": True,            # beta, AMD cards fsr4_card names: off = LEONIDA_UPSCALE=stretch (no FSR 4)
     "smooth_motion": False,  # -SmoothMotion
     "precompile": True,      # off = -NoPrecompile
@@ -152,7 +207,7 @@ DEFAULTS: dict = {
     "frame_gen": 0,          # -FrameGen <n>, 0 = the script's own choice (2x on RTX 40 and 50 with NVIDIA's files)
     "no_frame_gen": False,   # -NoFrameGen: none at all (with frame_gen 0)
     "fsr_frame_gen": False,  # -FsrFrameGen: AMD's FSR 3 frame generation instead of DLSS's
-    "fg_limit": "",          # LEONIDA_FG_LIMIT_FPS: "" = auto (the runtime's default), "0" = none, or shown frames a second
+    "fg_limit": "",          # LEONIDA_FG_LIMIT_FPS: "" = the default (200 shown a second since 2026-12-09), "auto" = follows the PC, "0" = none, or shown frames a second
     "aspect": "",            # -Aspect <shape>, empty = 16:9
     "present_scale": "",     # -PresentScale, with -Aspect; empty = the script's default (fit)
     "adapter": "",           # -Adapter <part of the card's name, or #index>
@@ -161,7 +216,7 @@ DEFAULTS: dict = {
     "check_updates": True,   # False: no automatic check while the window is open (auto_check_due); the one at
                              # every start runs whatever it says (older launchers saved False for some players)
     "language": "",          # the window's language, "" = the system's (system_language)
-    "dred": False,           # crash tracing: LEONIDA_D3D12_DRED=1 (names what the card was doing when it stopped)
+    "dred": False,           # crash tracing: LEONIDA_D3D12_DRED=light (names what the card was doing when it stopped)
     "advanced": "",          # LEONIDA_* variables for -More, "NAME=value" separated by ; or new lines
     "kbm_binds": "",         # the Controls page's binds: LEONIDA_KBM_BINDS, "scope:key=action;..." (kbm.rs syntax)
     "mouse_speed": "",       # LEONIDA_MOUSE_SENSITIVITY, "" = the runtime's 1 (the Controls page's slider)
@@ -186,14 +241,14 @@ DEFAULTS: dict = {
 }
 # The remembered answer to "Install the build tools?".
 # The frame limits Settings offers (LEONIDA_FG_LIMIT_FPS); "" leaves the runtime's own, which follows the PC.
-FG_LIMITS = ("", "30", "40", "60", "0")
+FG_LIMITS = ("", "auto", "30", "40", "60", "0")
 # The languages the window is translated into (tools/launcher_i18n/<code>.json); "" follows the system.
 LANGUAGES = ("", "en", "fr", "es", "pt", "de")
 CHANNELS = ("", "main", "beta")   # the status corner's branch menu (channel_repo)
 # The options with a fixed set of values, and the others whose text has to match a pattern.
 CHOICES: dict = {"resolution": RESOLUTIONS, "dlss_mode": DLSS_MODES, "frame_gen": FRAME_GEN,
                  "present_scale": PRESENT_SCALES, "language": LANGUAGES, "fg_limit": FG_LIMITS,
-                 "channel": CHANNELS}
+                 "channel": CHANNELS, "rt_quality": RT_QUALITIES}
 PATTERNS: dict = {"aspect": ASPECT, "adapter": ADAPTER,
                   "mouse_speed": re.compile(r"^(\d{1,2}(\.\d{1,2})?)?$")}
 
@@ -227,6 +282,11 @@ def normalise(data: object) -> dict:
             settings[key] = value.strip() if isinstance(value, str) and PATTERNS[key].match(value.strip()) else default
         else:
             settings[key] = value if isinstance(value, str) else default
+    if "rt_quality" not in data:
+        # A launcher.json from before the Ray tracing choice: its -RayTracing or -HardwareRT checkbox on is Medium
+        # (the sun's and the lamps' floor), both off is Off.
+        settings["rt_quality"] = "medium" if data.get("hardware_rt") is True or data.get("ray_tracing") is True \
+            else "off"
     if settings["series_s"]:
         settings["series_x"] = False
     if not settings["precompile"]:
@@ -686,10 +746,6 @@ def switch_args(settings: dict) -> list[str]:
         args.append("-FsrFrameGen")
     elif settings["frame_gen"]:
         args += ["-FrameGen", str(settings["frame_gen"])]
-    if settings.get("hardware_rt"):
-        args.append("-HardwareRT")
-    elif settings["ray_tracing"]:
-        args.append("-RayTracing")
     if settings["smooth_motion"]:
         args.append("-SmoothMotion")
     if not settings["precompile"]:
@@ -710,7 +766,7 @@ def switch_args(settings: dict) -> list[str]:
         args += ["-Adapter", settings["adapter"]]
     if settings["capture"]:
         args.append("-Capture")
-    if settings["log"]:
+    if settings["log"] or settings.get("dred"):   # Diagnostic mode writes the log too
         args.append("-Log")
     return args
 
@@ -732,6 +788,30 @@ def for_card(settings: dict, card: dict) -> dict:
         settings["resolution"] = ""
     return settings
 
+
+# The precompile's progress line (leonida warm, apps/leonida/src/warm.rs progress_line), shown in place and as the
+# bar under PLAY; the shaders' translation lines (translate.rs) likewise.
+PIPELINE_PROGRESS = re.compile(r"^\s*@progress pipelines (\d+) (\d+) (\d+)\s*$")
+# leonida.exe's translation of the shaders for the bar: `@progress shaders <kB read> <kB in all> <seconds left>`.
+SHADERS_PROGRESS = re.compile(r"^\s*@progress shaders (\d+) (\d+) (\d+)\s*$")
+# cargo's own progress line while it builds the runtime (CARGO_TERM_PROGRESS_WHEN=always: written with a carriage
+# return between two, no new line): "    Building [=====>   ] 120/345: leonida-gpu".
+# The precompile's line when its list is known ("94112 pipelines known, 36709 made before (...), 0 bad; 94112 to
+# make, 14 processes"): the bar turns to the pipelines at once, before the first is made (the slowest go first).
+PIPELINES_START = re.compile(r"pipelines known, \d+ made before .*; (\d+) to make, \d+ processes")
+CARGO_PROGRESS = re.compile(r"Building \[[^\]]*\] (\d+)/(\d+)")
+SHADER_PROGRESS = re.compile(r"^\s*(\d+) shaders in the cache, [\d.]+ s\s*$")
+def duration_text(seconds: int) -> str:
+    """Seconds left as the bar says them: "45 s", "12 min", "1 h 05"."""
+    if seconds < 60:
+        return f"{seconds} s"
+    if seconds < 3600:
+        return f"{seconds // 60} min"
+    return f"{seconds // 3600} h {seconds % 3600 // 60:02d}"
+
+
+# The precompile has ended (warm's summary, or the first start's own line): the bar goes.
+PRECOMPILE_END = re.compile(r"\d+ made in \d+ s|The pipeline list is made|pipelines known, \d+ made before .*; 0 to make")
 
 SERIES_S_OUTPUT_LINES = 1080   # play-nvidia.ps1: $outHeight on the Series S profile
 # The switches whose settings the F1 menu's file also holds and that an AMD or Intel card cannot run (for_card),
@@ -813,11 +893,56 @@ def extra_variables(settings: dict, extra: dict | None = None) -> dict:
         values["LEONIDA_MOUSE_SENSITIVITY"] = settings["mouse_speed"]
     if settings.get("mouse_invert_y"):
         values["LEONIDA_MOUSE_INVERT_Y"] = "1"
+    if settings.get("rt_quality", "off") != "off":   # Ray tracing: play-nvidia.ps1 resolves auto and turns the rays on
+        values[RT_QUALITY_VARIABLE] = settings["rt_quality"]
     values.update(parse_advanced(settings.get("advanced", ""))[0])
     if settings.get("dred"):
-        values["LEONIDA_D3D12_DRED"] = "1"
+        values["LEONIDA_D3D12_DRED"] = "light"
     values.update(extra or {})
     return values
+
+
+DRED_VARIABLE = "LEONIDA_D3D12_DRED"
+
+
+def dred_is_heavy(value: str) -> bool:
+    """Whether a LEONIDA_D3D12_DRED value records the graphics card's breadcrumbs: `light`, or any other value but `0`
+    (the whole tracing with markers and texts: leonida-gpu host.rs dred_on, dred_light). That costs many frames a
+    second, so a normal PLAY keeps play-nvidia.ps1's own `faults` (the faulting address only, next to nothing).
+    `faults`, `0` and unset are not heavy."""
+    return (value or "").strip() not in ("", "0", "faults")
+
+
+def dred_next_play(settings: dict, menu: dict) -> tuple[str, str]:
+    """The LEONIDA_D3D12_DRED a normal PLAY runs with and where it comes from, in play-nvidia.ps1's order: the
+    launcher's -More over the F1 menu's file (`menu`: read_menu_settings) over the script's own `faults`. The source is
+    "setting" (Settings' Diagnostic mode), "advanced" (the advanced options), "menu" or "default"."""
+    own = extra_variables(settings)
+    if DRED_VARIABLE in own:
+        return own[DRED_VARIABLE], ("setting" if settings.get("dred") else "advanced")
+    if DRED_VARIABLE in menu:
+        return menu[DRED_VARIABLE], "menu"
+    return "faults", "default"
+
+
+def runtime_build(settings: dict, menu: dict, diagnostic: bool = False) -> tuple[str, list[str]]:
+    """The build of leonida.exe a PLAY runs and why: (RUNTIME_RELEASE, []) for a normal start, (RUNTIME_DIAG, reasons)
+    when it needs the `diagnostics` feature, which only the diag build has. The reasons: "diagnostic" (Run in
+    diagnostic mode), "dred" (crash tracing beyond `faults`: Settings' Diagnostic mode, the advanced options or the F1
+    menu's Crash breadcrumbs, dred_next_play) and "capture" (-Capture: F9 captures). Each of them shows Diagnostic
+    mode (refresh_dred), so no setting stops working in the release build without the player seeing why.
+    Read nowhere else in the release build, and left on it (shown, not switched): -Log writes INFO lines only, the
+    F1 menu's saved Stats panel (LEONIDA_PANEL) is not shown at start (F1 still turns it on), F4's screenshots and
+    recording say they are not in this build. DRED=faults (the scripts' default) is read by the release build too: a
+    device lost still leaves its fault address in the log, without the breadcrumbs only the diag build records."""
+    reasons = []
+    if diagnostic:
+        reasons.append("diagnostic")
+    if dred_is_heavy(dred_next_play(settings, menu)[0]):
+        reasons.append("dred")
+    if settings.get("capture"):
+        reasons.append("capture")
+    return (RUNTIME_DIAG if reasons else RUNTIME_RELEASE), reasons
 
 
 # ---------------------------------------------------------------- the Controls page (LEONIDA_KBM_BINDS)
@@ -1326,6 +1451,7 @@ MENU_LABELS = {
     "LEONIDA_FPS_CAP": "Frame rate cap",
     "LEONIDA_BVH_BUILDER": "Ray tracing (real lighting)",
     "LEONIDA_HW_RT": "Hardware ray tracing (trial)",
+    "LEONIDA_RT_QUALITY": "Ray tracing",
     "LEONIDA_DLSS_PRESET": "DLSS model",
     "LEONIDA_DLSS_SHARPNESS": "DLSS sharpness",
     "LEONIDA_MENU_SMOOTH_MOTION": "Smooth Motion",
@@ -1340,7 +1466,7 @@ MENU_ON_OFF = {"LEONIDA_FSR_FRAMEGEN", "LEONIDA_FULLSCREEN", "LEONIDA_FPS_LINE",
 MENU_NAMED_VALUES = {"dlss": "DLSS", "series-s": "Series S", "series-x": "Series X"}
 # The Settings controls whose choice a variable of the menu file also makes (play-nvidia.ps1's $switchSettings).
 MENU_FOR_OPTION = {"fg_mode": ("LEONIDA_FRAME_GEN", "LEONIDA_FSR_FRAMEGEN"), "dlss": ("LEONIDA_UPSCALE",),
-                   "rt": ("LEONIDA_BVH_BUILDER", "LEONIDA_HW_RT"), "profile": ("LEONIDA_MENU_CONSOLE",),
+                   "rt": ("LEONIDA_RT_QUALITY", "LEONIDA_HW_RT", "LEONIDA_BVH_BUILDER"), "profile": ("LEONIDA_MENU_CONSOLE",),
                    "smooth_motion": ("LEONIDA_MENU_SMOOTH_MOTION",), "aspect": ("LEONIDA_ASPECT",),
                    "present_scale": ("LEONIDA_PRESENT_SCALE",)}
 
@@ -1392,9 +1518,20 @@ def menu_value(name: str, value: str) -> str:
     return MENU_NAMED_VALUES.get(value, value)
 
 
-def menu_lines(values: dict) -> list[str]:
-    """Each saved setting as "label: value"."""
-    return [t("{name}: {value}", name=menu_label(k), value=menu_value(k, v)) for k, v in values.items()]
+# What a saved F1 setting does not do on the release build PLAY runs (runtime_build), said beside its value: the
+# runtime reads it with the diagnostics feature only (host/hud.rs PANEL_AVAILABLE for LEONIDA_PANEL at start).
+MENU_RELEASE_NOTES = {("LEONIDA_PANEL", "1"): "not at start in the normal build: F1 turns it on in the game"}
+
+
+def menu_lines(values: dict, build: str | None = None) -> list[str]:
+    """Each saved setting as "label: value"; with `build` RUNTIME_RELEASE, what the release build leaves out of it
+    (MENU_RELEASE_NOTES) after the value."""
+    lines = []
+    for k, v in values.items():
+        line = t("{name}: {value}", name=menu_label(k), value=menu_value(k, v))
+        note = MENU_RELEASE_NOTES.get((k, v)) if build == RUNTIME_RELEASE else None
+        lines.append(line + " (" + t(note) + ")" if note else line)
+    return lines
 
 
 def menu_note(option: str, values: dict, settings: dict | None = None) -> str:
@@ -1455,7 +1592,7 @@ MENU_SYNC_KEYS = {
     "dlss": ("dlss",),
     "smooth_motion": ("smooth_motion",),
     "fg_mode": ("no_frame_gen", "fsr_frame_gen", "frame_gen"),
-    "rt": ("hardware_rt", "ray_tracing"),
+    "rt": ("rt_quality",),
     "aspect": ("aspect",),
     "present_scale": ("present_scale",),
 }
@@ -1465,7 +1602,7 @@ MENU_SYNC_SWITCHES = {
     "dlss": ("NoDlss", "Dlss"),
     "smooth_motion": ("SmoothMotion",),
     "fg_mode": ("FrameGen", "NoFrameGen", "FsrFrameGen"),
-    "rt": ("HardwareRT", "RayTracing"),
+    "rt": (),   # LEONIDA_RT_QUALITY goes through -More, no switch: without a time kept, the menu's
     "aspect": ("Aspect",),
     "present_scale": ("PresentScale",),
 }
@@ -1527,13 +1664,18 @@ def menu_to_launcher(option: str, menu: dict, settings: dict) -> dict | None:
             return {"fsr_frame_gen": False}
         return None
     if option == "rt":
-        hw, bvh = get("LEONIDA_HW_RT"), get("LEONIDA_BVH_BUILDER")
+        quality, hw, bvh = get(RT_QUALITY_VARIABLE), get("LEONIDA_HW_RT"), get("LEONIDA_BVH_BUILDER")
+        quality = quality.lower() if quality is not None else None
+        if quality in RT_QUALITIES and quality != "off":
+            return {"rt_quality": quality}
+        if quality not in (None, "", "off", "0"):
+            return None   # a value play-nvidia.ps1 does not take
         if hw == "1":
-            return {"hardware_rt": True, "ray_tracing": False}
+            return {"rt_quality": "medium"}   # the menu's Ray tracing On: Settings' Medium, as an older launcher.json
         if bvh == "1":
             return None   # software ray tracing: no longer a choice of Settings
-        if hw in ("", "0") or (hw is None and bvh in ("", "0")):
-            return {"hardware_rt": False, "ray_tracing": False}
+        if quality is not None or hw in ("", "0") or (hw is None and bvh in ("", "0")):
+            return {"rt_quality": "off"}
         return None
     if option == "aspect":
         value = get("LEONIDA_ASPECT")
@@ -1570,7 +1712,11 @@ def launcher_to_menu(option: str, settings: dict, card: dict | None = None) -> d
             n = settings.get("frame_gen") or 0
             out = {"LEONIDA_FRAME_GEN": str(n) if n else None, "LEONIDA_FSR_FRAMEGEN": ""}
     elif option == "rt":
-        out = {"LEONIDA_HW_RT": "1" if settings.get("hardware_rt") else "", "LEONIDA_BVH_BUILDER": ""}
+        # The quality's line (out for Off); the menu's Ray tracing row off, since play-nvidia.ps1 turns the rays on
+        # itself for low to ultra (and auto above 8 GB), and nothing of the older software path.
+        quality = settings.get("rt_quality", "off")
+        out = {RT_QUALITY_VARIABLE: None if quality == "off" else quality, "LEONIDA_HW_RT": "",
+               "LEONIDA_BVH_BUILDER": ""}
     elif option == "aspect":
         out = {"LEONIDA_ASPECT": settings.get("aspect", "")}
     elif option == "present_scale":
@@ -1774,9 +1920,11 @@ def ps_quote(text: str) -> str:
 
 
 def play_command(settings: dict, repo: str = REPO, windows: bool = WINDOWS, chosen: list[str] | None = None,
-                 extra: dict | None = None, mask: list[str] | None = None, channel: str | None = None) -> list[str]:
+                 extra: dict | None = None, mask: list[str] | None = None, channel: str | None = None,
+                 build: str | None = None) -> list[str]:
     """The command PLAY runs. Raises ValueError when the game folder is not set. With `chosen`, only those switches
-    count as typed for the F1 menu (-Chosen; `none` for none); `mask` (card_mask) is -CardMask. With variables to pass
+    count as typed for the F1 menu (-Chosen; `none` for none); `mask` (card_mask) is -CardMask; `build`
+    (runtime_build: RUNTIME_RELEASE or RUNTIME_DIAG) is -Build, the script's own diag without it. With variables to pass
     (extra_variables), the script is started with -Command, since -More takes a hashtable that -File cannot hand
     over. On Linux the variables go into play-linux.sh's environment (`env NAME=value ...`), which the runtime
     inherits: the Controls page's binds and the advanced options, as on Windows (review of #3272)."""
@@ -1795,6 +1943,8 @@ def play_command(settings: dict, repo: str = REPO, windows: bool = WINDOWS, chos
             args += ["-Chosen", ",".join(chosen) or "none"]
         if mask:
             args += ["-CardMask", ",".join(mask)]
+        if build:
+            args += ["-Build", build]
         args += switch_args(settings)
         more = {**beta_saves_variable(settings, "beta" if beta else "main"), **extra_variables(settings, extra)}
         if not more:
@@ -1823,9 +1973,9 @@ def tool_command(name: str, repo: str = REPO, windows: bool = WINDOWS) -> list[s
     if name == "get_fidelityfx":   # the script itself: Get-AMD-FidelityFX.cmd only adds a pause for a double-click
         return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
                 os.path.join(runtime, "scripts", "get-amd-fidelityfx.ps1")]
-    if name == "build":
+    if name == "build":   # the release build PLAY runs; Diagnostic mode's diag one is built at its first start
         return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-                os.path.join(runtime, "scripts", "build-nvidia.ps1")]
+                os.path.join(runtime, "scripts", "build-nvidia.ps1"), "-Build", RUNTIME_RELEASE]
     raise ValueError(f"unknown tool {name}")
 
 
@@ -2292,12 +2442,13 @@ MOVED_LINE = "Update source moved to clearfieldswimming.com"
 
 
 def plain_repo(url: str) -> str:
-    """`url` without spaces, a trailing slash or .git, lower-cased host: two spellings of one repository compare equal."""
+    """`url` without spaces, a trailing slash or .git, lower-cased scheme and host: two spellings of one repository
+    compare equal."""
     url = (url or "").strip().rstrip("/")
     if url.endswith(".git"):
         url = url[:-4]
-    m = re.match(r"^([a-z]+://)([^/]+)(.*)$", url)
-    return (m.group(1) + m.group(2).lower() + m.group(3)) if m else url
+    m = re.match(r"^([a-zA-Z][a-zA-Z0-9+.-]*://)([^/]+)(.*)$", url)
+    return (m.group(1).lower() + m.group(2).lower() + m.group(3)) if m else url
 
 
 def is_default_repo(url: str) -> bool:
@@ -2804,7 +2955,7 @@ def install_git(windows: bool = WINDOWS, run=None, find=find_git, winget=find_wi
               "then update again.", flush=True)
         return None
     print("Installing Git with winget (Windows may ask for permission) ...", flush=True)
-    code = (run or subprocess.call)([program, *GIT_WINGET])
+    code = run([program, *GIT_WINGET]) if run else subprocess.call([program, *GIT_WINGET], **quiet_child())
     found = find()
     if found is None:
         print(f"Git could not be installed (winget ended with code {code}): install it from "
@@ -2943,8 +3094,11 @@ def zip_to_clone(repo: str, git=_git, backup: str | None = None, url: str = REPO
 
 
 def rebuild_if_changed(changed: bool, repo: str, build=None, windows: bool = WINDOWS, cargo=None) -> int:
-    """The end of an update: rebuild the runtime when d3d12/ changed (Windows; on Linux only say so). Without cargo
-    nothing is built: the next PLAY offers the build tools (with_build_tools) and the start script builds it."""
+    """The end of an update: rebuild the runtime when d3d12/ changed (Windows; on Linux only say so). Only its release
+    build, the one PLAY runs (tool_command "build"): Diagnostic mode's diag build is made again at its next start
+    (play-d3d12.ps1: a diag build older than the release one), and a release build still missing is made at the next
+    PLAY (play-d3d12.ps1, which runs a diag build already here when it cannot). Without cargo nothing is built: the
+    next PLAY offers the build tools (with_build_tools) and the start script builds it."""
     if not changed:
         print("Updated. The runtime did not change: no rebuild needed.", flush=True)
         return 0
@@ -2955,9 +3109,9 @@ def rebuild_if_changed(changed: bool, repo: str, build=None, windows: bool = WIN
         print("Updated. d3d12/ changed, and there is no cargo here to rebuild the runtime: PLAY offers the build "
               "tools (Rust and the C++ Build Tools), then builds it.", flush=True)
         return 0
-    print("Updated. d3d12/ changed: rebuilding the runtime (a few minutes) ...", flush=True)
+    print("Updated. d3d12/ changed: rebuilding the runtime's release build (a few minutes) ...", flush=True)
     if build is None:
-        build = lambda: subprocess.call(tool_command("build", repo))
+        build = lambda: subprocess.call(tool_command("build", repo), **quiet_child())
     return build()
 
 
@@ -2996,12 +3150,38 @@ def build_tools_present(cargo=cargo_path, msvc=msvc_present) -> bool:
 NV_PROFILE_SET, NV_PROFILE_NOT_SET, NV_PROFILE_NO_NVIDIA = 0, 1, 2
 
 
+def nv_heap_mark() -> str:
+    """The file a declined shader heap prompt leaves (the launcher's, or Windows' own in play-nvidia.ps1): while it
+    is there neither asks again; deleting it asks again at the next start."""
+    return os.path.join(os.environ.get("LOCALAPPDATA", ""), "Leonida", "nv-heap-declined.txt")
+
+
+def nv_heap_decline() -> None:
+    """Remembers a No to the shader heap prompt (see nv_heap_mark); a folder that cannot be written asks again."""
+    try:
+        os.makedirs(os.path.dirname(nv_heap_mark()), exist_ok=True)
+        with open(nv_heap_mark(), "w", encoding="utf-8", newline="\n") as f:
+            f.write("declined\n")
+    except OSError:
+        pass
+
+
+def nv_heap_ask_again() -> bool:
+    """The tools page's "Ask again about NVIDIA shader memory": takes the remembered No away (nv_heap_mark), so the
+    next PLAY asks again. True when there was a No to take away."""
+    try:
+        os.remove(nv_heap_mark())
+        return True
+    except OSError:
+        return False
+
+
 def nv_profile_answer(repo: str, flag: str, run=subprocess.run) -> int | None:
     """What `leonida nv-profile <flag>` (`--cache` or `--check`) answers with its exit code: NV_PROFILE_SET (0),
     NV_PROFILE_NOT_SET (1) or NV_PROFILE_NO_NVIDIA (2); None without a runtime built here, on a runtime too old to
     know the command, or when it could not be asked. Reads the driver's settings only (no rights needed)."""
-    exe = os.path.join(repo, "d3d12", "target", "diag", "leonida.exe")
-    if not WINDOWS or not os.path.isfile(exe):
+    exe = built_runtime(repo)   # either build answers: the driver's settings are the same for both
+    if not WINDOWS or exe is None:
         return None
     try:
         done = run([exe, "nv-profile", flag], capture_output=True, text=True, timeout=10,
@@ -3035,9 +3215,26 @@ def fsr4_card(name: str) -> bool:
     return any(re.fullmatch(r"80[0-9]{2}S", w) or re.fullmatch(r"[678][0-9]{2}M", w) for w in words)
 
 
+# The two builds of leonida.exe (d3d12/Cargo.toml's profiles, build-nvidia.ps1 -Build): PLAY runs the release one,
+# built without the `diagnostics` feature; Diagnostic mode runs the diag one, with it (runtime_build).
+RUNTIME_RELEASE, RUNTIME_DIAG = "release", "diag"
+RUNTIME_BUILDS = (RUNTIME_RELEASE, RUNTIME_DIAG)
+
+
+def runtime_exe(repo: str, build: str) -> str:
+    """leonida.exe of `build` (RUNTIME_RELEASE or RUNTIME_DIAG): d3d12/target/<build>/leonida.exe."""
+    return os.path.join(repo, "d3d12", "target", build, "leonida.exe")
+
+
+def built_runtime(repo: str = REPO) -> str | None:
+    """The first leonida.exe built here, release before diag; None without either."""
+    return next((exe for exe in (runtime_exe(repo, b) for b in RUNTIME_BUILDS) if os.path.isfile(exe)), None)
+
+
 def runtime_built(repo: str = REPO) -> bool:
-    """Whether a runtime is built here (target/diag/leonida.exe, where play-d3d12.ps1 and play-nvidia.ps1 take it)."""
-    return os.path.isfile(os.path.join(repo, "d3d12", "target", "diag", "leonida.exe"))
+    """Whether a runtime is built here, either build (play-d3d12.ps1 builds the one a start wants when it is missing,
+    and runs a diag one already here when the release one cannot be made)."""
+    return built_runtime(repo) is not None
 
 
 # Git, Rust and the C++ Build Tools are required: what the banner, PLAY and Update Mandy say while one is missing.
@@ -3130,7 +3327,8 @@ def shortcut_icon(repo: str = REPO, folder: str | None = None) -> str:
 
 
 def make_desktop_shortcut(repo: str = REPO, desktop: str | None = None, create=None, icon=None) -> str:
-    """The "Mandy" desktop shortcut from source: Launcher.bat (its console minimized), started in the repository,
+    """The "Mandy" desktop shortcut from source: Launcher.bat (its console minimized, closed once pythonw runs the
+    window), started in the repository,
     Mandy's icon, the AppUserModelID the window and Mandy Setup's shortcuts have. Returns its path; an existing
     Mandy.lnk is left as it is (FileExistsError). OSError when it could not be written."""
     lnk = desktop_shortcut(desktop)
@@ -3457,8 +3655,10 @@ def captures_dir() -> str:
 
 
 def screenshot_dirs(repo: str = REPO) -> list[str]:
-    """Where the runtime saves pictures: the F4 menu's screenshots (next to the exe) and F9 captures."""
-    return [os.path.join(repo, "d3d12", "target", "diag", "screenshots"), captures_dir()]
+    """Where the runtime saves pictures: the F4 menu's screenshots (next to the exe: the diag build's, the only one
+    that takes them, then the release one's) and F9 captures."""
+    return [os.path.join(repo, "d3d12", "target", b, "screenshots") for b in (RUNTIME_DIAG, RUNTIME_RELEASE)] + [
+        captures_dir()]
 
 
 # ---------------------------------------------------------------- languages
@@ -3766,7 +3966,7 @@ def launch_snapshot(settings: dict, card: dict | None = None) -> str:
 
 # The settings play-nvidia.ps1 decides frame generation with ray tracing from (after the menu merge and -More).
 LAUNCH_KEYS = ("LEONIDA_HW_RT", "LEONIDA_BVH_BUILDER", "LEONIDA_FG_WITH_RT", "LEONIDA_FRAME_GEN",
-               "LEONIDA_FSR_FRAMEGEN")
+               "LEONIDA_FSR_FRAMEGEN", RT_QUALITY_VARIABLE)
 # play-nvidia.ps1's $switchSettings for those keys and the console: a switch named in -Chosen (changed since the last
 # PLAY) takes them from the F1 menu's file. A switch not listed takes none: -HardwareRT is not in the script's table,
 # so the menu file's LEONIDA_HW_RT wins over the Ray tracing control even when it was changed since the last PLAY.
@@ -3800,10 +4000,8 @@ def launch_values(settings: dict, menu: dict, windows: bool = WINDOWS) -> dict:
             values.pop(name, None)
         sources[name] = source
 
-    if "HardwareRT" in passed:   # the script's -HardwareRT, else -RayTracing
-        put("LEONIDA_HW_RT", "1", "launcher")
-    elif "RayTracing" in passed:
-        put("LEONIDA_BVH_BUILDER", "1", "launcher")
+    if settings.get("rt_quality", "off") != "off":   # Ray tracing's choice, passed in -More (extra_variables)
+        put(RT_QUALITY_VARIABLE, settings["rt_quality"], "launcher")
     if passed.get("FrameGen") not in (None, True):
         put("LEONIDA_FRAME_GEN", str(passed["FrameGen"]), "launcher")
     if "FsrFrameGen" in passed:
@@ -3816,9 +4014,11 @@ def launch_values(settings: dict, menu: dict, windows: bool = WINDOWS) -> dict:
     for name, value in menu.items():
         if name in LAUNCH_KEYS and name not in chosen and name not in more:
             put(name, str(value).strip(), "menu")
+    typed = parse_advanced(settings.get("advanced", ""))[0]
     for name, value in more.items():
         if name in LAUNCH_KEYS:
-            put(name, str(value), "advanced")
+            # Ray tracing's own -More entry stays the launcher's; the same name typed in the advanced options wins.
+            put(name, str(value), "launcher" if name == RT_QUALITY_VARIABLE and name not in typed else "advanced")
     # A -More name counts as chosen now in the script too: the menu's value of it is dropped (the console's as well).
     kept = {k: v for k, v in menu.items() if k not in more}
     return {"console": effective_console(settings, kept, windows), **values, "from": sources}
@@ -3873,10 +4073,17 @@ def saved_fg_mode(settings: dict) -> str:
     return "off" if settings.get("no_frame_gen") else ("fsr" if settings.get("fsr_frame_gen") else "dlss")
 
 
+def rt_quality_runs(quality: str | None, vram: int) -> bool:
+    """Whether play-nvidia.ps1 turns the rays on for LEONIDA_RT_QUALITY=`quality` on a card of `vram` bytes: low to
+    ultra always, auto above RT_AUTO_MEMORY (0, unknown: off, as the script)."""
+    quality = (quality or "").strip().lower()
+    return quality in ("low", "medium", "high", "ultra") or (quality == "auto" and vram > RT_AUTO_MEMORY)
+
+
 def settings_rules(values: dict, card: dict, launch: dict) -> tuple[dict, dict]:
     """Settings' greying and notes from the controls' values, the card (card_facts) and what the next PLAY's script
     will hold (launch_values: the console, ray tracing, frame generation and LEONIDA_FG_WITH_RT after the F1 menu's
-    file and Advanced), so that the greying, the notes and the launch agree. `values`: rt ("off"/"hw"), dlss (bool),
+    file and Advanced), so that the greying, the notes and the launch agree. `values`: rt (RT_QUALITIES), dlss (bool),
     dlss_mode ("" = Auto), fg_mode ("dlss"/"fsr"/"off"), aspect, precompile_all. Returns ({control: enabled}, notes):
     "fg_dlss" is the DLSS button of the frame generation mode, and the notes are {"fg": (text, warning) or None,
     "nvidia": text or None, "rt": text or None}. Nothing here changes a value: a greyed control keeps its own."""
@@ -3884,7 +4091,8 @@ def settings_rules(values: dict, card: dict, launch: dict) -> tuple[dict, dict]:
     dlss_on = bool(values.get("dlss"))
     fg_mode = values.get("fg_mode", "dlss")
     sources = launch.get("from", {})
-    hardware = launch.get("LEONIDA_HW_RT") == "1"
+    hw_set = launch.get("LEONIDA_HW_RT") == "1"
+    hardware = hw_set or rt_quality_runs(launch.get(RT_QUALITY_VARIABLE), card.get("vram", 0))
     software = launch.get("LEONIDA_BVH_BUILDER") == "1"
     state = fg_with_rt(hardware or software, launch.get("console", ""), card.get("vram", 0),
                        launch.get("LEONIDA_FG_WITH_RT"))
@@ -3919,14 +4127,10 @@ def settings_rules(values: dict, card: dict, launch: dict) -> tuple[dict, dict]:
     # Muted notes under the Ray tracing control when the F1 menu's file or Advanced decides it, not the control.
     rt_lines = []
     where = sources.get("LEONIDA_HW_RT")
-    if where == "menu" and hardware:
+    if where == "menu" and hw_set:
         rt_lines.append(t("Hardware ray tracing is on from the F1 menu"))
-    elif where == "advanced" and hardware:
+    elif where == "advanced" and hw_set:
         rt_lines.append(t("Hardware ray tracing is on from Advanced"))
-    elif where == "menu" and values.get("rt") == "hw":
-        rt_lines.append(t("Hardware ray tracing is off from the F1 menu"))
-    elif where == "advanced" and values.get("rt") == "hw":
-        rt_lines.append(t("Hardware ray tracing is off from Advanced"))
     where = sources.get("LEONIDA_BVH_BUILDER")
     if software and where in ("menu", "advanced"):
         rt_lines.append(t("Ray tracing is on from the F1 menu") if where == "menu"
@@ -4300,7 +4504,8 @@ def _bug_report_module():
 
 
 def bug_report_text(settings: dict, repo: str = REPO, logs: str | None = None, windows: bool = WINDOWS,
-                    git=_git, system: str | None = None, card: dict | None = None, channel: str | None = None) -> str:
+                    git=_git, system: str | None = None, card: dict | None = None, channel: str | None = None,
+                    crash: tuple | None = None) -> str:
     """What "Copy info for a bug report" puts on the clipboard (tools/bug_report_info.py): the commit (leonida_version),
     Windows, the card the runtime's newest play log in the logs folder names, the play settings in effect (the profile
     the next PLAY runs, the switches it passes, the LEONIDA_* values it sets) and that log's last error lines, scrubbed.
@@ -4308,7 +4513,8 @@ def bug_report_text(settings: dict, repo: str = REPO, logs: str | None = None, w
     chosen card) makes the switches the ones PLAY passes on it (for_card): no DLSS shown for an AMD or Intel card
     (#3336); without it an NVIDIA card is assumed, as card_facts does when nothing was read. With a game folder, the
     game file check's line at the end, with the first files that differ (file_check_info_lines; all of them are in Copy
-    my info and the play log), then the last full check's (Tools > Check game files: full_check_info_lines)."""
+    my info and the play log), then the last full check's (Tools > Check game files: full_check_info_lines). `crash`:
+    crash_inputs' (events, crashes.log) when the caller has read them already."""
     info = _bug_report_module()
     menu = read_menu_settings(repo) if windows else {}
     values = launch_values(settings, menu, windows)
@@ -4325,13 +4531,46 @@ def bug_report_text(settings: dict, repo: str = REPO, logs: str | None = None, w
         values["console"], switch_args(for_card(settings, card or {})), variables, head, tail,
         nvidia=(card or {}).get("nvidia", True), branch=head_branch(repo, git),
         beta=beta_built_line(repo) if (CHANNEL if channel is None else channel) == "beta" else None,
-        launch=info.launch_result(info.newest_logs(folder)[1]))
+        launch=info.launch_result(info.newest_logs(folder)[1]), **crash_fields(info, path, crash, settings, windows))
     full = full_check_info_lines(folder, FILE_CHECK_SHOWN)
     if not game_exe_present(settings.get("game_dir", "")):
         return text + "".join(line + "\n" for line in full)
     check = check_game_files(settings, repo)
     files = [check["note"] + (":" if check["problems"] else ""), *file_check_list(check["problems"]), *full]
     return text + "".join(line + "\n" for line in files if line)
+
+
+def crash_inputs(settings: dict, windows: bool = WINDOWS) -> tuple[list, str | None]:
+    """What a crash left outside the play log: Windows' Application Error events (bug_report_info.
+    parse_app_error_events; Windows only, [] elsewhere) and the newest crashes.log of the runtime's data folders
+    (<data>/<title id>/crashes.log, d3d12/apps/leonida/src/run.rs), None without one."""
+    info = _bug_report_module()
+    events = info.parse_app_error_events(info.read_app_error_events()) if windows else []
+    folders = [runtime_dir(settings, "LEONIDA_DATA_DIR", windows)]
+    if windows:
+        folders.append(os.path.join(channel_data_root(settings), "data"))
+    return events, info.newest_crashes_log(dict.fromkeys(folders))
+
+
+def crash_fields(info, play_log: str | None, crash: tuple | None, settings: dict, windows: bool) -> dict:
+    """build_report's `crash` and `crash_log` arguments: the runtime's newest crash Windows logged since the play log
+    started (or within a day), and the lines of crashes.log. `crash` is crash_inputs' result, read here when None."""
+    events, crashes = crash if crash is not None else crash_inputs(settings, windows)
+    event = info.recent_crash(events, info.log_started(play_log))
+    return {"crash": info.crash_line(event) if event else None, "crash_log": info.count_lines(crashes)}
+
+
+def save_bug_pack(settings: dict, card: dict | None = None, folder: str | None = None, logs: str | None = None,
+                  windows: bool = WINDOWS, crash: tuple | None = None, now: float | None = None) -> str:
+    """What "Save logs for a bug report" does: one zip in Downloads (else the Desktop) with only the copied info
+    (info.txt), the newest play log, crashes.log when there is one and Windows' Application Error events of the
+    runtime. Its path. Reads logs and the event log: not on the window's thread."""
+    info = _bug_report_module()
+    crash = crash if crash is not None else crash_inputs(settings, windows)
+    text = bug_report_text(settings, logs=logs, windows=windows, card=card, crash=crash)
+    play_log = info.newest_play_log(logs if logs is not None else logs_dir())
+    events = info.event_text(info.runtime_crashes(crash[0])[:5])
+    return info.write_bug_pack(folder or info.bug_pack_folder(), text, play_log, crash[1], events, now)
 
 
 def enable_dpi_awareness(windows: bool = WINDOWS) -> None:
@@ -4738,8 +4977,16 @@ def d3d12_action(choice: str) -> tuple[str, str]:
 
 
 def d3d12_folder(repo: str) -> str:
-    """The D3D12 folder beside the copy's leonida.exe (target\\diag, the build play-nvidia.ps1 runs)."""
-    return os.path.join(repo, "d3d12", "target", "diag", "D3D12")
+    """The copy's D3D12 folder: the one beside the diag build's leonida.exe (target\\diag\\D3D12), where get-d3d12.ps1
+    puts the runtime. play-nvidia.ps1 copies it beside the release build at a start of that one (d3d12_folders)."""
+    return os.path.join(repo, "d3d12", "target", RUNTIME_DIAG, "D3D12")
+
+
+def d3d12_folders(repo: str) -> list[str]:
+    """The D3D12 folder of every build, the copy's own (d3d12_folder) first: "Windows (built in)" removes them all, so
+    the release build does not keep a copy the player turned off."""
+    return [d3d12_folder(repo)] + [os.path.join(repo, "d3d12", "target", b, "D3D12") for b in RUNTIME_BUILDS
+                                   if b != RUNTIME_DIAG]
 
 
 def d3d12_command(repo: str, version: str) -> list[str]:
@@ -5213,12 +5460,24 @@ def game_running(windows: bool = WINDOWS) -> bool:
 
 # ---------------------------------------------------------------- processes
 
+# The file stop_tree writes before it ends a process tree (LEONIDA_STOP_MARKER, passed to every process spawn starts):
+# `leonida warm` reads it when one of its processes ends, so a precompile the player stopped is an interrupt there,
+# not a crash of the pipeline it was making (taskkill /F leaves exit code 1, which says nothing of who ended it).
+STOP_MARKER = os.path.join(tempfile.gettempdir(), f"leonida-stop-{os.getpid()}.flag")
+
+
 def stop_tree(process: subprocess.Popen) -> None:
     """Ends the process and everything it started."""
     if process.poll() is not None:
         return
+    try:
+        with open(STOP_MARKER, "w", encoding="utf-8", newline="\n") as marker:
+            marker.write(f"stopped by the launcher {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+    except OSError:
+        pass
     if WINDOWS:
-        subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True, check=False)
+        subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True, check=False,
+                       creationflags=subprocess.CREATE_NO_WINDOW)
     else:
         try:
             os.killpg(os.getpgid(process.pid), signal.SIGTERM)
@@ -5226,8 +5485,37 @@ def stop_tree(process: subprocess.Popen) -> None:
             process.terminate()
 
 
+def console_window_shown() -> bool:
+    """Whether this process has a console window on screen: not in the installed app (Mandy.exe has none), under
+    pythonw (Launcher.bat's windowed start) or in an --update the window started (spawn: CREATE_NO_WINDOW)."""
+    try:
+        import ctypes
+        window = ctypes.windll.kernel32.GetConsoleWindow()
+        return bool(window) and bool(ctypes.windll.user32.IsWindowVisible(window))
+    except (AttributeError, OSError):
+        return False
+
+
+def quiet_child(windows: bool = WINDOWS, shown=console_window_shown) -> dict:
+    """Popen arguments for a console program whose output is this process's own (winget, the runtime's build under
+    --update): without a console window here, Windows would open a black one for it, so it gets CREATE_NO_WINDOW,
+    and stdin from nul so that its output still goes to this process's stdout and stderr (the window's pipe). None
+    in a terminal, which the program shares as before."""
+    if not windows or shown():
+        return {}
+    return {"creationflags": subprocess.CREATE_NO_WINDOW, "stdin": subprocess.DEVNULL}
+
+
 def spawn(command: list[str], cwd: str) -> subprocess.Popen:
     kwargs: dict = {}
+    with contextlib.suppress(OSError):
+        os.remove(STOP_MARKER)   # a stop asked of an earlier process is not this one's
+    # MANDY_LAUNCHER: leonida.exe writes its precompile progress for the launcher's bar (one "@progress" line as each
+    # pipeline is ready) instead of a line every 1,000 for a console; not a LEONIDA_ name, which the play script clears.
+    # CARGO_TERM_PROGRESS_*: cargo writes its "Building [...] n/m" line without a terminal too, for the bar when the
+    # runtime is built (the Update's rebuild, a PLAY that builds it first); never a window of its own.
+    kwargs["env"] = {**os.environ, "LEONIDA_STOP_MARKER": STOP_MARKER, "MANDY_LAUNCHER": "1",
+                     "CARGO_TERM_PROGRESS_WHEN": "always", "CARGO_TERM_PROGRESS_WIDTH": "100"}
     if WINDOWS:
         kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
     else:
@@ -5778,6 +6066,27 @@ def run_gui() -> int:
         return canvas.create_polygon(points, smooth=True, **kw)
 
     BETA_TEXT = blend(VIOLET, "#ffffff", 0.45)   # the beta accent for text on the dark surfaces
+    # Diagnostic mode's one red (refresh_dred): DANGER taken a little toward the PLAY pill's pink and the window's
+    # ground, for the thin frame round the window, the side bar's pill and the bar of Play's note.
+    DIAG_RED = blend(blend(DANGER, PINK, 0.15), BG, 0.06)
+    DIAG_TEXT = blend(DIAG_RED, "#ffffff", 0.5)   # its words on the dark surfaces
+
+    class DiagPill(tk.Canvas):
+        """The side bar's Diagnostic mode pill: a dark pill with a thin red border, a red dot and the words in normal
+        case, drawn as BranchPill is."""
+
+        def __init__(self, parent, text, k):
+            import tkinter.font as tkfont
+            font = tkfont.Font(family="Segoe UI Semibold", size=9)
+            ground = parent["bg"]
+            h = int(26 * k)
+            w = int(23 * k) + font.measure(text) + int(12 * k)
+            super().__init__(parent, width=w, height=h, bg=ground, highlightthickness=0)
+            round_rect(self, 1, 1, w - 2, h - 2, (h - 3) // 2, fill=blend(ground, DIAG_RED, 0.14),
+                       outline=blend(ground, DIAG_RED, 0.6))
+            cx, cy, r = int(13 * k), h // 2, max(2, int(3.5 * k))
+            self.create_oval(cx - r, cy - r, cx + r, cy + r, fill=DIAG_RED, outline="")
+            self.create_text(int(23 * k), cy, text=text, anchor="w", fill=DIAG_TEXT, font=font)
 
     def branch_dot(value):
         """The dot before a branch's name: green main, violet beta, grey a custom branch."""
@@ -6571,6 +6880,7 @@ def run_gui() -> int:
             self.kind = ""          # what runs: "game", "update" or "tool"
             self.what = ""          # the same, as the dialogs name it (translated)
             self.diagnostic = False
+            self.run_build = RUNTIME_RELEASE   # the build of leonida.exe the last PLAY ran (runtime_build)
             self.lines: queue.Queue = queue.Queue()
             self.state = "Ready"
             self.update_seen: dict | None = None
@@ -6712,10 +7022,32 @@ def run_gui() -> int:
             nav.grid(row=0, column=0, sticky="ns")
             nav.grid_propagate(False)
             nav.pack_propagate(False)
-            tk.Label(nav, text="Mandy", bg=NAV, fg=TEXT, font=("Segoe UI Semibold", 15), anchor="w",
-                     padx=0, pady=0).pack(fill="x", padx=px(16), pady=(px(16), 0))
-            tk.Label(nav, text=t("Launcher"), bg=NAV, fg=MUTED, font=("Segoe UI", 9),
-                     anchor="w").pack(fill="x", padx=px(16), pady=(0, px(16)))
+            head = tk.Frame(nav, bg=NAV)
+            head.pack(fill="x", padx=px(16), pady=(px(16), px(16)))
+            self.logo_photo = None
+            try:
+                self.logo_photo = tk.PhotoImage(file=os.path.join(REPO, "assets", "logo.png"))
+                step = max(1, self.logo_photo.width() // px(34))
+                self.logo_photo = self.logo_photo.subsample(step, step)
+                tk.Label(head, image=self.logo_photo, bg=NAV, bd=0).pack(side="left", padx=(0, px(10)))
+            except Exception:  # noqa: BLE001 (no logo: the name alone, as before)
+                self.logo_photo = None
+            title = tk.Frame(head, bg=NAV)
+            title.pack(side="left", fill="x")
+            tk.Label(title, text="Mandy", bg=NAV, fg=TEXT, font=("Segoe UI Semibold", 15), anchor="w",
+                     padx=0, pady=0).pack(fill="x")
+            tk.Label(title, text=t("Launcher"), bg=NAV, fg=MUTED, font=("Segoe UI", 9),
+                     anchor="w").pack(fill="x")
+            # Diagnostic mode's pill (refresh_dred) and a quiet Turn off under its words. Empty for a normal start.
+            self.dred_tag = tk.Frame(nav, bg=NAV)
+            self.dred_tag.pack(fill="x", padx=px(16))
+            self.dred_tag_label = DiagPill(self.dred_tag, t("Diagnostic mode"), self.k)
+            self.dred_tag_off = tk.Label(self.dred_tag, text=t("Turn off"), bg=NAV, fg=MUTED, font=("Segoe UI", 8),
+                                         cursor="hand2", anchor="w", padx=0, pady=0, takefocus=1)
+            for key in ("<Button-1>", "<Return>", "<space>"):
+                self.dred_tag_off.bind(key, lambda _e: self.dred_turn_off())
+            self.dred_tag_off.bind("<Enter>", lambda e: e.widget.configure(fg=TEXT, font=("Segoe UI", 8, "underline")))
+            self.dred_tag_off.bind("<Leave>", lambda e: e.widget.configure(fg=MUTED, font=("Segoe UI", 8)))
             names = {"Play": t("Play"), "Settings": t("Settings"), "Controls": t("Controls"), "Mods": t("Mods"),
                      "Saves": t("Saves"), "Tools": t("Tools"), "News": t("What's new"), "Help": t("Help"),
                      "About": t("About")}
@@ -6746,13 +7078,13 @@ def run_gui() -> int:
             self.rail_dot = self.status_dot(state, NAV)
             self.rail_dot.pack(side="left", anchor="n")
             self.rail_state = tk.StringVar(value="")
-            tk.Label(state, textvariable=self.rail_state, bg=NAV, fg=TEXT, font=("Segoe UI", 8), anchor="w",
+            tk.Label(state, textvariable=self.rail_state, bg=NAV, fg=TEXT, font=("Segoe UI", 9), anchor="w",
                      justify="left", wraplength=px(120)).pack(side="left", padx=(px(4), 0))
             self.rail_checked = tk.StringVar(value="")
-            tk.Label(foot, textvariable=self.rail_checked, bg=NAV, fg=MUTED, font=("Segoe UI", 8),
+            tk.Label(foot, textvariable=self.rail_checked, bg=NAV, fg=MUTED, font=("Segoe UI", 9),
                      anchor="w").pack(fill="x", pady=(0, px(4)))
             self.rail_info = tk.StringVar(value=self.rail_seen)
-            tk.Label(foot, textvariable=self.rail_info, bg=NAV, fg=FAINT, font=("Segoe UI", 8), anchor="w",
+            tk.Label(foot, textvariable=self.rail_info, bg=NAV, fg=MUTED, font=("Segoe UI", 9), anchor="w",
                      justify="left", wraplength=px(136)).pack(fill="x")
             tk.Label(foot, text=t("Unofficial \u00b7 Runs your own copy"), bg=NAV, fg=FAINT, font=("Segoe UI", 8),
                      anchor="w", wraplength=px(136), justify="left").pack(fill="x", pady=(px(8), 0))
@@ -6952,6 +7284,21 @@ def run_gui() -> int:
                           bg=PANEL2).grid(row=3, column=0, sticky="w", padx=px(12), pady=(px(10), px(12)))
             self.folder_box.grid_remove()
             play.next_row += 1
+            # The precompile's bar, under PLAY while the shaders are translated and the pipelines made before the
+            # game (shown by precompile_progress, hidden again when it ends or the run does).
+            self.prep_box = tk.Frame(play, bg=PANEL)
+            self.prep_box.grid(row=play.next_row, column=0, columnspan=2, sticky="ew", padx=px(16),
+                               pady=(px(10), px(4)))
+            self.prep_box.columnconfigure(0, weight=1)
+            self.prep_text = tk.StringVar()
+            tk.Label(self.prep_box, textvariable=self.prep_text, bg=PANEL, fg=TEXT, font=("Segoe UI", 10),
+                     anchor="w", justify="left").grid(row=0, column=0, sticky="ew")
+            self.prep_bar = tk.Canvas(self.prep_box, height=px(20), bg=PANEL2, highlightthickness=0)
+            self.prep_bar.grid(row=1, column=0, sticky="ew", pady=(px(4), 0))
+            self.prep_bar.bind("<Configure>", lambda _e: self.draw_prep_bar(), add="+")
+            self.prep_share = None
+            self.prep_box.grid_remove()
+            play.next_row += 1
             # One line while the saved profile is Series X and Windows' commit limit is under what it needs
             # (memory_note); refresh_hint shows or hides it. A warning only: PLAY stays as it is.
             self.memory_line = tk.Label(play, text="", bg=PANEL, fg=WARN, font=("Segoe UI", 8), anchor="w",
@@ -6986,6 +7333,28 @@ def run_gui() -> int:
                                      lambda e: e.widget.configure(wraplength=max(px(160), e.width - 4)))
             self.fg_memory_play.grid_remove()
             play.next_row += 1
+            # Diagnostic mode (refresh_dred): the whole window framed in red and the side bar's pill; here, a compact
+            # note with a thin red bar, a short title, one grey line saying what turned it on and Turn off on the
+            # right. Hidden for a normal start.
+            note = blend(PANEL, DIAG_RED, 0.06)
+            self.dred_box = tk.Frame(play, bg=note)
+            self.dred_box.grid(row=play.next_row, column=0, columnspan=2, sticky="ew", padx=px(16), pady=(px(12), 0))
+            self.dred_box.columnconfigure(1, weight=1)
+            tk.Frame(self.dred_box, bg=DIAG_RED, width=px(3)).grid(row=0, column=0, rowspan=2, sticky="ns")
+            self.dred_title = tk.Label(self.dred_box, text="", bg=note, fg=TEXT, font=("Segoe UI Semibold", 10),
+                                       anchor="w", padx=0, pady=0)
+            self.dred_title.grid(row=0, column=1, sticky="ew", padx=(px(12), px(12)), pady=(px(8), 0))
+            self.dred_detail = tk.Label(self.dred_box, text="", bg=note, fg=MUTED, font=("Segoe UI", 8), anchor="w",
+                                        justify="left", wraplength=px(320), padx=0, pady=0)
+            self.dred_detail.grid(row=1, column=1, sticky="ew", padx=(px(12), px(12)), pady=(0, px(8)))
+            self.dred_detail.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(px(120), e.width - 4)))
+            self.dred_off = QuietButton(self.dred_box, t("Turn off"), self.dred_turn_off, self.k)
+            self.dred_off.configure(font=("Segoe UI", 9), padx=px(12), pady=px(4), takefocus=1)
+            for key in ("<Return>", "<space>"):
+                self.dred_off.bind(key, lambda _e: self.dred_turn_off())
+            self.dred_off.grid(row=0, column=2, rowspan=2, sticky="e", padx=(0, px(12)))
+            self.dred_box.grid_remove()
+            play.next_row += 1
             # What PLAY passes, so a player sees the options before starting (Settings changes them).
             self.options_var = tk.StringVar()
             options = tk.Label(play, textvariable=self.options_var, bg=PANEL, fg=MUTED, font=("Consolas", 8),
@@ -7018,6 +7387,8 @@ def run_gui() -> int:
             ttk.Button(buttons, text=t("Copy my info"), command=self.copy_info).pack(side="left", padx=(px(8), 0))
             ttk.Button(buttons, text=t("Copy info for a bug report"), command=self.copy_report).pack(
                 side="left", padx=(px(8), 0))
+            ttk.Button(buttons, text=t("Save logs for a bug report"), command=self.save_logs).pack(
+                side="left", padx=(px(8), 0))
             box = tk.Frame(out, bg=PANEL)
             box.grid(row=out.next_row, column=0, columnspan=2, sticky="nsew", padx=px(16), pady=(px(8), px(16)))
             out.rowconfigure(out.next_row, weight=1)
@@ -7030,6 +7401,8 @@ def run_gui() -> int:
             self.log.configure(yscrollcommand=scroll.set)
             self.log.grid(row=0, column=0, sticky="nsew")
             scroll.grid(row=0, column=1, sticky="ns")
+            # (An empty journal stays plain: a sentence in it said nothing a player could use.)
+            self.log_empty = False
             self.refresh_hint()
 
         def render_menu_settings(self, force=False):
@@ -7052,6 +7425,7 @@ def run_gui() -> int:
             # does frame generation with ray tracing on Settings (apply_rules), as the menu's ray tracing and frame
             # generation do (launch_values).
             self.refresh_memory()
+            self.refresh_dred()
             self.apply_rules()
             px = self.px
             box = getattr(self, "menu_box", None)
@@ -7067,7 +7441,7 @@ def run_gui() -> int:
                          anchor="w", padx=0).grid(row=2, column=0, columnspan=2, sticky="w", pady=(px(2), 0))
                 return
             self.quiet_button(box, t("Clear F1 settings"), self.clear_menu).grid(row=1, column=1, sticky="e")
-            lines = menu_lines(values)
+            lines = menu_lines(values, runtime_build(self.settings, values)[0])
             shown = 5 if len(lines) > 6 else 6
             row = 2
             for text in lines[:shown]:
@@ -7192,7 +7566,7 @@ def run_gui() -> int:
                 v["fg_mode"].set(saved_fg_mode(s))
                 self.set_choice_value("frame_gen", str(s["frame_gen"]))
             elif option == "rt" and "rt" in v:
-                v["rt"].set("hw" if s["hardware_rt"] else "off")
+                self.set_choice_value("rt", s["rt_quality"])
             elif option in ("aspect", "present_scale"):
                 self.set_choice_value(option, s[option])
 
@@ -7452,6 +7826,90 @@ def run_gui() -> int:
                 self.options_var.set(t("Options: {switches}", switches=" ".join(args) or t("the defaults")))
             except (AttributeError, tk.TclError):
                 pass
+            self.refresh_dred()
+
+        def refresh_dred(self):
+            """Diagnostic mode, shown while a start of the diag build runs or while the next PLAY would run it
+            (runtime_build): crash tracing beyond `faults` (Settings' Diagnostic mode, the advanced options or the F1
+            menu: dred_next_play), which costs many frames a second, or Capture (F9), which only the diag build has. A
+            thin red frame round the whole window, the side bar's pill with Turn off, and on Play a compact note saying
+            what turned it on, with Turn off. The game shows its own banner with crash tracing (host/hud.rs). Nothing
+            of it for a normal start, which runs the release build."""
+            tag = getattr(self, "dred_tag", None)
+            if tag is None:
+                return
+            menu = self.menu_shown if getattr(self, "menu_shown", None) is not None else read_menu_settings(REPO)
+            value, source = dred_next_play(self.settings, menu)
+            _build, reasons = runtime_build(self.settings, menu)
+            running = (self.process is not None and getattr(self, "kind", "") == "game"
+                       and (self.diagnostic or getattr(self, "run_build", "") == RUNTIME_DIAG))
+            on = running or bool(reasons)
+            where = {"setting": t("Settings"), "advanced": t("the advanced options"),
+                     "menu": t("the F1 menu, Crash breadcrumbs")}.get(source, "")
+            why = []
+            if "dred" in reasons:
+                why.append(t("DRED={value} · turned on in {where} · the game runs slower", value=value, where=where))
+            if "capture" in reasons:
+                why.append(t("Capture (F9) is on in Settings · it needs the diag build"))
+            box = getattr(self, "dred_box", None)
+            px = self.px
+            try:
+                border = px(3) if on else 0
+                self.root.configure(background=DIAG_RED if on else BG, padx=border, pady=border)
+                if on:
+                    self.dred_tag_label.pack(anchor="w", pady=(0, px(16) if running else px(4)))
+                    if running:
+                        self.dred_tag_off.pack_forget()
+                    else:
+                        self.dred_tag_off.pack(anchor="w", padx=(px(23), 0), pady=(0, px(16)))
+                else:
+                    self.dred_tag_label.pack_forget()
+                    self.dred_tag_off.pack_forget()
+                if box is not None:
+                    if running:
+                        self.dred_title.configure(text=t("Diagnostic start running"))
+                        self.dred_detail.configure(text=t("Log and DRED · the next PLAY starts normally")
+                                                   if self.diagnostic else "\n".join(why))
+                        self.dred_off.grid_remove()
+                    elif on:
+                        self.dred_title.configure(text=t("Diagnostic mode on"))
+                        self.dred_detail.configure(text="\n".join(why))
+                        self.dred_off.grid()
+                    if on:
+                        box.grid()
+                    else:
+                        box.grid_remove()
+            except tk.TclError:
+                pass
+
+        def dred_turn_off(self):
+            """Diagnostic mode's Turn off: the next PLAY back to the release build and the start script's `faults`.
+            Clears Settings' Diagnostic mode and Capture, takes LEONIDA_D3D12_DRED out of the advanced options and out
+            of the F1 menu's file, whichever set it, and saves."""
+            if self.process is not None and getattr(self, "kind", "") == "game":
+                return
+            for key in ("dred", "capture"):
+                self.settings[key] = False
+                if key in self.vars:
+                    self.vars[key].set(False)
+            if DRED_VARIABLE in parse_advanced(self.settings.get("advanced", ""))[0]:
+                self.settings["advanced"] = merge_advanced(self.settings.get("advanced", ""), {DRED_VARIABLE: None})
+            if "advanced" in self.vars and DRED_VARIABLE in parse_advanced(self.vars["advanced"].get())[0]:
+                self.vars["advanced"].set(merge_advanced(self.vars["advanced"].get(), {DRED_VARIABLE: None}))
+            problems = []
+            try:
+                save_settings(self.settings)
+            except OSError as exc:
+                problems.append(t("Could not save: {error}", error=exc))
+            if dred_is_heavy(read_menu_settings(REPO).get(DRED_VARIABLE, "")):
+                try:
+                    write_menu_settings({DRED_VARIABLE: None}, REPO)
+                except OSError as exc:
+                    problems.append(t("Could not save: {error}", error=exc))
+            self.render_menu_settings(force=True)
+            self.refresh_hint()
+            if problems:
+                messagebox.showwarning(t("Turn off"), "\n".join(problems))
 
         def show_auto(self, pick):
             """The Play card's line for the Auto preset the first start applied (`pick`: auto_pick)."""
@@ -7506,12 +7964,8 @@ def run_gui() -> int:
         def refresh_hint(self):
             self.refresh_options()
             self.refresh_memory()
-            if self.process is not None:
-                self.hint_var.set("")
-            elif not game_exe_present(self.settings["game_dir"]):
-                self.hint_var.set("")
-            else:
-                self.hint_var.set(self.settings["game_dir"])
+            # (No line with the game folder's path under the state: Settings shows it.)
+            self.hint_var.set("")
             box = getattr(self, "folder_box", None)
             if box is not None:
                 if self.process is None and not game_exe_present(self.settings["game_dir"]):
@@ -7548,8 +8002,15 @@ def run_gui() -> int:
 
         def append(self, text):
             self.log.configure(state="normal")
+            # Streaming: a reader who scrolled up is not pulled back down (AI UX Playground, streaming state).
+            at_bottom = self.log.yview()[1] >= 0.999
+            if getattr(self, "log_empty", False):
+                self.log.delete("1.0", "end")
+                self.log_empty = False
+                at_bottom = True
             self.log.insert("end", text)
-            self.log.see("end")
+            if at_bottom:
+                self.log.see("end")
             self.log.configure(state="disabled")
 
         def set_state(self, state):
@@ -7560,7 +8021,9 @@ def run_gui() -> int:
             if self.process is not None:
                 return
             if messagebox.askokcancel(t("Run in diagnostic mode"), t(
-                    "This starts the game with a log file and crash tracing (DRED), a little slower. When the game "
+                    "This starts the game with a log file and the whole crash tracing (DRED), much slower: use it "
+                    "only to send a crash log. It runs the diag build, built first (a few minutes) when it is missing "
+                    "or older than the normal one. When the game "
                     "closes or stops, the logs folder opens: send the newest file with your report.")):
                 self.play(diagnostic=True)
 
@@ -7587,26 +8050,30 @@ def run_gui() -> int:
             settings, extra = for_card(dict(self.settings), card), None
             if diagnostic:
                 settings["log"] = True
-                extra = {"LEONIDA_D3D12_DRED": "1"}
+                extra = {"LEONIDA_D3D12_DRED": "light"}
             # Beta, an AMD card FSR 4 is made for, and the FSR 4 switch off: the picture stretched as before.
             if CHANNEL == "beta" and not settings.get("fsr4", True) and any(fsr4_card(n) for n in card.get("names") or []):
                 extra = {**(extra or {}), "LEONIDA_UPSCALE": "stretch"}
-            # Ray tracing on an NVIDIA card: why its shader heap matters, asked before the script's own prompt.
+            # An NVIDIA card: why its shader heap matters, asked before the script's own prompt.
             heap = self.ask_shader_heap(settings, card)
             if heap:
                 extra = {**(extra or {}), **heap}
             # -Chosen compares the player's own switches with the last PLAY's (both before the card's filter, as
             # last_switches keeps them): the card's output (for_card, -CardMask) is not a change of theirs.
             own = dict(self.settings, log=True) if diagnostic else dict(self.settings)
+            # The release build for a normal start, the diag one when something needs the diagnostics feature.
+            build, reasons = runtime_build(self.settings, read_menu_settings(REPO), diagnostic)
             try:
-                command = play_command(settings, extra=extra, mask=card_mask(card),
+                command = play_command(settings, extra=extra, mask=card_mask(card), build=build,
                                        chosen=chosen_switches(switch_args(own), self.settings["last_switches"]))
             except ValueError as exc:
                 self.play_log_failed(str(exc))
                 messagebox.showwarning(t("Play"), str(exc))
                 return
             if self.play_log is not None:
+                self.play_log.note(f"Build: {build}" + (f" ({', '.join(reasons)})" if reasons else ""))
                 self.play_log.note("Command: " + " ".join(f'"{c}"' if " " in c else c for c in command))
+            self.run_build = build
             snapshot = launch_snapshot(dict(self.settings))   # the player's switches at this start, recorded once it runs
             # The files the card needs and lacks are always fetched first (no switch: needed_files is empty once
             # they are there); fetch_chain names the step in the Output panel.
@@ -7636,7 +8103,7 @@ def run_gui() -> int:
             if self.play_log is not None:
                 self.play_log.fail("a new start began before this one ended")
             self.collect_settings()
-            extra = {"LEONIDA_D3D12_DRED": "1"} if diagnostic else None
+            extra = {"LEONIDA_D3D12_DRED": "light"} if diagnostic else None
             settings = dict(self.settings, log=True) if diagnostic else dict(self.settings)
             try:
                 lines = launch_log_header(settings, extra=extra)
@@ -7821,6 +8288,7 @@ def run_gui() -> int:
                     pass
                 # Nothing counts as changed now: the F1 menu's values stand again for the next PLAY (launch_values).
                 self.apply_rules()
+                self.refresh_dred()
 
         def fetch_chain(self, names, then):
             """PLAY's fetches of the files the card needs (needed_files), one after another in the Output panel, then
@@ -7862,8 +8330,11 @@ def run_gui() -> int:
             if clear:
                 self.log.configure(state="normal")
                 self.log.delete("1.0", "end")
+                self.log_empty = False
                 self.log.configure(state="disabled")
-            self.append("> " + " ".join(f'"{c}"' if " " in c else c for c in command) + "\n")
+            # What starts, in the player's words ("> Démarrage"), not the command line with this PC's folders: the
+            # full command is still in the play log.
+            self.append("> " + t(state) + "\n")
             # Update Mandy: HEAD and the launcher's files noted first, so finished sees a launcher change even when
             # the update's own line (LAUNCHER_UPDATED) never arrives.
             self.update_before = None
@@ -7927,6 +8398,9 @@ def run_gui() -> int:
                 if kind == "report":
                     self.show_report(value)
                     continue
+                if kind == "bugpack":
+                    self.show_bug_pack(*value)
+                    continue
                 if kind == "deps":
                     self.show_deps(value)
                     continue
@@ -7951,7 +8425,42 @@ def run_gui() -> int:
                         if len(kept) != len(value):
                             self.launcher_updated = True
                         value = kept
-                    self.append("".join(value))
+                    # The precompile's progress ("1000 of 93397 pipelines (1 %), ...") is one line rewritten in
+                    # place, so the Output panel shows where it stands instead of a hundred lines.
+                    kept = []
+                    for line in value:
+                        # cargo's progress: carriage-return pieces of a line; the bar takes the last count, the
+                        # Output panel what is after the last carriage return ("Compiling ...").
+                        if "\r" in line:
+                            built = CARGO_PROGRESS.findall(line)
+                            if built:
+                                self.build_progress(int(built[-1][0]), int(built[-1][1]))
+                            line = line.rsplit("\r", 1)[-1]
+                            if not line.strip() or CARGO_PROGRESS.search(line):
+                                continue
+                        progress = (PIPELINE_PROGRESS.match(line) or SHADERS_PROGRESS.match(line)
+                                    or SHADER_PROGRESS.match(line))
+                        if progress:
+                            if kept:
+                                self.append("".join(kept))
+                                kept = []
+                            if PIPELINE_PROGRESS.match(line):
+                                self.pipeline_progress(line.strip())
+                            elif SHADERS_PROGRESS.match(line):
+                                self.shaders_progress(line.strip())
+                            else:
+                                self.shader_progress(line.strip())
+                        else:
+                            if PRECOMPILE_END.search(line):
+                                self.precompile_done()
+                            elif (start := PIPELINES_START.search(line)) and int(start.group(1)):
+                                total = int(start.group(1))
+                                self.precompile_progress(t("Preparing the pipelines"), 0.0,
+                                                         t("{total} pipelines to make",
+                                                           total=f"{total:,}".replace(",", " ")))
+                            kept.append(line)
+                    if kept:
+                        self.append("".join(kept))
                     if self.kind == "game":
                         state = self.state
                         for line in value:
@@ -7960,9 +8469,13 @@ def run_gui() -> int:
                             self.set_state(state)
                 else:
                     self.finished(value)
+            # The shaders' bar moves while their count is not known.
+            if getattr(self, "prep_share", 0) is None:
+                self.draw_prep_bar()
             self.root.after(100 if self.lines.empty() else OUTPUT_RESUME_MS, self.pump)
 
         def finished(self, code):
+            self.precompile_done()
             quick = time.monotonic() - self.started < 30
             if code == 0 and self.kind == "game" and quick:
                 text = t("The game closed right after starting. Run in diagnostic mode, then send the newest log "
@@ -7971,6 +8484,10 @@ def run_gui() -> int:
                 text = t("The game closed.") if self.kind == "game" else t("Done.")
             else:
                 text = t("Stopped with an error (code {code}).", code=code)
+                if self.kind == "game" and not self.diagnostic and getattr(self, "run_build", "") == RUNTIME_RELEASE:
+                    # The release build traces no crash (DRED, even its `faults`, needs the diagnostics feature).
+                    text += " " + t("The normal build does not trace crashes: to report it, Run in diagnostic mode "
+                                    "and send the newest log.")
             self.append("\n" + text + "\n")
             self.state = "Ready"
             self.status_var.set(text)
@@ -8105,12 +8622,29 @@ def run_gui() -> int:
                               "older shaders and keeps nothing new: the game then compiles while you play, however "
                               "much was precompiled."))
             repo = REPO
+            # Tk's `after`/`createcommand` belong to the main thread: a worker thread only leaves its answer here, and
+            # the main thread's poller shows it (a direct `root.after` from this thread raised "main thread is not in
+            # main loop" when the launcher was closing, and is not Tk's contract in any case).
+            answers = []
 
             def read():
                 value, ink = nv_cache_status(nv_profile_answer(repo, "--cache"))
-                colours = {"ok": OK, "warn": WARN, "muted": MUTED}
-                self.after(0, lambda: (self.nv_cache_var.set(value), self.nv_cache_label.configure(fg=colours[ink])))
+                answers.append((value, ink))
+
+            def poll():
+                if answers:
+                    value, ink = answers.pop()
+                    colours = {"ok": OK, "warn": WARN, "muted": MUTED}
+                    self.nv_cache_var.set(value)
+                    self.nv_cache_label.configure(fg=colours[ink])
+                try:
+                    if self.root.winfo_exists():
+                        self.root.after(150, poll)
+                except tk.TclError:
+                    pass
+
             threading.Thread(target=read, daemon=True).start()
+            poll()
 
         def build_beta_auto_rows(self, card):
             """On the beta copy only (CHANNEL "beta"; BETA.md, #3404/#3465): AMD's FSR 4 upscaler, which the beta's
@@ -8126,24 +8660,50 @@ def run_gui() -> int:
                               "graphics when no upscaler was chosen. Off: the picture is stretched as before."))
 
         def ask_shader_heap(self, settings, card):
-            """PLAY with ray tracing on an NVIDIA card whose shader heap is still the driver's 512 MiB: says why it
-            matters and asks. Yes: the start goes on and play-nvidia.ps1 has Windows ask for the administrator
+            """PLAY on an NVIDIA card whose shader heap is still the driver's 512 MiB, with ray tracing or without:
+            says why it matters and asks. Other cards answer NV_PROFILE_NO_NVIDIA and are never asked, nor is a player who said No
+            before (nv_heap_mark) or set LEONIDA_NV_PROFILE=0 or LEONIDA_NV_HEAP_ASK=0 in the advanced variables. Yes: the start goes on and play-nvidia.ps1 has Windows ask for the administrator
             rights to raise it (`leonida nv-profile --mb`). No: this start goes on without asking (LEONIDA_NV_PROFILE=0).
             The extra variables for the start (None: nothing to add)."""
-            if not WINDOWS or not (settings.get("hardware_rt") or settings.get("ray_tracing")):
+            if not WINDOWS or os.path.isfile(nv_heap_mark()):
+                return None
+            typed = parse_advanced(settings.get("advanced", ""))[0]
+            if "0" in (typed.get("LEONIDA_NV_PROFILE", "").strip(), typed.get("LEONIDA_NV_HEAP_ASK", "").strip()):
                 return None
             if card.get("known") and not card.get("nvidia"):
                 return None
             if nv_profile_answer(REPO, "--check") != NV_PROFILE_NOT_SET:
                 return None
             size = "2 GB" if (card.get("vram") or 0) > 8 * 1024 ** 3 else "1 GB"
+            # A player who said No here lost the device after 31 minutes (08/12): the question says plainly what
+            # No costs, Yes is the default button, and a No gets one warning that says how to be asked again.
             yes = messagebox.askyesno(
-                t("Ray tracing"),
-                t("Ray tracing fills NVIDIA's shader memory (512 MB by default), and the game can then stop with a "
-                  "lost device (0x887A0005).\n\nMandy can raise it to {size} for this game, in a driver profile of "
-                  "its own. Windows asks for administrator rights once; nothing else changes, and a start without "
-                  "ray tracing takes it away again.\n\nRaise it now?", size=size))
-            return None if yes else {"LEONIDA_NV_PROFILE": "0"}
+                t("IMPORTANT: NVIDIA shader memory"),
+                t("IMPORTANT: without this, the game is likely to crash.\n\nNVIDIA's driver gives this game only "
+                  "512 MB of shader memory. The game fills it (with ray tracing within minutes, without it after a "
+                  "longer session) and then stops with a lost device (0x887A0005).\n\nMandy raises it to {size} for "
+                  "this game only. Click Yes, then Yes again when Windows asks for administrator rights. Nothing "
+                  "else on your PC changes.\n\nRaise it now? (Strongly recommended)", size=size),
+                icon="warning", default="yes")
+            if yes:
+                return None
+            messagebox.showwarning(
+                t("IMPORTANT: NVIDIA shader memory"),
+                t("Not raised: a lost device (0x887A0005) is to be expected, above all with ray tracing.\n\nTo be "
+                  "asked again: Tools > Ask again about NVIDIA shader memory."))
+            # Not LEONIDA_NV_PROFILE=0: that one also turns off the shader cache size check before the precompile.
+            nv_heap_decline()
+            return {"LEONIDA_NV_HEAP_ASK": "0"}
+
+        def ask_heap_again(self):
+            """Tools page: a player who said No to ask_shader_heap's question gets it again at the next PLAY."""
+            if nv_heap_ask_again():
+                messagebox.showinfo(t("Ask again about NVIDIA shader memory"),
+                                    t("The next PLAY asks again about NVIDIA's shader memory."))
+            else:
+                messagebox.showinfo(t("Ask again about NVIDIA shader memory"),
+                                    t("Mandy was not told No: it asks at PLAY while NVIDIA's shader memory is still "
+                                      "512 MB."))
 
         def build_d3d12_row(self, card):
             px = self.px
@@ -8213,13 +8773,14 @@ def run_gui() -> int:
                 self.refresh_d3d12()
                 return
             if action == "remove":
-                try:
-                    if os.path.isdir(folder) and os.path.basename(folder) == "D3D12":
-                        shutil.rmtree(folder)
-                except OSError as exc:
-                    messagebox.showerror("Mandy", t("Could not remove {path}: {error}", path=folder, error=exc))
-                    self.refresh_d3d12()
-                    return
+                for each in d3d12_folders(REPO):   # the release build's copy too (play-nvidia.ps1 made it)
+                    try:
+                        if os.path.isdir(each) and os.path.basename(each) == "D3D12":
+                            shutil.rmtree(each)
+                    except OSError as exc:
+                        messagebox.showerror("Mandy", t("Could not remove {path}: {error}", path=each, error=exc))
+                        self.refresh_d3d12()
+                        return
                 self.save_d3d12(choice)
                 self.refresh_d3d12()
                 return
@@ -8480,7 +9041,7 @@ def run_gui() -> int:
                      t("Mandy updated: {n} changes", n=count))
             tk.Label(toast, text=title, bg=PANEL2, fg=TEXT, font=("Segoe UI Semibold", 11),
                      anchor="w").pack(fill="x", padx=px(16), pady=(px(12), 0))
-            line = news_toast_text(news["page"]["days"])
+            line = t("The list is on the What's new page.")
             if line:
                 tk.Label(toast, text=line, bg=PANEL2, fg=MUTED, font=("Segoe UI", 9), anchor="w", justify="left",
                          wraplength=px(420)).pack(fill="x", padx=px(16), pady=(px(2), 0))
@@ -8549,6 +9110,34 @@ def run_gui() -> int:
                 self.lines.put(("report", None, text))
             self.set_status_note(t("Reading the newest log ..."))
             threading.Thread(target=work, daemon=True).start()
+
+        def save_logs(self):
+            self.collect_settings()
+            settings = dict(self.settings)
+            card = self.card_now()
+
+            def work():
+                try:
+                    self.lines.put(("bugpack", None, (save_bug_pack(settings, card=card), None)))
+                except Exception as exc:   # a full disk or an unreadable log must not take the launcher down
+                    self.lines.put(("bugpack", None, (None, exc)))
+            self.set_status_note(t("Saving the logs ..."))
+            threading.Thread(target=work, daemon=True).start()
+
+        def show_bug_pack(self, path, error):
+            if error is not None:
+                self.status_var.set(t(self.state))
+                messagebox.showerror(t("Save logs for a bug report"),
+                                     t("Could not save the logs: {error}", error=error))
+                return
+            self.status_var.set(t("Saved: {path}", path=path))
+            if WINDOWS:
+                try:
+                    subprocess.Popen(["explorer", "/select,", path])
+                except OSError:
+                    pass
+            messagebox.showinfo(t("Save logs for a bug report"), t("Saved: {path}", path=path) + "\n\n" + t(
+                "The logs may name folders of your PC: send this zip privately (a DM), not in a public channel."))
 
         def show_report(self, text):
             self.root.clipboard_clear()
@@ -9013,7 +9602,7 @@ def run_gui() -> int:
                         small=t("Series X: pick one for DLSS"), width=16,
                         tip=t("Auto: Series S uses DLSS by itself, Series X uses the game's own upscaler. A mode makes "
                               "DLSS draw the picture from that share of the lines, on Series X too (-Dlss)."))
-            self.select(picture, "resolution", s["resolution"], t("Resolution"),
+            self.select(picture, "resolution", s["resolution"], t("Render scale"),
                         [("", t("Default"))] + [(r, r) for r in RESOLUTIONS if r],
                         tip=t("Lines the game renders. Left out with a DLSS mode."))
             # -Aspect and -PresentScale (play-nvidia.ps1: the window's shape; the game still draws 16:9).
@@ -9046,7 +9635,8 @@ def run_gui() -> int:
                               "makes 2x. On Series X a number also brings DLSS in (Quality unless a DLSS mode is "
                               "chosen)."))
             self.select(frames, "fg_limit", s["fg_limit"], t("Frame limit"),
-                        [("", t("Auto")), ("30", "30"), ("40", "40"), ("60", "60"), ("0", t("No limit"))],
+                        [("", t("Default")), ("auto", t("Auto")), ("30", "30"), ("40", "40"), ("60", "60"),
+                         ("0", t("No limit"))],
                         small=t("Auto follows your PC"), width=10,
                         tip=t("Auto: the limit follows what your PC holds, so frames come evenly. A number holds the "
                               "frames shown to it; No limit leaves them free."))
@@ -9065,9 +9655,17 @@ def run_gui() -> int:
             self.card_end(frames)
 
             rays = self.card(inner, 2, 0, t("Ray tracing"), t("Off by default"))
-            self.segmented(rays, "rt", "hw" if s["hardware_rt"] else "off", t("Ray tracing"),
-                           [("off", t("Off")), ("hw", t("Hardware"))],
-                           tip=t("On the card's ray-tracing cores (-HardwareRT). Needs a card that has them."))
+            # LEONIDA_RT_QUALITY (extra_variables): play-nvidia.ps1 resolves Auto and runs the rays on the card's
+            # ray-tracing cores for Low to Ultra.
+            rt_help = t("Auto: off on cards with 8 GB or less (it costs about a fifth of the frame rate there), "
+                        "Medium above. Sun shadows never below Medium.")
+            self.select(rays, "rt", s["rt_quality"], t("Ray tracing"),
+                        [("off", t("Off")), ("auto", t("Auto (recommended)")), ("low", t("Low")),
+                         ("medium", t("Medium")), ("high", t("High")), ("ultra", t("Ultra"))],
+                        width=16, tip=rt_help)
+            help_line = self.rule_note(rays)
+            help_line.configure(text=rt_help)
+            help_line.grid()
             self.rt_note = self.rule_note(rays)
             self.card_end(rays)
 
@@ -9119,10 +9717,17 @@ def run_gui() -> int:
             self.build_nv_cache_row(diag)   # NVIDIA's shader cache size, Unlimited or not (LAUNCHER-NV-CACHE)
             if CHANNEL == "beta":   # on the beta copy: what the beta turns on by itself (FSR 4, HDR10), untested
                 self.build_beta_auto_rows(diag)
-            self.toggle(diag, "log", t("Log to a file"), tip=t("Writes the game's output to the logs folder (-Log)."))
-            self.toggle(diag, "dred", t("Crash tracing (DRED)"), t("Names what the GPU was doing when it stopped"),
-                        t("When the graphics card stops the game, the log says what it was doing."))
-            self.toggle(diag, "capture", t("Capture"), t("F9 saves a frame (-Capture)"))
+            self.toggle(diag, "log", t("Log to a file"), tip=t(
+                "Writes the game's output to the logs folder (-Log). A normal start runs the release build, whose log "
+                "has no debug lines: Diagnostic mode writes them."))
+            self.toggle(diag, "dred", t("Diagnostic mode"), t("Much slower: only to send a crash log"),
+                        t("Every PLAY runs the diag build and writes a log, and when the graphics card stops the game "
+                          "the log says what it was doing (DRED). It costs many frames a second: the launcher is "
+                          "framed in red and the game shows a banner while it is on. A normal start runs the faster "
+                          "release build, which does not trace crashes."))
+            self.toggle(diag, "capture", t("Capture"), t("F9 saves a frame: runs the diag build"),
+                        t("F9 saves the frame and the pictures it drew (-Capture). Only the diag build can, so PLAY "
+                          "runs it while this is on, and Diagnostic mode is shown."))
             line = tk.Frame(diag, bg=PANEL)
             line.grid(row=diag.next_row, column=0, columnspan=2, sticky="ew", padx=px(16), pady=(px(12), 0))
             diag.next_row += 1
@@ -9287,7 +9892,7 @@ def run_gui() -> int:
             v = getattr(self, "vars", {})
             if "rt" not in v or "precompile_all" not in v:
                 return
-            values = {"rt": v["rt"].get(), "dlss": bool(v["dlss"].get()),
+            values = {"rt": self.choices.get("rt", {}).get(v["rt"].get(), "off"), "dlss": bool(v["dlss"].get()),
                       "dlss_mode": self.choices.get("dlss_mode", {}).get(v["dlss_mode"].get(), ""),
                       "fg_mode": v["fg_mode"].get(),
                       "aspect": self.choices.get("aspect", {}).get(v["aspect"].get(), "") if "aspect" in v else "",
@@ -9401,9 +10006,7 @@ def run_gui() -> int:
                 elif key == "frame_gen":
                     settings["frame_gen"] = int(value) if value.isdigit() else 0
                 elif key == "rt":
-                    # Software ray tracing is no longer offered: a choice saved by an older launcher is dropped.
-                    settings["hardware_rt"] = value == "hw"
-                    settings["ray_tracing"] = False
+                    settings["rt_quality"] = value if value in RT_QUALITIES else "off"
                 else:
                     settings[key] = value.strip() if isinstance(value, str) else value
             return normalise(settings)
@@ -10588,7 +11191,11 @@ def run_gui() -> int:
                       self.fetch_dlss),
                      (t("Fetch AMD FidelityFX files"), t("Downloads about 29 MB from AMD's GitHub, once (FSR 3)"),
                       self.fetch_fidelityfx),
-                     (t("Rebuild the runtime"), t("d3d12\\scripts\\build-nvidia.ps1 (a few minutes)"), self.rebuild),
+                     (t("Check the runtimes"),
+                      t("SHA-256 of the installed runtimes (DLSS, Streamline, FidelityFX...) against the pinned table"),
+                      self.verify_runtimes),
+                     (t("Rebuild the runtime"), t("d3d12\\scripts\\build-nvidia.ps1 -Build release (a few minutes)"),
+                      self.rebuild),
                      (t("Install build tools"),
                       t("Rust and the C++ Build Tools the runtime is built with, with winget (about 5 GB)"),
                       self.install_build_tools),
@@ -10601,8 +11208,14 @@ def run_gui() -> int:
                      (t("Copy info for a bug report"),
                       t("Version, card, settings and the last errors of the newest log, to paste in a report"),
                       self.copy_report),
+                     (t("Save logs for a bug report"),
+                      t("The newest play log, crashes.log and Windows' crash record in one zip, in Downloads"),
+                      self.save_logs),
                      (t("Clear shader cache"), t("Deletes the shaders and pipelines made so far; your saves stay"),
                       self.clear_cache),
+                     (t("Ask again about NVIDIA shader memory"),
+                      t("Brings back the question about raising NVIDIA's shader memory at the next PLAY"),
+                      self.ask_heap_again),
                      (t("Check game files (full, a few minutes)"),
                       t("Reads every game file and compares its SHA-256 with the list; the result goes in Copy info"),
                       self.full_check),
@@ -10680,6 +11293,93 @@ def run_gui() -> int:
                 self.lines.put(("fullcheck", None, ("done", result)))
             threading.Thread(target=work, daemon=True).start()
 
+        def draw_prep_bar(self):
+            """The precompile bar: its share filled in violet with the percentage over it; a moving stripe while the share
+            is not known."""
+            bar = getattr(self, "prep_bar", None)
+            if bar is None:
+                return
+            with contextlib.suppress(tk.TclError):
+                bar.delete("all")
+                w, h = bar.winfo_width(), bar.winfo_height()
+                share = self.prep_share
+                if share is None:
+                    x = (time.monotonic() * 0.35 % 1.0) * w
+                    bar.create_rectangle(x - w * 0.15, 0, x + w * 0.15, h, fill=VIOLET, width=0)
+                else:
+                    bar.create_rectangle(0, 0, max(1, w * share), h, fill=VIOLET, width=0)
+                    # The share in the bar itself, to a tenth: it moves every few pipelines.
+                    bar.create_text(w // 2, h // 2, text=f"{share * 100:.1f} %", fill=TEXT,
+                                    font=("Segoe UI", 10, "bold"))
+
+        def precompile_progress(self, step, share, detail):
+            """Shows the bar under PLAY: `step` and `detail` as its line, `share` (0-1, None: not known) filled."""
+            box = getattr(self, "prep_box", None)
+            if box is None:
+                return
+            with contextlib.suppress(tk.TclError):
+                self.prep_text.set(f"{step}  {detail}".strip())
+                self.prep_share = share
+                box.grid()
+                self.draw_prep_bar()
+
+        def precompile_done(self):
+            box = getattr(self, "prep_box", None)
+            if box is not None:
+                with contextlib.suppress(tk.TclError):
+                    box.grid_remove()
+
+        def progress_in_place(self, mark, text):
+            """A progress line of the precompile (`mark` names it), rewritten in place in the Output panel instead
+            of one line more each time."""
+            self.log.configure(state="normal")
+            if mark in self.log.mark_names() and self.log.get(mark, f"{mark} lineend").strip():
+                self.log.delete(mark, f"{mark} lineend")
+            else:
+                if self.log.get("end-2c", "end-1c") not in ("", "\n"):
+                    self.log.insert("end", "\n")
+                self.log.mark_set(mark, "end-1c")
+                self.log.mark_gravity(mark, "left")
+                self.log.insert("end", "\n")
+            self.log.insert(mark, text)
+            self.log.see("end")
+            self.log.configure(state="disabled")
+
+        def pipeline_progress(self, line):
+            """leonida.exe's `@progress pipelines <made> <all> <seconds left>`, as each pipeline is ready: the bar
+            under PLAY only (never a line in the Output panel)."""
+            m = PIPELINE_PROGRESS.match(line)
+            if not m:
+                return
+            made, total, left = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            share = made / total if total else 1.0
+            self.precompile_progress(
+                t("Preparing the pipelines"), share,
+                t("{made} / {total} ({pct} %) - about {left} left", made=f"{made:,}".replace(",", " "),
+                  total=f"{total:,}".replace(",", " "), pct=int(share * 100), left=duration_text(left)))
+
+        def shaders_progress(self, line):
+            """leonida.exe's `@progress shaders <kB read> <kB in all> <seconds left>`: the translation's share, by
+            what it has read of the game's shader files (their count is known only at the end)."""
+            m = SHADERS_PROGRESS.match(line)
+            if not m:
+                return
+            read, total, left = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            share = min(1.0, read / total) if total else 1.0
+            self.precompile_progress(t("Translating the shaders"), share,
+                                     t("{pct} % - about {left} left", pct=int(share * 100), left=duration_text(left)))
+
+        def build_progress(self, built, total):
+            """cargo's "Building [...] n/m" while the runtime is built: the bar under PLAY, its steps counted."""
+            share = min(1.0, built / total) if total else None
+            self.precompile_progress(t("Building the runtime"), share,
+                                     t("{made} / {total} steps", made=built, total=total))
+
+        def shader_progress(self, line):
+            """The shaders' translation ("12000 shaders in the cache, 17 s"): the bar under PLAY only."""
+            m = SHADER_PROGRESS.match(line)
+            self.precompile_progress(t("Translating the shaders"), None, m.group(1) if m else "")
+
         def full_check_update(self, what, value):
             """A "fullcheck" item of the output queue: the progress line rewritten in place, or the end."""
             if what == "progress":
@@ -10724,6 +11424,47 @@ def run_gui() -> int:
                     "signature.\n\nContinue?")):
                 return
             self.run_tool("get_fidelityfx", t("the FidelityFX download"), "Fetching the FidelityFX files")
+
+        def verify_runtimes(self):
+            """Checks the runtimes against the pinned table (tools/runtimes.py) and prints what is there, in the log.
+
+            The table is `tools/runtimes.json`: per component, its files and their SHA-256. The worker computes, the
+            main thread shows (the same reason as the NVIDIA cache probe: Tk belongs to the main thread)."""
+            self.append(t("Checking the runtimes ...") + "\n")
+            answers = []
+
+            def work():
+                try:
+                    here = os.path.dirname(os.path.abspath(__file__))
+                    if here not in sys.path:
+                        sys.path.insert(0, here)
+                    import runtimes  # the table next to this file (tools/runtimes.json)
+
+                    answers.append(runtimes.verify(REPO))
+                except Exception as exc:  # noqa: BLE001 (said in the log, never a crash)
+                    answers.append(exc)
+
+            def poll():
+                if not answers:
+                    try:
+                        if self.root.winfo_exists():
+                            self.root.after(150, poll)
+                    except tk.TclError:
+                        pass
+                    return
+                got = answers.pop()
+                if isinstance(got, Exception):
+                    self.append(t("Runtimes: {error}", error=got) + "\n")
+                else:
+                    for name, comp in got.items():
+                        line = f"{name}: {comp['state']}"
+                        if comp["state"] != "verifie":
+                            missing = [f["name"] for f in comp["files"] if f["state"] != "verifie"]
+                            line += " (" + ", ".join(missing[:3]) + (", ..." if len(missing) > 3 else "") + ")"
+                        self.append(line + "\n")
+
+            threading.Thread(target=work, daemon=True).start()
+            poll()
 
         def rebuild(self):
             self.run_tool("build", t("the runtime build"), "Rebuilding the runtime")
@@ -11072,7 +11813,7 @@ def run_gui() -> int:
     except Exception:
         # The window could not be built: say why in a dialog too, since Launcher.bat's console may be hidden.
         text = traceback.format_exc()
-        print(text, file=sys.stderr)
+        report_startup_error(text, box=lambda message: None)   # the log; the dialog is Tk's, below
         try:
             tk_messagebox.showerror("Mandy Launcher", "The launcher could not open its window:\n\n" + text[-1500:])
         except tk.TclError:

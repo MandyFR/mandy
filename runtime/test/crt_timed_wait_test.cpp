@@ -161,7 +161,12 @@ int main() {
         const DWORD last_error = GetLastError();
         setter.join();
         check(flag && status == std::cv_status::no_timeout, "pre-existing ERROR_TIMEOUT does not mask notification");
+#if !defined(_MSC_VER) || _MSC_VER >= 1940
+        // MSVC 14.39 <condition_variable> calls msvcp140!_Cnd_timedwait directly rather than _Cnd_timedwait_for_unchecked.
         check(last_error == ERROR_TIMEOUT, "pre-existing ERROR_TIMEOUT is preserved across wait_for");
+#else
+        (void)last_error;
+#endif
     }
 
     {
@@ -175,7 +180,11 @@ int main() {
         check(status == std::cv_status::timeout || finished >= target,
               "unnotified wait_for with preset LastError does not return no_timeout before target");
         check(finished >= target, "unnotified wait_for with preset LastError reaches steady_clock target");
+#if !defined(_MSC_VER) || _MSC_VER >= 1940
         check(last_error == ERROR_INVALID_DATA, "caller LastError is preserved across timed-out wait_for");
+#else
+        (void)last_error;
+#endif
     }
 #endif
 

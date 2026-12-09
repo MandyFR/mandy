@@ -1,3 +1,4 @@
+
 //! XMA2, the console's hardware audio codec: mono or stereo WMA Pro frames of
 //! 512 samples per channel, packed into 2048-byte packets.
 //!
@@ -78,8 +79,40 @@ pub struct Frame {
 /// Bit positions in a buffer of packets, skipping each packet's header and
 /// the packets of other streams.
 struct Cursor<'a> {
-    data: &'a [u8],
+    data: PacketInput<'a>,
     pos: usize,
+}
+
+#[derive(Clone, Copy)]
+struct PacketInput<'a> {
+    first: &'a [u8],
+    second: &'a [u8],
+}
+
+impl PacketInput<'_> {
+    fn len(self) -> usize {
+        self.first.len() + self.second.len()
+    }
+
+    fn byte(self, at: usize) -> Option<u8> {
+        if at < self.first.len() {
+            self.first.get(at).copied()
+        } else {
+            self.second.get(at - self.first.len()).copied()
+        }
+    }
+
+    fn packet(self, index: usize) -> Option<Packet> {
+        if index.checked_mul(PACKET_BYTES)? < self.first.len() {
+            packet(self.first, index)
+        } else {
+            packet(self.second, index - self.first.len() / PACKET_BYTES)
+        }
+    }
+
+    fn follow(self, index: usize) -> Option<usize> {
+        index.checked_add(1 + self.packet(index)?.skip as usize)
+    }
 }
 
 impl Cursor<'_> {
@@ -88,12 +121,11 @@ impl Cursor<'_> {
             // Leaving a packet: jump over the other streams' packets.
             let previous = self.pos / PACKET_BITS;
             if previous > 0 {
-                let skip = packet(self.data, previous - 1)?.skip as usize;
-                self.pos = (previous + skip) * PACKET_BITS;
+                self.pos = self.data.follow(previous - 1)? * PACKET_BITS;
             }
             self.pos += HEADER_BITS;
         }
-        let byte = *self.data.get(self.pos / 8)?;
+        let byte = self.data.byte(self.pos / 8)?;
         let bit = (byte >> (7 - self.pos % 8)) & 1;
         self.pos += 1;
         Some(bit as u32)
@@ -112,11 +144,11 @@ impl Cursor<'_> {
         }
         let at = self.pos / 8;
         let shift = self.pos % 8;
-        let first = *self.data.get(at)?;
+        let first = self.data.byte(at)?;
         let byte = if shift == 0 {
             first
         } else {
-            (first << shift) | (self.data.get(at + 1)? >> (8 - shift))
+            (first << shift) | (self.data.byte(at + 1)? >> (8 - shift))
         };
         self.pos += 8;
         Some(byte)
@@ -126,6 +158,57 @@ impl Cursor<'_> {
 /// Reads the frame starting at bit `start` (a frame start inside a packet's
 /// payload) of `data`, a buffer of whole packets of one stream.
 pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
+    let input = PacketInput { first: data, second: &[] };
+    read_frame_from(input, start).map(|(frame, _)| frame)
+}
+
+/// Completes a frame from the current input using an already published second
+/// input. The offsets use the concatenated address space, including headers.
+pub fn read_split_frame(first: &[u8], second: &[u8], start: usize) -> Option<Frame> {
+    if first.is_empty()
+        || second.is_empty()
+        || !first.len().is_multiple_of(PACKET_BYTES)
+        || !second.len().is_multiple_of(PACKET_BYTES)
+        || start / 8 >= first.len()
+    {
+        return None;
+    }
+    let data = PacketInput { first, second };
+    let first_packet = start / PACKET_BITS;
+    let header = data.packet(first_packet)?;
+    if header.frames == 0 || start % PACKET_BITS < HEADER_BITS + header.first_frame_bit as usize {
+        return None;
+    }
+    let (frame, end) = read_frame_from(data, start)?;
+    if (end - 1) / 8 < first.len() {
+        return None;
+    }
+
+    // The following packet must explicitly carry this frame. A packet wholly
+    // occupied by the continuation cannot also declare a new frame start.
+    let last = (end - 1) / PACKET_BITS;
+    let mut index = data.follow(first_packet)?;
+    while index < last {
+        if !carries(data.packet(index)?, PACKET_BITS - HEADER_BITS) {
+            return None;
+        }
+        index = data.follow(index)?;
+    }
+    let needed = (end - 1) % PACKET_BITS + 1 - HEADER_BITS;
+    (index == last && carries(data.packet(last)?, needed)).then_some(frame)
+}
+
+fn carries(header: Packet, bits: usize) -> bool {
+    let count = header.first_frame_bit as usize;
+    if bits == PACKET_BITS - HEADER_BITS {
+        // A whole continuation packet has no frame starts. 0x7fff also marks that case.
+        header.frames == 0 && (count == bits || count == 0x7fff)
+    } else {
+        count == bits
+    }
+}
+
+fn read_frame_from(data: PacketInput<'_>, start: usize) -> Option<(Frame, usize)> {
     let mut cursor = Cursor { data, pos: start };
     let bits = cursor.bits(LENGTH_BITS)? as usize;
     if bits <= LENGTH_BITS as usize || bits == 0x7fff {
@@ -142,20 +225,23 @@ pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
     }
     let end = cursor.pos;
     let next = next_frame(data, start, end);
-    Some(Frame {
-        data: out,
-        bits,
-        start,
-        next,
-    })
+    Some((
+        Frame {
+            data: out,
+            bits,
+            start,
+            next,
+        },
+        end,
+    ))
 }
 
 /// Where the frame after the one at `start`..`end` begins: right after it,
 /// unless it was the last frame to begin in its packet and the rest of that
 /// packet is padding.
-fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
+fn next_frame(data: PacketInput<'_>, start: usize, end: usize) -> Option<usize> {
     let index = start / PACKET_BITS;
-    let header = packet(data, index)?;
+    let header = data.packet(index)?;
     let mut at = index * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
     let mut number = 0;
     while at < start {
@@ -175,16 +261,20 @@ fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
     // A frame that ends in a packet where no frame begins (the tail of a frame
     // that crossed packets, then padding) is the last one before the next
     // packet that has frames.
-    let ends_in_packet_without_frames =
-        end / PACKET_BITS != index && !end.is_multiple_of(PACKET_BITS) && packet(data, end / PACKET_BITS)?.frames == 0;
-    if end.is_multiple_of(PACKET_BITS) || (last && end / PACKET_BITS == index) || ends_in_packet_without_frames {
+    let ends_in_packet_without_frames = end / PACKET_BITS != index
+        && !end.is_multiple_of(PACKET_BITS)
+        && data.packet(end / PACKET_BITS)?.frames == 0;
+    if end.is_multiple_of(PACKET_BITS)
+        || (last && end / PACKET_BITS == index)
+        || ends_in_packet_without_frames
+    {
         // The next frame begins in the next packet of this stream that has one;
         // a packet with none (a frame spans all of it) holds no start.
-        let mut next = (end - 1) / PACKET_BITS + 1 + packet(data, (end - 1) / PACKET_BITS)?.skip as usize;
-        let mut header = packet(data, next)?;
+        let mut next = data.follow((end - 1) / PACKET_BITS)?;
+        let mut header = data.packet(next)?;
         while header.frames == 0 {
-            next += 1 + header.skip as usize;
-            header = packet(data, next)?;
+            next = data.follow(next)?;
+            header = data.packet(next)?;
         }
         end = next * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
     }
@@ -546,6 +636,16 @@ impl Channel {
     }
 }
 
+/// The state a [`Decoder`] takes from one frame into the next, so another
+/// decoder can go on with the stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Carry {
+    /// Each channel's last block length (an unused channel's as new).
+    pub block_len: [u16; 2],
+    /// Half a frame of overlap per channel, interleaved.
+    pub samples: Vec<i16>,
+}
+
 /// Decodes the frames of one mono or stereo stream.
 #[derive(Clone)]
 pub struct Decoder {
@@ -669,6 +769,47 @@ impl Decoder {
             self.ch[c].out.copy_within(FRAME_SAMPLES.., 0);
         }
         result
+    }
+
+    /// What this decoder takes into its next frame: each channel's last
+    /// block length and the half frame of overlap still to be added to. The
+    /// console's XMA contexts of one voice hand it on through an overlap
+    /// buffer.
+    pub fn carry(&self) -> Carry {
+        let mut samples = Vec::with_capacity(FRAME_SAMPLES / 2 * self.channels);
+        for i in 0..FRAME_SAMPLES / 2 {
+            for c in 0..self.channels {
+                samples.push(to_i16(self.ch[c].out[i]));
+            }
+        }
+        Carry {
+            block_len: [0, 1].map(|c| self.ch[c].prev_block_len as u16),
+            samples,
+        }
+    }
+
+    /// Goes on from what a decoder of the same channel count carried
+    /// ([`Decoder::carry`]). False, and the decoder left as new, for a carry
+    /// of another channel count or a block length no frame has.
+    pub fn resume(&mut self, carry: &Carry) -> bool {
+        self.reset();
+        if carry.samples.len() != FRAME_SAMPLES / 2 * self.channels {
+            return false;
+        }
+        let lengths_ok = (0..self.channels).all(|c| {
+            let len = usize::from(carry.block_len[c]);
+            (MIN_SUBFRAME..=FRAME_SAMPLES).contains(&len) && len.is_power_of_two()
+        });
+        if !lengths_ok {
+            return false;
+        }
+        for c in 0..self.channels {
+            self.ch[c].prev_block_len = usize::from(carry.block_len[c]);
+            for i in 0..FRAME_SAMPLES / 2 {
+                self.ch[c].out[i] = f32::from(carry.samples[i * self.channels + c]) / 32768.0;
+            }
+        }
+        true
     }
 
     /// The overlap left after the last frame, then silence: half a frame of
@@ -1180,6 +1321,57 @@ fn to_i16(v: f32) -> i16 {
 mod tests {
     use super::*;
 
+    /// A decoder resumed from another's carry has the same overlap (to one
+    /// 16-bit step) and block lengths, so it flushes the same tail; a carry
+    /// of another channel count or with a block length no frame has is
+    /// refused.
+    #[test]
+    fn a_carried_stream_goes_on_in_another_decoder() {
+        let mut first = Decoder::new(2, 48_000);
+        for c in 0..2 {
+            first.ch[c].prev_block_len = 256 >> c;
+            let gain = if c == 0 { 0.5 } else { -0.125 };
+            for i in 0..FRAME_SAMPLES / 2 {
+                first.ch[c].out[i] = (i as f32 / 40.0).sin() * gain;
+            }
+        }
+        let carry = first.carry();
+        assert_eq!(carry.block_len, [256, 128]);
+        assert_eq!(carry.samples.len(), FRAME_SAMPLES);
+        let mut next = Decoder::new(2, 48_000);
+        assert!(next.resume(&carry));
+        assert_eq!(
+            [next.ch[0].prev_block_len, next.ch[1].prev_block_len],
+            [256, 128]
+        );
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        first.flush(&mut a);
+        next.flush(&mut b);
+        assert_eq!(a.len(), b.len());
+        assert!(
+            a.iter().zip(&b).all(|(x, y)| x.abs_diff(*y) <= 1),
+            "the same tail"
+        );
+        assert!(a.iter().any(|&s| s != 0));
+
+        assert!(
+            !Decoder::new(1, 48_000).resume(&carry),
+            "another channel count"
+        );
+        let bad = Carry {
+            block_len: [100, 256],
+            ..carry
+        };
+        let mut refused = Decoder::new(2, 48_000);
+        assert!(!refused.resume(&bad), "not a block length");
+        let mut tail = Vec::new();
+        refused.flush(&mut tail);
+        assert!(
+            tail.iter().all(|&s| s == 0),
+            "a refused carry leaves the decoder as new"
+        );
+    }
+
     /// Writes `value` as `n` bits, MSB first, at bit `pos`.
     fn put_bits(data: &mut [u8], pos: usize, n: u32, value: u32) {
         for i in 0..n as usize {
@@ -1231,6 +1423,37 @@ mod tests {
         assert_eq!(frame.bits, bits);
         assert_eq!(frame.next, Some(3 * PACKET_BITS + HEADER_BITS));
         assert_eq!(read_frame(&data, 3 * PACKET_BITS + HEADER_BITS).unwrap().next, None);
+
+        let (input, continuation) = data.split_at(PACKET_BYTES);
+        let split = read_split_frame(input, continuation, second).unwrap();
+        assert_eq!(split.data, frame.data);
+        assert_eq!(split.bits, frame.bits);
+        assert_eq!(split.next, frame.next);
+        assert!(read_split_frame(input, continuation, HEADER_BITS).is_none());
+
+        // The last continuation packet actually provides 64 bits.
+        data[2 * PACKET_BYTES..2 * PACKET_BYTES + 4]
+            .copy_from_slice(&header(0, 63).to_be_bytes());
+        let (input, continuation) = data.split_at(PACKET_BYTES);
+        assert!(read_split_frame(input, continuation, second).is_none());
+    }
+
+    #[test]
+    fn split_frame_follows_the_full_packet_skip() {
+        let mut data = vec![0u8; 257 * PACKET_BYTES];
+        let last = 256 * PACKET_BITS;
+        let start = PACKET_BITS - 8;
+        put_bits(&mut data, 0, 32, (1 << 26) | ((start as u32 - 32) << 11) | 0xff);
+        put_bits(&mut data, last, 32, 23 << 11);
+        put_bits(&mut data, start, 8, 31 >> 7);
+        put_bits(&mut data, last + HEADER_BITS, 7, 31 & 0x7f);
+        put_bits(&mut data, last + HEADER_BITS + 7, 16, 0x4123);
+        let joined = read_frame(&data, start).unwrap();
+        let (input, continuation) = data.split_at(PACKET_BYTES);
+        let split = read_split_frame(input, continuation, start).unwrap();
+        assert_eq!(split.data, joined.data);
+        assert_eq!(split.bits, 31);
+        assert_eq!(split.next, None);
     }
 
     /// The direct sum `imdct_half` stands for (FFmpeg's naive inverse MDCT:
@@ -1453,8 +1676,9 @@ mod tests {
         data[PACKET_BYTES..2 * PACKET_BYTES].fill(0xee);
         for edge in [HEADER_BITS + 8, PACKET_BITS, 3 * PACKET_BITS] {
             for pos in edge - 8..=edge {
-                let mut bytes = Cursor { data: &data, pos };
-                let mut bits = Cursor { data: &data, pos };
+                let input = PacketInput { first: &data, second: &[] };
+                let mut bytes = Cursor { data: input, pos };
+                let mut bits = Cursor { data: input, pos };
                 let expected = bits.bits(8).map(|v| v as u8);
                 assert_eq!(bytes.byte(), expected, "bit {pos}");
                 if expected.is_some() {

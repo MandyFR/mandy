@@ -79,6 +79,17 @@ pub const VIEW_BIAS_MASK: u32 = 15 << VIEW_BIAS_SHIFT;
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
+/// In a [`SLOT_STRIDES`] dword: [`VIEW_SIGNED`] without [`VIEW_INTEGER`] (no
+/// buffer view has it), the word of a view heap slot that shows a host
+/// ray-tracing structure (`leonida-gpu`'s `HostHeap::refresh_tlas` and its
+/// structure views), with [`super::structure_slots`] on. Every other making
+/// of the slot writes its own word. A program that picks a structure from the
+/// view heap then traces only a slot with it and takes any other as a miss:
+/// another descriptor read as a structure is undefined, and on AMD RDNA 2 the
+/// walk took its bytes as a node address and removed the device at the
+/// world's first frames. After an earlier port's d6fd4bf (`SHIFT_STRUCTURE`) and
+/// tyr0nsur/Darner 84192255 (GPL-3.0).
+pub const VIEW_STRUCTURE: u32 = VIEW_SIGNED;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 /// LOCAL (port of fxceless/victory-fork PR #1216, GamingRipperDoc): the
@@ -131,6 +142,22 @@ pub const SLOT_FAULTS: u8 = 253;
 pub const SLOT_TLAS_BASE: u8 = 230;
 /// Last root SRV slot of [`SLOT_TLAS_BASE`]'s range.
 pub const SLOT_TLAS_MAX: u8 = 241;
+/// With `LEONIDA_HW_RT_POSITIONS=1` (`rayquery.rs`): the root UAV
+/// `u<SLOT_HIT_POOL>` in [`ROOT_CBV_SPACE`], read only, is the host's pool of
+/// hit-triangle positions (`leonida-gpu`'s `hwrt::positions`), and the root
+/// UAV `u<SLOT_HIT_ARRAYS + k>` the instance array of the top level bound at
+/// `t<SLOT_TLAS_BASE + k>`: one dword an instance, the pool offset of the
+/// copy of the bottom level it names (`u32::MAX`: none). At such an offset:
+/// dword 0 the geometry count G, dwords 1..=G each geometry's first triangle,
+/// dword G + 1 the triangles in all; triangle `n` at byte `4 * (G + 2) + 36 *
+/// n`, three float3 positions, the geometry's transform applied. The user-data
+/// dword [`USER_HIT_POSITIONS`] gives the pool's size. (Ported from
+/// TrustNo1/Darner 75577da4, GPL-3.0; the layout is that of the port
+/// its README credits.) `u254` is free as a UAV here ([`SLOT_MEMORY`] is the
+/// SRV `t254`).
+pub const SLOT_HIT_POOL: u8 = 254;
+/// See [`SLOT_HIT_POOL`]: the first of twelve root UAVs, beside the structures'.
+pub const SLOT_HIT_ARRAYS: u8 = SLOT_TLAS_BASE;
 /// A mesh program translated as compute (the host has no mesh shaders): the
 /// root UAV `u<SLOT_MESH_OUT>` takes what the mesh outputs would, one
 /// [`MeshOut`] slot per group, for the pass-through vertex shader
@@ -212,6 +239,12 @@ pub const USER_PACK_GROUPS: u32 = 0x109;
 /// metadata's `slot` and `dword` are 0. (0x108 in trustno1-coder/VIctory-NVIDIA, where it was
 /// free; here it is [`USER_PACK_Y`].)
 pub const USER_PIXEL_MASK: u32 = 0x10a;
+/// `RootType::Other` code of a user-data dword the host computes: the bytes
+/// of the pool of hit-triangle positions bound at [`SLOT_HIT_POOL`] and the
+/// instance arrays beside it, 0 when they are not bound (no pool): the
+/// program then reads neither and keeps its made-up triangle. (0x10A in
+/// TrustNo1/Darner, where it was free; here it is [`USER_PIXEL_MASK`].)
+pub const USER_HIT_POSITIONS: u32 = 0x10b;
 
 /// The pixels of a 2x2 quad that the console's 64-bit sample mask (`OMSetSampleMaskX`) keeps, as
 /// [`USER_PIXEL_MASK`] holds them: bit `i` is sample 0 of pixel `i`, whose 16 samples are bits

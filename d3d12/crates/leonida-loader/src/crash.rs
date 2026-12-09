@@ -17,7 +17,7 @@ use windows_sys::Win32::Foundation::{
 };
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, M128A, RtlLookupFunctionEntry,
+    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, EXCEPTION_RECORD, M128A, RtlLookupFunctionEntry,
     RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
 };
 use windows_sys::Win32::System::LibraryLoader::{
@@ -111,6 +111,10 @@ fn title_output() -> String {
 
 /// Installs the handlers; call once before running title code.
 pub fn report_crashes() {
+    // Diagnostics only: the present that empties the counters every frame
+    // (`frame_ends` in leonida-gpu) exists in that build alone.
+    #[cfg(feature = "diagnostics")]
+    leonida_core::title_stats::init();
     unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched.
         unsafe { report_unhandled(info) };
@@ -468,17 +472,32 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
 }
 
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+    // Null pointers, a record or a context are refused before any read (from Darner 1dd4e0cd,
+    // GPL-3.0, itself after an earlier port's fix).
+    if info.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // SAFETY: a non-null EXCEPTION_POINTERS from the system.
+    let pointers = unsafe { &*info };
+    if pointers.ExceptionRecord.is_null() || pointers.ContextRecord.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    use leonida_core::title_stats::{Cat, enter};
+    // `LEONIDA_TITLE_THREAD_STATS` and timeline spans: an exception that reaches us, by what it was.
+    let mut entry = enter(Cat::Exception);
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
-    // SAFETY: the system passes valid exception pointers.
-    if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_ILLEGAL_INSTRUCTION {
+    // SAFETY: the record was checked non-null above.
+    if unsafe { (*pointers.ExceptionRecord).ExceptionCode } == EXCEPTION_ILLEGAL_INSTRUCTION {
         // SAFETY: the faulting thread's context, for the exception being dispatched.
-        let r = unsafe { crate::console_insn::emulate(&mut *(*info).ContextRecord) };
+        let r = unsafe { crate::console_insn::emulate_into(&mut *(*info).ContextRecord, &mut entry) };
         if r != 0 {
             return r;
         }
+        entry.set(Cat::Exception);
     }
     // SAFETY: the system passes valid exception pointers.
     if unsafe { emulate_amd_only(info) } {
+        entry.set(Cat::InsnOther);
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     // SAFETY: as above.
@@ -515,6 +534,54 @@ unsafe fn instruction_bytes(at: usize) -> String {
     hex.join(" ")
 }
 
+/// `buf.len()` bytes of this process from `at`, read through the kernel, which refuses a page that cannot be read
+/// instead of faulting: whether all of them were read.
+fn read_memory(at: usize, buf: &mut [u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut read = 0;
+    // SAFETY: our own process, and a buffer of the length given.
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, buf.as_mut_ptr().cast(), buf.len(), &mut read) };
+    ok != 0 && read == buf.len()
+}
+
+/// The 32 bytes before `at` and the 16 from it, as hex with `|` at `at`; each part read on its own, so a page that
+/// cannot be read leaves out only its part (`??`). `None` if neither reads.
+fn code_around(at: usize) -> Option<String> {
+    code_around_with(at, read_memory)
+}
+
+fn code_around_with(at: usize, read: impl Fn(usize, &mut [u8]) -> bool) -> Option<String> {
+    let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
+    let mut before = [0u8; 32];
+    let mut after = [0u8; 16];
+    let b = at.checked_sub(before.len()).is_some_and(|s| read(s, &mut before));
+    let a = read(at, &mut after);
+    if !a && !b {
+        return None;
+    }
+    let part = |ok: bool, bytes: &[u8]| if ok { hex(bytes) } else { "??".into() };
+    Some(format!("{} | {}", part(b, &before), part(a, &after)))
+}
+
+/// The report's line on the code around the fault, from Darner's crash report (tyr0nsur/Darner `b85fe68`, GPL-3.0-or-later):
+/// the bytes in memory, to hold against the file's at that offset (a code byte that differs, from a bad cached image,
+/// RAM or disk, shows here alone). Reports are posted in public, and nothing of the title goes into one: for the title's
+/// own code (or where that is not known) the line gives the offset in the image and no byte.
+fn code_around_line(at: usize) -> Option<String> {
+    line_for(at, crate::threads::in_title(at))
+}
+
+fn line_for(at: usize, whose: crate::threads::InTitle) -> Option<String> {
+    match whose {
+        crate::threads::InTitle::Offset(offset) => {
+            Some(format!("  code around the fault: the title's, bytes not shown (image offset {offset:#x})"))
+        }
+        crate::threads::InTitle::Unknown => Some("  code around the fault: bytes not shown (title images not known now)".into()),
+        crate::threads::InTitle::No => code_around(at).map(|code| format!("  code in memory around the fault: {code}")),
+    }
+}
+
 /// MSVC's code for a C++ `throw`, and its magic first parameter.
 const CPP_EXCEPTION: i32 = 0xE06D_7363_u32 as i32;
 const CPP_MAGIC: usize = 0x1993_0520;
@@ -523,59 +590,136 @@ const CPP_MAGIC: usize = 0x1993_0520;
 /// where that names the cause (an integer, e.g. an HRESULT; a standard
 /// exception's message).
 ///
+/// `None` where the throw's metadata is null, its catchable-type array empty
+/// or longer than any throw's (a corrupted count is not walked while the
+/// process is failing), or an RVA on the way is 0. (From Darner 1dd4e0cd,
+/// GPL-3.0, itself after an earlier port's fix.)
+///
 /// # Safety
 /// `p` are the parameters of a live MSVC throw (`p[0]` the magic).
-unsafe fn thrown(p: &[usize]) -> String {
-    // SAFETY: the throw's ThrowInfo, its RVAs relative to `p[3]`: catchable
-    // type array at +12 (count, then type RVAs), each type's descriptor at
-    // +4, whose decorated name starts at +16; the object is at `p[1]`.
-    unsafe {
-        let rva = |at: usize| (at as *const u32).read_unaligned() as usize;
-        let types = p[3] + rva(p[2] + 12);
-        let name = |i: usize| {
-            let descriptor = p[3] + rva(p[3] + rva(types + 4 + 4 * i) + 4);
-            std::ffi::CStr::from_ptr((descriptor + 16) as *const std::ffi::c_char)
-                .to_string_lossy()
-        };
-        let first = name(0);
-        let value = match &*first {
-            // int, unsigned, long (HRESULT), unsigned long
-            ".H" | ".I" | ".J" | ".K" if p[1] != 0 => {
-                format!(" = {:#010x}", (p[1] as *const u32).read_unaligned())
-            }
-            // std::exception keeps its message after the table pointer.
-            _ if (0..rva(types)).any(|i| name(i) == ".?AVexception@std@@") => {
-                let message = (p[1] as *const *const std::ffi::c_char).add(1).read();
+unsafe fn thrown(p: &[usize]) -> Option<String> {
+    if p.len() < 4 || p[0] != CPP_MAGIC || p[2] == 0 || p[3] == 0 {
+        return None;
+    }
+    const MAX_CATCHABLE_TYPES: usize = 64;
+    let rva = |at: usize| -> Option<usize> {
+        if at == 0 {
+            return None;
+        }
+        // SAFETY: `at` lies in the throw's metadata of a live MSVC throw.
+        let value = unsafe { (at as *const u32).read_unaligned() } as usize;
+        (value != 0).then_some(value)
+    };
+    // The throw's ThrowInfo, its RVAs relative to `p[3]`: catchable type
+    // array at +12 (count, then type RVAs), each type's descriptor at +4,
+    // whose decorated name starts at +16; the object is at `p[1]`.
+    let types = p[3].checked_add(rva(p[2].checked_add(12)?)?)?;
+    // SAFETY: the catchable type array of a live throw starts with its count.
+    let count = unsafe { (types as *const u32).read_unaligned() } as usize;
+    if count == 0 || count > MAX_CATCHABLE_TYPES {
+        return None;
+    }
+    let name = |i: usize| -> Option<String> {
+        let entry = types.checked_add(4usize.checked_add(i.checked_mul(4)?)?)?;
+        let catchable = p[3].checked_add(rva(entry)?)?;
+        let descriptor = p[3].checked_add(rva(catchable.checked_add(4)?)?)?;
+        let at = descriptor.checked_add(16)?;
+        // SAFETY: a live catchable type points to its TypeDescriptor, whose
+        // decorated name follows the two pointer-sized header fields.
+        Some(unsafe { std::ffi::CStr::from_ptr(at as *const std::ffi::c_char) }.to_string_lossy().into_owned())
+    };
+    // The first entry is read only once the count is checked.
+    let first = name(0)?;
+    let value = match first.as_str() {
+        // int, unsigned, long (HRESULT), unsigned long
+        ".H" | ".I" | ".J" | ".K" if p[1] != 0 => {
+            // SAFETY: the thrown object is a live integer.
+            let value = unsafe { (p[1] as *const u32).read_unaligned() };
+            format!(" = {value:#010x}")
+        }
+        // std::exception keeps its message after the table pointer.
+        _ if (0..count).any(|i| name(i).as_deref() == Some(".?AVexception@std@@")) => {
+            if p[1] == 0 {
+                String::new()
+            } else {
+                let at = p[1].checked_add(std::mem::size_of::<usize>())?;
+                // SAFETY: the object is a live std::exception; its message
+                // pointer follows the table pointer.
+                let message = unsafe { (at as *const *const std::ffi::c_char).read_unaligned() };
                 if message.is_null() {
                     String::new()
                 } else {
-                    format!(": {}", std::ffi::CStr::from_ptr(message).to_string_lossy())
+                    // SAFETY: a std::exception's message is a C string.
+                    format!(": {}", unsafe { std::ffi::CStr::from_ptr(message) }.to_string_lossy())
                 }
             }
-            _ => String::new(),
-        };
-        format!("{first}{value}")
-    }
+        }
+        _ => String::new(),
+    };
+    Some(format!("{first}{value}"))
 }
 
+/// An access violation's kind and address, and what is mapped there; said
+/// unavailable for a record with fewer than the two parameters that hold
+/// them (from Darner 1dd4e0cd).
+fn access_violation_detail(record: &EXCEPTION_RECORD) -> String {
+    if record.NumberParameters < 2 {
+        return format!(
+            " (access violation details unavailable: {} exception parameter(s))",
+            record.NumberParameters
+        );
+    }
+    let p = record.ExceptionInformation;
+    let kind = match p[0] {
+        0 => "read",
+        1 => "write",
+        _ => "execute",
+    };
+    format!(" ({kind} {:#x}: {})", p[1], memory_at(p[1]))
+}
+
+/// Reports the exception; whether it did: not when it was raised by a report
+/// of this thread under way ([`Reporting`]), from the vectored handler or
+/// the unhandled-exception filter alike.
+///
 /// # Safety
 /// See [`report_unhandled`].
-unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
-    // SAFETY: the system passes valid exception pointers.
+unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) -> bool {
+    let Some(_reporting) = Reporting::enter() else {
+        return false;
+    };
+    use std::io::Write as _;
+    // Null pointers, a record or a context are said, not read (from Darner
+    // 1dd4e0cd). Not `eprint!`: see below.
+    // SAFETY: `info` is null or points to the system's EXCEPTION_POINTERS.
+    let missing = match unsafe { info.as_ref() } {
+        None => Some("null exception pointers"),
+        Some(p) if p.ExceptionRecord.is_null() || p.ContextRecord.is_null() => {
+            Some("exception record or context is null")
+        }
+        Some(_) => None,
+    };
+    if let Some(missing) = missing {
+        let text = format!("Leonida: {what}: {missing}\n");
+        let _ = write!(std::io::stderr(), "{text}");
+        if to_file {
+            append_to_log(&text);
+        }
+        return true;
+    }
+    // SAFETY: both pointers were checked above and come from the system.
     let (record, context) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
     let code = record.ExceptionCode;
     let at = record.ExceptionAddress as usize;
     let p = record.ExceptionInformation;
     let detail = if code == EXCEPTION_ACCESS_VIOLATION {
-        let kind = match p[0] {
-            0 => "read",
-            1 => "write",
-            _ => "execute",
-        };
-        format!(" ({kind} {:#x}: {})", p[1], memory_at(p[1]))
+        access_violation_detail(record)
     } else if code == CPP_EXCEPTION && record.NumberParameters >= 4 && p[0] == CPP_MAGIC {
-        // SAFETY: a live MSVC throw.
-        format!(" (C++ {} thrown)", unsafe { thrown(&p) })
+        // SAFETY: the record has the four parameters of an MSVC throw.
+        match unsafe { thrown(&p) } {
+            Some(thrown) => format!(" (C++ {thrown} thrown)"),
+            None => " (C++ exception metadata unavailable)".into(),
+        }
     } else if code == EXCEPTION_ILLEGAL_INSTRUCTION || code == EXCEPTION_PRIV_INSTRUCTION {
         // SAFETY: the CPU refused the instruction at `at`, so it fetched it.
         format!(" (code {})", unsafe { instruction_bytes(at) })
@@ -587,7 +731,6 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     // here: `report` runs inside `extern "system"` exception handlers, where a
     // panic on a closed stderr pipe would abort before the crash log and any
     // saved memory ranges are written.
-    use std::io::Write as _;
     let mut text = String::new();
     let mut line = |l: String| {
         let _ = writeln!(std::io::stderr(), "{l}");
@@ -621,6 +764,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         context.R14,
         context.R15
     ));
+    if let Some(code) = code_around_line(at) {
+        line(code);
+    }
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
     }
@@ -641,13 +787,16 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
             file.display()
         );
     }
+    true
 }
 
 /// Return addresses of the faulting thread's frames, from the faulting
 /// instruction up, by the unwind data of each image (the Windows loader
-/// registered it for title images too). Code without unwind data (our
-/// thunks, leaf functions) is taken to have its return address at `rsp`.
-fn unwind(context: CONTEXT) -> Vec<u64> {
+/// registered it for title images too). A module's code without unwind
+/// data (a leaf function) is taken to have its return address at `rsp`;
+/// at code of ours outside every module the walk stops
+/// ([`goes_on_as_leaf`]).
+pub(crate) fn unwind(context: CONTEXT) -> Vec<u64> {
     let (mut low, mut high) = (0, 0);
     // SAFETY: writes the current thread's stack bounds.
     unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
@@ -670,18 +819,22 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
     let mut aligned = Aligned16(context);
     let context = &mut aligned.0;
     frames.push(context.Rip);
+    let mut first = true;
     while frames.len() < MAX_FRAMES {
         // Stop where reading the stack would fault inside this handler.
-        let rsp = context.Rsp as usize;
-        if rsp < low || rsp + 8 > high {
+        let rsp = context.Rsp;
+        if !on_stack(rsp, low, high) {
             break;
         }
         let mut image = 0;
         // SAFETY: looks up the function table entry covering `Rip`, if any.
         let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
         if entry.is_null() {
-            // SAFETY: `rsp` is inside this thread's stack.
-            context.Rip = unsafe { (rsp as *const u64).read() };
+            if !goes_on_as_leaf(context.Rip, first) {
+                break;
+            }
+            // SAFETY: `rsp` is inside this thread's stack; after a garbage unwind it may not be 8-byte aligned.
+            context.Rip = unsafe { (rsp as *const u64).read_unaligned() };
             context.Rsp += 8;
         } else {
             let (mut data, mut frame) = (null_mut(), 0);
@@ -699,10 +852,64 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
                 )
             };
         }
-        if context.Rip == 0 {
+        first = false;
+        // An older frame's stack pointer is higher: a step that did not move
+        // up read something other than frames.
+        if context.Rip == 0 || context.Rsp <= rsp {
             break;
         }
         frames.push(context.Rip);
+    }
+}
+
+/// Whether a walk goes on from `pc`, which no function table covers, as from a leaf function: its return address
+/// on top of the stack. In a module's code (the title's images are modules too) that is so. Code of ours outside
+/// every module (thunks, relays, the stubs of renderer port #2's patched stores) has no unwind data either, but the
+/// title may enter it by a jump from the middle of a function, and the thunks that call keep their own frame: the
+/// top of the stack is then not a return address, and a walk that took it for one unwound garbage and faulted. The
+/// walk stops there. `first`: `pc` is the faulting one, and where nothing can run (a call through a null or freed
+/// pointer) the call's return address is on top, so the walk goes on once. `VirtualQuery` takes no lock of the
+/// loader's, which a suspended thread (`crate::stacks`) may hold.
+fn goes_on_as_leaf(pc: u64, first: bool) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_IMAGE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_EXECUTE_WRITECOPY, VirtualQuery,
+    };
+    // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: reads the address space's bookkeeping, not `pc` itself.
+    let n = unsafe { VirtualQuery(pc as *const _, &mut info, size_of_val(&info)) };
+    let code = n != 0
+        && info.State == MEM_COMMIT
+        && info.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY) != 0;
+    if code { info.Type == MEM_IMAGE } else { first }
+}
+
+/// Whether the word at `rsp` lies in the stack `low..high`.
+fn on_stack(rsp: u64, low: usize, high: usize) -> bool {
+    rsp >= low as u64 && rsp.checked_add(8).is_some_and(|end| end <= high as u64)
+}
+
+thread_local! {
+    /// This thread is inside [`report`] (plain data: no destructor, see AGENTS.md).
+    static REPORTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// This thread is inside [`report`] while it lives.
+struct Reporting;
+
+impl Reporting {
+    /// `None` if this thread is inside a report already: the exception at hand was raised by that report (its
+    /// walk of the stack, a read of what it names), and reporting it would walk the same frames and fault again,
+    /// each fault one report deeper, until the stack overflows.
+    fn enter() -> Option<Self> {
+        REPORTING.with(|r| (!r.replace(true)).then_some(Self))
+    }
+}
+
+impl Drop for Reporting {
+    fn drop(&mut self) {
+        REPORTING.with(|r| r.set(false));
     }
 }
 
@@ -777,6 +984,47 @@ fn memory_at(address: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_around_shows_both_sides_of_the_fault() {
+        let code: Vec<u8> = (0u8..64).collect();
+        let at = code.as_ptr() as usize + 32;
+        let text = code_around(at).unwrap();
+        let (before, after) = text.split_once(" | ").unwrap();
+        assert!(before.starts_with("00 01 02") && before.ends_with("1f"), "{text}");
+        assert!(after.starts_with("20 21") && after.ends_with("2f"), "{text}");
+        assert_eq!(code_around(0), None);
+    }
+
+    #[test]
+    fn code_around_leaves_out_only_the_part_it_cannot_read() {
+        let page = |lo: usize, hi: usize| move |at: usize, buf: &mut [u8]| at >= lo && at + buf.len() <= hi;
+        let text = code_around_with(0x1100, page(0x1000, 0x2000)).unwrap();
+        assert!(!text.contains("??"), "{text}");
+        let text = code_around_with(0x1005, page(0x1000, 0x2000)).unwrap();
+        assert!(text.starts_with("?? | "), "{text}");
+        let text = code_around_with(0x1fff, page(0x1000, 0x2000)).unwrap();
+        assert!(text.ends_with(" | ??"), "{text}");
+        assert_eq!(code_around_with(0x5000, page(0x1000, 0x2000)), None);
+        // An address under 32 has no 32 bytes before it.
+        assert_eq!(code_around_with(8, |_, _| true).unwrap().split_once(" | ").unwrap().0, "??");
+    }
+
+    #[test]
+    fn the_titles_bytes_are_not_in_the_line() {
+        let code: Vec<u8> = (0u8..64).collect();
+        use crate::threads::InTitle;
+        // Outside the title's images the bytes are shown (this test's own code).
+        let here = code_around_line as fn(usize) -> Option<String> as usize;
+        let line = line_for(here, InTitle::No).unwrap();
+        assert!(line.starts_with("  code in memory around the fault: ") && line.contains(" | "), "{line}");
+        // The title's code, or where that is not known: the offset or nothing, never a byte.
+        let at = code.as_ptr() as usize;
+        let line = line_for(at, InTitle::Offset(0x1234)).unwrap();
+        assert!(line.contains("0x1234") && !line.contains(" | "), "{line}");
+        let line = line_for(at, InTitle::Unknown).unwrap();
+        assert!(!line.contains(" | "), "{line}");
+    }
     use windows_sys::Win32::System::Diagnostics::Debug::{
         EXCEPTION_RECORD, RtlCaptureContext, RtlCaptureStackBackTrace,
     };
@@ -1550,5 +1798,280 @@ mod tests {
             assert_eq!(std::fs::read(dir.0.join("dump-a.bin")).expect("dump-a.bin"), b"crash-dump-a");
             assert_eq!(std::fs::read(dir.0.join("dump-b.bin")).expect("dump-b.bin"), b"crash-dump-b");
         }
+    }
+
+    /// A page of code of ours outside every module, as the stubs of renderer port #2's patched stores are
+    /// (`descriptor_sites`): `nop`s. [`Stub::with_frame_pointer`] gives it unwind data too.
+    struct Stub {
+        page: usize,
+        /// The function table registered for it, at +0x200 of the page.
+        table: bool,
+    }
+
+    impl Stub {
+        fn new() -> Self {
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+            // SAFETY: a fresh page of ours, filled before anything runs or reads it.
+            let page = unsafe {
+                let page = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+                assert!(!page.is_null());
+                std::ptr::write_bytes(page.cast::<u8>(), 0x90, 0x1000);
+                page as usize
+            };
+            Self { page, table: false }
+        }
+
+        /// A function at +0 (0x10 bytes) whose unwind data says `rbp` is its frame pointer (`UWOP_SET_FPREG`,
+        /// no prolog): unwinding it moves the stack pointer to `rbp`, wherever `rbp` points.
+        fn with_frame_pointer() -> Self {
+            use windows_sys::Win32::System::Diagnostics::Debug::{
+                IMAGE_RUNTIME_FUNCTION_ENTRY, IMAGE_RUNTIME_FUNCTION_ENTRY_0, RtlAddFunctionTable,
+            };
+            let mut stub = Self::new();
+            let page = stub.page as *mut u8;
+            // Version 1, no flags; prolog 0 bytes; one code; frame register 5 (rbp) at offset 0. The code: at
+            // offset 0, UWOP_SET_FPREG (3). Padded to an even count of codes.
+            let unwind = [0x01u8, 0x00, 0x01, 0x05, 0x00, 0x03, 0x00, 0x00];
+            let entry = IMAGE_RUNTIME_FUNCTION_ENTRY {
+                BeginAddress: 0,
+                EndAddress: 0x10,
+                Anonymous: IMAGE_RUNTIME_FUNCTION_ENTRY_0 { UnwindData: 0x100 },
+            };
+            // SAFETY: the page is ours and writable; the table lies in it, so it lives as long as the
+            // registration (taken back in `drop` before the page goes).
+            unsafe {
+                std::ptr::copy_nonoverlapping(unwind.as_ptr(), page.add(0x100), unwind.len());
+                let table = page.add(0x200).cast::<IMAGE_RUNTIME_FUNCTION_ENTRY>();
+                table.write(entry);
+                assert!(RtlAddFunctionTable(table, 1, stub.page as u64));
+            }
+            stub.table = true;
+            stub
+        }
+    }
+
+    impl Drop for Stub {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Diagnostics::Debug::{IMAGE_RUNTIME_FUNCTION_ENTRY, RtlDeleteFunctionTable};
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: the table registered in `with_frame_pointer`, then the page allocated in `new`.
+            unsafe {
+                if self.table {
+                    RtlDeleteFunctionTable((self.page + 0x200) as *const IMAGE_RUNTIME_FUNCTION_ENTRY);
+                }
+                VirtualFree(self.page as *mut _, 0, MEM_RELEASE);
+            }
+        }
+    }
+
+    /// The start of a function of ours that has unwind data, as a return address into it.
+    fn our_function() -> u64 {
+        entry_start_at(level_a as fn() -> Captured as usize as u64).expect("unwind data for level_a")
+    }
+
+    #[test]
+    fn code_in_a_module_is_a_leaf_and_code_of_ours_outside_one_is_not() {
+        let stub = Stub::new();
+        assert!(goes_on_as_leaf(our_function(), false));
+        assert!(goes_on_as_leaf(our_function() + 1, false));
+        assert!(!goes_on_as_leaf(stub.page as u64, false));
+        assert!(!goes_on_as_leaf(stub.page as u64 + 0x10, true));
+        // The faulting pc where nothing can run (a call through a null pointer): the call's return address is
+        // on top of the stack. Further up, such a pc is not a return address.
+        assert!(goes_on_as_leaf(0, true));
+        assert!(!goes_on_as_leaf(0, false));
+    }
+
+    #[test]
+    fn a_walk_stops_at_code_of_ours_outside_every_module() {
+        let stub = Stub::new();
+        // The title jumped into the stub: the top of the stack is the title's data, here a word that reads as a
+        // return address into a function of ours, then garbage.
+        let stack = [our_function(), 1, 0, 0];
+        std::hint::black_box(&stack);
+        // SAFETY: a zeroed CONTEXT is valid.
+        let mut context = Aligned16(unsafe { std::mem::zeroed() });
+        context.0.Rip = stub.page as u64 + 0x10;
+        context.0.Rsp = stack.as_ptr() as u64;
+        let frames = unwind(context.0);
+        std::hint::black_box(&stack);
+        assert_eq!(frames, [stub.page as u64 + 0x10]);
+    }
+
+    #[test]
+    fn a_call_to_nothing_keeps_its_caller() {
+        let stack = [our_function(), 0];
+        std::hint::black_box(&stack);
+        // SAFETY: a zeroed CONTEXT is valid.
+        let mut context = Aligned16(unsafe { std::mem::zeroed() });
+        context.0.Rsp = stack.as_ptr() as u64;
+        let frames = unwind(context.0);
+        std::hint::black_box(&stack);
+        assert_eq!(frames, [0, our_function()]);
+    }
+
+    #[test]
+    fn a_walk_stops_where_the_stack_pointer_does_not_move_up() {
+        let stub = Stub::with_frame_pointer();
+        // `rbp` points below `rsp`, at a word that reads as a return address into a function of ours.
+        let stack = [our_function(), 0, 0, 0, 0, 0, 0, 0];
+        std::hint::black_box(&stack);
+        // SAFETY: a zeroed CONTEXT is valid.
+        let mut context = Aligned16(unsafe { std::mem::zeroed() });
+        context.0.Rip = stub.page as u64 + 4;
+        context.0.Rbp = stack.as_ptr() as u64;
+        context.0.Rsp = stack.as_ptr() as u64 + 32;
+        let frames = unwind(context.0);
+        std::hint::black_box(&stack);
+        assert_eq!(frames, [stub.page as u64 + 4]);
+    }
+
+    #[test]
+    fn the_stack_is_the_threads_own_to_its_last_word() {
+        let (low, high) = (0x1000, 0x2000);
+        assert!(on_stack(0x1000, low, high));
+        assert!(on_stack(0x1ff8, low, high));
+        assert!(!on_stack(0x1ff9, low, high));
+        assert!(!on_stack(0xfff, low, high));
+        assert!(!on_stack(u64::MAX - 3, low, high));
+    }
+
+    #[test]
+    fn a_fault_inside_a_report_is_not_reported_again() {
+        // A report of this thread is under way, and its walk faulted.
+        let outer = Reporting::enter().expect("no report under way on this thread");
+        // SAFETY: zeroed EXCEPTION_RECORD and CONTEXT are valid.
+        let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        record.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+        // SAFETY: as above.
+        let mut context = Aligned16(unsafe { std::mem::zeroed() });
+        let info = EXCEPTION_POINTERS { ExceptionRecord: &raw mut record, ContextRecord: &raw mut context.0 };
+        // SAFETY: valid EXCEPTION_POINTERS built above.
+        assert!(!unsafe { report("first-chance exception", &raw const info, false) });
+        drop(outer);
+        assert!(Reporting::enter().is_some(), "the report's end lets the next one through");
+    }
+
+    #[test]
+    fn a_report_lets_the_next_report_of_its_thread_through() {
+        // Two exceptions in a row on one thread, neither raised by a report: each is reported.
+        // SAFETY: zeroed EXCEPTION_RECORD and CONTEXT are valid; with `Rsp` 0 the walk stops at the faulting pc.
+        let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        record.ExceptionCode = EXCEPTION_BREAKPOINT;
+        // SAFETY: as above.
+        let mut context = Aligned16(unsafe { std::mem::zeroed() });
+        let info = EXCEPTION_POINTERS { ExceptionRecord: &raw mut record, ContextRecord: &raw mut context.0 };
+        // SAFETY: valid EXCEPTION_POINTERS built above.
+        assert!(unsafe { report("first-chance exception", &raw const info, false) }, "the first report is made");
+        // SAFETY: as above.
+        assert!(unsafe { report("first-chance exception", &raw const info, false) }, "the second report is made");
+    }
+
+    // A leaf function of this module without unwind data, as the title's leaf functions are: `ret`.
+    std::arch::global_asm!(".globl leonida_crash_test_leaf", "leonida_crash_test_leaf:", "ret");
+    unsafe extern "C" {
+        fn leonida_crash_test_leaf();
+    }
+
+    #[test]
+    fn a_leafs_return_address_is_read_on_a_misaligned_stack() {
+        let leaf = leonida_crash_test_leaf as unsafe extern "C" fn() as usize as u64;
+        assert_eq!(entry_start_at(leaf), None, "the leaf has no unwind data");
+        // After a garbage unwind (an odd `rbp`) the stack pointer can be on the stack and not 8-byte aligned. One
+        // byte in: the leaf's return address, into a function of ours; then 0.
+        let mut stack = [0u64; 4];
+        let rsp = stack.as_mut_ptr().cast::<u8>().wrapping_add(1);
+        // SAFETY: bytes 1..9 of `stack`.
+        unsafe { rsp.cast::<u64>().write_unaligned(our_function()) };
+        std::hint::black_box(&stack);
+        // SAFETY: a zeroed CONTEXT is valid.
+        let mut context = Aligned16(unsafe { std::mem::zeroed() });
+        context.0.Rip = leaf;
+        context.0.Rsp = rsp as u64;
+        let frames = unwind(context.0);
+        std::hint::black_box(&stack);
+        assert_eq!(frames, [leaf, our_function()]);
+    }
+}
+
+/// The guards of the crash handler and report (from Darner 1dd4e0cd, GPL-3.0).
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    #[repr(C, align(8))]
+    struct ThrowStorage([u8; 128]);
+
+    fn put_u32(storage: &mut ThrowStorage, offset: usize, value: u32) {
+        storage.0[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    #[test]
+    fn access_violation_without_two_parameters_has_no_memory_detail() {
+        // SAFETY: EXCEPTION_RECORD is a C record; zero is a valid empty value.
+        let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        for count in [0, 1] {
+            record.NumberParameters = count;
+            assert_eq!(
+                access_violation_detail(&record),
+                format!(" (access violation details unavailable: {count} exception parameter(s))")
+            );
+        }
+    }
+
+    #[test]
+    fn thrown_rejects_null_throw_metadata() {
+        let parameters = [CPP_MAGIC, 0, 0, 0];
+        // SAFETY: null metadata is refused before any read.
+        assert_eq!(unsafe { thrown(&parameters) }, None);
+    }
+
+    #[test]
+    fn thrown_rejects_an_empty_or_unbounded_catchable_type_array() {
+        for count in [0, 65, u32::MAX] {
+            let mut storage = ThrowStorage([0; 128]);
+            let base = storage.0.as_mut_ptr() as usize;
+            put_u32(&mut storage, 12, 32); // ThrowInfo's catchable type array RVA
+            put_u32(&mut storage, 32, count);
+            let parameters = [CPP_MAGIC, 0, base, base];
+            // SAFETY: the metadata lies in the test buffer; the count is refused before an entry is read.
+            assert_eq!(unsafe { thrown(&parameters) }, None, "count {count}");
+        }
+    }
+
+    #[test]
+    fn thrown_handles_a_null_std_exception_object() {
+        let mut storage = ThrowStorage([0; 128]);
+        let base = storage.0.as_mut_ptr() as usize;
+        put_u32(&mut storage, 12, 32); // ThrowInfo's catchable type array RVA
+        put_u32(&mut storage, 32, 1); // one catchable type
+        put_u32(&mut storage, 36, 48); // its CatchableType RVA
+        put_u32(&mut storage, 52, 64); // that one's TypeDescriptor RVA
+        let name = b".?AVexception@std@@\0";
+        storage.0[80..80 + name.len()].copy_from_slice(name);
+        let parameters = [CPP_MAGIC, 0, base, base];
+        // SAFETY: the metadata lies in the test buffer.
+        assert_eq!(unsafe { thrown(&parameters) }, Some(".?AVexception@std@@".into()));
+    }
+
+    #[test]
+    fn handler_ignores_null_exception_pointers() {
+        // SAFETY: a null pointer is refused before any read.
+        assert_eq!(unsafe { handler(std::ptr::null_mut()) }, EXCEPTION_CONTINUE_SEARCH);
+    }
+
+    #[test]
+    fn handler_ignores_a_missing_record_or_context() {
+        // SAFETY: C records; zero is a valid empty value.
+        let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
+        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+        let mut pointers = EXCEPTION_POINTERS { ExceptionRecord: &mut record, ContextRecord: std::ptr::null_mut() };
+        // SAFETY: a null record or context is refused before any read.
+        assert_eq!(unsafe { handler(&mut pointers) }, EXCEPTION_CONTINUE_SEARCH);
+        pointers.ExceptionRecord = std::ptr::null_mut();
+        pointers.ContextRecord = &mut context;
+        // SAFETY: as above.
+        assert_eq!(unsafe { handler(&mut pointers) }, EXCEPTION_CONTINUE_SEARCH);
     }
 }

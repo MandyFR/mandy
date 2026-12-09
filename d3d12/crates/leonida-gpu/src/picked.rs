@@ -130,6 +130,13 @@ pub(crate) fn picks(shader: &Arc<crate::pipeline::Shader>, known: &AtomicU8) -> 
     }
 }
 
+/// A translation whose code is not the program's that [`picks`] would trace
+/// (`LEONIDA_SHADER_REPLACE` gave it another): taken as storing through a
+/// picked view, since of such code nothing is known.
+pub(crate) fn may_pick(known: &AtomicU8) {
+    known.store(YES, Relaxed);
+}
+
 fn ask(shader: Arc<crate::pipeline::Shader>) {
     use std::sync::mpsc::{Sender, channel};
     static ASKS: OnceLock<Mutex<Sender<Arc<crate::pipeline::Shader>>>> = OnceLock::new();
@@ -217,6 +224,9 @@ struct State {
     frame: u64,
 }
 
+/// With more copies than this shown, [`shown`] looks for those let go.
+const DEAD_CHECK: usize = 512;
+
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 impl State {
@@ -260,6 +270,10 @@ pub(crate) fn shown(views: Vec<(Arc<Shadow>, u64, u64)>, all: bool) {
     let state = state.get_or_insert_with(State::default);
     if all {
         state.shown.clear();
+    } else if state.shown.len() > DEAD_CHECK {
+        // Copies let go since: their entries (and the allocation their weak reference holds) stay otherwise
+        // until a pass that sees all of them, and `turn` counts their bytes against its slice.
+        state.shown.retain(|_, s| s.copy.strong_count() > 0);
     }
     for (copy, from, to) in views.into_iter().filter(|v| v.0.carded() && v.1 < v.2) {
         let e = state.shown.entry(copy.id()).or_insert_with(|| Shown {

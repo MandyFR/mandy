@@ -7,5 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Modules ported from an earlier port (GPL-3.0), off by default.
+vodka = []
+
 [lints]
 workspace = true

@@ -8,11 +8,14 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+blake3.workspace = true
+leonida-core.workspace = true
 leonida-gpu.workspace = true
 leonida-loader.workspace = true
 leonida-menu.workspace = true
 leonida-pe.workspace = true
 leonida-formats.workspace = true
+leonida-game.workspace = true
 opus-pure.workspace = true
 zlib-rs.workspace = true
 tracing.workspace = true
@@ -35,6 +38,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Performance",
     "Win32_System_Power",
     "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Input_XboxController",
@@ -58,6 +62,8 @@ tempfile.workspace = true
 # Debugging switches (scripted keys and the like).
 diagnostics = ["leonida-gpu/diagnostics", "leonida-loader/diagnostics", "dep:windows", "dep:windows-core"]
 mimalloc = ["leonida-gpu/mimalloc"]
+# Modules ported from an earlier port (GPL-3.0), off by default.
+vodka = ["leonida-core/vodka", "leonida-game/vodka", "leonida-gpu/vodka"]
 
 [lints]
 workspace = true

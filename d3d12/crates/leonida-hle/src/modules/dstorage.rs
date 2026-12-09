@@ -18,6 +18,10 @@
 //! in order: a status entry is written once every request enqueued before
 //! it on its queue has finished, with the first failure (in queue order)
 //! since the previous status entry, or success.
+//!
+//! A queue also holds markers (`EnqueueSetEvent`, `EnqueueSignal`): an event set, or a D3D12 fence signalled,
+//! once every request before them is done, failed or not; they take a place of the queue as a status does and
+//! are played outside the scheduler's lock.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -30,6 +34,15 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use leonida_formats::bcpack::{self, Tables};
+use leonida_gpu::mips::Destination;
+
+mod destinations;
+#[cfg(feature = "vodka")]
+#[allow(dead_code, unused_imports)] // not wired yet: its callers are the parent's, untouched here
+mod stats;
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet
+mod store;
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
@@ -43,6 +56,7 @@ const FACTORY: Guid = Guid::new(
     [0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae],
 );
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)`: the source ends early.
 const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
@@ -223,7 +237,16 @@ extern "system" fn create_queue(
     drop(lanes);
     put(
         out,
-        Instance::create(Object::new("dstorage queue", &QUEUE_VTABLE), Queue { id }),
+        Instance::create(
+            Object::new("dstorage queue", &QUEUE_VTABLE),
+            Queue {
+                id,
+                source_type: desc.source_type,
+                priority: desc.priority,
+                name: (!desc.name.is_null()).then(|| std::ffi::CString::new(name).unwrap_or_default()),
+                option: desc.unknown,
+            },
+        ),
     )
 }
 
@@ -518,9 +541,15 @@ static STATUS_VTABLE: Methods<5> = Methods([
 
 // Queues.
 
-/// A queue object: its lane in the scheduler.
+/// A queue object: its lane in the scheduler, and what it was created with (`Query` gives it back; the
+/// priority is the one given, the lane's class folds 2 into 1).
 struct Queue {
     id: u64,
+    source_type: u64,
+    priority: i8,
+    /// A copy of the name, which lives as long as the queue.
+    name: Option<std::ffi::CString>,
+    option: u64,
 }
 
 impl Drop for Queue {
@@ -538,6 +567,14 @@ struct Scheduler {
     work: Condvar,
     /// A request finished (for full queues and `close`).
     finished: Condvar,
+    /// Due markers are played by turns: a batch takes its number under `lanes` ([`Scheduler::play_due`])
+    /// and is played once every batch numbered before it has been, `lanes` let go meanwhile. Two threads
+    /// never play markers out of their queue order, so a fence set by the host never goes back to an older
+    /// value, and no worker waits on `lanes` for another thread's markers.
+    turns: AtomicU64,
+    /// The number of the batch whose turn it is, and its change.
+    playing: Mutex<u64>,
+    turn: Condvar,
 }
 
 /// Priority weights per class (low, normal, high and real-time), as the
@@ -569,6 +606,8 @@ struct Lanes {
     /// BCPack bytes written and time spent on them.
     bcpack: (u64, std::time::Duration),
     since: Option<std::time::Instant>,
+    /// The destinations of reads enqueued and not landed, for [`destination_in_flight`] (`LEONIDA_EVENT_MEMORY`).
+    destinations: destinations::Destinations,
 }
 
 /// A queue's requests in the scheduler.
@@ -586,6 +625,90 @@ struct Lane {
     running: BTreeSet<u64>,
     failures: BTreeMap<u64, HRESULT>,
     closed: bool,
+    /// Events and fences to set once the requests before them are done, by sequence number.
+    markers: VecDeque<(u64, Marker)>,
+    /// Markers whose turn has come: played by [`Scheduler::play_due`], outside the lock.
+    due: Vec<Marker>,
+    /// The queue's error event (a manual-reset Windows event, 0: not made yet), the requests that failed
+    /// since the error record was read, and the first of them in queue order.
+    error_event: usize,
+    errors: u32,
+    first_error: Option<FirstError>,
+}
+
+impl Drop for Lane {
+    fn drop(&mut self) {
+        if self.error_event != 0 {
+            // SAFETY: our own event.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.error_event as _) };
+        }
+    }
+}
+
+/// What a queue does once every request enqueued before it is done, failed or not.
+enum Marker {
+    /// `SetEvent` on this handle (the title's; neither closed nor reset by us).
+    Event(usize),
+    /// Set this fence (one of `leonida-gpu`'s, a reference held) to the value.
+    Fence(usize, u64),
+}
+
+/// The method at `slot` of a COM-style object, called with the object.
+fn fence_ref(fence: usize, slot: usize) {
+    // SAFETY: a fence object of ours: a method table first, AddRef at 1 and Release at 2.
+    unsafe {
+        let table = *(fence as *const *const extern "system" fn(usize) -> u32);
+        (*table.add(slot))(fence);
+    }
+}
+
+impl Marker {
+    /// Does what the marker is for, then lets go of what it held.
+    fn play(self) {
+        match self {
+            Marker::Event(handle) => {
+                // SAFETY: the handle was checked when enqueued; the title keeps it open until it has seen it set.
+                unsafe { windows_sys::Win32::System::Threading::SetEvent(handle as _) };
+            }
+            Marker::Fence(fence, value) => leonida_gpu::fence::signal_from_host(fence as *const c_void, value),
+        }
+    }
+}
+
+impl Drop for Marker {
+    fn drop(&mut self) {
+        if let Marker::Fence(fence, _) = *self {
+            fence_ref(fence, 2);
+        }
+    }
+}
+
+/// The first failure of a queue since its error record was read, with what the record shows of its request.
+struct FirstError {
+    seq: u64,
+    hresult: HRESULT,
+    request: Request,
+    /// Copied when it failed: the title's strings may be gone by the time the record is read.
+    name: [u8; 64],
+    filename: [u16; 260],
+}
+
+impl FirstError {
+    fn of(seq: u64, hresult: HRESULT, request: &Request) -> FirstError {
+        let mut name = [0u8; 64];
+        let text = text(request.name);
+        let n = text.len().min(63);
+        name[..n].copy_from_slice(&text.as_bytes()[..n]);
+        let mut filename = [0u16; 260];
+        if request.options & MEMORY_SOURCE == 0 && !request.source.is_null() {
+            // SAFETY: a file object we created; the title keeps it open until its requests are done.
+            let file = unsafe { &*request.source.cast::<Instance<File>>() };
+            for (to, from) in filename[..259].iter_mut().zip(file.state.name.encode_utf16()) {
+                *to = from;
+            }
+        }
+        FirstError { seq, hresult, request: *request, name, filename }
+    }
 }
 
 // SAFETY: requests point into title memory and our own objects, which stay
@@ -599,6 +722,8 @@ struct Job {
     seq: u64,
     request: Request,
     note: Note,
+    /// Its destination ([`Read`]), taken when it has run.
+    into: Option<Destination>,
     staging: u64,
 }
 
@@ -627,9 +752,13 @@ fn scheduler() -> Option<&'static Scheduler> {
                     refused: 0,
                     bcpack: Default::default(),
                     since: None,
+                    destinations: Default::default(),
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
+                turns: AtomicU64::new(0),
+                playing: Mutex::new(0),
+                turn: Condvar::new(),
             })
         })
         .as_ref()?;
@@ -649,7 +778,72 @@ fn scheduler() -> Option<&'static Scheduler> {
     Some(scheduler)
 }
 
+/// Requests waiting for a worker and running, over every queue: the
+/// diagnostics report's line on the queues (`stats`, which is compiled with
+/// the ported storage module).
+#[cfg(all(feature = "vodka", feature = "diagnostics"))]
+fn depth_now() -> (usize, usize) {
+    let Some(scheduler) = scheduler() else {
+        return (0, 0);
+    };
+    let lanes = scheduler.lock();
+    lanes
+        .lanes
+        .values()
+        .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
+}
+
+/// Markers made ready and not yet taken, over all queues.
+static DUE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl Lanes {
+    /// The markers whose turn has come, of all queues.
+    fn take_due(&mut self) -> Vec<Marker> {
+        // Nothing ready (every request that is not followed by a marker): no walk over the queues.
+        if DUE.load(Ordering::Relaxed) == 0 {
+            return Vec::new();
+        }
+        let due: Vec<Marker> = self.lanes.values_mut().flat_map(|l| std::mem::take(&mut l.due)).collect();
+        DUE.fetch_sub(due.len(), Ordering::Relaxed);
+        due
+    }
+}
+
+/// Runs `play` once every turn numbered before `mine` has ended, then ends `mine`, even if `play` panics (a
+/// fence set reaches `release_held`): the batches after it are not left waiting for ever.
+fn in_turn(playing: &Mutex<u64>, turn: &Condvar, mine: u64, play: impl FnOnce()) {
+    struct Ended<'a>(&'a Mutex<u64>, &'a Condvar, u64);
+    impl Drop for Ended<'_> {
+        fn drop(&mut self) {
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()) = self.2 + 1;
+            self.1.notify_all();
+        }
+    }
+    let mut now = playing.lock().unwrap_or_else(|e| e.into_inner());
+    while *now != mine {
+        now = turn.wait(now).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(now);
+    let _ended = Ended(playing, turn, mine);
+    play();
+}
+
 impl Scheduler {
+    /// Plays the markers that are due, with the lock let go (a `SetEvent` or a fence set may wake a thread
+    /// that wants it), and takes it again.
+    fn play_due<'a>(&'a self, mut lanes: MutexGuard<'a, Lanes>) -> MutexGuard<'a, Lanes> {
+        let due = lanes.take_due();
+        if due.is_empty() {
+            return lanes;
+        }
+        // Numbered under `lanes`, so the numbers follow the order of `take_due`.
+        let mine = self.turns.fetch_add(1, Ordering::Relaxed);
+        drop(lanes);
+        in_turn(&self.playing, &self.turn, mine, || due.into_iter().for_each(Marker::play));
+        self.finished.notify_all();
+        self.lock()
+    }
+
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -664,6 +858,25 @@ fn walls_trace() -> u8 {
     *ON.get_or_init(|| {
         std::env::var("LEONIDA_WALLS_TRACE").ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(0)
     })
+}
+
+/// Whether a read to a plain address is also reported written at the
+/// title's other views of the same physical pages
+/// (`LEONIDA_DSTORAGE_ALIAS_REFRESH=1`; off unless set and not `0`): a
+/// placed texture made at another view of those pages changed with no
+/// descriptor written, and kept its old bytes. Adapted from Darner PR #433
+/// (TrustNo1/Darner, GPL-3.0), whose out-of-game D3D12 test on an RTX 3090
+/// went from 0 to 1024 of 1024 correct pixels; not measured in game here.
+/// Page destinations need nothing: each address showing them is reported.
+fn alias_refresh() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| alias_refresh_from(std::env::var("LEONIDA_DSTORAGE_ALIAS_REFRESH").ok().as_deref()))
+}
+
+/// [`alias_refresh`] from the variable's value: on when set, not empty and
+/// not `0`.
+fn alias_refresh_from(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|v| !v.is_empty() && v != "0")
 }
 
 /// The files opened, by the address of our file object, with their paths
@@ -812,7 +1025,7 @@ fn worker_count(setting: Option<&str>, processors: usize) -> (usize, &'static st
 fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
-        let Some(job) = lanes.start() else {
+        let Some(mut job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
@@ -820,8 +1033,17 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = leonida_gpu::timeline::span("streaming: a request");
-        let result = execute(&job.request);
+        let result = caught(|| execute(&job.request, job.into.as_ref()));
         reading.end();
+        // A read into a mip handle's transient buffer: its bytes are in
+        // (or failed), and the buffer it completes is detiled and its copy
+        // queued here, before the status entry after it is written
+        // (`Lanes::finish`): a view the title writes after the status never
+        // names a level whose copy is not queued. Its hold on the buffer's
+        // memory goes with it.
+        if let Some(into) = job.into.take() {
+            leonida_gpu::mips::landed(into, result.is_ok());
+        }
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
         if let Some(traced) = traced {
@@ -834,6 +1056,7 @@ fn work(scheduler: &'static Scheduler) {
             scheduler.work.notify_all();
         }
         scheduler.finished.notify_all();
+        lanes = scheduler.play_due(lanes);
     }
 }
 
@@ -882,14 +1105,13 @@ impl Lanes {
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
+        let staging = staging_bytes(&lane.reads.front()?.1.request);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
             return None;
         }
-        lane.reads.pop_front();
+        let (seq, Read { request, note, into }) = lane.reads.pop_front()?;
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -902,16 +1124,19 @@ impl Lanes {
             seq,
             request,
             note,
+            into,
             staging,
         })
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
+        self.destinations.remove(address_destination(&job.request));
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
+                lane.note_error(job.seq, hr, &job.request);
             }
             lane.flush();
         }
@@ -948,6 +1173,7 @@ impl Lanes {
                     lane.reads.push_back((seq, read));
                 }
                 Command::Status(status) => lane.statuses.push_back((seq, status)),
+                Command::Marker(marker) => lane.markers.push_back((seq, marker)),
             }
         }
         lane.flush();
@@ -966,19 +1192,39 @@ impl Lane {
             running: BTreeSet::new(),
             failures: BTreeMap::new(),
             closed: false,
+            markers: VecDeque::new(),
+            due: Vec::new(),
+            error_event: 0,
+            errors: 0,
+            first_error: None,
         }
     }
 
     /// Requests and status entries held, submitted or not.
     fn entries(&self) -> usize {
-        self.unsubmitted.len() + self.reads.len() + self.statuses.len() + self.running.len()
+        self.unsubmitted.len() + self.reads.len() + self.statuses.len() + self.markers.len() + self.running.len()
     }
 
-    /// Writes the status entries whose earlier reads have all finished.
+    /// Whether a read before `seq` has not finished.
+    fn waits_before(&self, seq: u64) -> bool {
+        let waiting = self.reads.front().map(|r| r.0);
+        waiting.into_iter().chain(self.running.first().copied()).any(|s| s < seq)
+    }
+
+    /// Writes the status entries whose earlier reads have all finished, and readies the markers: their
+    /// action is played outside the lock ([`Scheduler::play_due`]).
     fn flush(&mut self) {
+        while let Some(&(seq, _)) = self.markers.front() {
+            if self.waits_before(seq) {
+                break;
+            }
+            if let Some((_, marker)) = self.markers.pop_front() {
+                self.due.push(marker);
+                DUE.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         while let Some(&(seq, _)) = self.statuses.front() {
-            let waiting = self.reads.front().map(|r| r.0);
-            if waiting.into_iter().chain(self.running.first().copied()).any(|s| s < seq) {
+            if self.waits_before(seq) {
                 return;
             }
             let Some((_, status)) = self.statuses.pop_front() else {
@@ -998,18 +1244,37 @@ impl Lane {
                 .store(first.unwrap_or(S_OK), Ordering::Release);
         }
     }
+
+    /// A request failed: counted for the error record, kept if it is the first in queue order, and the
+    /// error event set.
+    fn note_error(&mut self, seq: u64, hresult: HRESULT, request: &Request) {
+        self.errors = self.errors.saturating_add(1);
+        if self.first_error.as_ref().is_none_or(|f| seq < f.seq) {
+            self.first_error = Some(FirstError::of(seq, hresult, request));
+        }
+        if self.error_event != 0 {
+            // SAFETY: our own event.
+            unsafe { windows_sys::Win32::System::Threading::SetEvent(self.error_event as _) };
+        }
+    }
 }
 
 /// Staging bytes a request holds while it runs: what it buffers between
 /// the file and the destination. Raw reads go straight to their
-/// destination, memory sources need none (as on the console).
+/// destination, memory sources need no copy of their input (as on the
+/// console). zlib before BCPack also holds the inflated stream
+/// (`intermediate_size`) beside the input while BCPack decodes it, whatever
+/// the source.
 fn staging_bytes(request: &Request) -> u64 {
     let buffered = request.options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
+    let input = if buffered && request.options & MEMORY_SOURCE == 0 {
         u64::from(request.source_size)
     } else {
         0
-    }
+    };
+    let two_stages = request.options & ZLIB != 0 && request.options & BCPACK != 0;
+    let inflated = if two_stages { u64::from(request.intermediate_size) } else { 0 };
+    input + inflated
 }
 
 /// Ends a queue: what was not started is dropped, and this waits for the
@@ -1019,13 +1284,21 @@ fn close_lane(id: u64) {
         return;
     };
     let mut lanes = scheduler.lock();
-    let Some(lane) = lanes.lanes.get_mut(&id) else {
+    let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
+    let Some(lane) = queues.get_mut(&id) else {
         return;
     };
     lane.closed = true;
-    lane.unsubmitted.clear();
-    lane.reads.clear();
+    for command in lane.unsubmitted.drain(..) {
+        if let Command::Read(r) = &command {
+            destinations.remove(address_destination(&r.request));
+        }
+    }
+    for (_, r) in lane.reads.drain(..) {
+        destinations.remove(address_destination(&r.request));
+    }
     lane.statuses.clear(); // releases their arrays
+    lane.markers.clear(); // never played; releases their fences
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
             .finished
@@ -1034,6 +1307,21 @@ fn close_lane(id: u64) {
     }
     lanes.lanes.remove(&id);
     scheduler.finished.notify_all();
+}
+
+/// Where a read writes in title memory, if it names an address: start and bytes (none for page destinations).
+fn address_destination(request: &Request) -> Option<(usize, usize)> {
+    (request.options & PAGE_DESTINATION == 0 && !request.destination.is_null())
+        .then_some((request.destination as usize, request.destination_size as usize))
+}
+
+/// Whether a read that names addresses, enqueued and not landed, writes any of `len` bytes at `at`: the streaming
+/// allocator asks it, with its own lock held, before it hands a freed block out again (`leonida-gpu` `pager`).
+pub fn destination_in_flight(at: usize, len: usize) -> bool {
+    let Some(scheduler) = scheduler() else {
+        return false;
+    };
+    scheduler.lock().destinations.meets(at, len)
 }
 
 /// A read request as the title builds it, 0x48 bytes.
@@ -1052,7 +1340,8 @@ struct Request {
     source: *const c_void,
     offset: u64,
     source_size: u32,
-    /// Compressed size between two decompression stages; unused here.
+    /// Compressed size between two decompression stages: the inflated
+    /// stream zlib hands BCPack.
     intermediate_size: u32,
     /// Matched by cancellation; the title leaves it 0.
     tag: u64,
@@ -1074,13 +1363,20 @@ const PAGE: usize = 64 * 1024;
 enum Command {
     Read(Read),
     Status(Status),
+    /// An event or a fence set once the commands before it are done.
+    Marker(Marker),
 }
 
 /// An enqueued request, and what the trace knows of it.
-#[derive(Clone, Copy)]
 struct Read {
     request: Request,
     note: Note,
+    /// Where its address destination lies, asked at its enqueue
+    /// (`leonida_gpu::mips::destination`; none for page destinations): from
+    /// then on the request names that memory, and one in a mip handle's
+    /// transient buffer holds the buffer's memory until the request has run
+    /// (`leonida_gpu::mips::landed`) or is dropped unrun (a queue closed).
+    into: Option<Destination>,
 }
 
 /// The streaming trace (`LEONIDA_DSTORAGE_TRACE`): 0 or unset: off; 1: a
@@ -1157,7 +1453,7 @@ fn trace_batch(queue: u64, commands: &[Command], early: bool) {
     let reads = || {
         commands.iter().filter_map(|c| match c {
             Command::Read(read) => Some(read),
-            Command::Status(_) => None,
+            Command::Status(_) | Command::Marker(_) => None,
         })
     };
     let (mut to_pages, mut filled, mut empty) = (0, 0, 0);
@@ -1307,7 +1603,8 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
         return;
     };
     let note = Note::enqueued(&request);
-    queue(this, Command::Read(Read { request, note }));
+    let into = address_destination(&request).map(|(at, len)| leonida_gpu::mips::destination(at, len));
+    queue(this, Command::Read(Read { request, note, into }));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -1367,6 +1664,7 @@ fn queue(this: QueueRef, command: Command) {
             );
             lanes.submit(id, true);
             scheduler.work.notify_all();
+            lanes = scheduler.play_due(lanes);
             continue;
         }
         lanes = scheduler
@@ -1374,13 +1672,18 @@ fn queue(this: QueueRef, command: Command) {
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
     }
-    let Some(lane) = lanes.lanes.get_mut(&id) else {
+    let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
+    let Some(lane) = queues.get_mut(&id) else {
         return;
     };
+    if let Command::Read(r) = &command {
+        destinations.add(address_destination(&r.request));
+    }
     lane.unsubmitted.push(command);
     if half_submits() && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
         lanes.submit(id, true);
         scheduler.work.notify_all();
+        drop(scheduler.play_due(lanes));
     }
 }
 
@@ -1399,6 +1702,7 @@ extern "system" fn submit(this: QueueRef) {
     tracing::debug!(commands = pending, "dstorage: submit");
     lanes.submit(id, false);
     scheduler.work.notify_all();
+    drop(scheduler.play_due(lanes));
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1409,8 +1713,245 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
+/// Slot 5 (0x28): `EnqueueSignal(fence, value)`. Sets the D3D12 fence to the value once every request
+/// enqueued before it is done, failed or not. Takes a reference on the fence, let go once it is set.
+extern "system" fn enqueue_signal(this: QueueRef, fence: *const c_void, value: u64) {
+    if fence.is_null() {
+        tracing::warn!("dstorage: a signal of no fence is ignored");
+        return;
+    }
+    first_new_slot(5, "EnqueueSignal");
+    fence_ref(fence as usize, 1);
+    queue(this, Command::Marker(Marker::Fence(fence as usize, value)));
+}
+
+/// Slot 12 (0x60): `EnqueueSetEvent(handle)`. As the signal: `SetEvent` once every earlier request is
+/// done. The event is the title's, neither closed nor reset here.
+extern "system" fn enqueue_set_event(this: QueueRef, handle: *mut c_void) {
+    if handle.is_null() || handle as isize == -1 {
+        tracing::warn!("dstorage: an event that is not a handle is ignored");
+        return;
+    }
+    first_new_slot(12, "EnqueueSetEvent");
+    queue(this, Command::Marker(Marker::Event(handle as usize)));
+}
+
+/// One log line per slot and run for the queue methods that were not written before.
+fn first_new_slot(slot: usize, method: &str) {
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let bit = 1u64 << slot;
+    if SEEN.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        tracing::info!(slot = format_args!("{:#x}", slot * 8), method, "dstorage: a queue method that was not written is called");
+    }
+}
+
+/// Slot 9 (0x48): `GetErrorEvent()`. A handle of the queue's error event, a new one at every call (the
+/// title closes what it is given): set when a request fails, reset when the error record is read.
+///
+/// Why a duplicate each time, not the lane's own handle again: the behaviour note this was written from
+/// says the title closes what it is given, and a handle handed out twice and closed once would leave the
+/// title (or the next caller) holding a closed, possibly reused, handle value; the same handle also could
+/// not be closed by the title without closing the lane's own event, which `SetEvent` and `ResetEvent`
+/// still use. A title that never closes it leaks one handle per call; that is the cost kept over the risk of
+/// a dangling handle (not measured: how often the title calls it is not known).
+extern "system" fn get_error_event(this: QueueRef) -> *mut c_void {
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+    use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess};
+    first_new_slot(9, "GetErrorEvent");
+    // SAFETY: a queue we created and the title still holds.
+    let id = unsafe { &*this }.state.id;
+    let Some(scheduler) = scheduler() else {
+        return std::ptr::null_mut();
+    };
+    let mut lanes = scheduler.lock();
+    let Some(lane) = lanes.lanes.get_mut(&id) else {
+        return std::ptr::null_mut();
+    };
+    if lane.error_event == 0 {
+        // SAFETY: a plain manual-reset event, set if a request failed already.
+        lane.error_event = unsafe { CreateEventW(std::ptr::null(), 1, i32::from(lane.errors > 0), std::ptr::null()) } as usize;
+    }
+    let mut copy = std::ptr::null_mut();
+    // SAFETY: our event, duplicated into this process.
+    let done = unsafe {
+        let me = GetCurrentProcess();
+        DuplicateHandle(me, lane.error_event as _, me, &mut copy, 0, 0, DUPLICATE_SAME_ACCESS)
+    };
+    if done == 0 {
+        return std::ptr::null_mut();
+    }
+    copy
+}
+
+/// What `RetrieveErrorRecord` fills: 656 bytes.
+#[repr(C)]
+struct ErrorRecord {
+    failure_count: u32,
+    _unused: u32,
+    hresult: i32,
+    /// -1 none, 0 a request, 1 a status, 2 a fence, 3 an event.
+    command_type: i32,
+    body: ErrorBody,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RequestFailure {
+    options: u64,
+    destination: *mut c_void,
+    destination_size: u32,
+    filename: [u16; 260],
+    file_offset: u64,
+    source: *const c_void,
+    source_size: u32,
+    cancellation_tag: u64,
+    name: [u8; 64],
+}
+
+#[repr(C)]
+union ErrorBody {
+    request: RequestFailure,
+    bytes: [u8; 640],
+}
+
+const _: () = {
+    assert!(size_of::<ErrorRecord>() == 656);
+    assert!(std::mem::offset_of!(ErrorRecord, hresult) == 8);
+    assert!(std::mem::offset_of!(ErrorRecord, command_type) == 12);
+    assert!(std::mem::offset_of!(ErrorRecord, body) == 16);
+    assert!(std::mem::offset_of!(RequestFailure, destination) == 8);
+    assert!(std::mem::offset_of!(RequestFailure, destination_size) == 16);
+    assert!(std::mem::offset_of!(RequestFailure, filename) == 20);
+    assert!(std::mem::offset_of!(RequestFailure, file_offset) == 544);
+    assert!(std::mem::offset_of!(RequestFailure, source) == 552);
+    assert!(std::mem::offset_of!(RequestFailure, source_size) == 560);
+    assert!(std::mem::offset_of!(RequestFailure, cancellation_tag) == 568);
+    assert!(std::mem::offset_of!(RequestFailure, name) == 576);
+};
+
+/// Slot 10 (0x50): `RetrieveErrorRecord(record)`. The failures since the last call, and the first of
+/// them; command type -1 when there is none. Resets the error event.
+extern "system" fn retrieve_error_record(this: QueueRef, record: *mut ErrorRecord) {
+    if record.is_null() {
+        return;
+    }
+    first_new_slot(10, "RetrieveErrorRecord");
+    // SAFETY: the title passes room for a record.
+    unsafe { std::ptr::write_bytes(record, 0, 1) };
+    // SAFETY: as above; zeroed, so the -1 is the only field to set for "none".
+    let record = unsafe { &mut *record };
+    record.command_type = -1;
+    // SAFETY: a queue we created and the title still holds.
+    let id = unsafe { &*this }.state.id;
+    let Some(scheduler) = scheduler() else {
+        return;
+    };
+    let mut lanes = scheduler.lock();
+    let Some(lane) = lanes.lanes.get_mut(&id) else {
+        return;
+    };
+    if lane.error_event != 0 {
+        // SAFETY: our own event.
+        unsafe { windows_sys::Win32::System::Threading::ResetEvent(lane.error_event as _) };
+    }
+    let count = std::mem::take(&mut lane.errors);
+    let Some(first) = lane.first_error.take() else {
+        return;
+    };
+    let r = &first.request;
+    record.failure_count = count;
+    record.hresult = first.hresult;
+    record.command_type = 0;
+    record.body.request = RequestFailure {
+        options: r.options,
+        destination: r.destination,
+        destination_size: r.destination_size,
+        filename: first.filename,
+        file_offset: r.offset,
+        source: r.source,
+        source_size: r.source_size,
+        cancellation_tag: r.tag,
+        name: first.name,
+    };
+}
+
+/// Writes the queue's state into `info` (`Query1`: 40 bytes, with the option; `Query`: 32).
+fn fill_queue_info(this: QueueRef, info: *mut u8, with_option: bool) {
+    // SAFETY: a queue we created and the title still holds.
+    let queue = &unsafe { &*this }.state;
+    let (mut capacity, mut free, mut before_submit) = (0usize, 0usize, 0usize);
+    let lanes = scheduler().map(Scheduler::lock);
+    if let Some(lane) = lanes.as_ref().and_then(|l| l.lanes.get(&queue.id)) {
+        capacity = lane.capacity;
+        // One slot stays free, as in `queue`.
+        free = capacity.saturating_sub(1 + lane.entries());
+        before_submit = (capacity / 2).saturating_sub(lane.unsubmitted.len());
+    }
+    drop(lanes);
+    let (free, before_submit) = (free.min(0xffff) as u16, before_submit.min(0xffff) as u16);
+    let mut out = [0u8; 40];
+    out[0..8].copy_from_slice(&queue.source_type.to_le_bytes());
+    out[8..10].copy_from_slice(&(capacity.min(0xffff) as u16).to_le_bytes());
+    out[10] = queue.priority as u8;
+    out[16..24].copy_from_slice(&(queue.name.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()) as u64).to_le_bytes());
+    let size = if with_option {
+        out[24..32].copy_from_slice(&queue.option.to_le_bytes());
+        out[32..34].copy_from_slice(&free.to_le_bytes());
+        out[34..36].copy_from_slice(&before_submit.to_le_bytes());
+        40
+    } else {
+        out[24..26].copy_from_slice(&free.to_le_bytes());
+        out[26..28].copy_from_slice(&before_submit.to_le_bytes());
+        32
+    };
+    // SAFETY: the title passes room for the structure it asks for.
+    unsafe { std::ptr::copy_nonoverlapping(out.as_ptr(), info, size) };
+}
+
+/// Slot 11 (0x58): `Query(info)`.
+extern "system" fn query_queue(this: QueueRef, info: *mut u8) {
+    if info.is_null() {
+        return;
+    }
+    first_new_slot(11, "Query");
+    fill_queue_info(this, info, false);
+}
+
+/// Slot 13 (0x68): `Query1(info)`.
+extern "system" fn query_queue1(this: QueueRef, info: *mut u8) {
+    if info.is_null() {
+        return;
+    }
+    first_new_slot(13, "Query1");
+    fill_queue_info(this, info, true);
+}
+
 /// Reads, inflates and/or unpacks, and writes one request.
-fn execute(request: &Request) -> Result<(), HRESULT> {
+/// The decoder's version, for the BCPack cache's keys.
+static BCPACK_VERSION: OnceLock<[u8; 16]> = OnceLock::new();
+
+/// A panic of a request's read (a slice of an unexpected size, a decoder's bug) fails that request instead of
+/// killing its worker, which would leave its request running forever: the queue's status never leaves pending
+/// and `close` waits without end.
+fn caught(run: impl FnOnce() -> Result<(), HRESULT>) -> Result<(), HRESULT> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|_| {
+        tracing::error!("dstorage: a request's read panicked; the request fails");
+        Err(E_FAIL)
+    })
+}
+
+/// Reads, inflates and/or unpacks, and writes one request into `into`, its
+/// destination ([`Read`]).
+fn execute(request: &Request, into: Option<&Destination>) -> Result<(), HRESULT> {
+    execute_with(request, into, super::bcpack_cache::global())
+}
+
+/// [`execute`] with the BCPack cache it uses (none: off).
+fn execute_with(
+    request: &Request,
+    into: Option<&Destination>,
+    cache: Option<&super::bcpack_cache::Cache>,
+) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1438,7 +1979,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     if options & (ZLIB | BCPACK | MEMORY_SOURCE) == ZLIB
         && let Some(movie) = glyph_movie(request)
     {
-        return into_destination(request, size, |out| {
+        return into_destination(request, into, size, |out| {
             let n = movie.len().min(out.len());
             out[..n].copy_from_slice(&movie[..n]);
             out[n..].fill(0);
@@ -1450,7 +1991,10 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
+        if request.options & PAGE_DESTINATION == 0 && !matches!(into, Some(Destination::Title | Destination::Buffer(_))) {
+            return Err(fail(E_INVALIDARG, "copying"));
+        }
+        return into_destination(request, into, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
@@ -1459,23 +2003,61 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         let _reading = leonida_gpu::timeline::span("streaming: reading the source");
         read_source(request).map_err(|hr| fail(hr, "reading the source"))?
     };
-    // The console's order: zlib first, then BCPack.
-    let source = if bc != 0 && options & ZLIB != 0 {
-        let _inflating = leonida_gpu::timeline::span("streaming: inflating");
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
-        packed.truncate(n);
-        Cow::Owned(packed)
-    } else {
-        source
-    };
-    into_destination(request, size, |out| match tables {
+    // Leonida: with
+    // `LEONIDA_BCPACK_CACHE=1`, what this request's compressed bytes decoded to on an earlier run.
+    // The cache is read and written through a buffer of ours, never the destination: the title's
+    // memory can be write-combined (slow to read back), and a bad entry must not land in it.
+    let cache = cache.filter(|c| bc != 0 && c.worth(size));
+    let cache_key = cache.map(|_| {
+        let version = BCPACK_VERSION.get_or_init(super::bcpack_cache::decoder_version);
+        super::bcpack_cache::key(
+            version,
+            options & (ZLIB | BCPACK),
+            request.intermediate_size,
+            request.destination_size,
+            &source,
+        )
+    });
+    let mut scratch: Vec<u8> = Vec::new();
+    // The console's order: zlib first, then BCPack. (Only when the cache has no answer.)
+    let mut unpacked: Option<Vec<u8>> = None;
+    into_destination(request, into, size, |out| match tables {
         Some(tables) => {
+            let cached = cache.zip(cache_key.as_ref());
+            if let Some((cache, key)) = cached {
+                let _reading = leonida_gpu::timeline::span("streaming: BCPack cache read");
+                if cache.get_into(key, &mut scratch, out.len()) {
+                    out.copy_from_slice(&scratch);
+                    return Ok(out.len());
+                }
+            }
+            let packed: &[u8] = if options & ZLIB != 0 {
+                if unpacked.is_none() {
+                    let _inflating = leonida_gpu::timeline::span("streaming: inflating");
+                    let mut packed = vec![0; request.intermediate_size as usize];
+                    let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
+                    packed.truncate(n);
+                    unpacked = Some(packed);
+                }
+                unpacked.as_deref().unwrap_or_default()
+            } else {
+                &source
+            };
             let _unpacking = leonida_gpu::timeline::span("streaming: unpacking BCPack");
-            bcpack_dump(bc, &source, out.len());
-            bcpack::decode(bc, &source, out, tables)
-                .map(|()| out.len())
-                .map_err(|e| fail(INVALID_DATA, &e.to_string()))
+            bcpack_dump(bc, packed, out.len());
+            let Some((cache, key)) = cached else {
+                return bcpack::decode(bc, packed, out, tables)
+                    .map(|()| out.len())
+                    .map_err(|e| fail(INVALID_DATA, &e.to_string()));
+            };
+            // Decoded into our own buffer, copied once to the destination, and the buffer handed to
+            // the cache's writer thread.
+            scratch.clear();
+            scratch.resize(out.len(), 0);
+            bcpack::decode(bc, packed, &mut scratch, tables).map_err(|e| fail(INVALID_DATA, &e.to_string()))?;
+            out.copy_from_slice(&scratch);
+            cache.put(key, std::mem::take(&mut scratch));
+            Ok(out.len())
         }
         None => {
             let _inflating = leonida_gpu::timeline::span("streaming: inflating");
@@ -1627,6 +2209,10 @@ static READING: AtomicU64 = AtomicU64::new(0);
 /// How often a read the host refuses is tried again (about 0.25 s in all).
 const READ_RETRIES: u32 = 8;
 
+/// Reads the host refused, since the start: a test waits for one to open the page it was refused.
+#[cfg(test)]
+static REFUSED_READS: AtomicU64 = AtomicU64::new(0);
+
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
@@ -1656,6 +2242,8 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         // opening it and the kernel's write fails the read (and a busy host
         // can refuse one): opened again and tried again, since the title
         // never learns of a failed read.
+        #[cfg(test)]
+        REFUSED_READS.fetch_add(1, Ordering::SeqCst);
         tracing::warn!(
             %error,
             offset = request.offset,
@@ -1679,13 +2267,27 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 /// many it produced. GPU-visible destinations are host memory like the
 /// rest (GPU address = CPU address), so an address is written in place;
 /// physical pages are too when they are consecutive pages of one
-/// allocation, and otherwise go through a buffer.
+/// allocation, and otherwise go through a buffer. An address destination
+/// is written where `into` says ([`Read`]): title memory, or a mip handle's
+/// transient buffer.
 fn into_destination(
     request: &Request,
+    into: Option<&Destination>,
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
+        match into {
+            Some(Destination::Title) => {}
+            Some(Destination::Buffer(_)) => {
+                // SAFETY: the buffer holds the request's `destination_size`
+                // bytes, at least `len`, and the request's hold keeps them until
+                // it has run.
+                let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
+                return fill(out).map(drop);
+            }
+            Some(Destination::Refused) | None => return Err(E_INVALIDARG),
+        }
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
         // bytes are there.
@@ -1697,10 +2299,20 @@ fn into_destination(
         drop(writing);
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
-        if super::xmem::stream_notice() {
-            leonida_gpu::kernel_will_write(request.destination as usize, len);
-        } else {
-            leonida_gpu::title_memory_written(request.destination as usize, len, false);
+        let written = |at: usize, len: usize| {
+            if super::xmem::stream_notice() {
+                leonida_gpu::kernel_will_write(at, len);
+            } else {
+                leonida_gpu::title_memory_written(at, len, false);
+            }
+        };
+        written(request.destination as usize, len);
+        // The same bytes at the title's other views of those physical pages,
+        // where a placed texture may name them ([`alias_refresh`]).
+        if alias_refresh() {
+            for (at, n) in leonida_gpu::title_memory_aliases(request.destination as usize, len) {
+                written(at, n);
+            }
         }
         return filled;
     }
@@ -1825,21 +2437,25 @@ fn page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
     pages
 }
 
-/// Slots by the 2020 order, which the argument shapes at
-/// the title's call sites match (0x18, 0x20, 0x30 and 0x40 are called).
-static QUEUE_VTABLE: Methods<12> = Methods([
+/// Slots by the 2020 order, which the argument shapes at the title's call sites match, then the slots
+/// the console's newer interfaces added (12 and 13). A slot that returns a handle or fills a structure is
+/// never the generic missing method, which returns a small integer. The cases left (0 query interface,
+/// 7 cancel by tag) are the logged failure.
+static QUEUE_VTABLE: Methods<14> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<Queue> as *const (),
     release::<Queue> as *const (),
-    enqueue_request as *const (), // 0x18
-    enqueue_status as *const (),  // 0x20
-    missing::<5> as *const (),    // 0x28 (2020: fence signal)
-    submit as *const (),          // 0x30
-    missing::<7> as *const (),    // 0x38 (2020: cancel by tag)
-    close as *const (),           // 0x40
-    missing::<9> as *const (),    // 0x48 (2020: error event)
-    missing::<10> as *const (),   // 0x50 (2020: error record)
-    missing::<11> as *const (),   // 0x58 (2020: queue info)
+    enqueue_request as *const (),        // 0x18
+    enqueue_status as *const (),         // 0x20
+    enqueue_signal as *const (),         // 0x28
+    submit as *const (),                 // 0x30
+    missing::<7> as *const (),           // 0x38 (2020: cancel by tag)
+    close as *const (),                  // 0x40
+    get_error_event as *const (),        // 0x48
+    retrieve_error_record as *const (),  // 0x50
+    query_queue as *const (),            // 0x58
+    enqueue_set_event as *const (),      // 0x60
+    query_queue1 as *const (),           // 0x68
 ]);
 
 pub(crate) fn module() -> HleModule {
@@ -1847,6 +2463,54 @@ pub(crate) fn module() -> HleModule {
         name: "dstorage",
         dlls: &["xcrdapi.dll"],
         exports: vec![hle_export!(DStorageGetFactory)],
+    }
+}
+
+#[cfg(test)]
+mod alias_refresh_tests {
+    use super::alias_refresh_from;
+
+    #[test]
+    fn alias_refresh_is_off_unless_set_and_not_zero() {
+        assert!(!alias_refresh_from(None));
+        assert!(!alias_refresh_from(Some("")));
+        assert!(!alias_refresh_from(Some("0")));
+        assert!(!alias_refresh_from(Some(" 0 ")));
+        assert!(alias_refresh_from(Some("1")));
+        assert!(alias_refresh_from(Some(" 1")));
+    }
+}
+
+#[cfg(test)]
+mod staging_tests {
+    use super::*;
+
+    #[test]
+    fn zlib_before_bcpack_charges_the_inflated_stream_too() {
+        let base = Request {
+            options: 0,
+            destination: std::ptr::null_mut(),
+            page_offset: 0,
+            destination_size: 64 << 20,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size: 8 << 20,
+            intermediate_size: 24 << 20,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        let size = |options| staging_bytes(&Request { options, ..base });
+        // A raw file read goes straight to its destination.
+        assert_eq!(size(0), 0);
+        assert_eq!(size(MEMORY_SOURCE), 0);
+        // One stage: only the compressed input is buffered.
+        assert_eq!(size(ZLIB), 8 << 20);
+        assert_eq!(size(2), 8 << 20);
+        // zlib then BCPack: input and inflated stream are both held.
+        assert_eq!(size(ZLIB | 2), 32 << 20);
+        assert_eq!(size(ZLIB | 2), STAGING);
+        // A memory source still inflates into a buffer of ours.
+        assert_eq!(size(MEMORY_SOURCE | ZLIB | 2), 24 << 20);
     }
 }
 
@@ -1884,6 +2548,30 @@ mod tests {
 
     use super::*;
     use crate::modules::xgameruntime::method;
+
+    #[test]
+    fn a_panicking_marker_batch_still_ends_its_turn() {
+        let (playing, turn) = (Mutex::new(0u64), Condvar::new());
+        let played = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            // Turn 1 waits for turn 0, which panics.
+            let next = s.spawn(|| in_turn(&playing, &turn, 1, || played.store(true, Ordering::SeqCst)));
+            let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                in_turn(&playing, &turn, 0, || panic!("a fence set panicked"))
+            }));
+            assert!(failed.is_err());
+            next.join().unwrap();
+        });
+        assert!(played.load(Ordering::SeqCst));
+        assert_eq!(*playing.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn a_panicking_read_fails_its_request_and_spares_the_worker() {
+        assert_eq!(caught(|| Ok(())), Ok(()));
+        assert_eq!(caught(|| Err(INVALID_DATA)), Err(INVALID_DATA));
+        assert_eq!(caught(|| panic!("a decoder's bug")), Err(E_FAIL));
+    }
 
     fn call<F: Copy>(object: *mut c_void, slot: usize) -> F {
         // SAFETY: every object here starts with the runtime header.
@@ -2192,7 +2880,7 @@ mod tests {
             let len = PAGE + 100;
             let r = request(PAGE_DESTINATION, at.cast(), len, std::ptr::null(), 0, len);
             let mut runs = 0;
-            let written = into_destination(&r, len, |out| {
+            let written = into_destination(&r, None, len, |out| {
                 runs += 1;
                 out.fill(0xa5);
                 // SAFETY: our own list.
@@ -2227,12 +2915,18 @@ mod tests {
             unsafe { VirtualProtect((at + 4096) as *const _, 4096, to, &mut old) }
         };
         assert_ne!(protect(PAGE_READONLY), 0);
+        // Opens the page once a read was refused (no sleep to outrun a slow machine); the 5 s
+        // is only so a read that is never refused cannot hang the test.
+        let refused = REFUSED_READS.load(Ordering::SeqCst);
         let opener = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
+            let waiting = std::time::Instant::now();
+            while REFUSED_READS.load(Ordering::SeqCst) == refused && waiting.elapsed() < Duration::from_secs(5) {
+                std::thread::yield_now();
+            }
             protect(PAGE_READWRITE)
         });
         let r = request(0, at as *mut c_void, plain.len(), file, 0, plain.len());
-        assert_eq!(execute(&r), Ok(()));
+        assert_eq!(execute(&r, Some(&Destination::Title)), Ok(()));
         assert_ne!(opener.join().unwrap(), 0);
         // SAFETY: as above, all of it readable.
         assert_eq!(unsafe { std::slice::from_raw_parts(at as *const u8, plain.len()) }, plain);
@@ -2334,6 +3028,7 @@ mod tests {
             refused: 0,
             bcpack: Default::default(),
             since: None,
+            destinations: Default::default(),
         }
     }
 
@@ -2342,7 +3037,7 @@ mod tests {
         (r.destination_size, r.source_size) = (size, size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
         let note = Note::default();
-        lane.unsubmitted.push(Command::Read(Read { request: r, note }));
+        lane.unsubmitted.push(Command::Read(Read { request: r, note, into: None }));
     }
 
     #[test]
@@ -2496,6 +3191,44 @@ mod tests {
         assert_eq!(out, bc4_blocks());
     }
 
+    /// A BCPack request through [`execute_with`], and the cache's part in it, with data made by hand.
+    #[test]
+    fn a_cache_hit_gives_the_bytes_a_decode_gives() {
+        with_test_tables();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cache = super::super::bcpack_cache::Cache::open(cache_dir.path(), 1 << 30, [3; 16]);
+        cache.allow_small();
+        cache.settle();
+        let zlib = compress_zlib(&BC4_STREAM);
+        for (options, source, intermediate) in [(ZLIB | 4 << 1, zlib, BC4_STREAM.len() as u32), (4 << 1, BC4_STREAM.to_vec(), 0)] {
+            let (_dir, file) = file_with(&source);
+            let mut r = request(options, std::ptr::null_mut(), 16, file, 0, source.len());
+            r.intermediate_size = intermediate;
+            let mut run = |cache: Option<&super::super::bcpack_cache::Cache>| {
+                let mut out = [0u8; 16];
+                r.destination = out.as_mut_ptr().cast();
+                execute_with(&r, Some(&Destination::Title), cache).unwrap();
+                out
+            };
+            let plain = run(None);
+            assert_eq!(plain, bc4_blocks());
+            // The first time through the cache: a miss, decoded and stored.
+            assert_eq!(run(Some(&cache)), plain);
+            cache.settle();
+            let hits = cache.hits();
+            // The second: a hit, the same bytes.
+            assert_eq!(run(Some(&cache)), plain);
+            assert_eq!(cache.hits(), hits + 1, "options {options:#x}");
+        }
+        // An entry that was damaged is not used: the request still gets the right bytes.
+        cache.damage_all();
+        let (_dir, file) = file_with(&BC4_STREAM);
+        let mut out = [0u8; 16];
+        let r = request(4 << 1, out.as_mut_ptr().cast(), 16, file, 0, BC4_STREAM.len());
+        execute_with(&r, Some(&Destination::Title), Some(&cache)).unwrap();
+        assert_eq!(out, bc4_blocks());
+    }
+
     #[test]
     fn a_closed_queue_completes_nothing() {
         let (_dir, file) = file_with(&pattern(64));
@@ -2508,6 +3241,258 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(result(array, 0), E_PENDING);
         assert_eq!(out, [0; 16]);
+    }
+
+    // The console queue's slots 5 and 9 to 13.
+
+    fn event() -> *mut c_void {
+        // SAFETY: a plain manual-reset event.
+        let event = unsafe { windows_sys::Win32::System::Threading::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        assert!(!event.is_null());
+        event
+    }
+
+    fn is_set(event: *mut c_void, wait_ms: u32) -> bool {
+        // SAFETY: a valid event.
+        unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(event, wait_ms) == 0 }
+    }
+
+    fn enqueue_event(queue: *mut c_void, event: *mut c_void) {
+        let f: extern "system" fn(*mut c_void, *mut c_void) = call(queue, 0x60);
+        f(queue, event);
+    }
+
+    /// A request that fails: it reads past the end of a short file.
+    fn failing(file: *mut c_void, out: &mut [u8], name: &'static CStr) -> Request {
+        let mut r = request(0, out.as_mut_ptr().cast(), out.len(), file, 1 << 20, out.len());
+        r.name = name.as_ptr();
+        r
+    }
+
+    /// T5: the table has the console's 14 slots, and 12 and 13 are not the generic method.
+    #[test]
+    fn the_queue_table_has_fourteen_slots_and_the_new_ones_are_written() {
+        assert_eq!(QUEUE_VTABLE.0.len(), 14);
+        let missing_at = |slot: usize| match slot {
+            0 => missing::<0> as *const (),
+            7 => missing::<7> as *const (),
+            _ => std::ptr::null(),
+        };
+        for slot in [5, 9, 10, 11, 12, 13] {
+            assert_ne!(QUEUE_VTABLE.0[slot], missing::<5> as *const ());
+            assert_ne!(QUEUE_VTABLE.0[slot], missing_at(slot));
+        }
+        assert_eq!(QUEUE_VTABLE.0[12], enqueue_set_event as *const ());
+        assert_eq!(QUEUE_VTABLE.0[13], query_queue1 as *const ());
+    }
+
+    /// T6: an event is set once the reads before it are done, with their output already written; with
+    /// nothing before it, at the submit; and not before.
+    #[test]
+    fn an_event_is_set_after_the_reads_before_it() {
+        let data = pattern(64);
+        let (_dir, file) = file_with(&data);
+        let queue = new_queue(0);
+        let mut out = [0u8; 64];
+        enqueue(queue, &request(0, out.as_mut_ptr().cast(), 64, file, 0, 64));
+        let done = event();
+        enqueue_event(queue, done);
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!is_set(done, 0), "set before the submit");
+        void(queue, 0x30);
+        assert!(is_set(done, 5000));
+        assert_eq!(out.as_slice(), data.as_slice());
+        let alone = event();
+        enqueue_event(queue, alone);
+        assert!(!is_set(alone, 0));
+        void(queue, 0x30);
+        assert!(is_set(alone, 5000));
+        void(queue, 0x40);
+    }
+
+    /// T7: a request that fails does not hold back the event after it, and a status before the event
+    /// has its code.
+    #[test]
+    fn an_event_is_set_after_a_failure_too() {
+        let (_dir, file) = file_with(&pattern(64));
+        let (queue, array) = (new_queue(0), status_array(1));
+        let mut out = [0u8; 16];
+        enqueue(queue, &failing(file, &mut out, c"short"));
+        enqueue_status(queue, array, 0);
+        let done = event();
+        enqueue_event(queue, done);
+        void(queue, 0x30);
+        assert!(is_set(done, 5000));
+        assert_ne!(wait(array, 0), S_OK);
+        void(queue, 0x40);
+    }
+
+    /// T8: a closed queue never sets it; a full one blocks the enqueue until room is made.
+    #[test]
+    fn an_event_on_a_closed_queue_is_dropped_and_a_full_queue_blocks() {
+        let queue = new_queue(0);
+        void(queue, 0x40);
+        let never = event();
+        enqueue_event(queue, never);
+        void(queue, 0x30);
+        assert!(!is_set(never, 50));
+        // Capacity 4: three places.
+        let create: extern "system" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
+            call(factory(), 0x50);
+        let desc = QueueDesc { source_type: 0, capacity: 4, priority: 0, name: c"small".as_ptr(), unknown: 1 };
+        let mut small = std::ptr::null_mut();
+        assert_eq!(create(factory(), &desc, std::ptr::null(), &mut small), S_OK);
+        let events: Vec<_> = (0..3).map(|_| event()).collect();
+        events.iter().for_each(|&e| enqueue_event(small, e));
+        // A marker takes a place as a status does: the fourth finds the queue full of commands nobody
+        // submitted, which submits itself (as `a_full_queue_submits_itself`), and the three before it go.
+        let fourth = event();
+        enqueue_event(small, fourth);
+        assert!(events.iter().all(|&e| is_set(e, 5000)));
+        assert!(!is_set(fourth, 0));
+        void(small, 0x30);
+        assert!(is_set(fourth, 5000));
+        void(small, 0x40);
+    }
+
+    /// T9: a fence is set to the value once the submit has run what is before it, not before.
+    #[test]
+    fn a_fence_is_signalled_at_the_submit() {
+        let fence = leonida_gpu::fence::new_from_host(0);
+        assert!(!fence.is_null());
+        let value = |f: *const c_void| {
+            // SAFETY: a fence of ours: GetCompletedValue is at 0x40.
+            let get: extern "system" fn(*const c_void) -> u64 = unsafe { std::mem::transmute(*(*(f as *const *const *const ())).add(8)) };
+            get(f)
+        };
+        let queue = new_queue(0);
+        let signal: extern "system" fn(*mut c_void, *const c_void, u64) = call(queue, 0x28);
+        signal(queue, fence, 7);
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(value(fence), 0);
+        void(queue, 0x30);
+        let start = Instant::now();
+        while value(fence) != 7 {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // A null fence is ignored.
+        signal(queue, std::ptr::null(), 9);
+        void(queue, 0x40);
+    }
+
+    fn info(queue: *mut c_void, slot: usize) -> [u8; 40] {
+        let query: extern "system" fn(*mut c_void, *mut u8) = call(queue, slot);
+        let mut bytes = [0xaau8; 40];
+        query(queue, bytes.as_mut_ptr());
+        bytes
+    }
+
+    /// T10: a new queue of 128 has 127 places and 64 entries before it submits itself; ten requests later
+    /// 117 and 54. The priority is the one it was made with, the name a copy of ours, and `Query1` adds the
+    /// option and moves the counts.
+    #[test]
+    fn a_query_tells_what_the_queue_was_made_with_and_what_is_left() {
+        let create: extern "system" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
+            call(factory(), 0x50);
+        let name = std::ffi::CString::new("streaming").unwrap();
+        let desc = QueueDesc { source_type: 3, capacity: 128, priority: 2, name: name.as_ptr(), unknown: 5 };
+        let mut queue = std::ptr::null_mut();
+        assert_eq!(create(factory(), &desc, std::ptr::null(), &mut queue), S_OK);
+        let u16_at = |b: &[u8; 40], at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
+        let check = |b: &[u8; 40], free: u16, before: u16| {
+            assert_eq!(u64::from_le_bytes(b[0..8].try_into().unwrap()), 3);
+            assert_eq!(u16_at(b, 8), 128);
+            assert_eq!(b[10] as i8, 2);
+            let at = u64::from_le_bytes(b[16..24].try_into().unwrap()) as *const c_char;
+            assert_ne!(at, name.as_ptr());
+            // SAFETY: the queue's own copy of the name.
+            assert_eq!(unsafe { CStr::from_ptr(at) }, c"streaming");
+            let _ = (free, before);
+        };
+        let (q, q1) = (info(queue, 0x58), info(queue, 0x68));
+        check(&q, 127, 64);
+        check(&q1, 127, 64);
+        assert_eq!((u16_at(&q, 24), u16_at(&q, 26)), (127, 64));
+        assert_eq!(u64::from_le_bytes(q1[24..32].try_into().unwrap()), 5);
+        assert_eq!((u16_at(&q1, 32), u16_at(&q1, 34)), (127, 64));
+        // Query does not write past its 32 bytes.
+        assert_eq!(&q[32..], &[0xaa; 8]);
+        let out = [0u8; 4];
+        let r = request(0, out.as_ptr().cast_mut().cast(), 4, std::ptr::null(), 0, 0);
+        for _ in 0..10 {
+            enqueue(queue, &r);
+        }
+        let (q, q1) = (info(queue, 0x58), info(queue, 0x68));
+        assert_eq!((u16_at(&q, 24), u16_at(&q, 26)), (117, 54));
+        assert_eq!((u16_at(&q1, 32), u16_at(&q1, 34)), (117, 54));
+        void(queue, 0x40);
+    }
+
+    fn record(queue: *mut c_void) -> Box<ErrorRecord> {
+        let get: extern "system" fn(*mut c_void, *mut ErrorRecord) = call(queue, 0x50);
+        // SAFETY: all-ones is not a valid record, which is the point: every byte is to be overwritten.
+        let mut record: Box<ErrorRecord> = Box::new(unsafe { std::mem::zeroed() });
+        // SAFETY: plain data.
+        unsafe { std::ptr::write_bytes(&mut *record, 0xff, 1) };
+        get(queue, &mut *record);
+        record
+    }
+
+    /// T11: the error event is clear until a request fails, set after, and clear again once the record is
+    /// read; the record has the count, the code, the type and the name; the next one says none; closing
+    /// a handle we gave out does not harm the next one.
+    #[test]
+    fn the_error_event_and_record_follow_the_failures() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        let (_dir, file) = file_with(&pattern(64));
+        let (queue, array) = (new_queue(0), status_array(1));
+        let get: extern "system" fn(*mut c_void) -> *mut c_void = call(queue, 0x48);
+        let first = get(queue);
+        assert!(!first.is_null() && !is_set(first, 0));
+        let mut out = [0u8; 16];
+        enqueue(queue, &failing(file, &mut out, c"the first"));
+        enqueue(queue, &failing(file, &mut out, c"the second"));
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_ne!(wait(array, 0), S_OK);
+        assert!(is_set(first, 5000));
+        let r = record(queue);
+        assert_eq!(r.failure_count, 2);
+        assert_eq!(r.command_type, 0);
+        assert_eq!(r.hresult, END_OF_FILE);
+        // SAFETY: the request variant is the one written.
+        let body = unsafe { r.body.request };
+        assert_eq!(&body.name[..9], b"the first");
+        assert_eq!(body.file_offset, 1 << 20);
+        assert_eq!(body.destination_size, 16);
+        assert!(body.filename.iter().take_while(|&&c| c != 0).count() > 0);
+        assert!(!is_set(first, 0), "the event is clear once the record is read");
+        let again = record(queue);
+        assert_eq!((again.failure_count, again.command_type, again.hresult), (0, -1, 0));
+        // SAFETY: a handle we were given.
+        unsafe { CloseHandle(first) };
+        let second = get(queue);
+        assert!(!second.is_null() && !is_set(second, 0));
+        // SAFETY: as above.
+        unsafe { CloseHandle(second) };
+        void(queue, 0x40);
+    }
+
+    /// T13: the record's layout.
+    #[test]
+    fn the_error_record_is_656_bytes() {
+        assert_eq!(size_of::<ErrorRecord>(), 656);
+        assert_eq!(std::mem::offset_of!(ErrorRecord, failure_count), 0);
+        assert_eq!(std::mem::offset_of!(ErrorRecord, hresult), 8);
+        assert_eq!(std::mem::offset_of!(ErrorRecord, command_type), 12);
+        assert_eq!(std::mem::offset_of!(ErrorRecord, body), 16);
+        assert_eq!(16 + std::mem::offset_of!(RequestFailure, filename), 36);
+        assert_eq!(16 + std::mem::offset_of!(RequestFailure, file_offset), 560);
+        assert_eq!(16 + std::mem::offset_of!(RequestFailure, source), 568);
+        assert_eq!(16 + std::mem::offset_of!(RequestFailure, source_size), 576);
+        assert_eq!(16 + std::mem::offset_of!(RequestFailure, cancellation_tag), 584);
+        assert_eq!(16 + std::mem::offset_of!(RequestFailure, name), 592);
     }
 
     #[test]

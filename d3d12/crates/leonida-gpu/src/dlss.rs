@@ -110,15 +110,38 @@ pub(crate) struct Inputs<'a> {
     pub mv_jittered: bool,
 }
 
+/// A DLSS feature. Shared (`Arc`) with every list that evaluated it: the card reads its buffers
+/// and textures until those lists have run, so it is released by the last of them
+/// ([`HostList::hold`](crate::host::HostList::hold), kept until the list's reset after its last
+/// execution), not when a new key replaces it (the SDK's guide: the GPU must be done with a
+/// feature before `ReleaseFeature`).
 struct Feature {
     handle: *mut c_void,
     /// render width and height the feature was made for, output size, flags
     key: [u32; 5],
 }
 
+// SAFETY: the SDK's feature handle is used (made, evaluated, released) under `NGX` only.
+unsafe impl Send for Feature {}
+// SAFETY: as above; nothing is read through a shared reference but the key.
+unsafe impl Sync for Feature {}
+
+impl Drop for Feature {
+    fn drop(&mut self) {
+        // Not under `DLSS`: a list's reset drops it from any thread, and `record` drops the one it replaced
+        // after its locks.
+        let _ngx = NGX.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: a handle the SDK made, no longer used by any list that has not run.
+        unsafe { NVSDK_NGX_D3D12_ReleaseFeature(self.handle) };
+    }
+}
+
+/// The SDK's calls on a feature (create, evaluate, release), one at a time. Taken after `DLSS`, never before.
+static NGX: Mutex<()> = Mutex::new(());
+
 struct Dlss {
     params: *mut c_void,
-    feature: Option<Feature>,
+    feature: Option<std::sync::Arc<Feature>>,
 }
 
 // SAFETY: the SDK's objects are used under the mutex only.
@@ -159,6 +182,17 @@ fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
 }
 
 fn init(device: &ID3D12Device) -> Option<Dlss> {
+    // DLSS runs on NVIDIA's cards only, and asking the SDK on another one costs a call and
+    // says `FeatureNotSupported` - which reads like a driver problem. The card the layer
+    // took can be the machine's integrated chip when no card is named (`LEONIDA_ADAPTER`,
+    // `play-nvidia.ps1 -Adapter`), so say which it is instead.
+    if !crate::pipeline::places::nvidia(device) {
+        tracing::warn!(
+            "DLSS asked for and this device is not an NVIDIA card: the upscale stays a stretch \
+             (name the card: LEONIDA_ADAPTER, or the launcher's -Adapter)"
+        );
+        return None;
+    }
     let dir = std::env::var_os("LEONIDA_DLSS_DIR")
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::current_exe().ok()?.parent().map(|p| p.to_path_buf()))?;
@@ -188,6 +222,16 @@ fn init(device: &ID3D12Device) -> Option<Dlss> {
     };
     if r != SUCCESS {
         tracing::warn!(result = format_args!("{r:#x}"), dir = %dir.display(), "DLSS: the SDK did not start; the upscale stays a stretch");
+        // A test has no tracing sink, so the branch below is the only one that
+        // says anything today: without this, `dlss_starts_on_this_card` prints
+        // `false` and nothing about why, which is what it did on an RTX 4090
+        // with driver 621.24 (see #2762).
+        #[cfg(test)]
+        println!(
+            "DLSS did not start: result {:#x}, dir {}",
+            r as u32,
+            dir.display()
+        );
         return None;
     }
     let mut params = std::ptr::null_mut();
@@ -234,12 +278,27 @@ fn init(device: &ID3D12Device) -> Option<Dlss> {
 /// Records DLSS over `inputs` into `list`; false if it could not (the caller
 /// stretches instead). The list's descriptor heaps and root state are the
 /// SDK's afterwards: the caller replays the title's.
-pub(crate) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, inputs: &Inputs<'_>) -> bool {
+///
+/// `hold` keeps what it is given until the list has run for the last time: the feature the
+/// upscale uses is released only after that, a feature replaced by a new one included.
+pub(crate) fn record(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    inputs: &Inputs<'_>,
+    hold: &dyn Fn(Box<dyn Send>),
+) -> bool {
+    // Declared first, so that it drops after both locks: the feature it holds releases itself under `NGX`.
+    let mut _retired: Option<std::sync::Arc<Feature>> = None;
     let mut guard = DLSS.lock().unwrap_or_else(|e| e.into_inner());
     let dlss = match guard.get_or_insert_with(|| init(device)) {
         Some(d) => d,
-        None => return false,
+        None => {
+            // No DLSS after all: `LEONIDA_MIP_BIAS` stops biasing by the ratio it expected from the settings.
+            crate::mip_bias::note_no_dlss();
+            return false;
+        }
     };
+    let _ngx = NGX.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: live resources.
     let (out, colour) = unsafe { (inputs.output.GetDesc(), inputs.colour.GetDesc()) };
     let render = [
@@ -256,10 +315,9 @@ pub(crate) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, in
     let key = [in_w, in_h, out.Width as u32, out.Height, flags as u32];
     let p = dlss.params;
     if dlss.feature.as_ref().is_none_or(|f| f.key != key) {
-        if let Some(old) = dlss.feature.take() {
-            // SAFETY: a handle the SDK made.
-            unsafe { NVSDK_NGX_D3D12_ReleaseFeature(old.handle) };
-        }
+        // Lists already recorded or submitted evaluate the old feature: it releases itself when the last of them
+        // has run (and, here, after the locks).
+        _retired = dlss.feature.take();
         // The mode: asked for, else the one whose ratio the sizes have (`crate::list::dlss_mode`).
         let quality = std::env::var("LEONIDA_DLSS_QUALITY")
             .ok()
@@ -303,6 +361,7 @@ pub(crate) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, in
         if r != SUCCESS || handle.is_null() {
             tracing::warn!(result = format_args!("{r:#x}"), ?key, "DLSS: no feature for these sizes; the upscale stays a stretch");
             *guard = Some(None);
+            crate::mip_bias::note_no_dlss();
             return false;
         }
         tracing::info!(
@@ -316,9 +375,11 @@ pub(crate) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, in
             colour_format = colour.Format.0,
             "DLSS: feature made"
         );
-        dlss.feature = Some(Feature { handle, key });
+        dlss.feature = Some(std::sync::Arc::new(Feature { handle, key }));
     }
-    let Some(feature) = dlss.feature.as_ref() else { return false };
+    let Some(feature) = dlss.feature.clone() else { return false };
+    // The list now holds what it creates and evaluates, until it has run.
+    hold(Box::new(feature.clone()));
     let mv = env_f("LEONIDA_DLSS_MV_SIGN", 1.0);
     let jit = env_f("LEONIDA_DLSS_JITTER_SIGN", 1.0);
     let raw = |r: Option<&ID3D12Resource>| r.map_or(std::ptr::null_mut(), |r| r.as_raw());
@@ -347,6 +408,8 @@ pub(crate) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, in
         TOLD.call_once(|| tracing::warn!(result = format_args!("{r:#x}"), "DLSS: an evaluation failed; that upscale is a stretch"));
         return false;
     }
+    // The sampler bias of `LEONIDA_MIP_BIAS` follows the render over the output width.
+    crate::mip_bias::note_upscale(render[0].min(in_w), out.Width as u32);
     // LOCAL (11/26): DLSS Frame Generation's inputs (`LEONIDA_FRAME_GEN`), in the state the
     // upscale read them in.
     if crate::fg::collecting() {
@@ -384,18 +447,79 @@ mod tests {
     /// `LEONIDA_FRAME_GEN` and `LEONIDA_STREAMLINE_DIR`) after Streamline has started, as in the
     /// game with frame generation. Needs an NVIDIA card and `LEONIDA_DLSS_DIR`:
     /// `cargo test -p leonida-gpu --features dlss -- --ignored dlss_starts --nocapture`.
+    ///
+    /// **The NVIDIA card, not Windows' default one.** On a machine with an integrated
+    /// graphics chip, `D3D12CreateDevice(None, ..)` makes the device on that chip - it is
+    /// what this test used to do, and on a 7800X3D with an RTX 4090 it asked the Radeon
+    /// iGPU whether it can start DLSS, got `FeatureNotSupported` (correct for an AMD card),
+    /// and said nothing about the 4090 (measured 2026-12-01). The card's name and vendor
+    /// are printed so the next person can see which one answered.
     #[test]
     #[ignore = "needs an NVIDIA card and the SDK files"]
     fn dlss_starts_on_this_card() {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Direct3D12::D3D12CreateDevice;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIFactory4};
         let mut device: Option<ID3D12Device> = None;
-        // SAFETY: an out pointer for the default adapter's device.
-        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("a D3D12 device");
+        let card = {
+            // SAFETY: plain enumeration and creation; the out pointer is ours.
+            unsafe {
+                let factory: IDXGIFactory4 =
+                    CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("a DXGI factory");
+                let mut card = None;
+                let mut index = 0;
+                while let Ok(adapter) = factory.EnumAdapters1(index) {
+                    index += 1;
+                    let Ok(desc) = adapter.GetDesc1() else { continue };
+                    // NVIDIA's vendor id: the cards DLSS runs on.
+                    if desc.VendorId != 0x10DE {
+                        continue;
+                    }
+                    let name = String::from_utf16_lossy(&desc.Description);
+                    let name = name.trim_end_matches('\0').trim_end();
+                    if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_ok() {
+                        card = Some(format!("{name} ({:#06x})", desc.VendorId));
+                        break;
+                    }
+                }
+                card
+            }
+        };
+        match &card {
+            Some(card) => println!("the card: {card}"),
+            None => {
+                // No NVIDIA adapter, or none that makes a device: the default one, named,
+                // so that a `false` here is not read as a statement about a card it never saw.
+                println!("no NVIDIA card made a device: asking the default adapter instead");
+                // SAFETY: an out pointer for the default adapter's device.
+                unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }
+                    .expect("a D3D12 device");
+            }
+        }
         let device = device.expect("a device");
         if std::env::var_os("LEONIDA_PROBE_STREAMLINE").is_some() {
             println!("Streamline started first: {}", crate::fg::started_for_test(&device));
         }
         println!("DLSS available: {}", init(&device).is_some());
     }
+}
+
+/// The Ray Reconstruction answers the ported module asks of `dlss` (`#[cfg(feature = "rr")]`). None of it is wired
+/// yet: the module compiles and stays inert until the DLSS-D feature is brought over.
+#[cfg(feature = "rr")]
+pub(crate) fn rr_available() -> bool {
+    false
+}
+
+#[cfg(feature = "rr")]
+pub(crate) fn evaluated_count() -> u64 {
+    0
+}
+
+#[cfg(feature = "rr")]
+pub(crate) fn input_resource(
+    _list: &crate::host::HostList,
+    _this: crate::object::This,
+) -> Option<&'static windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    None
 }

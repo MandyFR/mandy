@@ -81,7 +81,20 @@
 //!   It binds nothing.
 
 mod bitcode;
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet: `replace_code` runs; the form and lowering rules wait for their call sites
+pub(crate) mod by_hash;
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet: the lowering keeps the emulation until the switch is added
+mod f16native;
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet: the lowering writes the low half until the switch is added
+mod interphigh;
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet: the lowering does not read the counts it plans
+mod meshexact;
 mod container;
+mod counted;
 #[cfg(all(test, windows))]
 mod cube_lod_tests;
 #[cfg(all(test, windows))]
@@ -99,6 +112,7 @@ mod lower;
 mod mesh_counts;
 pub mod mesh_vs;
 mod own_bits;
+mod rcp_rounding;
 #[cfg(all(test, windows))]
 mod permlane_tests;
 mod rect;
@@ -107,6 +121,8 @@ mod shader;
 mod threading;
 #[cfg(all(test, windows))]
 mod twin_bias_tests;
+#[cfg(test)]
+mod page_cross_tests;
 #[cfg(windows)]
 pub mod validator;
 #[cfg(all(test, windows))]
@@ -117,6 +133,8 @@ mod paired_tests;
 mod probe_tests;
 #[cfg(all(test, windows))]
 mod rayquery_tests;
+#[cfg(all(test, windows))]
+mod counted_tests;
 #[cfg(all(test, windows))]
 mod size_tests;
 #[cfg(all(test, windows))]
@@ -134,11 +152,14 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
+pub(crate) use container::hash as container_hash;
 pub use sampler::StaticSampler;
 pub use lower::{
-    PixelMask, host_settings, mesh_as_compute, set_host_inline_rt, set_host_max_wave, set_host_mesh_shaders, set_host_nvidia,
-    set_host_rdna, take_pack_why, with_pixel_mask,
+    PixelMask, host_settings, host_uses_wave32, mesh_as_compute, set_host_inline_rt, set_host_max_wave, set_host_mesh_shaders, set_host_nvidia,
+    set_host_amd, set_host_rdna, structure_slots, take_pack_why, with_pixel_mask,
 };
+#[cfg(feature = "vodka")]
+pub use by_hash::{code_key, rules_for};
 
 /// The row of its output signature a translated vertex or mesh program (`dxil`, as [`translate`]
 /// makes it) writes `SV_Position` in: where a pixel program translated for the console's sample
@@ -151,9 +172,9 @@ pub fn position_row(dxil: &[u8]) -> Option<u32> {
 pub use mesh_vs::mesh_vs;
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MESH_PAYLOAD_BYTES, MeshOut, mesh_payload, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MESH_PAYLOAD_BYTES, MeshOut, mesh_payload, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_HIT_ARRAYS, SLOT_HIT_POOL, SLOT_MEMORY, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX, USER_HIT_POSITIONS,
     MESH_OUT_BYTES, MESH_OUT_HEADER, SLOT_MESH_IN, SLOT_MESH_OUT,
-    SLOT_STRIDE_CONSTANT, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_BIAS_MASK, VIEW_BIAS_SHIFT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_PACK_GROUPS, USER_PACK_X, USER_PACK_Y, PACK_FOLD, pack_grid, pack_group, USER_PIXEL_MASK, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDE_CONSTANT, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_BIAS_MASK, VIEW_BIAS_SHIFT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRUCTURE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_PACK_GROUPS, USER_PACK_X, USER_PACK_Y, PACK_FOLD, pack_grid, pack_group, USER_PIXEL_MASK, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constant_marks, quad_pixels, quad_place, constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -374,6 +395,97 @@ pub fn hw_rt_lift() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var_os("LEONIDA_HW_RT_LIFT").is_some_and(|v| v == "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`ray_guards`], for its thread only.
+    pub(crate) static TEST_RAY_GUARDS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LEONIDA_RAY_GUARDS=1` (off by default; unset or any other value: the lifted ray queries are
+/// emitted as before, byte for byte): with [`hw_rt`], a lifted `TraceRayInline` runs only for a ray
+/// DXR defines, else the lane misses (no hit, barycentrics 0, t left at TMax) as a lane `Proceed` never
+/// reaches. A ray is undefined when its origin or direction is NaN or infinite, its direction is
+/// all zero, `TMin` is negative or NaN, `TMax` is NaN or -inf, or `TMin > TMax` (`TMax` +inf is allowed). NVIDIA's
+/// driver tolerates them; nothing says AMD's does (the floor's bugs on a RX 9070 XT, hypothesis 1).
+///
+/// The ray is traced only if every input is ordered and `tmin <= tmax`, else the query ends in a
+/// miss with t 0. The infinity, zero-direction and negative `TMin` tests are
+/// Leonida's.
+///
+/// Part of the translation: the shader cache keys on it (every `LEONIDA_*` name the translator
+/// reads joins the key, [`translation_fingerprint`]).
+pub fn ray_guards() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RAY_GUARDS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_RAY_GUARDS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`counted_loops`], for its thread only.
+    pub(crate) static TEST_COUNTED_LOOPS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LEONIDA_COUNTED_LOOPS=1` (off by default; unset or any other value: every loop keeps its
+/// iteration counter and limit, byte for byte as before): a loop that counts to a literal
+/// (`counted`: one back edge on `s_cmp` of a counter that starts at a constant and steps by a
+/// constant) ends after the passes the code states, so its limit is those passes where they are
+/// more than the stage's ([`lower::LOOP_LIMIT`]: pixel 2^7, vertex and mesh 2^8, compute 2^12), up to 8
+/// times the stage's (pixel 1,024, vertex and mesh 2,048, compute 32,768). Another port found three pixel
+/// programs of 1,024 samples a pixel cut at 128. The counter stays, so a count the code does not
+/// bound (nested counted loops) cannot hang the card. A loop the module does not recognise keeps
+/// the stage's limit.
+///
+/// Part of the translation: the shader cache keys on it (every `LEONIDA_*` name the translator
+/// reads joins the key, [`translation_fingerprint`]).
+pub fn counted_loops() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_COUNTED_LOOPS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_COUNTED_LOOPS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt_positions`], for its thread only.
+    pub(crate) static TEST_HW_RT_POSITIONS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LEONIDA_HW_RT_POSITIONS=1` (off by default; any other value or unset:
+/// off): with [`hw_rt`], a lifted query whose program reads the hit
+/// triangle's vertices from the structure (to make its normal) reads them
+/// from the host's pool of hit-triangle positions ([`SLOT_HIT_POOL`]), where
+/// the host has a copy of that triangle; elsewhere, and without the pool, it
+/// keeps the made-up triangle it got before (one facing the ray, which left
+/// characters' eyes white under ray tracing). Only for queries of a structure
+/// bound as a root view (`lower/rayquery.rs`, `pool_vertex`). The host makes
+/// the pool when it is on and hardware ray tracing runs (`leonida-gpu`'s
+/// `hwrt::positions`): the one place the switch is read for the translator
+/// and the host. Off, every program is translated as before. Part of the
+/// translation: the shader cache keys on it (every `LEONIDA_*` name the
+/// translator reads, [`translation_fingerprint`]). (Ported from
+/// TrustNo1/Darner 75577da4 `DARNER_HW_RT_POSITIONS`, GPL-3.0; off by
+/// default here, as Darner has it with its earlier host side.)
+pub fn hw_rt_positions() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT_POSITIONS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| positions_on(std::env::var_os("LEONIDA_HW_RT_POSITIONS").as_deref()))
+}
+
+/// [`hw_rt_positions`] of the switch's value (`None`: unset): `1` on, any
+/// other value and unset off. Pure, for testing.
+pub(crate) fn positions_on(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
 }
 
 /// What became of a compute program's ray queries with [`hw_rt`].
@@ -629,8 +741,9 @@ pub struct FormsFor {
     /// this program, and not the paired form in its place.
     pub wide: bool,
     /// Its LDS accesses taken as in bounds, as with `LEONIDA_LDS_BOUNDS=0` for this program
-    /// alone: the programs that use group-shared memory past the size their header gives
-    /// (`leonida-gpu`'s `shader_cache`, `LEONIDA_LDS_BOUNDS_EXEMPT`: the face programs).
+    /// alone (in the paired form, which checks every access, the group's whole 32 KiB): the
+    /// programs that use group-shared memory past the size their header gives (`leonida-gpu`'s
+    /// `shader_cache`, `LEONIDA_LDS_BOUNDS_EXEMPT`: the face programs).
     pub lds_unbounded: bool,
 }
 
@@ -808,13 +921,16 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
-fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
-    let c = Container::parse(container)?;
+/// The program of `c` that [`translate`] translates: its vertex, pixel,
+/// compute or mesh program, as the console stores it (before [`crate::spill`]).
+/// The key of a code rule by hash is this program's code, as stored
+/// ([`by_hash::replace_code`]).
+fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
     let dxil = c
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
+    crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -825,7 +941,12 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         .ok_or(ShaderError::Unsupported {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
-        })?;
+        })
+}
+
+fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let c = Container::parse(container)?;
+    let native = translated_program(&c)?;
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
@@ -965,10 +1086,29 @@ pub fn emit(
             ("without skips", form("without skips", ir::without_skips(p, false))),
         ];
         for (name, f) in &forms {
-            if let Some((p, st, io, res)) = f {
-                let again = emit_program(c, native, p, st, io, res);
+            if let Some((p2, st2, io2, res2)) = f {
+                let again = emit_program(c, native, p2, st2, io2, res2);
                 report(name, &again);
                 if done(&again) {
+                    // `without skips` puts a group barrier before every LDS access its skips no longer
+                    // cut off, and runs every thread through regions that one thread runs on the
+                    // console. Where the forms before it translate whole with those regions taken as
+                    // one thread's (`lds_exact::with_exact_first`), they are kept instead: no barrier
+                    // inside such a region, the edges as before (`LEONIDA_LDS_EXACT_FIRST`).
+                    if *name == "without skips" && lds_exact::first() && lds_exact::switch() {
+                        let mut earlier = Vec::new();
+                        if let Some((p0, st0, io0, res0)) = &forms[0].1 {
+                            earlier.push((forms[0].0, p0, st0, io0, res0));
+                        }
+                        earlier.push(("as it is", p, st, io, res));
+                        for (base, p0, st0, io0, res0) in earlier {
+                            let whole = lds_exact::with_exact_first(|| emit_program(c, native, p0, st0, io0, res0));
+                            report(&format!("exact LDS regions before {name}, {base}"), &whole);
+                            if done(&whole) {
+                                return whole.map(|(shader, _)| shader);
+                            }
+                        }
+                    }
                     return again.map(|(shader, _)| shader);
                 }
             }
@@ -1168,7 +1308,8 @@ pub fn emit(
         // And after that: the lane-branch regions of LDS that need no order between the halves
         // ([`lds_exact`]), in the forms above that translated them whole, each also as the
         // allocation idiom's local waves. Only here, so that a program that translates without
-        // them keeps its form.
+        // them keeps its form (but for the regions one thread runs in a program the split form
+        // takes without its skips: `LEONIDA_LDS_EXACT_FIRST`, above).
         if lds_exact::switch() {
             let mut bases: Vec<(&str, &ir::Program, &structure::Structured, &io::Io, &resource::Resources)> = Vec::new();
             for (name, f) in &forms {
@@ -1345,16 +1486,19 @@ fn widen(
 /// thread lowering two console lanes, with every per-lane branch taken by the whole wave
 /// ([`structure::structure_wide`]), so that both lanes of a thread always go the same way and
 /// every lane of the host wave is at every place. Refused for what the form does not take: a
-/// program of the structure builder (spilled; its dispatches are counted in threads), a group
-/// that does not fill its console waves, LDS operations other than dword reads, writes and
-/// order-free atomics, and a group of several console waves whose host waves would have to meet
-/// at a barrier after they went their own ways (a barrier needs every wave of the group). From
-/// TaynanGT/Vice-Tay 5e588e8 (GPL-3.0; Geckomacabre and fxceless, after ByFxbian's
+/// group that does not fill its console waves, LDS operations it does not lower
+/// (`lower::supports_paired_lds`), and a group of several console waves whose host waves would
+/// have to meet at a barrier after they went their own ways (a barrier needs every wave of the
+/// group). From TaynanGT/Vice-Tay 5e588e8 (GPL-3.0; Geckomacabre and fxceless, after ByFxbian's
 /// fxceless/victory-fork #1397, PiloteCode #854 and darkworldhm 840243e2).
 ///
 /// A group of several console waves takes it too where they meet only at barriers each wave
 /// passes once whichever way it goes ([`barriers_on_every_way`]): the decal heap's relocations
 /// (`CS_DefragHeap_ComputeRelocations`, `02384a60fda6f2d0`), dropped every frame before.
+///
+/// The group's LDS is the program's own, of its header's size, and every access is held to it;
+/// a program named as using memory past that size ([`FormsFor::lds_unbounded`]) has all of the
+/// group's 32 KiB.
 fn paired(
     c: &Container,
     native: &NativeProgram,
@@ -1380,12 +1524,26 @@ fn paired(
     if p.blocks.first().is_some_and(|b| !b.preds.is_empty()) {
         return no("the paired form with a loop back to the entry");
     }
-    let lds = cs.lds_bytes();
-    if lds + 4 * u32::from(threads > 64) > 32 * 1024 {
-        return no("the paired form past the group's 32 KiB of shared memory");
-    }
     let insts = || p.blocks.iter().flat_map(|b| &b.insts);
     let accesses_lds = insts().any(lower::accesses_lds);
+    // The paired host group is flat: its wave bases need no LDS ticket, even with several waves.
+    if cs.lds_bytes() > 32 * 1024 {
+        return no("the paired form past the group's 32 KiB of shared memory");
+    }
+    // A program named as using group memory past the size its header gives
+    // ([`FormsFor::lds_unbounded`], the face programs) is not held to that size here either. The
+    // other forms leave its accesses unchecked; the paired form checks every one against the
+    // group's own array (past it a read gives 0 and a write is dropped), so the group is given
+    // all the memory D3D12 has, 32 KiB (64 granules of 512 bytes in the header's LDS field).
+    let whole;
+    let (native, cs) = if accesses_lds && lds_unbounded() {
+        let cs = crate::native::ComputeIo { rsrc2: cs.rsrc2 & !(0x1FF << 15) | 64 << 15, ..cs };
+        whole = NativeProgram { io: crate::native::StageIo::Cs(cs), ..native.clone() };
+        (&whole, cs)
+    } else {
+        (native, cs)
+    };
+    let lds = cs.lds_bytes();
     let unsupported = |i: &&ir::Inst| lower::accesses_lds(i) && !lower::supports_paired_lds(i.name());
     if accesses_lds && (lds == 0 || insts().any(|i| unsupported(&i))) {
         return no("an LDS operation the paired form does not take");
