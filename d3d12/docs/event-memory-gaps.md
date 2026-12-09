@@ -1473,36 +1473,65 @@ steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `
 
 - The model's `lookup` (ref-larp `crates/larp-gpu/src/shadow.rs:4454`) decides under the read lock, makes every copy with
   no lock of the table held (`mirrored`, :4666, for any title memory) and stores it under the write lock with the entry
-  looked up again (:4535-4608): an entry that changed meanwhile starts the ask over, a copy another thread stored first
-  is the answer, and the copy made and not stored is let go with the table let go (`lost`, :4615). Ours did that for
-  the owned and fed copies only (`planned`, see "The one Shadow, step 2"); a mirrored copy, its buffer in the PC's
-  memory and with `LEONIDA_CARD_BUFFERS_MIN_KB` its committed buffer on the card, was made under the write lock, which
-  every recording thread's find waits for.
+  looked up again (:4535-4608): an entry that changed meanwhile starts the ask over from its plan, a copy another
+  thread stored first is the answer, and the copy made and not stored is let go with the table let go (`lost`, :4615).
+  Ours did that for the owned and fed copies only (`planned`, see "The one Shadow, step 2"); a mirrored copy, its buffer
+  in the PC's memory and with `LEONIDA_CARD_BUFFERS_MIN_KB` its committed buffer on the card, was made under the write
+  lock, which every recording thread's find waits for.
 - With `LEONIDA_SHADOW_MAKE_UNLOCKED=1` (`shadow::made_unlocked`) ours does the same for mirrored copies. Off (the
   default) the path is the one before, unchanged but for the making being a function of its own (`mirrored`, the model's
-  name) and the counts of the frame line.
+  name), the counts of the frame line, and the line "a buffer's host copy is in the card's memory" said at the store
+  (still under the lock) rather than inside the making.
 - Where ours differs, and why:
   - What `lookup` places before a mirrored copy is made (`placed_copy`: a copy of memory the GPU owns, `port::place_for`,
     `inplace::place_for`) is still made under the write lock, as before, in a first look at the entry: the model has no
     placements, and theirs (the fed heap's and twin's buffers, the buffer objects' card sides, port 1, in place) were
     always made one at a time under that lock. Only when none applies is the lock let go and the mirrored copy made.
-    That first look does not count as a change of the table (`BUFFERS_CHANGED`) unless it stores a copy: it changes
-    nothing else, and each count voids every thread's remembered answers and every list's bound roots
-    (`answers`, `LEONIDA_FAST_BIND`), so a making counts once, as before and as in the model.
-  - `note_carded` and `elide_note_bounds` run for the copy stored, under the write lock before it is stored, as they
-    did: a thread that finds the copy finds it registered. A copy let go never ran them; its drop takes back what its
-    making counted (`LIVE`, `CARD_BYTES`), and `elide_gone` has nothing to take back for a copy never promoted.
-  - `Seen` holds the entry's end and class (taken or not), as ours did for `planned`; ours has no buffer objects in the
-    table. What the entry notes meanwhile (`upload`, by a write lock's close) is kept: only `shadow` is set.
+    That first look takes the write lock where the model's plan takes the read lock, so with the switch a new copy
+    takes the write lock twice (the first look holds it for `holding` and the placements' checks only).
+  - The table counts as changed (`BUFFERS_CHANGED`, `changing`) only when a copy is stored: once a making, as without the
+    switch. The first look and the look that stores nothing (a copy let go, an ask started over) take the write lock
+    without counting: nothing is taken out under them, so no remembered answer can be wrong, and each count voids every
+    thread's remembered answers and every list's bound roots (`answers`, `LEONIDA_FAST_BIND`). The model counts each
+    opening of its write lock (`buffers_mut`), a copy let go too.
+  - `note_carded` and `elide_note_bounds` run for the copy stored, under the write lock before it is stored: a thread
+    that finds the copy finds it registered (the model registers it after letting the lock go). A copy let go never ran
+    them; its drop gives back what its making counted (`LIVE`, `CARD_BYTES`), and `elide_gone` has nothing to take back
+    for a copy never promoted.
+  - `Seen` holds the entry's end and class (taken or not), as the model's (`Seen::holds`); ours has no buffer objects in
+    the table (the model's `Seen` holds the object). `made_unlocked` also asks for the same registration (`Seen::is`,
+    `Entry::serial`, from `insert`): a taken buffer let go and made again at the same start, resource and length while
+    its mirrored copy was made (its memory the GPU's again) is another entry, and gets its owned copy, where the model's
+    check would store the mirrored copy made for the old one. `planned` (owned and fed copies, made with no lock since
+    before this switch) keeps the model's check, so that the path without the switch is as it was: a buffer made again
+    alike during an owned making there still gets the copy made for the old one (shaped alike; its upload is still
+    sent, as the store reads `upload` then). What the entry notes meanwhile (`upload`, by a write lock's close) is kept:
+    only `shadow` is set.
+  - A copy let go gives back its card bytes (`CARD_BYTES`, at its drop) but not what `cardmem::may_place` allowed it since
+    the layer's last look at the card (`PLACED_SINCE`, with `LEONIDA_EVENT_MEMORY`): 64 KiB or more per copy let go,
+    until that look. The model's `may_place` counts the same way.
+  - Not closed (left as the model has it): threads that ask at once for a buffer with no copy each make one, and all but
+    one are let go. For the small buffers of the title's coherent memory that is 64 KiB on each side per copy let go;
+    for a big buffer at world load it is its size on the card per thread, while `card_room_for`'s and
+    `cardmem::may_place`'s checks, which the table's lock used to take one at a time, can pass for more copies than the
+    card has room for, and another buffer's copy then be refused a card side for good. Watch the frame line's "made and
+    let go" per frame: about 0 at load and in play, nothing to do; else make copies with no lock only under a size
+    (`card_limits().0` or 1 MiB), or have a second asker wait for the first's making of that buffer.
   - The model's `note_small`/`SMALL` counts and `LOST` (diagnostics) are not ported; the frame line of the copies in the
-    card's memory says, per frame, the mirrored copies made, those with a card side, those let go, the longest making
-    and the longest hold of the table's write lock by one (`made_report`), in release builds too.
-  - Our line "a buffer's host copy is in the card's memory" stays at `info` (the model's is at `debug`): the runs count it.
-    It is said where the copy is made, so with the switch a copy let go says it too (the frame line counts those).
-  - A copy let go gives back its card bytes (`CARD_BYTES`, at its drop) but not what `cardmem::may_place` allowed it
-    since the layer's last look at the card (`PLACED_SINCE`, with `LEONIDA_EVENT_MEMORY`): 64 KiB or more per copy
-    let go, until that look. The model's `may_place` counts the same way.
-- Tests: `shadow::make_unlocked_tests`: two threads at once get the one copy stored and the other is let go; a reader
-  during a making waits for nothing and finds the copy whole; the switch off makes it under the write lock; the
-  makings are counted for the line; all red before. A buffer changed during the making gets a copy of its own
-  (written after the code, mutation-checked: without the entry's re-check it fails).
+    card's memory says, per frame, the mirrored copies made, those with a card side, those made and let go (another
+    thread's was stored first, or the buffer changed), the longest making and the longest hold of the table's write lock
+    by one (`made_report`), in release builds too. It is said only while copies may go to the card's memory (`cards`);
+    with `LEONIDA_AB` naming the switch (diagnostics builds) the line says the switch as it is written, and its counts may
+    span both phases.
+  - Our line "a buffer's host copy is in the card's memory" stays at `info` (the model's is at `debug`): the runs count
+    it. It is said for a copy stored, not where the copy is made, so a copy let go does not say it (the model's says it
+    in `mirrored`, for both).
+- Tests: `shadow::make_unlocked_tests`. Red before the switch: two threads at once get the one copy stored and the other
+  is let go; a reader during a making waits for nothing and finds the copy whole; the switch off makes it under the write
+  lock; the makings are noted for the line. Red before the review's fixes: the table counted changed once per making,
+  not per look; a retry starts over from the plan (an owned copy made with no lock held); the entry's serial (a taken
+  buffer made again during the making); the line's words. Written after the code, mutation-checked: a buffer changed
+  during the making, an inner buffer registered during it, the making's time and hold as noted per thread, a copy let
+  go given back for real (buffers of the software adapter, alone in a child process). A class change during the making
+  and a copy placed in the first look are tested too. The small pool's shared side of a copy let go goes back through
+  `host::retire` (`pool/small.rs`), which needs a host: not tested here.
