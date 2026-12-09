@@ -1,5 +1,5 @@
 //! DLSS Ray Reconstruction (`NVSDK_NGX_Feature_SuperSamplingDenoising = 13`) in place of
-//! DLSS Super Resolution when `LARP_RR=1` or `settings.ini` enables `ray_reconstruction`.
+//! DLSS Super Resolution when `LEONIDA_RR=1` or `settings.ini` enables `ray_reconstruction`.
 //!
 //! Converts the title's G-buffer targets into linear diffuse albedo (`RGBA16F`),
 //! integrated specular albedo (`RGBA16F`, `EnvBRDFApprox2`), and world-space normals + linear
@@ -63,7 +63,7 @@ pub fn asked() -> bool {
         2 => true,
         _ => {
             static ENV: OnceLock<bool> = OnceLock::new();
-            *ENV.get_or_init(|| env_flag("LARP_RR").or_else(|| env_flag("DARNER_RR")).unwrap_or(false))
+            *ENV.get_or_init(|| env_flag("LEONIDA_RR").or_else(|| env_flag("DARNER_RR")).unwrap_or(false))
         }
     }
 }
@@ -94,7 +94,7 @@ pub fn status() -> String {
 pub(crate) fn preset() -> u32 {
     static PRESET: OnceLock<u32> = OnceLock::new();
     *PRESET.get_or_init(|| {
-        let raw = std::env::var("LARP_RR_PRESET").unwrap_or_default();
+        let raw = std::env::var("LEONIDA_RR_PRESET").unwrap_or_default();
         match raw.trim().to_ascii_lowercase().as_str() {
             "default" => 0,
             "a" => 1,
@@ -265,7 +265,7 @@ impl Map {
 pub(crate) fn map() -> Option<Result<&'static Map, String>> {
     static MAP: OnceLock<Option<Result<Map, String>>> = OnceLock::new();
     MAP.get_or_init(|| {
-        let raw = std::env::var("LARP_RR_GBUFFER")
+        let raw = std::env::var("LEONIDA_RR_GBUFFER")
             .or_else(|_| std::env::var("DARNER_RR_GBUFFER"))
             .ok();
         let spec = raw.as_deref().unwrap_or(BUILT_IN).trim();
@@ -342,11 +342,11 @@ pub(crate) fn note_hit_distance(resource: usize) {
 }
 
 pub(crate) fn view() -> Option<View> {
-    if env_flag("LARP_RR_CAMERA") == Some(false) {
+    if env_flag("LEONIDA_RR_CAMERA") == Some(false) {
         return None;
     }
     let mut v = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
-    if env_flag("LARP_RR_TRANSLATION") == Some(false) {
+    if env_flag("LEONIDA_RR_TRANSLATION") == Some(false) {
         v.world_to_view[3] = [0.0, 0.0, 0.0, 1.0];
     }
     Some(v)
@@ -452,8 +452,8 @@ pub(crate) fn gather(
         return None;
     }
     let map = match map() {
-        None => return fallback("LARP_RR_GBUFFER=none disables G-buffer detection"),
-        Some(Err(why)) => return fallback(&format!("LARP_RR_GBUFFER invalid: {why}")),
+        None => return fallback("LEONIDA_RR_GBUFFER=none disables G-buffer detection"),
+        Some(Err(why)) => return fallback(&format!("LEONIDA_RR_GBUFFER invalid: {why}")),
         Some(Ok(map)) => map,
     };
     if flags & FFX_HDR == 0 {
@@ -475,7 +475,7 @@ pub(crate) fn gather(
     }
     let mut held = Vec::new();
     let mut hit_tex = None;
-    if env_flag("LARP_RR_HIT").or_else(|| env_flag("DARNER_RR_HIT")) != Some(false) {
+    if env_flag("LEONIDA_RR_HIT").or_else(|| env_flag("DARNER_RR_HIT")) != Some(false) {
         let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((res, frame)) = noted
             && now.saturating_sub(frame) <= FRESH_FRAMES

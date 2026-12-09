@@ -46,7 +46,7 @@ pub(crate) fn check() -> bool {
         && *CHECK.get_or_init(|| std::env::var_os("LEONIDA_DSTORAGE_CACHE_CHECK").is_some_and(|v| v == "1"))
 }
 
-const MAGIC: &[u8; 16] = b"larp dstorage\0\0\0";
+const MAGIC: &[u8; 16] = b"leonida dstorage";
 /// The layout of the two files.
 const FORMAT: u32 = 1;
 /// Magic and identity.

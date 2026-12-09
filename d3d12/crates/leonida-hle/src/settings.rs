@@ -250,7 +250,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGenerator => leonida_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => leonida_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
-        // Read once, at the first translation; the aim vignette by `apps/larp` through
+        // Read once, at the first translation; the aim vignette by an earlier app through
         // [`screen_effect_kept`].
         Target::ScreenEffect(effect) => {
             let kept = value.is_none_or(|v| v >= 0.5);
@@ -437,7 +437,7 @@ pub fn output_size() -> Option<(u32, u32)> {
 
 /// Whether this run keeps one of the title's screen effects (the variable's value, else the
 /// file's at the start; kept at default and before the settings are loaded): for
-/// `apps/larp`'s patch before the title runs.
+/// an earlier app's patch before the title runs.
 pub fn screen_effect_kept(effect: ScreenEffect) -> bool {
     let guard = state();
     let Some(s) = guard.as_ref() else { return true };
@@ -707,7 +707,7 @@ static ON_OUTPUT: std::sync::OnceLock<Box<dyn Fn(u32, u32) + Send + Sync>> = std
 /// `f` is called once with the run's output size, at the title's first
 /// settings apply: the size whichever way it was chosen (the environment,
 /// or the title's own saved one), for what must be sized from it
-/// before the title makes its back buffers (`apps/larp` hooks'
+/// before the title makes its back buffers (an earlier app hooks'
 /// `backbuffer_budget`).
 pub fn on_output(f: impl Fn(u32, u32) + Send + Sync + 'static) {
     let _ = ON_OUTPUT.set(Box::new(f));
@@ -718,7 +718,7 @@ pub fn on_output(f: impl Fn(u32, u32) + Send + Sync + 'static) {
 /// of back buffers at that size, draws its interface into it and hands both
 /// planes over (`leonida_gpu` planes stretches each over the window). With an
 /// output other than 4K it is on at 4K, as the back-buffer budget sized for
-/// that output expects (`apps/larp` hooks' `backbuffer_budget`); at 4K it is
+/// that output expects (an earlier app hooks' `backbuffer_budget`); at 4K it is
 /// off, as the stock budget expects (a flag the title saved from a run at
 /// another size would otherwise stay on). The size is the run's, from its
 /// first apply: the title makes its back buffers once.

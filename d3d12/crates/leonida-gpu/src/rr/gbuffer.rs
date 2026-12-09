@@ -1,5 +1,5 @@
 //! Watches `OMSetRenderTargets` bindings to track the title's G-buffer pass at render
-//! size (or any pass named by `LARP_RR_GBUFFER`), plus optional `LARP_RR_PROBE=<n>`
+//! size (or any pass named by `LEONIDA_RR_GBUFFER`), plus optional `LEONIDA_RR_PROBE=<n>`
 //! binding dump to inspect target formats on unknown scenes/builds.
 
 use std::collections::BTreeMap;
@@ -78,7 +78,7 @@ pub(crate) fn active() -> bool {
 fn probe_frames() -> Option<u64> {
     static FRAMES: OnceLock<Option<u64>> = OnceLock::new();
     *FRAMES.get_or_init(|| {
-        let val = std::env::var("LARP_RR_PROBE").or_else(|_| std::env::var("DARNER_RR_PROBE")).ok()?;
+        let val = std::env::var("LEONIDA_RR_PROBE").or_else(|_| std::env::var("DARNER_RR_PROBE")).ok()?;
         match val.trim().parse::<u64>().ok()? {
             0 => None,
             1 => Some(120),
@@ -88,7 +88,7 @@ fn probe_frames() -> Option<u64> {
 }
 
 fn probe_dir() -> PathBuf {
-    std::env::var_os("LARP_RR_PROBE_DIR")
+    std::env::var_os("LEONIDA_RR_PROBE_DIR")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
@@ -196,8 +196,8 @@ fn record_probe(frame: u64, slots: &[Slot], depth_resource: usize, depth_format:
             .map_or(0, |d| d.as_secs());
         let path = probe_dir().join(format!("rr-gbuffer-{secs}.txt"));
         match std::fs::write(&path, body) {
-            Ok(()) => tracing::info!(path = %path.display(), frames = format_args!("{start}..={end}"), "LARP_RR_PROBE: wrote G-buffer bindings"),
-            Err(e) => tracing::warn!(path = %path.display(), "LARP_RR_PROBE: write failed: {e}"),
+            Ok(()) => tracing::info!(path = %path.display(), frames = format_args!("{start}..={end}"), "LEONIDA_RR_PROBE: wrote G-buffer bindings"),
+            Err(e) => tracing::warn!(path = %path.display(), "LEONIDA_RR_PROBE: write failed: {e}"),
         }
     }
 }

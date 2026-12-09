@@ -1,5 +1,5 @@
 //! The console's ray-tracing structure builder (`XboxBvhBuilder.dll`) at its API boundary:
-//! the title's calls into it, hooked at the title's imports (`apps/larp` places them), and
+//! the title's calls into it, hooked at the title's imports (an earlier app places them), and
 //! the two title functions every block of structure memory comes from and goes back through
 //! (`xmem_alloc_wc_256_or_break`, `xmem_free_bvh`), detoured beside them. The DLL's prebuild,
 //! build, rehydrate and copy are not called while the host has ray tracing: the prebuild is
@@ -12,7 +12,7 @@
 //! `Set64BitMortonCodes` run. Without host ray tracing the prebuild is the DLL's own and the two
 //! memory functions run as they were: the title then sizes, allocates and calls as on the
 //! console, and the calls make nothing. The imports and the two detours are placed together
-//! or not at all (`apps/larp` `bvh_builder`); without them nothing builds the title's
+//! or not at all (an earlier app `bvh_builder`); without them nothing builds the title's
 //! structures, and the builder's own programs never run (`crate::pipeline`, `of_builder`).
 
 #[cfg(feature = "diagnostics")]
@@ -151,7 +151,7 @@ pub fn structure_freed(at: u64) -> bool {
     crate::rt::freed(at)
 }
 
-/// The hooks are in place (`apps/larp` detoured the two memory functions, then wrote the
+/// The hooks are in place (an earlier app detoured the two memory functions, then wrote the
 /// title's imports); `console_prebuild` is what the prebuild's import was bound to, called when
 /// the host has no ray tracing. Before this, the detoured memory functions run as they were.
 pub fn now_hooked(console_prebuild: usize) {
@@ -257,7 +257,7 @@ pub(crate) fn report(frames: f64) {
     crate::memory::report(frames);
 }
 
-/// The title's programs that walk structures (`image_bvh*`): larp hash,
+/// The title's programs that walk structures (`image_bvh*`): an earlier app's hash,
 /// name.
 #[cfg(feature = "diagnostics")]
 const WALKERS: [(&str, &str); 13] = [

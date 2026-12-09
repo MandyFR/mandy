@@ -16,7 +16,7 @@
 //!
 //! So the pair is copied where the view is, right after the prepare
 //! ([`prepared`]), and the build's two reads are pointed at the copy
-//! ([`read`]). The hooks: `apps/larp` `hooks.rs` `rain_height_range`;
+//! ([`read`]). The hooks: an earlier app `hooks.rs` `rain_height_range`;
 //! their table: `leonida_game::hooks::RainHeightRange`.
 
 use std::sync::OnceLock;
