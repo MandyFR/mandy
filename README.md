@@ -1,0 +1,36 @@
+# Mandy (`leonida`)
+
+**Mandy** runs the Xbox Series build of the game natively on Windows (Direct3D 12) from a copy the player
+supplies. `leonida.exe` is the compatibility layer; the launcher starts it.
+
+**This repository contains no game files, code or assets.** You need your own copy of the game. It is not
+affiliated with or endorsed by the game's publisher or by Microsoft.
+
+## State of this branch
+
+`beta` is a new base (2026-12-09): the whole project below is another port's source, renamed. Mandy's own pieces (launcher, shipped
+pipeline list, precompile before the game, AMD support, the in-game menu) are put back on top of it, one at a
+time. The previous runtime is on `main` and under the tag `avant-fork-0912`.
+
+## Build
+
+From the repository root, with the toolchain of `rust-toolchain.toml`:
+
+```powershell
+cargo build --release --locked
+```
+
+The configuration, folders and switches are described under [`docs/`](docs/).
+
+## Credits
+
+- **[larpcity/larp](https://github.com/larpcity/larp)** (formerly `gamingwithhomie/larp`, GPL-3.0-or-later), by
+  gamingwithhomie and the people its own credits name, itself based on CNF's original source (commit
+  `1c2a608`) and on [VIctory](https://github.com/Marvisak/VIctory): the whole layer of this branch comes from
+  its `v1.3.0` release (`f2d29fe`), renamed. Used with its maintainer's written agreement.
+- The third-party notices inside the files (forks, ports and authors they name) are kept, with that port's own
+  name replaced by this one's throughout the code.
+
+## License
+
+GPL-3.0-or-later, as the source it is based on: see [LICENSE](LICENSE).
