@@ -11102,6 +11102,9 @@ def run_gui() -> int:
                       self.fetch_dlss),
                      (t("Fetch AMD FidelityFX files"), t("Downloads about 29 MB from AMD's GitHub, once (FSR 3)"),
                       self.fetch_fidelityfx),
+                     (t("Check the runtimes"),
+                      t("SHA-256 of the installed runtimes (DLSS, Streamline, FidelityFX...) against the pinned table"),
+                      self.verify_runtimes),
                      (t("Rebuild the runtime"), t("d3d12\\scripts\\build-nvidia.ps1 -Build release (a few minutes)"),
                       self.rebuild),
                      (t("Install build tools"),
@@ -11245,6 +11248,47 @@ def run_gui() -> int:
                     "signature.\n\nContinue?")):
                 return
             self.run_tool("get_fidelityfx", t("the FidelityFX download"), "Fetching the FidelityFX files")
+
+        def verify_runtimes(self):
+            """Checks the runtimes against the pinned table (tools/runtimes.py) and prints what is there, in the log.
+
+            The table is `tools/runtimes.json`: per component, its files and their SHA-256. The worker computes, the
+            main thread shows (the same reason as the NVIDIA cache probe: Tk belongs to the main thread)."""
+            self.append(t("Checking the runtimes ...") + "\n")
+            answers = []
+
+            def work():
+                try:
+                    here = os.path.dirname(os.path.abspath(__file__))
+                    if here not in sys.path:
+                        sys.path.insert(0, here)
+                    import runtimes  # the table next to this file (tools/runtimes.json)
+
+                    answers.append(runtimes.verify(REPO))
+                except Exception as exc:  # noqa: BLE001 (said in the log, never a crash)
+                    answers.append(exc)
+
+            def poll():
+                if not answers:
+                    try:
+                        if self.root.winfo_exists():
+                            self.root.after(150, poll)
+                    except tk.TclError:
+                        pass
+                    return
+                got = answers.pop()
+                if isinstance(got, Exception):
+                    self.append(t("Runtimes: {error}", error=got) + "\n")
+                else:
+                    for name, comp in got.items():
+                        line = f"{name}: {comp['state']}"
+                        if comp["state"] != "verifie":
+                            missing = [f["name"] for f in comp["files"] if f["state"] != "verifie"]
+                            line += " (" + ", ".join(missing[:3]) + (", ..." if len(missing) > 3 else "") + ")"
+                        self.append(line + "\n")
+
+            threading.Thread(target=work, daemon=True).start()
+            poll()
 
         def rebuild(self):
             self.run_tool("build", t("the runtime build"), "Rebuilding the runtime")
