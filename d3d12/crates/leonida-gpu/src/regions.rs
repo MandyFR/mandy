@@ -153,18 +153,22 @@ pub(crate) enum Refused {
     /// A constant view of it (a table's or a root view) that its copy on the card could not give: filled from title
     /// memory (the reference port's `Refused::Constants`, `crate::draw`).
     Constants = 2,
+    /// A read back (a texture into a buffer) into it that its copy on the card cannot take: not made (the reference
+    /// port's `Refused::ReadBack`, `crate::list`).
+    ReadBack = 3,
 }
 
 /// What each [`Refused`] kind says, once.
-const REFUSED_SAID: [&str; 3] = [
+const REFUSED_SAID: [&str; 4] = [
     "a title copy with a side the GPU owns found no host copy holding it, and is not done",
     "a title copy lies partly over a taken buffer and is done in title memory, whose bytes there are not the GPU's",
     "a constant view of it is filled from title memory (no host copy that is the GPU's, or no room on the card for \
      the list)",
+    "a read back into it is not made (no host copy holds it, or a pitch or offset the host cannot copy to)",
 ];
 
 /// How many of each [`Refused`] kind.
-static REFUSED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static REFUSED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Something of `[at, at + len)` (a title copy's destination, a view's bytes) was refused as `kind`: counted, the first
 /// of each kind said.

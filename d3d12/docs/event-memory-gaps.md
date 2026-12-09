@@ -398,7 +398,7 @@ without the switch nothing is placed). Where ours differs from the model followe
   declared writes then write stays in the card side that list holds, and does not come back (the class's rule says
   none does).
 
-### Readers of memory the GPU owns (`leonida-gpu` `draw`, `host::card_constants`, `regions`, `shadow`)
+### Readers of memory the GPU owns (`leonida-gpu` `draw`, `list`, `host::card_constants`, `host::place`, `regions`, `shadow`)
 
 A taken buffer's bytes are in its copy on the card alone: a GPU copy into it is made there (`list::memory_sides`), and
 title memory keeps what the CPU last wrote. Our readers read title memory there, and a 3090 run with
@@ -426,17 +426,33 @@ title memory keeps what the CPU last wrote. Our readers read title memory there,
   `copy_on_card`: its use later in the list promotes it again); and the model's `card_reads` (what the list's copies on
   the card read, for the order between its host queues, `Touch`) is not kept: this host has one host queue, and the
   caller's `Shadow::refresh` keeps the copy for the list as the model's does.
-- With `LEONIDA_EVENT_MEMORY` off nothing is taken and both readers return before any of this (`owned_table_constants`
-  asks the switch first; `gpus_own` asks `regions::owned`, one relaxed load while nothing is taken, the same without
-  `LEONIDA_WC_HEAP_SEEN`, whose heap labels are what makes a take possible). Unit tests: `draw::owned_reader_tests`
-  (decisions, with copies of no host buffer) and `host::card_constants::tests` (the copies, on the software adapter).
+- A read back (a texture into a buffer) into memory the GPU owns (`list::owned_read_back`; the model's `read_back`):
+  straight into its copy on the card, at the copy's offset, where the title pitches its rows as the host does and the
+  offset suits a placed footprint (512 bytes); else not made and counted (`regions::Refused::ReadBack`, the model's).
+  The copy is declared written (`Shadow::gpu_writes`: of a readback object it is copied back behind the submission).
+  Ours keeps its own steps for the source texture (`twin_use`, the title's upload of it) as for any read back. Imposed:
+  the waits around the copy are `HostList::copy_into_owned` (`place::wait_for_all` before, `dest_back_to_common` after,
+  as `copy_on_card`) where the model records global barriers (`barriers::wait`, `CopyBefore`, `CopyAfter`): our lists
+  are recorded with resource states, and the copy is put back in the common state for its later uses. Not ported
+  with it: the model's read back first lets a buffer object of its class leave it (`bufobj::destination`); ours does
+  not, as before.
+- A copy into a texture from memory the GPU owns (`list::owned_source`, `HostList::owned_source`; the model's
+  `owned_footprint_source`): from its copy on the card, in place where the offset suits a placed footprint, else
+  through a buffer of the list's own (`HostList::between`, on 64 KiB, where the model makes one of the bytes' size); no
+  copy holding it: not made, counted (`Refused::Copy`, as the model). Imposed as above: the wait before is
+  `wait_for_all`; the copy's buffer is put back in the common state after it is read (after the texture copy, in
+  place; after the copy into the buffer between, through it).
+- With `LEONIDA_EVENT_MEMORY` off nothing is taken and these readers return before any of this
+  (`owned_table_constants`, `owned_read_back` and `owned_source` ask the switch first; `gpus_own` asks
+  `regions::owned`, one relaxed load while nothing is taken, the same without `LEONIDA_WC_HEAP_SEEN`, whose heap labels
+  are what makes a take possible). Unit tests: `draw::owned_reader_tests` and two in `list::tests` (decisions, with
+  copies of no host buffer) and `host::card_constants::tests` (the copies, on the software adapter).
 - Frame line (`wcheap::line`): the views bound where they are and copied on the card per frame, the model's
   `CARD_CONSTANTS` 3 to 6 (its line is at debug level and holds the flights' and pieces' counts as well), and the
-  views filled from title memory since the start.
-- Not ported yet (ours still reads title memory there, uncounted): read backs into a taken buffer (the model's
-  `read_back` writes its copy), copies into a texture from one (`owned_footprint_source`), rectangle lists whose
-  vertices lie in a taken buffer (the model refuses them, `Refused::Rects`), and the model's count of every layer read
-  of title memory inside a taken buffer (`regions::stale_read`).
+  views filled from title memory and the read backs not made since the start.
+- Not ported (ours still reads title memory there, uncounted): rectangle lists whose vertices lie in a taken buffer
+  (the model refuses them, `Refused::Rects`), and the model's count of every layer read of title memory inside a
+  taken buffer (`regions::stale_read`).
 
 ### Readback objects (`leonida-gpu` `copyback::readbacks`, `copyback`; `wcheap`, `shadow`, `objfeed`, `host`)
 

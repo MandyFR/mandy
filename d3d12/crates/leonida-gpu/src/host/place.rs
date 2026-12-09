@@ -496,6 +496,60 @@ impl HostList {
         true
     }
 
+    /// Records `record`, a copy on the card into `dest`, the copy of memory the GPU owns (a read back into it,
+    /// `crate::list`), at this place of the list: behind everything recorded before it, and `dest` back to the common
+    /// state after it, which everything after waits for (as [`HostList::copy_on_card`]). The reference port waits
+    /// before and after its copies on the card of memory the GPU owns (`barriers::wait`, `CopyBefore` and
+    /// `CopyAfter`, in its list.rs::read_back). `false`, with nothing recorded, with no host.
+    pub(crate) fn copy_into_owned(&self, dest: &ID3D12Resource, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
+        let Some(host) = host() else {
+            return false;
+        };
+        // SAFETY: an open list; `dest` is live (the caller's refresh keeps its copy for the list).
+        unsafe { wait_for_all(host, &self.list) };
+        record(&self.list);
+        // SAFETY: as above; the list's last command copied into `dest`.
+        unsafe { dest_back_to_common(host, &self.list, dest) };
+        self.changed_something();
+        true
+    }
+
+    /// For a copy into a texture of `len` bytes at title address `src`, memory the GPU owns that `from` holds at byte
+    /// `at` (`crate::list`): a buffer and the offset in it that hold those bytes at this place of the list, behind
+    /// everything recorded before it. `from`'s own buffer where `at` suits a placed footprint (512 bytes); else a
+    /// buffer of the list's own that the bytes are first copied into on the card (`through`), `from`'s buffer back to
+    /// the common state after (as [`HostList::copy_on_card`]). After the reference port's
+    /// list.rs::owned_footprint_source. `None`, with nothing recorded, with no host or no buffer between.
+    pub(crate) fn owned_source(
+        &self,
+        from: &std::sync::Arc<Shadow>,
+        src: usize,
+        len: usize,
+        at: u64,
+        through: bool,
+    ) -> Option<(ID3D12Resource, u64)> {
+        let host = host()?;
+        let between = match through {
+            true => Some(self.between(host, len as u64)?),
+            false => None,
+        };
+        from.refresh(self, src as u64, len as u64, crate::askwhy::Ask::sized(crate::askwhy::Who::CopySource, len as u64));
+        // SAFETY (all): an open list; live buffers (the list keeps the copy and the buffer between), ranges inside them
+        // (the caller's).
+        unsafe { wait_for_all(host, &self.list) };
+        let Some(between) = between else {
+            return Some((from.buffer.clone(), at));
+        };
+        unsafe {
+            self.list.CopyBufferRegion(&between, 0, &from.buffer, at, len as u64);
+            self.list.ResourceBarrier(&[
+                transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&from.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+            ]);
+        }
+        Some((between, 0))
+    }
+
     /// A buffer on the card for this recording alone.
     fn between(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
         let buffer = host.uav_buffer(len.next_multiple_of(1 << 16))?;

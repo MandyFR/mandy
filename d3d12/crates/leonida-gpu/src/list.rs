@@ -1982,6 +1982,8 @@ fn copy_texture_region_inner(
         // The source texture's host description, for `clip_to_destination`.
         let mut source_desc = None;
         let _upload; // keeps the source alive while this call records it
+        // A copy of memory the GPU owns read where it is: back to the common state after the copy (`owned_source`).
+        let mut owned_in_place = None;
         #[cfg(feature = "diagnostics")]
         let mut read = None;
         if src.kind == FOOTPRINT {
@@ -1991,26 +1993,44 @@ fn copy_texture_region_inner(
             let Some(data) = buffer_range(src.resource, src.footprint.offset, bytes) else {
                 return;
             };
-            let buffer = match list.place_source(data as usize, bytes as usize) {
-                // What shaders wrote to it, at this place of the list.
-                Some(buffer) => buffer,
-                None => {
-                    let Some((buffer, staging)) = list.upload(host, bytes) else {
+            // Memory the GPU owns: from its copy on the card ([`owned_source`]); title memory does not hold what the
+            // GPU wrote there.
+            let (buffer, offset) = match owned_source(data as u64, bytes, || crate::shadow::find(data as u64, bytes)) {
+                OwnedSource::Refused => {
+                    crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
+                    return;
+                }
+                OwnedSource::From(copy, at, through) => {
+                    let Some(placed) = list.owned_source(&copy, data as usize, bytes as usize, at, through) else {
+                        crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
                         return;
                     };
-                    // The list owns this mapped D3D12 upload buffer. Wine can
-                    // report its address as MEM_FREE, so use the host-upload
-                    // path.
-                    list.defer_fill_buffer(&buffer, staging, data, bytes as usize);
-                    buffer
+                    if !through {
+                        owned_in_place = Some(placed.0.clone());
+                    }
+                    placed
                 }
+                OwnedSource::Not => match list.place_source(data as usize, bytes as usize) {
+                    // What shaders wrote to it, at this place of the list.
+                    Some(buffer) => (buffer, 0),
+                    None => {
+                        let Some((buffer, staging)) = list.upload(host, bytes) else {
+                            return;
+                        };
+                        // The list owns this mapped D3D12 upload buffer. Wine can
+                        // report its address as MEM_FREE, so use the host-upload
+                        // path.
+                        list.defer_fill_buffer(&buffer, staging, data, bytes as usize);
+                        (buffer, 0)
+                    }
+                },
             };
             from.resource = buffer.as_raw().cast_const().cast();
-            from.footprint.offset = 0;
+            from.footprint.offset = offset;
             #[cfg(feature = "diagnostics")]
             {
                 // SAFETY: a live buffer.
-                read = Some((unsafe { buffer.GetGPUVirtualAddress() }, bytes));
+                read = Some((unsafe { buffer.GetGPUVirtualAddress() } + offset, bytes));
             }
             _upload = buffer;
         } else {
@@ -2194,6 +2214,20 @@ fn copy_texture_region_inner(
                 host_box,
             )
         };
+        // Leonida: a copy of memory the GPU owns read where it is was promoted to a copy's source, which holds to the
+        // end of the call: back to common, so that a later use in the list may promote it again (as
+        // `HostList::copy_on_card` does).
+        if let Some(copy) = &owned_in_place {
+            use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
+            // SAFETY: an open list; a live buffer the list's last command read.
+            unsafe {
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    copy,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )])
+            };
+        }
         // Into title memory too, as the console's copy (`crate::texback`): the
         // level it wrote.
         if crate::texture::title_written(to) {
@@ -2258,6 +2292,45 @@ fn read_back(
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+    // Memory the GPU owns: straight into its copy, on the card ([`owned_read_back`]); title memory does not hold what
+    // the GPU reads there.
+    match owned_read_back(data as u64, bytes, dst.footprint, footprint, || crate::shadow::find(data as u64, bytes)) {
+        OwnedReadBack::Not => {}
+        OwnedReadBack::Refused => {
+            crate::regions::refused(crate::regions::Refused::ReadBack, data as usize, bytes as usize);
+            return Err("into memory the GPU owns, with no copy, or rows or an offset the host cannot copy to");
+        }
+        OwnedReadBack::Into(copy, placed) => {
+            copy.refresh(list, data as u64, bytes, crate::askwhy::Ask::sized(crate::askwhy::Who::CopyDest, bytes));
+            copy.gpu_writes(list, data as u64, bytes);
+            // As a texture source of any copy (below).
+            list.twin_use(src.resource, false, false);
+            if crate::texture::title_written(texture) {
+                crate::texture::upload(list, src.resource, texture);
+            }
+            uses(list, src.resource, COPY_SOURCE);
+            let mut from = src;
+            from.resource = texture.as_raw().cast_const().cast();
+            let mut to = dst;
+            to.resource = copy.buffer.as_raw().cast_const().cast();
+            to.footprint = placed;
+            let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| {
+                format!(
+                    "read back of {:?} sub {} into the copy on the card of memory the GPU owns at {:#x}: {rows} rows of {row} bytes",
+                    src.resource, src.footprint.offset as u32, data as usize
+                )
+            });
+            // SAFETY: an open list; both locations in the host's layout (asserted in `copy_texture_region`), naming a
+            // live texture and the live copy, which the list keeps (its refresh above); the footprint lies in the copy
+            // (`owned_read_back`); the box is the title's.
+            let made = list.copy_into_owned(&copy.buffer, |l| unsafe {
+                l.CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
+            });
+            return if made { Ok(()) } else { Err("no host") };
+        }
+    }
     let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
@@ -2288,6 +2361,78 @@ fn read_back(
     };
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
     Ok(())
+}
+
+/// Where a read back of a texture into `bytes` of title memory at `data` lands when that is memory the GPU owns
+/// ([`owned_read_back`]).
+#[cfg(windows)]
+enum OwnedReadBack {
+    /// Not memory the GPU owns: through a read-back buffer into title memory, as any read back.
+    Not,
+    /// Into this copy on the card, at this footprint (its offset the copy's).
+    Into(std::sync::Arc<crate::shadow::Shadow>, crate::resource::PlacedFootprint),
+    /// Memory the GPU owns that no copy holds, or with rows the title pitches otherwise than the host or an offset in
+    /// the copy off a placed footprint's 512 bytes: not made, counted (`crate::regions::Refused::ReadBack`).
+    Refused,
+}
+
+/// Where a read back into `bytes` of title memory at `data` lands, the title's footprint there `title` and the one the
+/// host pitches its rows at `host` (`PlacedFootprint::host_rows`): in memory the GPU owns (a taken buffer,
+/// `crate::wcheap`, with `LEONIDA_EVENT_MEMORY`) straight into its copy on the card, found by `find`, where the rows
+/// are pitched as the host's and the copy's offset suits a placed footprint; else not made. After the reference port's
+/// list.rs::read_back (its branch for memory the GPU owns). Nothing changes without event memory (nothing is taken).
+#[cfg(windows)]
+fn owned_read_back(
+    data: u64,
+    bytes: u64,
+    title: crate::resource::PlacedFootprint,
+    host: crate::resource::PlacedFootprint,
+    find: impl FnOnce() -> Option<std::sync::Arc<crate::shadow::Shadow>>,
+) -> OwnedReadBack {
+    if !crate::event_memory::on() || !crate::regions::owned(data as usize, bytes as usize) {
+        return OwnedReadBack::Not;
+    }
+    let mut title = title;
+    title.offset = 0;
+    let copy = find().filter(|s| s.left(data) >= bytes);
+    let Some(copy) = copy.filter(|c| title == host && c.offset(data).is_multiple_of(PLACEMENT)) else {
+        return OwnedReadBack::Refused;
+    };
+    title.offset = copy.offset(data);
+    OwnedReadBack::Into(copy, title)
+}
+
+/// A placed footprint's alignment in its buffer (`D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`).
+#[cfg(windows)]
+const PLACEMENT: u64 = 512;
+
+/// Where a copy into a texture reads `bytes` of title memory at `data` when that is memory the GPU owns
+/// ([`owned_source`]).
+#[cfg(windows)]
+enum OwnedSource {
+    /// Not memory the GPU owns: through upload memory filled from title memory, as any.
+    Not,
+    /// From this copy on the card at this byte: in place if `through` is false (the byte suits a placed footprint),
+    /// else through a buffer of the list's own (`HostList::owned_source`).
+    From(std::sync::Arc<crate::shadow::Shadow>, u64, bool),
+    /// Memory the GPU owns that no copy holds: not made, counted (`crate::regions::Refused::Copy`).
+    Refused,
+}
+
+/// Where a copy into a texture reads `bytes` of title memory at `data`: in memory the GPU owns (a taken buffer,
+/// `crate::wcheap`, with `LEONIDA_EVENT_MEMORY`) from its copy on the card, found by `find`. After the reference port's
+/// list.rs::owned_footprint_source (its choice; the copy is `HostList::owned_source`). Nothing changes without event
+/// memory (nothing is taken).
+#[cfg(windows)]
+fn owned_source(data: u64, bytes: u64, find: impl FnOnce() -> Option<std::sync::Arc<crate::shadow::Shadow>>) -> OwnedSource {
+    if !crate::event_memory::on() || !crate::regions::owned(data as usize, bytes as usize) {
+        return OwnedSource::Not;
+    }
+    let Some(copy) = find().filter(|s| s.left(data) >= bytes) else {
+        return OwnedSource::Refused;
+    };
+    let at = copy.offset(data);
+    OwnedSource::From(copy, at, !at.is_multiple_of(PLACEMENT))
 }
 
 /// The title's copy of a readback item's level, where it states it (`crate::copyback::buffers` `item_copy`):
@@ -4867,6 +5012,112 @@ mod tests {
                 !wait.holds_for(0x134),
                 "no mask: 0x134 is not 0x34, where the call's 0xff mask would have met it"
             );
+        }
+    }
+
+    /// Readers of memory the GPU owns (`owned_read_back`, `owned_source`).
+    #[cfg(windows)]
+    mod owned {
+        use super::*;
+
+        /// `LEONIDA_EVENT_MEMORY` on for this thread while it lives.
+        struct EventMemory;
+
+        impl EventMemory {
+            fn on() -> Self {
+                crate::event_memory::ON_IN_TEST.set(true);
+                EventMemory
+            }
+        }
+
+        impl Drop for EventMemory {
+            fn drop(&mut self) {
+                crate::event_memory::ON_IN_TEST.set(false);
+            }
+        }
+
+        /// A host GPU address of a copy's buffer (on 64 KiB, as a buffer's).
+        const GPU: u64 = 0x10_0000_0000;
+
+        /// A read back into a taken buffer goes straight into its copy on the card, at the copy's offset, where the
+        /// title pitches its rows as the host does and the offset suits a placed footprint (512 bytes); elsewhere, or
+        /// with no copy, it is not made. With event memory off, and into memory not taken, it goes through title
+        /// memory as before.
+        /// Red before: every read back landed in title memory only, which the card's readers of a taken buffer never
+        /// read.
+        #[test]
+        fn a_read_back_into_a_taken_buffer_lands_in_its_copy_on_the_card() {
+            use crate::resource::PlacedFootprint;
+            use crate::shadow::Shadow;
+            use std::sync::Arc;
+            // Addresses no other test uses.
+            let start = 0x6f00_0000_0000usize;
+            let copy = Shadow::owned_unbacked(start as u64, 0x1000, GPU);
+            let elsewhere = Shadow::owned_unbacked(start as u64 + 0x10_0000, 0x1000, GPU + 0x10_0000);
+            // Five texels of 16 bytes (RGBA32F) in a row: 80 bytes, which the host pitches at 256, as the title does
+            // here.
+            let title = PlacedFootprint::for_test(0x40, 2, 5, 1, 256);
+            let (host, [_, row, rows, pitch]) = title.host_rows().expect("a known format");
+            let bytes = pitch * (rows - 1) + row;
+            // Two rows 80 bytes apart: not as the host pitches them.
+            let tight = PlacedFootprint::for_test(0, 2, 5, 2, 80);
+            let (tight_host, _) = tight.host_rows().expect("a known format");
+            let said = |r: OwnedReadBack, of: &Arc<Shadow>| match r {
+                OwnedReadBack::Not => ("not", None),
+                OwnedReadBack::Refused => ("refused", None),
+                OwnedReadBack::Into(c, f) => ("into", Some((f, Arc::ptr_eq(&c, of)))),
+            };
+            let into = |data: usize, of: &Arc<Shadow>| {
+                said(owned_read_back(data as u64, bytes, title, host, || Some(of.clone())), of)
+            };
+            let mut want = host;
+            want.offset = 0x200;
+            let on = EventMemory::on();
+            let _taken = Taken::new(start, 0x1000);
+            assert_eq!(into(start + 0x200, &copy), ("into", Some((want, true))), "at the copy's offset");
+            assert_eq!(into(start + 0x100, &copy).0, "refused", "off a placed footprint's 512 bytes");
+            assert_eq!(
+                said(owned_read_back(start as u64 + 0x200, 160, tight, tight_host, || Some(copy.clone())), &copy).0,
+                "refused",
+                "rows pitched otherwise than the host's"
+            );
+            let none = said(owned_read_back(start as u64 + 0x200, bytes, title, host, || None), &copy);
+            assert_eq!(none.0, "refused", "no copy");
+            assert_eq!(into(start + 0x10_0200, &elsewhere).0, "not", "memory not taken");
+            drop(on);
+            assert_eq!(into(start + 0x200, &copy).0, "not", "event memory off");
+        }
+
+        /// A copy into a texture from a taken buffer reads its copy on the card: in place where the byte suits a
+        /// placed footprint (512 bytes), else through a buffer of the list's own; with no copy it is not made. With
+        /// event memory off, and from memory not taken, it reads title memory as before.
+        /// Red before: it was always filled from title memory, which does not hold what a GPU copy put into a taken
+        /// buffer.
+        #[test]
+        fn a_copy_into_a_texture_from_a_taken_buffer_reads_its_copy_on_the_card() {
+            use crate::shadow::Shadow;
+            use std::sync::Arc;
+            // Addresses no other test uses.
+            let start = 0x6f40_0000_0000usize;
+            let copy = Shadow::owned_unbacked(start as u64, 0x1000, GPU);
+            let elsewhere = Shadow::owned_unbacked(start as u64 + 0x10_0000, 0x1000, GPU + 0x10_0000);
+            let said = |r: OwnedSource, of: &Arc<Shadow>| match r {
+                OwnedSource::Not => ("not", None),
+                OwnedSource::Refused => ("refused", None),
+                OwnedSource::From(c, at, through) => ("from", Some((at, through, Arc::ptr_eq(&c, of)))),
+            };
+            let from = |data: usize, bytes: u64, of: &Arc<Shadow>| {
+                said(owned_source(data as u64, bytes, || Some(of.clone())), of)
+            };
+            let on = EventMemory::on();
+            let _taken = Taken::new(start, 0x1000);
+            assert_eq!(from(start + 0x200, 0x100, &copy), ("from", Some((0x200, false, true))), "in place");
+            assert_eq!(from(start + 0x210, 0x100, &copy), ("from", Some((0x210, true, true))), "through a buffer");
+            assert_eq!(said(owned_source(start as u64 + 0x200, 0x100, || None), &copy).0, "refused", "no copy");
+            assert_eq!(from(start + 0xf80, 0x100, &copy).0, "not", "running out of the taken buffer, as the model");
+            assert_eq!(from(start + 0x10_0200, 0x100, &elsewhere).0, "not", "memory not taken");
+            drop(on);
+            assert_eq!(from(start + 0x200, 0x100, &copy).0, "not", "event memory off");
         }
     }
 }

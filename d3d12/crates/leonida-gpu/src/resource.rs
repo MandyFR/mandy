@@ -806,6 +806,15 @@ impl PlacedFootprint {
 }
 const _: () = assert!(size_of::<PlacedFootprint>() == 32);
 
+#[cfg(test)]
+impl PlacedFootprint {
+    /// A footprint at `offset` of `width` x `height` texels of DXGI format `format`, one deep, rows `row_pitch` bytes
+    /// apart, for a test.
+    pub(crate) fn for_test(offset: u64, format: u32, width: u32, height: u32, row_pitch: u32) -> PlacedFootprint {
+        PlacedFootprint { offset, format, width, height, depth: 1, row_pitch }
+    }
+}
+
 const NO_FOOTPRINT: PlacedFootprint = PlacedFootprint {
     offset: u64::MAX,
     format: 0,
