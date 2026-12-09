@@ -10,6 +10,8 @@ pub mod hooks;
 #[cfg(feature = "vodka")]
 pub mod mips;
 #[cfg(feature = "vodka")]
+pub mod prompts;
+#[cfg(feature = "vodka")]
 pub mod settings;
 
 /// A specific build of the title executable we know how to run.

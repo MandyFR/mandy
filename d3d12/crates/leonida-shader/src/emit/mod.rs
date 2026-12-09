@@ -81,6 +81,15 @@
 //!   It binds nothing.
 
 mod bitcode;
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet: the lowering keeps the emulation until the switch is added
+mod f16native;
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet: the lowering writes the low half until the switch is added
+mod interphigh;
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet: the lowering does not read the counts it plans
+mod meshexact;
 mod container;
 mod counted;
 #[cfg(all(test, windows))]

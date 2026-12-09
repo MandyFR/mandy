@@ -10,11 +10,19 @@ publish.workspace = true
 [dependencies]
 memchr.workspace = true
 zlib-rs.workspace = true
+leonida-core.workspace = true
+leonida-formats.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+leonida-loader.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }
 
 [features]
 # Modules ported from VODKA (skuza-oss/vodka, GPL-3.0), off by default. `prompts` needs `leonida-core/pad` and
-# `leonida-formats/gfx`; it waits until a translator change pays the `Cargo.lock` fingerprint once.
-vodka = []
+# `leonida-formats/gfx`.
+vodka = ["leonida-core/vodka", "leonida-formats/vodka", "leonida-loader/vodka"]
 
 [lints]
 workspace = true

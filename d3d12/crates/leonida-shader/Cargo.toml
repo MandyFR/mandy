@@ -16,6 +16,9 @@ zlib-rs.workspace = true
 host = ["dep:windows"]
 # Debugging switches (emitted-module dumps and the like).
 diagnostics = []
+# Modules ported from VODKA (skuza-oss/vodka, GPL-3.0), off by default. Nothing in the translation calls them
+# yet; each waits for the rule it carries to be wired.
+vodka = []
 
 [[bench]]
 name = "guard_runs"
