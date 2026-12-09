@@ -24,16 +24,16 @@ rebase or close. Pull requests target `main`.
 The original repository (`ItsNotRexed/Leonida`) went private on 23 November 2026, and its issues and pull requests
 went with it. A `#N` from before that date is an **old** number and links nowhere now (including old #166 and #313):
 
-- Old open issues are indexed by title in [#18](https://github.com/ProjectLeonida/mandy/issues/18); open a new issue
+- Old open issues are indexed by title in [#18](https://git.leonida.now/leonida/mandy/issues/18); open a new issue
   here and link the index to carry one on.
 - Old open pull requests are kept as `old-pr/<old number>` branches in
-  [#17](https://github.com/ProjectLeonida/mandy/issues/17); rebase on `main`, keep the author's commits and open a
+  [#17](https://git.leonida.now/leonida/mandy/issues/17); rebase on `main`, keep the author's commits and open a
   pull request here.
 - A GPU test result is a pull request adding a file to [`gpu-test-results/`](gpu-test-results);
   [docs/testing.md](docs/testing.md) covers how to run the suite.
 - The plan and status of the D3D12 → Vulkan layer are in [docs/d3d12_vulkan.md](docs/d3d12_vulkan.md).
 
-[claims]: https://github.com/ProjectLeonida/mandy/issues?q=is%3Aissue%20is%3Aopen%20in%3Atitle%20%22Coordinating%20who%20works%20on%20what%22
+[claims]: https://git.leonida.now/leonida/mandy/issues?state=open&q=Coordinating+who+works+on+what
 
 ## Working on the code
 

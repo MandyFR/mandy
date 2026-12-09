@@ -9,7 +9,7 @@ issue][claims] helps more.
 
 This page collects the setup steps and the problems testers have run into so far.
 
-[claims]: https://github.com/ProjectLeonida/mandy/issues?q=is%3Aissue%20is%3Aopen%20in%3Atitle%20%22Coordinating%20who%20works%20on%20what%22
+[claims]: https://git.leonida.now/leonida/mandy/issues?state=open&q=Coordinating+who+works+on+what
 
 ## Quick start on Windows
 
