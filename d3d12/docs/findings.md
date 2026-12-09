@@ -315,6 +315,27 @@ consecutive thread ids, which `LEONIDA_GROUP_PACK=0` takes away again if a progr
 The translator already takes a console group-shared memory address as in bounds (a shortcut);
 packed, an address past the group's memory reaches the next slot's instead of the host's end.
 
+### Timed on the card (2026-12-09)
+
+`packing_times` (an ignored test) times one translated program with `k` console groups to a host group:
+200 dispatches a run, the least of three, between GPU timestamps, every store checked against the
+console's. On an RTX 4070 Ti SUPER (driver 621.01), console groups `[32,1,1]` and `[8,4,1]`:
+
+| groups | shape | k=0 | k=2 | k=4 | k=8 |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 8,192 | 32x1 | 5.1 µs | 3.7 (1.36x) | 3.7 (1.35x) | 5.2 (0.97x) |
+| 57,600 | 32x1 | 37.2 | 29.9 (1.24x) | 30.3 (1.23x) | 46.2 (0.80x) |
+| 8,192 | 8x4 | 5.1 | 3.8 (1.34x) | 3.8 (1.33x) | 4.1 (1.23x) |
+| 57,600 | 8x4 | 38.4 | 28.2 (1.36x) | 23.2 (1.66x) | 24.7 (1.56x) |
+
+The 1,024-group runs are 1.4 to 1.5 µs whatever the packing, within the timer. At the title's order of
+groups (57,600) **k=2 and k=4 pay, 1.23 to 1.66 times**, for a program with no arithmetic or memory - so
+what they take away is launch and scheduling, which the title's short groups pay too (its heavy programs
+measure 0.08 ms of arithmetic against 2.9 ms). **k=8 loses on the 32x1 shape** (0.80x at 57,600) and is
+below k=4 on both, so a run should ask for **k=2 or k=4, not 8**. A program whose registers cap the warps
+gains less than this one; only the title can show how much of the 31 ms of indirect and 12.9 ms of
+dispatch time it keeps.
+
 ## Three picture faults looked into without the game (2026-11-27)
 
 From the code, the forks' histories, the frame listings of runs x2 and c1 and counts over a
