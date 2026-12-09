@@ -168,6 +168,11 @@ pub(super) struct Accumulator {
     /// Additional SSA values inside `L` (e.g. post-`tri_commit_merge` copies)
     /// that resolve to this accumulator outside `L`.
     pub out_vals: Vec<Value>,
+    /// A running minimum of candidate distances (`acc = min(acc, t)`, or
+    /// `acc = t` under `t < acc`): see [`accumulator_is_min_t`]. After
+    /// `Proceed()` such a value is kept only if it is below `CommittedRayT`
+    /// (with [`min_t_clamp`]).
+    pub min_t: bool,
 }
 
 /// An inlined non-opaque candidate callback subgraph inside a lifted BVH loop.
@@ -4931,11 +4936,13 @@ fn classify_live_outs(
                     let in_loop_vals: Vec<Value> = expand_forward_in_loop(ir, hp, header, loop_blocks)
                         .into_iter()
                         .collect();
+                    let min_t = accumulator_is_min_t(ir, hp, &in_loop_vals, next_val, cb, loop_blocks);
                     accumulators.push(Accumulator {
                         header_phi: hp,
                         in_loop_vals,
                         next_val,
                         out_vals: vec![v],
+                        min_t,
                     });
                     idx
                 };
@@ -5025,11 +5032,14 @@ fn classify_live_outs(
                         let idx = accumulators.len();
                         acc_by_phi.insert(hp, idx);
                         let in_loop_vals: Vec<Value> = expanded.into_iter().collect();
+                        let min_t =
+                            accumulator_is_min_t(ir, hp, &in_loop_vals, next_val, cb, loop_blocks);
                         accumulators.push(Accumulator {
                             header_phi: hp,
                             in_loop_vals,
                             next_val,
                             out_vals: Vec::new(),
+                            min_t,
                         });
                         break;
                     }
@@ -5142,6 +5152,116 @@ fn is_only_exec_or_dead_outside(
 /// Given a header PHI `hp` and its loop-exit/back-edge value `out_v`, traces
 /// `out_v` back into `callback` to find the SSA value computed inside the
 /// callback that produces the updated accumulator.
+/// Whether the callback accumulator `hp` (copies `old`, next value `next_val`)
+/// is a running minimum of candidate distances: every value it can take is
+/// its old value, the candidate's `t` or `v_min_f32` of those (through
+/// `v_mov_b32`, `v_cndmask_b32` without modifiers and PHIs inside the loop),
+/// and it is either a `v_min_f32` or a `t` taken under a `t < acc` compare
+/// in the callback.
+///
+/// The console walks the structure nearest box first and stops looking past
+/// a committed hit, so such a minimum ends up holding the candidates nearer
+/// than the final hit and nothing behind it. DXR presents every candidate
+/// nearer than the current committed `t`, but in an order of its own: one
+/// behind the final hit can be seen before the hit is committed, and the
+/// minimum then depends on the host's order (interior tests that compare it
+/// with tolerances from their constants flicker). Keeping it only when it is
+/// below the final `CommittedRayT` gives, in any order, the minimum over the
+/// candidates nearer than the final hit, the value the console's order
+/// gives. After Darner (TrustNo1/Darner, GPL-3.0).
+fn accumulator_is_min_t(
+    ir: &IrIndex<'_>,
+    hp: Value,
+    old: &[Value],
+    next_val: Value,
+    cb: &Callback,
+    loop_blocks: &HashSet<usize>,
+) -> bool {
+    let is_old = |v: Value| v == hp || old.contains(&v);
+    let mut t_vals: HashSet<Value> = HashSet::from([cb.cand_t]);
+    let (mut saw_t, mut saw_min) = (false, false);
+    let mut seen = HashSet::new();
+    let mut work = vec![next_val];
+    while let Some(v) = work.pop() {
+        if !seen.insert(v) || is_old(v) {
+            continue;
+        }
+        if v == cb.cand_t {
+            saw_t = true;
+            continue;
+        }
+        if let Some(&site) = ir.def_inst.get(&v) {
+            let inst = ir.inst(site);
+            let Fields::Valu(val) = &inst.fields else { return false };
+            if !loop_blocks.contains(&site.0)
+                || val.neg != 0
+                || val.abs != 0
+                || val.clamp
+                || val.omod != 0
+                || val.sdwa.is_some()
+                || val.dpp.is_some()
+            {
+                return false;
+            }
+            let n = match inst.name() {
+                "v_mov_b32" => 1,
+                "v_cndmask_b32" => 2,
+                "v_min_f32" => {
+                    saw_min = true;
+                    2
+                }
+                _ => return false,
+            };
+            if val.src.len() < n {
+                return false;
+            }
+            for op in &val.src[..n] {
+                let Some(x) = read_op(inst, op) else { return false };
+                if inst.name() == "v_mov_b32" && x == cb.cand_t {
+                    t_vals.insert(v);
+                }
+                work.push(x);
+            }
+        } else if let Some(&(pb, pi)) = ir.def_phi.get(&v) {
+            if !loop_blocks.contains(&pb) {
+                return false;
+            }
+            work.extend(ir.p.blocks[pb].phis[pi].args.iter().copied());
+        } else {
+            return false;
+        }
+    }
+    if !saw_t {
+        return false;
+    }
+    if saw_min {
+        return true;
+    }
+    // `acc = t` only under `t < acc` (`v_cmp[x]_lt_f32 t, acc` / `_gt_f32 acc, t`).
+    callback_sites(ir.p, cb).into_iter().any(|site| {
+        let inst = ir.inst(site);
+        let Fields::Valu(val) = &inst.fields else { return false };
+        if val.neg != 0 || val.abs != 0 || val.src.len() < 2 {
+            return false;
+        }
+        let (a, b) = (read_op(inst, &val.src[0]), read_op(inst, &val.src[1]));
+        let (Some(a), Some(b)) = (a, b) else { return false };
+        match inst.name() {
+            "v_cmp_lt_f32" | "v_cmpx_lt_f32" => t_vals.contains(&a) && is_old(b),
+            "v_cmp_gt_f32" | "v_cmpx_gt_f32" => is_old(a) && t_vals.contains(&b),
+            _ => false,
+        }
+    })
+}
+
+/// `LEONIDA_HWRT_MIN_T=1` (off by default, under test): [`Accumulator::min_t`]
+/// live-outs are kept only below the committed hit. In the shader cache key.
+/// After Darner (TrustNo1/Darner, GPL-3.0).
+fn min_t_clamp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_HWRT_MIN_T").is_ok_and(|v| v.trim() == "1"))
+}
+
 fn find_callback_accumulator_next(
     ir: &IrIndex<'_>,
     hp: Value,
@@ -8259,6 +8379,22 @@ impl<'a> Lower<'a> {
         // 6. Materialize all live-out committed values in `done_blk`!
         self.cur = done_blk;
         let mut cached_t: Option<V> = None;
+        // `LEONIDA_HWRT_MIN_T=1` (off, under test): a running minimum of
+        // candidate distances keeps only what is nearer than the final hit
+        // (`accumulator_is_min_t`): the same in any order, as the console's
+        // pruned walk gives it.
+        let mut acc_outs = acc_phis.clone();
+        if min_t_clamp() && q.accumulators.iter().any(|a| a.min_t) {
+            let t_f = self.s.ray_query_state_f32(done_blk, rq, rq_op::COMMITTED_RAY_T);
+            cached_t = Some(self.as_int(t_f));
+            for (i, a) in q.accumulators.iter().enumerate() {
+                if a.min_t {
+                    let acc_f = self.as_float(acc_phis[i]);
+                    let nearer = self.s.m.cmp(done_blk, pred::OLT, acc_f, t_f);
+                    acc_outs[i] = self.s.m.select(done_blk, nearer, acc_phis[i], acc_inits[i]);
+                }
+            }
+        }
         let mut cached_sent: Option<V> = None;
         let mut cached_u: Option<V> = None;
         let mut cached_v: Option<V> = None;
@@ -8309,7 +8445,7 @@ impl<'a> Lower<'a> {
                     self.s.m.select(done_blk, ff, k_fe, k_ff)
                 }),
                 LiveOutKind::IterOverflowZero | LiveOutKind::DeadZero => zero,
-                LiveOutKind::Accumulator(idx) => acc_phis[idx],
+                LiveOutKind::Accumulator(idx) => acc_outs[idx],
             };
             rq_live_vals.push(v);
         }
