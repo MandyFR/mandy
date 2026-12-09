@@ -3665,14 +3665,19 @@ class DesktopShortcutTests(unittest.TestCase):
 
 
 class NvCacheRefreshTests(unittest.TestCase):
-    """The NVIDIA shader-cache probe runs on a thread; its result is scheduled on the Tk root."""
+    """The NVIDIA shader-cache probe runs on a thread; the worker only posts its answer, and the main thread's
+    poller shows it (Tk's `after` belongs to the main thread: calling it from the worker raised "main thread is not
+    in main loop" when the launcher was closing)."""
 
-    def test_the_probe_schedules_its_result_on_the_root(self):
+    def test_the_probe_leaves_its_result_to_the_main_thread(self):
         source = (ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8")
         start = source.index("def read():\n                value, ink = nv_cache_status")
         block = source[start:start + 500]
-        self.assertIn("self.root.after(0, lambda: (self.nv_cache_var.set(value)", block)
-        self.assertNotIn("self.after(0, lambda:", block)
+        self.assertIn("answers.append((value, ink))", block)
+        self.assertNotIn("self.root.after", block)
+        poll = source[source.index("def poll():"):][:700]
+        self.assertIn("self.root.after(150, poll)", poll)
+        self.assertIn("self.nv_cache_var.set(value)", poll)
 
 
 class GamePathTests(unittest.TestCase):
