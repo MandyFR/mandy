@@ -34,8 +34,6 @@ bin/
 obj/
 __pycache__/
 .pytest_cache/
-# pip's cache when an installer runs from the repository root (PIP_CACHE_DIR)
-/pip/
 *.pyc
 *.exe
 *.dll

@@ -300,6 +300,55 @@ fn drive(
     Drive::Done
 }
 
+/// A step's progress for the launcher's bar (`MANDY_LAUNCHER=1`): `@progress <what> <made> <all> <seconds left>`
+/// (`pipelines`, `shaders`), which the launcher reads and never shows as a line.
+pub(crate) fn progress_line(what: &str, made: usize, all: usize, _secs: f64, left: f64) -> String {
+    format!("@progress {what} {made} {all} {:.0}", left.max(0.0))
+}
+
+/// Whether the launcher started this process (`MANDY_LAUNCHER=1`): its steps then tell their progress as
+/// [`progress_line`]s for its bar instead of a line every thousand.
+pub(crate) fn for_launcher() -> bool {
+    std::env::var_os("MANDY_LAUNCHER").is_some_and(|v| v == "1")
+}
+
+/// When the progress line goes out, and the time left it says. A line goes out at once for the first pipeline,
+/// then at most every 250 ms, and always for the last one. The time left is from the pace of the last 30 s, not
+/// from the start: the slowest pipelines are made first (`pipeline_tags`), and the start's pace made a precompile of
+/// about 25 min read as seven hours.
+pub(crate) struct ProgressClock {
+    /// What the lines count (`pipelines`, `shaders`).
+    what: &'static str,
+    /// When the last line went out (seconds since the start).
+    last: Option<f64>,
+    /// (seconds since the start, pipelines made) at each line of the last 30 s.
+    seen: std::collections::VecDeque<(f64, usize)>,
+}
+
+impl ProgressClock {
+    const EVERY: f64 = 0.25;
+    const WINDOW: f64 = 30.0;
+
+    pub(crate) fn new(what: &'static str) -> Self {
+        Self { what, last: None, seen: std::collections::VecDeque::new() }
+    }
+
+    pub(crate) fn tick(&mut self, made: usize, all: usize, secs: f64) -> Option<String> {
+        if made < all && self.last.is_some_and(|l| secs - l < Self::EVERY) {
+            return None;
+        }
+        self.last = Some(secs);
+        self.seen.push_back((secs, made));
+        while self.seen.len() > 2 && self.seen.front().is_some_and(|&(t, _)| secs - t > Self::WINDOW) {
+            self.seen.pop_front();
+        }
+        let (t0, m0) = self.seen.front().copied().unwrap_or((0.0, 0));
+        let (dt, dm) = if secs - t0 >= 1.0 && made > m0 { (secs - t0, made - m0) } else { (secs, made) };
+        let left = if made == 0 || all <= made || dt <= 0.0 { 0.0 } else { (all - made) as f64 * dt / dm as f64 };
+        Some(progress_line(self.what, made, all, secs, left))
+    }
+}
+
 fn folder() -> Result<PathBuf> {
     let cfg = leonida_core::Config::load()?;
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
@@ -455,6 +504,8 @@ pub fn run(
     }
     let made_learned = AtomicUsize::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
+    let clock = Mutex::new(ProgressClock::new("pipelines"));
+    let for_launcher = for_launcher();
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
     let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
@@ -489,8 +540,16 @@ pub fn run(
                                 state.0.push(ms);
                                 state.1 += usize::from(!there);
                                 let count = state.0.len();
-                                if count.is_multiple_of(1000) {
-                                    say!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
+                                // Started by the launcher: its bar follows every pipeline made (a line as soon as
+                                // one is ready, at most four times a second, and for the last one). In a console:
+                                // a line every 1,000, as before.
+                                let secs = began.elapsed().as_secs_f64();
+                                if for_launcher {
+                                    if let Some(line) = lock(&clock).tick(count, all.len(), secs) {
+                                        say!("{line}");
+                                    }
+                                } else if count.is_multiple_of(1000) {
+                                    say!("{count} of {}, {secs:.0} s", all.len());
                                 }
                                 drop(state);
                                 if there || done_all {
@@ -578,7 +637,7 @@ pub fn run(
     let mut todo: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            into_blobs(made_now.contains(key), bad.contains(key), early.contains(key))
+            into_blobs(made_now.contains(key), bad.contains(key))
         })
         .collect();
     todo.sort_by_key(|&n| &keys[n]);
@@ -601,8 +660,13 @@ fn learned_counts(keys: usize, learned_from: usize, todo: &[usize]) -> (usize, u
 /// was removed (no hang, no page fault, the library file whole) during a burst of their first loads in a new place,
 /// twice (RTX 3060, driver 621.40, 2026-12-01); with them kept out, a run of the same settings stayed up. The cause
 /// inside the driver is not known.
-fn into_blobs(made: bool, bad: bool, early: bool) -> bool {
-    made && !bad && early
+///
+/// Since 2026-12-09 every pipeline the precompile made goes through the blob step, drawn or not, as the other ports
+/// keep one blob per pipeline made: the precompile's work no longer lives in the driver's own cache alone (whose
+/// default size of 4 GB a few translations fill). The crash above came with the old pipeline library, one file the
+/// game loaded whole; blobs are separate files read one at a time.
+fn into_blobs(made: bool, bad: bool) -> bool {
+    made && !bad
 }
 
 /// Leonida: what `warm-done.txt` notes pipelines made by: the translation's fingerprint, with the
@@ -1092,6 +1156,11 @@ fn make(dir: &Path, these: &str) -> Result<()> {
 fn make_here(dir: &Path, these: &str) -> Result<()> {
     let these: Vec<usize> = these.split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
     let cfg = leonida_core::Config::load()?;
+    // Each pipeline made here keeps its blob at once, as the game looks it up (the pipeline cache in use, the
+    // static samplers in the game's places), as the other ports keep one blob per pipeline they make: the
+    // precompile's work no longer waits for a second pass that makes every pipeline again for its blob. The store
+    // after the processes passes over those with a blob and writes the lists.
+    known::use_library(dir.to_path_buf());
     leonida_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
     let mut out = std::io::stdout();
     known::make(dir, &these, |n, came| {
@@ -1104,6 +1173,8 @@ fn make_here(dir: &Path, these: &str) -> Result<()> {
             std::process::exit(1);
         }
     });
+    // The blobs this process kept, written before it ends (not the lists: the store writes those).
+    known::flush_blobs();
     // Without what a run's end does (nothing to save, the host's threads).
     let _ = out.flush();
     std::process::exit(0)
@@ -1111,6 +1182,33 @@ fn make_here(dir: &Path, these: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// The launcher's progress line: made, all and the seconds left, for its bar.
+    #[test]
+    fn the_progress_line_is_for_the_launchers_bar() {
+        assert_eq!(super::progress_line("pipelines", 1000, 4000, 30.0, 90.4), "@progress pipelines 1000 4000 90");
+        assert_eq!(super::progress_line("pipelines", 4000, 4000, 125.0, 0.0), "@progress pipelines 4000 4000 0");
+    }
+
+    /// The line goes out for the first pipeline, then at most every 250 ms and always for the last; the time left
+    /// follows the pace of the last 30 s, not the slow start.
+    #[test]
+    fn the_progress_clock_follows_each_pipeline_and_the_recent_pace() {
+        let mut c = super::ProgressClock::new("pipelines");
+        assert!(c.tick(1, 1000, 1.0).is_some(), "the first one");
+        assert!(c.tick(2, 1000, 1.1).is_none(), "under 250 ms");
+        assert!(c.tick(3, 1000, 1.3).is_some());
+        // A slow start: 10 made in the first 100 s, then 100 a second.
+        let mut c = super::ProgressClock::new("pipelines");
+        c.tick(10, 10_000, 100.0);
+        for s in 1..=40 {
+            c.tick(10 + s * 100, 10_000, 100.0 + s as f64);
+        }
+        let line = c.tick(4_100, 10_000, 141.0).unwrap();
+        // 5,900 left at 100 a second: about a minute, not the 10 minutes the start's pace says.
+        assert!(line.ends_with(" 59") || line.ends_with(" 60"), "{line}");
+        assert!(c.tick(10_000, 10_000, 141.05).is_some(), "the last one always");
+    }
+
     /// A process the player stopped from the launcher (its marker written before `taskkill /F`) ends as an
     /// interrupt, whatever its exit code; without the marker its reason stays as it was.
     #[test]
@@ -1151,16 +1249,14 @@ cccc k3
         assert!(reused.is_empty());
     }
 
+    /// Every pipeline made goes into the blobs, drawn with or not.
     #[test]
-    fn only_pipelines_drawn_with_go_into_the_blobs() {
-        // Made here, drawn with in an earlier run: kept.
-        assert!(into_blobs(true, false, true));
-        // Made here by -PrecompileAll, never drawn with: the driver's cache only.
-        assert!(!into_blobs(true, false, false));
+    fn every_pipeline_made_goes_into_the_blobs() {
+        assert!(into_blobs(true, false));
         // One that failed before is left out.
-        assert!(!into_blobs(true, true, true));
+        assert!(!into_blobs(true, true));
         // Not made: nothing to keep.
-        assert!(!into_blobs(false, false, true));
+        assert!(!into_blobs(false, false));
     }
 
     #[test]
