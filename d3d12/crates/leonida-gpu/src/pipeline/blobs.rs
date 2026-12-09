@@ -272,6 +272,60 @@ fn remove_temporaries(dir: &Path) {
     }
 }
 
+/// Removes the blob folders beside `current` that the same card (same vendor and device in the name,
+/// [`BlobScope::folder`]) left under an earlier driver: the driver's version is in the folder's name, so after an
+/// update nothing reads them again (up to a gigabyte each). Another card's folders (another vendor or device) are
+/// left. One line `info` with what was freed, one `warn` per folder that could not be removed. Gives the bytes freed.
+fn remove_stale_folders(current: &Path) -> u64 {
+    let (Some(cache), Some(name)) = (current.parent(), current.file_name().and_then(|n| n.to_str())) else { return 0 };
+    let Some(prefix) = stale_prefix(name) else { return 0 };
+    let Ok(entries) = std::fs::read_dir(cache) else { return 0 };
+    let (mut freed, mut removed) = (0u64, 0usize);
+    for entry in entries.flatten() {
+        let other = entry.file_name();
+        let Some(other) = other.to_str() else { continue };
+        if other == name || !other.starts_with(&prefix) || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let bytes = folder_bytes(&entry.path());
+        match std::fs::remove_dir_all(entry.path()) {
+            Ok(()) => {
+                freed += bytes;
+                removed += 1;
+            }
+            Err(e) => tracing::warn!(error = %e, folder = other, mb = bytes >> 20, "pipeline blobs: an earlier driver's blob folder could not be removed (nothing reads it any more)"),
+        }
+    }
+    if removed > 0 {
+        tracing::info!(folders = removed, freed_mb = freed >> 20, "pipeline blobs: earlier drivers' blob folders of this card removed");
+    }
+    freed
+}
+
+/// `blobs-<vendor>-<device>-` of a blob folder's name ([`BlobScope::folder`]); `None` for another name.
+fn stale_prefix(name: &str) -> Option<String> {
+    let mut parts = name.splitn(4, '-');
+    let (Some("blobs"), Some(vendor), Some(device), Some(_)) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return None;
+    };
+    Some(format!("blobs-{vendor}-{device}-"))
+}
+
+fn folder_bytes(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| match e.file_type() {
+                    Ok(t) if t.is_dir() => folder_bytes(&e.path()),
+                    Ok(_) => e.metadata().map_or(0, |m| m.len()),
+                    Err(_) => 0,
+                })
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
 /// This run's store: `None` while there is no host device.
 pub(super) fn store() -> Option<&'static Store> {
     static STORE: OnceLock<Option<Store>> = OnceLock::new();
@@ -289,9 +343,10 @@ pub(super) fn store() -> Option<&'static Store> {
                 Some(dir) => {
                     tracing::info!(folder = %dir.display(), "pipeline blobs: host pipelines are kept as blobs");
                     let dir = dir.clone();
-                    let _ = std::thread::Builder::new()
-                        .name("leonida-pipeline-blobs-tidy".into())
-                        .spawn(move || remove_temporaries(&dir));
+                    let _ = std::thread::Builder::new().name("leonida-pipeline-blobs-tidy".into()).spawn(move || {
+                        remove_temporaries(&dir);
+                        remove_stale_folders(&dir);
+                    });
                 }
                 None => tracing::info!("pipeline blobs: no cache folder: blobs are kept in this run only"),
             }
@@ -665,6 +720,28 @@ mod tests {
         assert!(matches!(store.read(NAME), Found::Damaged));
         std::fs::write(&path, &good).unwrap();
         assert!(matches!(store.read(NAME), Found::Blob(b) if *b == blob[..]));
+    }
+
+    #[test]
+    fn an_earlier_drivers_folder_of_this_card_is_removed_and_others_stay() {
+        let cache = tempfile::tempdir().unwrap();
+        let current = cache.path().join("blobs-10de-2820-002000000010085c-2167387de750");
+        let old = cache.path().join("blobs-10de-2820-002000000010080a-0123456789ab");
+        let other_card = cache.path().join("blobs-10de-2786-002000000010085c-aaaaaaaaaaaa");
+        let other_vendor = cache.path().join("blobs-1002-2820-002000000010085c-bbbbbbbbbbbb");
+        for dir in [&current, &old, &other_card, &other_vendor] {
+            std::fs::create_dir_all(dir.join("0f")).unwrap();
+            std::fs::write(dir.join("0f").join("x.pso"), vec![1u8; 4_096]).unwrap();
+        }
+        std::fs::write(cache.path().join("blobs-10de-2820-not-a-folder"), b"keep").unwrap();
+        assert_eq!(super::remove_stale_folders(&current), 4_096);
+        assert!(!old.exists());
+        for kept in [&current, &other_card, &other_vendor] {
+            assert!(kept.join("0f").join("x.pso").exists(), "{} must stay", kept.display());
+        }
+        assert!(cache.path().join("blobs-10de-2820-not-a-folder").exists());
+        assert_eq!(super::remove_stale_folders(&current), 0);
+        assert_eq!(super::stale_prefix("names.txt"), None);
     }
 
     #[test]

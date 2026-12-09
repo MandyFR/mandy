@@ -45,8 +45,9 @@ pub(super) fn folder() -> Option<PathBuf> {
 }
 
 /// The files of the pipeline library earlier builds kept in the cache folder: the library, the one a save left
-/// beside it for the next start, and a save's staging file. Nothing reads them any more.
-const OLD_LIBRARY_FILES: [&str; 3] = ["host-pipelines.bin", "host-pipelines.next", "host-pipelines.tmp"];
+/// beside it for the next start, a save's staging file, and the warm-up's list of what the library held (tens of
+/// MB). Nothing reads them any more.
+const OLD_LIBRARY_FILES: [&str; 4] = ["host-pipelines.bin", "host-pipelines.next", "host-pipelines.tmp", "library-done.txt"];
 
 /// Removes from `dir` the files of the pipeline library earlier builds kept ([`OLD_LIBRARY_FILES`]): one line
 /// `info` with the bytes freed, one line `warn` for a file that could not be removed (nothing else depends on
