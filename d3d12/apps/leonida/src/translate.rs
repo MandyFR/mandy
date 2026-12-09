@@ -477,8 +477,14 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         failed.values().map(|f| f.0).sum::<usize>(),
         started.elapsed().as_secs_f64()
     );
+    // Each reason a shader does not translate: in a console as before; from the launcher only in the log, so the
+    // Output panel keeps the one line above instead of a screen of the translator's own words.
     for (why, (n, hash)) in failed {
-        say!("  {n:>5}  {why}  (e.g. {hash})");
+        if for_launcher {
+            tracing::info!("{n:>5}  {why}  (e.g. {hash})");
+        } else {
+            say!("  {n:>5}  {why}  (e.g. {hash})");
+        }
     }
     Ok(())
 }
