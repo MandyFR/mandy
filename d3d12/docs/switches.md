@@ -446,7 +446,9 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_HW_RT_REFIT` | see the code |  |  |  | `leonida-gpu/hwrt.rs` | Whether per-frame dynamic BLAS `PERFORM_UPDATE` refits are enabled (on by default when `LEONIDA_HW_RT=1`; set `LEONIDA_HW_RT_REFIT=0` to force full BLAS rebuilds). |
 | `LEONIDA_HW_RT_REFIT_BUILT` | see the code |  |  |  | `leonida-gpu/hwrt.rs` | `LEONIDA_HW_RT_REFIT_BUILT=1` (off by default; a trial): a refit reads only a source whose build has been submitted. |
 | `LEONIDA_HW_RT_REHYDRATE` | see the code |  |  |  | `leonida-gpu/hwrt.rs` | `LEONIDA_HW_RT_REHYDRATE=0` (a test; unset: built, as before): the title's rehydrated BLASes (console-built, static) are not built, so the top levels mask their instances and static geometry is missing from ray-traced re... |
+| `LEONIDA_HW_RT_TLAS_FRESH` | see the code |  |  |  | `leonida-gpu/hwrt.rs` | `LEONIDA_HW_RT_TLAS_FRESH` (on; `=0` off): every TLAS build gets a buffer of its own instead of rebuilding the last one in place. |
 | `LEONIDA_HW_RT_TLAS_INSTANCES` | see the code |  |  |  | `leonida-gpu/hwrt.rs` | `LEONIDA_HW_RT_TLAS_INSTANCES=0` (a test; unset: as before): every top level is built empty, with no instance remap before it; bottom levels are built as usual. |
+| `LEONIDA_HW_RT_TX_COPY` | see the code |  |  |  | `leonida-gpu/hwrt.rs` | `LEONIDA_HW_RT_TX_COPY` (on unless `0`): deferred builds take the transforms recorded with them ([`OwnedGeometry::Triangles::tx_copy`]). |
 | `LEONIDA_INDEX_HEAP_SPANS` | off unless set and not `0` | yes | yes | yes | `leonida-gpu/draw.rs` +1 |  |
 | `LEONIDA_INDIRECT_BATCH_2` | see the code | yes |  |  | `leonida-gpu/draw.rs` | (`LEONIDA_AB=&lt;s&gt;,LEONIDA_INDIRECT_BATCH_2`, `..._3` or `..._4`: that setting while the switch is on, so that one run measures it against the setting in one scene.) |
 | `LEONIDA_INDIRECT_BATCH_3` | see the code | yes |  |  | `leonida-gpu/draw.rs` |  |

@@ -123,6 +123,26 @@ fn blas_builds_on() -> bool {
     })
 }
 
+/// `LEONIDA_HW_RT_TLAS_FRESH` (on; `=0` off): every TLAS build gets a buffer
+/// of its own instead of rebuilding the last one in place. A TLAS copy makes
+/// its destination name the source's buffer at record time, and lists are
+/// recorded on several threads in another order than they run: a build
+/// recorded before the copy rebuilds in place the buffer that the copy's
+/// readers (a frame's tracing, perhaps on another queue) still read. The old
+/// buffers go when no list keeps them. On in Darner since 2026-12-05, where a
+/// tester's hardware-RT run went about 1.5 h without the device hang it
+/// otherwise met. After Darner (TrustNo1/Darner, GPL-3.0).
+fn tlas_fresh() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LEONIDA_HW_RT_TLAS_FRESH").is_none_or(|v| v != "0");
+        if on {
+            tracing::info!("hardware RT: every TLAS build gets a buffer of its own (LEONIDA_HW_RT_TLAS_FRESH=0 turns it off)");
+        }
+        on
+    })
+}
+
 /// `LEONIDA_HW_RT_TLAS_INSTANCES=0` (a test; unset: as before): every top
 /// level is built empty, with no instance remap before it; bottom levels are
 /// built as usual. After Darner's TLAS instances test (TrustNo1/Darner,
@@ -271,6 +291,14 @@ pub(crate) enum OwnedGeometry {
         index_buffer: u64,
         vertex_buffer: u64,
         vertex_stride: u64,
+        /// The transform's 12 floats as the title left them when it recorded
+        /// the build, and the frame it did: a build deferred to a later frame
+        /// (the budget) takes these, the title having used that memory for
+        /// something else since (in Darner, 63 of 690 deferred builds read
+        /// garbage there, 2e18 and up: kilometre-wide triangles that shadowed
+        /// and mirrored what is not there; none of 217 built at once).
+        tx_copy: Option<[u32; 12]>,
+        asked: u64,
     },
     Aabbs {
         flags: u32,
@@ -296,6 +324,14 @@ pub(crate) struct OwnedBuild {
 pub(crate) enum HwRtOp {
     Build(Vec<OwnedBuild>),
     Copy { dest: u64, src: u64, mode: u32 },
+}
+
+/// `LEONIDA_HW_RT_TX_COPY` (on unless `0`): deferred builds take the
+/// transforms recorded with them ([`OwnedGeometry::Triangles::tx_copy`]).
+/// After Darner (TrustNo1/Darner, GPL-3.0).
+fn tx_copy_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("LEONIDA_HW_RT_TX_COPY").is_some_and(|v| v == "0"))
 }
 
 /// Converts a slice of `XboxGeometryDesc` (array or array-of-pointers) into
@@ -328,6 +364,8 @@ unsafe fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
                     index_buffer: 0,
                     vertex_buffer: 0,
                     vertex_stride: 0,
+                    tx_copy: None,
+                    asked: 0,
                 });
                 continue;
             }
@@ -346,6 +384,10 @@ unsafe fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
             let index_buffer = g.data[3];
             let vertex_buffer = g.data[4];
             let vertex_stride = g.data[5];
+            let tx_copy = (transform3x4 != 0 && title_readable(transform3x4, 48)).then(|| {
+                // SAFETY: `title_readable(transform3x4, 48)` verified.
+                unsafe { (transform3x4 as *const [u32; 12]).read_unaligned() }
+            });
             out.push(OwnedGeometry::Triangles {
                 flags: g.flags & 0x3,
                 transform3x4,
@@ -356,6 +398,8 @@ unsafe fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
                 index_buffer,
                 vertex_buffer,
                 vertex_stride,
+                tx_copy,
+                asked: crate::frame::current(),
             });
         } else {
             out.push(OwnedGeometry::Aabbs {
@@ -2154,6 +2198,14 @@ struct HostAs {
     refs: Mutex<Option<Arc<BlasRefs>>>,
     /// A BLAS: its bytes in the budget's ledger ([`BlasMemory`]).
     memory: Option<Arc<BlasMemory>>,
+    /// Set by `execute_copy` when this structure is named at a second console
+    /// address too. For a TLAS, `alloc_or_reuse_as` reads this instead of
+    /// `Arc::strong_count == 1`: two threads in `execute_tlas` at once hold the
+    /// same `Arc` for a moment, which the count took for a copy, so an unbuilt
+    /// TLAS was made and its views moved to it while earlier frames still
+    /// traced the old one (an MMU fault). After Darner (TrustNo1/Darner,
+    /// GPL-3.0).
+    copied: std::sync::atomic::AtomicBool,
     /// Set when the list that records a build into it is submitted
     /// ([`HostList::defer_host`] in `emit_blas_wave`, with the switch of
     /// [`refit_sources_built`] on); until then no refit reads it as its
@@ -2844,6 +2896,7 @@ impl HwRtManager {
             refs: Mutex::new(None),
             copy: Mutex::new(None),
             memory: None,
+            copied: std::sync::atomic::AtomicBool::new(false),
             // Built above, and waited for.
             built: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }))
@@ -3083,7 +3136,7 @@ impl HwRtManager {
         force_new: bool,
     ) -> Option<Arc<HostAs>> {
         let (need, alloc_size) = as_sizes(kind, size);
-        if !force_new {
+        if !force_new && !(kind == AsKind::Tlas && tlas_fresh()) {
             let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = map.get(&console_va)
                 && existing.kind == kind
@@ -3094,7 +3147,11 @@ impl HwRtManager {
                         && existing.update_scratch == update_scratch
                         && existing.num_descs == num_descs
                         && existing.geom_keys == geom_keys))
-                && Arc::strong_count(existing) == 1
+                && if kind == AsKind::Tlas {
+                    !existing.copied.load(Ordering::Acquire)
+                } else {
+                    Arc::strong_count(existing) == 1
+                }
             {
                 return Some(existing.clone());
             }
@@ -3122,10 +3179,23 @@ impl HwRtManager {
             refs: Mutex::new(None),
             copy: Mutex::new(None),
             memory: (kind == AsKind::Blas).then(|| Arc::new(BlasMemory::new(alloc_size, &LEDGER))),
+            copied: std::sync::atomic::AtomicBool::new(false),
             built: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
         {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
+            // Another thread may have made the TLAS while this one made its
+            // own: take that one, as the check above would have.
+            if kind == AsKind::Tlas
+                && !force_new
+                && !tlas_fresh()
+                && let Some(existing) = map.get(&console_va)
+                && existing.kind == AsKind::Tlas
+                && existing.size >= need
+                && !existing.copied.load(Ordering::Acquire)
+            {
+                return Some(existing.clone());
+            }
             map.insert(console_va, entry.clone());
         }
         if kind == AsKind::Blas {
@@ -4015,6 +4085,8 @@ impl HwRtManager {
             index_buffer,
             vertex_buffer,
             vertex_stride,
+            tx_copy,
+            asked,
         } = *g
         else {
             return None;
@@ -4247,7 +4319,18 @@ impl HwRtManager {
             (vfmt, host_vb, vstride) = (DXGI_FORMAT_R32G32B32_FLOAT, dst, 12);
         }
 
-        let host_tx = if transform3x4 != 0 {
+        // A build deferred past the frame the title recorded it in takes the
+        // transform as it was then ([`OwnedGeometry::Triangles::tx_copy`]);
+        // `LEONIDA_HW_RT_TX_COPY=0`: the title's memory at build time, as before.
+        let deferred_tx = (tx_copy_on() && crate::frame::current() != asked).then_some(tx_copy).flatten();
+        let host_tx = if let Some(words) = deferred_tx {
+            let tx_off = align_stage(stage);
+            for w in words {
+                stage.extend_from_slice(&w.to_le_bytes());
+            }
+            staged |= 4;
+            tx_off
+        } else if transform3x4 != 0 {
             if let Some(sh) = crate::shadow::find(transform3x4, 48) {
                 sh.refresh(list, transform3x4, 48, crate::askwhy::Ask::sized(crate::askwhy::Who::RtRange, 48));
                 list.keep(&sh.buffer);
@@ -4379,15 +4462,19 @@ impl HwRtManager {
                     // The TLAS keeps the BLASes the table names until its
                     // next build (those its builds in flight name are
                     // retired, past them).
-                    let tlas = {
+                    // Under the map's read lock, with no clone of the TLAS
+                    // held: a clone raised its count, and a build recorded
+                    // meanwhile on a worker thread then took a new buffer and
+                    // named it in the views before it was built
+                    // (`alloc_or_reuse_as`). (`refs` is locked only here.)
+                    // After Darner (TrustNo1/Darner, GPL-3.0).
+                    let old = {
                         let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
-                        map.get(&tlas_va).filter(|e| e.kind == AsKind::Tlas).cloned()
+                        match map.get(&tlas_va).filter(|e| e.kind == AsKind::Tlas) {
+                            Some(tlas) => tlas.refs.lock().unwrap_or_else(|e| e.into_inner()).replace(refs),
+                            None => Some(refs),
+                        }
                     };
-                    let old = match &tlas {
-                        Some(tlas) => tlas.refs.lock().unwrap_or_else(|e| e.into_inner()).replace(refs),
-                        None => Some(refs),
-                    };
-                    drop(tlas);
                     if let Some(old) = old {
                         retire(old);
                     }
@@ -4740,9 +4827,10 @@ impl HwRtManager {
                 if !is_blas {
                     tlas = Some(existing.clone());
                 }
-                // Zero-overhead Arc copy; `alloc_or_reuse_as` checks `Arc::strong_count`
-                // so a future build/update at `src` allocates a fresh buffer without
-                // mutating `dest`!
+                existing.copied.store(true, Ordering::Release);
+                // Zero-overhead Arc copy; `alloc_or_reuse_as` checks `copied`
+                // (TLAS) or `Arc::strong_count` (BLAS) so a future build/update
+                // at `src` allocates a fresh buffer without mutating `dest`!
                 map.insert(dest, existing);
                 STATS[4].fetch_add(1, Ordering::Relaxed);
             }
