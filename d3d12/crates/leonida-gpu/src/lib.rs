@@ -31,6 +31,26 @@ mod antilag;
 mod amd_default;
 #[cfg(windows)]
 mod ambient;
+#[cfg(feature = "vodka")]
+mod queues;
+#[cfg(feature = "vodka")]
+mod poolheap;
+#[cfg(feature = "vodka")]
+mod tablefill;
+#[cfg(feature = "vodka")]
+mod halves;
+#[cfg(feature = "vodka")]
+mod ownedslab;
+#[cfg(feature = "vodka")]
+mod constcheck;
+#[cfg(feature = "vodka")]
+mod cullfirst;
+#[cfg(feature = "vodka")]
+mod skinstat;
+#[cfg(feature = "vodka")]
+mod submitzones;
+#[cfg(feature = "vodka")]
+mod vmcalls;
 #[cfg(feature = "rr")]
 mod rr;
 #[cfg(feature = "rr")]

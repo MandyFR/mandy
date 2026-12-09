@@ -42,6 +42,9 @@ dlss = []
 # layer it rests on (HostList::list7 and the note_* hooks, resource::held_texture/host_side, HostTexture::layouts,
 # the dlss RR functions); see PORT-VODKA.md. Until then the module is in the tree but never compiled.
 rr = ["dlss"]
+# Modules ported from VODKA (skuza-oss/vodka, GPL-3.0), off by default: the autonomous ones land here, then the
+# rest as they are wired.
+vodka = []
 # mimalloc as the process allocator (off by default: the system allocator).
 mimalloc = ["dep:mimalloc"]
 # NVIDIA Aftermath crash dumps (`LEONIDA_AFTERMATH=<folder>`) and PIX's
