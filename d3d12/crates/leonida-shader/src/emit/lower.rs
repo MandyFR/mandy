@@ -2362,6 +2362,13 @@ pub(super) fn host_max_wave() -> u32 {
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether lowering uses the forms for an adapter limited to 32 lanes
+/// ([`host_max_wave`]): the rules by hash that only a 32-lane host needs
+/// (`emit::by_hash`).
+pub fn host_uses_wave32() -> bool {
+    host_max_wave() == 32
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's host wave size, for its thread only ([`set_host_max_wave`] is the process's).

@@ -10,15 +10,18 @@ publish.workspace = true
 [dependencies]
 thiserror.workspace = true
 zlib-rs.workspace = true
+# The key of the rules by hash (`emit/by_hash`), under `vodka`.
+blake3 = { workspace = true, optional = true }
 
 [features]
 # Host D3D12 pipeline checks (`emit::host`).
 host = ["dep:windows"]
 # Debugging switches (emitted-module dumps and the like).
 diagnostics = []
-# Modules ported from an earlier port (GPL-3.0), off by default. Nothing in the translation calls them
-# yet; each waits for the rule it carries to be wired.
-vodka = []
+# Modules ported from an earlier port (GPL-3.0), off by default. The rules by hash replace a
+# listed program's console code before it is decoded (`emit::by_hash::replace_code`); the rest of
+# the ported lowering details wait for the rules that carry them to be wired.
+vodka = ["dep:blake3"]
 
 [[bench]]
 name = "guard_runs"

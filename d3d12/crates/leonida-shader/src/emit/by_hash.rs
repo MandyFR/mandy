@@ -3,6 +3,9 @@
 //! code never changes and a rule here is for good. A rule belongs here when only that program
 //! needs it; what many programs need is a rule of the translation itself.
 //!
+//! Ported from an earlier port (GPL-3.0): the tables are the title's programs' code and offsets
+//! as that port measured them.
+//!
 //! Three kinds of rule, each with the key available where it is consulted:
 //!
 //! - Replaced code ([`CODE`]): a stretch of the program's GFX10 code is swapped for other
@@ -565,8 +568,10 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.u64(6);
         any = true;
     }
-    // (tag 7)
-    any |= super::sites::feed(h, &mut f);
+    // (tag 7) `sites::feed` is left out: `emit::sites` is not declared in this port yet (it
+    // needs `structure::Bools`' composition methods and `ir::{inst_of, rebuilt}`, which this
+    // crate does not have). A program with a site keeps the rest of this digest; no other tag
+    // depends on it, and nothing consults the digest until the shader cache keys on it.
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
