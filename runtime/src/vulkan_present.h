@@ -578,7 +578,7 @@ private:
         // Merely allocating a temporary splash buffer does not require a copy. In particular, a minimized
         // initial splash can return before taking ownership; later ordinary frames must not become continuous.
         const bool copy_frame = capture_buffer_ && ((capture_ && (disk_sample || continuous_readback_ || inspect)) || dump_.due(presented_));
-        captured_ = false;  // never expose a stale sample after an unsampled or unshown frame
+        captured_ = false;  // never expose a stale sample: set again below for the frame this call composed, shown or not
         bool recorded = false;
         std::unique_lock tracker_lock(context_.tracker_mutex_, std::defer_lock);
         bool rollback_source = false;
@@ -740,6 +740,10 @@ private:
         if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR) {
             stale_ = true;
             result = VK_SUCCESS;
+            // The frame was composed and copied above even though the engine did not take it: an out-of-date
+            // present is not a stale sample, it is this frame, so it stays readable (the test at
+            // xbox_present_test.cpp:1318 expects "the frame is still composed and read back").
+            if (copy_frame && capture_ptr_) captured_ = true;
         }
         return result;
     }
