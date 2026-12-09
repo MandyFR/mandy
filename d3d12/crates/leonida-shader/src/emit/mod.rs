@@ -144,7 +144,7 @@ pub(crate) use container::hash as container_hash;
 pub use sampler::StaticSampler;
 pub use lower::{
     PixelMask, host_settings, mesh_as_compute, set_host_inline_rt, set_host_max_wave, set_host_mesh_shaders, set_host_nvidia,
-    set_host_rdna, take_pack_why, with_pixel_mask,
+    set_host_amd, set_host_rdna, structure_slots, take_pack_why, with_pixel_mask,
 };
 
 /// The row of its output signature a translated vertex or mesh program (`dxil`, as [`translate`]
@@ -160,7 +160,7 @@ pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MESH_PAYLOAD_BYTES, MeshOut, mesh_payload, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
     MESH_OUT_BYTES, MESH_OUT_HEADER, SLOT_MESH_IN, SLOT_MESH_OUT,
-    SLOT_STRIDE_CONSTANT, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_BIAS_MASK, VIEW_BIAS_SHIFT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_PACK_GROUPS, USER_PACK_X, USER_PACK_Y, PACK_FOLD, pack_grid, pack_group, USER_PIXEL_MASK, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDE_CONSTANT, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_BIAS_MASK, VIEW_BIAS_SHIFT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRUCTURE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_PACK_GROUPS, USER_PACK_X, USER_PACK_Y, PACK_FOLD, pack_grid, pack_group, USER_PIXEL_MASK, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constant_marks, quad_pixels, quad_place, constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 

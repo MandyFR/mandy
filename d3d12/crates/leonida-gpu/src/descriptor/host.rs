@@ -2186,7 +2186,10 @@ pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync
 fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
     use leonida_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
     let Some((stride, raw, format)) = view_elements(view) else {
-        return (None, 0);
+        // A ray-tracing structure's view is marked as one where the translator checks the mark before a ray
+        // query walks a structure picked from the heap (`leonida_shader::emit::structure_slots`).
+        let structure = leonida_shader::emit::structure_slots() && tlas_view_va(view).is_some();
+        return (None, if structure { leonida_shader::emit::VIEW_STRUCTURE } else { 0 });
     };
     let bytes = if stride > 0 {
         stride
@@ -4350,7 +4353,11 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
-        let kept = make_twinned_info(view, self.at(index), self.twin(index)).0;
+        let kept = if sampler_in_views(view, self.sampler, "a dynamic slot") {
+            None
+        } else {
+            make_twinned_info(view, self.at(index), self.twin(index)).0
+        };
         let bias = take_twin_bias();
         let is_made = kept.is_some();
         self.write_stride(index, if is_made { with_twin_bias(view_stride_word(view), bias) } else { 0 });
@@ -4403,7 +4410,11 @@ impl HostHeap {
                 flush_listed();
                 let s0 = views.slot(at);
                 let s1 = stage_raw_twins.then(|| views.slot(at + 1));
-                let (kept, cast_serial) = make_twinned_info(&view, s0, s1);
+                let (kept, cast_serial) = if sampler_in_views(&view, self.sampler, "a slot made for a list") {
+                    (None, None)
+                } else {
+                    make_twinned_info(&view, s0, s1)
+                };
                 let bias = take_twin_bias();
                 let Some(kept) = kept else {
                     null_for(&view, s0);
@@ -4441,7 +4452,11 @@ impl HostHeap {
                 }
                 let twin_slot = stage_raw_twins.then(|| views.slot(at + 1));
                 let twin = twin_slot.is_some() && twinned(&view);
-                let (kept, cast_serial) = make_twinned_info(&view, views.slot(at), twin_slot);
+                let (kept, cast_serial) = if sampler_in_views(&view, self.sampler, "a slot made for a list") {
+                    (None, None)
+                } else {
+                    make_twinned_info(&view, views.slot(at), twin_slot)
+                };
                 // (The twin's bias goes with the record's copies.)
                 let stride_word = with_twin_bias(view_stride_word(&view), take_twin_bias());
                 let kept = kept?;
@@ -5296,6 +5311,8 @@ impl HostHeap {
                     (Some(_), None) => {}
                 }
                 (made.map(|(kept, _)| kept), None)
+            } else if sampler_in_views(&view, self.sampler, "a title slot mirrored") {
+                (None, None)
             } else {
                 make_twinned_info(&view, self.at(index), self.twin(index))
             };
@@ -5389,6 +5406,11 @@ impl HostHeap {
             }
             // SAFETY: a slot of this heap and a live host structure.
             unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index)) };
+            // Marked as showing a structure: programs that pick one from the heap trace only such a slot
+            // (every other making of the slot writes its own word). After an earlier port's d6fd4bf (GPL-3.0).
+            if leonida_shader::emit::structure_slots() {
+                self.write_stride(index, leonida_shader::emit::VIEW_STRUCTURE);
+            }
             self.put(index);
             self.keep(index, Some(kept.clone()));
         }
@@ -7604,7 +7626,7 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         }
         _ => return null_view(at),
     };
-    let desc = if buffer {
+    let mut desc = if buffer {
         D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_UINT,
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
@@ -7613,6 +7635,9 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     } else {
         null_uav_desc(dimension)
     };
+    if null_uav_channels() {
+        desc.Format = null_uav_format(unordered_format(view));
+    }
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
     unsafe {
         host.device.CreateUnorderedAccessView(
@@ -7622,6 +7647,95 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             at,
         )
     };
+}
+
+/// Whether `view` is a sampler's record to be made in a heap of views (`sampler_heap` false), which then gets a
+/// null view instead (`LEONIDA_SAMPLER_IN_VIEWS_NULL`, on by default on AMD cards only, `crate::amd_default`;
+/// `0` off, `1` on). The title's view heap lies in its frame allocator's memory, so a slot can hold a sampler's
+/// record left from an earlier use; D3D12 allows `CreateSampler` only in a sampler heap, and on the AMD driver
+/// (RX 9070 XT) it wrote sampler state over the CPU descriptor entry and the later copy to the shader-visible
+/// heap faulted inside amdxc64.dll. A sampler is never read through a view slot. After an earlier port's c5afd02
+/// (GPL-3.0).
+#[cfg(windows)]
+fn sampler_in_views(view: &View, sampler_heap: bool, place: &'static str) -> bool {
+    if sampler_heap || !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| crate::amd_default::on("LEONIDA_SAMPLER_IN_VIEWS_NULL")) {
+        return false;
+    }
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seen = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if seen <= 16 || seen.is_power_of_two() {
+        tracing::warn!(seen, place, "a sampler's record in a heap of views: a null view there instead");
+    }
+    true
+}
+
+/// `LEONIDA_NULL_UAV_CHANNELS` (on by default on AMD cards only, `crate::amd_default`; `0` off, `1` on):
+/// a typed null unordered view gets the channel class of the title's view ([`null_uav_format`]) instead
+/// of R32_UINT always. GPU-based validation reports an R32_UINT null under a float handle ("UAV resource
+/// format channel class differs from that expected by shader ... Component Type In Descriptor: UINT"),
+/// on an RDNA 2 card and on an RTX 5090 alike; translated shaders read and write float and normalized
+/// views through float handles. After an earlier port's dfd23d1 (GPL-3.0).
+#[cfg(windows)]
+fn null_uav_channels() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::amd_default::on("LEONIDA_NULL_UAV_CHANNELS"))
+}
+
+/// How a shader takes the channels of a view's format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Channels {
+    /// Float and normalized formats (`FLOAT`, `UNORM`, `SNORM`, sRGB).
+    Float,
+    /// `UINT`.
+    Unsigned,
+    /// `SINT`.
+    Signed,
+}
+
+/// The channel class of a view in the title's `format` (a DXGI format, after
+/// [`crate::resource::pc_format`]). Depth formats count as their colour formats
+/// and a typeless format as floats; a stencil plane is unsigned. `None` for no
+/// format, and for block-compressed, video and other formats no unordered view
+/// has. After an earlier port's dfd23d1 (GPL-3.0).
+fn channels(format: u32) -> Option<Channels> {
+    Some(match crate::resource::pc_format(format) {
+        // UINT, then SINT, with the stencil planes.
+        3 | 7 | 12 | 17 | 22 | 25 | 30 | 36 | 42 | 47 | 50 | 57 | 62 => Channels::Unsigned,
+        4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => Channels::Signed,
+        // The rest of R32G32B32A32 to A8, R9G9B9E5, B5G6R5 to B8G8R8X8,
+        // B4G4R4A4 and the console's 10-bit float colours.
+        1..=65 | 67 | 85..=93 | 115..=117 => Channels::Float,
+        _ => return None,
+    })
+}
+
+/// The format the title names for unordered view `view`: its description's,
+/// or the resource description's for a placed view that names none. `None`
+/// where it names none.
+fn unordered_format(view: &View) -> Option<u32> {
+    let format = match view {
+        View::Unordered(_, _, Some(desc)) => desc[0],
+        View::Placed(true, resource, desc) if desc[0] == 0 => resource[8],
+        View::Placed(true, _, desc) => desc[0],
+        _ => 0,
+    };
+    (format != 0).then_some(format)
+}
+
+/// The format of the null typed unordered view standing for a view in the
+/// title's `format`: R32_FLOAT where that format's channels are float or
+/// normalized, R32_UINT for every other and for none (the translated
+/// shaders' integer handles are unsigned). Never the title's own format: the
+/// host refuses a null view in most of them (typeless, depth, sRGB).
+fn null_uav_format(format: Option<u32>) -> DXGI_FORMAT {
+    match format.and_then(channels) {
+        Some(Channels::Float) => DXGI_FORMAT_R32_FLOAT,
+        _ => DXGI_FORMAT_R32_UINT,
+    }
 }
 
 /// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
@@ -8184,6 +8298,33 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
             unsigned, 65_536,
             "patterns unchanged, moved as unsigned integers"
         );
+    }
+
+    /// `LEONIDA_NULL_UAV_CHANNELS`: a null typed unordered view is of float
+    /// channels where the title's view is float, normalized, sRGB or typeless,
+    /// and R32_UINT for integer views and views that name no format.
+    #[test]
+    fn null_uavs_take_the_channel_class_of_the_titles_view() {
+        // R16G16B16A16_FLOAT, R8G8B8A8_UNORM, R8G8B8A8_UNORM_SRGB, R11G11B10_FLOAT, R32_TYPELESS, R8_SNORM.
+        for format in [10, 28, 29, 26, 39, 63] {
+            assert_eq!(null_uav_format(Some(format)), DXGI_FORMAT_R32_FLOAT, "format {format}");
+        }
+        // R32_UINT, R32_SINT, R8G8B8A8_UINT, R16_SINT, no format, BC1, a format past the list.
+        for format in [Some(42), Some(43), Some(30), Some(59), None, Some(71), Some(200)] {
+            assert_eq!(null_uav_format(format), DXGI_FORMAT_R32_UINT, "format {format:?}");
+        }
+        // The format comes from the view's description, else a placed view's resource.
+        let mut desc = [0; 10];
+        desc[0] = 10;
+        assert_eq!(unordered_format(&View::Unordered(1, 0, Some(desc))), Some(10));
+        assert_eq!(unordered_format(&View::Unordered(1, 0, None)), None);
+        let mut resource = [0; 14];
+        resource[8] = 28;
+        assert_eq!(unordered_format(&View::Placed(true, resource, [0; 16])), Some(28));
+        let mut placed = [0; 16];
+        placed[0] = 42;
+        assert_eq!(unordered_format(&View::Placed(true, resource, placed)), Some(42));
+        assert_eq!(unordered_format(&View::Placed(false, resource, [0; 16])), None);
     }
 
     /// A null texture UAV keeps the title's dimension (3D for the world's
