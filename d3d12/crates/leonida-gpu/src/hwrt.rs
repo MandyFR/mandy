@@ -5269,7 +5269,9 @@ pub(crate) fn title_memory_freed_many(ranges: &[(u64, u64)], by: FreedBy) {
         return;
     }
     // (the instance arrays of top levels there, `LEONIDA_HW_RT_POSITIONS=1`)
-    positions::arrays_end(at as u64, len as u64);
+    for &(lo, hi) in &spans {
+        positions::arrays_end(lo, hi - lo);
+    }
     let Some(mgr) = manager() else { return };
     let gone = |va: u64| in_spans(&spans, va);
     let mut map = mgr.as_map.write().unwrap_or_else(|e| e.into_inner());
