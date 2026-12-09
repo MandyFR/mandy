@@ -81,7 +81,7 @@ pub(crate) struct Pending {
     maker: AtomicU64,
     waiters: AtomicU32,
     /// Made ahead of any ask
-    /// and let go ([`Pending::lets_go`]); its blob is in the library, a first draw makes it again from there.
+    /// and let go ([`Pending::lets_go`]); its blob is kept, a first draw makes it again from there.
     warmed: AtomicBool,
     /// Started by the precompilation of the whole book ([`precompile`]); counted once when it is made.
     bulk: AtomicBool,
@@ -312,7 +312,7 @@ impl Pending {
         // (`super::host_pipeline_masked`, which may be made for other formats too). The mesh-as-compute fallback
         // and the static-sampler forms are made inside a title pipeline's own making, which `leonida warm`
         // repeats; our own fixed pipelines (composition, indirect, ray tracing helpers) do not go through the
-        // pipeline blobs or the library at all.
+        // pipeline blobs at all.
         if !before
             && super::known::learn_on()
             && self.made.get().is_some_and(Option::is_some)
@@ -323,11 +323,11 @@ impl Pending {
         }
     }
 
-    /// Whether a graphics pipeline just made, with its blob in the library, is let go instead of kept
+    /// Whether a graphics pipeline just made, with its blob kept, is let go instead of kept
     /// ([`let_go_warmed`]): nothing has asked for it, it is not on the early list, not a sibling made ahead for
     /// the draws about to come, and no thread waits for it. Decided under the queue's lock, where a first ask
     /// queues it ([`start`]); when it is, the pipeline stands as not queued again, and a later ask makes it from
-    /// the library.
+    /// its blob.
     ///
     /// With `LEONIDA_PIPELINE_RELEASE` (on unless `0`, [`release_on`]) one on the early list is let go too, as every graphics
     /// pipeline nothing has asked for yet: its blob makes it again in milliseconds when a draw does.
@@ -362,8 +362,9 @@ impl Pending {
     /// worker fewer made the others. `LEONIDA_PIPELINE_PANIC_CATCH=0`: the
     /// panic goes on, as before.
     ///
-    /// A pipeline the driver's compiler crashed on in an earlier run is
-    /// listed in `warm-bad.txt` and is not built again ([`super::guard`]).
+    /// A pipeline listed in `warm-bad.txt` (the driver's compiler crashed on
+    /// it in an earlier run, or it ended a process of `leonida warm`) is not
+    /// built again ([`super::guard`]).
     ///
     /// One thread builds one pipeline: it claims it ([`Pending::claim`]) and
     /// the others wait for the build to end ([`Pending::built`]). Not through
@@ -413,12 +414,9 @@ impl Pending {
                         }
                     }
                 };
-                let made = if guard::bad_key(&self.key) {
-                    tracing::warn!(
-                        pipeline = %self.key,
-                        shaders = ?self.shaders,
-                        "not made: the driver's compiler crashed on it before"
-                    );
+                let made = if let Some(why) = guard::bad_reason(&self.key) {
+                    let said = guard::not_made(&why);
+                    tracing::warn!(pipeline = %self.key, shaders = ?self.shaders, "{said}");
                     None
                 } else if releasing && !again && !self.used.load(Ordering::Relaxed) {
                     let (made, passed) = super::library::unless_kept(run);
@@ -838,14 +836,10 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 }
 
 /// `LEONIDA_PIPELINE_LET_GO_WARMED=1` (off by default): a graphics pipeline a worker made ahead of any draw (not on
-/// the early list, not a sibling) is let go once it is in the pipeline library, and one a draw asks for later is
-/// made again from the library (a load, milliseconds), instead of every such pipeline staying in memory for the
+/// the early list, not a sibling) is let go once its blob is kept, and one a draw asks for later is
+/// made again from its blob (milliseconds), instead of every such pipeline staying in memory for the
 /// run. The precompilation switch turns it on too: the whole book of 84,000 pipelines kept would not fit a
 /// player's memory (another port measured 95,000 kept at 11.7 GB). Compute pipelines are kept.
-///
-/// Not done here: a skip of creating a pipeline whose blob file exists. The
-/// library has no test of presence but its load, which is the creation (under a millisecond from the library,
-/// `library::COMPILE_MS`), so there is nothing cheaper to skip.
 fn let_go_warmed() -> bool {
     crate::asked!("LEONIDA_PIPELINE_LET_GO_WARMED") || precompile_all()
 }
@@ -854,8 +848,7 @@ fn let_go_warmed() -> bool {
 static LET_GO: AtomicU64 = AtomicU64::new(0);
 static KEPT_GRAPHICS: AtomicU64 = AtomicU64::new(0);
 
-/// `LEONIDA_PIPELINE_RELEASE` (on by default on this line, `0`: off; needs the blobs, `LEONIDA_PIPELINE_BLOBS`,
-/// else it is ignored, said once): every graphics pipeline made ahead of any draw (the early list's, the prefetch's, the precompilation's,
+/// `LEONIDA_PIPELINE_RELEASE` (on by default on this line, `0`: off): every graphics pipeline made ahead of any draw (the early list's, the prefetch's, the precompilation's,
 /// a worker's) is let go once its blob is kept ([`Pending::lets_go`]), and one whose blob is kept already is not
 /// made at all ([`Pending::make_with`]); the first draw that asks for one makes it again from its blob (4 to 6 ms
 /// against 200 to 400 ms of compile, RTX 4070), on a worker, within the frame's budget. What a draw has asked
@@ -867,19 +860,7 @@ static KEPT_GRAPHICS: AtomicU64 = AtomicU64::new(0);
 /// ([`release_line`]).
 fn release_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let asked = std::env::var_os("LEONIDA_PIPELINE_RELEASE").is_none_or(|v| v != "0");
-        let on = release_from(asked, super::blobs::on());
-        if asked && !on {
-            tracing::warn!("LEONIDA_PIPELINE_RELEASE needs the blobs (LEONIDA_PIPELINE_BLOBS=0 here): pipelines are kept as before");
-        }
-        on
-    })
-}
-
-/// Whether the release is on: asked for, with the blobs on.
-fn release_from(asked: bool, blobs: bool) -> bool {
-    asked && blobs
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_PIPELINE_RELEASE").is_none_or(|v| v != "0"))
 }
 
 /// Graphics pipelines not made because their blob was kept and nothing asked for them ([`release_on`]); made
@@ -894,7 +875,7 @@ static LEARNED_FORMATS: AtomicU64 = AtomicU64::new(0);
 static LEARNED_MASKED: AtomicU64 = AtomicU64::new(0);
 
 /// A pipeline let go before was made again in `took`: from its blob (`came` 1) or not (no blob, or a blob
-/// the driver refused; with the library, any), counted.
+/// the driver refused), counted.
 fn note_again(came: u8, took: Duration) {
     let ms = took.as_millis() as u64;
     (if came == 1 { &AGAIN_FROM_BLOB } else { &AGAIN_COMPILED }).fetch_add(1, Ordering::Relaxed);
@@ -989,8 +970,8 @@ fn private_mb() -> u64 {
 /// with, and the title is held at its menu (it gets pads at rest and no keys, `leonida_gpu::PIPELINES_HOLD_INPUT`)
 /// until they are made or `LEONIDA_PRECOMPILE_ALL_MAX_S` (600) has passed. The title's own threads are not
 /// blocked, so its watchdog is fed by its own frames. Where the book is empty (a first run) nothing is held.
-/// `LEONIDA_PIPELINE_LET_GO_WARMED` is implied, and the library is written while the title is held whatever its
-/// size. The world's first frames then find nearly all the pipelines made (Mandy noted 1,200 new ones at the first
+/// `LEONIDA_PIPELINE_LET_GO_WARMED` is implied, and the pipeline lists are saved less often while the title is
+/// held. The world's first frames then find nearly all the pipelines made (Mandy noted 1,200 new ones at the first
 /// world frame, top of this file).
 ///
 /// The book, the workers and the guard against the driver's compiler crashing are ours.
@@ -1021,7 +1002,7 @@ pub(crate) fn precompile_progress() -> Option<(u64, u64)> {
         .then(|| (PRECOMPILED.load(Ordering::Relaxed).min(PRECOMPILE_OF.load(Ordering::Relaxed)), PRECOMPILE_OF.load(Ordering::Relaxed)))
 }
 
-/// Whether the library may be written while the title runs whatever its size: during the hold.
+/// Whether the precompilation holds the title (the pipeline saves are spaced out and wait longer for the blob writer).
 pub(crate) fn precompiling() -> bool {
     PRECOMPILING.load(Ordering::Relaxed)
 }
@@ -1129,8 +1110,7 @@ fn cancel_bulk() -> u64 {
 }
 
 /// Runs `write` on a thread of its own (`leonida-library-save`) and waits for it until `until` at most. A write that
-/// is not done by then goes on in the background (or never ends: a worker the driver's compiler parked can hold the
-/// library's lock for good), and the title is not held for it. Whether it ended in time.
+/// is not done by then goes on in the background (or never ends), and the title is not held for it. Whether it ended in time.
 fn write_within(write: fn(), until: Instant) -> bool {
     let (done, ended) = std::sync::mpsc::channel::<()>();
     let spawned = std::thread::Builder::new().name("leonida-library-save".into()).spawn(move || {
@@ -1214,8 +1194,8 @@ fn precompile(dir: &std::path::Path, armed: Instant, hold: &Hold) {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    // Written before the title gets its input if the bound allows (a write while it runs would stop every pipeline
-    // load for its length, as `library::save` says); past the bound the end of the run writes the library.
+    // Saved before the title gets its input if the bound allows (the blob writer flushed, the lists written); past
+    // the bound the end of the run saves.
     let cancelled = if stopped { cancel_bulk() } else { 0 };
     if !stopped {
         write_within(super::library::save_now, until);
@@ -2581,8 +2561,8 @@ fn give_back(queue: &Mutex<Queue>, p: &Pending) {
 /// It takes no lock the parked worker could hold: the claim is the atomic
 /// ([`Pending::release_claim`]), the waiters' mutex is only taken after a
 /// build returns ([`Pending::built`]), the frame's wait is not woken here
-/// (its waiters time out, and the pipeline is final), the pipeline library
-/// is not saved (a worker may crash inside a library call), and the queue
+/// (its waiters time out, and the pipeline is final), the pipelines are
+/// not saved (a worker may crash inside a driver call), and the queue
 /// lock below is not held while a pipeline is made ([`next`] lets it go
 /// first).
 fn worker_lost(slot: usize, p: Arc<Pending>, screens_only: bool) {
@@ -2618,8 +2598,7 @@ fn worker_lost(slot: usize, p: Arc<Pending>, screens_only: bool) {
         AVAILABLE.notify_all();
     }
     WAITING.fetch_sub(1, Ordering::Relaxed);
-    // (No save here: the library's locks may be the parked worker's, and the
-    // next pipeline made saves anyway.)
+    // (No save here: the next pipeline made saves anyway.)
     if !spawn_worker(slot, screens_only, guard::is_extra(slot)) {
         tracing::warn!("no worker to take the place of the one the compiler crashed under");
     }
@@ -3341,7 +3320,7 @@ mod tests {
         let mut p = Pending::new(Vec::new(), None);
         p.key = "compiler-crash-test-pipeline".to_owned();
         super::super::guard::bad_keys(|keys| {
-            keys.insert(p.key.clone());
+            keys.insert(p.key.clone(), String::new());
         });
         let built = Cell::new(false);
         p.make_with(|| {
@@ -3424,16 +3403,6 @@ mod tests {
         assert!(!p.lets_go(), "once asked for, it stays");
     }
 
-    /// `LEONIDA_PIPELINE_RELEASE` is on only with the blobs: without them there is no blob to make a pipeline
-    /// let go again from.
-    #[test]
-    fn the_release_needs_the_blobs() {
-        assert!(release_from(true, true));
-        assert!(!release_from(true, false), "asked without the blobs: kept as before");
-        assert!(!release_from(false, true));
-        assert!(!release_from(false, false));
-    }
-
     /// A pipeline made again after it was let go is counted by how it came, with its time and the longest.
     #[test]
     fn a_pipeline_made_again_is_counted_by_how_it_came() {
@@ -3443,7 +3412,7 @@ mod tests {
         note_again(0, ms(7));
         let after = Released::now();
         assert!(after.again_from_blob > before.again_from_blob);
-        assert!(after.again_compiled >= before.again_compiled + 2, "no blob, and not told (the library)");
+        assert!(after.again_compiled >= before.again_compiled + 2, "no blob, and not told");
         assert!(after.again_ms >= before.again_ms + 312);
         assert!(after.again_most_ms >= 300);
     }
@@ -3550,7 +3519,7 @@ mod tests {
         queue.requested.retain(|p| !Arc::ptr_eq(p, &asked));
     }
 
-    /// A library write that does not end leaves the title its input at the bound.
+    /// A save that does not end leaves the title its input at the bound.
     #[test]
     fn a_write_that_does_not_end_does_not_keep_the_title_held() {
         fn blocked() {

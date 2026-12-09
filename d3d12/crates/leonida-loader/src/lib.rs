@@ -94,6 +94,9 @@ pub mod upscaler_reset;
 // Leonida: LEONIDA_TEX_EVENTS=check, the title's texture streaming events counted (texture events, phase 0).
 #[cfg(windows)]
 pub mod mip_counts;
+// Leonida: LEONIDA_RT_QUALITY, the title's ray-traced shadows at a chosen quality (its settings block, at each apply).
+#[cfg(windows)]
+pub mod title_settings;
 // Leonida: LEONIDA_VIEW_FINISH_GUARD, the view finish job spared objects the frame's instance map lacks.
 #[cfg(windows)]
 pub mod view_finish_guard;
@@ -110,6 +113,8 @@ pub(crate) mod publish;
 pub mod series_s_output;
 // Leonida: the Series X output at 1440 lines in another shape (`LEONIDA_OUTPUT_ASPECT`), after Darner #143.
 pub mod output_aspect;
+// Leonida: the output size on either console (`LEONIDA_RESOLUTION`), any upscaler.
+pub mod resolution;
 pub mod resolve;
 #[cfg(all(windows, any(feature = "diagnostics", test)))]
 mod profile;

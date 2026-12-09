@@ -511,21 +511,55 @@ pub fn bad_fp_on() -> bool {
 
 /// The keys `warm-bad.txt` (`text`) holds against `fingerprint`: lines `<key> fp=<fingerprint>
 /// <why>`, `<fingerprint> <key>`, or `<key> <why>` without one (out whatever the fingerprint).
-/// A pipeline that ended a process stays out until the translator or the driver changes.
+/// A pipeline that ended a process stays out until the translator or the driver changes; a line
+/// whose reason is the end of a process that was interrupted ([`interrupted`]) keeps none out.
 pub fn bad_keys<'a>(text: &'a str, fingerprint: &str) -> HashSet<&'a str> {
+    text.lines().filter_map(|line| bad_entry(line, fingerprint)).map(|(key, _)| key).collect()
+}
+
+/// One line of `warm-bad.txt` as [`bad_keys`] reads it under `fingerprint`: the key it keeps out
+/// and the reason it gives ([`bad_why`]; none for `<fingerprint> <key>`).
+pub fn bad_entry<'a>(line: &'a str, fingerprint: &str) -> Option<(&'a str, &'a str)> {
     let hex = |word: &str, len| word.len() == len && word.bytes().all(|b| b.is_ascii_hexdigit());
-    text.lines()
-        .filter_map(|line| {
-            let mut words = line.split_whitespace();
-            let first = words.next()?;
-            let second = words.next();
-            let (key, recorded) = match second {
-                Some(key) if hex(first, 16) && hex(key, 32) => (key, Some(first)),
-                _ => (first, second.and_then(|word| word.strip_prefix("fp=")).filter(|fp| hex(fp, 16))),
-            };
-            (hex(key, 32) && recorded.is_none_or(|fp| fp.eq_ignore_ascii_case(fingerprint))).then_some(key)
-        })
-        .collect()
+    let mut words = line.split_whitespace();
+    let first = words.next()?;
+    let second = words.next();
+    let (key, recorded, why) = match second {
+        Some(key) if hex(first, 16) && hex(key, 32) => (key, Some(first), ""),
+        _ => {
+            let recorded = second.and_then(|word| word.strip_prefix("fp=")).filter(|fp| hex(fp, 16));
+            (first, recorded, bad_why(line))
+        }
+    };
+    let ours = recorded.is_none_or(|fp| fp.eq_ignore_ascii_case(fingerprint));
+    (hex(key, 32) && ours && !interrupted(why)).then_some((key, why))
+}
+
+/// What a `warm-bad.txt` line says after its key, and after the `fp=` that follows the key if it
+/// has one: why the pipeline is listed ("" when the line says nothing more).
+pub fn bad_why(line: &str) -> &str {
+    fn after_word(s: &str) -> &str {
+        s.trim_start().split_once(char::is_whitespace).map_or("", |(_, rest)| rest.trim_start())
+    }
+    let why = after_word(line);
+    let why = if why.starts_with("fp=") { after_word(why) } else { why };
+    why.trim_end()
+}
+
+/// How a process ends that was interrupted: STATUS_CONTROL_C_EXIT (Ctrl+C or Ctrl+Break in its
+/// console, or the console closed).
+const INTERRUPTED_EXIT: u32 = 0xC000_013A;
+
+/// Whether `why`, what `leonida warm` says of the end of one of its processes (and writes in
+/// `warm-bad.txt` after the key), is the end of a process that was interrupted
+/// ([`INTERRUPTED_EXIT`], which `std` writes `exit code: 0xc000013a`; read in any case and
+/// spacing). The precompile was stopped: the pipeline the process was at did nothing wrong.
+pub fn interrupted(why: &str) -> bool {
+    let Some((said, code)) = why.split_once(':') else { return false };
+    let code = code.trim();
+    let hex = code.strip_prefix("0x").or_else(|| code.strip_prefix("0X"));
+    said.trim().eq_ignore_ascii_case("exit code")
+        && hex.and_then(|hex| u32::from_str_radix(hex, 16).ok()) == Some(INTERRUPTED_EXIT)
 }
 
 /// What a driver's cached pipelines depend on besides the title's: the
@@ -619,60 +653,32 @@ pub fn use_translations(dir: PathBuf) {
     crate::shader_cache::use_shader_cache(dir);
 }
 
-/// Leonida: the pipeline library in `dir` is used as the game uses it ([`store`]). Before anything
-/// makes the host device: the static samplers' places are then the game's, from the list beside it.
+/// Leonida: the pipeline cache in `dir` is used as the game uses it ([`store`]): named host pipelines are kept
+/// as blobs there. Before anything makes the host device: the static samplers' places are then the game's, from
+/// the list beside it.
 pub fn use_library(dir: PathBuf) {
     super::library::use_pipeline_cache(dir);
 }
 
-/// Leonida: writes the pipeline library if anything was stored in it ([`store`]). With the pipeline blobs on
-/// ([`super::blobs`]) the writer has written every blob first (ten minutes at most): the process ends next.
+/// Leonida: waits for the blob writer to write every blob [`store`] kept (ten minutes at most), then writes the
+/// lists beside them: the process ends next.
 pub fn save_library() {
-    if super::blobs::on() && !super::blobs::flush(std::time::Duration::from_secs(600)) {
+    if !super::blobs::flush(std::time::Duration::from_secs(600)) {
         tracing::warn!("pipeline blobs: the writer has not written all it was given in ten minutes");
     }
     super::library::save(true);
 }
 
-/// Leonida: whether host pipelines are kept as blobs, not in the library (`LEONIDA_PIPELINE_BLOBS`).
-pub fn blobs_on() -> bool {
-    super::blobs::on()
-}
-
-/// What [`save_library_report`] found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LibrarySave {
-    /// Nothing was written: no pipeline was added since the last save.
-    Nothing,
-    /// The library was written: its size in bytes.
-    Written(u64),
-    /// A write failed (the warning is in the log).
-    Failed,
-}
-
-/// Leonida: as [`save_library`], and tells how it ended and how many pipelines this process made or
-/// loaded. Used by the warm's periodic save, which logs both.
-pub fn save_library_report() -> (LibrarySave, u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    super::library::save(true);
-    let how = match super::library::SAVE_OUTCOME.load(Relaxed) {
-        1 => LibrarySave::Written(super::library::SAVED.load(Relaxed)),
-        2 => LibrarySave::Failed,
-        _ => LibrarySave::Nothing,
-    };
-    (how, super::library::MADE.load(Relaxed) + super::library::LOADED.load(Relaxed))
-}
-
 /// Leonida: as [`make`], on `threads` threads (as the game's pipeline workers), with the pipeline
-/// library in use ([`use_library`]), as the game makes pipelines: each is loaded from the library by
-/// the name the game looks it up by, or made (from the driver's cache, which [`make`]'s processes
-/// filled, where it still has it) and stored there. `each` is told the number before, and after it
-/// the milliseconds and whether the pipeline is in the library now.
+/// cache in use ([`use_library`]), as the game makes pipelines: each whose blob is kept under the name the game
+/// looks it up by is passed over, the others are made (from the driver's cache, which [`make`]'s processes
+/// filled, where it still has it) and their blob kept. `each` is told the number before, and after it the
+/// milliseconds and whether the pipeline's blob is kept now.
 ///
 /// The driver's own cache on disk does not keep all that the precompile's processes compile: of 400
 /// pipelines a precompile had just made, 116 were compiled again by the next process to ask for them
 /// (138 s; the other 284 in about 2 ms each), and a run of the game compiled some 1,700 in the world
-/// right after a precompile (run d287, 2026-12-01). The library is ours: what is stored stays.
+/// right after a precompile (run d287, 2026-12-01). The blobs are ours: what is kept stays.
 pub fn store(dir: &Path, which: &[usize], threads: usize, each: impl FnMut(usize, Option<(f64, bool)>) + Send) {
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| {
@@ -704,7 +710,7 @@ pub fn store(dir: &Path, which: &[usize], threads: usize, each: impl FnMut(usize
                     tell(n, None);
                     let began = std::time::Instant::now();
                     let _ = super::library::take_last_kept();
-                    // With the blobs on, a pipeline whose blob is kept is passed over: not made again.
+                    // A pipeline whose blob is kept is passed over: not made again.
                     let (made, passed) = super::library::unless_kept(|| {
                         parse(entry, &mut read)
                             .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
@@ -1000,6 +1006,45 @@ impl GraphicsState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A process that was interrupted (Ctrl+C, its console closed) ends with
+    /// STATUS_CONTROL_C_EXIT, which `std` writes `exit code: 0xc000013a`; it is read in any case
+    /// and spacing. A crash, or any other end, is not it.
+    #[test]
+    fn the_interrupted_exit_is_told_from_a_crash() {
+        use std::os::windows::process::ExitStatusExt;
+        let said = |code: u32| std::process::ExitStatus::from_raw(code).to_string();
+        assert!(interrupted(&said(0xC000_013A)), "{}", said(0xC000_013A));
+        assert!(interrupted("EXIT CODE: 0XC000013A"));
+        assert!(interrupted("  exit code:   0xC000013a "));
+        assert!(!interrupted(&said(0xC000_0005)));
+        assert!(!interrupted(&said(0xC000_0142)));
+        assert!(!interrupted(&said(1)));
+        assert!(!interrupted("hung for 180 s"));
+        assert!(!interrupted("compiler process stack overflow"));
+        assert!(!interrupted("exit code: 0xc000013a0"));
+        assert!(!interrupted("exit code: 0xc000013"));
+        assert!(!interrupted("ended the compiler in a run: exit code: 0xc000013a"));
+        // Only std's own words before the code: another reason that ends with the same value is no interrupt.
+        assert!(!interrupted("hung for: 0xc000013a"));
+        assert!(!interrupted(": 0xc000013a"));
+        assert!(!interrupted(""));
+    }
+
+    /// A `warm-bad.txt` line of a process that was interrupted keeps no pipeline out, with a
+    /// fingerprint or without; a crash's line does, as before.
+    #[test]
+    fn an_interrupted_process_keeps_no_pipeline_out() {
+        let (a, b) = ("0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210");
+        let (c, d) = ("00112233445566778899aabbccddeeff", "ffeeddccbbaa99887766554433221100");
+        let fp = "00000000000000aa";
+        let text = format!(
+            "{a} exit code: 0xc000013a\n{b} exit code: 0xc0000005\n{c} fp={fp} exit code: 0xC000013A\n{d} fp={fp} exit code: 0xc0000005\n"
+        );
+        assert_eq!(bad_keys(&text, fp), HashSet::from([b, d]));
+        // The older form `<fingerprint> <key>` gives no reason: out as before.
+        assert_eq!(bad_keys(&format!("{fp} {a}\n"), fp), HashSet::from([a]));
+    }
 
     /// The book is cut only at the end of what was read: a file that cannot
     /// be read gives no end (it cut the whole book to 0), a cut last entry

@@ -322,7 +322,6 @@ fn pipeline(
                 desc.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
                 library::pipeline(
                     name,
-                    |library, name| library.LoadGraphicsPipeline(name, &desc),
                     |blob| device.CreateGraphicsPipelineState(&library::graphics_with(&desc, blob)),
                 )
             }
@@ -349,7 +348,6 @@ fn pipeline(
                 };
                 library::pipeline(
                     name,
-                    |library, name| library.LoadComputePipeline(name, &desc),
                     |blob| device.CreateComputePipelineState(&library::compute_with(&desc, blob)),
                 )
             }
@@ -489,12 +487,12 @@ fn draw(probe: &Probe, root: &ID3D12RootSignature, pso: &ID3D12PipelineState) ->
 ///   written to the list as an earlier run would have (before `host`).
 /// - `number=<n>`: the code of the pipelines after it differs by it.
 /// - `pipe=<kind>:<samplers>`: a pipeline of the kind ([`pipeline`]) with
-///   those static samplers, from the library or made as a host pipeline of
+///   those static samplers, from its blob or made as a host pipeline of
 ///   the title is ([`library_use`], `library::pipeline`), then run. With
-///   `!` after the kind it is kept in the library under its plain name
+///   `!` after the kind it is kept under its plain name
 ///   whatever its use: what a later run then loads tells whether the
 ///   samplers have their places of this run there.
-/// - `save`: the library saved, as at the end of a run.
+/// - `save`: the pipelines saved (the blob writer waited for), as at the end of a run.
 #[test]
 #[ignore = "the processes of the tests beside it; alone it does nothing"]
 fn a_run() {
@@ -754,14 +752,6 @@ struct Ran {
 /// `dir` and `LEONIDA_LIBRARY_STATIC_SAMPLERS` as `mode` (unset for none).
 /// `None`: no card here.
 fn run(dir: &Path, mode: Option<&str>, steps: &str) -> Option<Ran> {
-    run_with(dir, mode, steps, &[])
-}
-
-/// [`run`], with `env` set in the child as well. The parent's
-/// `LEONIDA_LIBRARY_PLAY_SAVE_MB` is removed for every child run (not only
-/// when `env` sets it), so a test sets it itself when only an explicit
-/// `save` should write.
-fn run_with(dir: &Path, mode: Option<&str>, steps: &str, env: &[(&str, &str)]) -> Option<Ran> {
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command
         .args([
@@ -775,12 +765,7 @@ fn run_with(dir: &Path, mode: Option<&str>, steps: &str, env: &[(&str, &str)]) -
         // The device of the steps before `host` and the host's are one: the
         // default card's.
         .env_remove("LEONIDA_ADAPTER")
-        .env_remove("LEONIDA_D3D12_WARP")
-        // What a run of the title has set stays out of the test's runs.
-        .env_remove("LEONIDA_LIBRARY_PLAY_SAVE_MB");
-    for (key, value) in env {
-        command.env(key, value);
-    }
+        .env_remove("LEONIDA_D3D12_WARP");
     match mode {
         Some(mode) => command.env("LEONIDA_LIBRARY_STATIC_SAMPLERS", mode),
         None => command.env_remove("LEONIDA_LIBRARY_STATIC_SAMPLERS"),
@@ -903,16 +888,15 @@ fn a_stored_pipeline_reads_through_the_places_of_the_run_that_stored_it() {
     assert_eq!(skipped.places, "none");
 }
 
-/// The save-and-reload path across a restart, which the pipeline library
-/// exists for: a run makes a synthetic pipeline by name and leaves through
-/// the end-of-run save; a fresh process on the same folder loads that name
-/// from the library instead of making it again. #3103's second ask, and the
-/// falsifier for "the save/reload path actually works" (the first finding
-/// was `warm`-precompiled pipelines still compiled in play). Needs a card,
-/// like the tests around it.
+/// The save-and-reload path across a restart: a run makes a synthetic
+/// pipeline by name and leaves through the end-of-run save; a fresh process
+/// on the same folder makes that name from its blob instead of compiling it
+/// again. #3103's second ask, and the falsifier for "the save/reload path
+/// actually works" (the first finding was `warm`-precompiled pipelines
+/// still compiled in play). Needs a card, like the tests around it.
 ///
 /// The `!` is a test-only bypass: on NVIDIA `library::allows_static_samplers`
-/// is false, so the title does not store a pipeline with static samplers
+/// is false, so the title does not keep a pipeline with static samplers
 /// under its plain name (the driver would restore it with the places of the
 /// process that stored it). It is safe here because `Places::learn` writes
 /// `1,2p,3w` to the list and makes them at the places the next run's list
@@ -920,42 +904,42 @@ fn a_stored_pipeline_reads_through_the_places_of_the_run_that_stored_it() {
 /// in the second run too. The save/load itself is vendor-neutral, so this
 /// test has no `nvidia` guard.
 ///
-/// `LEONIDA_LIBRARY_PLAY_SAVE_MB=0`: [`library::save`] with `now` false
-/// (the in-play save) writes the library only while it is no larger than
-/// `in_play_most`; at 0 every in-play write of `host-pipelines.bin` is
-/// refused and only the end-of-run save ([`library::save`] with `now` true,
-/// [`crate::pipeline::save_pipeline_cache`]) can write it. The first run's
-/// `save` step is that call, so nothing writes it before the `save` step.
-/// (`save(true)` itself returns early when `!USED_CHANGED && added == 0`;
-/// here the named `StorePipeline` makes `added == 1`.)
-///
-/// The child returns after `library::save(true)`, while the title calls the
-/// same function from `lifecycle::end` (`lifecycle.rs:540-548`) before
+/// The child returns after `library::save(true)`, which waits for the blob
+/// writer, as the title calls it from `lifecycle::end` before
 /// `TerminateProcess`; this test does not exercise the window/device
 /// lifecycle, `known::flush_on_exit`, the pipeline worker pool, or an
 /// in-play save.
-///
-/// Once #3103's first-use report lands, the second run's `warmed loaded`
-/// line is the same evidence in log form.
 #[test]
 #[ignore = "on the card, in processes of its own; see the module's notes"]
 fn a_stored_pipeline_is_loaded_by_the_next_process() {
     let dir = tempfile::tempdir().unwrap();
-    let gate = ("LEONIDA_LIBRARY_PLAY_SAVE_MB", "0");
-    // One synthetic pipeline, stored under its plain name (`!`) so that the
-    // library's file, not the driver's own cache, is what a later process
-    // can have it from. `save` is the end of the run.
+    // The blob files under the folder of the card and the driver.
+    let blobs = |dir: &Path| -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        for scope in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if !scope.file_name().to_string_lossy().starts_with("blobs-") {
+                continue;
+            }
+            for fan in std::fs::read_dir(scope.path()).into_iter().flatten().flatten() {
+                for file in std::fs::read_dir(fan.path()).into_iter().flatten().flatten() {
+                    if file.path().extension().is_some_and(|e| e == "pso") {
+                        found.push(file.path());
+                    }
+                }
+            }
+        }
+        found
+    };
+    // One synthetic pipeline, kept under its plain name (`!`) so that its
+    // blob, not the driver's own cache, is what a later process can have it
+    // from. `save` is the end of the run.
     let steps = "host;pipe=c!:1,2p,3w;save";
-    let Some(stored) = run_with(dir.path(), None, steps, &[gate]) else {
+    let Some(stored) = run(dir.path(), None, steps) else {
         return;
     };
     println!("stored: {stored:?}");
-    // The end-of-run save wrote it; this run made the pipeline and loaded none.
-    let file = dir.path().join(library::LIBRARY_FILE);
-    let bytes = std::fs::metadata(&file)
-        .expect("the library written at the end of the run")
-        .len();
-    assert!(bytes > 0, "the library's file is empty");
+    // The end-of-run save waited for the writer; this run made the pipeline and loaded none.
+    assert!(!blobs(dir.path()).is_empty(), "no blob written by the end of the run");
     assert_eq!(stored.pipes.len(), 1, "one `pipe` step, one line: {stored:?}");
     let first = &stored.pipes[0];
     assert!(
@@ -963,10 +947,10 @@ fn a_stored_pipeline_is_loaded_by_the_next_process() {
         "the first run made its pipeline: {stored:?}"
     );
     assert_eq!(stored.loaded, 0);
-    // A fresh process, the same folder and library file: the same name is
-    // found there. `LOADED` rises by one, and `MADE` by one less than in
-    // the first run (the unnamed pipeline each run makes for comparison).
-    let Some(loaded) = run_with(dir.path(), None, "host;pipe=c!:1,2p,3w", &[gate]) else {
+    // A fresh process, the same folder: the same name is made from its
+    // blob. `LOADED` rises by one, and `MADE` by one less than in the first
+    // run (the unnamed pipeline each run makes for comparison).
+    let Some(loaded) = run(dir.path(), None, "host;pipe=c!:1,2p,3w") else {
         panic!("the card did not come back for the second run");
     };
     println!("loaded: {loaded:?}");
@@ -983,16 +967,16 @@ fn a_stored_pipeline_is_loaded_by_the_next_process() {
     );
     assert_eq!(second.wrong, 0, "{loaded:?}");
     assert_eq!(read(&loaded), [&[1, 2, 3][..]]);
-    // The control: delete only the library's file (not skip `save`, which
-    // would take the producer away as well) and ask for the same name. It
-    // must be made now: `LOADED` stays 0 and `MADE` is what the first run's
-    // was.
-    std::fs::remove_file(&file).expect("the library file to delete");
-    let _ = std::fs::remove_file(dir.path().join(library::NEXT_FILE));
-    let Some(made_again) = run_with(dir.path(), None, "host;pipe=c!:1,2p,3w", &[gate]) else {
+    // The control: delete only the blob files (not skip `save`, which would
+    // take the producer away as well) and ask for the same name. It must be
+    // made now: `LOADED` stays 0 and `MADE` is what the first run's was.
+    for file in blobs(dir.path()) {
+        std::fs::remove_file(&file).expect("the blob file to delete");
+    }
+    let Some(made_again) = run(dir.path(), None, "host;pipe=c!:1,2p,3w") else {
         panic!("the card did not come back for the control run");
     };
-    println!("made again without the library: {made_again:?}");
+    println!("made again without the blob: {made_again:?}");
     assert_eq!(made_again.loaded, 0, "nothing loaded: {made_again:?}");
     assert_eq!(
         made_again.made, stored.made,

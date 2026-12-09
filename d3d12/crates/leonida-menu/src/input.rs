@@ -49,6 +49,9 @@ pub const PAD_LB: u16 = 0x0100;
 pub const PAD_RB: u16 = 0x0200;
 pub const PAD_A: u16 = 0x1000;
 pub const PAD_B: u16 = 0x2000;
+/// Leonida: X and Y, read by the F1 menu alone ([`settings_pad`]): the recommended value, the default value.
+pub const PAD_X: u16 = 0x4000;
+pub const PAD_Y: u16 = 0x8000;
 
 /// The pad buttons the menu reads while open (and keeps from the title).
 pub const PAD_MENU: u16 = PAD_UP | PAD_DOWN | PAD_LEFT | PAD_RIGHT | PAD_A | PAD_B;
@@ -232,7 +235,7 @@ pub fn withheld(mask: u16, vk: u8) -> bool {
 /// and changes (the arrows), A confirms (Enter), B closes (Esc), LB and RB
 /// turn the page (Shift+Tab, Tab).
 pub mod settings_pad {
-    use super::{PAD_A, PAD_B, PAD_DOWN, PAD_LB, PAD_LEFT, PAD_RB, PAD_RIGHT, PAD_UP};
+    use super::{PAD_A, PAD_B, PAD_DOWN, PAD_LB, PAD_LEFT, PAD_RB, PAD_RIGHT, PAD_UP, PAD_X, PAD_Y};
 
     pub const VK_TAB: u16 = 0x09;
     pub const VK_RETURN: u16 = 0x0D;
@@ -244,6 +247,10 @@ pub mod settings_pad {
     pub const VK_F1: u16 = 0x70;
     /// The previous page: no key of its own on the keyboard (Shift+Tab), so a code of the menu's.
     pub const PREVIOUS_PAGE: u16 = 0x1_09;
+    /// Leonida: the row picked set to the value recommended for this card: R on the keyboard, X on the pad.
+    pub const RECOMMENDED: u16 = 0x52;
+    /// Leonida: the row picked set back to its default: D on the keyboard, Y on the pad.
+    pub const DEFAULT_VALUE: u16 = 0x44;
 
     /// The keys held for pad `buttons`: RB with Right is F1 alone.
     pub fn held(buttons: u16) -> Vec<u16> {
@@ -258,6 +265,8 @@ pub mod settings_pad {
             (PAD_A, VK_RETURN),
             (PAD_B, VK_ESCAPE),
             (PAD_LB, PREVIOUS_PAGE),
+            (PAD_X, RECOMMENDED),
+            (PAD_Y, DEFAULT_VALUE),
         ]
         .into_iter()
         .filter(|(bit, _)| buttons & bit != 0)
@@ -366,6 +375,7 @@ mod tests {
         assert_eq!(held(PAD_UP | PAD_A), [VK_UP, VK_RETURN]);
         assert_eq!(held(PAD_B), [VK_ESCAPE]);
         assert_eq!(held(PAD_LB), [PREVIOUS_PAGE]);
+        assert_eq!(held(PAD_X | PAD_Y), [RECOMMENDED, DEFAULT_VALUE], "X and Y: as R and D");
         assert!(held(PAD_RB).is_empty(), "RB turns the page when let go");
         assert!(held(0).is_empty());
     }

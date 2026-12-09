@@ -114,7 +114,9 @@ On a Radeon RX 9070 XT with driver 32.0.32029.2010, some compute pipelines fault
 `LEONIDA_SEPARATE_SIZE_HANDLES=1` gives buffer size queries their own heap handles.
 The shader cache distinguishes this setting and rebuilds translations on the next run.
 A prior warm run can leave failed keys in `pipelines/warm-bad.txt` under the cache directory.
-With Leonida closed, move that file aside to retry those pipelines with the new setting.
+With `LEONIDA_WARM_BAD_FP` on, a line with `fp=` is tried again by itself under the new setting, and a
+line of a precompile that was stopped (`exit code: 0xc000013a`) keeps nothing out. To retry the
+pipelines of the other lines with the new setting, move that file aside with Leonida closed.
 
 ## Game runs with the same input every time
 
@@ -751,10 +753,17 @@ commits taken from elsewhere name the commit and its author.
 - **[crossducking/RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN)** (GPL-3.0): tables made afresh
   known by what they hold (its wave 15 notes; written anew here, `LEONIDA_CONTENT_TABLES`, off).
 - **[RicerBoy/DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot)** (larp-DILIH, GPL-3.0): the NVIDIA
-  driver shader cache's views taken out of the working set (`LEONIDA_DRIVER_CACHE_TRIM`).
+  driver shader cache's views taken out of the working set (`LEONIDA_DRIVER_CACHE_TRIM`); for the title's ray-traced
+  shadow quality (`LEONIDA_RT_QUALITY`, `leonida-loader/src/title_settings.rs`), the sun's Medium floor
+  (`crates/larp-hle/src/settings.rs`) and the preset table (`launcher/Launcher.cs`), written anew here (the lamps
+  also held at Medium).
 - **[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)** (GPL-3.0-or-later), by gamingwithhomie and cnf:
-  the title memory kept by the title's own announcements (`LEONIDA_EVENT_MEMORY`), including the heap's copy queue,
-  with the owner's written agreement to credit them here and in no file header.
+  the title memory kept by the title's own announcements (`LEONIDA_EVENT_MEMORY`), including the heap's copy queue;
+  for `LEONIDA_RT_QUALITY` (`leonida-loader/src/title_settings.rs`, written anew here), the settings block's apply
+  function, its entry bytes and the ray-tracing fields' offsets (its `crates/larp-game/src/hooks.rs` and
+  `settings.rs`); the idea of rounding a reciprocal a rounding reads to the nearest float (commit 9b3d8db by
+  Dr.Jumbled; `leonida-shader/src/emit/rcp_rounding.rs`, written anew here); with the owner's written agreement to
+  credit them here and in no file header.
 - **[XCL](https://github.com/xcl-dev/xcl)** (GPL-2.0-only) by ivall and the XCL team: its decoder of the console
   CPU's instructions (`insn.rs`, unchanged as `leonida-loader/src/console_insn_decode.rs`) and its emulation of
   those a PC's CPU lacks (`eh.rs` `emulate_console_only`, in `console_insn.rs`) are ported here; it was also read
