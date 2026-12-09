@@ -1421,53 +1421,10 @@ if (-not $NoPrecompile) {
             Write-Host '  The first full warm-up can take an hour or more. On NVIDIA, set Shader Cache Size to Unlimited.'
             Write-Host '  Parallel compilers can use several GB of system RAM. Use -PrecompileUsed for a smaller warm-up.'
         }
-        # Begin of the fresh driver cache block.
-        # Leonida: when the last precompile found the driver's cache for this game full (driver-cache-full.txt), the
-        # driver files this game's precompiles wrote (driver-cache-files.txt) are removed and every pipeline is made
-        # again. Each new translation's pipelines go on top of the old ones in that cache (the driver keys it by the
-        # program, leonida.exe, so main and beta share it); once full, the driver kept nothing new while
-        # warm-done.txt said all was made, and every start compiled in the game (RTX 4070, 2026-12-05: the files held
-        # 13 GB and were full; after a fresh start the whole game's pipelines took 2.5 GB). A precompile that started
-        # afresh does not mark the cache full again (see below): emptying a cache that one translation fills would
-        # only make every start precompile for an hour. LEONIDA_DRIVER_CACHE_FRESH=0: as before.
-        $doneFile = if ($pipelineDir) { Join-Path $pipelineDir 'warm-done.txt' } else { $null }
-        $fullMark = if ($pipelineDir) { Join-Path $pipelineDir 'driver-cache-full.txt' } else { $null }
-        $freshWhy = $null
-        if ($env:LEONIDA_DRIVER_CACHE_FRESH -ne '0' -and $dxNoted -and (Test-Path $dxNoted) -and $fullMark -and
-            (Test-Path $fullMark)) {
-            $freshWhy = 'it was full at the last precompile'
-        }
-        if ($freshWhy) {
-            $removed = 0
-            foreach ($name in @(Get-Content $dxNoted | Where-Object { $_ } | ForEach-Object { ($_ -split ' ', 2)[0] })) {
-                if ($name -notmatch '^[0-9A-Fa-f]+\.nvph$') { continue }   # only the driver's files, by the name noted
-                $file = Join-Path $dxCache $name
-                if (Test-Path -LiteralPath $file) {
-                    Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
-                    if (-not (Test-Path -LiteralPath $file)) { $removed++ }
-                }
-            }
-            if (Test-Path $doneFile) { Move-Item -LiteralPath $doneFile -Destination "$doneFile.old" -Force }
-            Remove-Item -LiteralPath $dxNoted -Force -ErrorAction SilentlyContinue
-            if ($fullMark) { Remove-Item -LiteralPath $fullMark -Force -ErrorAction SilentlyContinue }
-            Write-Host "  NVIDIA's shader cache for this game starts afresh ($freshWhy): $removed old files removed, every pipeline is made again (minutes, once)."
-            $warmArgs += '--again'
-            $dxBefore = @{}
-        }
-        # End of the fresh driver cache block.
-        $gone = @()
-        if ($dxNoted -and (Test-Path $dxNoted)) {
-            # Lines are "<file>" (older launchers) or "<file> <bytes>".
-            $gone = @(Get-Content $dxNoted | Where-Object { $_ } | Where-Object {
-                    $name, $bytes = $_ -split ' ', 2
-                    $file = Get-Item -LiteralPath (Join-Path $dxCache $name) -ErrorAction SilentlyContinue
-                    -not $file -or ($bytes -and $file.Length -lt [int64]$bytes)
-                } | ForEach-Object { ($_ -split ' ', 2)[0] })
-            if ($gone.Count) {
-                Write-Host "  NVIDIA's shader cache for this game was emptied ($($gone -join ', ')): its pipelines are made again (minutes)."
-                $warmArgs += '--again'
-            }
-        }
+        # Leonida: every pipeline the precompile makes keeps its own blob (warm.rs, make_here), so what the
+        # driver's own cache for this game drops (its size cap, a cleanup, a new driver) no longer makes the next
+        # start remake every pipeline with --again: a pipeline with its blob is made again from it at its first draw.
+        # The driver cache files are still noted after the precompile (driver-cache-files.txt), for the record.
         try {
             & $leonida @warmArgs | Where-Object { $_ -match 'pipelines known|^\d+ of |made in|pipeline library|pipeline blobs|PIPELINE_RECIPES|^@progress ' } |
                 ForEach-Object { Write-Host "  $_" }
@@ -1480,36 +1437,17 @@ if (-not $NoPrecompile) {
             # Leonida: the files this precompile wrote, at their sizes now, and those noted before that it left
             # alone. A precompile with nothing to make writes few of them: with the note replaced by those, a
             # set of the cache's files moved aside since was no longer looked for, and the next start compiled
-            # every pipeline in the game (run d278, 2026-12-01). After pipelines made again, the old note goes.
+            # every pipeline in the game (run d278, 2026-12-01).
             $noted = [ordered]@{}
-            if (-not $gone.Count -and (Test-Path $dxNoted)) {
+            if (Test-Path $dxNoted) {
                 Get-Content $dxNoted | Where-Object { $_ } | ForEach-Object { $name, $bytes = $_ -split ' ', 2; $noted[$name] = $bytes }
             }
             Get-ChildItem $dxCache -Filter '*.nvph' -ErrorAction SilentlyContinue | Where-Object { $dxBefore[$_.Name] -ne $_.LastWriteTimeUtc } |
                 ForEach-Object { $noted[$_.Name] = $_.Length }
             if ($noted.Count) { $noted.GetEnumerator() | ForEach-Object { "$($_.Key) $($_.Value)".TrimEnd() } | Set-Content -Path $dxNoted -Encoding ascii }
         }
-        # Leonida: 4 GB is full only under the driver's default Shader Cache Size. Set to Unlimited, a file grows past
-        # it and keeps what is compiled: an RTX 3090 on Unlimited was told "full" at 4 GB and its next start would
-        # have emptied this game's cache and made all 83,554 pipelines again (2026-12-06). The driver is asked first
-        # (`leonida nv-profile --cache`, 0: Unlimited); without an answer the size alone tells, as before.
-        $nvUnlimited = $false
-        if ($env:LEONIDA_NV_PROFILE -ne '0' -and $leonida -and (Test-Path $leonida)) {
-            & $leonida nv-profile --cache 2>$null | Out-Null
-            $nvUnlimited = $LASTEXITCODE -eq 0
-        }
-        $dxFull = @(Get-ChildItem $dxCache -Filter '*.nvph' -ErrorAction SilentlyContinue | Where-Object {
-                -not $nvUnlimited -and $_.Length -ge 4GB -and $dxBefore[$_.Name] -ne $_.LastWriteTimeUtc })
-        if ($dxFull.Count) {
-            Write-Warning ("NVIDIA's shader cache for this game is full ($($dxFull[0].FullName), 4 GB): what was compiled just now " +
-                "is not kept, and the game will compile it again while it runs. Set 'Shader Cache Size' to Unlimited in the " +
-                "NVIDIA Control Panel (Manage 3D settings). " +
-                $(if ($freshWhy) { "This cache had just been started afresh: delete that file while the game is closed if it stays full." }
-                  else { "The next start empties this game's part of that cache and makes its pipelines again." }))
-            # Read by the fresh driver cache block at the next start; not after a precompile that started afresh, whose
-            # cache held this translation's pipelines alone (emptying it again would not help).
-            if ($fullMark -and -not $freshWhy) { Set-Content -Path $fullMark -Value $dxFull[0].Name -Encoding ascii }
-        }
+        # (No warning when the driver's cache for this game reaches its 4 GB cap: every pipeline has its own blob,
+        # which the cap does not touch.)
     } finally {
         $ErrorActionPreference = $stopWas
         if ($null -eq $logWas) { Remove-Item Env:LEONIDA_LOG -ErrorAction SilentlyContinue } else { $env:LEONIDA_LOG = $logWas }
