@@ -12,6 +12,8 @@
 //! - [`zone!`]: a timed zone until the value is dropped, with a static name.
 //! - [`zone_fine!`]: the same in paths that run thousands of times a frame,
 //!   recorded only with `LEONIDA_TRACY_FINE=1` (read once).
+//! - [`location!`] and [`Zone::at`]: a zone whose name is picked at run time
+//!   from a fixed set (one `location!` per name, in a `match`).
 //! - [`frame_mark`], [`frame_mark_named!`]: the end of a frame (the present)
 //!   and of other periodic work.
 //! - [`thread_name`]: names this thread in the profiler.
@@ -52,6 +54,13 @@ pub fn __fine() -> bool {
     *FINE.get_or_init(|| std::env::var_os("LEONIDA_TRACY_FINE").is_some_and(|v| v == "1"))
 }
 
+/// A zone's name, file and line ([`location!`]).
+#[cfg(feature = "tracy")]
+pub type Location = tracy_client::SpanLocation;
+/// A zone's name, file and line ([`location!`]).
+#[cfg(not(feature = "tracy"))]
+pub struct Location;
+
 /// A zone, timed until it is dropped (nothing without the feature).
 #[must_use = "a zone ends when it is dropped"]
 pub struct Zone {
@@ -69,10 +78,51 @@ impl Zone {
             span: None,
         }
     }
+
+    /// [`Zone::none`], under the name the ported files give it.
+    #[inline(always)]
+    pub fn off() -> Zone {
+        Zone::none()
+    }
+
+    /// A zone at `location` if a profiler is connected, recording nothing otherwise.
+    #[inline(always)]
+    pub fn at(location: &'static Location) -> Zone {
+        #[cfg(feature = "tracy")]
+        {
+            if connected() {
+                return Zone {
+                    span: tracy_client::Client::running().map(|c| c.span(location, 0)),
+                };
+            }
+        }
+        let _ = location;
+        Zone::none()
+    }
 }
 
 // The macros are defined per feature here: a `cfg` inside a macro's body
 // would be read in the crate that calls it.
+
+/// `location!("name")`: a `&'static Location` to give [`Zone::at`], for a
+/// zone whose name is picked at run time from a fixed set.
+#[cfg(feature = "tracy")]
+#[macro_export]
+macro_rules! location {
+    ($name:literal) => {
+        $crate::__client::span_location!($name)
+    };
+}
+
+/// `location!("name")`: a `&'static Location` to give [`Zone::at`]; the name
+/// is checked and not kept.
+#[cfg(not(feature = "tracy"))]
+#[macro_export]
+macro_rules! location {
+    ($name:literal) => {
+        &$crate::Location
+    };
+}
 
 /// `zone!("name")`: a zone until the value is dropped, while a profiler is
 /// connected.
@@ -241,6 +291,8 @@ mod tests {
         crate::frame_mark_named!("test frames");
         let _zone = crate::zone!("a zone");
         let _fine = crate::zone_fine!("a fine zone");
+        let _picked = super::Zone::at(crate::location!("a name picked at run time"));
+        let _off = super::Zone::off();
         assert_eq!(super::ON, cfg!(feature = "tracy"));
         if !super::ON {
             assert!(!super::connected());

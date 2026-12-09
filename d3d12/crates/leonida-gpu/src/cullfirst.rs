@@ -1,6 +1,6 @@
 //! The title's culling on the card never runs without its pipelines
-//! (`LEONIDA_CULL_FIRST`, on; `=0` or `=off` disables it). Ported from DILIH's
-//! `DILIH_CULL_FIRST` (`cullwatch`).
+//! (`LEONIDA_CULL_FIRST`, on; `=0` or `=off` disables it). An earlier
+//! port's cull-first switch (`cullwatch`), under this crate's name.
 //!
 //! Each frame the title builds a depth pyramid (`CS_InitDepthPyramid3x3`,
 //! `CS_DepthPyramid2`/`4`, `PS_DownsampleMinDepth`), resets its counts
@@ -18,7 +18,7 @@
 use std::sync::OnceLock;
 
 /// The program name a shader container carries (`group:Name_hash`, ending
-/// in `_Wrapped` in the container), as DILIH reads it.
+/// in `_Wrapped` in the container), as an earlier port reads it.
 pub(crate) fn program_name(container: &[u8]) -> Option<&str> {
     const END: &[u8] = b"_Wrapped";
     let at = container.windows(END.len()).position(|w| w == END)?;
@@ -39,7 +39,7 @@ fn bare(name: &str) -> &str {
 }
 
 /// Whether the program named `name` builds the depth pyramid, resets the
-/// culling's counts or culls (DILIH's `Role::chain`).
+/// culling's counts or culls (an earlier port's `Role::chain`).
 pub(crate) fn in_chain(name: &str) -> bool {
     let n = bare(name);
     let has = |s: &str| n.contains(s);
@@ -57,7 +57,7 @@ pub(crate) fn in_chain(name: &str) -> bool {
 }
 
 /// Whether a `stage` shader with `container` is part of the culling chain
-/// (compute and pixel programs only, as DILIH).
+/// (compute and pixel programs only, as an earlier port).
 pub(crate) fn of_container(stage: &str, container: &[u8]) -> bool {
     matches!(stage, "compute" | "pixel") && program_name(container).is_some_and(in_chain)
 }
