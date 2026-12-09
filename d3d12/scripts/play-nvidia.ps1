@@ -237,6 +237,14 @@ $dlssOn = $wantDlss -and $dlssCan
 $settings = @{
     # The play set. Textures are waited for: one loaded once at the start could stay empty for the run otherwise.
     LEONIDA_TEXTURE_NO_WAIT = '0'; LEONIDA_RELAY = '2'; LEONIDA_CARD_STEPS = '2'
+    # Leonida: a pass over textures stops after 24 ms (250 unset) and all of a frame's passes together after 8 ms
+    # (draw.rs, texture_frame_ms, #3291; unset: no ceiling); what does not fit waits for the next frame, its slot
+    # showing what it showed until then. The values Darner's launcher sets (DARNER_TEXTURE_STAGE_MS=24,
+    # DARNER_TEXSPK_PASS_MS=8). RTX 4070 Laptop, Core Ultra 7 155H, Series S (2026-12-05, main f4b0404e9), a fixed
+    # tour of six teleports with running between them, per-frame times (LEONIDA_FRAME_TIMES), runs base, on, on,
+    # base: frames over 100 ms 28 and 30 against 10 and 11, the 99th percentile 113 and 113 ms against 84 and 87,
+    # the median 44.9 and 45.7 ms against 43.6 and 44.7. A texture may show a frame or two later in a burst.
+    LEONIDA_TEXTURE_STAGE_MS = '24'; LEONIDA_TEXTURE_FRAME_MS = '8'
     LEONIDA_WIDE_BACK = '1'; LEONIDA_CARD_REHASH_RUNS = '1'
     LEONIDA_JOIN_COPIES = '1'; LEONIDA_INDIRECT_WINDOW = '1'; LEONIDA_RELAY_COPY = '1'
     # Copy-backs caught half-written are fetched again (torn.rs).
