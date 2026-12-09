@@ -13,6 +13,10 @@ its commit), plus the build below.
 
 ## This build
 
+- Updated on 2026-12-09 (batch 5): #3663 adds `LEONIDA_WC_NO_BACK_ANY=1`: the write-combined path that
+  `LEONIDA_WC_NO_BACK` takes when the title's buffer has a card-side copy is taken where it has none, which is the
+  case for 2-4 GB cards started with `LEONIDA_CARD_BUFFERS_MB=0`. Off by default; a player who does not set it sees
+  no change.
 - Updated on 2026-12-09 (batch 4): two corrections. #2999 prints a note when DLSS is asked for and no card is named
   (Windows' default card may be the integrated chip, where DLSS cannot start). #3611 keeps the frame the Vulkan
   runtime composed readable when the present comes back out of date, instead of dropping the sample. Checks: the
@@ -89,6 +93,7 @@ its commit), plus the build below.
 
 | Pull request | Head | What it does | On by default here? | How to turn it off |
 |---|---|---|---|---|
+| #3663 | `14283168f` | `LEONIDA_WC_NO_BACK_ANY=1`: the write-combined path `LEONIDA_WC_NO_BACK` takes with a card-side buffer is taken where there is none (2-4 GB cards with `LEONIDA_CARD_BUFFERS_MB=0`) | **no**: a switch for 2-4 GB cards | it is off: `LEONIDA_WC_NO_BACK_ANY=1` turns it on |
 | #2999 | `a3e8e99a5` | `play-nvidia.ps1` says, when DLSS is asked for and no card is named, that Windows' default card may not be the NVIDIA one (a note, not a query) | always: two lines printed at start | no switch |
 | #3611 | `d3be81818` | the Vulkan runtime keeps the frame it composed readable when the present comes back out of date, instead of dropping the sample | yes (it is the fix) | no switch |
 | #2985 | `eed587858` | a GPU test record: NVIDIA GeForce RTX 5050 on Windows 11 | record only | no switch |
