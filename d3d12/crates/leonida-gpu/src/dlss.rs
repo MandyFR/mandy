@@ -503,3 +503,23 @@ mod tests {
         println!("DLSS available: {}", init(&device).is_some());
     }
 }
+
+/// The Ray Reconstruction answers the ported module asks of `dlss` (`#[cfg(feature = "rr")]`). None of it is wired
+/// yet: the module compiles and stays inert until the DLSS-D feature is brought over.
+#[cfg(feature = "rr")]
+pub(crate) fn rr_available() -> bool {
+    false
+}
+
+#[cfg(feature = "rr")]
+pub(crate) fn evaluated_count() -> u64 {
+    0
+}
+
+#[cfg(feature = "rr")]
+pub(crate) fn input_resource(
+    _list: &crate::host::HostList,
+    _this: crate::object::This,
+) -> Option<&'static windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    None
+}
