@@ -85,6 +85,55 @@ fn blas_refit_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_HW_RT_REFIT").is_none_or(|v| v != "0"))
 }
 
+/// A switch that is on unless set to `0`, saying once with `warn` what turning
+/// it off leaves out.
+fn on_unless_zero(name: &str, off_says: &str) -> bool {
+    let on = std::env::var_os(name).is_none_or(|v| v != "0");
+    if !on {
+        tracing::warn!("hardware RT: {off_says} ({name}=0)");
+    }
+    on
+}
+
+/// `LEONIDA_HW_RT_REHYDRATE=0` (a test; unset: built, as before): the title's
+/// rehydrated BLASes (console-built, static) are not built, so the top levels
+/// mask their instances and static geometry is missing from ray-traced
+/// reflections and shadows. For the hang a few minutes in on RTX 40 cards that
+/// Darner saw right after rehydrates and TLAS builds. After Darner's rehydrate
+/// test (TrustNo1/Darner, GPL-3.0), on there too.
+fn rehydrate_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        on_unless_zero(
+            "LEONIDA_HW_RT_REHYDRATE",
+            "the title's rehydrated BLASes are left out; static geometry is missing from RT",
+        )
+    })
+}
+
+/// `LEONIDA_HW_RT_BLAS=0` (a test; unset: built, as before): no BLAS is built
+/// or refitted on the card. Inputs are still read and size answers still
+/// written, so every top level is built with all its instances masked. Tells
+/// the bottom-level builds apart from the top-level ones in a device loss.
+/// After Darner's BLAS test (TrustNo1/Darner, GPL-3.0), on there too.
+fn blas_builds_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        on_unless_zero("LEONIDA_HW_RT_BLAS", "no BLAS is built on the card; every instance is masked, RT shows nothing")
+    })
+}
+
+/// `LEONIDA_HW_RT_TLAS_INSTANCES=0` (a test; unset: as before): every top
+/// level is built empty, with no instance remap before it; bottom levels are
+/// built as usual. After Darner's TLAS instances test (TrustNo1/Darner,
+/// GPL-3.0), on there too.
+fn tlas_instances_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        on_unless_zero("LEONIDA_HW_RT_TLAS_INSTANCES", "every TLAS is built with no instances; RT shows nothing")
+    })
+}
+
 /// Queries the host D3D12 device's DXR raytracing tier.
 pub(crate) fn raytracing_tier(device: &ID3D12Device) -> D3D12_RAYTRACING_TIER {
     let mut opts5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
@@ -3277,6 +3326,16 @@ impl HwRtManager {
         if wave.is_empty() {
             return;
         }
+        if !blas_builds_on() {
+            // Not built (`LEONIDA_HW_RT_BLAS=0`): only the size answers the title waits for.
+            for r in wave.drain(..) {
+                let sizes: Vec<(u64, u32)> = r.postbuild.iter().copied().filter(|&(_, t)| t == 0 || t == 3).collect();
+                if !sizes.is_empty() {
+                    self.emit_postbuild(list, list4, r.dest_as.gpu_va, r.dest_as.size, &sizes);
+                }
+            }
+            return;
+        }
         // The wave's own scratch: no other list, nor another execution of
         // this one in flight, builds in it.
         let Some((_, scratch_base)) = self.lease(list, wave_scratch) else {
@@ -4265,7 +4324,7 @@ impl HwRtManager {
             let n = b.num_descs;
             let mut host_inst_va = 0u64;
             let mut dst_inst_used: Option<ID3D12Resource> = None;
-            if n > 0 && b.instance_descs_va != 0 {
+            if n > 0 && b.instance_descs_va != 0 && tlas_instances_on() {
                 let ibytes = u64::from(n) * 64;
                 let Some(src_shadow) = crate::shadow::find(b.instance_descs_va, ibytes) else {
                     tracing::warn!(
@@ -5048,6 +5107,11 @@ pub fn rehydrate_batched2(
         return E_INVALIDARG;
     }
     if num_descs == 0 {
+        return S_OK;
+    }
+    if !rehydrate_on() {
+        // Never built: the top levels mask their instances (no BLAS in the map).
+        STATS[3].fetch_add(u64::from(num_descs), Ordering::Relaxed);
         return S_OK;
     }
     let mut builds = Vec::with_capacity(num_descs as usize);
