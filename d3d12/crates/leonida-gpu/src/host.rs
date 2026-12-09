@@ -1863,9 +1863,10 @@ fn count_made(kind: usize, started: std::time::Instant) {
     by[1].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
 
-/// The process's private bytes (diagnostics: around the making of lists).
-#[cfg(feature = "diagnostics")]
-fn private_bytes() -> u64 {
+/// The process's private bytes: what the making of lists costs in the diagnostics, and what the tracking
+/// panel (`overlay::perf`) shows as RAM.
+#[cfg(any(feature = "diagnostics", feature = "hud"))]
+pub(crate) fn private_resident() -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS {
@@ -1938,6 +1939,32 @@ pub(crate) fn host() -> Option<&'static Host> {
         }
     })
     .as_ref()
+}
+
+/// The window's DPI and its client area's height in physical pixels, for the panels drawn at the system's text
+/// size (`overlay::perf`): `None` when the window or its monitor is not read.
+#[cfg(feature = "hud")]
+pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
+    menu::shown_dpi()
+}
+
+/// The build's branch and commit (`build.rs`), or the package's version: the tracking panel's build line.
+#[cfg(feature = "hud")]
+pub(crate) fn build() -> String {
+    facts::build()
+}
+
+/// The upscaler that made the last picture and frame generation, as one line (`DLSS 4 · FG 2x`, `FG off: RT`);
+/// empty when the title upscales on its own and nothing was asked for.
+#[cfg(feature = "hud")]
+pub(crate) fn upscaler_line() -> String {
+    let upscaler = hud::upscaler();
+    let generation = hud::frame_generation();
+    leonida_menu::hud::badges(upscaler.as_ref(), &generation, leonida_menu::i18n::current())
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect::<Vec<_>>()
+        .join(" \u{b7} ")
 }
 
 /// PCI vendor ID of NVIDIA's cards.
@@ -8129,13 +8156,13 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
-        let before = private_bytes();
+        let before = private_resident();
         let list = self.make_list();
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         // (May shrink while a list is made, on another thread's account:
         // added as it is, the sum is what counts.)
         #[cfg(feature = "diagnostics")]
-        LISTS[2].fetch_add(private_bytes().wrapping_sub(before), Ordering::Relaxed);
+        LISTS[2].fetch_add(private_resident().wrapping_sub(before), Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         {
             use crate::copystat::{C, add};
@@ -17569,6 +17596,10 @@ impl Host {
             // they take the same room whatever the buffer's size (`menu::shown_size`, `leonida_menu::shown`).
             leonida_menu::shown::set(menu::shown_size());
             let target = layer.as_ref().unwrap_or(&back);
+            // Leonida: the tracking panel and the pipelines' banner (feature `hud`, `LEONIDA_HUD=1`, F7), before the
+            // F1 menu and F3's pictures, which stand over it.
+            #[cfg(feature = "hud")]
+            crate::overlay::frame(self, copy, target, shown, format);
             p.panel.draw(self, copy, target, shown, format);
             p.hud.draw(self, copy, target, shown, format);
             p.menu.draw(self, copy, target, shown, format);
@@ -17687,6 +17718,13 @@ impl Host {
                 let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
             }
             crate::smooth::presented();
+            // Leonida: the presents the swap chain was given, for the tracking panel's rate in brackets (a present
+            // that frame generation turned into more than one counts each frame shown).
+            #[cfg(feature = "hud")]
+            {
+                crate::overlay::perf::presented_more(u64::from(crate::fg::shown_per_frame().saturating_sub(1)));
+                crate::overlay::perf::presented();
+            }
             crate::fg::present_end(frame);
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());

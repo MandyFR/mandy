@@ -784,19 +784,31 @@ fn read_screen_size() -> Option<(u32, u32)> {
 /// that is not DPI aware); none when the window or its monitor is not read, or the window is minimised. Read at most
 /// every second: asked at every present.
 pub(super) fn shown_size() -> Option<(u32, u32)> {
-    static LAST: Mutex<Option<(Instant, Option<(u32, u32)>)>> = Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, size)) = *last
-        && at.elapsed() < Duration::from_secs(1)
-    {
-        return size;
-    }
-    let size = read_shown_size();
-    *last = Some((Instant::now(), size));
-    size
+    shown().map(|(size, _)| size)
 }
 
-fn read_shown_size() -> Option<(u32, u32)> {
+/// The window's DPI (96 at 100 %, what the monitor's physical size against its own says) and its client area's
+/// height in physical pixels: what the panel drawn at the system's text size is scaled by (`overlay::perf`).
+#[cfg(feature = "hud")]
+pub(super) fn shown_dpi() -> Option<(u32, u32)> {
+    shown().map(|(size, dpi)| (dpi, size.1))
+}
+
+/// [`shown_size`] and the window's DPI, read once a second.
+fn shown() -> Option<((u32, u32), u32)> {
+    static LAST: Mutex<Option<(Instant, Option<((u32, u32), u32)>)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, read)) = *last
+        && at.elapsed() < Duration::from_secs(1)
+    {
+        return read;
+    }
+    let read = read_shown();
+    *last = Some((Instant::now(), read));
+    read
+}
+
+fn read_shown() -> Option<((u32, u32), u32)> {
     use windows_sys::Win32::Graphics::Gdi::{
         DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
         MONITORINFOEXW, MonitorFromWindow,
@@ -818,11 +830,20 @@ fn read_shown_size() -> Option<(u32, u32)> {
         return None;
     }
     let r = info.monitorInfo.rcMonitor;
-    shown_physical(
+    let monitor = (r.right - r.left, r.bottom - r.top);
+    let size = shown_physical(
         (client.right - client.left, client.bottom - client.top),
-        (r.right - r.left, r.bottom - r.top),
+        monitor,
         (dm.dmPelsWidth, dm.dmPelsHeight),
-    )
+    )?;
+    // The DPI the window is drawn at: the display mode's pixels against the size the window is told it has.
+    let dpi = if monitor.1 > 0 {
+        (i64::from(dm.dmPelsHeight) * 96 + i64::from(monitor.1) / 2) / i64::from(monitor.1)
+    } else {
+        96
+    };
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a DPI between 96 and a few hundred")]
+    Some((size, dpi.clamp(96, 768) as u32))
 }
 
 /// The client area `client` in physical pixels, the monitor being `monitor` in the window's coordinates and `mode` in

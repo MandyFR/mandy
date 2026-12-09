@@ -63,7 +63,9 @@ pub fn display_mode_status() -> String {
 /// The layer's panel over the picture: the settings menu draws into it.
 ///
 /// The types are the real ones ([`overlay`] in an earlier port's tree), so the
-/// menu's code is unchanged; only the drawing is missing.
+/// menu's code is unchanged; only the drawing is missing. Not here in a build
+/// with the `hud` feature: `crate::overlay` draws.
+#[cfg(not(feature = "hud"))]
 pub mod overlay {
     /// The colour of a span of text.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
