@@ -578,7 +578,7 @@ pub fn run(
     let mut todo: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            into_blobs(made_now.contains(key), bad.contains(key), early.contains(key))
+            into_blobs(made_now.contains(key), bad.contains(key))
         })
         .collect();
     todo.sort_by_key(|&n| &keys[n]);
@@ -605,14 +605,9 @@ fn learned_counts(keys: usize, learned_from: usize, todo: &[usize]) -> (usize, u
 /// Since 2026-12-09 every pipeline the precompile made goes through the blob step, drawn or not, as the other ports
 /// keep one blob per pipeline made: the precompile's work no longer lives in the driver's own cache alone (whose
 /// default size of 4 GB a few translations fill). The crash above came with the old pipeline library, one file the
-/// game loaded whole; blobs are separate files read one at a time. `LEONIDA_BLOBS_DRAWN_ONLY=1` keeps the earlier
-/// rule (only those an earlier run drew with).
-fn into_blobs(made: bool, bad: bool, early: bool) -> bool {
-    made && !bad && (early || !drawn_only())
-}
-
-fn drawn_only() -> bool {
-    std::env::var_os("LEONIDA_BLOBS_DRAWN_ONLY").is_some_and(|v| v == "1")
+/// game loaded whole; blobs are separate files read one at a time.
+fn into_blobs(made: bool, bad: bool) -> bool {
+    made && !bad
 }
 
 /// Leonida: what `warm-done.txt` notes pipelines made by: the translation's fingerprint, with the
@@ -1161,19 +1156,14 @@ cccc k3
         assert!(reused.is_empty());
     }
 
-    /// By default every pipeline made goes into the blobs, drawn with or not (`LEONIDA_BLOBS_DRAWN_ONLY` unset in
-    /// the tests' environment).
+    /// Every pipeline made goes into the blobs, drawn with or not.
     #[test]
     fn every_pipeline_made_goes_into_the_blobs() {
-        assert!(!super::drawn_only(), "the tests run without LEONIDA_BLOBS_DRAWN_ONLY");
-        // Made here, drawn with in an earlier run: kept.
-        assert!(into_blobs(true, false, true));
-        // Made here, never drawn with: kept too.
-        assert!(into_blobs(true, false, false));
+        assert!(into_blobs(true, false));
         // One that failed before is left out.
-        assert!(!into_blobs(true, true, true));
+        assert!(!into_blobs(true, true));
         // Not made: nothing to keep.
-        assert!(!into_blobs(false, false, true));
+        assert!(!into_blobs(false, false));
     }
 
     #[test]
