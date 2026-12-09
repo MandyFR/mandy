@@ -14,14 +14,14 @@ its commit), plus the build below.
 ## This build
 
 - Updated on 2026-12-09 (batch 7): five runtime changes. #3379 leaves out the traced shadow passes when the BVH
-  builder is not there; #3402 makes other threads wait for the device-loss report (3 s, as Darner) before the run
+  builder is not there; #3402 makes other threads wait for the device-loss report (3 s, as an earlier port) before the run
   ends; #2851 adds `LEONIDA_TITLE_MEMORY_SCALE` (1 to 2.5, unset 1); #3198 adds `LEONIDA_MIN_WORKING_SET_MB` (opt-in);
   #3072 reads and detiles only the written levels of a write-watched texture (`LEONIDA_PARTIAL_DETILE`, off). Check:
   the workspace's `cargo check --locked`.
 - Updated on 2026-12-09 (batch 6): three documentation pull requests fold measurements into `findings.md` (#3536: the
   process's memory, the thin lists' time, the masked twins' wait budget; #3528: an eight-core PC with an 8 GB card and
   16 GB of RAM; #3311: an 8 GB RTX 4060 through a night of gate runs), #3510 caps texture passes in `play-nvidia.ps1`'s
-  play set (24 ms a pass, 8 ms a frame, as Darner's launcher sets them; a texture may show a frame or two later in a
+  play set (24 ms a pass, 8 ms a frame, as an earlier port's launcher sets them; a texture may show a frame or two later in a
   burst), and #3457 adds diagnostics only. Checks: the workspace's `cargo check --locked` and the play script's own
   test, `tests/test_play_texture_smoothing.py`.
 - Updated on 2026-12-09 (port, paid lot): the replacement rules by shader hash now run (`6553721062`), and `hle` got
@@ -101,7 +101,7 @@ its commit), plus the build below.
 - Updated on 2026-12-04: `main` at `0036195a7` merged in (#3455: the launcher's What's new page, Direct3D 12 runtime menu, play log, F1/launcher sync, game file checks, mod manager fixes for the installed app; `release.yml` conflict resolved with main's version).
 - Updated on 2026-12-05: memory batch at OreoFR's request (no rebuild): `LEONIDA_TEXTURE_NO_WAIT=1` (textures drawn without waiting; set in `d3d12/scripts/play-nvidia.ps1`, beta texture block, since the play set says 0) and `LEONIDA_ALLOCATOR_TRIM=1` (`beta-defaults.txt`). RTX 4070, two pairs on/off: same frame rate, longest frame about 70 ms shorter, 130-220 MB less video memory. `=0` turns either off.
 - Updated on 2026-12-05: `main` at `f4b0404e9` merged in (#3483: the gate exports its run numbers; #3500: an ExecuteIndirect census tied to the CPU A/B phases; tools only, nothing changes for players).
-- Updated on 2026-12-05: texture smoothing on by default at OreoFR's request (no rebuild): `LEONIDA_TEXTURE_STAGE_MS=24` and `LEONIDA_TEXTURE_FRAME_MS=8` (#3291) in `beta-defaults.txt`, as Darner's launcher sets them. RTX 4070, automatic teleport tour, per-frame times: frames over 100 ms 28 -> 10, 99th percentile 113 -> 84 ms, same frame rate (one pair so far). The GXDK batch (#3472-#3478) stays in.
+- Updated on 2026-12-05: texture smoothing on by default at OreoFR's request (no rebuild): `LEONIDA_TEXTURE_STAGE_MS=24` and `LEONIDA_TEXTURE_FRAME_MS=8` (#3291) in `beta-defaults.txt`, as an earlier port's launcher sets them. RTX 4070, automatic teleport tour, per-frame times: frames over 100 ms 28 -> 10, 99th percentile 113 -> 84 ms, same frame rate (one pair so far). The GXDK batch (#3472-#3478) stays in.
   the upscale record now (#3378's "motion vectors jittered" keeps bit 2, #3404's FSR 4 moved to bit 3, the field of view
   in the high half), and FSR 4's context takes the title's flags, its jitter flag included, as DLSS does. Whichever of
   the two is merged into `main` second needs the same fit.
@@ -116,7 +116,7 @@ its commit), plus the build below.
 | #3536 | `f9b35a794` | `findings.md`: the recent measurements folded in (the process's memory, the thin lists' time, the masked twins' wait budget), corrected against `main` | not a behaviour | no switch |
 | #3528 | `8f282af9c` | `findings.md`: an eight-core PC with an 8 GB card and 16 GB of RAM, through gate runs and switches | not a behaviour | no switch |
 | #3311 | `1bf14ce71` | `findings.md`: an 8 GB RTX 4060 through a night of gate runs, its switches measured | not a behaviour | no switch |
-| #3510 | `7373f449e` | `play-nvidia.ps1`'s play set caps texture passes: 24 ms a pass and 8 ms a frame, as Darner's launcher sets them | yes (both numbers are in the play set) | `LEONIDA_TEXTURE_FRAME_MS=0` takes the frame ceiling off; `LEONIDA_TEXTURE_STAGE_MS=250` restores a pass's 250 ms |
+| #3510 | `7373f449e` | `play-nvidia.ps1`'s play set caps texture passes: 24 ms a pass and 8 ms a frame, as an earlier port's launcher sets them | yes (both numbers are in the play set) | `LEONIDA_TEXTURE_FRAME_MS=0` takes the frame ceiling off; `LEONIDA_TEXTURE_STAGE_MS=250` restores a pass's 250 ms |
 | #3457 | `2cd4c0d55` | diagnostics: the texture queue's class 1 split (never uploaded, waiting for a re-look), the slots held for card room, first arrivals and the last pass's room, on the diagnostics build's five-second line | diagnostics only (`diag` build); nothing drawn changes | no switch |
 | #3663 | `14283168f` | `LEONIDA_WC_NO_BACK_ANY=1`: the write-combined path `LEONIDA_WC_NO_BACK` takes with a card-side buffer is taken where there is none (2-4 GB cards with `LEONIDA_CARD_BUFFERS_MB=0`) | **no**: a switch for 2-4 GB cards | it is off: `LEONIDA_WC_NO_BACK_ANY=1` turns it on |
 | #2999 | `a3e8e99a5` | `play-nvidia.ps1` says, when DLSS is asked for and no card is named, that Windows' default card may not be the NVIDIA one (a note, not a query) | always: two lines printed at start | no switch |
