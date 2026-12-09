@@ -38,8 +38,10 @@ use leonida_gpu::mips::Destination;
 
 mod destinations;
 #[cfg(feature = "vodka")]
+#[allow(dead_code, unused_imports)] // not wired yet: its callers are the parent's, untouched here
 mod stats;
 #[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet
 mod store;
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};

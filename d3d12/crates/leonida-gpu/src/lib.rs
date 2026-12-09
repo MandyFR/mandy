@@ -63,6 +63,11 @@ mod submitzones;
 #[cfg(feature = "vodka")]
 #[allow(dead_code)] // not wired yet
 mod vmcalls;
+/// The frame waits' survey: where the title's polls sleep and where a frame ends (`leonida-hle`'s `Sleep` finds its
+/// place from the return address). Pairs with the audio and input threads' own waits.
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet: only `title_sleep` is taken so far
+pub mod framewaits;
 #[cfg(feature = "rr")]
 mod rr;
 #[cfg(feature = "rr")]
@@ -353,6 +358,8 @@ mod texback;
 pub use host::on_failure;
 #[cfg(windows)]
 pub use host::chosen_card_memory;
+#[cfg(windows)]
+pub use host::on_frame_thread;
 /// Reserves early write-watched arena space in [2^37, 2^40) and, when
 /// [`title_range::keep`] is not holding [4 GiB, 2^37 - 64 KiB), the low-window
 /// upload pool fallback; call after [`title_range::keep`] and before libraries

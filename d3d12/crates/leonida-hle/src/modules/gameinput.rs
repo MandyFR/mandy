@@ -27,10 +27,13 @@ mod family;
 mod hid;
 mod kbm;
 #[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet
 pub(crate) mod menumouse;
 #[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet
 pub mod mnk;
 #[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet
 mod script;
 mod tape;
 mod taps;

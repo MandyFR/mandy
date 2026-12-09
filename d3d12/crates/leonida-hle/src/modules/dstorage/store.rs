@@ -216,8 +216,9 @@ fn identity() -> [u8; 32] {
         hash.update(&(part.len() as u64).to_le_bytes());
         hash.update(part);
     }
-    // the A/B switch changes what the decoder writes for BC7
-    hash.update(&[u8::from(leonida_formats::bcpack::old_bc7_reading())]);
+    // The BC7 dictionary's A/B reading (an earlier port's `BCPACK_OLD_BC7` switch) is not in this tree: its decoder
+    // has one reading, so the identity always counts 0.
+    hash.update(&[0]);
     *hash.finalize().as_bytes()
 }
 
@@ -872,7 +873,7 @@ mod tests {
         let req = Request {
             options: BCPACK,
             destination: std::ptr::null_mut(),
-            _page_offset: 0,
+            page_offset: 0,
             destination_size: len,
             source: std::ptr::null(),
             offset,

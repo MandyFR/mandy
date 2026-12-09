@@ -20,14 +20,19 @@ pub mod modules;
 mod registry;
 pub mod runtime;
 #[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet: nothing calls it until the port's later steps
 mod firstperson;
 #[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet
 mod mouselook;
 #[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet
 mod native_actions;
 #[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet
 mod rainrange;
 #[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet
 mod vehicle;
 
 pub use host::HostPolicy;

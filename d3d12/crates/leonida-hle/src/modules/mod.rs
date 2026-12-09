@@ -35,11 +35,13 @@ pub mod media;
 #[cfg(windows)]
 pub mod net;
 #[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet
 pub mod placement;
 pub mod rpcrt4;
 pub mod speech;
 pub mod storage;
 #[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet
 pub mod waits;
 pub mod xasync;
 #[cfg(windows)]
