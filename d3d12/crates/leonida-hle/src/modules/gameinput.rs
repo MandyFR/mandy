@@ -35,8 +35,13 @@ pub mod mnk;
 #[cfg(feature = "vodka")]
 #[allow(dead_code)] // not wired yet
 mod script;
+/// SDL3's pads, beside XInput's (`LEONIDA_SDL_PATH`): declared, not chosen: the host pads still come from XInput
+/// (`host`) until a build turns it on.
+#[cfg(all(windows, feature = "vodka"))]
+#[allow(dead_code)] // not wired yet
+mod sdl;
 #[cfg(feature = "vodka")]
-#[allow(dead_code)] // not wired yet: its report is not registered until the hub counts what it reads
+#[allow(dead_code)] // not wired yet: the reading calls, the changes' follow-up and the presents are the parent's
 mod stats;
 mod tape;
 mod taps;
@@ -117,9 +122,7 @@ const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
 
 /// Whether a pad of the host's (not the keyboard's stand-in) has pressed
-/// anything since the start. `stats` reads it; nothing sets it yet (the
-/// counter of the ported hub's `Packets`, which feeds it, comes with the
-/// input parent merge).
+/// anything since the start. `stats` reads it; [`Packets`] sets it.
 #[cfg(feature = "vodka")]
 static HOST_PAD_USED: AtomicBool = AtomicBool::new(false);
 /// Per host slot: the times the host's state for it changed (its packet
@@ -132,6 +135,72 @@ static HOST_PACKETS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
 /// two polls). `stats` reads it; see [`HOST_PAD_USED`].
 #[cfg(feature = "vodka")]
 static HOST_PACKET_STEPS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
+
+/// Whether anything on the pad is pressed or held off its rest.
+#[cfg(feature = "vodka")]
+impl PadState {
+    fn pressed(&self) -> bool {
+        self.buttons != 0
+            || [self.left_trigger, self.right_trigger, self.left_x, self.left_y, self.right_x, self.right_y]
+                .iter()
+                .any(|v| v.abs() > 0.25)
+    }
+}
+
+/// What a read of a host slot with a pad feeds besides its state, for
+/// either host source: the counts of its packet number ([`HOST_PACKETS`],
+/// [`HOST_PACKET_STEPS`]), a debug line per press and release, and
+/// [`HOST_PAD_USED`]. The host's own source feeds it from XInput; the SDL
+/// one (`sdl`) from its count of the changes it sees.
+#[cfg(feature = "vodka")]
+#[derive(Default)]
+struct Packets {
+    /// The packet number last seen per slot.
+    packet: [Option<u32>; PADS],
+    /// Per slot, what was down when last read: XInput's button bits, and
+    /// above them the two triggers past half way.
+    down: [u32; PADS],
+}
+
+#[cfg(feature = "vodka")]
+impl Packets {
+    /// A read of `slot`: its packet number (a count of the host state's
+    /// changes), what is down (in [`Packets::down`]'s layout), its state.
+    fn read(&mut self, slot: usize, packet: u32, down: u32, pad: &PadState) {
+        let steps = self.packet[slot].map_or(0, |before| packet.wrapping_sub(before));
+        if self.packet[slot] != Some(packet) {
+            self.packet[slot] = Some(packet);
+            HOST_PACKETS[slot].fetch_add(1, Ordering::Relaxed);
+            HOST_PACKET_STEPS[slot].fetch_add(u64::from(steps), Ordering::Relaxed);
+        }
+        // A line per press and release, with the log's own time: beside
+        // the kernel's time for the same event (`evtest` on the pad) it
+        // gives the delay below this read.
+        if down != self.down[slot] {
+            tracing::debug!(
+                "input edge: host slot {slot} buttons {:#06x} -> {:#06x}, triggers down (left, right) {:?} -> {:?}, \
+                 packet number up {steps}",
+                self.down[slot] & 0xffff,
+                down & 0xffff,
+                (self.down[slot] >> 16 & 1, self.down[slot] >> 17 & 1),
+                (down >> 16 & 1, down >> 17 & 1),
+            );
+            self.down[slot] = down;
+        }
+        if pad.pressed() {
+            menumouse::on_pad_activity();
+            if !HOST_PAD_USED.load(Ordering::Relaxed) {
+                HOST_PAD_USED.store(true, Ordering::Relaxed);
+                tracing::debug!(slot, "input: a host pad is in use, the keyboard no longer presses the pads");
+            }
+        }
+    }
+
+    /// `slot` was found empty: the next pad there starts a count of its own.
+    fn gone(&mut self, slot: usize) {
+        self.packet[slot] = None;
+    }
+}
 
 /// The keyboard's stand-in gamepad as it was before `kbm` (`LEONIDA_KBM=classic` brings it back): (virtual key,
 /// button), in Leonida's layout (the one its Vulkan runtime's
@@ -697,6 +766,9 @@ impl Hub {
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::with(source, one_pad(), kbm::Config::from_env());
+        // The input statistics' line with each of the runtime's reports (the counters `Packets` feeds).
+        #[cfg(all(windows, feature = "vodka"))]
+        leonida_gpu::on_every_report(stats::report);
         hub.state().tape = tape::Tape::from_env();
         hub.poll();
         if hub.rumble_deferred.load(Ordering::Relaxed) {
@@ -781,6 +853,9 @@ impl Hub {
             source.observe(&keys, look);
             (pads, keys, mouse, look)
         };
+        // Leonida: the settings menu (F10) takes the input while it is open.
+        #[cfg(feature = "vodka")]
+        let (pads, keys, mouse, look) = menu_input(self.one_pad, pads, keys, mouse, look);
         let events = self
             .state()
             .poll(&self.devices, self.one_pad, pads, keys, mouse, look);
@@ -836,6 +911,83 @@ fn held_at_menu(
         (pads.map(|p| p.map(|_| PadState::default())), Vec::new(), (0.0, 0.0), mouse.map(|_| MouseState::default()))
     } else {
         (pads, keys, look, mouse)
+    }
+}
+
+/// Leonida: the settings menu's share of a poll (`crate::settings`): the actions held on the title's pad and on the
+/// keyboard, and whether the menu takes the input. While it does, the title gets every pad at rest, no keys, no
+/// mouse and no look. `LEONIDA_SETTINGS_MENU=0` leaves the menu out (the keys then reach the title as before).
+#[cfg(feature = "vodka")]
+fn menu_input(
+    one_pad: bool,
+    pads: [Option<PadState>; PADS],
+    mut keys: Vec<KeyState>,
+    mouse: Option<MouseState>,
+    look: (f32, f32),
+) -> ([Option<PadState>; PADS], Vec<KeyState>, Option<MouseState>, (f32, f32)) {
+    use crate::settings as menu;
+    /// F10, F7, the arrows, Enter, Escape, Tab, Page Up and Page Down.
+    const KEYS: [(u8, u32); 11] = [
+        (0x79, menu::TOGGLE),
+        (0x76, menu::FIRST_PERSON),
+        (0x26, menu::UP),
+        (0x28, menu::DOWN),
+        (0x25, menu::LEFT),
+        (0x27, menu::RIGHT),
+        (0x0D, menu::CONFIRM),
+        (0x1B, menu::BACK),
+        (0x09, menu::NEXT_PAGE),
+        (0x21, menu::PREV_PAGE),
+        (0x22, menu::NEXT_PAGE),
+    ];
+    const BUTTONS: [(u32, u32); 8] = [
+        (UP, menu::UP),
+        (DOWN, menu::DOWN),
+        (LEFT, menu::LEFT),
+        (RIGHT, menu::RIGHT),
+        (A, menu::CONFIRM),
+        (B, menu::BACK),
+        (LEFT_SHOULDER, menu::PREV_PAGE),
+        (RIGHT_SHOULDER, menu::NEXT_PAGE),
+    ];
+    /// The layer's own key (the on-screen panel's, and the first-person option's): the title never gets it.
+    const LAYER_KEY: u8 = 0x76;
+    static ENABLED: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("LEONIDA_SETTINGS_MENU").is_none_or(|v| v != "0"));
+    if !*ENABLED {
+        return (pads, keys, mouse, look);
+    }
+    let pad = if one_pad {
+        pads.into_iter().flatten().reduce(merged)
+    } else {
+        pads.iter().flatten().copied().reduce(merged)
+    }
+    .unwrap_or_default();
+    let mut held = KEYS
+        .iter()
+        .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
+        .fold(0, |all, (_, action)| all | action);
+    held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
+    // The left stick as a d-pad.
+    for (on, action) in [
+        (pad.left_y > 0.5, menu::UP),
+        (pad.left_y < -0.5, menu::DOWN),
+        (pad.left_x < -0.5, menu::LEFT),
+        (pad.left_x > 0.5, menu::RIGHT),
+    ] {
+        if on {
+            held |= action;
+        }
+    }
+    let anything = !keys.is_empty() || pad.pressed();
+    let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+    let taken = menu::input_with_keys(held, anything, &raw_vks);
+    keys.retain(|key| key.virtual_key != LAYER_KEY);
+    mnk::MENU_OPEN.store(taken, Ordering::Relaxed);
+    if taken {
+        (pads.map(|p| p.map(|_| PadState::default())), Vec::new(), mouse.map(|_| MouseState::default()), (0.0, 0.0))
+    } else {
+        (pads, keys, mouse, look)
     }
 }
 
@@ -1647,6 +1799,23 @@ mod host {
         }
     }
 
+    /// Our button bits as XInput's, for the bus [`Packets`]' edge lines carry (`sdl` maps SDL's buttons the same
+    /// way).
+    #[cfg(feature = "vodka")]
+    pub(super) fn xinput_buttons(buttons: u32) -> u16 {
+        BUTTONS.iter().filter(|(_, bit)| buttons & bit != 0).fold(0, |all, (host, _)| all | host)
+    }
+
+    /// What is down in [`Packets`]' layout: XInput's button bits, and above them the two triggers past half way
+    /// (as the SDL source's), for the edge lines.
+    #[cfg(feature = "vodka")]
+    fn packets_down(pad: &XINPUT_GAMEPAD) -> u32 {
+        const TRIGGER_DOWN: u8 = 128;
+        u32::from(pad.wButtons)
+            | (u32::from(pad.bLeftTrigger >= TRIGGER_DOWN) << 16)
+            | (u32::from(pad.bRightTrigger >= TRIGGER_DOWN) << 17)
+    }
+
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
@@ -1689,6 +1858,9 @@ mod host {
         /// [`Source::pads_changed`] last saw them.
         xin_packet: [Option<u32>; PADS],
         sony_changes: u64,
+        /// What each read of a slot feeds the report (`Packets`).
+        #[cfg(feature = "vodka")]
+        packets: Packets,
     }
 
     /// `LEONIDA_MOUSE_LOOK=0` turns mouse look off (and with it the click that takes the mouse).
@@ -1852,6 +2024,8 @@ mod host {
         fn xinput_pad(&mut self, slot: usize) -> Option<PadState> {
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 self.xin_last[slot] = None;
+                #[cfg(feature = "vodka")]
+                self.packets.gone(slot);
                 return None;
             }
             let mut state = XINPUT_STATE::default();
@@ -1859,6 +2033,8 @@ mod host {
             if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
                 self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
                 self.xin_last[slot] = None;
+                #[cfg(feature = "vodka")]
+                self.packets.gone(slot);
                 return None;
             }
             self.empty_until[slot] = None;
@@ -1872,6 +2048,9 @@ mod host {
             #[allow(unused_mut)]
             let mut pad = convert(&state.Gamepad);
             self.xin_last[slot] = Some(pad);
+            // The counts of the packet number, the edge lines and "a host pad is in use" (`stats`).
+            #[cfg(feature = "vodka")]
+            self.packets.read(slot, state.dwPacketNumber, packets_down(&state.Gamepad), &pad);
             // The scripted keys (`LEONIDA_KEYS`) also press the first
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens

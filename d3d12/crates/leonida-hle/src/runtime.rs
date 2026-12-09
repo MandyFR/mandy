@@ -129,6 +129,13 @@ impl Title {
     pub fn saves(&self) -> PathBuf {
         self.storage.with_file_name("saves")
     }
+
+    /// The layer's settings file for the title (`crate::settings`): beside
+    /// the saves.
+    #[cfg(feature = "vodka")]
+    pub fn settings_file(&self) -> PathBuf {
+        self.storage.with_file_name("settings.ini")
+    }
 }
 
 /// The trimmed text of one element: comments inside it are skipped, not
@@ -223,6 +230,10 @@ fn tag_end(text: &str) -> Option<usize> {
 static TITLE: Mutex<Option<Title>> = Mutex::new(None);
 
 pub fn set_title(title: Title) {
+    // The layer's settings (`crate::settings`): read before the title runs, so the file's values reach its first
+    // settings block and the menu (F10) has its options.
+    #[cfg(feature = "vodka")]
+    crate::settings::load(title.settings_file());
     *TITLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(title);
 }
 

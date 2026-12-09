@@ -31,9 +31,10 @@ mod native_actions;
 #[cfg(feature = "vodka")]
 #[allow(dead_code)] // not wired yet
 mod rainrange;
+/// The layer's settings for the title: the settings file beside the saves, the values the title's own apply takes,
+/// and the menu over the game (F10). Read at [`runtime::set_title`].
 #[cfg(feature = "vodka")]
-#[allow(dead_code, unused_imports)] // not wired yet: nothing calls the menu's entry points
-mod settings;
+pub mod settings;
 #[cfg(feature = "vodka")]
 #[allow(dead_code)] // not wired yet
 mod vehicle;

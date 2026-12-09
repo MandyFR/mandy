@@ -2,8 +2,8 @@
 //! does not see, the DualShock 4 and the DualSense over USB and Bluetooth.
 //! `SDL3.dll` is loaded at run time from the folder `LEONIDA_SDL_PATH` names,
 //! else from beside the executable; without it, or when SDL's gamepads do
-//! not start, the pads come from XInput (`super::host`). The keyboard is
-//! read as with XInput (`host::keys`).
+//! not start, the pads come from XInput (`super::host`). The keyboard and
+//! the mouse stay the host source's own.
 //!
 //! One thread owns SDL. It starts it, then every [`TICK`] updates the pads,
 //! opens those that came and closes those that went, writes each slot's
@@ -35,8 +35,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
-    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
+    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, MouseState, PADS, Packets, PadState, RIGHT,
+    RIGHT_SHOULDER, RIGHT_STICK, Source, UP, VIEW, X, Y, host, lock,
 };
 
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
@@ -225,10 +225,12 @@ struct Shared {
     rumble: Mutex<[Option<(u16, u16)>; PADS]>,
 }
 
-/// The source: SDL's pads, the keyboard as with XInput.
+/// The source: SDL's pads, the keyboard and mouse as with XInput.
 pub(super) struct Sdl {
     shared: Arc<Shared>,
     packets: Packets,
+    /// The keyboard and the mouse stay the host's own (`super::host`): only the pads come from SDL.
+    keys: host::Host,
 }
 
 impl Source for Sdl {
@@ -242,13 +244,28 @@ impl Source for Sdl {
     }
 
     fn keys(&mut self) -> Vec<KeyState> {
-        host::keys()
+        self.keys.keys()
+    }
+
+    fn mouse(&mut self) -> Option<MouseState> {
+        self.keys.mouse()
+    }
+
+    fn look(&mut self) -> (f32, f32) {
+        self.keys.look()
+    }
+
+    fn begin(&mut self) {
+        self.keys.begin();
+    }
+
+    fn observe(&mut self, keys: &[KeyState], look: (f32, f32)) {
+        self.keys.observe(keys, look);
     }
 
     /// Leaves the speeds for the thread, which owns SDL.
-    fn rumbler(&self) -> Rumbler {
-        let shared = self.shared.clone();
-        Box::new(move |slot, low, high| lock(&shared.rumble)[slot] = Some((low, high)))
+    fn rumble(&mut self, slot: usize, low: u16, high: u16) {
+        lock(&self.shared.rumble)[slot] = Some((low, high));
     }
 }
 
@@ -263,16 +280,19 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
     // to tell, and stops SDL.
     let (ready, started) = std::sync::mpsc::sync_channel(0);
     let theirs = shared.clone();
-    std::thread::spawn(move || {
-        leonida_tracy::thread_name("gameinput: sdl");
-        run(ready, &theirs);
-    });
+    if let Err(e) = std::thread::Builder::new()
+        .name("gameinput: sdl".into())
+        .spawn(move || run(ready, &theirs))
+    {
+        return Err(format!("SDL's thread did not start: {e}"));
+    }
     match started.recv_timeout(START_WAIT) {
         Ok(Ok(what)) => {
             tracing::info!("host pads: from {what}");
             Ok(Box::new(Sdl {
                 shared,
                 packets: Packets::default(),
+                keys: host::Host::default(),
             }))
         }
         Ok(Err(why)) => Err(why),
