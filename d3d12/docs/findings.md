@@ -2114,6 +2114,92 @@ PC's memory runs out first (the 16 GB PCs of `d3d12/README.md`), and they stay o
 `5b1fff821`) the 10 GB card stayed over its budget for 190 of 300 s with the windows, for none without them.
 Not measured: 12 GB cards, and 8 GB cards on 32 GB PCs (the rule's guess is that they lack card memory more).
 
+## Memory on a 16 GB laptop: the game paged out, and a minimum kept in memory (2026-12-02)
+
+NVIDIA GeForce RTX 5060 Laptop GPU (8 GB, driver 621.40), Intel Core Ultra 7 255HX, 16 GB (15.4 GB visible), Windows 11
+Home 26300; the diag build (diagnostics, DLSS, mimalloc), Series S, DLSS 4 preset K, `LEONIDA_CARD_BUFFERS_MB=1024`,
+`LEONIDA_TEXTURE_ROOM_PERCENT=80`, `LEONIDA_WINDOWS_BAR_MB=1024`, no frame generation. Every run walks the same circle
+from one save (scripted keys, the camera turning), 6 to 12 minutes. Two measures are used, each named where it is: the
+medians of `LEONIDA_AB`'s 8 or 15 s phases (with their 90th percentiles), and the medians of the frame lines' 5 s
+windows (with their 95th percentiles).
+
+- **The frame stalls in bursts that follow the scene.** The submitting thread's cycles against wall time while it
+  recorded preludes (`QueryThreadCycleTime`, a scratch build with timers) were about 2.1 a nanosecond outside the bursts
+  and 0.2 to 0.36 in them: it ran about 10 to 17 % of that time. The bursts came every 40 to 60 s, a lap of the walk.
+  Of 87 phases of one run, the third where it ran least had a median frame of 83.2 ms, the third where it ran most 71.7.
+- **Part of it is page-ins.** A Windows Performance Recorder capture of 78 s (context switches, readying, hard faults,
+  DPCs; the scratch build with timers) across one normal stretch and one burst:
+  - 18.7 GB of hard-fault reads on the whole PC (563,600 faults), 7.4 GB of them the game's, its threads waiting 213 s
+    in all. 83 % of the bytes (87 % of the game's) came from one file, on which 419 processes faulted: the capture has
+    no file names, so that it is the page file is an inference.
+  - The submitting thread took 15,500 hard faults (407 MB); the textures' thread ahead of the frame 30,000 (1.0 GB).
+  - In the burst (its last 56 s) a page-in of the submitting thread took 1.1 ms on average, against 0.2 ms before it
+    (medians 0.19 and 0.14 ms: a few take long); its page-ins took 16 % of the burst's time, against 6 % before. What
+    else it waited for there is not known: the context switches could not be decoded. The whole PC read less in the
+    burst (165 MB/s against 426), so a longer queue at the disk is not shown.
+  - DPCs took at most 2.6 % of one processor.
+  - The runtime's own write watch and guard counters did not move with the bursts. Placement was not it either: a
+    scratch switch that gave the submitting thread alone the two fast cores the title does not pin (logical
+    processors 18 and 19), by turns of 8 s in one run, changed the phases' median frame by -1.0 ms (90 % -5.1 to +4.5).
+- **What the game holds** (`LEONIDA_MEMORY_MAP=1`, the browser below closed): about 21 GB private a minute into the
+  world, steady from then on, of which about 5 GB in memory:
+
+  | Kind | Committed |
+  |---|---|
+  | Buffers shared with the card (write-combined; among them 47 of 64 MB and 58 of 32 MB) | 6.4 GB |
+  | Other private allocations of 1 MB and more (six of 1 GB with 3.2 GB committed, 41 of 64 MB: 2.6 GB) | 6.8 GB |
+  | The process heap | 3.7 GB |
+  | The title's heaps | 3.1 GB |
+  | 4 MiB windows of title memory | 1.0 GB |
+  | Views of the title's page pool (mapped) | 10 GB |
+  | Files (mapped) | 8.8 GB |
+
+  Other programs had 17.3 GB committed before the game started; with it the PC stood at 43 GB committed on 15.4 GB
+  (the game's private memory, and the page-file backed title page pool and drivers' allocations besides), about 600 MB
+  free.
+- **Other programs' memory counts.** The same walk with a web browser closed (17.3 GB committed before the game,
+  against 23.8 open), medians of the 8 s phases:
+
+  | | Median frame | 90th percentile | Phases with a burst (preludes over 10 ms a frame) |
+  |---|---|---|---|
+  | Browser open (3 runs, the phases with no switch on) | 72.7 to 76.8 ms | 126 to 150 ms | 40 to 48 % |
+  | Browser closed (1 run) | 63.1 ms | 96 ms | 12 % |
+
+- **`LEONIDA_MIN_WORKING_SET_MB=6144`** (`residency::keep_working_set_minimum`), the browser closed. Measured with the
+  call's first form, which set the process's maximum to the PC's physical memory, not enforced, along with the
+  minimum; it now keeps the maximum and its enforcement as they are (a soft one below the minimum rises just above
+  it), and the numbers have not been taken again. By turns of 15 s in one run (`LEONIDA_AB` with a scratch switch
+  around the same call, since the setting is read once; 49 phases):
+
+  | | Change | 90 % interval |
+  |---|---|---|
+  | The submitting thread's work a frame | -1.8 ms | -3.4 to -0.7 |
+  | The card idle a frame | -3.2 ms | -5.8 to -0.8 |
+  | The phases' median frame | -1.1 ms | -2.1 to +0.6 |
+
+  So within one run the submitting thread and the card show it; the frame's median does not clear 0. The phases
+  without the minimum keep what the phases with it kept in memory, which narrows the difference. Across runs
+  (separate starts, medians of the 5 s windows):
+
+  | | Median frame | 95th percentile | Game in memory | PC free |
+  |---|---|---|---|---|
+  | Without (2 runs) | 62.4 and 62.7 ms | 115 and 126 ms | 5.0 GB | about 600 MB |
+  | 6144 MB kept (2 runs, the second by the setting itself) | 55.0 and 55.4 ms | 86 and 87 ms | 6.1 GB | about 220 MB |
+
+  Pages read in on the PC (`Memory\Pages Input/sec`, 5 s samples, medians over minutes 2 to 6 of the walk, one run
+  each): 105 MB/s without it, 94 with it flipped every 15 s, 81 with it throughout. Which programs' pages were taken out
+  instead was not measured.
+  What Windows does with the limits, seen on this PC on a process started for it (`GetProcessWorkingSetSizeEx`,
+  `SetProcessWorkingSetSizeEx`): it starts with 204,800 and 1,413,120 bytes, neither enforced. A maximum 0 to 6 pages
+  above the minimum is refused (`ERROR_INVALID_PARAMETER`), 7 is taken. A call that asks for an enforced maximum
+  above the one in force raises it without an error, so the runtime checks that itself, and reads the limits back
+  to see whether the minimum is in force: Microsoft documents that a process in a job object cannot change its
+  limits with `SetProcessWorkingSetSize`. In a job without a working-set limit the call worked here; one with
+  `JOB_OBJECT_LIMIT_WORKINGSET` was not tried.
+- **`LEONIDA_INPLACE=1` does not help here.** It opened 2 to 3 windows (12 to 16 MB) in place. The title's memory is
+  views of its page pool (40,700, mostly single 64 KiB pages), and `OpenExistingHeapFromFileMapping` refuses the
+  pool's reserved section. One run with it walked at 79.2 ms against 62.4 in one without (5 s windows): left off.
+
 ## The graphics heap's twin in the card's memory (2026-12-04, not measured here)
 
 `LEONIDA_HEAP_TWIN=1` (off by default; `leonida-gpu/src/heap_twin.rs`, `leonida-hle` `xmem`) ports Darner's heap
