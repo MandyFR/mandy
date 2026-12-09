@@ -11,5 +11,10 @@ publish.workspace = true
 memchr.workspace = true
 zlib-rs.workspace = true
 
+[features]
+# Modules ported from VODKA (skuza-oss/vodka, GPL-3.0), off by default. `prompts` needs `leonida-core/pad` and
+# `leonida-formats/gfx`; it waits until a translator change pays the `Cargo.lock` fingerprint once.
+vodka = []
+
 [lints]
 workspace = true

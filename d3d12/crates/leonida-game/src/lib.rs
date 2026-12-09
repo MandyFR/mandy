@@ -5,6 +5,12 @@
 
 pub mod sgd5;
 pub mod subrender;
+#[cfg(feature = "vodka")]
+pub mod hooks;
+#[cfg(feature = "vodka")]
+pub mod mips;
+#[cfg(feature = "vodka")]
+pub mod settings;
 
 /// A specific build of the title executable we know how to run.
 #[derive(Debug, Clone, Copy)]
