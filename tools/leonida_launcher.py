@@ -729,6 +729,19 @@ def mods_dir_of(settings: dict) -> str:
     return settings.get("mods_dir") or os.path.join(REPO, "mods")
 
 
+# ---------------------------------------------------------------- the runtimes' table (tools/runtimes.py)
+
+def runtimes_module():
+    """tools/runtimes.py: the pinned table (tools/runtimes.json) with verify, install and import_from. Beside this
+    file from source and in the installed app's tools/, as the launcher has always loaded it."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import runtimes   # noqa: PLC0415 (the table next to this file)
+
+    return runtimes
+
+
 # ---------------------------------------------------------------- the command line
 
 def switch_args(settings: dict) -> list[str]:
@@ -5569,6 +5582,19 @@ def blend(a: str, b: str, f: float) -> str:
     return "#%02x%02x%02x" % tuple(int(p + (q - p) * f) for p, q in zip(x, y))
 
 
+# The mockup's type scale (12/13/15/20 px) in the points Tk measures a font in, 0.75 per px at 96 dpi: 9 for an
+# annotation, 10 for text meant to be read, 11 for a card's heading, 15 for a page's title. Nothing read is at 8 any
+# more (the audit's P2), and points follow the screen's own scaling by themselves.
+F_SMALL, F_BODY, F_HEAD, F_TITLE = 9, 10, 11, 15
+
+# The card's glass, mixed rather than laid over (Tk draws no alpha): the face a step lighter than PANEL, the top edge
+# a shade lighter than the other three (the material's lit rim, drawn as a one-pixel line), and the face of a chip.
+GLASS = blend(PANEL, "#ffffff", 0.035)
+GLASS_TOP = blend(PANEL, "#ffffff", 0.16)
+CHIP = blend(PANEL, VIOLET, 0.08)
+CHIP_LINE = blend(LINE, VIOLET, 0.35)
+
+
 # The launcher's own dialogs (DarkDialog in run_gui) in place of Windows' white message boxes. Each kind: its buttons
 # (label, value) left to right, the value Enter gives (the first) and the one Escape or closing the window gives. The
 # show* kinds answer "ok" like tkinter.messagebox; the ask* kinds True or False.
@@ -6035,6 +6061,80 @@ def run_gui() -> int:
         points = (x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1, x1 - r, y1, x0 + r, y1, x0, y1,
                   x0, y1 - r, x0, y0 + r, x0, y0)
         return canvas.create_polygon(points, smooth=True, **kw)
+
+    class RailIcon(tk.Canvas):
+        """A rail entry's glyph, drawn on 16 units rather than taken from a font (which may lack a symbol and show a
+        box) or from an image file (nothing to load, nothing to keep alive). Recoloured when its entry is hovered or
+        shown, so the rail keeps the audit's hierarchy: muted at rest, the page shown in violet as in the mockup."""
+
+        def __init__(self, parent, name, size, bg, colour):
+            super().__init__(parent, width=size, height=size, bg=bg, highlightthickness=0, bd=0, takefocus=0)
+            self.name, self.size, self.colour = name, size, colour
+            self.draw()
+
+        def paint(self, colour=None, bg=None):
+            if bg is not None:
+                self.configure(bg=bg)
+            if colour is not None:
+                self.colour = colour
+            self.draw()
+
+        def draw(self):
+            c, u, col = self, self.size / 16.0, self.colour
+            c.delete("all")
+            w = max(1, round(1.5 * u))
+
+            def line(*points):
+                c.create_line(*[v * u for v in points], fill=col, width=w, capstyle="round", joinstyle="round")
+
+            def dot(x, y, r=1.1):
+                c.create_oval((x - r) * u, (y - r) * u, (x + r) * u, (y + r) * u, fill=col, outline="")
+
+            def box(x0, y0, x1, y1, r=2):
+                round_rect(c, x0 * u, y0 * u, x1 * u, y1 * u, r * u, outline=col, fill="")
+
+            name = self.name
+            if name == "play":
+                c.create_polygon(5 * u, 3 * u, 13 * u, 8 * u, 5 * u, 13 * u, fill=col, outline="")
+            elif name == "gear":
+                c.create_oval(2.6 * u, 2.6 * u, 13.4 * u, 13.4 * u, outline=col, width=w)
+                c.create_oval(6 * u, 6 * u, 10 * u, 10 * u, outline=col, width=w)
+                for dx, dy in ((0, -1), (0.7, -0.7), (1, 0), (0.7, 0.7), (0, 1), (-0.7, 0.7), (-1, 0), (-0.7, -0.7)):
+                    line(8 + dx * 5.4, 8 + dy * 5.4, 8 + dx * 7.6, 8 + dy * 7.6)
+            elif name == "keys":
+                box(1.5, 4.5, 14.5, 11.5, r=1.6)
+                for x in (5, 8, 11):
+                    dot(x, 8, 0.9)
+            elif name == "list":
+                line(3, 4.5, 13, 4.5)
+                line(3, 8, 13, 8)
+                line(3, 11.5, 9.5, 11.5)
+            elif name == "save":
+                box(2.6, 2.6, 13.4, 13.4, r=1.4)
+                box(5.6, 2.6, 10.4, 6.2, r=0.6)
+                line(5.6, 10.4, 10.4, 10.4)
+            elif name == "pen":
+                c.create_polygon(10.4 * u, 2.6 * u, 13.4 * u, 5.6 * u, 6.4 * u, 12.6 * u, 3.1 * u, 12.9 * u,
+                                 3.4 * u, 9.6 * u, fill="", outline=col, width=w, joinstyle="round")
+            elif name == "chip":
+                box(4.4, 4.4, 11.6, 11.6, r=1.2)
+                for v in (6.4, 8, 9.6):
+                    line(v, 2.4, v, 4.4)
+                    line(v, 11.6, v, 13.6)
+                    line(2.4, v, 4.4, v)
+                    line(11.6, v, 13.6, v)
+            elif name == "news":
+                box(2.6, 3, 13.4, 13, r=1.4)
+                line(5.6, 6.6, 10.4, 6.6)
+                line(5.6, 9.4, 9, 9.4)
+            elif name == "help":
+                c.create_oval(2 * u, 2 * u, 14 * u, 14 * u, outline=col, width=w)
+                c.create_text(8 * u, 8.4 * u, text="?", fill=col,
+                              font=("Segoe UI Semibold", -max(7, int(9 * u))))
+            else:   # "info"
+                c.create_oval(2 * u, 2 * u, 14 * u, 14 * u, outline=col, width=w)
+                line(8, 7.4, 8, 11.4)
+                dot(8, 5, 0.8)
 
     BETA_TEXT = blend(VIOLET, "#ffffff", 0.45)   # the beta accent for text on the dark surfaces
     # Diagnostic mode's one red (refresh_dred): DANGER taken a little toward the PLAY pill's pink and the window's
@@ -6841,7 +6941,7 @@ def run_gui() -> int:
                 self.tip_window = None
 
     class Launcher:
-        PAGES = ("Play", "Settings", "Controls", "Mods", "Saves", "Tools", "News", "Help", "About")
+        PAGES = ("Play", "Settings", "Controls", "Mods", "Saves", "Tools", "Runtimes", "News", "Help", "About")
 
         def __init__(self, root, settings):
             self.root = root
@@ -6862,6 +6962,8 @@ def run_gui() -> int:
             self.news_shown: dict | None = None
             self.news_all = False   # the page shows the whole CHANGELOG.md ("Earlier changes")
             self.news_filter = ""   # the category the page shows, "" = all
+            self.runtimes_seen: dict | None = None   # tools/runtimes.json's last verify() answer, by component
+            self.runtimes_checking = False
             # Tk sizes fonts in points, which follow the screen's scale; sizes in pixels go through px().
             self.k = max(1.0, root.winfo_fpixels("1i") / 96.0)
             root.title("Mandy Launcher")
@@ -6941,6 +7043,7 @@ def run_gui() -> int:
             self.build_mods()
             self.build_saves()
             self.build_tools()
+            self.build_runtimes()
             self.build_news()
             self.build_help()
             self.build_about()
@@ -7013,33 +7116,40 @@ def run_gui() -> int:
             self.dred_tag = tk.Frame(nav, bg=NAV)
             self.dred_tag.pack(fill="x", padx=px(16))
             self.dred_tag_label = DiagPill(self.dred_tag, t("Diagnostic mode"), self.k)
-            self.dred_tag_off = tk.Label(self.dred_tag, text=t("Turn off"), bg=NAV, fg=MUTED, font=("Segoe UI", 8),
-                                         cursor="hand2", anchor="w", padx=0, pady=0, takefocus=1)
+            self.dred_tag_off = tk.Label(self.dred_tag, text=t("Turn off"), bg=NAV, fg=MUTED,
+                                         font=("Segoe UI", F_SMALL), cursor="hand2", anchor="w", padx=0, pady=0,
+                                         takefocus=1)
             for key in ("<Button-1>", "<Return>", "<space>"):
                 self.dred_tag_off.bind(key, lambda _e: self.dred_turn_off())
-            self.dred_tag_off.bind("<Enter>", lambda e: e.widget.configure(fg=TEXT, font=("Segoe UI", 8, "underline")))
-            self.dred_tag_off.bind("<Leave>", lambda e: e.widget.configure(fg=MUTED, font=("Segoe UI", 8)))
+            self.dred_tag_off.bind("<Enter>",
+                                   lambda e: e.widget.configure(fg=TEXT, font=("Segoe UI", F_SMALL, "underline")))
+            self.dred_tag_off.bind("<Leave>", lambda e: e.widget.configure(fg=MUTED, font=("Segoe UI", F_SMALL)))
             names = {"Play": t("Play"), "Settings": t("Settings"), "Controls": t("Controls"), "Mods": t("Mods"),
-                     "Saves": t("Saves"), "Tools": t("Tools"), "News": t("What's new"), "Help": t("Help"),
-                     "About": t("About")}
+                     "Saves": t("Saves"), "Tools": t("Tools"), "Runtimes": t("Runtimes"), "News": t("What's new"),
+                     "Help": t("Help"), "About": t("About")}
+            glyphs = {"Play": "play", "Settings": "gear", "Controls": "keys", "Mods": "list", "Saves": "save",
+                      "Tools": "pen", "Runtimes": "chip", "News": "news", "Help": "help", "About": "info"}
             for name in self.PAGES:
                 row = tk.Frame(nav, bg=NAV, cursor="hand2")
                 row.pack(fill="x", pady=(0, px(2)))
                 mark = tk.Frame(row, bg=NAV, width=px(3))
                 mark.pack(side="left", fill="y")
-                label = tk.Label(row, text=names[name], bg=NAV, fg=MUTED, font=("Segoe UI", 10), anchor="w",
-                                 padx=px(13), pady=px(6), cursor="hand2")
-                label.pack(side="left", fill="x", expand=True)
+                # One glyph per page, drawn: the rail reads at a glance without adding an image or a font to the app.
+                icon = RailIcon(row, glyphs[name], px(15), NAV, MUTED)
+                icon.pack(side="left", padx=(px(12), px(9)), pady=px(6))
+                label = tk.Label(row, text=names[name], bg=NAV, fg=MUTED, font=("Segoe UI", F_BODY), anchor="w",
+                                 padx=0, pady=px(6), cursor="hand2")
+                label.pack(side="left", fill="x", expand=True, padx=(0, px(10)))
                 if name == "News":
                     # The count of changes the last update brought and the page has not shown yet (news_state).
-                    self.news_badge = tk.Label(row, text="", bg=PINK, fg=ON_ACCENT, font=("Segoe UI Semibold", 8),
+                    self.news_badge = tk.Label(row, text="", bg=PINK, fg=ON_ACCENT, font=("Segoe UI Semibold", F_SMALL),
                                                padx=px(6), pady=0, cursor="hand2")
                     self.news_badge.bind("<Button-1>", lambda _e: self.show("News"))
-                for widget in (row, label):
+                for widget in (row, label, icon):
                     widget.bind("<Button-1>", lambda _e, n=name: self.show(n))
                     widget.bind("<Enter>", lambda _e, n=name: self.nav_hover(n, True))
                     widget.bind("<Leave>", lambda _e, n=name: self.nav_hover(n, False))
-                self.nav_buttons[name] = (row, mark, label)
+                self.nav_buttons[name] = (row, mark, label, icon)
             # At the bottom of the rail, as in the mockup: up to date or not, the commit, the card and its driver.
             foot = tk.Frame(nav, bg=NAV)
             foot.pack(side="bottom", fill="x", padx=px(16), pady=(0, px(16)))
@@ -7049,16 +7159,19 @@ def run_gui() -> int:
             self.rail_dot = self.status_dot(state, NAV)
             self.rail_dot.pack(side="left", anchor="n")
             self.rail_state = tk.StringVar(value="")
-            tk.Label(state, textvariable=self.rail_state, bg=NAV, fg=TEXT, font=("Segoe UI", 9), anchor="w",
+            tk.Label(state, textvariable=self.rail_state, bg=NAV, fg=TEXT, font=("Segoe UI", F_SMALL), anchor="w",
                      justify="left", wraplength=px(120)).pack(side="left", padx=(px(4), 0))
             self.rail_checked = tk.StringVar(value="")
-            tk.Label(foot, textvariable=self.rail_checked, bg=NAV, fg=MUTED, font=("Segoe UI", 9),
+            tk.Label(foot, textvariable=self.rail_checked, bg=NAV, fg=MUTED, font=("Segoe UI", F_SMALL),
                      anchor="w").pack(fill="x", pady=(0, px(4)))
+            # The commit, the card and its driver in the cap-height figures a monospaced face gives (tabular): the
+            # two numbers a report quotes line up, and the audit's 8-point corner is readable.
             self.rail_info = tk.StringVar(value=self.rail_seen)
-            tk.Label(foot, textvariable=self.rail_info, bg=NAV, fg=MUTED, font=("Segoe UI", 9), anchor="w",
+            tk.Label(foot, textvariable=self.rail_info, bg=NAV, fg=MUTED, font=("Consolas", F_SMALL), anchor="w",
                      justify="left", wraplength=px(136)).pack(fill="x")
-            tk.Label(foot, text=t("Unofficial \u00b7 Runs your own copy"), bg=NAV, fg=FAINT, font=("Segoe UI", 8),
-                     anchor="w", wraplength=px(136), justify="left").pack(fill="x", pady=(px(8), 0))
+            tk.Label(foot, text=t("Unofficial \u00b7 Runs your own copy"), bg=NAV, fg=FAINT,
+                     font=("Segoe UI", F_SMALL), anchor="w", wraplength=px(136), justify="left").pack(
+                fill="x", pady=(px(8), 0))
 
         def read_rail(self):
             """The commit and the card for the rail, read off the window's thread (the card takes a second)."""
@@ -7162,18 +7275,20 @@ def run_gui() -> int:
 
         def nav_hover(self, name, inside):
             if name != self.current:
-                row, mark, label = self.nav_buttons[name]
+                row, mark, label, icon = self.nav_buttons[name]
                 for widget in (row, label):
                     widget.configure(bg=PANEL if inside else NAV)
+                icon.paint(colour=TEXT if inside else MUTED, bg=PANEL if inside else NAV)
 
         def show(self, name):
             self.current = name
             self.pages[name].tkraise()
-            for key, (row, mark, label) in self.nav_buttons.items():
+            for key, (row, mark, label, icon) in self.nav_buttons.items():
                 chosen = key == name
                 row.configure(bg=PANEL if chosen else NAV)
                 label.configure(bg=PANEL if chosen else NAV, fg=TEXT if chosen else MUTED)
                 mark.configure(bg=PINK if chosen else NAV)
+                icon.paint(colour=VIOLET if chosen else MUTED, bg=PANEL if chosen else NAV)
             if name == "Mods":
                 self.refresh_mods()
             if name == "Saves":
@@ -7191,17 +7306,42 @@ def run_gui() -> int:
                     row=row + 1, column=0, columnspan=3, sticky="w", pady=(self.px(2), 0))
 
         # ---- Play
+        def state_colour(self):
+            """The Play head's dot: green when the launcher is ready, amber while a start, a check or a build runs,
+            red when the last start failed (set_state names the states)."""
+            if self.state == "Ready":
+                return OK
+            if self.state == "Could not start":
+                return DANGER
+            return WARN
+
         def build_play(self):
-            """The Play page as cards: PLAY with the state and the game folder, the updates (state, last check, what
-            is new) beside it, and the output under both."""
+            """The Play page as the mockup draws it: a head with the state in a pill and the console and DLSS chips,
+            one card holding PLAY and its three label/value lines, the update as a one-line strip, and the output
+            under both. Each part sits in a page row of its own: head, missing-tools banner, card, strip, output."""
             px = self.px
             page = self.pages["Play"]
-            page.columnconfigure(0, weight=1, uniform="play")
-            page.columnconfigure(1, weight=1, uniform="play")
-            page.rowconfigure(2, weight=1)
-            tk.Frame(page, bg=BG, height=px(24)).grid(row=0, column=0, columnspan=2)
-            # What Mandy needs on this PC and lacks (check_deps): "Missing: Git, Rust [Install] [Not now]", over the
-            # page's top margin, hidden while nothing is missing.
+            page.columnconfigure(0, weight=1)
+            page.rowconfigure(5, weight=1)
+
+            # ---- the head: the page's name, then the state in a chip with a dot, then the console and DLSS chips.
+            head = tk.Frame(page, bg=BG)
+            head.grid(row=0, column=0, sticky="ew", padx=px(24), pady=(px(22), px(14)))
+            head.columnconfigure(1, weight=1)
+            tk.Label(head, text=t("Play"), bg=BG, fg=TEXT, font=("Segoe UI Semibold", F_TITLE), anchor="w", padx=0,
+                     pady=0).grid(row=0, column=0, sticky="w")
+            pill = tk.Frame(head, bg=CHIP, highlightthickness=1, highlightbackground=CHIP_LINE)
+            pill.grid(row=0, column=1, sticky="w", padx=(px(14), px(10)))
+            self.head_dot = tk.Label(pill, text="\u25cf", bg=CHIP, fg=self.state_colour(), font=("Segoe UI", F_SMALL))
+            self.head_dot.pack(side="left", padx=(px(9), px(6)), pady=px(4))
+            self.status_var = tk.StringVar(value=t(self.state))
+            tk.Label(pill, textvariable=self.status_var, bg=CHIP, fg=TEXT, font=("Segoe UI", F_BODY), anchor="w",
+                     justify="left", wraplength=px(360), padx=0, pady=px(4)).pack(side="left", padx=(0, px(10)))
+            self.chips = tk.Frame(head, bg=BG)
+            self.chips.grid(row=0, column=2, sticky="e")
+
+            # What Mandy needs on this PC and lacks (check_deps): "Missing: Git, Rust [Install]", under the head,
+            # hidden while nothing is missing (show_deps grids it at row 1).
             self.deps_banner = tk.Frame(page, bg=PANEL2, highlightthickness=1, highlightbackground=EDGE)
             self.deps_text = tk.StringVar(value="")
             # One action: the tools are required, so there is no "Not now" (play_gate, update_gate).
@@ -7211,11 +7351,13 @@ def run_gui() -> int:
                      anchor="w", justify="left", wraplength=px(640)).pack(side="left", fill="x", expand=True,
                                                                          padx=px(12), pady=px(6))
 
-            play = self.card(page, 1, 0, t("Play"), t("Starts the game from your own copy \u00b7 Unofficial"))
-            self.play_canvas = tk.Canvas(play, bg=PANEL, highlightthickness=0, width=px(260), height=px(64))
-            self.play_canvas.grid(row=play.next_row, column=0, columnspan=2, sticky="w", padx=px(16),
-                                  pady=(px(8), px(10)))
-            play.next_row += 1
+            # ---- the game card: PLAY on the left, the three label/value lines on the right, then the notes that
+            # belong to a start (no folder yet, a memory warning, the Auto preset, diagnostic mode).
+            play = self.card(page, 2, 0, "", wide=True)
+            play.columnconfigure(0, weight=0)
+            play.columnconfigure(1, weight=1)
+            self.play_canvas = tk.Canvas(play, bg=PANEL, highlightthickness=0, width=px(250), height=px(62))
+            self.play_canvas.grid(row=0, column=0, sticky="n", padx=(px(18), px(6)), pady=(px(14), px(10)))
             # PLAY (Stop while something runs): a rounded pill in the violet-to-pink gradient, lighter under the
             # pointer.
             self.button_hover = False
@@ -7224,134 +7366,129 @@ def run_gui() -> int:
             # Stop, and items made under the pointer send Leave/Enter again; hovering only recolours them in place.
             self.play_canvas.bind("<Enter>", lambda _e: self.hover_button(True))
             self.play_canvas.bind("<Leave>", lambda _e: self.hover_button(False))
-            self.status_var = tk.StringVar(value=t(self.state))
-            tk.Label(play, textvariable=self.status_var, bg=PANEL, fg=TEXT, font=("Segoe UI", 10),
-                     anchor="w", justify="left", wraplength=px(420)).grid(row=play.next_row, column=0, columnspan=2,
-                                                                          sticky="ew", padx=px(16))
-            play.next_row += 1
-            self.hint_var = tk.StringVar()
-            tk.Label(play, textvariable=self.hint_var, bg=PANEL, fg=MUTED, font=("Segoe UI", 8), anchor="w",
-                     justify="left", wraplength=px(420)).grid(row=play.next_row, column=0, columnspan=2, sticky="ew",
-                                                              padx=px(16), pady=(px(4), 0))
-            play.next_row += 1
+            rows = tk.Frame(play, bg=PANEL)
+            rows.grid(row=0, column=1, sticky="ew", padx=(px(8), px(18)), pady=(px(8), px(6)))
+            self.game_dir_var = tk.StringVar()
+            game = self.value_line(rows, 0, t("Game"), variable=self.game_dir_var, mono=True)
+            self.options_var = tk.StringVar()
+            options = self.value_line(rows, 1, t("Options"), variable=self.options_var, mono=True)
+            # What the in-game F1 menu saved (d3d12/leonida-settings.txt), which the script applies at every start
+            # unless one of them was changed since the last PLAY: one line here, the lines themselves on the tip.
+            self.menu_value = tk.StringVar()
+            clear = self.menu_clear = self.quiet_button(rows, t("Clear F1 settings"), self.clear_menu)
+            menu = self.value_line(rows, 2, t("F1 settings"), variable=self.menu_value, action=clear)
+            self.menu_tip = Tip([menu], "", self.k)
+            self.play_values = (game, options, menu)
+
+            def fit(_event=None):
+                room = rows.winfo_width() - px(4)
+                if room > 1:
+                    for label in self.play_values:
+                        label.configure(wraplength=room)
+            rows.bind("<Configure>", fit, add="+")
+            tk.Label(play, text=t("Starts the game from your own copy \u00b7 Unofficial"), bg=PANEL, fg=FAINT,
+                     font=("Segoe UI", F_SMALL), anchor="w", justify="left").grid(
+                row=1, column=0, columnspan=2, sticky="ew", padx=px(18), pady=(0, px(10)))
             # While no game folder with the executable is set: a box that says so where PLAY is, with the button that
             # picks it (refresh_hint shows or hides it; the same field as Settings' Game folder).
             self.folder_box = tk.Frame(play, bg=PANEL2, highlightthickness=1, highlightbackground=WARN)
-            self.folder_box.grid(row=play.next_row, column=0, columnspan=2, sticky="ew", padx=px(16),
-                                 pady=(px(12), px(4)))
+            self.folder_box.grid(row=2, column=0, columnspan=2, sticky="ew", padx=px(18), pady=(0, px(10)))
             self.folder_box.columnconfigure(0, weight=1)
-            tk.Label(self.folder_box, text=t("Where is your game?"), bg=PANEL2, fg=TEXT, font=("Segoe UI", 10),
+            tk.Label(self.folder_box, text=t("Where is your game?"), bg=PANEL2, fg=TEXT, font=("Segoe UI", F_BODY),
                      anchor="w").grid(row=0, column=0, sticky="ew", padx=px(12), pady=(px(10), 0))
             tk.Label(self.folder_box, text=t("Choose the folder of your own copy, the one with {exe}.",
                                              exe=EXPECTED_EXE),
-                     bg=PANEL2, fg=MUTED, font=("Segoe UI", 8), anchor="w", justify="left",
-                     wraplength=px(380)).grid(row=1, column=0, sticky="ew", padx=px(12), pady=(px(2), 0))
+                     bg=PANEL2, fg=MUTED, font=("Segoe UI", F_SMALL), anchor="w", justify="left",
+                     wraplength=px(560)).grid(row=1, column=0, sticky="ew", padx=px(12), pady=(px(2), 0))
             self.folder_error = tk.StringVar()
             self.folder_error_label = tk.Label(self.folder_box, textvariable=self.folder_error, bg=PANEL2, fg=DANGER,
-                                               font=("Segoe UI", 8), anchor="w", justify="left", wraplength=px(380))
+                                               font=("Segoe UI", F_SMALL), anchor="w", justify="left",
+                                               wraplength=px(560))
             self.folder_error_label.grid(row=2, column=0, sticky="ew", padx=px(12), pady=(px(2), 0))
             self.folder_error_label.grid_remove()
             PrimaryButton(self.folder_box, t("Choose game folder"), self.choose_game_folder, self.k,
                           bg=PANEL2).grid(row=3, column=0, sticky="w", padx=px(12), pady=(px(10), px(12)))
             self.folder_box.grid_remove()
-            play.next_row += 1
             # One line while the saved profile is Series X and Windows' commit limit is under what it needs
             # (memory_note); refresh_hint shows or hides it. A warning only: PLAY stays as it is.
-            self.memory_line = tk.Label(play, text="", bg=PANEL, fg=WARN, font=("Segoe UI", 8), anchor="w",
-                                        justify="left", wraplength=px(420))
-            self.memory_line.grid(row=play.next_row, column=0, columnspan=2, sticky="ew", padx=px(16),
-                                  pady=(px(4), 0))
+            self.memory_line = tk.Label(play, text="", bg=PANEL, fg=WARN, font=("Segoe UI", F_SMALL), anchor="w",
+                                        justify="left", wraplength=px(560))
+            self.memory_line.grid(row=3, column=0, columnspan=2, sticky="ew", padx=px(18), pady=(px(4), 0))
             self.memory_line.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(px(160), e.width - 4)))
             Tip([self.memory_line], page_file_steps(self.memory[1]), self.k)
-            play.next_row += 1
             # After the first start applied the Auto preset (auto_first_start): what it picked, in one line, and
             # Change, which opens Settings. Hidden otherwise (render_auto).
             self.auto_box = tk.Frame(play, bg=PANEL)
-            self.auto_box.grid(row=play.next_row, column=0, columnspan=2, sticky="ew", padx=px(16), pady=(px(4), 0))
+            self.auto_box.grid(row=4, column=0, columnspan=2, sticky="ew", padx=px(18), pady=(px(4), 0))
             self.auto_box.columnconfigure(0, weight=1)
-            self.auto_label = tk.Label(self.auto_box, text="", bg=PANEL, fg=MUTED, font=("Segoe UI", 8), anchor="w",
-                                       justify="left", wraplength=px(360), padx=0)
+            self.auto_label = tk.Label(self.auto_box, text="", bg=PANEL, fg=MUTED, font=("Segoe UI", F_SMALL),
+                                       anchor="w", justify="left", wraplength=px(360), padx=0)
             self.auto_label.grid(row=0, column=0, sticky="ew")
             self.auto_label.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(px(140), e.width - 4)))
-            change = tk.Label(self.auto_box, text=t("Change"), bg=PANEL, fg=TEXT, font=("Segoe UI", 8, "underline"),
-                              cursor="hand2", padx=0)
+            change = tk.Label(self.auto_box, text=t("Change"), bg=PANEL, fg=TEXT,
+                              font=("Segoe UI", F_SMALL, "underline"), cursor="hand2", padx=0)
             change.grid(row=0, column=1, sticky="ne", padx=(px(8), 0))
             change.bind("<Button-1>", lambda _e: self.show("Settings"))
-            play.next_row += 1
             self.render_auto()
             # One line while the saved frame generation is DLSS at 4x or more on a card of 8 GB or less
             # (fg_memory_note); refresh_memory shows or hides it. A warning only.
-            self.fg_memory_play = tk.Label(play, text="", bg=PANEL, fg=WARN, font=("Segoe UI", 8), anchor="w",
-                                           justify="left", wraplength=px(420))
-            self.fg_memory_play.grid(row=play.next_row, column=0, columnspan=2, sticky="ew", padx=px(16),
-                                     pady=(px(2), 0))
+            self.fg_memory_play = tk.Label(play, text="", bg=PANEL, fg=WARN, font=("Segoe UI", F_SMALL), anchor="w",
+                                           justify="left", wraplength=px(560))
+            self.fg_memory_play.grid(row=5, column=0, columnspan=2, sticky="ew", padx=px(18), pady=(px(2), 0))
             self.fg_memory_play.bind("<Configure>",
                                      lambda e: e.widget.configure(wraplength=max(px(160), e.width - 4)))
             self.fg_memory_play.grid_remove()
-            play.next_row += 1
             # Diagnostic mode (refresh_dred): the whole window framed in red and the side bar's pill; here, a compact
             # note with a thin red bar, a short title, one grey line saying what turned it on and Turn off on the
             # right. Hidden for a normal start.
             note = blend(PANEL, DIAG_RED, 0.06)
             self.dred_box = tk.Frame(play, bg=note)
-            self.dred_box.grid(row=play.next_row, column=0, columnspan=2, sticky="ew", padx=px(16), pady=(px(12), 0))
+            self.dred_box.grid(row=6, column=0, columnspan=2, sticky="ew", padx=px(18), pady=(px(10), px(10)))
             self.dred_box.columnconfigure(1, weight=1)
             tk.Frame(self.dred_box, bg=DIAG_RED, width=px(3)).grid(row=0, column=0, rowspan=2, sticky="ns")
             self.dred_title = tk.Label(self.dred_box, text="", bg=note, fg=TEXT, font=("Segoe UI Semibold", 10),
                                        anchor="w", padx=0, pady=0)
             self.dred_title.grid(row=0, column=1, sticky="ew", padx=(px(12), px(12)), pady=(px(8), 0))
-            self.dred_detail = tk.Label(self.dred_box, text="", bg=note, fg=MUTED, font=("Segoe UI", 8), anchor="w",
-                                        justify="left", wraplength=px(320), padx=0, pady=0)
+            self.dred_detail = tk.Label(self.dred_box, text="", bg=note, fg=MUTED, font=("Segoe UI", F_SMALL),
+                                        anchor="w", justify="left", wraplength=px(320), padx=0, pady=0)
             self.dred_detail.grid(row=1, column=1, sticky="ew", padx=(px(12), px(12)), pady=(0, px(8)))
             self.dred_detail.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(px(120), e.width - 4)))
             self.dred_off = QuietButton(self.dred_box, t("Turn off"), self.dred_turn_off, self.k)
-            self.dred_off.configure(font=("Segoe UI", 9), padx=px(12), pady=px(4), takefocus=1)
+            self.dred_off.configure(font=("Segoe UI", F_SMALL), padx=px(12), pady=px(4), takefocus=1)
             for key in ("<Return>", "<space>"):
                 self.dred_off.bind(key, lambda _e: self.dred_turn_off())
             self.dred_off.grid(row=0, column=2, rowspan=2, sticky="e", padx=(0, px(12)))
             self.dred_box.grid_remove()
-            play.next_row += 1
-            # What PLAY passes, so a player sees the options before starting (Settings changes them).
-            self.options_var = tk.StringVar()
-            options = tk.Label(play, textvariable=self.options_var, bg=PANEL, fg=MUTED, font=("Consolas", 8),
-                               anchor="w", justify="left", wraplength=px(420))
-            options.grid(row=play.next_row, column=0, columnspan=2, sticky="ew", padx=px(16), pady=(px(8), px(12)))
-            options.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(px(160), e.width - 4)))
-            play.next_row += 1
-            # What the in-game F1 menu saved (d3d12/leonida-settings.txt), which the script applies at every start
-            # over the options above unless one of them was changed since the last PLAY.
-            self.menu_box = tk.Frame(play, bg=PANEL)
-            self.menu_box.grid(row=play.next_row, column=0, columnspan=2, sticky="ew", padx=px(16), pady=(0, px(16)))
-            self.menu_box.columnconfigure(0, weight=1)
-            play.next_row += 1
             self.menu_shown = None
             self.render_menu_settings()
-            self.draw_button()
 
-            news = self.card(page, 1, 1, t("Updates"))
-            self.update_body = tk.Frame(news, bg=PANEL)
-            self.update_body.grid(row=news.next_row, column=0, columnspan=2, sticky="nsew", padx=px(16),
-                                  pady=(px(8), px(16)))
-            self.update_body.columnconfigure(0, weight=1)
-            news.next_row += 1
+            # ---- the update as a one-line strip (render_updates fills it): a card for one line was the audit's P1.
+            strip = tk.Frame(page, bg=PANEL, highlightthickness=1, highlightbackground=LINE)
+            strip.grid(row=3, column=0, sticky="ew", padx=px(24), pady=(0, px(12)))
+            tk.Frame(strip, bg=GLASS_TOP, height=1).place(relx=0, y=0, relwidth=1)
+            self.update_body = tk.Frame(strip, bg=PANEL)
+            self.update_body.pack(fill="x", padx=px(14), pady=px(8))
 
-            out = self.card(page, 2, 0, t("Output"), wide=True)
+            out = self.card(page, 5, 0, t("Output"), wide=True)
             out.grid_configure(pady=(0, px(24)))
-            buttons = tk.Frame(out, bg=PANEL)
-            buttons.grid(row=0, column=1, sticky="e", padx=px(16), pady=(px(12), 0))
-            ttk.Button(buttons, text=t("Run in diagnostic mode"), command=self.play_diagnostic).pack(side="left")
-            ttk.Button(buttons, text=t("Copy my info"), command=self.copy_info).pack(side="left", padx=(px(8), 0))
-            ttk.Button(buttons, text=t("Copy info for a bug report"), command=self.copy_report).pack(
-                side="left", padx=(px(8), 0))
-            ttk.Button(buttons, text=t("Save logs for a bug report"), command=self.save_logs).pack(
-                side="left", padx=(px(8), 0))
+            # Short labels, the long ones on the tip: a label that has to be cut is a defect (the audit's P0).
+            toolbar = tk.Frame(out.head, bg=PANEL)
+            toolbar.pack(side="right")
+            self.glass_button(toolbar, t("Diagnostic"), command=self.play_diagnostic,
+                              tip=t("Run in diagnostic mode")).pack(side="left", padx=(px(6), 0))
+            self.glass_button(toolbar, t("Copy my info"), command=self.copy_info,
+                              tip=t("Copy my info")).pack(side="left", padx=(px(6), 0))
+            self.glass_button(toolbar, t("Info for a report"), command=self.copy_report,
+                              tip=t("Copy info for a bug report")).pack(side="left", padx=(px(6), 0))
+            self.glass_button(toolbar, t("Save logs"), command=self.save_logs,
+                              tip=t("Save logs for a bug report")).pack(side="left", padx=(px(6), 0))
             box = tk.Frame(out, bg=PANEL)
-            box.grid(row=out.next_row, column=0, columnspan=2, sticky="nsew", padx=px(16), pady=(px(8), px(16)))
+            box.grid(row=out.next_row, column=0, columnspan=2, sticky="nsew", padx=px(16), pady=(px(4), px(16)))
             out.rowconfigure(out.next_row, weight=1)
             box.columnconfigure(0, weight=1)
             box.rowconfigure(0, weight=1)
             self.log = tk.Text(box, bg=FIELD, fg=TEXT, insertbackground=TEXT, relief="flat", wrap="word",
-                               font=("Consolas" if WINDOWS else "monospace", 9), state="disabled", height=6,
+                               font=("Consolas" if WINDOWS else "monospace", F_SMALL), state="disabled", height=6,
                                highlightthickness=1, highlightbackground=LINE, padx=px(8), pady=px(6))
             scroll = ttk.Scrollbar(box, orient="vertical", command=self.log.yview)
             self.log.configure(yscrollcommand=scroll.set)
@@ -7363,12 +7500,37 @@ def run_gui() -> int:
             self.log.configure(state="normal")
             self.log.insert("end", t("No log yet: the lines appear while the game runs."), ("empty",))
             self.log.configure(state="disabled")
+            self.render_chips()
             self.refresh_hint()
+            self.draw_button()
+
+        def render_chips(self):
+            """The Play head's two chips, as the mockup has them: the console the next PLAY runs and the DLSS mode,
+            from the saved settings (they change when Settings does)."""
+            chips = getattr(self, "chips", None)
+            if chips is None:
+                return
+            px = self.px
+            for child in chips.winfo_children():
+                child.destroy()
+            try:
+                console = effective_console(self.settings, self.menu_shown or {})
+            except (KeyError, TypeError, AttributeError):
+                console = ""
+            texts = [t("Series S") if console == "series-s" else t("Series X")]
+            mode = {"quality": t("Quality"), "balanced": t("Balanced"), "performance": t("Performance"),
+                    "ultra": t("Ultra performance")}
+            if self.settings.get("dlss") and self.settings.get("dlss_mode") in mode:
+                texts.append(t("DLSS {mode}", mode=mode[self.settings["dlss_mode"]]))
+            for text in texts:
+                tk.Label(chips, text=text, bg=CHIP, fg=MUTED, font=("Segoe UI", F_SMALL), padx=px(10), pady=px(3),
+                         highlightthickness=1, highlightbackground=CHIP_LINE).pack(side="left", padx=(px(6), 0))
 
         def render_menu_settings(self, force=False):
-            """The Play card's "Saved in the F1 menu" section and the F1 notes of Settings, from the menu file as it
-            is now. Built again only when what the file says changed (the window's focus calls this often). The sync
-            runs first (sync_menu_now: what F1 saved taken into Settings, the launcher's changes written there)."""
+            """The Play card's F1 line (saved or not, the lines themselves on its tip) and the F1 notes of Settings,
+            from the menu file as it is now. Read again only when what the file says changed (the window's focus
+            calls this often). The sync runs first (sync_menu_now: what F1 saved taken into Settings, the launcher's
+            changes written there)."""
             synced = self.sync_menu_now()
             values, _mtime, error = read_menu_file(REPO)
             taken = bool(synced and synced["taken"])
@@ -7387,52 +7549,79 @@ def run_gui() -> int:
             self.refresh_memory()
             self.refresh_dred()
             self.apply_rules()
-            px = self.px
-            box = getattr(self, "menu_box", None)
-            if box is None:
+            menu = getattr(self, "menu_value", None)
+            if menu is None:
                 return
-            for child in box.winfo_children():
-                child.destroy()
-            tk.Frame(box, bg=ROW_LINE, height=1).grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, px(10)))
-            tk.Label(box, text=t("Saved in the F1 menu"), bg=PANEL, fg=TEXT, font=("Segoe UI Semibold", 9),
-                     anchor="w", padx=0).grid(row=1, column=0, sticky="w")
-            if not values:
-                tk.Label(box, text=t("Nothing saved in the F1 menu"), bg=PANEL, fg=MUTED, font=("Segoe UI", 8),
-                         anchor="w", padx=0).grid(row=2, column=0, columnspan=2, sticky="w", pady=(px(2), 0))
-                return
-            self.quiet_button(box, t("Clear F1 settings"), self.clear_menu).grid(row=1, column=1, sticky="e")
-            lines = menu_lines(values, runtime_build(self.settings, values)[0])
-            shown = 5 if len(lines) > 6 else 6
-            row = 2
-            for text in lines[:shown]:
-                tk.Label(box, text=text, bg=PANEL, fg=TEXT, font=("Segoe UI", 9), anchor="w", padx=0).grid(
-                    row=row, column=0, columnspan=2, sticky="w", pady=(px(4) if row == 2 else 0, 0))
-                row += 1
-            if len(lines) > shown:
-                more = tk.Label(box, text=t("+ {n} more", n=len(lines) - shown), bg=PANEL, fg=FAINT,
-                                font=("Segoe UI", 8), anchor="w", padx=0)
-                more.grid(row=row, column=0, columnspan=2, sticky="w")
-                Tip([more], "\n".join(lines), self.k)
-                row += 1
-            note = tk.Label(box, text=t("These apply at every start unless you change the same option here before "
-                                        "PLAY"), bg=PANEL, fg=MUTED, font=("Segoe UI", 8), anchor="w",
-                            justify="left", wraplength=px(400), padx=0)
-            note.grid(row=row, column=0, columnspan=2, sticky="ew", pady=(px(6), 0))
-            note.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(px(160), e.width - 4)))
+            self.menu_value.set(t("saved") if values else t("nothing"))
+            clear = getattr(self, "menu_clear", None)
+            if clear is not None:
+                if values:
+                    clear.grid()
+                else:
+                    clear.grid_remove()
+            tip = getattr(self, "menu_tip", None)
+            if tip is not None:
+                if values:
+                    lines = menu_lines(values, runtime_build(self.settings, values)[0])
+                    tip.text = ("\n".join(lines) + "\n\n" + t("These apply at every start unless you change the "
+                                                              "same option here before PLAY"))
+                elif error:
+                    tip.text = error
+                else:
+                    tip.text = t("Nothing saved in the F1 menu")
 
         def quiet_button(self, parent, text, command):
             """A secondary action that stays out of the way: muted text in a thin frame, brighter under the pointer
             (the widget's own Enter/Leave, recolouring only)."""
             px = self.px
-            label = tk.Label(parent, text=text, bg=PANEL, fg=MUTED, font=("Segoe UI", 8), padx=px(10), pady=px(3),
-                             cursor="hand2", highlightthickness=1, highlightbackground=LINE, highlightcolor=EDGE,
-                             takefocus=1)
+            label = tk.Label(parent, text=text, bg=PANEL, fg=MUTED, font=("Segoe UI", F_SMALL), padx=px(10),
+                             pady=px(3), cursor="hand2", highlightthickness=1, highlightbackground=LINE,
+                             highlightcolor=EDGE, takefocus=1)
             label.bind("<Button-1>", lambda _e: command())
             label.bind("<Return>", lambda _e: command())
             label.bind("<space>", lambda _e: command())
             label.bind("<Enter>", lambda _e: label.configure(fg=TEXT, highlightbackground=EDGE))
             label.bind("<Leave>", lambda _e: label.configure(fg=MUTED, highlightbackground=LINE))
             return label
+
+        def glass_button(self, parent, text, command, tip=None, bg=PANEL):
+            """An action in the mockup's glass: a chip of the card's face, muted text, a violet-tinted edge, the text
+            in TEXT and the face lighter under the pointer. `tip` is the longer text a short label leaves out."""
+            px = self.px
+            label = tk.Label(parent, text=text, bg=CHIP, fg=MUTED, font=("Segoe UI", F_SMALL), padx=px(10),
+                             pady=px(4), cursor="hand2", highlightthickness=1, highlightbackground=CHIP_LINE,
+                             highlightcolor=EDGE, takefocus=1)
+            label.bind("<Button-1>", lambda _e: command())
+            label.bind("<Return>", lambda _e: command())
+            label.bind("<space>", lambda _e: command())
+            label.bind("<Enter>", lambda _e: label.configure(fg=TEXT, bg=blend(CHIP, "#ffffff", 0.06)))
+            label.bind("<Leave>", lambda _e: label.configure(fg=MUTED, bg=CHIP))
+            if tip:
+                Tip([label], tip, self.k)
+            return label
+
+        def value_line(self, parent, row, label, variable=None, text="", action=None, tip=None, mono=False):
+            """One line of the Play card as the mockup draws them: the label in FAINT on the left in a column of its
+            own, the value in TEXT, a thin separator above every line but the first, and an optional action at the
+            right. Returns the value's label (a StringVar keeps it current; `text` fills it once)."""
+            px = self.px
+            bg = parent["bg"]
+            if row:
+                tk.Frame(parent, bg=ROW_LINE, height=1).grid(row=row * 2, column=0, columnspan=3, sticky="ew",
+                                                             pady=(px(6), 0))
+            top = px(8) if row else 0
+            tk.Label(parent, text=label, bg=bg, fg=FAINT, font=("Segoe UI", F_SMALL), anchor="w", padx=0).grid(
+                row=row * 2 + 1, column=0, sticky="w", padx=(0, px(14)), pady=(top, px(8)))
+            value = tk.Label(parent, bg=bg, fg=TEXT, font=("Consolas" if mono else "Segoe UI", F_BODY), anchor="w",
+                             justify="left", padx=0, **({"textvariable": variable} if variable is not None
+                                                        else {"text": text}))
+            value.grid(row=row * 2 + 1, column=1, sticky="ew", pady=(top, px(8)))
+            parent.columnconfigure(1, weight=1)
+            if action is not None:
+                action.grid(row=row * 2 + 1, column=2, sticky="e", padx=(px(8), 0), pady=(top, px(8)))
+            if tip:
+                Tip([value], tip, self.k)
+            return value
 
         def clear_menu(self):
             if self.process is not None and self.kind == "game":
@@ -7563,8 +7752,10 @@ def run_gui() -> int:
                     label.pack_forget()
 
         def render_updates(self):
-            """The Updates card and the rail's state, from update_seen, checking and last_check (they outlive a
-            rebuild of the window)."""
+            """The update strip under the game card, and the rail's state, from update_seen, checking and last_check
+            (they outlive a rebuild of the window): one line with the dot, the state and when it was last checked,
+            then Check now and, with an update waiting, Update Mandy. What the update brings is on the News page and
+            in the banner that announces it, not listed in a card for one line (the audit's P1)."""
             px = self.px
             body = self.update_body
             for child in body.winfo_children():
@@ -7587,63 +7778,36 @@ def run_gui() -> int:
                 head = update_note(status) or t("Could not check for updates")
             else:
                 head = t("Not checked yet")
-            top = tk.Frame(body, bg=PANEL)
-            top.grid(row=0, column=0, sticky="ew")
-            self.status_dot(top, PANEL).pack(side="left", anchor="n")
-            tk.Label(top, text=head, bg=PANEL, fg=TEXT, font=("Segoe UI", 10), anchor="w", justify="left",
-                     wraplength=px(300)).pack(side="left", padx=(px(4), 0), fill="x")
             line = tk.Frame(body, bg=PANEL)
-            line.grid(row=1, column=0, sticky="ew", pady=(px(4), px(8)))
+            line.pack(fill="x")
+            self.status_dot(line, PANEL).pack(side="left")
+            tk.Label(line, text=head, bg=PANEL, fg=TEXT, font=("Segoe UI", F_BODY), anchor="w").pack(
+                side="left", padx=(px(6), 0))
             self.last_check_var = tk.StringVar(value=self.last_check_text())
-            tk.Label(line, textvariable=self.last_check_var, bg=PANEL, fg=MUTED, font=("Segoe UI", 8),
-                     anchor="w").pack(side="left")
-            check = ttk.Button(line, text=t("Check now"), command=lambda: self.check_updates(fetch=True, manual=True))
-            check.pack(side="right")
-            if self.checking:
-                check.state(["disabled"])
-            changes = status.get("changes") or [] if kind == "behind" else []
-            row = 2
-            if changes:
-                tk.Label(body, text=t("What is new:"), bg=PANEL, fg=MUTED, font=("Segoe UI", 8), anchor="w").grid(
-                    row=row, column=0, sticky="ew", pady=(px(4), px(4)))
-                row += 1
-                # A log: the pull request's number in mono in a column of its own (blank for a direct commit),
-                # the title in the interface font, cut to the card's width.
-                entries = tk.Frame(body, bg=PANEL)
-                entries.grid(row=row, column=0, sticky="ew")
-                entries.columnconfigure(0, weight=1)
-                lines = []
-                for index, change in enumerate(changes[:6]):
-                    entry = tk.Frame(entries, bg=PANEL)
-                    entry.grid(row=index, column=0, sticky="ew")
-                    number = f"#{change['pr']}" if change.get("pr") else ""
-                    tk.Label(entry, text=number, bg=PANEL, fg=MUTED, font=("Consolas", 9), width=6, anchor="w",
-                             padx=0).pack(side="left")
-                    label = tk.Label(entry, text="", bg=PANEL, fg=TEXT, font=("Segoe UI", 9), anchor="w", padx=0)
-                    label.pack(side="left", fill="x", expand=True, padx=(px(4), 0))
-                    title = change_line(dict(change, pr=None), limit=200)
-                    lines.append((label, title))
-                self.fit_lines(entries, lines, indent=lines[0][0].master.winfo_children()[0])
-                row += 1
-                more = status["behind"] - min(6, len(changes))
-                if more > 0:
-                    tk.Label(body, text=t("+ {n} more", n=more), bg=PANEL, fg=FAINT, font=("Segoe UI", 8),
-                             anchor="w").grid(row=row, column=0, sticky="ew", pady=(px(4), 0))
-                    row += 1
-            if kind in ("gone", "busy", "offline"):
-                tk.Label(body, text=update_note(status), bg=PANEL, fg=MUTED, font=("Segoe UI", 9), anchor="w",
-                         justify="left", wraplength=px(300)).grid(row=row, column=0, sticky="ew", pady=(0, px(4)))
-                row += 1
-            if kind == "gone":
-                holder = tk.Frame(body, bg=PANEL)
-                holder.grid(row=row, column=0, sticky="w", pady=(px(8), 0))
-                ttk.Button(holder, text=t("Open the repository setting"), command=self.open_repo_setting).pack(
-                    side="left")
-                row += 1
+            tk.Label(line, textvariable=self.last_check_var, bg=PANEL, fg=MUTED, font=("Segoe UI", F_SMALL),
+                     anchor="w").pack(side="left", padx=(px(10), 0))
+            holder = tk.Frame(line, bg=PANEL)
+            holder.pack(side="right")
+
+            def check_now():
+                if not self.checking:
+                    self.check_updates(fetch=True, manual=True)
+            self.glass_button(holder, t("Check now"), check_now).pack(side="left")
             if kind in ("behind", "zip"):
-                holder = tk.Frame(body, bg=PANEL)
-                holder.grid(row=row, column=0, sticky="w", pady=(px(12), 0))
-                PrimaryButton(holder, t("Update Mandy"), self.update, self.k, bg=PANEL).pack(side="left")
+                update = tk.Label(holder, text=t("Update Mandy"), bg=VIOLET_DEEP, fg=ON_ACCENT,
+                                  font=("Segoe UI Semibold", F_SMALL), padx=px(12), pady=px(4), cursor="hand2",
+                                  takefocus=1)
+                update.pack(side="left", padx=(px(6), 0))
+                for sequence in ("<Button-1>", "<Return>", "<space>"):
+                    update.bind(sequence, lambda _e: self.update())
+            if kind == "gone":
+                self.glass_button(holder, t("Open the repository setting"), self.open_repo_setting).pack(
+                    side="left", padx=(px(6), 0))
+            if kind in ("gone", "busy", "offline", "error"):
+                label = tk.Label(body, text=update_note(status), bg=PANEL, fg=MUTED, font=("Segoe UI", F_SMALL),
+                                 anchor="w", justify="left")
+                label.pack(fill="x", padx=(px(16), 0), pady=(px(2), 0))
+                label.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(px(160), e.width - 4)))
             self.render_rail()
 
         def dot_colour(self):
@@ -7688,29 +7852,6 @@ def run_gui() -> int:
             self.rail_dot.configure(fg=self.dot_colour())
             self.rail_checked.set(t("Checked {time}", time=time.strftime("%H:%M", time.localtime(self.last_check)))
                                   if self.last_check is not None and not self.checking else "")
-
-        def fit_lines(self, body, lines, indent=None):
-            """Each line cut with an ellipsis to the width the card gives it (less the `indent` widget before each
-            line), again when the window is resized."""
-            import tkinter.font as tkfont
-            font = tkfont.Font(family="Segoe UI", size=9)
-
-            def fit(_event=None):
-                room = body.winfo_width() - self.px(8) - (indent.winfo_reqwidth() if indent is not None else 0)
-                if room <= 1:
-                    return
-                for label, text in lines:
-                    shown = text
-                    if font.measure(shown) > room:
-                        while shown and font.measure(shown + "\u2026") > room:
-                            shown = shown[:-1]
-                        shown = shown.rstrip() + "\u2026"
-                    label.configure(text=shown)
-            for label, text in lines:
-                label.configure(text=text)
-            body.bind("<Configure>", fit)
-            job = body.after_idle(fit)
-            body.bind("<Destroy>", lambda _event: body.after_cancel(job))
 
         def last_check_text(self):
             if self.checking:
@@ -7783,9 +7924,10 @@ def run_gui() -> int:
             try:
                 args = (switch_args(for_card(self.settings, self.card_now()))
                         + [f"{k}={v}" for k, v in extra_variables(self.settings).items()])
-                self.options_var.set(t("Options: {switches}", switches=" ".join(args) or t("the defaults")))
+                self.options_var.set(" ".join(args) or t("the defaults"))
             except (AttributeError, tk.TclError):
                 pass
+            self.render_chips()
             self.refresh_dred()
 
         def refresh_dred(self):
@@ -7924,12 +8066,11 @@ def run_gui() -> int:
         def refresh_hint(self):
             self.refresh_options()
             self.refresh_memory()
-            if self.process is not None:
-                self.hint_var.set("")
-            elif not game_exe_present(self.settings["game_dir"]):
-                self.hint_var.set("")
-            else:
-                self.hint_var.set(self.settings["game_dir"])
+            folder = self.settings["game_dir"]
+            try:
+                self.game_dir_var.set(folder if folder and game_exe_present(folder) else t("Not set"))
+            except (AttributeError, tk.TclError):
+                pass
             box = getattr(self, "folder_box", None)
             if box is not None:
                 if self.process is None and not game_exe_present(self.settings["game_dir"]):
@@ -7980,6 +8121,10 @@ def run_gui() -> int:
         def set_state(self, state):
             self.state = state
             self.status_var.set(t(state))
+            try:
+                self.head_dot.configure(fg=self.state_colour())
+            except (AttributeError, tk.TclError):
+                pass
 
         def play_diagnostic(self):
             if self.process is not None:
@@ -8132,8 +8277,7 @@ def run_gui() -> int:
                 self.deps_banner.grid_remove()
                 return
             self.deps_text.set(text)
-            self.deps_banner.grid(row=0, column=0, columnspan=2, sticky="ew", padx=self.px(20),
-                                  pady=(self.px(8), 0))
+            self.deps_banner.grid(row=1, column=0, sticky="ew", padx=self.px(24), pady=(0, self.px(10)))
             # The first time this session that something is missing, the install is offered at once (one question
             # before anything is downloaded or asks Windows for rights), not only when PLAY is pressed.
             if deps_prompt_due(self.deps_missing, self.deps_prompted, self.process is not None):
@@ -8325,7 +8469,6 @@ def run_gui() -> int:
             self.set_state(state)
             self.button_hover = False
             self.draw_button()
-            self.hint_var.set("")
             process = self.process
             threading.Thread(target=self.read_output, args=(process, log, kind, what), daemon=True).start()
 
@@ -8368,6 +8511,9 @@ def run_gui() -> int:
                     continue
                 if kind == "fullcheck":
                     self.full_check_update(*value)
+                    continue
+                if kind == "runtimes":
+                    self.show_runtimes(*value)
                     continue
                 if kind == "news":
                     self.apply_news(*value)
@@ -9315,16 +9461,22 @@ def run_gui() -> int:
             frame.grid(row=row, column=column, columnspan=2 if wide else 1, sticky="nsew", padx=(left, right),
                        pady=(0, px(16)))
             frame.columnconfigure(0, weight=1)
-            head = tk.Frame(frame, bg=PANEL)
-            head.grid(row=0, column=0, columnspan=2, sticky="ew", padx=px(16), pady=(px(16), 0))
-            tk.Label(head, text=title, bg=PANEL, fg=TEXT, font=("Segoe UI Semibold", 10), anchor="w",
-                     padx=0).pack(side="left")
+            # The glass's lit rim: one pixel across the top, placed so it takes no row of the grid (Tk has no alpha,
+            # so the material is three pre-mixed colours: the face, this edge and the one-pixel LINE border).
+            tk.Frame(frame, bg=GLASS_TOP, height=1).place(relx=0, y=0, relwidth=1)
+            head = frame.head = tk.Frame(frame, bg=PANEL)
+            frame.next_row = 0
+            if title:   # a card with no title starts its rows at the top (the Play page's own head says what it is)
+                head.grid(row=0, column=0, columnspan=2, sticky="ew", padx=px(16), pady=(px(14), px(2)))
+                tk.Label(head, text=title, bg=PANEL, fg=TEXT, font=("Segoe UI Semibold", F_HEAD), anchor="w",
+                         padx=0).pack(side="left")
+                frame.next_row = 1
             if note:
                 small = tk.Label(frame, text=note, bg=PANEL, fg=MUTED, anchor="w", justify="left",
-                                 font=("Segoe UI", 9), wraplength=px(300), padx=0)
-                small.grid(row=1, column=0, columnspan=2, sticky="ew", padx=px(16), pady=(px(4), px(8)))
+                                 font=("Segoe UI", F_BODY), wraplength=px(300), padx=0)
+                small.grid(row=frame.next_row, column=0, columnspan=2, sticky="ew", padx=px(16), pady=(px(4), px(8)))
                 small.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(px(160), e.width - 4)))
-            frame.next_row = 2
+                frame.next_row += 1
             frame.rows = 0
             return frame
 
@@ -11262,45 +11414,191 @@ def run_gui() -> int:
             self.run_tool("get_fidelityfx", t("the FidelityFX download"), "Fetching the FidelityFX files")
 
         def verify_runtimes(self):
-            """Checks the runtimes against the pinned table (tools/runtimes.py) and prints what is there, in the log.
+            """Tools > Check the runtimes: the Runtimes page, then its check (the page is where the answer stays)."""
+            self.show("Runtimes")
+            self.check_runtimes()
 
-            The table is `tools/runtimes.json`: per component, its files and their SHA-256. The worker computes, the
-            main thread shows (the same reason as the NVIDIA cache probe: Tk belongs to the main thread)."""
+        # ---- Runtimes (tools/runtimes.json, tools/runtimes.py)
+
+        def build_runtimes(self):
+            """One glass card per component of the pinned table: its name, its state (verified / absent / incomplete /
+            changed), its folder, the files that do not match and Check now, Import and Folder; a banner above them
+            says how many of the eight are verified."""
+            px = self.px
+            page = self.pages["Runtimes"]
+            page.columnconfigure(0, weight=1)
+            page.rowconfigure(0, weight=1)
+            inner = self.scrolled(page, "Runtimes")
+            inner.columnconfigure(0, weight=1)
+            head = tk.Frame(inner, bg=BG)
+            head.grid(row=0, column=0, sticky="ew", padx=px(24), pady=(px(24), px(14)))
+            head.columnconfigure(1, weight=1)
+            tk.Label(head, text=t("Runtimes"), bg=BG, fg=TEXT, font=("Segoe UI Semibold", F_TITLE), anchor="w",
+                     padx=0).grid(row=0, column=0, sticky="w")
+            self.runtimes_banner = tk.Label(head, text="", bg=CHIP, fg=MUTED, font=("Segoe UI", F_BODY),
+                                            padx=px(10), pady=px(4), highlightthickness=1,
+                                            highlightbackground=CHIP_LINE)
+            self.runtimes_banner.grid(row=0, column=1, sticky="w", padx=(px(14), px(10)))
+            note = tk.Label(head, text=t("SHA-256 of the installed runtimes (DLSS, Streamline, FidelityFX...) against "
+                                         "the pinned table"), bg=BG, fg=MUTED, font=("Segoe UI", F_SMALL),
+                            anchor="w", justify="left", wraplength=px(760), padx=0)
+            note.grid(row=1, column=0, columnspan=3, sticky="w", pady=(px(4), 0))
+            note.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(px(200), e.width - 4)))
+            self.glass_button(head, t("Check now"), self.check_runtimes).grid(row=0, column=2, sticky="e")
+            self.runtimes_body = tk.Frame(inner, bg=BG)
+            self.runtimes_body.grid(row=1, column=0, sticky="nsew", padx=px(24), pady=(0, px(24)))
+            self.runtimes_body.columnconfigure(0, weight=1, uniform="runtimes")
+            self.runtimes_body.columnconfigure(1, weight=1, uniform="runtimes")
+            self.render_runtimes()
+
+        def render_runtimes(self):
+            """The components of the table, drawn from `runtimes_seen` (check_runtimes' answer): a card each, two to a
+            row, with Check now, Import and Folder."""
+            body = getattr(self, "runtimes_body", None)
+            if body is None:
+                return
+            px = self.px
+            for child in body.winfo_children():
+                child.destroy()
+            try:
+                table = runtimes_module().table()
+            except Exception as exc:   # noqa: BLE001 (a missing or broken table is said on the page)
+                tk.Label(body, text=t("Runtimes: {error}", error=exc), bg=BG, fg=MUTED, font=("Segoe UI", F_BODY),
+                         anchor="w", justify="left", wraplength=px(720)).grid(row=0, column=0, columnspan=2,
+                                                                             sticky="w")
+                self.runtimes_banner.configure(text=t("Not checked yet"), fg=MUTED)
+                return
+            seen = getattr(self, "runtimes_seen", None) or {}
+            for index, (name, comp) in enumerate(table.items()):
+                self.runtimes_card(body, index // 2, index % 2, name, comp, seen.get(name) or {})
+            total = len(table)
+            done = sum(1 for name in table if (seen.get(name) or {}).get("state") == "verifie")
+            if getattr(self, "runtimes_checking", False):
+                self.runtimes_banner.configure(text=t("Checking ..."), fg=MUTED)
+            else:
+                self.runtimes_banner.configure(text=t("{n}/{total} verified", n=done, total=total),
+                                               fg=OK if total and done == total else MUTED)
+
+        def runtimes_card(self, body, row, column, name, comp, state):
+            """One component: its name and state, its folder, the files that do not match, and its three actions."""
+            px = self.px
+            card = tk.Frame(body, bg=PANEL, highlightthickness=1, highlightbackground=LINE)
+            card.grid(row=row, column=column, sticky="nsew",
+                      padx=(px(24) if column == 0 else px(6), px(24) if column == 1 else px(6)),
+                      pady=(0, px(10)))
+            tk.Frame(card, bg=GLASS_TOP, height=1).place(relx=0, y=0, relwidth=1)
+            card.columnconfigure(0, weight=1)
+            head = tk.Frame(card, bg=PANEL)
+            head.grid(row=0, column=0, sticky="ew", padx=px(14), pady=(px(12), 0))
+            head.columnconfigure(0, weight=1)
+            label = tk.Label(head, text=comp.get("label", name), bg=PANEL, fg=TEXT,
+                             font=("Segoe UI Semibold", F_BODY), anchor="w", justify="left", padx=0,
+                             wraplength=px(240))
+            label.grid(row=0, column=0, sticky="w")
+            label.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(px(120), e.width - 4)))
+            state_name = state.get("state")
+            if state_name == "verifie":
+                state_text, ink = t("Verified"), OK
+            elif state_name == "absent":
+                state_text, ink = t("Absent"), FAINT
+            elif state_name == "modifie":
+                state_text, ink = t("Changed"), WARN
+            elif state_name == "incomplet":
+                state_text, ink = t("Incomplete"), WARN
+            else:
+                state_text, ink = t("Not checked yet"), FAINT
+            tk.Label(head, text=state_text, bg=CHIP, fg=ink, font=("Segoe UI", F_SMALL), padx=px(8), pady=px(2),
+                     highlightthickness=1, highlightbackground=CHIP_LINE).grid(row=0, column=1, sticky="e",
+                                                                               padx=(px(8), 0))
+            folder_text = state.get("folder") or self.runtime_folder(name)
+            folder = tk.Label(card, text=folder_text, bg=PANEL, fg=FAINT, font=("Consolas", F_SMALL), anchor="w",
+                              padx=0)
+            folder.grid(row=1, column=0, sticky="w", padx=px(14), pady=(px(2), 0))
+            missing = [f["name"] for f in state.get("files", []) if f["state"] != "verifie"]
+            if missing:
+                shown = ", ".join(missing[:4]) + (f" (+{len(missing) - 4})" if len(missing) > 4 else "")
+                tk.Label(card, text=shown, bg=PANEL, fg=MUTED, font=("Segoe UI", F_SMALL), anchor="w",
+                         justify="left", wraplength=px(340), padx=0).grid(row=2, column=0, sticky="w",
+                                                                         padx=px(14), pady=(px(2), 0))
+            actions = tk.Frame(card, bg=PANEL)
+            actions.grid(row=3, column=0, sticky="w", padx=px(14), pady=(px(8), px(12)))
+            self.glass_button(actions, t("Check now"), self.check_runtimes).pack(side="left")
+            for text, command in ((t("Import"), lambda: self.import_runtime(name)),
+                                  (t("Folder"), lambda: self.open_runtime_folder(name))):
+                self.quiet_button(actions, text, command).pack(side="left", padx=(px(6), 0))
+
+        def runtime_folder(self, name):
+            """The component's folder in the copy (tools/runtimes.py DEST), or "" when the table does not name it."""
+            try:
+                return runtimes_module().DEST.get(name, "")
+            except Exception:   # noqa: BLE001 (a missing table is said on the page, not raised here)
+                return ""
+
+        def check_runtimes(self):
+            """The table's files against their pinned SHA-256, on a worker thread (a hash pass over DLLs); the answer
+            comes back through the output queue, like the full file check's, and the main thread draws it. The table
+            is read as a whole (one walk of each component's folder), so a card's Check now re-checks them all."""
+            if getattr(self, "runtimes_checking", False):
+                return
+            self.runtimes_checking = True
             self.append(t("Checking the runtimes ...") + "\n")
-            answers = []
+            self.render_runtimes()
 
             def work():
                 try:
-                    here = os.path.dirname(os.path.abspath(__file__))
-                    if here not in sys.path:
-                        sys.path.insert(0, here)
-                    import runtimes  # the table next to this file (tools/runtimes.json)
-
-                    answers.append(runtimes.verify(REPO))
-                except Exception as exc:  # noqa: BLE001 (said in the log, never a crash)
-                    answers.append(exc)
-
-            def poll():
-                if not answers:
-                    try:
-                        if self.root.winfo_exists():
-                            self.root.after(150, poll)
-                    except tk.TclError:
-                        pass
-                    return
-                got = answers.pop()
-                if isinstance(got, Exception):
-                    self.append(t("Runtimes: {error}", error=got) + "\n")
-                else:
-                    for name, comp in got.items():
-                        line = f"{name}: {comp['state']}"
-                        if comp["state"] != "verifie":
-                            missing = [f["name"] for f in comp["files"] if f["state"] != "verifie"]
-                            line += " (" + ", ".join(missing[:3]) + (", ..." if len(missing) > 3 else "") + ")"
-                        self.append(line + "\n")
-
+                    result = runtimes_module().verify(REPO)
+                    self.lines.put(("runtimes", None, ("done", result, None)))
+                except Exception as exc:   # noqa: BLE001 (said in the log, never a crash)
+                    self.lines.put(("runtimes", None, ("done", None, f"{type(exc).__name__}: {exc}")))
             threading.Thread(target=work, daemon=True).start()
-            poll()
+
+        def show_runtimes(self, phase, result, error):
+            """A "runtimes" item of the output queue: the answer kept for the page (which may be rebuilt later) and a
+            one-line summary in the log, whatever the component asked for."""
+            if phase != "done":
+                return
+            self.runtimes_checking = False
+            if error is not None:
+                self.append(t("Runtimes: {error}", error=error) + "\n")
+            else:
+                self.runtimes_seen = result
+                done = sum(1 for comp in result.values() if comp.get("state") == "verifie")
+                self.append(t("{n}/{total} verified", n=done, total=len(result)) + "\n")
+            self.render_runtimes()
+
+        def import_runtime(self, name):
+            """Import: the files of one component, from a folder the player downloaded, checked against their pinned
+            SHA-256 (tools/runtimes.py import_from), then the table checked again."""
+            if getattr(self, "runtimes_checking", False):
+                return
+            folder = filedialog.askdirectory(title=t("Import"), mustexist=True)
+            if not folder:
+                return
+            self.runtimes_checking = True
+            self.append(t("Importing the files of {name} from {folder}", name=name, folder=folder) + "\n")
+            self.render_runtimes()
+
+            def work():
+                try:
+                    module = runtimes_module()
+                    module.import_from(name, folder, REPO)
+                    result = module.verify(REPO)
+                    self.lines.put(("runtimes", None, ("done", result, None)))
+                except Exception as exc:   # noqa: BLE001 (said in the log, never a crash)
+                    self.lines.put(("runtimes", None, ("done", None, f"{type(exc).__name__}: {exc}")))
+            threading.Thread(target=work, daemon=True).start()
+
+        def open_runtime_folder(self, name):
+            """Folder: the component's destination in the copy, opened in Explorer (made if it does not exist yet)."""
+            try:
+                folder = os.path.join(REPO, runtimes_module().DEST[name])
+            except Exception as exc:   # noqa: BLE001 (a table without that component: said, never raised)
+                self.append(t("Runtimes: {error}", error=exc) + "\n")
+                return
+            try:
+                open_folder(folder)
+            except OSError as exc:
+                messagebox.showwarning(t("Folder"), str(exc))
 
         def rebuild(self):
             self.run_tool("build", t("the runtime build"), "Rebuilding the runtime")
