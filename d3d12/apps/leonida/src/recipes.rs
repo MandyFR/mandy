@@ -103,9 +103,10 @@ fn seed(dir: &Path, file: &Path, shaders: &[PathBuf], learn: bool, current: u16)
     let total = all.len();
     let plan = recipes::plan(dir, all, current, learn);
     let (known, other, learned_off, to_take) = (plan.known, plan.other_settings, plan.learned_off, plan.recipes.len());
+    let missing_before = plan.missing_before;
     if to_take == 0 {
         say!(
-            "LEONIDA_PIPELINE_RECIPES: {total} recipes, {known} in the book already, {other} of other settings, {learned_off} learned ones left out: nothing to add"
+            "LEONIDA_PIPELINE_RECIPES: {total} recipes, {known} in the book already, {other} of other settings, {learned_off} learned ones left out, {missing_before} whose shader an earlier start did not find (recipes-missing.txt): nothing to add"
         );
         return Ok(());
     }

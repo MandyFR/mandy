@@ -25,8 +25,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 
-use super::{GraphicsState, LEARNED, MASKED, PIPELINES, SHADERS, STAGES, walk_entries_read, walk_shaders};
+use super::{GraphicsState, LEARNED, MASKED, PIPELINES, SHADERS, STAGES, walk_entries_read, walk_shaders, walk_shaders_read};
 use crate::pipeline::tags;
+
+/// Leonida: the recipes an earlier start could not put into the book (a container they name was not in the
+/// player's `shaders.rpf`), one key in hex a line. [`plan`] passes over them, so a start does not read and hash the
+/// whole archive again for recipes it cannot use; removing the file makes the next start look again.
+const MISSING: &str = "recipes-missing.txt";
 
 /// The shipped file's name, beside the executable.
 pub const FILE: &str = "pipeline-recipes.bin";
@@ -210,6 +215,8 @@ pub struct Plan {
     pub learned_off: usize,
     /// The containers to find, by hash, with the stage number they are filed under.
     pub need: HashMap<[u8; 32], u8>,
+    /// Passed over: an earlier start found a container they name missing ([`MISSING`]).
+    pub missing_before: usize,
 }
 
 /// Which of `recipes` the book in `dir` lacks under the settings `current` ([`tags::matches`]), and the containers
@@ -222,6 +229,11 @@ pub fn plan(dir: &Path, recipes: Vec<Recipe>, current: u16, learn: bool) -> Plan
             keys.extend(e.first_chunk::<16>().copied());
         });
     }
+    let missing: HashSet<[u8; 16]> = std::fs::read_to_string(dir.join(MISSING))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(key_from_hex)
+        .collect();
     let mut have = HashSet::new();
     walk_shaders(dir, |_, hash, _, _| {
         have.insert(hash);
@@ -230,6 +242,8 @@ pub fn plan(dir: &Path, recipes: Vec<Recipe>, current: u16, learn: bool) -> Plan
     for recipe in recipes {
         if keys.contains(&recipe.key) {
             plan.known += 1;
+        } else if missing.contains(&recipe.key) {
+            plan.missing_before += 1;
         } else if !tags::matches(recipe.tags, current) {
             plan.other_settings += 1;
         } else if recipe.learned && !learn {
@@ -271,7 +285,22 @@ pub struct Seeder {
 impl Seeder {
     pub fn new(dir: &Path, plan: Plan) -> std::io::Result<Seeder> {
         std::fs::create_dir_all(dir)?;
-        let shaders = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(SHADERS))?;
+        // A run that died while writing leaves half an entry at the end of a book file; the game cuts it off
+        // before it appends (`known.rs`), and so does this, or every entry written after it would not read back.
+        let ends = [
+            walk_shaders_read(dir, |_, _, _, _| {}),
+            walk_entries_read(&dir.join(PIPELINES), |_, _| {}),
+            walk_entries_read(&dir.join(LEARNED), |_, _| {}),
+        ];
+        for (file, end) in [SHADERS, PIPELINES, LEARNED].iter().zip(ends) {
+            let path = dir.join(file);
+            if let Some(end) = end
+                && std::fs::metadata(&path).is_ok_and(|m| m.len() > end)
+            {
+                std::fs::OpenOptions::new().write(true).open(&path)?.set_len(end)?;
+            }
+        }
+        let shaders =std::fs::OpenOptions::new().create(true).append(true).open(dir.join(SHADERS))?;
         Ok(Seeder { dir: dir.to_path_buf(), plan, found: HashSet::new(), shaders: std::io::BufWriter::new(shaders) })
     }
 
@@ -288,10 +317,13 @@ impl Seeder {
             return Ok(false);
         }
         let Ok(len) = u32::try_from(container.len()) else { return Ok(false) };
-        self.shaders.write_all(&[stage])?;
-        self.shaders.write_all(&hash)?;
-        self.shaders.write_all(&len.to_le_bytes())?;
-        self.shaders.write_all(container)?;
+        // One entry in one piece.
+        let mut entry = Vec::with_capacity(1 + 32 + 4 + container.len());
+        entry.push(stage);
+        entry.extend_from_slice(&hash);
+        entry.extend_from_slice(&len.to_le_bytes());
+        entry.extend_from_slice(container);
+        self.shaders.write_all(&entry)?;
         Ok(true)
     }
 
@@ -300,11 +332,13 @@ impl Seeder {
         self.shaders.flush()?;
         drop(self.shaders);
         let mut seeded = Seeded { containers: self.found.len(), ..Seeded::default() };
-        let (mut book, mut learned) = (Vec::new(), Vec::new());
+        let (mut book, mut learned, mut missing) = (Vec::new(), Vec::new(), String::new());
         for recipe in &self.plan.recipes {
             let there = recipe.shaders.iter().all(|(_, h)| !self.plan.need.contains_key(h) || self.found.contains(h));
             if !there {
                 seeded.missing += 1;
+                missing.push_str(&key_hex(&recipe.key));
+                missing.push('\n');
                 continue;
             }
             let to = if recipe.learned { &mut learned } else { &mut book };
@@ -317,8 +351,31 @@ impl Seeder {
                 std::fs::OpenOptions::new().create(true).append(true).open(self.dir.join(file))?.write_all(bytes)?;
             }
         }
+        if !missing.is_empty() {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.dir.join(MISSING))?
+                .write_all(missing.as_bytes())?;
+        }
         Ok(seeded)
     }
+}
+
+fn key_hex(key: &[u8; 16]) -> String {
+    key.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn key_from_hex(line: &str) -> Option<[u8; 16]> {
+    let line = line.trim();
+    if line.len() != 32 {
+        return None;
+    }
+    let mut key = [0u8; 16];
+    for (i, b) in key.iter_mut().enumerate() {
+        *b = u8::from_str_radix(line.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(key)
 }
 
 #[cfg(test)]
@@ -518,6 +575,8 @@ mod tests {
         let player = tempfile::tempdir().unwrap();
         let plan = plan(player.path(), read(&bytes).unwrap(), 0, true);
         assert_eq!((plan.recipes.len(), plan.known, plan.need.len()), (3, 0, 3));
+        // A run that died while writing left half a container entry at the end of the book: cut off first.
+        std::fs::write(player.path().join(SHADERS), [1u8, 7, 7, 7]).unwrap();
         let mut seeder = Seeder::new(player.path(), plan).unwrap();
         // The player's copy holds the vertex and pixel containers, not the compute one, and other bytes.
         assert!(!seeder.offer(b"another container of the copy").unwrap());
@@ -538,9 +597,19 @@ mod tests {
             expected.push(t.masked.key().to_owned());
         }
         assert_eq!(made, expected);
-        // The next start: both are known, the compute one still needs its container.
+        // The two containers read back whole after the cut.
+        let mut back = HashSet::new();
+        walk_shaders(player.path(), |_, hash, _, _| {
+            back.insert(hash);
+        });
+        assert_eq!(back.len(), 2);
+        // The next start: both are known, and the compute one, whose container was missing, is passed over
+        // without reading the archive again; without the note it is planned again.
         let again = super::plan(player.path(), read(&bytes).unwrap(), 0, true);
-        assert_eq!((again.known, again.recipes.len(), again.need.len()), (2, 1, 1));
+        assert_eq!((again.known, again.recipes.len(), again.need.len(), again.missing_before), (2, 0, 0, 1));
+        std::fs::remove_file(player.path().join(MISSING)).unwrap();
+        let fresh = super::plan(player.path(), read(&bytes).unwrap(), 0, true);
+        assert_eq!((fresh.recipes.len(), fresh.need.len(), fresh.missing_before), (1, 1, 0));
     }
 
     /// Recipes seen only under other settings, or learned ones with the learning off, are not taken.
