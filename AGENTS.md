@@ -106,6 +106,13 @@ Follow the claiming workflow and `ItsNotRexed/Leonida` archive pointers in
 
 ## Test without the game first
 
+**Hard rule while git.leonida.now has no CI runners:** after opening (or updating) a pull request there, run
+`scripts/run_ci_local.ps1 -Pr <N> -ExpectHead <N>=<head sha>` after reading the diff (it runs the pull request's code
+with your rights and can read your stored Git credentials: reading the diff is the only barrier). It posts its result
+as a comment on the pull request, with a token that has only the issue scope (never a repository-write one:
+CONTRIBUTING.md). Do not ask for a merge while it is red. Whoever merges runs it themselves on the current head merged into current `main`
+right before merging and merges only if it passes; a contributor's posted run never replaces that.
+
 None of these need game files. Most run in seconds — the translator suite (over 550 files) takes a few minutes on a
 multi-core machine, and native builds take longer — so run the targeted test file or crate while iterating and the
 relevant full suite once before the pull request:
