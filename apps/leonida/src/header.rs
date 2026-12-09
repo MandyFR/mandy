@@ -50,7 +50,7 @@ fn flavor(build: &str) -> &'static str {
 
 /// `leonida ...`: the build's name, its release line and its commit.
 fn leonida_line(build: &str, commit: &str) -> String {
-    format!("leonida           build {build} ({}), commit {commit}", flavor(build))
+    format!("leonida        build {build} ({}), commit {commit}", flavor(build))
 }
 
 /// `exe ...`: the program's size and SHA-256, to compare with a release's
@@ -390,7 +390,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "leonida           build v1.3.0-amd (AMD build), commit 0123456789ab",
+                "leonida        build v1.3.0-amd (AMD build), commit 0123456789ab",
                 "exe            leonida.exe 3 bytes, SHA-256 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
                 "os             Windows 10.0 build 26100",
                 "cpu            AMD Ryzen 7 7800X3D 8-Core Processor, 16 logical processors",
@@ -431,7 +431,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "leonida           build dev (a development build, not a release), commit unknown",
+                "leonida        build dev (a development build, not a release), commit unknown",
                 "exe            leonida.exe could not be read for its SHA-256",
                 "os             version unknown",
                 "cpu            model unknown",
