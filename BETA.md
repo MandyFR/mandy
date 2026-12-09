@@ -13,6 +13,12 @@ its commit), plus the build below.
 
 ## This build
 
+- Updated on 2026-12-09 (batch 6): three documentation pull requests fold measurements into `findings.md` (#3536: the
+  process's memory, the thin lists' time, the masked twins' wait budget; #3528: an eight-core PC with an 8 GB card and
+  16 GB of RAM; #3311: an 8 GB RTX 4060 through a night of gate runs), #3510 caps texture passes in `play-nvidia.ps1`'s
+  play set (24 ms a pass, 8 ms a frame, as Darner's launcher sets them; a texture may show a frame or two later in a
+  burst), and #3457 adds diagnostics only. Checks: the workspace's `cargo check --locked` and the play script's own
+  test, `tests/test_play_texture_smoothing.py`.
 - Updated on 2026-12-09 (port, paid lot): the replacement rules by shader hash now run (`6553721062`), and `hle` got
   its input and settings parents (`738a43b704`): SDL pads, input counters, the F10 menu and the storage queue depth.
   Both are behind `vodka`, off by default. **The shader translator's fingerprint changed again**: the next start
@@ -97,6 +103,11 @@ its commit), plus the build below.
 
 | Pull request | Head | What it does | On by default here? | How to turn it off |
 |---|---|---|---|---|
+| #3536 | `f9b35a794` | `findings.md`: the recent measurements folded in (the process's memory, the thin lists' time, the masked twins' wait budget), corrected against `main` | not a behaviour | no switch |
+| #3528 | `8f282af9c` | `findings.md`: an eight-core PC with an 8 GB card and 16 GB of RAM, through gate runs and switches | not a behaviour | no switch |
+| #3311 | `1bf14ce71` | `findings.md`: an 8 GB RTX 4060 through a night of gate runs, its switches measured | not a behaviour | no switch |
+| #3510 | `7373f449e` | `play-nvidia.ps1`'s play set caps texture passes: 24 ms a pass and 8 ms a frame, as Darner's launcher sets them | yes (both numbers are in the play set) | `LEONIDA_TEXTURE_FRAME_MS=0` takes the frame ceiling off; `LEONIDA_TEXTURE_STAGE_MS=250` restores a pass's 250 ms |
+| #3457 | `2cd4c0d55` | diagnostics: the texture queue's class 1 split (never uploaded, waiting for a re-look), the slots held for card room, first arrivals and the last pass's room, on the diagnostics build's five-second line | diagnostics only (`diag` build); nothing drawn changes | no switch |
 | #3663 | `14283168f` | `LEONIDA_WC_NO_BACK_ANY=1`: the write-combined path `LEONIDA_WC_NO_BACK` takes with a card-side buffer is taken where there is none (2-4 GB cards with `LEONIDA_CARD_BUFFERS_MB=0`) | **no**: a switch for 2-4 GB cards | it is off: `LEONIDA_WC_NO_BACK_ANY=1` turns it on |
 | #2999 | `a3e8e99a5` | `play-nvidia.ps1` says, when DLSS is asked for and no card is named, that Windows' default card may not be the NVIDIA one (a note, not a query) | always: two lines printed at start | no switch |
 | #3611 | `d3be81818` | the Vulkan runtime keeps the frame it composed readable when the present comes back out of date, instead of dropping the sample | yes (it is the fix) | no switch |
