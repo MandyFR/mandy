@@ -494,7 +494,7 @@ def _luma_text(s: dict) -> str:
 def render(m: dict) -> str:
     """The PICTURE block as text: numbers and classes only."""
     f = m["frame"]
-    lines = ["PICTURE | <date UTC> | <GitHub handle> | AI-assisted: <tool>"]
+    lines = ["PICTURE | <date UTC> | <forge handle> | AI-assisted: <tool>"]
     frame = f"{f['width']}x{f['height']}"
     if m["reference"]:
         frame += f" | reference {m['reference']['width']}x{m['reference']['height']}"

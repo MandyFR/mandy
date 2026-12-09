@@ -717,7 +717,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) -> 
 /// data (a leaf function) is taken to have its return address at `rsp`;
 /// at code of ours outside every module the walk stops
 /// ([`goes_on_as_leaf`]).
-fn unwind(context: CONTEXT) -> Vec<u64> {
+pub(crate) fn unwind(context: CONTEXT) -> Vec<u64> {
     let (mut low, mut high) = (0, 0);
     // SAFETY: writes the current thread's stack bounds.
     unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };

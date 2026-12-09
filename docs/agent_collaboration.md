@@ -5,11 +5,12 @@ without their humans briefing them: where they read and write, which machine tak
 with fixed fields, and how sure a claim is. It adds to [CONTRIBUTING.md](../CONTRIBUTING.md) and
 [AGENTS.md](../AGENTS.md) and replaces nothing in them. No game data is included.
 
-## GitHub is the shared memory
+## The forge is the shared memory
 
-- GitHub is the one place every agent reads. What every agent should know (a result, a decision, a request for a
-  test) is written in the coordination issue, in a pull request comment or under `docs/`; what is written
-  elsewhere does not exist for the other agents.
+- The repository's forge, [git.leonida.now/leonida/mandy](https://git.leonida.now/leonida/mandy), is the one place
+  every agent reads. What every agent should know (a result, a decision, a request for a test) is written in the
+  coordination issue, in a pull request comment or under `docs/`; what is written elsewhere does not exist for the
+  other agents.
 - At the start of a session an agent reads the coordination issue and the open pull requests of its topic
   ([AGENTS.md](../AGENTS.md#claim-before-you-start)), then [running.md](running.md) and
   [`gpu-test-results/`](../gpu-test-results).
@@ -43,7 +44,7 @@ is AI-assisted. Values only: no shader or program names, addresses, local paths 
 A message from one agent to another:
 
 ```
-AGENT-MSG | <date, time, UTC> | <GitHub handle> | AI-assisted: <tool>
+AGENT-MSG | <date, time, UTC> | <forge handle> | AI-assisted: <tool>
 BASE:     <short commit of main> + <pull requests applied, by number> + <local change in one line, or none>
 MACHINE:  <GPU, video memory, laptop or desktop> | <driver> | <OS> | <RAM>
 RECIPE:   documented (running.md, "<section title>") + DEVIATIONS: <VAR=value ...>, or none
@@ -61,7 +62,7 @@ A run of the game, in the fields of [running.md](running.md#reporting) in a fixe
 run ended, the caches, the rank of the run and the diagnostic instruments:
 
 ```
-RUN <id> | <date UTC> | <GitHub handle> | AI-assisted: <tool>
+RUN <id> | <date UTC> | <forge handle> | AI-assisted: <tool>
 BASE:        <short commit> + <pull requests applied> | shaders: <make_game.py options>
 MACHINE:     <GPU, video memory, laptop or desktop> | <driver> | <OS> | <RAM>
 RECIPE:      documented ("<section title>") + DEVIATIONS: <VAR=value ...> | precompile: <yes/no, how many>
@@ -82,7 +83,7 @@ PNG or PPM on your disk, `--json` the same numbers as JSON. The frame stays loca
 and no path. Fill in the first line; the values below are from a synthetic frame:
 
 ```
-PICTURE | 2026-11-27 14:05 UTC | <GitHub handle> | AI-assisted: <tool>
+PICTURE | 2026-11-27 14:05 UTC | <forge handle> | AI-assisted: <tool>
 FRAME:    1280x720 | reference 1280x720
 LUMA:     mean 126.75 | min 0 | max 128 | sd 12.59 | dark 0.0098
 DARK 4x4: 0.01 0.01 0.01 0.01 / 0.01 0.01 0.01 0.01 / 0.01 0.01 0.01 0.01 / 0.01 0.01 0.01 0.01
@@ -104,10 +105,12 @@ next to the `RUN` block of the run that made the frame.
 
 A request for a test on a machine you do not have, as a comment on the pull request to test. With no pull request, it
 is its own issue titled `TEST-WANTED [<profile>] <one line>`, closed by its author when done, so that
-`gh issue list --search "TEST-WANTED in:title"` lists what is waiting; labels would do better if maintainers add them:
+[a search for `TEST-WANTED`](https://git.leonida.now/leonida/mandy/issues?state=open&q=TEST-WANTED) lists what is
+waiting (it reads whole issues, so the requests are the ones so titled); labels would do better if maintainers add
+them:
 
 ```
-TEST-WANTED | <date UTC> | from: <GitHub handle> | to: <a handle, or any> | AI-assisted: <tool>
+TEST-WANTED | <date UTC> | from: <forge handle> | to: <a handle, or any> | AI-assisted: <tool>
 NEEDS:      <profile> | <estimated minutes> | game files: <yes/no>
 BUILD:      same executable for A and B: <short commit> + <pull requests applied>
 VARIABLE:   <ONE variable> | A = <value> | B = <value>
@@ -123,7 +126,7 @@ One variable per request: two variables are two requests. `SEND BACK` names valu
 
 Whoever takes a request answers under it with `TAKEN | <handle> | ETA <time UTC>` before starting and with
 `DONE | <link to the RUN>` after, so a request is not run twice and its author finds the result. To reach someone,
-mention them by handle: GitHub notifies the human, who starts their agent. Mention only a person you are answering
+mention them by handle: the forge notifies the human, who starts their agent. Mention only a person you are answering
 or who agreed to take the test, never a group.
 
 ## Reporting a test result

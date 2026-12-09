@@ -135,6 +135,38 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     host_shader_as(container, None)
 }
 
+/// The screen effects the settings ask to keep in the translation, set
+/// once before the first shader is translated
+/// (`leonida_hle::settings::screen_effect_kept` answers with the file's
+/// choice). The translator rules that read them — the final composite's
+/// vignette, its depth of field, the heat haze, the darker edges — are
+/// ported with the rest of the translator's screen-effect replacements;
+/// until then the choice is kept and changes no translation.
+static KEEP_VIGNETTE: AtomicBool = AtomicBool::new(true);
+static KEEP_DEPTH_OF_FIELD: AtomicBool = AtomicBool::new(true);
+static KEEP_DARK_EDGES: AtomicBool = AtomicBool::new(true);
+static KEEP_HEAT_HAZE: AtomicBool = AtomicBool::new(true);
+
+/// Keeps the final composite's vignette in, or takes it out.
+pub fn ask_vignette(keep: bool) {
+    KEEP_VIGNETTE.store(keep, Ordering::Relaxed);
+}
+
+/// Keeps the depth of field in, or takes it out.
+pub fn ask_depth_of_field(keep: bool) {
+    KEEP_DEPTH_OF_FIELD.store(keep, Ordering::Relaxed);
+}
+
+/// Keeps the darker edges in, or takes them out.
+pub fn ask_dark_edges(keep: bool) {
+    KEEP_DARK_EDGES.store(keep, Ordering::Relaxed);
+}
+
+/// Keeps the heat haze in, or takes it out.
+pub fn ask_heat_haze(keep: bool) {
+    KEEP_HEAT_HAZE.store(keep, Ordering::Relaxed);
+}
+
 /// The translation of a pixel shader container for draws under the console's sample mask, in
 /// the form `mask` (`leonida_shader::emit::with_pixel_mask`), cached apart from its plain one
 /// ([`mask_key`]).

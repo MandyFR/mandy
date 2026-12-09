@@ -39,6 +39,8 @@ use windows::core::PCSTR;
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+pub mod recipes;
+
 const SHADERS: &str = "known-shaders.bin";
 const PIPELINES: &str = "known-pipelines.bin";
 /// The pipelines the game made that the title never created ([`learn`]), as [`PIPELINES`].

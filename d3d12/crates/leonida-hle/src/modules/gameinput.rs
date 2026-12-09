@@ -26,6 +26,18 @@ use crate::{HleExport, HleModule};
 mod family;
 mod hid;
 mod kbm;
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet
+pub(crate) mod menumouse;
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet
+pub mod mnk;
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet
+mod script;
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet: its report is not registered until the hub counts what it reads
+mod stats;
 mod tape;
 mod taps;
 
@@ -103,6 +115,23 @@ const DEVICES: usize = MOUSE + 1;
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
+
+/// Whether a pad of the host's (not the keyboard's stand-in) has pressed
+/// anything since the start. `stats` reads it; nothing sets it yet (the
+/// counter of the ported hub's `Packets`, which feeds it, comes with the
+/// input parent merge).
+#[cfg(feature = "vodka")]
+static HOST_PAD_USED: AtomicBool = AtomicBool::new(false);
+/// Per host slot: the times the host's state for it changed (its packet
+/// number), since the last report. `stats` reads it; see [`HOST_PAD_USED`]
+/// for what feeds it.
+#[cfg(feature = "vodka")]
+static HOST_PACKETS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
+/// Per host slot: by how much its packet number rose since the last report
+/// (above [`HOST_PACKETS`]: the host's state changed more than once between
+/// two polls). `stats` reads it; see [`HOST_PAD_USED`].
+#[cfg(feature = "vodka")]
+static HOST_PACKET_STEPS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
 
 /// The keyboard's stand-in gamepad as it was before `kbm` (`LEONIDA_KBM=classic` brings it back): (virtual key,
 /// button), in Leonida's layout (the one its Vulkan runtime's

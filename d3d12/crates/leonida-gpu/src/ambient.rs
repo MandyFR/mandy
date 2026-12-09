@@ -425,11 +425,21 @@ const SOURCE: &str = r#"
 #else
 #define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #endif
+// (The depth-aware estimate's `grid`: cells as fine as the points, CX and CY
+// given before this text.)
+#ifndef FINE_GRID
 #define CX 64
 #define CY 36
+#endif
 #define CELLS (CX * CY)
 #define PX 160
 #define PY 90
+#ifdef DEPTH_WEIGHT
+// (The depth-aware estimate's `depth`.) From DEPTHS on, seven a cell: the
+// depth of each of the 25 places of the cell the keep reads, written by
+// `place` from the resolve's depth (0 until then).
+#define DEPTHS (2 * CELLS + 1)
+#endif
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
@@ -481,23 +491,62 @@ RWTexture2D<float3> radiance : register(u0);
 [RootSignature(RS)]
 [numthreads(8, 4, 1)]
 void keep(uint3 at : SV_DispatchThreadID) {
+#ifdef FINE_GRID
+    if (at.x >= CX || at.y >= CY) return;
+#endif
     uint w, h;
     radiance.GetDimensions(w, h);
     float3 sum = 0;
+#ifdef DEPTH_WEIGHT
+    // The places at the depth the cell is placed at count, those of what lies
+    // behind or before it hardly: a cell on a car's edge does not hold the
+    // sunlit street beyond it at the car's place. The weight is the one
+    // `raise` takes the four points around by. (No depth placed yet: all alike.)
+    uint cell = at.y * CX + at.x;
+    float ref = cells[CELLS + 1 + cell].z;
+    float whole = 0;
+#endif
     for (uint y = 0; y < 5; y++) for (uint x = 0; x < 5; x++) {
         uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
         float3 c = max(radiance[p], 0.0);
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
         // Lamps and glints count, but not for everything.
+#ifdef DEPTH_WEIGHT
+        uint s = y * 5 + x;
+        float z = cells[DEPTHS + cell * 7 + s / 4][s & 3];
+        float wgt = ref > 0.0 && z > 0.0 ? 1.0 / (0.02 + abs(z - ref) / ref) : 1.0;
+        sum += wgt * (c / max(1.0, dot(c, LUMA) / 20.0));
+        whole += wgt;
+#else
         sum += c / max(1.0, dot(c, LUMA) / 20.0);
+#endif
     }
+#ifdef DEPTH_WEIGHT
+    cells[cell] = float4(sum / max(whole, 1e-6), 1.0);
+#else
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
+#endif
 }
+#ifdef FINE_GRID
+// Six times the cells: one thread would take them in a row.
+groupshared float3 mean_part[256];
+[RootSignature(RS)]
+[numthreads(256, 1, 1)]
+void mean(uint3 lane : SV_GroupThreadID) {
+    float3 part = 0;
+    for (uint k = lane.x; k < CELLS; k += 256) part += cells[k].rgb;
+    mean_part[lane.x] = part;
+    GroupMemoryBarrierWithGroupSync();
+    if (lane.x != 0) return;
+    float3 sum = 0;
+    for (uint i = 0; i < 256; i++) sum += mean_part[i];
+#else
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void mean() {
     float3 sum = 0;
     for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
+#endif
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
     // (`jump` > 0: a change of more than that factor either way is
@@ -515,9 +564,28 @@ void mean() {
 [RootSignature(RS)]
 [numthreads(8, 4, 1)]
 void place(uint3 at : SV_DispatchThreadID) {
+#ifdef FINE_GRID
+    if (at.x >= CX || at.y >= CY) return;
+#endif
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(CX, CY)), size);
     cells[CELLS + 1 + at.y * CX + at.x] = float4(p, p.z * p.z);
+#ifdef DEPTH_WEIGHT
+    // The depth at each of the places the next keep reads (as it finds them,
+    // by their share of the picture).
+    uint cell = at.y * CX + at.x;
+    for (uint k = 0; k < 7; k++) {
+        float4 z4 = 0;
+        for (uint j = 0; j < 4; j++) {
+            uint s = k * 4 + j;
+            if (s < 25) {
+                float2 o = (float2(s % 5, s / 5) + 0.5) / 5.0;
+                z4[j] = seen(int2((float2(at.xy) + o) * size / float2(CX, CY)), size).z;
+            }
+        }
+        cells[DEPTHS + cell * 7 + k] = z4;
+    }
+#endif
 }
 #endif
 
@@ -744,10 +812,120 @@ void raise(uint3 at : SV_DispatchThreadID) {
 /// The passes' root constants, in dwords (the `Set` buffer of [`SOURCE`]).
 const WORDS: u32 = 20;
 
-/// Bytes of the cells' buffer and of the points'.
+/// Bytes of the cells' buffer and of the points' (the cells' with the
+/// depth-aware parts off: [`Aware::cell_bytes`] sizes it).
+#[cfg(test)]
 const CELLS: u64 = 64 * 36;
+#[cfg(test)]
 const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
+
+/// Leonida: what of the depth-aware estimate is asked for
+/// (`LEONIDA_AMBIENT_DEPTH_AWARE`; off by default, read once when the passes
+/// are made). `1` (or `on`, `true`): `depth` alone; `all`: both parts;
+/// otherwise a comma list of `depth` and `grid`. Off, the passes are compiled from the same text as
+/// before and give the same picture.
+///
+/// Why: in the shade beside a sunlit place (a car under a bridge, a sunlit
+/// street beyond it) a light seam showed around the car's outline on the
+/// road and its sills were too bright; with `LEONIDA_AMBIENT=0` both went.
+/// Each of the 64x36 cells averages 25 places of the picture (about 30x30
+/// pixels at 1080p) whatever their depth, and is put at the place of its
+/// centre: a cell on the car's edge holds the sunlit street seen beyond the
+/// car, put at the car, and the points of the road and sills around it take
+/// it, being close to it.
+///
+/// - `depth`: each place a cell averages counts by how near its depth is to
+///   the cell's own (the weight `raise` takes the four points around by,
+///   `1 / (0.02 + |z - z_cell| / z_cell)`); `place` notes the depths of the
+///   25 places, from the resolve's depth, for the next keep.
+/// - `grid`: cells as fine as the 160x90 points (about 12x12 pixels at
+///   1080p), so a cell straddles less; the gather then reads six times the
+///   cells, about six times its card time.
+///
+/// TrustNo1/Darner's reflection estimate (`DARNER_AMBIENT_SPECULAR`, its
+/// `reflect_light`, GPL-3.0-or-later) is what pointed here: it takes the
+/// light at a texel between the four points around by that depth weight;
+/// this applies the same weight one step before, inside the cells.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) struct Aware {
+    /// Places of a cell weighted by their depth.
+    pub(crate) depth: bool,
+    /// 160x90 cells instead of 64x36.
+    pub(crate) grid: bool,
+}
+
+impl Aware {
+    const OFF: Aware = Aware { depth: false, grid: false };
+
+    /// Cells across and down.
+    fn grid_size(self) -> (u32, u32) {
+        if self.grid { (160, 90) } else { (64, 36) }
+    }
+
+    fn cells(self) -> u64 {
+        let (x, y) = self.grid_size();
+        u64::from(x) * u64::from(y)
+    }
+
+    /// Bytes of the cells' buffer: the cells' light and places, the slow mean
+    /// and, with `depth`, seven float4 of depths a cell.
+    fn cell_bytes(self) -> u64 {
+        let cells = self.cells();
+        (2 * cells + 1 + if self.depth { 7 * cells } else { 0 }) * 16
+    }
+
+    /// Groups of the keep and the place (8x4 threads, a cell each).
+    fn cell_groups(self) -> (u32, u32) {
+        let (x, y) = self.grid_size();
+        (x.div_ceil(8), y.div_ceil(4))
+    }
+
+    /// The defines put before [`SOURCE`] (none when off).
+    fn defines(self) -> String {
+        let mut text = String::new();
+        if self.grid {
+            text.push_str("#define FINE_GRID\n#define CX 160\n#define CY 90\n");
+        }
+        if self.depth {
+            text.push_str("#define DEPTH_WEIGHT\n");
+        }
+        text
+    }
+}
+
+/// [`Aware`] from the setting's text.
+fn parse_aware(set: &str) -> Aware {
+    let set = set.trim().to_ascii_lowercase();
+    match set.as_str() {
+        "" | "0" | "off" | "false" => return Aware::OFF,
+        // `1` is the cheap part alone: `grid` costs about six times the gather's card time, so it is asked for by
+        // name (or `all`), never turned on unseen.
+        "1" | "on" | "true" => return Aware { depth: true, grid: false },
+        "all" => return Aware { depth: true, grid: true },
+        _ => {}
+    }
+    let mut aware = Aware::OFF;
+    for part in set.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        match part {
+            "depth" => aware.depth = true,
+            "grid" => aware.grid = true,
+            other => tracing::warn!(part = other, "LEONIDA_AMBIENT_DEPTH_AWARE: not depth or grid, left out"),
+        }
+    }
+    aware
+}
+
+fn aware() -> Aware {
+    static SET: OnceLock<Aware> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let aware = parse_aware(&std::env::var("LEONIDA_AMBIENT_DEPTH_AWARE").unwrap_or_default());
+        if aware != Aware::OFF {
+            tracing::info!(depth = aware.depth, grid = aware.grid, "the stand-in's estimate is depth-aware (LEONIDA_AMBIENT_DEPTH_AWARE)");
+        }
+        aware
+    })
+}
 
 struct Pass {
     root: ID3D12RootSignature,
@@ -762,6 +940,8 @@ struct Pass {
     reflect: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
+    /// What the passes were made with ([`aware`]).
+    aware: Aware,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
@@ -814,13 +994,27 @@ fn source(part: &str, [magenta, green, blue, near, cosine]: [bool; 5]) -> String
     )
 }
 
+/// [`source`] with the depth-aware parts asked for ([`Aware`]); off, the same text.
+fn source_aware(part: &str, options: [bool; 5], aware: Aware) -> String {
+    let text = source(part, options);
+    if aware == Aware::OFF { text } else { format!("{}{text}", aware.defines()) }
+}
+
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
+    make_aware(device, buffer, aware())
+}
+
+fn make_aware(
+    device: &ID3D12Device,
+    buffer: impl Fn(u64) -> Option<ID3D12Resource>,
+    aware: Aware,
+) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut resolve_root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
         let (green, blue) = colour_drops();
         let options = [crate::toggled!("LEONIDA_AMBIENT_MAGENTA"), green, blue, near_found(), cosine()];
-        let code = crate::host::compile(&source(part, options), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&source_aware(part, options, aware), entry, s!("cs_5_1"))?;
         let root = if matches!(part, "PLACE" | "GATHER" | "RAISE") { &mut resolve_root } else { &mut root };
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
@@ -853,8 +1047,9 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         air,
         reflect,
-        cells: made(CELL_BYTES)?,
+        cells: made(aware.cell_bytes())?,
         points: made(POINT_BYTES)?,
+        aware,
     })
 }
 
@@ -981,9 +1176,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
         };
+        let (cx, cy) = pass.aware.cell_groups();
         match role {
             Role::Radiance => {
-                run(&pass.keep, 8, 9, 1);
+                run(&pass.keep, cx, cy, 1);
                 uav_barrier(l, Some(&pass.cells));
                 run(&pass.mean, 1, 1, 1);
                 uav_barrier(l, Some(&pass.cells));
@@ -999,7 +1195,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
             Role::Resolve => {
                 if constant == 0.0 {
-                    run(&pass.place, 8, 9, 1);
+                    run(&pass.place, cx, cy, 1);
                     uav_barrier(l, Some(&pass.cells));
                     run(&pass.gather, 20, 12, 1);
                 }
@@ -1174,3 +1370,7 @@ mod tests {
 #[cfg(test)]
 #[path = "ambient/raise_readback.rs"]
 mod raise_readback;
+
+#[cfg(test)]
+#[path = "ambient/depth_aware.rs"]
+mod depth_aware;

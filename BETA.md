@@ -13,6 +13,33 @@ its commit), plus the build below.
 
 ## This build
 
+- Updated on 2026-12-09 (batch 5): #3663 adds `LEONIDA_WC_NO_BACK_ANY=1`: the write-combined path that
+  `LEONIDA_WC_NO_BACK` takes when the title's buffer has a card-side copy is taken where it has none, which is the
+  case for 2-4 GB cards started with `LEONIDA_CARD_BUFFERS_MB=0`. Off by default; a player who does not set it sees
+  no change.
+- Updated on 2026-12-09 (batch 4): two corrections. #2999 prints a note when DLSS is asked for and no card is named
+  (Windows' default card may be the integrated chip, where DLSS cannot start). #3611 keeps the frame the Vulkan
+  runtime composed readable when the present comes back out of date, instead of dropping the sample. Checks: the
+  workspace's `cargo check --locked`, `tests/test_leonida_launcher.py`, `tests/test_win_launchers.py`, and `gta6rt`
+  built in RelWithDebInfo.
+- Updated on 2026-12-09 (later): the launcher's glass pass (`d0a18f30e9`): rounded cards and soft shadows drawn with
+  Pillow, a halo background, compact label/value rows, a footer that no longer clips, one caption instead of two, and
+  the Runtimes page in two columns. Without Pillow (or in `LEONIDA_LAUNCHER_FLAT=1`) it keeps the flat look.
+- Updated on 2026-12-09 (batch 3): five pull requests closed as in beta. Two add files: #2985 (a GPU test record,
+  RTX 5050 on Windows 11) and #3665 (the group-packing times on the card in `findings.md`: k=2 or 4, not 8). The
+  three others are already in beta by their content, so their merge only records the head: #3419 (the game gate's
+  retry and driver control), #3429 (naming the module behind a missed heap view record) and #3539 (valid ambient
+  light channels kept). Nothing to rebuild and nothing changes for players: a record, documentation and tools only.
+- Updated on 2026-12-09: the launcher's second pass (`9e1f7c05d1`): `Jouer` gets a state dot and chips, label/value
+  rows and a one-line update bar, `Sortie` a short toolbar, the rail drawn glyphs, and a `Runtimes` page with one card
+  per component of `tools/runtimes.json` (Verify / Import / Folder, and a checked count). Pillow ships with the build
+  (`07dc994639`); a source checkout installs it in the background at startup and keeps the flat look until it lands.
+- Updated on 2026-12-09: the expensive half of the port (`87984eb9a5`), off by default behind `vodka`: the settings
+  layer, the input statistics, the prompts and three shader modules, with the seam that lets them compile. 24 files
+  that need APIs this tree does not carry stay undeclared; the commit lists them and says why.
+- **Expect one long first start after this update.** The port changes the shader translator's fingerprint: the cached
+  translations no longer count, and the first start translates every shader again and builds their pipelines once more
+  (about an hour on some PCs, minutes on others). It is expected, it happens once, and it stays valid afterwards.
 - Built on 2026-12-08 from `beta2` at `5160693e93`: beta2 (the memory work, with the vehicle spawn wait) promoted into beta by a commit that keeps both histories and takes beta2's tree (`a19b0801ed`).
 - Updated on 2026-12-08: held holes (`LEONIDA_HOLES_KEPT=all`) and pipeline tags (`LEONIDA_PIPELINE_TAGS=1`) on by default (`334d7a6f2e`).
 - Updated on 2026-12-08: NVIDIA's shader heap raised at every NVIDIA start, with or without ray tracing (#3637, `0a4d031100`).
@@ -66,6 +93,14 @@ its commit), plus the build below.
 
 | Pull request | Head | What it does | On by default here? | How to turn it off |
 |---|---|---|---|---|
+| #3663 | `14283168f` | `LEONIDA_WC_NO_BACK_ANY=1`: the write-combined path `LEONIDA_WC_NO_BACK` takes with a card-side buffer is taken where there is none (2-4 GB cards with `LEONIDA_CARD_BUFFERS_MB=0`) | **no**: a switch for 2-4 GB cards | it is off: `LEONIDA_WC_NO_BACK_ANY=1` turns it on |
+| #2999 | `a3e8e99a5` | `play-nvidia.ps1` says, when DLSS is asked for and no card is named, that Windows' default card may not be the NVIDIA one (a note, not a query) | always: two lines printed at start | no switch |
+| #3611 | `d3be81818` | the Vulkan runtime keeps the frame it composed readable when the present comes back out of date, instead of dropping the sample | yes (it is the fix) | no switch |
+| #2985 | `eed587858` | a GPU test record: NVIDIA GeForce RTX 5050 on Windows 11 | record only | no switch |
+| #3665 | `b04f7a3bf` | `findings.md`: group packing timed on the card (k=2 or 4, not 8), and what memory-heavy programs keep | not a behaviour | no switch |
+| #3419 | `a464a9f74` | tools: the game gate retries a pre-world launch and requires driver control for the world; docs and tests with it | tools only, always (already in beta by its content) | no switch |
+| #3429 | `f4b9b83b1` | d3d12-gpu: the module behind a missed heap view record is named, and copies carrying a tag off the slot grid are counted | diagnostics only (already in beta by its content) | no switch |
+| #3539 | `fac6e85d7` | leonida-gpu: the ambient light's valid channels are kept when a readback returns them | yes (it is the fix; already in beta by its content) | no switch |
 | #3399 | `4b9a9c1bd` | the title's graphics heap gets a write-only twin in the card's memory (needs resizable BAR) | **no** (turned off again on 2026-12-04: about 40 % fewer frames a second on an RTX 3090, the card reading the heap from upload memory) | it is off: `LEONIDA_HEAP_TWIN=1` turns it on to test it |
 | #3400 | `404daa462` | keeps 512 MB under Windows' video memory budget on cards under 7.5 GB | yes, on those cards only | `LEONIDA_VRAM_MARGIN_MB=0` |
 | #3415 | `6e80a61d1` | DLSS mip bias: the title's textures pick sharper mip levels to match the output size when DLSS upscales | yes (beta default), while DLSS upscales | `LEONIDA_MIP_BIAS=0` (`auto-soft` is milder); takes full effect from the next start |

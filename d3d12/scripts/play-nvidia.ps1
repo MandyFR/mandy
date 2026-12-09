@@ -536,6 +536,13 @@ if ($Resolution -or $Lowest) {
     elseif ($askedOutput -match '^\s*native\s*$') { }
     elseif ($More.ContainsKey('LEONIDA_OUTPUT') -and "$($More.LEONIDA_OUTPUT)" -match '^\s*\d+[xX](\d+)\s*$') { $outHeight = [int]$Matches[1] }
     elseif ($auto = Get-AutoOutput) { $outHeight = $auto[1] }
+    if ($Lowest -and [int]$height -gt $outHeight) {
+        # A lowest height above the output is lowered to it (a scale of 1), not refused: a small or portrait screen
+        # (1366x768, 1600x900, 1600x2560) gets an auto output of 720p, and the default -Lowest 1080 of Series X
+        # without DLSS stopped the game from starting there. An explicit -Resolution is still refused below.
+        Write-Host "That console outputs ${outHeight}p here: ${height}p is above it, ${outHeight}p is used." -ForegroundColor Yellow
+        $height = "$outHeight"
+    }
     if ([int]$height -gt $outHeight) {
         Write-Host "That console outputs ${outHeight}p: ${height}p is above it."
         exit 1
@@ -673,6 +680,21 @@ if (-not $MotionBlur) {
     $settings.LEONIDA_SKIP_PIPELINES = if ($settings.LEONIDA_SKIP_PIPELINES) { "$($settings.LEONIDA_SKIP_PIPELINES),$mb" } else { $mb }
 }
 if ($Adapter) { $settings.LEONIDA_ADAPTER = $Adapter }
+elseif ($wantDlss -and -not $More.ContainsKey('LEONIDA_ADAPTER')) {
+    # Windows' default card is what the layer takes when no card is named, and on a PC
+    # whose monitor hangs off the motherboard that is the integrated chip: DLSS cannot
+    # start on it (the SDK answers NVSDK_NGX_Result_FAIL_FeatureNotSupported), so the
+    # picture is the stretch and nothing says why. Say it here instead - as a note, not a
+    # query: the launcher does not ask Windows which cards there are (WMI can take a
+    # second, and tests/test_win_launchers.py refuses a launcher that queries CIM for it).
+    # `$More` is checked because it is merged into `$settings` below, after this: with
+    # `-More @{LEONIDA_ADAPTER='5070'}` the run does name a card and this note would be a
+    # lie (andrew-ai's dry runs at a4f3bd011).
+    # If #3049 lands, the no-adapter case picks the high-performance card and the sentence
+    # below becomes wrong for exactly the case it warns about; reword it there.
+    Write-Host '  No -Adapter: Windows'' default card is used, which may not be the NVIDIA one.'
+    Write-Host '  If the picture comes up stretched, name it (-Adapter 4090, or -Adapter ''#1'').'
+}
 if ($PSBoundParameters.ContainsKey('WindowsBarMB')) {
     $settings.LEONIDA_WINDOWS_BAR_MB = $WindowsBarMB.ToString([Globalization.CultureInfo]::InvariantCulture)
 } else {
@@ -809,6 +831,7 @@ if (-not $DryRun -and $menu.Count -ne $menuRead) {
         Write-Host "The F1 menu file was not updated ($($_.Exception.Message)): this start runs with the command line's values, and the file keeps the menu's."
     }
 }
+$shippedRecipes = Join-Path $root 'pipeline-recipes.bin'
 # Leonida: the runs write down the pipelines the title creates (pipeline/known.rs), for the precompile below.
 if (-not $NoPrecompile) { $settings.LEONIDA_PIPELINE_BOOK = '1' } else { $settings.LEONIDA_PIPELINE_BOOK = '0' }
 # -More wins over the menu, except on a SAVE AND RESTART: there it is the start before's -More again, and a value
@@ -1318,6 +1341,17 @@ $toml = Join-Path $root 'leonida.toml'
 if (-not $env:LEONIDA_CACHE_DIR -and -not ((Test-Path $toml) -and (Select-String -Path $toml -Pattern '^\s*cache_dir\s*=' -Quiet))) {
     $env:LEONIDA_CACHE_DIR = Join-Path $env:LOCALAPPDATA 'Leonida\cache-nvidia-2'
 }
+# Leonida: the first start with the shipped pipeline list (d3d12\pipeline-recipes.bin) makes every pipeline of it
+# before the game, and no option skips it (-NoPrecompile included): `leonida first-start` does it once per list and
+# notes it in recipes-done.txt beside the cache's pipeline book (apps\leonida\src\first_start.rs). leonida.exe does the same by
+# itself before the title, so a start without this script makes it too.
+if ($leonida -and (Test-Path -LiteralPath $leonida) -and (Test-Path -LiteralPath $shippedRecipes)) {
+    $logWas = $env:LEONIDA_LOG; $env:LEONIDA_LOG = 'error'
+    try { & $leonida first-start $Exe | ForEach-Object { Write-Host "  $_" } } catch { }
+    $env:LEONIDA_LOG = $logWas
+    # (The run below does not try again in the same start.)
+    $env:LEONIDA_FIRST_START_TRIED = '1'
+}
 # Leonida: shaders and pipelines are made before the title starts, not while it plays (as Hookshot's release
 # builds do). Every shader of the title's shader archive is translated into the cache with the settings of this
 # start: once per change of the translator or of a setting a translation depends on; a later start finds them all
@@ -1364,6 +1398,17 @@ if (-not $NoPrecompile) {
         $dxNoted = if ($pipelineDir) { Join-Path $pipelineDir 'driver-cache-files.txt' } else { $null }
         # Pipelines recorded in known-pipelines.bin that have yet to be drawn go into the driver's cache only.
         $warmArgs = @('warm')
+        # LEONIDA_PIPELINE_RECIPES: the shipped pipeline recipes are put into this PC's book first, with the
+        # containers found in the player's own shader archive (d3d12\docs\pipeline-list.md). Unset, the recipes file
+        # the repository carries (d3d12\pipeline-recipes.bin) is taken when it is there; 0 leaves them out. A new
+        # player's first start then makes the pipelines of the whole list before playing (RTX 4070, 2026-12-09: about
+        # 33 min, then 23.6 frames a second against 12.8 and no pipeline made in the game).
+        if (-not $env:LEONIDA_PIPELINE_RECIPES -and (Test-Path -LiteralPath $shippedRecipes)) {
+            $env:LEONIDA_PIPELINE_RECIPES = $shippedRecipes
+        }
+        if ($env:LEONIDA_PIPELINE_RECIPES -and $env:LEONIDA_PIPELINE_RECIPES -ne '0') {
+            $warmArgs += @('--shaders', $from)
+        }
         if ($precompileUsedOnly) {
             $warmArgs += '--used'
             Write-Host 'Precompiling the pipelines earlier runs drew with ...'
@@ -1424,7 +1469,7 @@ if (-not $NoPrecompile) {
             }
         }
         try {
-            & $leonida @warmArgs | Where-Object { $_ -match 'pipelines known|^\d+ of |made in|pipeline library|pipeline blobs' } |
+            & $leonida @warmArgs | Where-Object { $_ -match 'pipelines known|^\d+ of |made in|pipeline library|pipeline blobs|PIPELINE_RECIPES' } |
                 ForEach-Object { Write-Host "  $_" }
         } catch {
             # As for `shaders` above: a runtime that cannot be run is reported by the start, not here.

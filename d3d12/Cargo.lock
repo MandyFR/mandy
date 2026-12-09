@@ -331,7 +331,13 @@ version = "0.1.0"
 name = "leonida-game"
 version = "0.1.0"
 dependencies = [
+ "leonida-core",
+ "leonida-formats",
+ "leonida-loader",
  "memchr",
+ "thiserror",
+ "tracing",
+ "windows-sys",
  "zlib-rs",
 ]
 
@@ -365,6 +371,7 @@ dependencies = [
  "blake3",
  "leonida-core",
  "leonida-formats",
+ "leonida-game",
  "leonida-gpu",
  "leonida-loader",
  "leonida-menu",

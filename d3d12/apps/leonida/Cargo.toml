@@ -39,6 +39,8 @@ diagnostics = [
 
 # mimalloc as the process allocator (off by default: the system allocator).
 mimalloc = ["leonida-hle/mimalloc"]
+# The on-screen tracking panel (`LEONIDA_HUD=1`, F7): leonida-gpu's `hud`, off by default.
+hud = ["leonida-gpu/hud"]
 # A Tracy profiler client (`leonida-tracy`): frame marks, zones and thread
 # names for `tracy-profiler` or `tracy-capture` to read. Off by default; a
 # build without it has no profiler code at all.

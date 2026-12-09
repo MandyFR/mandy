@@ -1,0 +1,9 @@
+{"type":"capture","schema":"mandy-draw-present/1","first_seq":1}
+{"type":"drop","list":"synthetic-early","generation":1,"preparation":1,"ordinal":1,"kind":"Draw","reason":"TableFull"}
+{"type":"submit","seq":1,"queue":"copy","lists":[{"list":"synthetic-early","generation":1,"preparation":1}]}
+{"type":"signal","seq":2,"queue":"copy","fence":"synthetic-transfer","value":2}
+{"type":"drop","list":"synthetic-late","generation":1,"preparation":1,"ordinal":1,"kind":"Draw","reason":"TableApart"}
+{"type":"submit","seq":3,"queue":"copy","lists":[{"list":"synthetic-late","generation":1,"preparation":1}]}
+{"type":"wait-resolved","seq":4,"queue":"graphics","fence":"synthetic-transfer","value":2,"signal_seq":2}
+{"type":"present","seq":5,"queue":"graphics","token":10,"frame":101,"accepted":true}
+{"type":"checkpoint","last_seq":5,"rows":7,"lost":0,"frame":101}

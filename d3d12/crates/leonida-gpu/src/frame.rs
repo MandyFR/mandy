@@ -343,7 +343,7 @@ fn wait_handles(handles: &[usize], all: bool, limit: Duration) -> Option<usize> 
 }
 
 /// Frames begun so far (frame waits that ended).
-pub(crate) fn current() -> u64 {
+pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 

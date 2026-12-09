@@ -310,13 +310,24 @@ fn ensure_folder(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))
 }
 
-pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>, store: bool) -> Result<()> {
+pub fn run(
+    jobs: Option<usize>,
+    limit: Option<usize>,
+    again: bool,
+    used: bool,
+    these: Option<String>,
+    store: bool,
+    shaders: &[PathBuf],
+) -> Result<()> {
     let dir = folder()?;
     ensure_folder(&dir)?;
     if let Some(these) = these {
         return if store { store_these(&dir, &these) } else { make(&dir, &these) };
     }
     let began = Instant::now();
+    // `LEONIDA_PIPELINE_RECIPES` (off by default): the shipped recipes the book lacks go into it first, with the
+    // containers found in the player's own files, and are made below as the book's own.
+    crate::recipes::before_warm(&dir, shaders, known::learn_on(), leonida_hle::pipeline_tags::current());
     leonida_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
     let fingerprint = known::fingerprint();
     // Leonida: the driver keeps a cache on disk for each name a process runs under (the launcher's

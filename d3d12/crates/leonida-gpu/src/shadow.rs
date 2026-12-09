@@ -6010,10 +6010,13 @@ impl Shadow {
         // Write-combined title memory, which the title's CPU does not read
         // (`LEONIDA_WC_NO_BACK`, trustno1-coder/VIctory-NVIDIA 50c15a1, GPL-3.0):
         // what shaders write in a big copy with a card side stays on the card.
+        static WC_ANY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let wc_any = *WC_ANY.get_or_init(|| crate::switch::on("LEONIDA_WC_NO_BACK_ANY"));
         let wc_min = wc_no_back_min();
         let has_card = self.card.is_some();
-        let wc_whole_on = has_card && self.len >= wc_min && wc_no_back();
-        let wc_subrange_on = has_card && self.len >= wc_min && wc_subrange_no_back();
+        let wc_eligible = has_card || wc_any;
+        let wc_whole_on = wc_eligible && self.len >= wc_min && wc_no_back();
+        let wc_subrange_on = wc_eligible && self.len >= wc_min && wc_subrange_no_back();
         let wc_kind = if (wc_whole_on || wc_subrange_on) && ANY_WRITE_COMBINED.load(Ordering::Relaxed) {
             self.wc_kind(wc_min, wc_whole_on)
         } else {
@@ -6047,7 +6050,7 @@ impl Shadow {
             len,
             GpuWritePolicy {
                 copy_len: self.len,
-                has_card,
+                has_card: wc_eligible,
                 ro_on: gpu_ro_no_back(),
                 wc_subrange_on: wc_subrange,
                 wc_min,

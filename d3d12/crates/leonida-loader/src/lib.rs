@@ -23,6 +23,10 @@
 
 #[cfg(windows)]
 mod console_insn;
+#[cfg(feature = "vodka")]
+mod tls_watch;
+#[cfg(all(windows, feature = "vodka"))]
+mod slots;
 mod crash;
 // LOCAL (leonida-perf, via our wt5): LEONIDA_RENDER_SCALE / LEONIDA_OWN_UPSCALER / LEONIDA_NO_WATCHDOG title patches.
 #[cfg(windows)]
@@ -166,6 +170,8 @@ pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
 #[cfg(windows)]
 pub use tls::{title_tls_block, title_tls_index};
+#[cfg(all(windows, feature = "vodka"))]
+pub use slots::SlotError;
 #[cfg(windows)]
 pub use windows::{
     BindReport, LoadedImage, MissingImport, WithTitleDlls, before_hooks, load, load_title_dll,

@@ -28,8 +28,69 @@ mod aftermath;
 mod pix;
 #[cfg(windows)]
 mod antilag;
+mod amd_default;
 #[cfg(windows)]
 mod ambient;
+/// The ported file's name for the host's two queues: this crate already has a `queues` of its own (the graphics
+/// queue `cardzones` numbers), so the ported one keeps a name that says where it comes from until it replaces it.
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet
+mod vodka_queues;
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet: nothing calls it until the port's later steps
+mod poolheap;
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet
+mod tablefill;
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet
+mod halves;
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet
+mod ownedslab;
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet
+mod constcheck;
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet
+mod cullfirst;
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet
+mod skinstat;
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet
+mod submitzones;
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet
+mod vmcalls;
+/// The frame waits' survey: where the title's polls sleep and where a frame ends (`leonida-hle`'s `Sleep` finds its
+/// place from the return address). Pairs with the audio and input threads' own waits.
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet: only `title_sleep` is taken so far
+pub mod framewaits;
+#[cfg(all(windows, feature = "vodka"))]
+mod pending;
+/// The layer's switches whose subsystem is not ported yet (`pending`): the
+/// settings menu asks by these names, and each one answers that the option
+/// is not in this build. Replaced by the real module as it lands.
+#[cfg(all(windows, feature = "vodka", not(feature = "dlss")))]
+pub use pending::dlss;
+#[cfg(all(windows, feature = "vodka", not(feature = "rr")))]
+pub use pending::rr;
+#[cfg(all(windows, feature = "vodka", not(feature = "hud")))]
+pub use pending::overlay;
+#[cfg(all(windows, feature = "vodka"))]
+pub use pending::{
+    ask_display_mode, display_mode_status, dlssfg, on_every_report, on_report, reflex, sharpen,
+};
+/// The layer's panels over the picture: the performance panel and the tracking panel a build shows with
+/// `LEONIDA_HUD=1` (feature `hud`).
+#[cfg(all(windows, feature = "hud"))]
+pub mod overlay;
+#[cfg(feature = "rr")]
+mod rr;
+#[cfg(feature = "rr")]
+mod vodka_barriers;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -316,6 +377,8 @@ mod texback;
 pub use host::on_failure;
 #[cfg(windows)]
 pub use host::chosen_card_memory;
+#[cfg(windows)]
+pub use host::on_frame_thread;
 /// Reserves early write-watched arena space in [2^37, 2^40) and, when
 /// [`title_range::keep`] is not holding [4 GiB, 2^37 - 64 KiB), the low-window
 /// upload pool fallback; call after [`title_range::keep`] and before libraries
@@ -414,3 +477,15 @@ pub use watch::{
     title_memory_remapping, title_memory_remapping_of, title_memory_splitting, title_memory_unmapping, title_memory_written,
     writing as kernel_will_write,
 };
+
+/// Whether the switch `name` is on: the variable is set, and is neither `0` nor `off` (trimmed). An earlier port's
+/// helper, kept for the files it brought, which ask by a name they carry instead of a literal ([`switch`] reads the
+/// literals of this crate's own switches). Read on each call; each file that asks caches its answer.
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // not wired yet: the ported file that asks it (cullfirst) is not called
+fn enabled_by_default(name: &str) -> bool {
+    !std::env::var(name).is_ok_and(|value| {
+        let value = value.trim();
+        value == "0" || value.eq_ignore_ascii_case("off")
+    })
+}

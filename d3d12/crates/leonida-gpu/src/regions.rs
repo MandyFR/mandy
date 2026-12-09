@@ -40,7 +40,7 @@ fn owned_map() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, (usize, Ow
 
 /// The base of the reservation holding `address` (the taken buffer there),
 /// or 0 when it lies in none. Only the diagnostics writers report names it.
-#[cfg(feature = "diagnostics")]
+#[cfg(any(feature = "diagnostics", feature = "vodka"))]
 pub(crate) fn base_of(address: usize) -> usize {
     if !ANY_OWNED.load(Relaxed) {
         return 0;
@@ -50,6 +50,17 @@ pub(crate) fn base_of(address: usize) -> usize {
         .next_back()
         .filter(|(_, (end, _))| address < *end)
         .map_or(0, |(&start, _)| start)
+}
+
+/// The taken buffer at `base` (as [`base_of`] gives it) in words, for a warning about title memory that changed under
+/// a list reading it. An earlier port described any of the title's reservations from a table of them; this crate
+/// keeps only the ranges the GPU owns, so a line can name the taken buffer and its bytes, nothing more.
+#[cfg(feature = "vodka")]
+pub(crate) fn describe(base: usize) -> String {
+    let Some(&(end, _)) = owned_map().get(&base) else {
+        return "memory in no taken buffer".to_owned();
+    };
+    format!("the taken buffer {base:#x}+{:#x}", end - base)
 }
 
 /// The ranges of `map` sharing a byte with `[at, end)`, highest first.
@@ -141,6 +152,35 @@ pub(crate) fn untake(start: usize) -> bool {
 /// Taken buffers now and their bytes.
 pub(crate) fn taken_now() -> [u64; 2] {
     std::array::from_fn(|i| TAKEN_NOW[i].load(Relaxed))
+}
+
+/// The alias pool's reservations the title has made: none. An earlier port kept them, and their placement count, in
+/// a table of the title's reservations with an owner per range; this crate keeps only the ranges the GPU owns, and
+/// the ported `crate::poolheap` is not wired, so every host copy is made with memory of its own (`cardmem::share_pool`
+/// says whether the card would want them shared).
+#[cfg(feature = "vodka")]
+pub(crate) fn pool_placements() -> u64 {
+    0
+}
+
+/// The alias pool's reservations now: none ([`pool_placements`]).
+#[cfg(feature = "vodka")]
+pub(crate) fn pool_ranges() -> Vec<(usize, usize)> {
+    Vec::new()
+}
+
+/// The alias pool's reservation that holds `address`: none ([`pool_placements`]).
+#[cfg(feature = "vodka")]
+pub(crate) fn pool_range_of(_address: usize) -> Option<(usize, usize)> {
+    None
+}
+
+/// The pages of title memory in `[from, to)` that show a physical page now, each with that page's name: `None`, as
+/// an earlier port answered when the layer it asked could not say. This crate has no table of the physical pages
+/// the layer mapped, so no layout of the alias pool's host copies can be made ([`pool_placements`]).
+#[cfg(feature = "vodka")]
+pub(crate) fn pool_pages(_from: usize, _to: usize) -> Option<Vec<(usize, [usize; 2])>> {
+    None
 }
 
 /// Something of the title's that met memory the GPU owns and could not be done as the title asked.
@@ -265,6 +305,16 @@ pub(crate) fn in_coherent(at: usize, len: usize) -> bool {
     }
     let end = at.saturating_add(len.max(1));
     COHERENT.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(base, n)| base <= at && end <= base + n)
+}
+
+/// Whether all of `[at, at + len)` lies in one reservation labelled GPU execute-read that is the smallest holding
+/// each of its bytes: false. An earlier port kept every reservation of the title with its flags, protection and
+/// size, and answered from them; this crate keeps only the two labelled classes above, so no range is known to be
+/// one, and a caller that tells the transient pool's writes from others sees them all as elsewhere
+/// (`constcheck`).
+#[cfg(feature = "vodka")]
+pub(crate) fn in_execute_read(_at: usize, _len: usize) -> bool {
+    false
 }
 
 /// A reservation of `[base, base + len)` with protection `protect`: noted if it is labelled GPU coherent.

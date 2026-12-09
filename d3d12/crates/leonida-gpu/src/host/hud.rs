@@ -251,6 +251,19 @@ pub(super) fn upscaler() -> Option<leonida_menu::hud::Up> {
     })
 }
 
+/// Whether the tracking panel (`overlay::perf`, feature `hud`) shows now: it asks for the upscaler's facts as the
+/// pill does, whatever F3 shows.
+fn tracking_panel_shows() -> bool {
+    #[cfg(feature = "hud")]
+    {
+        crate::overlay::perf::showing()
+    }
+    #[cfg(not(feature = "hud"))]
+    {
+        false
+    }
+}
+
 /// How often the numbers change.
 const EVERY: Duration = Duration::from_millis(500);
 
@@ -303,6 +316,12 @@ impl Hud {
 
     /// A frame was presented: F3, and the pill's numbers twice a second.
     pub(super) fn frame(&mut self, height: u32) {
+        // The tracking panel reads the upscaler and frame generation as the pill does: the facts stay on while it
+        // shows, whatever F3 shows and in the classic look too.
+        let tracking = tracking_panel_shows();
+        if tracking {
+            facts::want_upscale(true);
+        }
         // The diagnostic banner, painted once for each picture height (in
         // the classic look too).
         let shown = leonida_menu::shown::get();
@@ -318,7 +337,7 @@ impl Hud {
         }
         let began = Instant::now();
         let level = level();
-        facts::want_upscale(level != Level::Off);
+        facts::want_upscale(level != Level::Off || tracking);
         if level != self.shown {
             self.shown = level;
             self.painter.clear();

@@ -8,3 +8,5 @@
 pub mod bcpack;
 pub mod texture;
 pub mod xma;
+#[cfg(feature = "vodka")]
+pub mod gfx;

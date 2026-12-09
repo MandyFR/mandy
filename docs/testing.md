@@ -9,7 +9,7 @@ issue][claims] helps more.
 
 This page collects the setup steps and the problems testers have run into so far.
 
-[claims]: https://github.com/ProjectLeonida/mandy/issues?q=is%3Aissue%20is%3Aopen%20in%3Atitle%20%22Coordinating%20who%20works%20on%20what%22
+[claims]: https://git.leonida.now/leonida/mandy/issues?state=open&q=Coordinating+who+works+on+what
 
 ## Quick start on Windows
 
@@ -887,7 +887,11 @@ MoltenVK runs on it with 32-wide subgroups, so the wave64 and "32 lanes on reque
 has no floating-point `std::from_chars`. A test known to fail on MoltenVK is listed in the step's `EXPECTED_FAILURES`
 with the pull request or coordination-issue finding that tracks it; it still runs, and
 `scripts/ci_expected_failures.py` fails the step on any other failure. It takes `FAILED_LIST EXIT_STATUS [EXPECTED ...]`,
-answers `--help`, and reports a list it cannot read or a non-numeric status as one line with exit code 2.
+answers `--help`, and reports a list it cannot read or a non-numeric status as one line with exit code 2. It also fails
+the step when the runner's status is not 0 and not one it knows means "tests failed" (`1` for pytest and unittest, `8`
+for ctest; `--failed-code=N` names another): an interrupted runner writes a partial failure list, and an expected
+failure on it must not turn the step green. An expected failure the list does not name gets a notice that says it is
+absent from the list, not that it ran and passed.
 
 ## GPUs without fragment barycentrics (NVIDIA Volta, Pascal and older)
 

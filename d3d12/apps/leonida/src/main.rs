@@ -35,7 +35,11 @@ mod shader;
 mod subrender;
 mod translate;
 #[cfg(windows)]
+mod recipes;
+#[cfg(windows)]
 mod warm;
+#[cfg(windows)]
+mod first_start;
 
 use std::path::PathBuf;
 
@@ -56,6 +60,30 @@ use crate::out::say;
 struct Cli {
     #[command(subcommand)]
     command: Command,
+}
+
+/// `leonida pipeline-recipes`.
+#[cfg(windows)]
+#[derive(Subcommand)]
+enum RecipesCommand {
+    /// Write the recipes of the pipeline cache folders' books and learned lists, merged, one per key, with the
+    /// tags of their `pipeline-tags.txt`: keys, stages, container hashes, masked rows and graphics states only.
+    Export {
+        /// The file to write (`pipeline-recipes.bin`).
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Pipeline cache folders (`cache-2/pipelines`), one per PC or run.
+        #[arg(required = true)]
+        dirs: Vec<PathBuf>,
+    },
+    /// Count the recipes a player's files can describe (as a new player's start would), writing nothing.
+    Check {
+        /// The recipes file.
+        file: PathBuf,
+        /// The player's `shaders.rpf` or game folder.
+        #[arg(required = true)]
+        shaders: Vec<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -179,10 +207,25 @@ enum Command {
         /// (With --these: the process that puts them into the pipeline library.)
         #[arg(long, hide = true)]
         store: bool,
+        /// The player's shader archive (`shaders.rpf`) or game folder, where the containers of the pipeline
+        /// recipes are found (`LEONIDA_PIPELINE_RECIPES`, off by default).
+        #[arg(long)]
+        shaders: Vec<PathBuf>,
     },
+    /// Pipeline recipes (`pipeline-recipes.bin`): the descriptions of known pipelines, without their shaders.
+    #[cfg(windows)]
+    #[command(subcommand)]
+    PipelineRecipes(RecipesCommand),
     /// Write the shippable list of pipeline keys (`LEONIDA_PIPELINE_TAGS`): the keys of the data folders'
     /// `pipeline-tags.txt`, with their settings, runs, compile times and flags, merged. Keys only: no shader,
     /// no compiled pipeline, no record of the book is read.
+    /// The first start with the shipped pipeline list: translates the game's shaders and makes every pipeline of
+    /// the list, once per list (`run` does it by itself before the title; this is the same step alone).
+    #[cfg(windows)]
+    FirstStart {
+        /// The title's executable (its folder holds shaders.rpf).
+        game: PathBuf,
+    },
     #[cfg(windows)]
     PipelineList {
         /// The file to write (`pipeline-list.txt`).
@@ -326,7 +369,15 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these, store } => warm::run(jobs, limit, again, used, these, store),
+        Command::Warm { jobs, limit, again, used, these, store, shaders } => {
+            warm::run(jobs, limit, again, used, these, store, &shaders)
+        }
+        #[cfg(windows)]
+        Command::PipelineRecipes(RecipesCommand::Export { out, dirs }) => recipes::export(&out, &dirs),
+        #[cfg(windows)]
+        Command::PipelineRecipes(RecipesCommand::Check { file, shaders }) => recipes::check(&file, &shaders),
+        #[cfg(windows)]
+        Command::FirstStart { game } => first_start::run(&game),
         #[cfg(windows)]
         Command::PipelineList { out, dirs } => {
             let dirs: Vec<&std::path::Path> = dirs.iter().map(PathBuf::as_path).collect();
@@ -372,6 +423,10 @@ fn main() -> Result<()> {
             console,
             title_args,
         } => {
+            // The first start with the shipped pipeline list makes every pipeline of it before the title, whatever
+            // started this exe (first_start.rs).
+            #[cfg(windows)]
+            first_start::before_title(&exe);
             // The addresses translated shaders reach, held for the title's memory before a
             // library in the process takes them (`LEONIDA_TITLE_RANGE`).
             #[cfg(windows)]

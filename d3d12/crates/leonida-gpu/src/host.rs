@@ -334,6 +334,53 @@ pub(crate) type FastMap<K, V> = std::collections::HashMap<K, V, FastHash>;
 #[allow(dead_code)] // the texture block's, not wired yet
 pub(crate) type FastSet<K> = std::collections::HashSet<K, FastHash>;
 
+/// A buffer emptied for its next use that keeps its capacity up to this many bytes: past it, the memory is given
+/// back (an earlier port's budget for the containers [`Reuse`] serves).
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // the ported files' containers, not wired yet
+const KEEP_BYTES: usize = 256 << 10;
+
+/// Emptied for the next use, with its capacity kept up to [`KEEP_BYTES`]. The elements are dropped in the same
+/// order either way. An earlier port's trait, for the buffers and sets its files keep from one list to the next.
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // the ported files' containers, not wired yet
+pub(crate) trait Reuse {
+    fn reuse(&mut self);
+}
+
+#[cfg(feature = "vodka")]
+impl<T> Reuse for Vec<T> {
+    fn reuse(&mut self) {
+        if self.capacity().saturating_mul(std::mem::size_of::<T>()) > KEEP_BYTES {
+            *self = Vec::new();
+        } else {
+            self.clear();
+        }
+    }
+}
+
+#[cfg(feature = "vodka")]
+impl<K, V, S: Default> Reuse for std::collections::HashMap<K, V, S> {
+    fn reuse(&mut self) {
+        if self.capacity().saturating_mul(std::mem::size_of::<(K, V)>()) > KEEP_BYTES {
+            *self = Self::default();
+        } else {
+            self.clear();
+        }
+    }
+}
+
+#[cfg(feature = "vodka")]
+impl<K, S: Default> Reuse for std::collections::HashSet<K, S> {
+    fn reuse(&mut self) {
+        if self.capacity().saturating_mul(std::mem::size_of::<K>()) > KEEP_BYTES {
+            *self = Self::default();
+        } else {
+            self.clear();
+        }
+    }
+}
+
 /// Lets go of an object whose release has settled: here, at once. (The model hands it to a reaper thread within a
 /// byte budget; ours has none for single objects, `docs/event-memory-gaps.md`.) `bytes` is what it holds.
 #[allow(dead_code)] // the texture block's, not wired yet
@@ -1816,9 +1863,10 @@ fn count_made(kind: usize, started: std::time::Instant) {
     by[1].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
 
-/// The process's private bytes (diagnostics: around the making of lists).
-#[cfg(feature = "diagnostics")]
-fn private_bytes() -> u64 {
+/// The process's private bytes: what the making of lists costs in the diagnostics, and what the tracking
+/// panel (`overlay::perf`) shows as RAM.
+#[cfg(any(feature = "diagnostics", feature = "hud"))]
+pub(crate) fn private_resident() -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS {
@@ -1891,6 +1939,32 @@ pub(crate) fn host() -> Option<&'static Host> {
         }
     })
     .as_ref()
+}
+
+/// The window's DPI and its client area's height in physical pixels, for the panels drawn at the system's text
+/// size (`overlay::perf`): `None` when the window or its monitor is not read.
+#[cfg(feature = "hud")]
+pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
+    menu::shown_dpi()
+}
+
+/// The build's branch and commit (`build.rs`), or the package's version: the tracking panel's build line.
+#[cfg(feature = "hud")]
+pub(crate) fn build() -> String {
+    facts::build()
+}
+
+/// The upscaler that made the last picture and frame generation, as one line (`DLSS 4 · FG 2x`, `FG off: RT`);
+/// empty when the title upscales on its own and nothing was asked for.
+#[cfg(feature = "hud")]
+pub(crate) fn upscaler_line() -> String {
+    let upscaler = hud::upscaler();
+    let generation = hud::frame_generation();
+    leonida_menu::hud::badges(upscaler.as_ref(), &generation, leonida_menu::i18n::current())
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect::<Vec<_>>()
+        .join(" \u{b7} ")
 }
 
 /// PCI vendor ID of NVIDIA's cards.
@@ -2095,6 +2169,7 @@ fn create() -> windows::core::Result<Host> {
             leonida_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
             let amd = crate::indirect::amd(&device);
+            leonida_shader::emit::set_host_amd(amd);
             leonida_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
             // Leonida: on NVIDIA's cards the float forms checked there (`leonida_shader::emit::host_float`,
             // after KyleS98/VIctory-Neo e23accf from readmet3xt-lab/foxhound 9b11fac5).
@@ -2610,6 +2685,10 @@ pub(crate) struct HostList {
     /// one anew at the list's reset.
     allocator: Mutex<(ID3D12CommandAllocator, u64)>,
     pub(crate) list: ID3D12GraphicsCommandList,
+    /// The same list as `ID3D12GraphicsCommandList7`, for the barrier groups the ported Ray Reconstruction records
+    /// (`#[cfg(feature = "rr")]`): cast once, at the list's start.
+    #[cfg(feature = "rr")]
+    pub(crate) list7: ID3D12GraphicsCommandList7,
     /// The card's time marks recorded into this list (`crate::cardzones`).
     pub(crate) zones: crate::cardzones::OnList,
     /// Work for submission time, in recorded order.
@@ -8082,13 +8161,13 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
-        let before = private_bytes();
+        let before = private_resident();
         let list = self.make_list();
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         // (May shrink while a list is made, on another thread's account:
         // added as it is, the sum is what counts.)
         #[cfg(feature = "diagnostics")]
-        LISTS[2].fetch_add(private_bytes().wrapping_sub(before), Ordering::Relaxed);
+        LISTS[2].fetch_add(private_resident().wrapping_sub(before), Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         {
             use crate::copystat::{C, add};
@@ -8166,9 +8245,15 @@ impl Host {
                     ),
                 );
             }
+            #[cfg(feature = "rr")]
+            let list7 = list
+                .cast::<ID3D12GraphicsCommandList7>()
+                .expect("a host list is a ID3D12GraphicsCommandList7");
             Ok(HostList {
                 allocator: Mutex::new((allocator, now_ms())),
                 list,
+                #[cfg(feature = "rr")]
+                list7,
                 zones: Default::default(),
                 deferred: Mutex::default(),
                 queries: Default::default(),
@@ -17521,6 +17606,10 @@ impl Host {
             // they take the same room whatever the buffer's size (`menu::shown_size`, `leonida_menu::shown`).
             leonida_menu::shown::set(menu::shown_size());
             let target = layer.as_ref().unwrap_or(&back);
+            // Leonida: the tracking panel and the pipelines' banner (feature `hud`, `LEONIDA_HUD=1`, F7), before the
+            // F1 menu and F3's pictures, which stand over it.
+            #[cfg(feature = "hud")]
+            crate::overlay::frame(self, copy, target, shown, format);
             p.panel.draw(self, copy, target, shown, format);
             p.hud.draw(self, copy, target, shown, format);
             p.menu.draw(self, copy, target, shown, format);
@@ -17639,6 +17728,13 @@ impl Host {
                 let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
             }
             crate::smooth::presented();
+            // Leonida: the presents the swap chain was given, for the tracking panel's rate in brackets (a present
+            // that frame generation turned into more than one counts each frame shown).
+            #[cfg(feature = "hud")]
+            {
+                crate::overlay::perf::presented_more(u64::from(crate::fg::shown_per_frame().saturating_sub(1)));
+                crate::overlay::perf::presented();
+            }
             crate::fg::present_end(frame);
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
@@ -19998,5 +20094,50 @@ mod event_lines_tests {
         assert_ne!(ever, reported, "a miss not reported yet");
         super::late_line(1.0);
         assert_eq!(crate::event_bufobj::misses_reported().1, ever, "reported with the frame lines");
+    }
+}
+
+/// The hooks VODKA's ported modules call (Ray Reconstruction, its barrier groups). Mandy keeps its own twins and
+/// barrier path, so these only have to exist for the port to compile; they change nothing while `rr` is off.
+#[cfg(feature = "rr")]
+impl HostList {
+    pub(crate) fn note_gpu_work(&self) {}
+
+    pub(crate) fn note_gpu_barrier_work(&self) {}
+
+    pub(crate) fn bump_indirect_epoch(&self) {}
+
+    pub(crate) fn invalidate_twin_contents(&self) {}
+
+    pub(crate) fn note_barriers(
+        &self,
+        _globals: &[crate::vodka_barriers::Global],
+        _textures: &[crate::vodka_barriers::Texture],
+    ) {
+    }
+
+    pub(crate) fn stated(
+        &self,
+        _copy: &std::sync::Arc<crate::resource::HostTexture>,
+        _sub: [u32; 6],
+        _layout: u32,
+        _written: bool,
+    ) {
+    }
+
+    pub(crate) fn twin_in(
+        &self,
+        _depth: &std::sync::Arc<crate::resource::HostTexture>,
+        _twin: &std::sync::Arc<crate::resource::Twin>,
+        _sub: [u32; 6],
+    ) {
+    }
+
+    pub(crate) fn twin_out(
+        &self,
+        _depth: &std::sync::Arc<crate::resource::HostTexture>,
+        _twin: &std::sync::Arc<crate::resource::Twin>,
+        _sub: [u32; 6],
+    ) {
     }
 }
