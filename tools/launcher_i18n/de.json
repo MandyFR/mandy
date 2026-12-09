@@ -400,7 +400,7 @@
   "The branch is not a valid git branch name (no spaces, no .., not starting with -).": "Das ist kein gültiger Git-Branchname (keine Leerzeichen, kein .., kein - am Anfang).",
   "Give the repository's full address, like https://host/owner/name.": "Gib die vollständige Adresse des Repositorys an, z. B. https://host/besitzer/name.",
   "Change it only if Mandy moves to a new address: GitHub, GitLab, Codeberg or any git server, and its branch. Saved with Save.": "Nur ändern, wenn Mandy umzieht: GitHub, GitLab, Codeberg oder ein beliebiger Git-Server, und dessen Branch. Wird mit Speichern übernommen.",
-  "Update Mandy moves this copy to the branch {branch}.": "Mandy aktualisieren wechselt diese Kopie auf den Branch {branch}.",
+  "Update Mandy switches this copy to the {branch} branch.": "Mandy aktualisieren wechselt diese Kopie auf den Branch {branch}.",
   "Update source set to {url}.": "Update-Quelle gesetzt auf {url}.",
   "Branch": "Branch",
   "The address has spaces.": "Die Adresse enthält Leerzeichen.",
