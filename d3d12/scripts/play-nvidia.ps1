@@ -1347,7 +1347,7 @@ if (-not $NoPrecompile) {
             }
         }
         try {
-            & $leonida @warmArgs | Where-Object { $_ -match 'pipelines known|^\d+ of |made in|pipeline library' } |
+            & $leonida @warmArgs | Where-Object { $_ -match 'pipelines known|^\d+ of |made in|pipeline library|pipeline blobs' } |
                 ForEach-Object { Write-Host "  $_" }
         } catch {
             # As for `shaders` above: a runtime that cannot be run is reported by the start, not here.

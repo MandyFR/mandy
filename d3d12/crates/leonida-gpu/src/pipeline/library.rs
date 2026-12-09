@@ -53,6 +53,18 @@ const OLD_LIBRARY_FILES: [&str; 4] = ["host-pipelines.bin", "host-pipelines.next
 /// `info` with the bytes freed, one line `warn` for a file that could not be removed (nothing else depends on
 /// it). The blobs and the lists beside them are left as they are. Gives the bytes freed.
 fn remove_old_library(dir: &Path) -> u64 {
+    // Once per cache folder ([`REMOVED_MARK`]): a folder shared with an older build (scripts run from two copies,
+    // one LEONIDA_CACHE_DIR) gets its library back at each of that build's starts; it is then left, said once.
+    let mark = dir.join(REMOVED_MARK);
+    if mark.exists() {
+        if dir.join(OLD_LIBRARY_FILES[0]).is_file() {
+            tracing::info!("pipeline cache: a pipeline library is back beside the blobs (an older build uses this folder too): left as it is");
+        }
+        return 0;
+    }
+    if std::env::var_os("LEONIDA_PIPELINE_BLOBS").is_some_and(|v| v == "0") {
+        tracing::info!("LEONIDA_PIPELINE_BLOBS=0 is not read any more: pipelines are kept as blobs");
+    }
     let (mut freed, mut removed) = (0u64, Vec::new());
     for name in OLD_LIBRARY_FILES {
         let path = dir.join(name);
@@ -65,6 +77,8 @@ fn remove_old_library(dir: &Path) -> u64 {
                 freed += meta.len();
                 removed.push(name);
             }
+            // Another instance started at the same time removed it first.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => tracing::warn!(
                 error = %e,
                 file = %path.display(),
@@ -81,8 +95,15 @@ fn remove_old_library(dir: &Path) -> u64 {
             "pipeline cache: the old pipeline library removed (pipelines are kept as blobs)"
         );
     }
+    // Marked once nothing of it is left; a file that could not be removed is tried again at the next start.
+    if OLD_LIBRARY_FILES.iter().all(|name| !dir.join(name).is_file()) {
+        let _ = std::fs::write(&mark, b"the old pipeline library was removed from this folder; pipelines are kept as blobs\n");
+    }
     freed
 }
+
+/// Written beside the blobs once the old library is gone from the folder ([`remove_old_library`]).
+const REMOVED_MARK: &str = "library-removed.txt";
 
 /// Host pipelines created, made from their blob, and title pipelines
 /// started at creation, since the start.
@@ -987,18 +1008,29 @@ void main(uint3 i : SV_DispatchThreadID) { o.Store(4 * i.x, 7 * i.x + 3); }
         }
         std::fs::write(dir.path().join("host-pipelines.bin"), vec![1u8; 300_000]).unwrap();
         std::fs::write(dir.path().join("host-pipelines.next"), vec![2u8; 5_000]).unwrap();
-        assert_eq!(remove_old_library(dir.path()), 305_000);
+        std::fs::write(dir.path().join("host-pipelines.tmp"), vec![3u8; 700]).unwrap();
+        std::fs::write(dir.path().join("library-done.txt"), vec![4u8; 300]).unwrap();
+        assert_eq!(remove_old_library(dir.path()), 306_000);
         for name in OLD_LIBRARY_FILES {
             assert!(!dir.path().join(name).exists(), "{name} is still there");
         }
         for (n, path) in kept.iter().enumerate() {
             assert_eq!(std::fs::read(path).unwrap(), vec![b'k'; 10 + n], "{} changed", path.display());
         }
-        // Once: the next start finds nothing to remove.
+        assert!(dir.path().join(REMOVED_MARK).is_file(), "the folder is marked once it is clean");
+        // Once: a library an older build writes back into a shared folder is left as it is.
+        std::fs::write(dir.path().join("host-pipelines.bin"), vec![1u8; 1_000]).unwrap();
         assert_eq!(remove_old_library(dir.path()), 0);
-        // A folder under the old name is not a library file: left alone.
+        assert!(dir.path().join("host-pipelines.bin").is_file());
+    }
+
+    #[test]
+    fn a_folder_under_the_old_name_is_left_and_the_folder_is_not_marked() {
+        let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("host-pipelines.bin")).unwrap();
         assert_eq!(remove_old_library(dir.path()), 0);
         assert!(dir.path().join("host-pipelines.bin").is_dir());
+        // Nothing of the library is a file: the folder is marked all the same.
+        assert!(dir.path().join(REMOVED_MARK).is_file());
     }
 }

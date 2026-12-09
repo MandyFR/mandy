@@ -278,13 +278,19 @@ fn remove_temporaries(dir: &Path) {
 /// left. One line `info` with what was freed, one `warn` per folder that could not be removed. Gives the bytes freed.
 fn remove_stale_folders(current: &Path) -> u64 {
     let (Some(cache), Some(name)) = (current.parent(), current.file_name().and_then(|n| n.to_str())) else { return 0 };
-    let Some(prefix) = stale_prefix(name) else { return 0 };
+    let Some(mine) = folder_parts(name) else { return 0 };
     let Ok(entries) = std::fs::read_dir(cache) else { return 0 };
     let (mut freed, mut removed) = (0u64, 0usize);
     for entry in entries.flatten() {
         let other = entry.file_name();
         let Some(other) = other.to_str() else { continue };
-        if other == name || !other.starts_with(&prefix) || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+        // Only a folder of the full form, of the same vendor and device, under another driver: Windows keeps one
+        // driver per vendor, so another driver's folder is an earlier one. A folder of the same driver with another
+        // hash is a second card of this model (another make, an external one): it is left.
+        let stale = folder_parts(other).is_some_and(|(vendor, device, driver)| {
+            vendor == mine.0 && device == mine.1 && driver != mine.2
+        });
+        if other == name || !stale || !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
         let bytes = folder_bytes(&entry.path());
@@ -293,6 +299,8 @@ fn remove_stale_folders(current: &Path) -> u64 {
                 freed += bytes;
                 removed += 1;
             }
+            // Another instance started at the same time removed it first.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => tracing::warn!(error = %e, folder = other, mb = bytes >> 20, "pipeline blobs: an earlier driver's blob folder could not be removed (nothing reads it any more)"),
         }
     }
@@ -302,13 +310,17 @@ fn remove_stale_folders(current: &Path) -> u64 {
     freed
 }
 
-/// `blobs-<vendor>-<device>-` of a blob folder's name ([`BlobScope::folder`]); `None` for another name.
-fn stale_prefix(name: &str) -> Option<String> {
-    let mut parts = name.splitn(4, '-');
-    let (Some("blobs"), Some(vendor), Some(device), Some(_)) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+/// The vendor, device and driver of a blob folder's name of the full form [`BlobScope::folder`] writes
+/// (`blobs-<4 hex>-<4 hex>-<16 hex>-<12 hex>`); `None` for any other name (a copy made by hand, a file).
+fn folder_parts(name: &str) -> Option<(&str, &str, &str)> {
+    let hex = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let mut parts = name.split('-');
+    let (Some("blobs"), Some(vendor), Some(device), Some(driver), Some(hash), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+    else {
         return None;
     };
-    Some(format!("blobs-{vendor}-{device}-"))
+    (hex(vendor, 4) && hex(device, 4) && hex(driver, 16) && hex(hash, 12)).then_some((vendor, device, driver))
 }
 
 fn folder_bytes(dir: &Path) -> u64 {
@@ -727,21 +739,23 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let current = cache.path().join("blobs-10de-2820-002000000010085c-2167387de750");
         let old = cache.path().join("blobs-10de-2820-002000000010080a-0123456789ab");
-        let other_card = cache.path().join("blobs-10de-2786-002000000010085c-aaaaaaaaaaaa");
-        let other_vendor = cache.path().join("blobs-1002-2820-002000000010085c-bbbbbbbbbbbb");
-        for dir in [&current, &old, &other_card, &other_vendor] {
+        // A second card of the same model and driver (another make): its own live folder.
+        let twin = cache.path().join("blobs-10de-2820-002000000010085c-cccccccccccc");
+        let other_card = cache.path().join("blobs-10de-2786-002000000010080a-aaaaaaaaaaaa");
+        let other_vendor = cache.path().join("blobs-1002-2820-002000000010080a-bbbbbbbbbbbb");
+        let hand_copy = cache.path().join("blobs-10de-2820-002000000010080a-0123456789ab - Copy");
+        for dir in [&current, &old, &twin, &other_card, &other_vendor, &hand_copy] {
             std::fs::create_dir_all(dir.join("0f")).unwrap();
             std::fs::write(dir.join("0f").join("x.pso"), vec![1u8; 4_096]).unwrap();
         }
-        std::fs::write(cache.path().join("blobs-10de-2820-not-a-folder"), b"keep").unwrap();
         assert_eq!(super::remove_stale_folders(&current), 4_096);
         assert!(!old.exists());
-        for kept in [&current, &other_card, &other_vendor] {
+        for kept in [&current, &twin, &other_card, &other_vendor, &hand_copy] {
             assert!(kept.join("0f").join("x.pso").exists(), "{} must stay", kept.display());
         }
-        assert!(cache.path().join("blobs-10de-2820-not-a-folder").exists());
         assert_eq!(super::remove_stale_folders(&current), 0);
-        assert_eq!(super::stale_prefix("names.txt"), None);
+        assert_eq!(super::folder_parts("names.txt"), None);
+        assert_eq!(super::folder_parts("blobs-10de-2820-not-hex"), None);
     }
 
     #[test]
