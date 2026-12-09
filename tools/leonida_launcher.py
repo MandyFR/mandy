@@ -8533,12 +8533,29 @@ def run_gui() -> int:
                               "older shaders and keeps nothing new: the game then compiles while you play, however "
                               "much was precompiled."))
             repo = REPO
+            # Tk's `after`/`createcommand` belong to the main thread: a worker thread only leaves its answer here, and
+            # the main thread's poller shows it (a direct `root.after` from this thread raised "main thread is not in
+            # main loop" when the launcher was closing, and is not Tk's contract in any case).
+            answers = []
 
             def read():
                 value, ink = nv_cache_status(nv_profile_answer(repo, "--cache"))
-                colours = {"ok": OK, "warn": WARN, "muted": MUTED}
-                self.root.after(0, lambda: (self.nv_cache_var.set(value), self.nv_cache_label.configure(fg=colours[ink])))
+                answers.append((value, ink))
+
+            def poll():
+                if answers:
+                    value, ink = answers.pop()
+                    colours = {"ok": OK, "warn": WARN, "muted": MUTED}
+                    self.nv_cache_var.set(value)
+                    self.nv_cache_label.configure(fg=colours[ink])
+                try:
+                    if self.root.winfo_exists():
+                        self.root.after(150, poll)
+                except tk.TclError:
+                    pass
+
             threading.Thread(target=read, daemon=True).start()
+            poll()
 
         def build_beta_auto_rows(self, card):
             """On the beta copy only (CHANNEL "beta"; BETA.md, #3404/#3465): AMD's FSR 4 upscaler, which the beta's
