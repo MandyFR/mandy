@@ -778,6 +778,21 @@ fn scheduler() -> Option<&'static Scheduler> {
     Some(scheduler)
 }
 
+/// Requests waiting for a worker and running, over every queue: the
+/// diagnostics report's line on the queues (`stats`, which is compiled with
+/// the ported storage module).
+#[cfg(all(feature = "vodka", feature = "diagnostics"))]
+fn depth_now() -> (usize, usize) {
+    let Some(scheduler) = scheduler() else {
+        return (0, 0);
+    };
+    let lanes = scheduler.lock();
+    lanes
+        .lanes
+        .values()
+        .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
+}
+
 /// Markers made ready and not yet taken, over all queues.
 static DUE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
