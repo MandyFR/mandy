@@ -1,93 +1,124 @@
 //! Compiled host pipelines kept on disk, and the title pipelines worth
 //! starting early (decision 0007, "Pipeline cache").
 //!
-//! 1. Eligible host pipelines go into the host's pipeline library, named by
-//!    a hash of all that its host description holds (the translated
-//!    shaders' code, which changes when a translation does, our root
-//!    signature, the graphics state). The library is saved under the cache
-//!    folder; the host refuses a library of another adapter or driver, and
-//!    an entry whose description differs, so neither is ever used. NVIDIA
-//!    pipelines with static samplers are named by the places of their
-//!    samplers too ([`super::places`]), or left to the driver's own cache.
+//! 1. Eligible host pipelines are kept one blob each ([`super::blobs`]),
+//!    named by a hash of all that its host description holds (the
+//!    translated shaders' code, which changes when a translation does, our
+//!    root signature, the graphics state). The blobs are kept under the
+//!    cache folder, in a folder of the card and the driver; the driver
+//!    refuses a blob of another adapter or driver, or of another
+//!    description, and the pipeline is then made again. NVIDIA pipelines
+//!    with static samplers are named by the places of their samplers too
+//!    ([`super::places`]), or left to the driver's own cache.
 //! 2. The title pipelines a run drew or dispatched with are listed by a key
 //!    known when the title creates them (their shader containers and
 //!    graphics state); the next run hands those to the workers at
 //!    creation, during loading.
 //!
-//! Library calls overlap: the host documents the library as safe to use
-//! from several threads ("The pipeline library is thread-safe to use, and
-//! will internally synchronize as necessary", `CreatePipelineLibrary`,
-//! Thread Safety), with one exception kept here: two loads of the same
-//! pipeline are made one after the other ([`same_name`]). Under one lock of
-//! ours for every call, the eight workers made pipelines one at a time:
-//! 87 to 96 of 110 looks at each worker found it waiting for that lock
-//! (run 49), and an earlier run's 2,300 pipelines, all in the library, were
-//! still being loaded 46 s into the opening cutscene.
-//! `LEONIDA_LIBRARY_LOCK=1`: one call at a time, as before.
-//!
-//! The library's file is mapped, not read into memory ([`Blob`]): the host
-//! keeps pointing into the bytes it was made from for as long as it lives,
-//! and read into a buffer they were 1,352 MB of the process's own memory
-//! for the whole run (run 60), all of it in physical memory. Mapped, the
-//! pages are the file's: only those the host reads are in memory, and the
-//! system can drop them without writing them anywhere. A save writes the
-//! new library through a mapping of the new file in the same way (a buffer
-//! of the library's size was made, filled and written out at each save).
-//! `LEONIDA_LIBRARY_MAP=0`: read and written through buffers, as before.
-//!
-//! The mapped file's handle stays open for as long as the mapping lives
-//! ([`holds`]). A save renames the new library over the file this run has
-//! mapped, and with the handle closed Windows then gives up the old file's
-//! contents: every page of the mapping that is not in memory at that
-//! moment, or leaves memory later (the trim below, or Windows taking pages
-//! back), reads as zeros from then on. The host's library reads such pages
-//! as stored pipelines; the driver, handed a pipeline of zeros, removes the
-//! device with DXGI_ERROR_DRIVER_INTERNAL_ERROR (runs 72, 73 and 82, each
-//! within 5 ms of the first library call after a save and a trim; and the
-//! library run 77 saved from such pages was refused by run 78). Measured
-//! with a 64 MB file written past the system's cache, mapped and replaced:
-//! 16,352 of 16,384 pages read zeros with the handle closed, none with it
-//! open (the test below). `LEONIDA_LIBRARY_HANDLE=0`: closed, as before.
-//!
-//! With `LEONIDA_PIPELINE_BLOBS` (on unless `0`) none of the above is used:
-//! the named host pipelines are kept one blob each ([`super::blobs`]), under
-//! the same names, and the library is neither loaded nor saved. [`pipeline`]
-//! and [`kept`] choose; the counters, the early list and [`save`] serve both.
+//! Earlier builds kept the named host pipelines in one D3D12 pipeline
+//! library (`host-pipelines.bin`, written whole at each save); its file is
+//! removed once at the start ([`remove_old_library`]). The counters, the
+//! early list and [`save`] are this module's.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::{HSTRING, Interface, PCWSTR};
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
-/// Keeps the pipeline library and the early list in `dir` from now on.
+/// Keeps the pipeline blobs and the early list in `dir` from now on. The first time, the file of the pipeline
+/// library earlier builds kept there is removed ([`remove_old_library`]).
 pub fn use_pipeline_cache(dir: PathBuf) {
-    let _ = DIR.set(dir);
+    if DIR.set(dir).is_ok()
+        && let Some(dir) = DIR.get()
+    {
+        remove_old_library(dir);
+    }
 }
 
-/// The folder the library is kept in.
+/// The folder the pipelines are kept in.
 pub(super) fn folder() -> Option<PathBuf> {
     DIR.get().cloned()
 }
 
-/// Host pipelines created, loaded from the library, and title pipelines
+/// The files of the pipeline library earlier builds kept in the cache folder: the library, the one a save left
+/// beside it for the next start, a save's staging file, and the warm-up's list of what the library held (tens of
+/// MB). Nothing reads them any more.
+const OLD_LIBRARY_FILES: [&str; 4] = ["host-pipelines.bin", "host-pipelines.next", "host-pipelines.tmp", "library-done.txt"];
+
+/// Removes from `dir` the files of the pipeline library earlier builds kept ([`OLD_LIBRARY_FILES`]): one line
+/// `info` with the bytes freed, one line `warn` for a file that could not be removed (nothing else depends on
+/// it). The blobs and the lists beside them are left as they are. Gives the bytes freed.
+fn remove_old_library(dir: &Path) -> u64 {
+    // Once per cache folder ([`REMOVED_MARK`]): a folder shared with an older build (scripts run from two copies,
+    // one LEONIDA_CACHE_DIR) gets its library back at each of that build's starts; it is then left, said once.
+    let mark = dir.join(REMOVED_MARK);
+    if mark.exists() {
+        if dir.join(OLD_LIBRARY_FILES[0]).is_file() {
+            tracing::info!("pipeline cache: a pipeline library is back beside the blobs (an older build uses this folder too): left as it is");
+        }
+        return 0;
+    }
+    if std::env::var_os("LEONIDA_PIPELINE_BLOBS").is_some_and(|v| v == "0") {
+        tracing::info!("LEONIDA_PIPELINE_BLOBS=0 is not read any more: pipelines are kept as blobs");
+    }
+    let (mut freed, mut removed) = (0u64, Vec::new());
+    for name in OLD_LIBRARY_FILES {
+        let path = dir.join(name);
+        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                freed += meta.len();
+                removed.push(name);
+            }
+            // Another instance started at the same time removed it first.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(
+                error = %e,
+                file = %path.display(),
+                mb = meta.len() >> 20,
+                "pipeline cache: the old pipeline library could not be removed (it is not used any more: it can be deleted by hand)"
+            ),
+        }
+    }
+    if !removed.is_empty() {
+        tracing::info!(
+            files = %removed.join(", "),
+            freed_mb = freed >> 20,
+            freed_bytes = freed,
+            "pipeline cache: the old pipeline library removed (pipelines are kept as blobs)"
+        );
+    }
+    // Marked once nothing of it is left; a file that could not be removed is tried again at the next start.
+    if OLD_LIBRARY_FILES.iter().all(|name| !dir.join(name).is_file()) {
+        let _ = std::fs::write(&mark, b"the old pipeline library was removed from this folder; pipelines are kept as blobs\n");
+    }
+    freed
+}
+
+/// Written beside the blobs once the old library is gone from the folder ([`remove_old_library`]).
+const REMOVED_MARK: &str = "library-removed.txt";
+
+/// Host pipelines created, made from their blob, and title pipelines
 /// started at creation, since the start.
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 /// Leonida: pipelines whose making took [`COMPILE_MS`] or more: compiled by the driver, not found in its cache
-/// nor loaded from the library. What the panel and the fps pill call "compiling" (the queue also holds pipelines
+/// nor made from a blob. What the panel and the fps pill call "compiling" (the queue also holds pipelines
 /// that load in a fraction of a millisecond).
 pub(crate) static COMPILED: AtomicU64 = AtomicU64::new(0);
-/// Leonida: of [`MADE`], those asked for by a name that was not kept (not in the library, no blob), and those
+/// Leonida: of [`MADE`], those asked for by a name that was not kept (no blob), and those
 /// with no name: left to the driver's own cache (a pipeline with static samplers whose places are not kept, see
-/// [`super::places`]). The library and the blobs count both alike, for a comparison of the two.
+/// [`super::places`]).
 pub(crate) static MISSED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static UNNAMED: AtomicU64 = AtomicU64::new(0);
-/// A making at least this long is taken for a compile: a pipeline the driver's cache has, or the library's, is
+/// A making at least this long is taken for a compile: a pipeline the driver's cache has, or its blob, is
 /// made in well under a millisecond.
 const COMPILE_MS: u128 = 20;
 
@@ -184,14 +215,14 @@ fn misses_text() -> String {
     };
     let [none, listed, new] = misses.by_title;
     let elsewhere = match kept() {
-        Some(Kept::Blobs(store)) => match store.kept_elsewhere(&misses.shapes) {
+        Some(Kept(store)) => match store.kept_elsewhere(&misses.shapes) {
             Some((n, first)) => {
                 let first = first.map_or(String::new(), |(miss, other)| format!(", first {miss} was {other}"));
                 format!("{n} of {} with the same kind and shaders kept by an earlier run under another name{first}", misses.shapes.len())
             }
             None => "no index of the blobs yet".to_owned(),
         },
-        _ => "not looked at with the library".to_owned(),
+        None => "no blob store".to_owned(),
     };
     format!(
         "{} (title pipeline new to the early list {new}, on it {listed}, none {none}); {elsewhere}; first: {}",
@@ -201,8 +232,8 @@ fn misses_text() -> String {
 }
 
 std::thread_local! {
-    /// Leonida: whether the last pipeline this thread asked [`pipeline`] for by name is in the library now
-    /// (loaded from it, or made and stored), for `leonida warm`'s store ([`super::known::store`]). Plain
+    /// Leonida: whether the last pipeline this thread asked [`pipeline`] for by name is kept now
+    /// (made from its blob, or made and its blob kept), for `leonida warm`'s store ([`super::known::store`]). Plain
     /// data, no destructor.
     static LAST_KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -244,7 +275,7 @@ impl Drop for Naming {
     }
 }
 
-/// Leonida: runs `f` with [`pipeline`] making and loading nothing on this thread, and gives the first library
+/// Leonida: runs `f` with [`pipeline`] making and loading nothing on this thread, and gives the first
 /// name `f` computed: the hash of the pipeline's translated code, root signature and state ([`name`]).
 /// `leonida warm` marks what it made by that name, so a change of the translator remakes only the pipelines
 /// whose translated code, root signature or state it changed: the driver keeps the others by what is in them.
@@ -273,7 +304,7 @@ std::thread_local! {
 /// Leonida: runs `f` with [`pipeline`] making no pipeline whose blob is kept ([`super::blobs::Store::has`]: a
 /// cheap look, the file is not read): it fails at once, quietly ([`naming`]), and the rest of `f` makes nothing
 /// either. Gives what `f` gave and whether a pipeline was passed over. For `leonida warm`
-/// ([`super::known::store`]) with the blobs on; with the library it changes nothing.
+/// ([`super::known::store`]).
 pub(crate) fn unless_kept<T>(f: impl FnOnce() -> T) -> (T, bool) {
     PASSING.with(|p| p.set((true, false)));
     struct Back;
@@ -289,216 +320,11 @@ pub(crate) fn unless_kept<T>(f: impl FnOnce() -> T) -> (T, bool) {
     (made, passed)
 }
 pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
-/// For the memory lines: the bytes of the library's file, kept in memory
-/// while the library lives, and the bytes the last save wrote (a buffer of
-/// that size is made, filled and written every time pipelines were added,
-/// at most every 20 s).
-pub(crate) static BLOB: AtomicU64 = AtomicU64::new(0);
+/// For the memory lines: the bytes of blobs the last save found written since the save before it.
 pub(crate) static SAVED: AtomicU64 = AtomicU64::new(0);
 
-/// Whether the library's file is mapped ([`Blob`]) and saved through a
-/// mapping. On by default; `LEONIDA_LIBRARY_MAP=0` uses buffers, as before.
-fn mapped() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LEONIDA_LIBRARY_MAP").is_none_or(|v| v != "0"))
-}
-
-/// Whether the mapped library file's handle is kept open while it is
-/// mapped (see the module's notes: without it a save in the same run turns
-/// the mapping's pages into zeros as they leave memory). On by default;
-/// `LEONIDA_LIBRARY_HANDLE=0` closes it after mapping, as before.
-fn holds() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LEONIDA_LIBRARY_HANDLE").is_none_or(|v| v != "0"))
-}
-
-/// A whole file mapped into memory: read-only (the library's file) or
-/// writable (the file a save fills). Unmapped when dropped.
-struct Mapped {
-    at: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
-    len: usize,
-    /// The file, for a mapping made by [`Mapped::open`] ([`holds`]): open
-    /// until after the view is unmapped, so that the file a rename took
-    /// the name from keeps its contents for the view.
-    _file: Option<std::fs::File>,
-}
-
-impl Mapped {
-    /// Maps `file` (`len` bytes, not zero) for reading, or for reading and
-    /// writing.
-    fn map(file: &std::fs::File, len: usize, write: bool) -> Option<Mapped> {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Memory::{
-            CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MapViewOfFile, PAGE_READONLY, PAGE_READWRITE,
-        };
-        if len == 0 {
-            return None;
-        }
-        // SAFETY: a file we hold open; the view keeps the file's pages
-        // after the mapping object and the file are closed.
-        let at = unsafe {
-            let mapping = CreateFileMappingW(
-                file.as_raw_handle(),
-                std::ptr::null(),
-                if write { PAGE_READWRITE } else { PAGE_READONLY },
-                0,
-                0,
-                std::ptr::null(),
-            );
-            if mapping.is_null() {
-                return None;
-            }
-            let at = MapViewOfFile(mapping, if write { FILE_MAP_WRITE } else { FILE_MAP_READ }, 0, 0, 0);
-            CloseHandle(mapping);
-            at
-        };
-        (!at.Value.is_null()).then_some(Mapped { at, len, _file: None })
-    }
-
-    /// The file at `path`, mapped for reading; `None` if it is not there,
-    /// is empty or cannot be mapped.
-    fn open(path: &std::path::Path) -> Option<Mapped> {
-        Mapped::open_holding(path, holds())
-    }
-
-    /// As [`Mapped::open`]; `hold` says whether the file stays open with
-    /// the mapping.
-    fn open_holding(path: &std::path::Path, hold: bool) -> Option<Mapped> {
-        // Opened as the standard library opens a file to read: others may
-        // read, write, rename and delete it meanwhile, so a save still
-        // renames the new library over this one.
-        let file = std::fs::File::open(path).ok()?;
-        let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
-        let mut mapped = Mapped::map(&file, len, false)?;
-        if hold {
-            mapped._file = Some(file);
-        }
-        Some(mapped)
-    }
-
-    /// A new file of `len` bytes at `path` (replacing what is there),
-    /// mapped for writing.
-    fn create(path: &std::path::Path, len: usize) -> Option<Mapped> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)
-            .ok()?;
-        file.set_len(len as u64).ok()?;
-        Mapped::map(&file, len, true)
-    }
-
-    fn bytes(&self) -> &[u8] {
-        // SAFETY: the view holds `len` readable bytes until dropped.
-        unsafe { std::slice::from_raw_parts(self.at.Value.cast(), self.len) }
-    }
-
-    /// Only for a view made by [`Mapped::create`].
-    fn bytes_mut(&mut self) -> &mut [u8] {
-        // SAFETY: a writable view of `len` bytes, ours alone.
-        unsafe { std::slice::from_raw_parts_mut(self.at.Value.cast(), self.len) }
-    }
-}
-
-impl Drop for Mapped {
-    fn drop(&mut self) {
-        // SAFETY: our view.
-        unsafe { windows_sys::Win32::System::Memory::UnmapViewOfFile(self.at) };
-    }
-}
-
-/// The bytes a library is made from: the host reads them for as long as
-/// the library lives, so they are kept beside it.
-enum Blob {
-    /// No file (an empty library).
-    None,
-    /// The file read into memory (`LEONIDA_LIBRARY_MAP=0`, tests, or a file
-    /// that could not be mapped).
-    Held(Vec<u8>),
-    /// The file itself, mapped.
-    Mapped(Mapped),
-}
-
-impl Blob {
-    /// The library file in `dir`: a library a save left beside it
-    /// ([`NEXT_FILE`]) takes its place first.
-    fn of(dir: &std::path::Path) -> Blob {
-        let path = dir.join(LIBRARY_FILE);
-        let next = dir.join(NEXT_FILE);
-        if next.exists() && std::fs::rename(&next, &path).is_err() {
-            tracing::warn!("the host pipeline library saved last could not take the old one's place");
-        }
-        if mapped()
-            && let Some(file) = Mapped::open(&path)
-        {
-            return Blob::Mapped(file);
-        }
-        match std::fs::read(&path) {
-            Ok(bytes) if !bytes.is_empty() => Blob::Held(bytes),
-            _ => Blob::None,
-        }
-    }
-
-    fn bytes(&self) -> &[u8] {
-        match self {
-            Blob::None => &[],
-            Blob::Held(bytes) => bytes,
-            Blob::Mapped(file) => file.bytes(),
-        }
-    }
-}
-
-/// The mapped library file's view (address, bytes; 0: not mapped), when a
-/// pipeline was last loaded from the library (`crate::host::now_ms`), and
-/// whether the view's pages were let go since ([`trim`]).
-static VIEW: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
-static LOADED_AT: AtomicU64 = AtomicU64::new(0);
-static TRIMMED: AtomicBool = AtomicBool::new(false);
-/// The bytes of the view let go so far, for the memory line.
-pub(crate) static TRIMMED_BYTES: AtomicU64 = AtomicU64::new(0);
-/// When the view's pages were last let go (`crate::host::now_ms`), and how
-/// often and when a save of this run last renamed a new library over the
-/// mapped file: for [`removal_note`].
-static TRIMMED_AT: AtomicU64 = AtomicU64::new(0);
-static REPLACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
-/// With `LEONIDA_LIBRARY_COMPILE_GATE=1` one pipeline compiles at a time, however
-/// many threads ask for one (off by default: a card whose driver loads the
-/// library loses the pool's several compiles at once, and a light pipeline's
-/// waiter can sit seconds behind one slow compile — measured in #3185's review).
-/// An RTX 3080 Ti (driver 621.47, by nvidia-smi; 2026-12-02, the runs the logs
-/// play-1202-101830 and play-1202-104737 hold): the driver took the library file
-/// but refused every load from it (58 pipelines in the first run, 24 in the
-/// second, all 0x80070057; the nine the second run loaded were stores of that
-/// same run, none from the file, so far as the trail shows), so each refused one
-/// compiled again — nine threads' compiles in the 26 s before the first removal,
-/// twelve in the 29 s before the second, one compile of the first 2.6 s, the rest
-/// at most 33.2 ms there and 373.5 ms in the second — and the device was removed
-/// in both runs (0x887A0005, the GPU suspended; the removal report says "no call
-/// running", the 2.6 s compile having ended 12 ms before it). Whether one at a
-/// time holds the device on that card was measured on 2026-12-02: it does not —
-/// two sessions of one route through current main (7 and 29 minutes, the
-/// switch off and on) both lost the device mid-play, and the entry storm of
-/// the runs above is gone since #3172's full-pipeline precompile became the
-/// default, three makes in the first session and twenty-three in the second,
-/// none over 1.4 s. The removals current main makes on this driver are the
-/// mid-play family `LEONIDA_D3D12_BACKGROUND=0` holds (valenciana-nc, #2570);
-/// a serialised compile is not their fix.
-static COMPILE_GATE: Mutex<()> = Mutex::new(());
-
-/// Whether [`COMPILE_GATE`] holds: `LEONIDA_LIBRARY_COMPILE_GATE=1`, off by
-/// default (measured on 2026-12-02: it does not hold the device for the
-/// mid-play family, above, so nothing turns it on by default).
-fn one_at_a_time() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LEONIDA_LIBRARY_COMPILE_GATE").is_some_and(|v| v == "1"))
-}
-
-/// The library calls running now: thread, what (load, make, store,
-/// serialise), the pipeline, and since when (`crate::host::now_us`).
+/// The pipeline makings running now: thread, what (a making from a blob
+/// or without), the pipeline, and since when (`crate::host::now_us`).
 static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new());
 
 /// The longest [`label`] kept, in bytes (cut at a character).
@@ -528,7 +354,7 @@ fn label_text() -> String {
     String::from_utf8_lossy(&bytes[..len]).into_owned()
 }
 
-/// A library call of this thread, listed in [`CALLS`] until dropped.
+/// A pipeline making of this thread, listed in [`CALLS`] until dropped.
 struct Call(u32, u64);
 
 fn call(what: &'static str, name: &str) -> Call {
@@ -550,350 +376,69 @@ impl Drop for Call {
     }
 }
 
-/// For the report when the host device is removed: the library calls
-/// running at that moment, whether this run replaced the mapped file and
-/// let its pages go, and how many pages of the mapping read as zeros now.
-/// A library holds no page of zeros (the 259 MB one of run 83 has no run of
-/// 2,048 zero bytes): each such page is one whose contents were lost (see
-/// the module's notes), and a pipeline stored there is what the driver was
-/// handed.
+/// For the report when the host device is removed: the pipeline makings
+/// running at that moment.
 pub(crate) fn removal_note() -> String {
     use std::fmt::Write;
     let now = crate::host::now_us();
-    let mut text = String::from("pipeline library: ");
-    {
-        let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
-        if calls.is_empty() {
-            text.push_str("no call running");
-        }
-        for (i, (thread, what, name, since)) in calls.iter().enumerate() {
-            let _ = write!(
-                text,
-                "{}{what} of {name} running for {:.1} ms on thread {thread}",
-                if i == 0 { "" } else { ", " },
-                now.saturating_sub(*since) as f64 / 1000.0
-            );
-        }
+    let mut text = String::from("pipeline calls: ");
+    let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+    if calls.is_empty() {
+        text.push_str("none running");
     }
-    if super::blobs::on() {
-        text.push_str("; the library is not used: pipelines are kept as blobs (LEONIDA_PIPELINE_BLOBS)");
-        return text;
-    }
-    let (at, len) = (VIEW[0].load(Ordering::Relaxed), VIEW[1].load(Ordering::Relaxed));
-    if at == 0 {
-        text.push_str("; its file is not mapped");
-        return text;
-    }
-    let ago = |ms: u64| crate::host::now_ms().saturating_sub(ms) as f64 / 1000.0;
-    let _ = write!(
-        text,
-        "; its file is mapped ({len} bytes), the handle {}",
-        if holds() { "kept open" } else { "closed (LEONIDA_LIBRARY_HANDLE=0)" }
-    );
-    match REPLACED[0].load(Ordering::Relaxed) {
-        0 => text.push_str("; this run has not replaced the file"),
-        n => {
-            let _ = write!(
-                text,
-                "; this run replaced the file under the mapping {n} times, last {:.1} s ago",
-                ago(REPLACED[1].load(Ordering::Relaxed))
-            );
-        }
-    }
-    if TRIMMED_BYTES.load(Ordering::Relaxed) > 0 {
-        let _ = write!(text, "; its pages were last let go {:.1} s ago", ago(TRIMMED_AT.load(Ordering::Relaxed)));
-    }
-    // Within two seconds: pages not in memory come from the disk.
-    let started = std::time::Instant::now();
-    // SAFETY: the view lives as long as the library, which is never dropped.
-    let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, len) };
-    let (mut zero, mut looked, mut first) = (0u64, 0u64, None);
-    for (n, page) in bytes.chunks(4096).enumerate() {
-        if n % 4096 == 0 && started.elapsed() > std::time::Duration::from_secs(2) {
-            break;
-        }
-        looked += 1;
-        if page.iter().all(|&b| b == 0) {
-            zero += 1;
-            if first.is_none() {
-                first = Some(n);
-            }
-        }
-    }
-    let _ = write!(text, "; {zero} of the {looked} pages looked at read as zeros now");
-    if let Some(first) = first {
-        let _ = write!(text, " (the first is page {first}): the library's contents were lost there");
+    for (i, (thread, what, name, since)) in calls.iter().enumerate() {
+        let _ = write!(
+            text,
+            "{}{what} of {name} running for {:.1} ms on thread {thread}",
+            if i == 0 { "" } else { ", " },
+            now.saturating_sub(*since) as f64 / 1000.0
+        );
     }
     text
 }
 
-/// Lets the mapped library file's pages go from the process's memory once
-/// no pipeline has been loaded for ten seconds. The host reads nearly the
-/// whole file while the early pipelines load (run 65: all 1,490 MB of it
-/// were in the process's memory a minute in, and 1,300 MB still at the
-/// end, on a PC with 2 GB free); after that it reads the file again only
-/// when a new pipeline loads. Pages let go stay in Windows' file cache
-/// while nothing else wants the memory, and come back on the next read.
-/// Called once a second by the sweep; does its work on a thread of its own
-/// (hundreds of thousands of pages), once after each burst of loads.
-/// `LEONIDA_LIBRARY_TRIM=0`: the pages stay until Windows takes them.
-pub(crate) fn trim() {
-    static ON: OnceLock<bool> = OnceLock::new();
-    let (at, len) = (VIEW[0].load(Ordering::Relaxed), VIEW[1].load(Ordering::Relaxed));
-    if at == 0
-        || TRIMMED.load(Ordering::Relaxed)
-        || !*ON.get_or_init(|| std::env::var_os("LEONIDA_LIBRARY_TRIM").is_none_or(|v| v != "0"))
-    {
-        return;
-    }
-    let quiet_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-    if crate::host::now_ms() < LOADED_AT.load(Ordering::Relaxed) + quiet_ms
-        || TRIMMED.swap(true, Ordering::Relaxed)
-    {
-        return;
-    }
-    let work = move || {
-        // SAFETY: the view lives as long as the library, which is never
-        // dropped. Unlocking pages that are not locked fails, as expected,
-        // and takes them out of the working set: the documented way to let
-        // pages of a mapped file go.
-        unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(at as *const _, len) };
-        TRIMMED_BYTES.fetch_add(len as u64, Ordering::Relaxed);
-        TRIMMED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
-        crate::host::trail(|| format!("pipeline library: the mapped file's pages let go from memory ({len} bytes)"));
-    };
-    if std::thread::Builder::new().name("leonida-library-trim".into()).spawn(work).is_err() {
-        TRIMMED.store(false, Ordering::Relaxed);
-    }
-}
-
-pub(super) struct Library {
-    library: ID3D12PipelineLibrary1,
-    /// The blob the library was made from: it must outlive the library.
-    _blob: Blob,
-    /// Pipelines stored since the last save.
-    added: AtomicU64,
-    /// Stores share it and a save takes it alone: the size the library
-    /// asks for must still be its size when it is written out.
-    saving: RwLock<()>,
-}
-
-// SAFETY: D3D12 objects are free-threaded, and the library synchronises
-// its own calls (see the module's notes); what it does not, two loads of
-// one name, is serialised by `same_name`.
-unsafe impl Send for Library {}
-// SAFETY: as above; the other fields are an atomic and a lock.
-unsafe impl Sync for Library {}
-
-/// Held by a load of the pipeline named `name`: loads of the same name
-/// wait for each other (the host's one exception to the library's thread
-/// safety: such a load may change that pipeline's entry). Names share 64
-/// locks, so two different names seldom wait.
-fn same_name(name: &str) -> MutexGuard<'static, ()> {
-    static LOADING: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
-    let at = name.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(usize::from(b)));
-    LOADING[at % LOADING.len()].lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// With `LEONIDA_LIBRARY_LOCK=1`: held by every library call, as before.
-fn one_call() -> Option<MutexGuard<'static, ()>> {
-    static ON: OnceLock<bool> = OnceLock::new();
-    static CALLING: Mutex<()> = Mutex::new(());
-    ON.get_or_init(|| std::env::var_os("LEONIDA_LIBRARY_LOCK").is_some_and(|v| v == "1"))
-        .then(|| CALLING.lock().unwrap_or_else(|e| e.into_inner()))
-}
-
-pub(super) const LIBRARY_FILE: &str = "host-pipelines.bin";
-/// A saved library that could not replace [`LIBRARY_FILE`] while this run
-/// had it mapped (a system that refuses to replace a mapped file): the next
-/// start renames it over the library first ([`Blob::of`]).
-pub(super) const NEXT_FILE: &str = "host-pipelines.next";
 const EARLY_FILE: &str = "early-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
 
-/// Where this run keeps named host pipelines: the library, or the blobs.
+/// Where this run keeps named host pipelines: the blobs.
 #[derive(Clone, Copy)]
-pub(super) enum Kept {
-    Library(&'static Library),
-    Blobs(&'static super::blobs::Store),
-}
+pub(super) struct Kept(&'static super::blobs::Store);
 
 /// Where named host pipelines are kept, for what is kept beside title
-/// pipelines ([`super::places`]).
+/// pipelines ([`super::places`]); `None` while there is no host device.
 pub(super) fn kept() -> Option<Kept> {
-    if super::blobs::on() {
-        super::blobs::store().map(Kept::Blobs)
-    } else {
-        library().map(Kept::Library)
-    }
+    super::blobs::store().map(Kept)
 }
 
 impl Kept {
-    /// The pipeline kept as `name`: loaded from the library by `load`, or
-    /// made from its blob by `create`; `None` if it is not there (or the
-    /// driver refused it).
+    /// The pipeline kept as `name`, made from its blob by `create`; `None`
+    /// if it is not there (or the driver refused it).
     pub(super) fn load(
         self,
         name: &str,
-        load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
         create: impl FnOnce(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
     ) -> Option<ID3D12PipelineState> {
-        match self {
-            Kept::Library(library) => library.load(name, load),
-            Kept::Blobs(store) => match store.read(name) {
-                super::blobs::Found::Blob(blob) => {
-                    let _call = call("make from its blob", name);
-                    create(Some(&blob)).ok()
-                }
-                _ => None,
-            },
+        match self.0.read(name) {
+            super::blobs::Found::Blob(blob) => {
+                let _call = call("make from its blob", name);
+                create(Some(&blob)).ok()
+            }
+            _ => None,
         }
     }
 
-    /// Keeps `pso` as `name`: stored in the library (with the next save),
-    /// or its blob handed to the writer, over a file there.
+    /// Keeps `pso` as `name`: its blob handed to the writer, over a file there.
     pub(super) fn store(self, name: &str, pso: &ID3D12PipelineState) {
-        match self {
-            Kept::Library(library) => {
-                library.store(name, pso);
-            }
-            Kept::Blobs(store) => {
-                if let Ok(blob) = super::blobs::blob_of(pso).map(Vec::into_boxed_slice)
-                    && !blob.is_empty()
-                {
-                    store.keep(name, std::sync::Arc::from(blob), true, None);
-                }
-            }
+        if let Ok(blob) = super::blobs::blob_of(pso).map(Vec::into_boxed_slice)
+            && !blob.is_empty()
+        {
+            self.0.keep(name, std::sync::Arc::from(blob), true, None);
         }
     }
 }
 
-impl Library {
-    /// The pipeline stored as `name`, loaded by `load`; `None` if it is not
-    /// there with that description.
-    pub(super) fn load(
-        &self,
-        name: &str,
-        load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
-    ) -> Option<ID3D12PipelineState> {
-        let wide = HSTRING::from(name);
-        let _all = one_call();
-        let _one = same_name(name);
-        let _call = call("load", name);
-        let loaded = load(&self.library, PCWSTR(wide.as_ptr())).ok();
-        // The load read the library's file (see `trim`).
-        LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
-        TRIMMED.store(false, Ordering::Relaxed);
-        loaded
-    }
-
-    /// Stores `pso` as `name` (with the next save); false if the name is
-    /// taken.
-    pub(super) fn store(&self, name: &str, pso: &ID3D12PipelineState) -> bool {
-        let wide = HSTRING::from(name);
-        let _all = one_call();
-        let _stores = self.saving.read().unwrap_or_else(|e| e.into_inner());
-        let _call = call("store", name);
-        // SAFETY: a live pipeline; a name already stored is refused, which
-        // leaves the library as it was.
-        let stored = unsafe { self.library.StorePipeline(PCWSTR(wide.as_ptr()), pso) }.is_ok();
-        if stored {
-            self.added.fetch_add(1, Ordering::Relaxed);
-        }
-        stored
-    }
-}
-
-fn library() -> Option<&'static Library> {
-    static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
-    // With the blobs on, the library's file is neither read nor written.
-    if super::blobs::on() {
-        return None;
-    }
-    LIBRARY
-        .get_or_init(|| {
-            let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
-            let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
-            let library = open(&device, blob);
-            if library.is_none() {
-                tracing::warn!("no host pipeline library: pipelines are not kept");
-            }
-            library
-        })
-        .as_ref()
-}
-
-/// The library in `blob`, or an empty one if the host rejects the blob (an
-/// adapter or driver change, damage).
-fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
-    let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
-        use windows::core::Interface;
-        let mut raw = std::ptr::null_mut();
-        // SAFETY: the bytes outlive the library (kept beside it); an empty
-        // blob is a null pointer ([`blob_pointer`]); `raw` is ours on success.
-        unsafe {
-            (Interface::vtable(device).CreatePipelineLibrary)(
-                Interface::as_raw(device),
-                blob_pointer(bytes),
-                bytes.len(),
-                &ID3D12PipelineLibrary::IID,
-                &mut raw,
-            )
-            .ok()?;
-            ID3D12PipelineLibrary::from_raw(raw).cast()
-        }
-    };
-    if !blob.bytes().is_empty() {
-        match make(blob.bytes()) {
-            Ok(library) => {
-                let bytes = blob.bytes().len();
-                BLOB.store(bytes as u64, Ordering::Relaxed);
-                tracing::info!(bytes, mapped = matches!(blob, Blob::Mapped(_)), "host pipeline library loaded");
-                if let Blob::Mapped(file) = &blob {
-                    VIEW[1].store(file.len, Ordering::Relaxed);
-                    VIEW[0].store(file.at.Value as usize, Ordering::Relaxed);
-                    LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
-                }
-                return Some(Library {
-                    library,
-                    _blob: blob,
-                    added: AtomicU64::new(0),
-                    saving: RwLock::new(()),
-                });
-            }
-            Err(e) => tracing::info!(error = %e, "host pipeline library rejected; starting an empty one"),
-        }
-    } else {
-        tracing::info!("no host pipeline library yet; starting an empty one");
-    }
-    // The rejected bytes are let go (a mapped file is unmapped) before the
-    // empty library is made: nothing reads them any more.
-    drop(blob);
-    let library = match make(&[]) {
-        Ok(library) => library,
-        Err(e) => {
-            tracing::warn!(error = %e, "the host refused an empty pipeline library");
-            return None;
-        }
-    };
-    Some(Library {
-        library,
-        _blob: Blob::None,
-        added: AtomicU64::new(0),
-        saving: RwLock::new(()),
-    })
-}
-
-/// The pointer `CreatePipelineLibrary` is given for `bytes`: null for an
-/// empty blob. An empty slice's own pointer is dangling, not null; the
-/// D3D12 runtime takes that with a length of 0, but VKD3D-Proton answers
-/// `E_INVALIDARG` (0x80070057) to it, and the run then kept no library.
-fn blob_pointer(bytes: &[u8]) -> *const core::ffi::c_void {
-    if bytes.is_empty() { std::ptr::null() } else { bytes.as_ptr().cast() }
-}
-
-/// A pipeline's name in the library: the hash of what its host
+/// A pipeline's name among the blobs: the hash of what its host
 /// description holds.
 pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
     let mut h = blake3::Hasher::new();
@@ -965,14 +510,12 @@ pub(crate) fn compute_with(
     copy
 }
 
-/// The pipeline named `name`: with the blobs on ([`super::blobs`]), made by
-/// `create` from its blob if one is kept, else by `create(None)` and its blob
-/// kept; with the library, loaded from it by `load` if it is there with the
-/// same description, else made by `create(None)` and stored. With no name it
-/// is made by `create(None)` alone, kept nowhere.
+/// The pipeline named `name`: made by `create` from its blob if one is kept
+/// ([`super::blobs`]), else by `create(None)` and its blob kept. With no
+/// name, or no blob store yet (no host device), it is made by
+/// `create(None)` alone, kept nowhere.
 pub(crate) fn pipeline(
     name: Option<&str>,
-    load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     if naming() {
@@ -980,80 +523,21 @@ pub(crate) fn pipeline(
         return Err(windows::Win32::Foundation::E_ABORT.into());
     }
     if let Some(name) = name
-        && let Some(Kept::Blobs(store)) = kept()
+        && let Some(Kept(store)) = kept()
     {
         return from_blobs(store, name, create);
     }
-    let Some((name, library)) = name.and_then(|name| library().map(|library| (name, library))) else {
-        MADE.fetch_add(1, Ordering::Relaxed);
-        if name.is_none() {
-            UNNAMED.fetch_add(1, Ordering::Relaxed);
-        }
-        let began = std::time::Instant::now();
-        let made = create(None);
-        note_made(began);
-        return made;
-    };
-    let wide = HSTRING::from(name);
-    let began = std::time::Instant::now();
-    let loaded = {
-        let _all = one_call();
-        let _one = same_name(name);
-        let _call = call("load", name);
-        load(&library.library, PCWSTR(wide.as_ptr()))
-    };
-    // The load read the library's file (see `trim`).
-    LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
-    TRIMMED.store(false, Ordering::Relaxed);
-    let refused = match loaded {
-        Ok(pso) => {
-            LOADED.fetch_add(1, Ordering::Relaxed);
-            LAST_KEPT.with(|kept| kept.set(true));
-            crate::host::trail(|| {
-                let label = label_text();
-                format!("pipeline library: loaded {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
-            });
-            return Ok(pso);
-        }
-        Err(e) => e,
-    };
-    // Made outside the library's own locks (a compile took up to 2.6 s, above),
-    // and with LEONIDA_LIBRARY_COMPILE_GATE=1 one at a time (COMPILE_GATE, above):
-    // the removals it is for came with several threads' compiles at once. The
-    // gate is taken before the call is listed, so a wait for it is not counted
-    // in the make's time (the review of #3185).
-    let pso = {
-        let _gate = one_at_a_time()
-            .then(|| COMPILE_GATE.lock().unwrap_or_else(|e| e.into_inner()));
-        let _call = call("make", name);
-        let compiling = std::time::Instant::now();
-        let made = create(None);
-        note_made(compiling);
-        made?
-    };
     MADE.fetch_add(1, Ordering::Relaxed);
-    note_miss(name);
-    crate::host::trail(|| {
-        let label = label_text();
-        format!(
-            "pipeline library: made {label} in {:.1} ms (the library did not load it: {refused})",
-            began.elapsed().as_secs_f64() * 1e3
-        )
-    });
-    let _all = one_call();
-    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
-    let _call = call("store", name);
-    // SAFETY: a live pipeline; a name already stored (a description that
-    // differs) is refused, which leaves the library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
-        library.added.fetch_add(1, Ordering::Relaxed);
-        LAST_KEPT.with(|kept| kept.set(true));
+    if name.is_none() {
+        UNNAMED.fetch_add(1, Ordering::Relaxed);
     }
-    Ok(pso)
+    let began = std::time::Instant::now();
+    let made = create(None);
+    note_made(began);
+    made
 }
 
-/// [`pipeline`] with the blobs on, in `store`: counted as the library's
-/// pipelines are ([`MADE`], [`LOADED`], [`COMPILED`], [`take_last_kept`]).
+/// [`pipeline`] with a name, in `store`: counted ([`MADE`], [`LOADED`], [`COMPILED`], [`take_last_kept`]).
 fn from_blobs(
     store: &super::blobs::Store,
     name: &str,
@@ -1099,7 +583,7 @@ fn from_blobs(
     Ok(pso)
 }
 
-/// Whether a pipeline with static samplers is kept in the library under its
+/// Whether a pipeline with static samplers is kept as a blob under its
 /// plain name: on every card but NVIDIA's. That driver restores a pipeline
 /// with the places its static samplers had in the table of the process
 /// that stored it; in a process that made static samplers in another order
@@ -1116,22 +600,6 @@ pub(super) fn allows_static_samplers(host: &crate::host::Host) -> bool {
             || std::env::var_os("LEONIDA_LIBRARY_STATIC_SAMPLERS").is_some_and(|value| value == "1")
     })
 }
-
-/// Writes the library and the early list if pipelines were added since the
-/// last save and [`save_every`] has passed (or `now`).
-/// The largest library ([`save`]) written while the title runs, in bytes (`LEONIDA_LIBRARY_PLAY_SAVE_MB`, 256 when
-/// unset; a large value writes it whatever its size, as before). Larger, it is written at the end of the run only.
-fn in_play_most() -> u64 {
-    static MOST: OnceLock<u64> = OnceLock::new();
-    *MOST.get_or_init(|| {
-        let mb = std::env::var("LEONIDA_LIBRARY_PLAY_SAVE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(256);
-        mb.saturating_mul(1 << 20)
-    })
-}
-
-/// How the last [`save`] ended, for whoever asks right after: 0 nothing was written (nothing was
-/// added, or the library is left to the end of the run), 1 the library was written, 2 a write failed.
-pub(crate) static SAVE_OUTCOME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// [`save`] now, whatever the time since the last.
 pub(crate) fn save_now() {
@@ -1170,6 +638,8 @@ mod save_every_tests {
     }
 }
 
+/// Waits for the blob writer (`now`) and writes the early list beside the blobs if blobs were written or the
+/// lists changed since the last save and [`save_every`] has passed (or `now`).
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     // `LEONIDA_PIPELINE_SAVE_EVERY=0`: a worker's save after a pipeline is not made; only those asked for `now`.
@@ -1184,16 +654,8 @@ pub(crate) fn save(now: bool) {
 
 fn save_with(now: bool, last_save: &Mutex<Option<std::time::Instant>>, save_every: std::time::Duration) {
     let Some(dir) = DIR.get() else { return };
-    // With the blobs on there is no library: the writer writes them, a save waits for it and writes the lists.
-    let blobs = super::blobs::on();
-    let library = library();
-    if library.is_none() && !blobs {
-        return;
-    }
-    // One save at a time, from the serialisation to the rename: two share the staging file, and a second one
-    // truncated it while the first renamed it over the library (a save cut off by its time bound at the menu,
-    // then the end of the run's). A save that is not asked for `now` (a worker's, after a pipeline) does not wait
-    // for one under way: the next one writes what it would have.
+    // One save at a time: two write the same lists. A save that is not asked for `now` (a worker's, after a
+    // pipeline) does not wait for one under way: the next one writes what it would have.
     static SAVING: Mutex<()> = Mutex::new(());
     let _one = if now {
         SAVING.lock().unwrap_or_else(|e| e.into_inner())
@@ -1204,141 +666,59 @@ fn save_with(now: bool, last_save: &Mutex<Option<std::time::Instant>>, save_ever
             Err(std::sync::TryLockError::WouldBlock) => return,
         }
     };
-    // A write that failed or had no room while the book was made is not tried again until the end of the run.
-    if super::make::precompiling() && HOLD_WRITE_FAILED.load(Ordering::Relaxed) {
-        return;
-    }
     {
         let mut last = last_save.lock().unwrap_or_else(|e| e.into_inner());
-        // (While the book is made at the menu the whole library is written, but not every 20 s.)
+        // (While the book is made at the menu, not every 20 s.)
         let every = if super::make::precompiling() { save_every * 6 } else { save_every };
         if !now && last.is_some_and(|t| t.elapsed() < every) {
             return;
         }
         *last = Some(std::time::Instant::now());
     }
-    SAVE_OUTCOME.store(0, Ordering::Relaxed);
     if let Err(e) = std::fs::create_dir_all(dir) {
-        tracing::warn!(error = %e, "host pipeline library not saved");
-        SAVE_OUTCOME.store(2, Ordering::Relaxed);
+        tracing::warn!(error = %e, "pipeline lists not saved");
         return;
     }
-    let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
-    // The bytes of the library written to `tmp`; 0 when no pipeline was
-    // added: the library on disk is then what it was, and only the early
-    // list is written (a title pipeline first drawn with wrote all 1,352 MB
-    // of the library again: run 60's second save).
-    let bytes = if blobs {
+    // The writer writes the blobs; a save waits for it and writes the lists.
+    if now {
+        // At the end of a run, a while; while the book is made at the menu, or by `leonida warm`, as long as
+        // the writer takes within a minute.
+        let most = std::time::Duration::from_secs(if super::make::precompiling() { 60 } else { 15 });
+        if !super::blobs::flush(most) {
+            tracing::warn!(waited_s = most.as_secs(), "pipeline blobs: the writer has not written all it was given (what it has not written is made again by the next run)");
+        }
+        super::make::release_line();
+    }
+    static LAST_WRITTEN: AtomicU64 = AtomicU64::new(0);
+    let written = super::blobs::written_bytes();
+    let bytes = written.saturating_sub(LAST_WRITTEN.swap(written, Ordering::Relaxed));
+    if !USED_CHANGED.swap(false, Ordering::Relaxed) && bytes == 0 {
         if now {
-            // At the end of a run, a while; while the book is made at the menu, or by `leonida warm`, as long as
-            // the writer takes within a minute.
-            let most = std::time::Duration::from_secs(if super::make::precompiling() { 60 } else { 15 });
-            if !super::blobs::flush(most) {
-                tracing::warn!(waited_s = most.as_secs(), "pipeline blobs: the writer has not written all it was given (what it has not written is made again by the next run)");
-            }
-            super::make::release_line();
+            // Nothing to write (a run whose pipelines were all kept): the summary all the same.
+            tracing::info!(
+                made = MADE.load(Ordering::Relaxed),
+                missed = MISSED.load(Ordering::Relaxed),
+                unnamed = UNNAMED.load(Ordering::Relaxed),
+                compiled = COMPILED.load(Ordering::Relaxed),
+                loaded = LOADED.load(Ordering::Relaxed),
+                "pipeline blobs: nothing new to write: {}",
+                super::blobs::summary()
+            );
+            tracing::info!("pipeline misses this run: {}", misses_text());
         }
-        static LAST_WRITTEN: AtomicU64 = AtomicU64::new(0);
-        let written = super::blobs::written_bytes();
-        let since = written.saturating_sub(LAST_WRITTEN.swap(written, Ordering::Relaxed));
-        if !USED_CHANGED.swap(false, Ordering::Relaxed) && since == 0 {
-            if now {
-                // Nothing to write (a run whose pipelines were all kept): the summary all the same.
-                tracing::info!(
-                    made = MADE.load(Ordering::Relaxed),
-                    missed = MISSED.load(Ordering::Relaxed),
-                    unnamed = UNNAMED.load(Ordering::Relaxed),
-                    compiled = COMPILED.load(Ordering::Relaxed),
-                    loaded = LOADED.load(Ordering::Relaxed),
-                    "pipeline blobs: nothing new to write: {}",
-                    super::blobs::summary()
-                );
-                tracing::info!("pipeline misses this run: {}", misses_text());
-            }
-            return;
-        }
-        SAVED.store(since, Ordering::Relaxed);
-        since as usize
-    } else {
-        let Some(library) = library else { return };
-        let _all = one_call();
-        // No store between asking the size and writing; loads go on.
-        let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
-        let added = library.added.load(Ordering::Relaxed);
-        if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
-            return;
-        }
-        // SAFETY: a plain query.
-        let size = if added == 0 { 0 } else { unsafe { library.library.GetSerializedSize() } };
-        if added == 0 {
-            0
-        } else if !now && size as u64 > in_play_most() && !super::make::precompiling() {
-            // Leonida: not while the title runs. The whole library is written each time, and a pipeline made
-            // while playing (a place first seen) asked for that every 20 s: with 1.2 GB of it, a frame of 8.9 s
-            // as it was written, and the game ended 8 s later at the next one (run rs2-r1440, 2026-11-28). What
-            // was made stays counted, and the end of the run writes it ([`super::save_pipeline_cache`]); the
-            // driver's own cache on disk keeps those pipelines meanwhile. The list of pipelines to start early
-            // is still written below (it is small).
-            static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| {
-                tracing::info!(
-                    bytes = size,
-                    most = in_play_most(),
-                    "host pipeline library: not written while the title runs (it is larger than LEONIDA_LIBRARY_PLAY_SAVE_MB); the end of the run writes it"
-                )
-            });
-            0
-        } else if super::make::precompiling() && !room_for(dir, size as u64) {
-            HOLD_WRITE_FAILED.store(true, Ordering::Relaxed);
-            tracing::warn!(bytes = size, "host pipeline library not written while the book is made: no room on its disk for it (not tried again before the end of the run)");
-            SAVE_OUTCOME.store(2, Ordering::Relaxed);
-            return;
-        } else {
-            let _call = call("serialise", "the whole library");
-            if let Err(e) = serialise(&library.library, &tmp, size) {
-                tracing::warn!(error = %e, "host pipeline library not serialised");
-                if super::make::precompiling() {
-                    HOLD_WRITE_FAILED.store(true, Ordering::Relaxed);
-                }
-                let _ = std::fs::remove_file(&tmp);
-                SAVE_OUTCOME.store(2, Ordering::Relaxed);
-                return;
-            }
-            library.added.store(0, Ordering::Relaxed);
-            SAVED.store(size as u64, Ordering::Relaxed);
-            size
-        }
-    };
+        return;
+    }
+    SAVED.store(bytes, Ordering::Relaxed);
     // Through `used`: a process that asked for none yet (`leonida shaders`)
     // must not write the earlier runs' list over with nothing.
     let used: Vec<String> = used().iter().flatten().cloned().collect();
-    let library_written = if bytes > 0 && !blobs { replace_library(dir, &tmp) } else { Ok(()) };
-    if library_written.is_err() && super::make::precompiling() {
-        HOLD_WRITE_FAILED.store(true, Ordering::Relaxed);
-    }
-    if bytes > 0 && !blobs && library_written.is_ok() {
-        // In place unless the system refused and the new one waits beside it.
-        let in_place = !dir.join(NEXT_FILE).exists();
-        if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
-            REPLACED[1].store(crate::host::now_ms(), Ordering::Relaxed);
-            REPLACED[0].fetch_add(1, Ordering::Relaxed);
-        }
-        crate::host::trail(|| {
-            format!(
-                "pipeline library: saved {bytes} bytes, {}",
-                if in_place { "renamed over the library's file" } else { "left beside the library's file for the next start" }
-            )
-        });
-    }
     let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
-    let written = library_written
-        .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
+    let written = write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes())
         .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()))
         // Beside them, the keys' settings, counts and times (`LEONIDA_PIPELINE_TAGS`).
         .and_then(|()| super::tags::take_text().map_or(Ok(()), |text| write_atomically(&dir.join(super::tags::FILE), text.as_bytes())));
-    SAVE_OUTCOME.store(if written.is_err() { 2 } else { u8::from(bytes > 0) }, Ordering::Relaxed);
     match written {
-        Ok(()) if blobs => tracing::info!(
+        Ok(()) => tracing::info!(
             written_bytes = bytes,
             early = used.len(),
             made = MADE.load(Ordering::Relaxed),
@@ -1350,67 +730,11 @@ fn save_with(now: bool, last_save: &Mutex<Option<std::time::Instant>>, save_ever
             "pipeline blobs saved: {}",
             super::blobs::summary()
         ),
-        Ok(()) => tracing::info!(
-            bytes,
-            early = used.len(),
-            made = MADE.load(Ordering::Relaxed),
-            missed = MISSED.load(Ordering::Relaxed),
-            unnamed = UNNAMED.load(Ordering::Relaxed),
-            compiled = COMPILED.load(Ordering::Relaxed),
-            loaded = LOADED.load(Ordering::Relaxed),
-            started_early = EARLY.load(Ordering::Relaxed),
-            "host pipeline library saved"
-        ),
-        Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
+        Err(e) => tracing::warn!(error = %e, "pipeline lists not saved"),
     }
     if now {
         tracing::info!("pipeline misses this run: {}", misses_text());
     }
-}
-
-/// Writes the library's `size` serialised bytes to the file `tmp`: through
-/// a mapping of that file, so that the bytes are the file's pages and not
-/// 1.3 GB more of the process's own memory for the seconds a save takes;
-/// through a buffer where the file cannot be mapped (and with
-/// `LEONIDA_LIBRARY_MAP=0`).
-fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usize) -> std::io::Result<()> {
-    let failed = |e: windows::core::Error| std::io::Error::other(e.to_string());
-    if mapped()
-        && let Some(mut file) = Mapped::create(tmp, size)
-    {
-        // SAFETY: a buffer of the size the library asks for.
-        return unsafe { library.Serialize(file.bytes_mut()) }.map_err(failed);
-    }
-    let mut bytes = vec![0u8; size];
-    // SAFETY: a buffer of the size the library asks for.
-    unsafe { library.Serialize(&mut bytes) }.map_err(failed)?;
-    std::fs::write(tmp, &bytes)
-}
-
-/// Renames the written library `tmp` over the library's file in `dir`. This
-/// run may have that file mapped: Windows 11 replaces a mapped file, and
-/// the mapping goes on reading the old one for as long as a handle on it
-/// is open ([`holds`]; with none, only the pages in memory at that moment
-/// stay: the rest read as zeros). Where a system refuses, the new library
-/// is left beside it as [`NEXT_FILE`] for the next start.
-fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
-    std::fs::rename(tmp, dir.join(LIBRARY_FILE)).or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
-}
-
-/// A write of the library failed, or had no room, while the book was made at the menu.
-static HOLD_WRITE_FAILED: AtomicBool = AtomicBool::new(false);
-
-/// Whether the disk of `dir` has room for the library's `size` bytes written beside the old one (a temporary file
-/// of that size, then renamed) and a quarter more. True where the disk cannot be asked.
-fn room_for(dir: &std::path::Path, size: u64) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
-    let mut free = 0u64;
-    // SAFETY: a nul-ended path and a place for the answer; the other two answers are not asked for.
-    let asked = unsafe {
-        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut())
-    };
-    asked == 0 || free >= size.saturating_add(size / 4)
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
@@ -1567,26 +891,13 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_blob_is_given_as_a_null_pointer() {
-        assert!(blob_pointer(&[]).is_null());
-        let empty: Vec<u8> = Vec::new();
-        assert!(blob_pointer(&empty).is_null());
-        let bytes = [1u8, 2, 3];
-        assert_eq!(blob_pointer(&bytes), bytes.as_ptr().cast());
-    }
-
-    #[test]
     fn bypassing_the_library_calls_pipeline_creation() {
         let created = std::cell::Cell::new(false);
-        let result = pipeline(
-            None,
-            |_, _| panic!("loaded a pipeline without a library name"),
-            |blob| {
-                assert!(blob.is_none(), "a blob for a pipeline without a name");
-                created.set(true);
-                Err(windows::core::Error::empty())
-            },
-        );
+        let result = pipeline(None, |blob| {
+            assert!(blob.is_none(), "a blob for a pipeline without a name");
+            created.set(true);
+            Err(windows::core::Error::empty())
+        });
         assert!(created.get());
         assert!(result.is_err());
     }
@@ -1655,122 +966,9 @@ void main(uint3 i : SV_DispatchThreadID) { o.Store(4 * i.x, 7 * i.x + 3); }
     }
 
     #[test]
-    fn a_rejected_blob_gives_an_empty_library() {
-        let Some(device) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok()) else {
-            return; // no host GPU here
-        };
-        let library = open(&device, Blob::Held(b"not a pipeline library".repeat(16))).expect("an empty library");
-        // SAFETY: a plain query on a live library.
-        assert!(unsafe { library.library.GetSerializedSize() } > 0);
-        assert!(matches!(library._blob, Blob::None));
-    }
-
-    /// A mapped file reads as the file's bytes, a file written through a
-    /// mapping holds what was written, and the library's file can be
-    /// replaced while it is mapped (or the new one waits as the next).
-    #[test]
-    fn the_library_file_is_mapped_and_replaced() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(LIBRARY_FILE);
-        assert!(matches!(Blob::of(dir.path()), Blob::None), "no file yet");
-        std::fs::write(&path, b"").unwrap();
-        assert!(matches!(Blob::of(dir.path()), Blob::None), "an empty file");
-        let old: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
-        std::fs::write(&path, &old).unwrap();
-        let blob = Blob::of(dir.path());
-        assert!(matches!(blob, Blob::Mapped(_)) || !mapped());
-        assert_eq!(blob.bytes(), &old[..]);
-        // A save while the old file is mapped.
-        let tmp = path.with_extension("tmp");
-        let new: Vec<u8> = (0..300_000u32).map(|i| (i * 7) as u8).collect();
-        {
-            let mut file = Mapped::create(&tmp, new.len()).expect("a new file, mapped");
-            file.bytes_mut().copy_from_slice(&new);
-        }
-        assert_eq!(std::fs::read(&tmp).unwrap(), new);
-        replace_library(dir.path(), &tmp).unwrap();
-        assert!(!tmp.exists());
-        // The mapping still reads the old library.
-        assert_eq!(blob.bytes(), &old[..]);
-        drop(blob);
-        // The next start reads the new one, wherever the save left it.
-        assert_eq!(Blob::of(dir.path()).bytes(), &new[..]);
-        assert!(!dir.path().join(NEXT_FILE).exists());
-    }
-
-    /// The bytes at `at` of the pattern the test below writes.
-    fn pattern(at: usize, out: &mut [u8]) {
-        for (i, word) in out.chunks_exact_mut(4).enumerate() {
-            let v = ((at / 4 + i) as u32).wrapping_mul(2_654_435_761).wrapping_add(1);
-            word.copy_from_slice(&v.to_le_bytes());
-        }
-    }
-
-    /// A file of `len` bytes (whole MiB) of [`pattern`], written past the
-    /// system's cache: none of its pages is in memory afterwards. False
-    /// where the folder's file system does not take such writes.
-    fn write_uncached(path: &std::path::Path, len: usize) -> bool {
-        use std::io::Write;
-        use std::os::windows::fs::OpenOptionsExt;
-        // FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH
-        const UNCACHED: u32 = 0x2000_0000 | 0x8000_0000;
-        const CHUNK: usize = 1 << 20;
-        let Ok(mut file) = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .custom_flags(UNCACHED)
-            .open(path)
-        else {
-            return false;
-        };
-        // Such writes want a buffer on a sector boundary.
-        let mut store = vec![0u8; CHUNK + 4096];
-        let start = store.as_ptr().align_offset(4096);
-        for at in (0..len).step_by(CHUNK) {
-            let chunk = &mut store[start..start + CHUNK];
-            pattern(at, chunk);
-            if file.write_all(chunk).is_err() {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// The device loss of runs 72, 73 and 82: the library's file is
-    /// replaced while it is mapped, and pages of the mapping that were not
-    /// in memory then are read afterwards (in the runs: pages the trim let
-    /// go and Windows gave to something else). With the file's handle kept
-    /// open they still read as the old file. (With it closed, as before,
-    /// all but the first few read as zeros on the PC this was found on.)
-    #[test]
-    fn a_replaced_library_file_still_reads_from_the_disk() {
-        const LEN: usize = 8 << 20;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(LIBRARY_FILE);
-        if !write_uncached(&path, LEN) {
-            return; // no uncached writes here: nothing to show
-        }
-        let mapped = Mapped::open_holding(&path, true).expect("the file, mapped");
-        // A save: the new library, renamed over the mapped one.
-        let tmp = path.with_extension("tmp");
-        {
-            let mut file = Mapped::create(&tmp, LEN).expect("a new file, mapped");
-            file.bytes_mut().fill(0xEE);
-        }
-        replace_library(dir.path(), &tmp).unwrap();
-        // Every page of the old mapping, read for the first time now.
-        let mut expected = vec![0u8; 4096];
-        for (page, bytes) in mapped.bytes().chunks(4096).enumerate() {
-            pattern(page * 4096, &mut expected);
-            assert!(bytes == &expected[..], "page {page} of the replaced library no longer reads as the old file");
-        }
-    }
-
-    #[test]
     fn concurrent_write_atomically_never_fails_or_truncates() {
         let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("host-pipelines.bin");
+        let target = dir.path().join(EARLY_FILE);
         let threads: Vec<_> = (0..4)
             .map(|t| {
                 let target = target.clone();
@@ -1788,5 +986,51 @@ void main(uint3 i : SV_DispatchThreadID) { o.Store(4 * i.x, 7 * i.x + 3); }
         let final_bytes = std::fs::read(&target).unwrap();
         assert_eq!(final_bytes.len(), 4096);
         assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
+    }
+
+    /// The old pipeline library's files go once, with what they held counted; the blobs, their index and
+    /// the lists beside them stay as they were, so nothing is made again for them.
+    #[test]
+    fn the_old_library_is_removed_once_and_the_blobs_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = dir.path().join("blobs-10de-2786-0020001000163b52-0123456789ab");
+        std::fs::create_dir_all(blobs.join("0f")).unwrap();
+        let kept = [
+            blobs.join("0f").join("0f1e2d3c4b5a69788796a5b4c3d2e1f0.pso"),
+            blobs.join("names.txt"),
+            dir.path().join(EARLY_FILE),
+            dir.path().join(SLOW_FILE),
+            dir.path().join("known-pipelines.bin"),
+            dir.path().join("warm-done.txt"),
+        ];
+        for (n, path) in kept.iter().enumerate() {
+            std::fs::write(path, vec![b'k'; 10 + n]).unwrap();
+        }
+        std::fs::write(dir.path().join("host-pipelines.bin"), vec![1u8; 300_000]).unwrap();
+        std::fs::write(dir.path().join("host-pipelines.next"), vec![2u8; 5_000]).unwrap();
+        std::fs::write(dir.path().join("host-pipelines.tmp"), vec![3u8; 700]).unwrap();
+        std::fs::write(dir.path().join("library-done.txt"), vec![4u8; 300]).unwrap();
+        assert_eq!(remove_old_library(dir.path()), 306_000);
+        for name in OLD_LIBRARY_FILES {
+            assert!(!dir.path().join(name).exists(), "{name} is still there");
+        }
+        for (n, path) in kept.iter().enumerate() {
+            assert_eq!(std::fs::read(path).unwrap(), vec![b'k'; 10 + n], "{} changed", path.display());
+        }
+        assert!(dir.path().join(REMOVED_MARK).is_file(), "the folder is marked once it is clean");
+        // Once: a library an older build writes back into a shared folder is left as it is.
+        std::fs::write(dir.path().join("host-pipelines.bin"), vec![1u8; 1_000]).unwrap();
+        assert_eq!(remove_old_library(dir.path()), 0);
+        assert!(dir.path().join("host-pipelines.bin").is_file());
+    }
+
+    #[test]
+    fn a_folder_under_the_old_name_is_left_and_the_folder_is_marked() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("host-pipelines.bin")).unwrap();
+        assert_eq!(remove_old_library(dir.path()), 0);
+        assert!(dir.path().join("host-pipelines.bin").is_dir());
+        // Nothing of the library is a file: the folder is marked all the same.
+        assert!(dir.path().join(REMOVED_MARK).is_file());
     }
 }

@@ -50,14 +50,14 @@
 //! Only on NVIDIA: the other drivers' pipelines keep their names and the
 //! library. `LEONIDA_LIBRARY_STATIC_SAMPLERS=0`: none of this; pipelines
 //! with static samplers are made by the driver every run, as before.
-//! `=1`: they are kept in the library under their plain names, with no
-//! care for the places (for comparison: that is the fault).
+//! `=1`: they are kept under their plain names, with no care for the
+//! places (for comparison: that is the fault).
 //!
-//! With the pipeline blobs on ([`super::blobs`], `LEONIDA_PIPELINE_BLOBS`) all
-//! of this holds as it is: a blob is handed back to the driver as it was
-//! stored, the hazard of a library entry, so pipelines with static samplers
-//! are kept as blobs under the same names, or not at all, and the check
-//! loads its small pipelines from their blobs ([`Kept`]).
+//! Pipelines are kept as blobs ([`super::blobs`]), handed back to the driver
+//! as they were stored, the same hazard as an entry of the D3D12 pipeline
+//! library this was first measured with: pipelines with static samplers are
+//! kept under the names above, or not at all, and the check loads its small
+//! pipelines from their blobs ([`Kept`]).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -606,7 +606,6 @@ impl Places {
             // SAFETY: the descriptions point at live data.
             match library.load(
                 &name,
-                |library, name| unsafe { library.LoadComputePipeline(name, &desc(stored)) },
                 |blob| unsafe {
                     device.CreateComputePipelineState(&super::library::compute_with(&desc(stored), blob))
                 },

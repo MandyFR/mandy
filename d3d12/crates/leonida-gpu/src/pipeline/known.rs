@@ -653,60 +653,32 @@ pub fn use_translations(dir: PathBuf) {
     crate::shader_cache::use_shader_cache(dir);
 }
 
-/// Leonida: the pipeline library in `dir` is used as the game uses it ([`store`]). Before anything
-/// makes the host device: the static samplers' places are then the game's, from the list beside it.
+/// Leonida: the pipeline cache in `dir` is used as the game uses it ([`store`]): named host pipelines are kept
+/// as blobs there. Before anything makes the host device: the static samplers' places are then the game's, from
+/// the list beside it.
 pub fn use_library(dir: PathBuf) {
     super::library::use_pipeline_cache(dir);
 }
 
-/// Leonida: writes the pipeline library if anything was stored in it ([`store`]). With the pipeline blobs on
-/// ([`super::blobs`]) the writer has written every blob first (ten minutes at most): the process ends next.
+/// Leonida: waits for the blob writer to write every blob [`store`] kept (ten minutes at most), then writes the
+/// lists beside them: the process ends next.
 pub fn save_library() {
-    if super::blobs::on() && !super::blobs::flush(std::time::Duration::from_secs(600)) {
+    if !super::blobs::flush(std::time::Duration::from_secs(600)) {
         tracing::warn!("pipeline blobs: the writer has not written all it was given in ten minutes");
     }
     super::library::save(true);
 }
 
-/// Leonida: whether host pipelines are kept as blobs, not in the library (`LEONIDA_PIPELINE_BLOBS`).
-pub fn blobs_on() -> bool {
-    super::blobs::on()
-}
-
-/// What [`save_library_report`] found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LibrarySave {
-    /// Nothing was written: no pipeline was added since the last save.
-    Nothing,
-    /// The library was written: its size in bytes.
-    Written(u64),
-    /// A write failed (the warning is in the log).
-    Failed,
-}
-
-/// Leonida: as [`save_library`], and tells how it ended and how many pipelines this process made or
-/// loaded. Used by the warm's periodic save, which logs both.
-pub fn save_library_report() -> (LibrarySave, u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    super::library::save(true);
-    let how = match super::library::SAVE_OUTCOME.load(Relaxed) {
-        1 => LibrarySave::Written(super::library::SAVED.load(Relaxed)),
-        2 => LibrarySave::Failed,
-        _ => LibrarySave::Nothing,
-    };
-    (how, super::library::MADE.load(Relaxed) + super::library::LOADED.load(Relaxed))
-}
-
 /// Leonida: as [`make`], on `threads` threads (as the game's pipeline workers), with the pipeline
-/// library in use ([`use_library`]), as the game makes pipelines: each is loaded from the library by
-/// the name the game looks it up by, or made (from the driver's cache, which [`make`]'s processes
-/// filled, where it still has it) and stored there. `each` is told the number before, and after it
-/// the milliseconds and whether the pipeline is in the library now.
+/// cache in use ([`use_library`]), as the game makes pipelines: each whose blob is kept under the name the game
+/// looks it up by is passed over, the others are made (from the driver's cache, which [`make`]'s processes
+/// filled, where it still has it) and their blob kept. `each` is told the number before, and after it the
+/// milliseconds and whether the pipeline's blob is kept now.
 ///
 /// The driver's own cache on disk does not keep all that the precompile's processes compile: of 400
 /// pipelines a precompile had just made, 116 were compiled again by the next process to ask for them
 /// (138 s; the other 284 in about 2 ms each), and a run of the game compiled some 1,700 in the world
-/// right after a precompile (run d287, 2026-12-01). The library is ours: what is stored stays.
+/// right after a precompile (run d287, 2026-12-01). The blobs are ours: what is kept stays.
 pub fn store(dir: &Path, which: &[usize], threads: usize, each: impl FnMut(usize, Option<(f64, bool)>) + Send) {
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| {
@@ -738,7 +710,7 @@ pub fn store(dir: &Path, which: &[usize], threads: usize, each: impl FnMut(usize
                     tell(n, None);
                     let began = std::time::Instant::now();
                     let _ = super::library::take_last_kept();
-                    // With the blobs on, a pipeline whose blob is kept is passed over: not made again.
+                    // A pipeline whose blob is kept is passed over: not made again.
                     let (made, passed) = super::library::unless_kept(|| {
                         parse(entry, &mut read)
                             .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))

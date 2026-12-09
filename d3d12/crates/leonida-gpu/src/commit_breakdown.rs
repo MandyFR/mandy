@@ -256,7 +256,6 @@ fn own_posts() -> Vec<Post> {
             crate::shadow::kept_snapshot_bytes(),
             Detail,
         ),
-        post("pipeline_library_file", kept[4], Detail),
         post(
             "pipelines_kept_count",
             crate::pipeline::kept_graphics_count(),

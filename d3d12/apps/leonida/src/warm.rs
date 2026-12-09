@@ -322,9 +322,6 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     // Leonida: the driver keeps a cache on disk for each name a process runs under (the launcher's
     // `leonida_sm.exe` beside `leonida.exe`), so what was made is noted for the name it was made under.
     let mark = driver_mark(&fingerprint);
-    // Those in the pipeline library already are not compiled here: the store loads them under this
-    // name, which fills the name's cache in a fraction of the time ([`store_in_library`]).
-    let in_library = library_done(&dir, &fingerprint);
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
     let keys = known::keys(&dir);
@@ -352,7 +349,6 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         .filter(|&n| {
             let key = keys[n].as_str();
             (again || !done.contains(key))
-                && !in_library.contains(key)
                 && !bad.contains(key)
                 && (!used || early.contains(key))
         })
@@ -493,7 +489,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                                         let _ = writeln!(out, "{by_content} {name}");
                                     }
                                     // Its twins are made with it: marked now, so that they stay in `made_now`
-                                    // and go through the library step with it.
+                                    // and go through the blob step with it.
                                     if there {
                                         for &t in twins_of.get(&n).into_iter().flatten() {
                                             let _ = writeln!(out, "{mark} {}", keys[t]);
@@ -556,12 +552,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     }
     // An interrupted precompile is being stopped: its store would start a process too ([`drive`]).
     if interrupted.into_inner() {
-        say!("the pipeline library is not written: the precompile was interrupted, the next one writes it");
+        say!("the pipeline blobs are not kept: the precompile was interrupted, the next one keeps them");
         return Ok(());
     }
-    // Leonida: then the pipeline library, where the game looks first. Those made for this translation that
-    // are not in it are put there, and those in it this name's driver cache has not seen are loaded from it
-    // under this name (with `again`: all of them, its cache was emptied); in the order they were made in.
+    // Leonida: then the pipeline blobs, where the game looks first. Those made for this translation go through
+    // a process of their own that keeps their blobs (one whose blob is kept is passed over); by key.
     let made_now = std::fs::read_to_string(&done_file).unwrap_or_default();
     let made_now: HashSet<&str> = made_now
         .lines()
@@ -572,13 +567,12 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let mut todo: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            let (made, kept) = (made_now.contains(key), in_library.contains(key));
-            into_library(made, kept, again, bad.contains(key), early.contains(key))
+            into_blobs(made_now.contains(key), bad.contains(key), early.contains(key))
         })
         .collect();
     todo.sort_by_key(|&n| &keys[n]);
     todo.truncate(limit.unwrap_or(usize::MAX));
-    store_in_library(&dir, &fingerprint, &mark, &keys, &todo);
+    store_as_blobs(&dir, &fingerprint, &mark, &keys, &todo);
     Ok(())
 }
 
@@ -588,17 +582,16 @@ fn learned_counts(keys: usize, learned_from: usize, todo: &[usize]) -> (usize, u
     (keys.saturating_sub(learned_from), todo.iter().filter(|&&n| n >= learned_from).count())
 }
 
-/// Leonida: whether a pipeline goes through the library step: made here or kept there, not both unless `again`
-/// (the driver's cache was emptied), not one that failed, and only one an earlier run drew with
-/// (`early-pipelines.txt`), also when every known one was made above (without `--used`, -PrecompileAll).
-/// Those never drawn with stay in the driver's cache alone: the driver checks an entry of its own cache
-/// against the pipeline asked for and compiles again where they differ, while a library entry is taken as it
-/// was stored. With some 85,000 never-drawn pipelines put in the library, the device was removed (no hang,
-/// no page fault, the library file whole) during a burst of their first loads in a new place, twice (RTX 3060,
-/// driver 621.40, 2026-12-01); with them kept out, a run of the same settings stayed up. The cause inside
-/// the driver is not known.
-fn into_library(made: bool, kept: bool, again: bool, bad: bool, early: bool) -> bool {
-    (made || kept) && (again || !(made && kept)) && !bad && early
+/// Leonida: whether a pipeline goes through the blob step: made here, not one that failed, and only one an earlier
+/// run drew with (`early-pipelines.txt`), also when every known one was made above (without `--used`,
+/// -PrecompileAll). Those never drawn with stay in the driver's cache alone: the driver checks an entry of its own
+/// cache against the pipeline asked for and compiles again where they differ, while a stored pipeline is taken as
+/// it was stored. With some 85,000 never-drawn pipelines put in the pipeline library earlier builds kept, the device
+/// was removed (no hang, no page fault, the library file whole) during a burst of their first loads in a new place,
+/// twice (RTX 3060, driver 621.40, 2026-12-01); with them kept out, a run of the same settings stayed up. The cause
+/// inside the driver is not known.
+fn into_blobs(made: bool, bad: bool, early: bool) -> bool {
+    made && !bad && early
 }
 
 /// Leonida: what `warm-done.txt` notes pipelines made by: the translation's fingerprint, with the
@@ -637,7 +630,7 @@ fn by_name(
 /// driver keeps a pipeline by what is in it, so the others would be found in its cache. Only with
 /// the marks by content (`LEONIDA_WARM_BY_CONTENT`, which names them). A twin is marked done
 /// (`warm-done.txt`, by key) as soon as the pipeline it was left out for is made, so that it goes
-/// through the library step with it.
+/// through the blob step with it.
 ///
 /// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner; warm.rs by trustno1-coder, commit f93268c; at commit 75441c1, apps/darner/src/warm.rs `to_make`, `twins`), GPL-3.0.
 fn twins_on() -> bool {
@@ -661,65 +654,44 @@ fn without_twins(
     (kept, twins)
 }
 
-/// Leonida: the keys `library-done.txt` notes in the pipeline library for this translation; none
-/// where the library's file is gone (one begun anew holds none of them). None either with the pipeline
-/// blobs on (`LEONIDA_PIPELINE_BLOBS`): their folder is the card's and the driver's, so a note says
-/// nothing of the blobs this one has; the store step passes over each pipeline whose blob is there
-/// (a look at its file), and makes the others.
-fn library_done(dir: &Path, fingerprint: &str) -> HashSet<String> {
-    if known::blobs_on() || !dir.join("host-pipelines.bin").exists() {
-        return HashSet::new();
-    }
-    std::fs::read_to_string(dir.join("library-done.txt"))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| l.split_once(' '))
-        .filter(|(of, _)| *of == fingerprint)
-        .map(|(_, key)| key.to_owned())
-        .collect()
-}
-
-/// Leonida: whether the precompile puts what it made into the pipeline library (`LEONIDA_WARM_LIBRARY`,
-/// on unless `0`).
-fn library_store_on() -> bool {
+/// Leonida: whether the precompile keeps the blobs of what it made (`LEONIDA_WARM_LIBRARY`, on unless `0`; the
+/// name is that of the pipeline library earlier builds kept).
+fn blob_store_on() -> bool {
     std::env::var("LEONIDA_WARM_LIBRARY").map_or(true, |v| v.trim() != "0")
 }
 
 /// Leonida: the pipelines of `todo` go through one process of their own ([`store_these`]) with the
-/// pipeline library in use: each is loaded from the library by the name the game looks it up by, or
-/// made (from the driver's cache, which the processes before filled, where it still has them) and
-/// stored, then the library is written. Those in the library are noted in `library-done.txt` for the
-/// translation and in `warm-done.txt` for this name's driver cache (`mark`), only once it is written.
-/// A load fills the name's driver cache too: 400 pipelines loaded as `leonida_sm.exe` the first time
-/// took 43 s together (90th percentile 214 ms), the next time 16 s, as `leonida.exe` 28 s.
+/// pipeline cache in use: each whose blob is kept under the name the game looks it up by is passed over, the
+/// others are made (from the driver's cache, which the processes before filled, where it still has them) and
+/// their blob kept. Those kept are noted in `warm-done.txt` for this name's driver cache (`mark`), once the
+/// process has ended well.
 ///
 /// The precompile left its pipelines to the driver's own cache on disk, and the game's runs did not
 /// take them from it: right after a precompile that had made them, 1,100 to 2,300 pipelines were
 /// "being made" in the first world frames (runs d257, d285, d286, d287), compiled again at a few to
 /// thirty a second with frames of 2 to 10 s (the launcher waits 10 s a frame for a pipeline), and
-/// none of the driver's files was written in the four minutes of d287's compiling. The game loads
-/// from the library (run of 2026-11-27: 2,338 loaded, none made), which it writes only at a run's end.
-fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &[String], todo: &[usize]) {
-    if !library_store_on() || todo.is_empty() {
+/// none of the driver's files was written in the four minutes of d287's compiling.
+fn store_as_blobs(dir: &Path, fingerprint: &str, mark: &str, keys: &[String], todo: &[usize]) {
+    if !blob_store_on() || todo.is_empty() {
         return;
     }
-    let done_file = dir.join("library-done.txt");
     // A store that ended badly twice for this translation (a driver that fails on one of them) is not tried
     // again for it: every start would lose that time. One that was interrupted is no failure ([`failed_line`]).
+    // (The file keeps the name earlier builds gave it.)
     let failed_file = dir.join("library-failed.txt");
     let failed = std::fs::read_to_string(&failed_file).unwrap_or_default();
     if store_failures(&failed, fingerprint) >= 2 {
-        say!("the pipeline library is not written for this translation (its store failed twice)");
+        say!("the pipeline blobs are not kept for this translation (their store failed twice)");
         return;
     }
-    say!("{} pipelines through the pipeline library (put there, or loaded for this name's driver cache)", todo.len());
+    say!("{} pipelines through the pipeline blobs (kept there, or passed over: kept already)", todo.len());
     let began = Instant::now();
     let mut there = Vec::new();
     let mut count = 0;
     let listed = dir.join("library-todo.txt");
     let list: Vec<String> = todo.iter().map(usize::to_string).collect();
     if let Err(e) = std::fs::write(&listed, list.join(",")) {
-        say!("the pipeline library was not written (its list: {e}): the game makes those pipelines itself");
+        say!("the pipeline blobs were not kept (their list: {e}): the game makes those pipelines itself");
         return;
     }
     let (_, ended, _) = child(todo, Some(&listed), |n, _, kept| {
@@ -728,26 +700,24 @@ fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &[String], 
         }
         count += 1;
         if count % 1000 == 0 {
-            say!("{count} of {} into the pipeline library, {:.0} s", todo.len(), began.elapsed().as_secs_f64());
+            say!("{count} of {} through the pipeline blobs, {:.0} s", todo.len(), began.elapsed().as_secs_f64());
         }
     });
     let _ = std::fs::remove_file(&listed);
     match ended {
         None => {
-            // In the library for the translation, and seen by this name's driver cache.
-            for (file, of) in [(done_file, fingerprint), (dir.join("warm-done.txt"), mark)] {
-                let lines: String = there.iter().map(|&n| format!("{of} {}\n", keys[n])).collect();
-                let noted = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&file)
-                    .and_then(|mut f| f.write_all(lines.as_bytes()));
-                if let Err(e) = noted {
-                    say!("the pipeline library's lists could not be written: {e}");
-                }
+            // Kept, and seen by this name's driver cache.
+            let lines: String = there.iter().map(|&n| format!("{mark} {}\n", keys[n])).collect();
+            let noted = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("warm-done.txt"))
+                .and_then(|mut f| f.write_all(lines.as_bytes()));
+            if let Err(e) = noted {
+                say!("the list of pipelines made could not be written: {e}");
             }
             say!(
-                "{} of {} in the pipeline library, written in {:.0} s",
+                "{} of {} kept as pipeline blobs, in {:.0} s",
                 there.len(),
                 todo.len(),
                 began.elapsed().as_secs_f64()
@@ -760,9 +730,9 @@ fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &[String], 
                     .append(true)
                     .open(&failed_file)
                     .and_then(|mut f| writeln!(f, "{line}"));
-                say!("the pipeline library was not written ({why}): the game makes those pipelines itself");
+                say!("the pipeline blobs were not all kept ({why}): the game makes those pipelines itself");
             }
-            None => say!("the pipeline library was not written ({why}: interrupted, not a failure): the next precompile writes it"),
+            None => say!("the pipeline blobs were not all kept ({why}: interrupted, not a failure): the next precompile keeps them"),
         },
     }
 }
@@ -786,7 +756,7 @@ fn failed_line(fingerprint: &str, why: &str) -> Option<String> {
     (!known::interrupted(why)).then(|| format!("{fingerprint} {why}"))
 }
 
-/// Leonida: what the process that puts pipelines into the library does ([`store_in_library`]).
+/// Leonida: what the process that keeps the pipelines' blobs does ([`store_as_blobs`]).
 fn store_these(dir: &Path, these: &str) -> Result<()> {
     let these = match these.strip_prefix('@') {
         Some(file) => std::fs::read_to_string(file).context("--these @file")?,
@@ -794,97 +764,28 @@ fn store_these(dir: &Path, these: &str) -> Result<()> {
     };
     let these: Vec<usize> = these.trim().split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
     let cfg = leonida_core::Config::load()?;
-    // As the game has them, before the host device is made: the library, and beside it the list the
+    // As the game has them, before the host device is made: the pipeline cache, and beside it the list the
     // static samplers' places follow.
     known::use_library(dir.to_path_buf());
     leonida_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
     let mut out = std::io::stdout();
     // As many threads as the precompile has processes: what the driver's cache lost is compiled again here.
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()) * 2 / 3;
-    // The periodic saver (see [`save_every_from`]) runs inside this scope, so
-    // it has ended before the final save below: the two never write the library together.
-    let every = save_every_from(std::env::var("LEONIDA_PRELOAD_SAVE_EVERY").ok().as_deref());
-    let stop = AtomicBool::new(false);
-    std::thread::scope(|s| {
-        // Sets the flag however the scope is left, a panic included, so the saver cannot outlive it.
-        let _stop = StopOnDrop(&stop);
-        if let Some(every) = every {
-            let stop = &stop;
-            s.spawn(move || {
-                save_in_chunks(stop, every, || {
-                    let began = Instant::now();
-                    let (how, pipelines) = known::save_library_report();
-                    let what = match how {
-                        known::LibrarySave::Nothing => "nothing to write".to_owned(),
-                        known::LibrarySave::Written(bytes) => format!("{bytes} bytes"),
-                        known::LibrarySave::Failed => "write failed".to_owned(),
-                    };
-                    // On stdout, as the progress lines are: the parent takes a line that does not begin
-                    // with `made` as a sign of life (it resets its silence limit) and ignores the rest.
-                    let mut out = std::io::stdout().lock();
-                    let _ = writeln!(
-                        out,
-                        "periodic library save: {what}, {pipelines} pipelines made or loaded, {:.1} s",
-                        began.elapsed().as_secs_f64()
-                    )
-                    .and_then(|()| out.flush());
-                });
-            });
+    known::store(dir, &these, threads, |n, came| {
+        let told = match came {
+            None => writeln!(out, "at {n}"),
+            Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
+        };
+        if told.and_then(|()| out.flush()).is_err() {
+            std::process::exit(1);
         }
-        known::store(dir, &these, threads, |n, came| {
-            let told = match came {
-                None => writeln!(out, "at {n}"),
-                Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
-            };
-            if told.and_then(|()| out.flush()).is_err() {
-                std::process::exit(1);
-            }
-        });
     });
     // (A line before the write, which takes a while: whoever waits hears from us.)
     let _ = writeln!(out, "saving").and_then(|()| out.flush());
     known::save_library();
     let _ = out.flush();
-    // Only a process that wrote the library ends well.
+    // Only a process that came this far ends well: one that ended otherwise is a failed store.
     std::process::exit(0)
-}
-
-/// `LEONIDA_PRELOAD_SAVE_EVERY=<seconds>` (off by default; unset, `0` or anything that is not a
-/// whole number of seconds is off, and the library is written once, at the end): the warm's
-/// process also saves the pipeline library every that many seconds while it works, so a warm that
-/// is stopped keeps what it made. A save writes the whole file however few pipelines were added
-/// (a library is 1 to 2 GB once warm), so a time bounds the writing; less than 30 is read as 30.
-/// A save goes to a temporary file that is renamed over the library, never onto it, and the last
-/// one waits for the saver to end first.
-///
-/// Idea from Darner PR #147 (GPL-3.0-or-later).
-fn save_every_from(value: Option<&str>) -> Option<Duration> {
-    const LEAST_S: u64 = 30;
-    let s: u64 = value?.trim().parse().ok()?;
-    (s > 0).then(|| Duration::from_secs(s.max(LEAST_S)))
-}
-
-/// Sets the flag when dropped.
-struct StopOnDrop<'a>(&'a AtomicBool);
-
-impl Drop for StopOnDrop<'_> {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
-}
-
-/// Calls `save` every `every` until `stop` is set. The flag is looked at twice a second, and again
-/// right before a save, so that none starts after the work has ended.
-fn save_in_chunks(stop: &AtomicBool, every: Duration, mut save: impl FnMut()) {
-    let tick = Duration::from_millis(500).min(every);
-    let mut last = Instant::now();
-    while !stop.load(Ordering::Acquire) {
-        std::thread::sleep(tick);
-        if !stop.load(Ordering::Acquire) && last.elapsed() >= every {
-            save();
-            last = Instant::now();
-        }
-    }
 }
 
 /// Whether a pipeline that got no host pipeline in the warm's process is written to
@@ -1213,36 +1114,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn save_every_is_off_unless_seconds() {
-        let f = save_every_from;
-        assert_eq!(f(None), None);
-        assert_eq!(f(Some("")), None);
-        assert_eq!(f(Some("0")), None);
-        assert_eq!(f(Some("soon")), None);
-        assert_eq!(f(Some("-5")), None);
-        assert_eq!(f(Some(" 120 ")), Some(Duration::from_secs(120)));
-        assert_eq!(f(Some("5")), Some(Duration::from_secs(30)));
-    }
-
-    #[test]
-    fn chunk_saver_saves_until_stopped_and_not_after() {
-        let stop = AtomicBool::new(false);
-        let saves = AtomicUsize::new(0);
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                save_in_chunks(&stop, Duration::from_millis(20), || {
-                    saves.fetch_add(1, Ordering::Relaxed);
-                });
-            });
-            std::thread::sleep(Duration::from_millis(1500));
-            stop.store(true, Ordering::Release);
-        });
-        assert!(saves.load(Ordering::Relaxed) >= 2);
-        let stopped = AtomicBool::new(true);
-        save_in_chunks(&stopped, Duration::from_millis(1), || panic!("stopped, no save"));
-    }
-
-    #[test]
     fn marks_are_read_under_their_own_mark_only() {
         let text = "aaaa k1
 bbbb n1
@@ -1270,19 +1141,15 @@ cccc k3
     }
 
     #[test]
-    fn only_pipelines_drawn_with_go_into_the_library() {
-        // Made here, drawn with in an earlier run: stored.
-        assert!(into_library(true, false, false, false, true));
+    fn only_pipelines_drawn_with_go_into_the_blobs() {
+        // Made here, drawn with in an earlier run: kept.
+        assert!(into_blobs(true, false, true));
         // Made here by -PrecompileAll, never drawn with: the driver's cache only.
-        assert!(!into_library(true, false, false, false, false));
-        assert!(!into_library(true, false, true, false, false));
-        // Already in the library and made here: nothing to do unless the driver's cache was emptied.
-        assert!(!into_library(true, true, false, false, true));
-        assert!(into_library(true, true, true, false, true));
+        assert!(!into_blobs(true, false, false));
         // One that failed before is left out.
-        assert!(!into_library(true, false, false, true, true));
-        // Neither made nor kept: nothing to store.
-        assert!(!into_library(false, false, true, false, true));
+        assert!(!into_blobs(true, true, true));
+        // Not made: nothing to keep.
+        assert!(!into_blobs(false, false, true));
     }
 
     #[test]
