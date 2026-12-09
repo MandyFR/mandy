@@ -109,7 +109,7 @@ its commit), plus the build below.
 | Pull request | Head | What it does | On by default here? | How to turn it off |
 |---|---|---|---|---|
 | #3379 | `c42ae891a` | traced shadow passes are left out when the BVH builder is not there (they shaded nothing and clogged the cold pipeline queue) | yes (the behaviour when the switch is unset) | `LEONIDA_SKIP_RT_SHADOW=0` runs them anyway; `=1` leaves them out even with the builder |
-| #3402 | `191c904f8` | other threads wait for the device-loss report before the run ends, so the report is written (3,000 ms, as Darner) | yes (`LEONIDA_REMOVAL_WAIT_MS`, 3,000 when unset) | `LEONIDA_REMOVAL_WAIT_MS=0` |
+| #3402 | `191c904f8` | other threads wait for the device-loss report before the run ends, so the report is written (3,000 ms, as an earlier port) | yes (`LEONIDA_REMOVAL_WAIT_MS`, 3,000 when unset) | `LEONIDA_REMOVAL_WAIT_MS=0` |
 | #2851 | `737fcd3dc` | `LEONIDA_TITLE_MEMORY_SCALE=<x>` (1 to 2.5) tells the title it has that many times its console's memory, in whole 2 MiB pages | no: a number the player chooses (1 when unset, as before) | unset it again (or `=1`) |
 | #3198 | `c176e9716` | a minimum working set for the process on PCs with little RAM, asked for once at device creation (`LEONIDA_MIN_WORKING_SET_MB`) | no: opt-in (unset or 0: none, as before) | it is off unless set |
 | #3072 | `9c6a39587` | a write the write watch sees in a texture reads and detiles only the levels and layers on the pages written, not all of its memory (`LEONIDA_PARTIAL_DETILE`) | no: off by default | `LEONIDA_PARTIAL_DETILE=1` turns it on |
