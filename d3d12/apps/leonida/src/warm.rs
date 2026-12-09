@@ -601,8 +601,18 @@ fn learned_counts(keys: usize, learned_from: usize, todo: &[usize]) -> (usize, u
 /// was removed (no hang, no page fault, the library file whole) during a burst of their first loads in a new place,
 /// twice (RTX 3060, driver 621.40, 2026-12-01); with them kept out, a run of the same settings stayed up. The cause
 /// inside the driver is not known.
+///
+/// Since 2026-12-09 every pipeline the precompile made goes through the blob step, drawn or not, as the other ports
+/// keep one blob per pipeline made: the precompile's work no longer lives in the driver's own cache alone (whose
+/// default size of 4 GB a few translations fill). The crash above came with the old pipeline library, one file the
+/// game loaded whole; blobs are separate files read one at a time. `LEONIDA_BLOBS_DRAWN_ONLY=1` keeps the earlier
+/// rule (only those an earlier run drew with).
 fn into_blobs(made: bool, bad: bool, early: bool) -> bool {
-    made && !bad && early
+    made && !bad && (early || !drawn_only())
+}
+
+fn drawn_only() -> bool {
+    std::env::var_os("LEONIDA_BLOBS_DRAWN_ONLY").is_some_and(|v| v == "1")
 }
 
 /// Leonida: what `warm-done.txt` notes pipelines made by: the translation's fingerprint, with the
@@ -1151,12 +1161,15 @@ cccc k3
         assert!(reused.is_empty());
     }
 
+    /// By default every pipeline made goes into the blobs, drawn with or not (`LEONIDA_BLOBS_DRAWN_ONLY` unset in
+    /// the tests' environment).
     #[test]
-    fn only_pipelines_drawn_with_go_into_the_blobs() {
+    fn every_pipeline_made_goes_into_the_blobs() {
+        assert!(!super::drawn_only(), "the tests run without LEONIDA_BLOBS_DRAWN_ONLY");
         // Made here, drawn with in an earlier run: kept.
         assert!(into_blobs(true, false, true));
-        // Made here by -PrecompileAll, never drawn with: the driver's cache only.
-        assert!(!into_blobs(true, false, false));
+        // Made here, never drawn with: kept too.
+        assert!(into_blobs(true, false, false));
         // One that failed before is left out.
         assert!(!into_blobs(true, true, true));
         // Not made: nothing to keep.
