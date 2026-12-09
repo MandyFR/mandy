@@ -7775,6 +7775,9 @@ impl<'a> Lower<'a> {
         //    and obtain the TLAS SRV handle (either root TLAS SRV or `ResourceDescriptorHeap`).
         let rq = self.s.allocate_ray_query(self.s.entry, q.const_ray_flags);
         self.rq_handles.insert(qidx, rq);
+        // `Some`: whether the heap slot shows a host structure (`structure_slots`); a lane whose slot does not
+        // is a clean miss (with the ray guard below).
+        let mut structure = None;
         let tlas_handle = match q.tlas {
             TlasSource::RootTable { tlas_slot, .. } => self.s.root_tlas_handle(tlas_slot),
             TlasSource::Heap { const_off, dynamic } => {
@@ -7786,6 +7789,16 @@ impl<'a> Lower<'a> {
                 }
                 let k5 = self.s.m.i32(5);
                 let idx = self.s.m.bin(c, Bin::LShr, byte, k5);
+                // A slot read as a structure must show one: its word in the table of view kinds. After
+                // an earlier port's d6fd4bf and tyr0nsur/Darner 84192255 (GPL-3.0).
+                if super::super::structure_slots() {
+                    let word = self.slot_table_word(idx);
+                    let c = self.cur;
+                    let kinds = self.s.m.i32(super::super::shader::VIEW_INTEGER | super::super::shader::VIEW_SIGNED);
+                    let kind = self.s.m.bin(c, Bin::And, word, kinds);
+                    let shows = self.s.m.i32(super::super::shader::VIEW_STRUCTURE);
+                    structure = Some(self.s.m.cmp(c, pred::EQ, kind, shows));
+                }
                 // DXIL ResourceKind::RTAccelerationStructure = 16, props1 = 0.
                 self.s.heap_handle(c, idx, false, false, (16, 0))
             }
@@ -7852,6 +7865,11 @@ impl<'a> Lower<'a> {
         };
         // 3c. `LEONIDA_RAY_GUARDS=1`: a ray DXR does not define is not traced (the lane misses).
         let valid = super::super::ray_guards().then(|| self.ray_valid(entry_blk, tmin, tmax, origin, dir));
+        // A heap slot that shows no structure is a clean miss too, as an undefined ray is.
+        let valid = match (valid, structure) {
+            (Some(v), Some(s)) => Some(self.s.m.bin(entry_blk, Bin::And, v, s)),
+            (v, s) => v.or(s),
+        };
         let guard_cond = match (active_cond, valid) {
             (Some(a), Some(v)) => Some(self.s.m.bin(entry_blk, Bin::And, a, v)),
             (a, v) => a.or(v),
