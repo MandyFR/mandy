@@ -7904,3 +7904,22 @@ mod copied_sweep_tests {
         assert!(sweep_batch(&copies, 51, 2, false).next().is_none());
     }
 }
+
+/// The hooks VODKA's ported Ray Reconstruction calls. Mandy does not track per-subresource layouts nor keep a
+/// table of every live title texture the way that port does, so these answer "nothing": the path stays inert.
+#[cfg(feature = "rr")]
+impl HostTexture {
+    pub(crate) fn layouts(&self) -> Vec<([u32; 6], u32)> {
+        Vec::new()
+    }
+}
+
+#[cfg(feature = "rr")]
+pub(crate) fn held_texture(_address: usize) -> Option<Held> {
+    None
+}
+
+#[cfg(feature = "rr")]
+pub(crate) fn host_side(_this: This) -> Option<(std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>)> {
+    None
+}

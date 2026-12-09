@@ -2611,6 +2611,10 @@ pub(crate) struct HostList {
     /// one anew at the list's reset.
     allocator: Mutex<(ID3D12CommandAllocator, u64)>,
     pub(crate) list: ID3D12GraphicsCommandList,
+    /// The same list as `ID3D12GraphicsCommandList7`, for the barrier groups the ported Ray Reconstruction records
+    /// (`#[cfg(feature = "rr")]`): cast once, at the list's start.
+    #[cfg(feature = "rr")]
+    pub(crate) list7: ID3D12GraphicsCommandList7,
     /// The card's time marks recorded into this list (`crate::cardzones`).
     pub(crate) zones: crate::cardzones::OnList,
     /// Work for submission time, in recorded order.
@@ -8162,9 +8166,15 @@ impl Host {
                     ),
                 );
             }
+            #[cfg(feature = "rr")]
+            let list7 = list
+                .cast::<ID3D12GraphicsCommandList7>()
+                .expect("a host list is a ID3D12GraphicsCommandList7");
             Ok(HostList {
                 allocator: Mutex::new((allocator, now_ms())),
                 list,
+                #[cfg(feature = "rr")]
+                list7,
                 zones: Default::default(),
                 deferred: Mutex::default(),
                 queries: Default::default(),
@@ -19989,5 +19999,50 @@ mod event_lines_tests {
         assert_ne!(ever, reported, "a miss not reported yet");
         super::late_line(1.0);
         assert_eq!(crate::event_bufobj::misses_reported().1, ever, "reported with the frame lines");
+    }
+}
+
+/// The hooks VODKA's ported modules call (Ray Reconstruction, its barrier groups). Mandy keeps its own twins and
+/// barrier path, so these only have to exist for the port to compile; they change nothing while `rr` is off.
+#[cfg(feature = "rr")]
+impl HostList {
+    pub(crate) fn note_gpu_work(&self) {}
+
+    pub(crate) fn note_gpu_barrier_work(&self) {}
+
+    pub(crate) fn bump_indirect_epoch(&self) {}
+
+    pub(crate) fn invalidate_twin_contents(&self) {}
+
+    pub(crate) fn note_barriers(
+        &self,
+        _globals: &[crate::vodka_barriers::Global],
+        _textures: &[crate::vodka_barriers::Texture],
+    ) {
+    }
+
+    pub(crate) fn stated(
+        &self,
+        _copy: &std::sync::Arc<crate::resource::HostTexture>,
+        _sub: [u32; 6],
+        _layout: u32,
+        _written: bool,
+    ) {
+    }
+
+    pub(crate) fn twin_in(
+        &self,
+        _depth: &std::sync::Arc<crate::resource::HostTexture>,
+        _twin: &std::sync::Arc<crate::resource::Twin>,
+        _sub: [u32; 6],
+    ) {
+    }
+
+    pub(crate) fn twin_out(
+        &self,
+        _depth: &std::sync::Arc<crate::resource::HostTexture>,
+        _twin: &std::sync::Arc<crate::resource::Twin>,
+        _sub: [u32; 6],
+    ) {
     }
 }

@@ -31,6 +31,10 @@ mod antilag;
 mod amd_default;
 #[cfg(windows)]
 mod ambient;
+#[cfg(feature = "rr")]
+mod rr;
+#[cfg(feature = "rr")]
+mod vodka_barriers;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(all(windows, feature = "diagnostics"))]
