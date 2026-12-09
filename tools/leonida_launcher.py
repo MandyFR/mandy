@@ -9219,7 +9219,9 @@ def run_gui() -> int:
                 self.log.delete("1.0", "end")
                 self.log_empty = False
                 self.log.configure(state="disabled")
-            self.append("> " + " ".join(f'"{c}"' if " " in c else c for c in command) + "\n")
+            # What starts, in the player's words ("> Démarrage"), not the command line with this PC's folders: the
+            # full command is still in the play log.
+            self.append("> " + t(state) + "\n")
             # Update Mandy: HEAD and the launcher's files noted first, so finished sees a launcher change even when
             # the update's own line (LAUNCHER_UPDATED) never arrives.
             self.update_before = None
