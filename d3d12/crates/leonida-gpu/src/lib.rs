@@ -30,6 +30,8 @@ mod pix;
 mod antilag;
 #[cfg(windows)]
 mod ambient;
+mod rr;
+mod vodka_barriers;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(all(windows, feature = "diagnostics"))]
