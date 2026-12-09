@@ -310,9 +310,9 @@ struct Pool<B> {
 
 /// What [`Pool::take_or_need`] found.
 enum Taken<B> {
-    /// A piece, its block's memory, whether that part was used before, and
+    /// A piece, its block's memory, the length of its potentially used prefix, and
     /// whether a block should be made ahead now.
-    Piece(Piece, B, bool, bool),
+    Piece(Piece, B, u64, bool),
     /// No block has room: one is to be made first.
     NeedBlock,
     /// Not pooled (no bytes, or too many), or a block failed to be made less
@@ -325,9 +325,9 @@ impl<B: Clone> Pool<B> {
         Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, growing: 0 }
     }
 
-    /// A piece of `len` bytes and the memory it lies in, and whether that
-    /// part was ever used before; `make` makes a block when none has room.
-    fn take(&mut self, len: u64, align: u64, now: u64, make: impl FnMut() -> Option<B>) -> Option<(Piece, B, bool)> {
+    /// A piece of `len` bytes, its memory, and the length of its potentially
+    /// used prefix. `make` makes a block when none has room.
+    fn take(&mut self, len: u64, align: u64, now: u64, make: impl FnMut() -> Option<B>) -> Option<(Piece, B, u64)> {
         self.take_ripe(len, align, now, Ripe::ALL, make)
     }
 
@@ -340,14 +340,14 @@ impl<B: Clone> Pool<B> {
         now: u64,
         ripe: Ripe,
         mut make: impl FnMut() -> Option<B>,
-    ) -> Option<(Piece, B, bool)> {
+    ) -> Option<(Piece, B, u64)> {
         loop {
             match self.take_or_need(len, align, now, ripe) {
-                Taken::Piece(piece, memory, again, ahead) => {
+                Taken::Piece(piece, memory, used, ahead) => {
                     if ahead && let Some(memory) = self.grow(now, &mut make) {
                         self.add(memory, ripe.started);
                     }
-                    return Some((piece, memory, again));
+                    return Some((piece, memory, used));
                 }
                 Taken::NeedBlock => {
                     let memory = self.grow(now, &mut make)?;
@@ -422,10 +422,10 @@ impl<B: Clone> Pool<B> {
             ahead = empty + self.growing < ripe.ahead && now >= self.retry_growth_at;
         }
         let Some(block) = self.blocks[i].as_mut() else { return Taken::Refused };
-        let again = start < block.used_to;
+        let used = block.used_to.saturating_sub(start).min(len);
         block.used_to = block.used_to.max(start + len);
         block.live_bytes += len;
-        Taken::Piece(Piece { block: i, start, len }, block.memory.clone(), again, ahead)
+        Taken::Piece(Piece { block: i, start, len }, block.memory.clone(), used, ahead)
     }
 
     fn grow(&mut self, now: u64, make: &mut impl FnMut() -> Option<B>) -> Option<B> {
@@ -629,13 +629,13 @@ fn take_unlocked<B: Clone>(
     blocks: &AtomicUsize,
     (len, align, ripe): (u64, u64, Ripe),
     mut make: impl FnMut() -> Option<B>,
-) -> Option<(Piece, B, bool)> {
+) -> Option<(Piece, B, u64)> {
     let mut guard = lock(pool);
     loop {
         let taken = guard.take_or_need(len, align, now(), ripe);
         blocks.store(guard.blocks(), Ordering::Relaxed);
         match taken {
-            Taken::Piece(piece, memory, again, ahead) => {
+            Taken::Piece(piece, memory, used, ahead) => {
                 // A block made on speculation is not made past the card budget's target
                 // (`LEONIDA_CARD_BUDGET=1`); one a texture waits for is (`NeedBlock`).
                 // `LEONIDA_CARD_BUDGET=1`: the card's figures are read with the lock released (the query is a
@@ -653,7 +653,7 @@ fn take_unlocked<B: Clone>(
                     drop(guard);
                     drop(grow_outside(pool, grown, blocks, &mut make));
                 }
-                return Some((piece, memory, again));
+                return Some((piece, memory, used));
             }
             Taken::NeedBlock if guard.growing > 0 => {
                 #[cfg(feature = "diagnostics")]
@@ -723,19 +723,21 @@ fn grow_outside<B: Clone>(
 /// `LEONIDA_POOL_GROW_UNLOCKED=0`), `make` making a block.
 fn take_texture(len: u64, align: u64, make: impl FnMut() -> Option<ID3D12Heap>) -> Option<(Piece, ID3D12Heap, bool)> {
     let make = timed(make);
-    if grow_unlocked() {
-        return take_unlocked(&TEXTURES, &TEXTURES_GROWN, &TEXTURE_BLOCKS, (len, align, Ripe::now()), make);
-    }
-    // (The submissions begun asked for with the lock held, as before: a
-    // block made here counts those begun while another thread made one.)
-    let mut pool = lock(&TEXTURES);
-    let taken = pool.take_ripe(len, align, now(), Ripe::now(), make);
-    TEXTURE_BLOCKS.store(pool.blocks(), Ordering::Relaxed);
-    taken
+    let taken = if grow_unlocked() {
+        take_unlocked(&TEXTURES, &TEXTURES_GROWN, &TEXTURE_BLOCKS, (len, align, Ripe::now()), make)
+    } else {
+        // Read the submissions under the lock so the new block counts
+        // lists begun while another block was being made.
+        let mut pool = lock(&TEXTURES);
+        let taken = pool.take_ripe(len, align, now(), Ripe::now(), make);
+        TEXTURE_BLOCKS.store(pool.blocks(), Ordering::Relaxed);
+        taken
+    };
+    taken.map(|(piece, memory, used)| (piece, memory, used != 0))
 }
 
 /// The same of staging buffers, at multiples of 512 bytes.
-fn take_staging(len: u64, make: impl FnMut() -> Option<Upload>) -> Option<(Piece, Upload, bool)> {
+fn take_staging(len: u64, make: impl FnMut() -> Option<Upload>) -> Option<(Piece, Upload, u64)> {
     let make = timed(make);
     if grow_unlocked() {
         return take_unlocked(&STAGING, &STAGING_GROWN, &STAGING_BLOCKS, (len, 512, Ripe::ALL), make);
@@ -786,6 +788,15 @@ impl Drop for StagingPiece {
     }
 }
 
+/// # Safety
+/// The first `used` bytes at `data` belong to this staging allocation.
+unsafe fn clear_staging_prefix(data: *mut u8, used: u64) {
+    if used != 0 {
+        // SAFETY: the caller holds this part of the mapping.
+        unsafe { std::ptr::write_bytes(data, 0, used as usize) };
+    }
+}
+
 /// `bytes` of upload memory, all zeros: the buffer it lies in, where in
 /// that buffer, and its mapping. `None`: not pooled.
 pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
@@ -794,7 +805,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
-    let (piece, memory, again) = take_staging(bytes, || {
+    let (piece, memory, used) = take_staging(bytes, || {
         // Only gate speculative bindless prefetch on staging-pool growth
         // headroom; table-bound textures and decoration bakes are sampled
         // immediately and would otherwise read uninitialized/reused VRAM.
@@ -809,12 +820,9 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
     let data = unsafe { memory.1.add(piece.start as usize) };
-    if again {
-        // What is not detiled into it (an unmapped texture) uploads zeros,
-        // as from a buffer of its own.
-        // SAFETY: the piece is ours alone.
-        unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
-    }
+    // What is not detiled into it (an unmapped texture) uploads zeros.
+    // SAFETY: the prefix is within our piece. The suffix was never allocated.
+    unsafe { clear_staging_prefix(data, used) };
     Some((owned, memory.0, piece.start, data))
 }
 
@@ -1346,8 +1354,8 @@ mod tests {
         };
         let mut taken: Vec<Piece> = Vec::new();
         for i in 0..500u64 {
-            let (p, _, again) = pool.take(65536 * (1 + i % 7), 65536, 0, make).unwrap();
-            assert!(!again);
+            let (p, _, used) = pool.take(65536 * (1 + i % 7), 65536, 0, make).unwrap();
+            assert_eq!(used, 0);
             assert!(taken.iter().all(|q| q.block != p.block || p.start + p.len <= q.start || q.start + q.len <= p.start));
             taken.push(p);
         }
@@ -1358,8 +1366,8 @@ mod tests {
         pool.give(first, 10);
         let (p, _, _) = pool.take(first.len, 65536, 10 + REST - 1, make).unwrap();
         assert_ne!((p.block, p.start), (first.block, first.start));
-        let (q, _, again) = pool.take(first.len, 65536, 10 + REST, make).unwrap();
-        assert_eq!((q.block, q.start, again), (first.block, first.start, true));
+        let (q, _, used) = pool.take(first.len, 65536, 10 + REST, make).unwrap();
+        assert_eq!((q.block, q.start, used), (first.block, first.start, first.len));
         // Everything back: the empty blocks past the spare ones go.
         for p in taken.drain(1..).chain([p, q]) {
             pool.give(p, 20);
@@ -1370,6 +1378,45 @@ mod tests {
         assert!(pool.take(BLOCK, 65536, 30, make).is_none());
         let mut none: Pool<u32> = Pool::new(SPARE);
         assert!(none.take(65536, 65536, 0, || None).is_none());
+    }
+
+    #[test]
+    fn staging_prefix_reuse_clears_only_the_previously_allocated_bytes() {
+        let mut pool = Pool::new(1);
+        let (old, _, first_used) = pool.take(512, 512, 0, || Some(())).unwrap();
+        assert_eq!(first_used, 0);
+        pool.give(old, 0);
+        let (new, _, used) = pool.take(1536, 512, REST, || Some(())).unwrap();
+        assert_eq!((new.block, new.start), (old.block, old.start));
+        assert_eq!(used, 512);
+
+        let mut data = [0x5c; 1536];
+        data[..512].fill(0xa5);
+        // SAFETY: the fixture owns the whole range.
+        unsafe { clear_staging_prefix(data.as_mut_ptr(), used) };
+        assert_eq!(data[..512], [0; 512]);
+        assert_eq!(data[512..], [0x5c; 1024]);
+    }
+
+    #[test]
+    fn staging_prefix_reuse_keeps_a_higher_allocation_in_the_boundary() {
+        let mut pool = Pool::new(1);
+        let (low, _, _) = pool.take(1536, 512, 0, || Some(())).unwrap();
+        let (high, _, _) = pool.take(512, 512, 0, || Some(())).unwrap();
+        pool.give(low, 0);
+        let (new, _, used) = pool.take(1536, 512, REST, || Some(())).unwrap();
+        assert_eq!((new.block, new.start), (low.block, low.start));
+        assert!(new.start + new.len <= high.start);
+        assert_eq!(used, new.len);
+    }
+
+    #[test]
+    fn staging_prefix_reuse_leaves_the_fresh_tail_clear() {
+        let mut pool = Pool::new(1);
+        let (old, _, _) = pool.take(512, 512, 0, || Some(())).unwrap();
+        let (tail, _, used) = pool.take(1024, 512, 0, || Some(())).unwrap();
+        assert_eq!((tail.block, tail.start), (old.block, old.start + old.len));
+        assert_eq!(used, 0);
     }
 
     #[test]
@@ -1491,15 +1538,15 @@ mod tests {
         assert!(matches!(pool.take_or_need(0, 65536, 0, ripe), Taken::Refused));
         assert!(matches!(pool.take_or_need(BLOCK + 1, 65536, 0, ripe), Taken::Refused));
         pool.add(1, 0);
-        assert!(matches!(pool.take_or_need(BLOCK / 4, 65536, 0, ripe), Taken::Piece(_, 1, false, true)));
+        assert!(matches!(pool.take_or_need(BLOCK / 4, 65536, 0, ripe), Taken::Piece(_, 1, 0, true)));
         pool.growing = 1;
-        assert!(matches!(pool.take_or_need(BLOCK / 4, 65536, 0, ripe), Taken::Piece(_, 1, false, true)));
+        assert!(matches!(pool.take_or_need(BLOCK / 4, 65536, 0, ripe), Taken::Piece(_, 1, 0, true)));
         pool.growing = 2;
-        assert!(matches!(pool.take_or_need(BLOCK / 4, 65536, 0, ripe), Taken::Piece(_, 1, false, false)));
+        assert!(matches!(pool.take_or_need(BLOCK / 4, 65536, 0, ripe), Taken::Piece(_, 1, 0, false)));
         // A failed block: none needed for half a second, the room left used.
         pool.growing = 0;
         pool.growth_failed(10);
-        assert!(matches!(pool.take_or_need(BLOCK / 4, 65536, 10, ripe), Taken::Piece(_, 1, false, false)));
+        assert!(matches!(pool.take_or_need(BLOCK / 4, 65536, 10, ripe), Taken::Piece(_, 1, 0, false)));
         assert!(matches!(pool.take_or_need(BLOCK / 4, 65536, 509, ripe), Taken::Refused));
         assert!(matches!(pool.take_or_need(BLOCK / 4, 65536, 510, ripe), Taken::NeedBlock));
         // In the half second, with a block being made: wait for that one.
@@ -1535,9 +1582,9 @@ mod tests {
         let seen = got.recv_timeout(std::time::Duration::from_secs(2));
         go.send(()).unwrap();
         other.join().unwrap();
-        let (piece, memory, again) = taker.join().unwrap().unwrap();
+        let (piece, memory, used) = taker.join().unwrap().unwrap();
         assert_eq!(seen, Ok((0, 1)), "the lock was held while the block was made");
-        assert_eq!((piece, memory, again), (Piece { block: 0, start: 0, len: 65536 }, 7, false));
+        assert_eq!((piece, memory, used), (Piece { block: 0, start: 0, len: 65536 }, 7, 0));
         assert_eq!(BLOCKS.load(Ordering::Relaxed), 1);
         assert_eq!(lock(&POOL).growing, 0);
     }
@@ -1669,3 +1716,7 @@ mod tests {
         assert!(!UNSEEN.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&raw));
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "staging_prefix_fence_readback.rs"]
+mod staging_prefix_fence_readback;
