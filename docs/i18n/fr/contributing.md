@@ -104,6 +104,6 @@ un **ancien** numéro et ne mène plus nulle part, y compris les deux vers lesqu
 - Le launcher passe par @OreoFR : une pull request qui modifie un fichier du launcher (`tools/leonida_launcher.py`,
   `tools/launcher_i18n/`, `Launcher.bat`, `docs/launcher.md`, `launcher/`, le workflow et les tests du launcher)
   demande sa relecture, et les mainteneurs ne la fusionnent pas sans son accord écrit.
-- Une pull request en conflit avec `main` reçoit l'étiquette `needs rebase` (`tools/pr_conflict_label.py`, lancé à
-  chaque push sur `main` et toutes les heures). Rebasez-la vous-même sur `main` ; l'étiquette disparaît dans l'heure
+- Une pull request en conflit avec `main` reçoit l'étiquette `needs rebase` (`tools/pr_conflict_label.py`, lancé
+  toutes les heures). Rebasez-la vous-même sur `main` ; l'étiquette disparaît dans l'heure
   une fois qu'elle fusionne proprement. Les relectures commencent par les pull requests qui fusionnent proprement.
