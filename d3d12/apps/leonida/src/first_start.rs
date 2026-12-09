@@ -1,0 +1,156 @@
+//! Leonida: the first start with the shipped pipeline list (`pipeline-recipes.bin`) makes every pipeline of it
+//! before the game, whatever started `leonida.exe` (the launcher, a play script or the exe alone): the shaders of the
+//! player's own archive are translated, the recipes go into the player's book and every pipeline is made, then the
+//! title runs. Nothing skips it. Once it has ended well for this list, `recipes-done.txt` in
+//! the cache's pipelines folder notes the list, and later starts go on as before (the play scripts' precompile makes only
+//! what is missing). An interrupted one is taken up again at the next start. One that failed twice for the same list
+//! (a driver that cannot make one of them) is not tried a third time: the game starts, and says so.
+//!
+//! RTX 4070, empty cache (2026-12-09): about 33 min, then 23.6 frames a second against 12.8 and no pipeline made in
+//! the game.
+
+use std::path::{Path, PathBuf};
+
+use crate::out::say;
+
+/// The shipped list's file name.
+const LIST: &str = "pipeline-recipes.bin";
+/// The note of lists made (`done <id>`) and of attempts that failed (`failed <id>`), one a line.
+const MARK: &str = "recipes-done.txt";
+/// Failed attempts for one list after which the game starts without it.
+const TRIES: usize = 2;
+
+/// What a start does with the list `id` given the note's text.
+#[derive(Debug, PartialEq, Eq)]
+enum Due {
+    /// Made for this list already.
+    Done,
+    /// To make now.
+    Make,
+    /// Failed `TRIES` times for this list: the game starts without it.
+    GaveUp,
+}
+
+fn due(note: &str, id: &str) -> Due {
+    let mut failed = 0;
+    for line in note.lines() {
+        match line.split_once(' ') {
+            Some(("done", x)) if x.trim() == id => return Due::Done,
+            Some(("failed", x)) if x.trim() == id => failed += 1,
+            _ => {}
+        }
+    }
+    if failed >= TRIES { Due::GaveUp } else { Due::Make }
+}
+
+/// The shipped list: beside the exe, or in the source tree's `d3d12` folder a built exe sits two folders below
+/// (`d3d12\target\release\leonida.exe`).
+fn shipped() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let near = [dir.join(LIST), dir.join("..").join("..").join(LIST)];
+    near.into_iter().find(|p| p.is_file())
+}
+
+/// In the cache's pipelines folder, beside the book it records: a second install with a cache of its own makes the
+/// list too.
+fn note_path() -> Option<PathBuf> {
+    let cfg = leonida_core::Config::load().ok()?;
+    Some(cfg.cache_subdir("shaders").ok()?.with_file_name("pipelines").join(MARK))
+}
+
+fn list_id(file: &Path) -> Option<String> {
+    let bytes = std::fs::read(file).ok()?;
+    Some(blake3::hash(&bytes).to_hex().to_string())
+}
+
+fn note(path: &Path, line: &str) {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// Before the title: makes the shipped list's pipelines when this list has not been made here yet (see the module).
+/// `game` is the title's executable; its folder holds `shaders.rpf`.
+pub(crate) fn ensure(game: &Path) {
+    let Some(list) = shipped() else { return };
+    let (Some(id), Some(path)) = (list_id(&list), note_path()) else { return };
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    match due(&text, &id) {
+        Due::Done => return,
+        Due::GaveUp => {
+            say!("The pipeline list's precompile failed twice on this PC: the game starts without it (some pipelines are made while playing).");
+            return;
+        }
+        Due::Make => {}
+    }
+    say!("First start with this pipeline list: every pipeline is made now, before the game (about 30 min on an RTX 4070). It is done once.");
+    let folder = game.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let archive = folder.join("shaders.rpf");
+    let from = if archive.is_file() { archive } else { folder };
+    // Read by the warm-up's recipes step; set before it starts its workers.
+    // SAFETY: no other thread reads the environment during this step (the title has not started).
+    unsafe {
+        std::env::set_var("LEONIDA_PIPELINE_RECIPES", &list);
+        std::env::set_var("LEONIDA_WARM_AUTO_USED", "0");
+    }
+    let made = crate::translate::precompile(vec![from.clone()], None)
+        .and_then(|()| crate::warm::run(None, None, false, false, None, false, &[from]));
+    match made {
+        Ok(()) => {
+            note(&path, &format!("done {id}"));
+            say!("The pipeline list is made: later starts make only what is missing.");
+        }
+        Err(e) => {
+            note(&path, &format!("failed {id}"));
+            say!("The pipeline list's precompile failed ({e:#}); the next start tries again.");
+        }
+    }
+}
+
+/// `leonida first-start <game exe>`: the step itself, in a process of its own.
+pub(crate) fn run(game: &Path) -> anyhow::Result<()> {
+    ensure(game);
+    Ok(())
+}
+
+/// Before the title in `run`: when the list is due, `leonida first-start` makes it in a child process and this
+/// one waits. The title's process keeps its address space as the title wants it (`title_range::keep` and the
+/// libraries the precompile loads would otherwise race for the same low addresses).
+pub(crate) fn before_title(game: &Path) {
+    // A play script that ran `leonida first-start` just before says so: one attempt a start.
+    if std::env::var_os("LEONIDA_FIRST_START_TRIED").is_some() {
+        return;
+    }
+    let Some(list) = shipped() else { return };
+    let (Some(id), Some(path)) = (list_id(&list), note_path()) else { return };
+    if due(&std::fs::read_to_string(&path).unwrap_or_default(), &id) != Due::Make {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    match std::process::Command::new(exe).arg("first-start").arg(game).status() {
+        Ok(_) => {}
+        Err(e) => say!("The pipeline list's precompile could not be started ({e}); the game starts without it."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_list_is_made_once_and_given_up_after_two_failures() {
+        assert_eq!(due("", "a"), Due::Make);
+        assert_eq!(due("done b\n", "a"), Due::Make, "another list");
+        assert_eq!(due("failed a\n", "a"), Due::Make);
+        assert_eq!(due("failed a\nfailed a\n", "a"), Due::GaveUp);
+        assert_eq!(due("failed a\nfailed b\n", "a"), Due::Make);
+        assert_eq!(due("failed a\ndone a\n", "a"), Due::Done);
+        assert_eq!(due("done a\r\n", "a"), Due::Done, "a line ending of Windows");
+        assert_eq!(due("nonsense\n", "a"), Due::Make);
+    }
+}

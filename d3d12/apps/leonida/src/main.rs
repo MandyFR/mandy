@@ -38,6 +38,8 @@ mod translate;
 mod recipes;
 #[cfg(windows)]
 mod warm;
+#[cfg(windows)]
+mod first_start;
 
 use std::path::PathBuf;
 
@@ -217,6 +219,13 @@ enum Command {
     /// Write the shippable list of pipeline keys (`LEONIDA_PIPELINE_TAGS`): the keys of the data folders'
     /// `pipeline-tags.txt`, with their settings, runs, compile times and flags, merged. Keys only: no shader,
     /// no compiled pipeline, no record of the book is read.
+    /// The first start with the shipped pipeline list: translates the game's shaders and makes every pipeline of
+    /// the list, once per list (`run` does it by itself before the title; this is the same step alone).
+    #[cfg(windows)]
+    FirstStart {
+        /// The title's executable (its folder holds shaders.rpf).
+        game: PathBuf,
+    },
     #[cfg(windows)]
     PipelineList {
         /// The file to write (`pipeline-list.txt`).
@@ -368,6 +377,8 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::PipelineRecipes(RecipesCommand::Check { file, shaders }) => recipes::check(&file, &shaders),
         #[cfg(windows)]
+        Command::FirstStart { game } => first_start::run(&game),
+        #[cfg(windows)]
         Command::PipelineList { out, dirs } => {
             let dirs: Vec<&std::path::Path> = dirs.iter().map(PathBuf::as_path).collect();
             let n = leonida_hle::pipeline_tags::export(&dirs, &out).map_err(|e| anyhow::anyhow!("writing {}: {e}", out.display()))?;
@@ -412,6 +423,10 @@ fn main() -> Result<()> {
             console,
             title_args,
         } => {
+            // The first start with the shipped pipeline list makes every pipeline of it before the title, whatever
+            // started this exe (first_start.rs).
+            #[cfg(windows)]
+            first_start::before_title(&exe);
             // The addresses translated shaders reach, held for the title's memory before a
             // library in the process takes them (`LEONIDA_TITLE_RANGE`).
             #[cfg(windows)]

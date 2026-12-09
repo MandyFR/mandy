@@ -831,28 +831,7 @@ if (-not $DryRun -and $menu.Count -ne $menuRead) {
         Write-Host "The F1 menu file was not updated ($($_.Exception.Message)): this start runs with the command line's values, and the file keeps the menu's."
     }
 }
-# Leonida: the first start with the shipped pipeline list (d3d12\pipeline-recipes.bin) makes every pipeline of it before
-# the game, and nothing skips that: -NoPrecompile, -PrecompileUsed, LEONIDA_WARM_AUTO_USED and
-# LEONIDA_PIPELINE_RECIPES=0 are passed over until it has ended well once for this list (recipes-done.txt holds the
-# list's SHA-256). An interrupted precompile is taken up again at the next start; later starts make only what is
-# missing, as before. RTX 4070, empty cache (2026-12-09): about 33 min, then 23.6 frames a second against 12.8 and no
-# pipeline made in the game.
 $shippedRecipes = Join-Path $root 'pipeline-recipes.bin'
-$recipesMark = Join-Path $env:LOCALAPPDATA 'Leonida\recipes-done.txt'
-$recipesId = $null
-$firstFull = $false
-if (Test-Path -LiteralPath $shippedRecipes) {
-    $recipesId = (Get-FileHash -LiteralPath $shippedRecipes -Algorithm SHA256).Hash
-    $done = if (Test-Path -LiteralPath $recipesMark) { (Get-Content -LiteralPath $recipesMark -Raw).Trim() } else { '' }
-    if ($done -ne $recipesId) {
-        $firstFull = $true
-        if ($NoPrecompile -or $PrecompileUsed) {
-            Write-Host 'First start with this pipeline list: every pipeline is made before the game; -NoPrecompile and -PrecompileUsed apply from the next start.' -ForegroundColor Yellow
-        }
-        $NoPrecompile = $false
-        $PrecompileUsed = $false
-    }
-}
 # Leonida: the runs write down the pipelines the title creates (pipeline/known.rs), for the precompile below.
 if (-not $NoPrecompile) { $settings.LEONIDA_PIPELINE_BOOK = '1' } else { $settings.LEONIDA_PIPELINE_BOOK = '0' }
 # -More wins over the menu, except on a SAVE AND RESTART: there it is the start before's -More again, and a value
@@ -1177,7 +1156,7 @@ $settings.LEONIDA_MENU_SMOOTH_MOTION = if ($smooth) { '1' } else { '0' }
 $settings.LEONIDA_MENU_CONSOLE = $console
 $settings.LEONIDA_MENU_FILE = $menuFile
 $settings.LEONIDA_MENU_PLAY = $MyInvocation.MyCommand.Path
-$precompileUsedOnly = if ($firstFull) { $false } elseif ($PSBoundParameters.ContainsKey('PrecompileAll')) { -not $PrecompileAll } else { $PrecompileUsed }
+$precompileUsedOnly = if ($PSBoundParameters.ContainsKey('PrecompileAll')) { -not $PrecompileAll } else { $PrecompileUsed }
 # A value in single quotes for the restart's command line. PowerShell also takes the typographic quotes (U+2018,
 # U+2019, U+201A, U+201B) for one, so each is doubled, not only the ASCII one: a folder named with one ended the string.
 function ConvertTo-Quoted([string]$text) { "'" + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($text) + "'" }
@@ -1362,6 +1341,17 @@ $toml = Join-Path $root 'leonida.toml'
 if (-not $env:LEONIDA_CACHE_DIR -and -not ((Test-Path $toml) -and (Select-String -Path $toml -Pattern '^\s*cache_dir\s*=' -Quiet))) {
     $env:LEONIDA_CACHE_DIR = Join-Path $env:LOCALAPPDATA 'Leonida\cache-nvidia-2'
 }
+# Leonida: the first start with the shipped pipeline list (d3d12\pipeline-recipes.bin) makes every pipeline of it
+# before the game, and no option skips it (-NoPrecompile included): `leonida first-start` does it once per list and
+# notes it in recipes-done.txt beside the cache's pipeline book (apps\leonida\src\first_start.rs). leonida.exe does the same by
+# itself before the title, so a start without this script makes it too.
+if ($leonida -and (Test-Path -LiteralPath $leonida) -and (Test-Path -LiteralPath $shippedRecipes)) {
+    $logWas = $env:LEONIDA_LOG; $env:LEONIDA_LOG = 'error'
+    try { & $leonida first-start $Exe | ForEach-Object { Write-Host "  $_" } } catch { }
+    $env:LEONIDA_LOG = $logWas
+    # (The run below does not try again in the same start.)
+    $env:LEONIDA_FIRST_START_TRIED = '1'
+}
 # Leonida: shaders and pipelines are made before the title starts, not while it plays (as Hookshot's release
 # builds do). Every shader of the title's shader archive is translated into the cache with the settings of this
 # start: once per change of the translator or of a setting a translation depends on; a later start finds them all
@@ -1413,12 +1403,8 @@ if (-not $NoPrecompile) {
         # the repository carries (d3d12\pipeline-recipes.bin) is taken when it is there; 0 leaves them out. A new
         # player's first start then makes the pipelines of the whole list before playing (RTX 4070, 2026-12-09: about
         # 33 min, then 23.6 frames a second against 12.8 and no pipeline made in the game).
-        if ($firstFull -or (-not $env:LEONIDA_PIPELINE_RECIPES -and (Test-Path -LiteralPath $shippedRecipes))) {
+        if (-not $env:LEONIDA_PIPELINE_RECIPES -and (Test-Path -LiteralPath $shippedRecipes)) {
             $env:LEONIDA_PIPELINE_RECIPES = $shippedRecipes
-        }
-        if ($firstFull) {
-            $env:LEONIDA_WARM_AUTO_USED = '0'
-            Write-Host 'First start with this pipeline list: every pipeline is made now, before the game (about 30 min on an RTX 4070). It is done once.' -ForegroundColor Yellow
         }
         if ($env:LEONIDA_PIPELINE_RECIPES -and $env:LEONIDA_PIPELINE_RECIPES -ne '0') {
             $warmArgs += @('--shaders', $from)
@@ -1485,11 +1471,6 @@ if (-not $NoPrecompile) {
         try {
             & $leonida @warmArgs | Where-Object { $_ -match 'pipelines known|^\d+ of |made in|pipeline library|pipeline blobs|PIPELINE_RECIPES' } |
                 ForEach-Object { Write-Host "  $_" }
-            # The list's precompile ended well: later starts make only what is missing and take their options again.
-            if ($firstFull -and $LASTEXITCODE -eq 0) {
-                New-Item -ItemType Directory -Force -Path (Split-Path $recipesMark) | Out-Null
-                Set-Content -LiteralPath $recipesMark -Value $recipesId -Encoding ascii
-            }
         } catch {
             # As for `shaders` above: a runtime that cannot be run is reported by the start, not here.
             Write-Host ("  The runtime could not be started ({0}, {1}): no pipeline was warmed." -f
