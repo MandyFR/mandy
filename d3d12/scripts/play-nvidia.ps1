@@ -536,6 +536,13 @@ if ($Resolution -or $Lowest) {
     elseif ($askedOutput -match '^\s*native\s*$') { }
     elseif ($More.ContainsKey('LEONIDA_OUTPUT') -and "$($More.LEONIDA_OUTPUT)" -match '^\s*\d+[xX](\d+)\s*$') { $outHeight = [int]$Matches[1] }
     elseif ($auto = Get-AutoOutput) { $outHeight = $auto[1] }
+    if ($Lowest -and [int]$height -gt $outHeight) {
+        # A lowest height above the output is lowered to it (a scale of 1), not refused: a small or portrait screen
+        # (1366x768, 1600x900, 1600x2560) gets an auto output of 720p, and the default -Lowest 1080 of Series X
+        # without DLSS stopped the game from starting there. An explicit -Resolution is still refused below.
+        Write-Host "That console outputs ${outHeight}p here: ${height}p is above it, ${outHeight}p is used." -ForegroundColor Yellow
+        $height = "$outHeight"
+    }
     if ([int]$height -gt $outHeight) {
         Write-Host "That console outputs ${outHeight}p: ${height}p is above it."
         exit 1

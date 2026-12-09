@@ -1089,6 +1089,18 @@ public class FakeRuntime {
             self.assertIn("LEONIDA_RENDER_SCALE=1", preview.stdout)
             self.assertEqual(preview.stderr, "")
 
+    def test_a_lowest_height_above_the_output_is_lowered_not_refused(self) -> None:
+        # A small screen's auto output (720p) under Series X's -Lowest 1080 without DLSS: the game still starts.
+        Path(self.env["TEST_RUNTIME"]).touch()
+        self.pin_output("1280x720")
+        try:
+            result = self.play(self.nvidia, "-SeriesX", "-Lowest", "1080", "-DryRun")
+        finally:
+            self.pin_output("3840x2160")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("1080p is above it, 720p is used.", result.stdout)
+        self.assertIn("LEONIDA_RENDER_SCALE_MIN=1", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
