@@ -45,6 +45,26 @@ Capture de référence : page « Jouer », 09/12.
 10. **Corps de texte à 9** pour les options et les chemins : passer à 10 pour le texte lu, garder 9 pour les
     annotations.
 
+## Les huit états (référence : aiuxplayground.com/guides/ai-feature-launch-states)
+
+Le guide « The Eight States Every AI Feature Needs Before Launch » s'applique tel quel à un lanceur : entre le
+clic sur JOUER et le retour au bureau, l'écran passe par plusieurs états, et c'est là que la confiance se gagne.
+Inventaire fait sur le lanceur :
+
+| État | Ce que le lanceur fait | Ce qui manque |
+|---|---|---|
+| **Empty** | dossier de jeu et options affichés, bouton JOUER, message si le dossier manque | rien de bloquant ; l'état vide du journal est fait (lot 1) |
+| **Thinking** | le journal s'ouvre et reçoit les lignes du script | pas d'étape en clair (« compilation des shaders… »), pas d'heure de départ, pas de Stop visible à côté du journal |
+| **Streaming** | le journal défile ligne à ligne | le défilement forçait le retour en bas (corrigé : on ne suit plus si le lecteur est remonté) |
+| **Partial** | un run qui plante affiche « Le jeu s'est fermé juste après le lancement… » | pas de compte rendu « ce qui a marché / ce qui a échoué » quand une étape du script échoue |
+| **Error** | code d'arrêt, message, renvoi vers le mode diagnostic | une seule action de reprise évidente à côté du message (le renvoi est dans le texte) |
+| **Refusal** | DLSS grisé sur AMD, options retirées par `settings_rules` | dire **pourquoi** à côté de l'option grisée, pas seulement la griser |
+| **Handoff** | « Copier mes infos » + « Enregistrer les journaux » portent commit, carte, pilote, options | bon état ; c'est le point fort du lanceur |
+| **Limits** | avertissements VRAM/commit (8 Go, `LEONIDA_LOW_COMMIT`) | pas de notion de quota ; l'avertissement VRAM existe déjà |
+
+Deux corrections viennent de ce guide et sont dans le lot 1/2 : l'état vide explicite du journal, et le défilement
+qui ne ramène plus le lecteur en bas.
+
 ## Plan en trois lots
 
 | Lot | Contenu | Fichiers |

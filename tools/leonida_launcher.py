@@ -7954,11 +7954,15 @@ def run_gui() -> int:
 
         def append(self, text):
             self.log.configure(state="normal")
+            # Streaming: a reader who scrolled up is not pulled back down (AI UX Playground, streaming state).
+            at_bottom = self.log.yview()[1] >= 0.999
             if getattr(self, "log_empty", False):
                 self.log.delete("1.0", "end")
                 self.log_empty = False
+                at_bottom = True
             self.log.insert("end", text)
-            self.log.see("end")
+            if at_bottom:
+                self.log.see("end")
             self.log.configure(state="disabled")
 
         def set_state(self, state):
