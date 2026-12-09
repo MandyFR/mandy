@@ -400,7 +400,7 @@
   "The branch is not a valid git branch name (no spaces, no .., not starting with -).": "Ce n'est pas un nom de branche git valide (pas d'espaces, pas de .., pas de - au début).",
   "Give the repository's full address, like https://host/owner/name.": "Donnez l'adresse complète du dépôt, comme https://hôte/propriétaire/nom.",
   "Change it only if Mandy moves to a new address: GitHub, GitLab, Codeberg or any git server, and its branch. Saved with Save.": "À changer seulement si Mandy déménage : GitHub, GitLab, Codeberg ou n'importe quel serveur git, et sa branche. Enregistré avec Enregistrer.",
-  "Update Mandy switches this copy to the {branch} branch.": "Mettre à jour Mandy bascule cette copie sur la branche {branch}.",
+  "Update Mandy moves this copy to the branch {branch}.": "Mettre à jour Mandy passe cette copie sur la branche {branch}.",
   "Update source set to {url}.": "Source des mises à jour : {url}.",
   "Branch": "Branche",
   "The address has spaces.": "L'adresse contient des espaces.",

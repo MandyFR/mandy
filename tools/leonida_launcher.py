@@ -2790,7 +2790,7 @@ def update_note(status: dict) -> str:
         return t("Update available: {n} new commit(s): the Update button, or Tools > Update Mandy.",
                  n=status["behind"])
     if kind == "switch":
-        return t("Update Mandy switches this copy to the {branch} branch.", branch=status.get("branch", ""))
+        return t("Update Mandy moves this copy to the branch {branch}.", branch=status.get("branch", ""))
     if kind == "zip":
         return t("This copy was downloaded as a zip: Update Mandy turns it into a git copy that updates itself.")
     if kind == "nogit":
@@ -5797,17 +5797,11 @@ CARD_RADIUS = 14
 CARD_SHADOW = 4
 
 
-# Image.radial_gradient's 255 is the corner of its 256-pixel square (181 px from the middle), not the middle of an
-# edge (128 px): dividing a step by this puts it back on the ellipse's own radius, which scene_rgb measures.
-RADIAL_HALF = 128.0 / 181.0
-
-
 @functools.lru_cache(maxsize=8)
 def halo_steps(alpha: float) -> tuple:
     """A halo's alpha for each of the 256 steps of a radial gradient: the same falloff scene_rgb sums, so the picture
     and a widget given one flat colour agree. A tuple because point() takes any 256-entry sequence."""
-    return tuple(int(255 * alpha * max(0.0, 1.0 - (((v / 255.0) / RADIAL_HALF) / SCENE_STOP) ** 2) ** 2)
-                 for v in range(256))
+    return tuple(int(255 * alpha * max(0.0, 1.0 - ((v / 255.0) / SCENE_STOP) ** 2) ** 2) for v in range(256))
 
 
 @functools.lru_cache(maxsize=8)
@@ -6647,17 +6641,6 @@ def run_gui() -> int:
             self.window = self.create_window(self.edge, self.edge, anchor="nw", window=self.body)
             self.body.bind("<Configure>", self.fit, add="+")
             self.bind("<Configure>", self.repaint, add="+")
-            # A pending repaint names this canvas' paint method: destroying it (a page rebuilt) would leave Tk
-            # calling a command that no longer exists, so the job goes with the widget.
-            self.bind("<Destroy>", self.forget, add="+")
-
-        def forget(self, event=None):
-            if event is not None and event.widget is not self:
-                return
-            if self.job is not None:
-                with contextlib.suppress(tk.TclError):
-                    self.after_cancel(self.job)
-                self.job = None
 
         def fit(self, event):
             """As tall as what it holds, plus the pane's rim and the shadow's room."""
@@ -7844,12 +7827,10 @@ def run_gui() -> int:
             tk.Label(foot, textvariable=self.rail_checked, bg=NAV, fg=MUTED, font=("Segoe UI", F_SMALL),
                      anchor="w").pack(fill="x", pady=(0, px(4)))
             # The commit, the card and its driver in the cap-height figures a monospaced face gives (tabular): the
-            # two numbers a report quotes line up, and the audit's 8-point corner is readable. Three lines are
-            # reserved before the card is read: the foot keeps its height when they arrive, so the branch pill above
-            # does not move (a moved widget left the old frame's pixels in a window capture).
+            # two numbers a report quotes line up, and the audit's 8-point corner is readable.
             self.rail_info = tk.StringVar(value=self.rail_seen)
             tk.Label(foot, textvariable=self.rail_info, bg=NAV, fg=MUTED, font=("Consolas", F_SMALL), anchor="w",
-                     justify="left", wraplength=px(136), height=3).pack(fill="x")
+                     justify="left", wraplength=px(136)).pack(fill="x")
             tk.Label(foot, text=t("Unofficial \u00b7 Runs your own copy"), bg=NAV, fg=FAINT,
                      font=("Segoe UI", F_SMALL), anchor="w", wraplength=px(136), justify="left").pack(
                 fill="x", pady=(px(8), 0))
@@ -8082,10 +8063,8 @@ def run_gui() -> int:
             self.play_values = (game, options, menu)
 
             def fit(_event=None):
-                # The value column stops before the F1 line's action, whether or not it is shown: a wrap as wide as
-                # the whole row made the action a one-pixel sliver at the card's edge.
-                room = rows.winfo_width() - px(96) - px(8) - clear.winfo_reqwidth() - px(12)
-                if room > px(120):
+                room = rows.winfo_width() - px(4)
+                if room > 1:
                     for label in self.play_values:
                         label.configure(wraplength=room)
             rows.bind("<Configure>", fit, add="+")
