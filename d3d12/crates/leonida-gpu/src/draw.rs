@@ -2782,6 +2782,33 @@ pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
 /// (`crate::resource::room`), for the memory line.
 pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 
+/// Real passes over the textures picked by index ([`State::heap_textures`]),
+/// the ones that did not return at its `LEONIDA_HEAP_TEXTURES=0` gate, since
+/// the start (diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) static HEAP_TEXTURE_PASSES: AtomicU64 = AtomicU64::new(0);
+
+/// Due slots a pass first found with some of their memory mapped, after a
+/// look found none and before any upload (class 1's never-uploaded kind),
+/// since the start (diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) static HEAP_TEXTURES_FIRST_ARRIVALS: AtomicU64 = AtomicU64::new(0);
+
+/// The queue's class 1 at the last slow look ([`crate::descriptor::host::TextureQueue::census_split`]):
+/// never uploaded, uploaded whole and waiting for a re-look (diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) static HEAP_TEXTURES_CLASS_ONE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Slots still held for lack of card room at that look, by their current
+/// write (diagnostics; these overlap the class 1 split).
+#[cfg(feature = "diagnostics")]
+pub(crate) static HEAP_TEXTURES_HELD: AtomicU64 = AtomicU64::new(0);
+
+/// The last pass's `room` (`crate::resource::room`), 1: the card had room;
+/// 0 before the first pass, and when it had none (diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) static HEAP_TEXTURES_ROOM: AtomicU64 = AtomicU64::new(0);
+
 /// Frames after a whole upload of a texture picked by index at which its
 /// memory is looked at again, each counted from the look before.
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
@@ -5149,6 +5176,8 @@ impl State {
         if !*ON.get_or_init(|| std::env::var_os("LEONIDA_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
             return true;
         }
+        #[cfg(feature = "diagnostics")]
+        HEAP_TEXTURE_PASSES.fetch_add(1, Ordering::Relaxed);
         let memory = crate::host::host().and_then(|h| h.video_memory());
         // `LEONIDA_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
         // textures (a scene's first minutes) then drains in fewer frames.
@@ -5221,6 +5250,8 @@ impl State {
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
         let mut room = crate::resource::room(memory);
+        #[cfg(feature = "diagnostics")]
+        HEAP_TEXTURES_ROOM.store(u64::from(room), Ordering::Relaxed);
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
@@ -5274,6 +5305,22 @@ impl State {
         HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
         for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
             count.store(now, Ordering::Relaxed);
+        }
+        // The class 1 split walks every slot: only on the five-second beat of
+        // the diagnostics line, never every pass.
+        #[cfg(feature = "diagnostics")]
+        {
+            static SPLIT_AT: AtomicU64 = AtomicU64::new(0);
+            let now = crate::host::now_ms();
+            let last = SPLIT_AT.load(Ordering::Relaxed);
+            if (last == 0 || now.saturating_sub(last) >= 5_000)
+                && SPLIT_AT.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+            {
+                let [never, recheck, held] = host.texture_queue_census_split();
+                HEAP_TEXTURES_CLASS_ONE[0].store(never, Ordering::Relaxed);
+                HEAP_TEXTURES_CLASS_ONE[1].store(recheck, Ordering::Relaxed);
+                HEAP_TEXTURES_HELD.store(held, Ordering::Relaxed);
+            }
         }
         // Where the card's memory is, and what the due slots would need
         // (`LEONIDA_CARD_ACCOUNTING=1`; a line when the card first has no
@@ -5502,6 +5549,10 @@ impl State {
                     host.texture_slot_gone(index);
                     host.texture_slot_later(index, write, frame, most);
                     continue;
+                }
+                #[cfg(feature = "diagnostics")]
+                if host.texture_slot_waiting_for_first_memory(index, write) {
+                    HEAP_TEXTURES_FIRST_ARRIVALS.fetch_add(1, Ordering::Relaxed);
                 }
                 host.texture_slot_here(index);
                 there = Some(mapped);

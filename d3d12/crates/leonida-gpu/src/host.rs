@@ -16906,6 +16906,30 @@ impl Meter {
                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
                 );
             }
+            #[cfg(feature = "diagnostics")]
+            {
+                let [never, recheck] =
+                    [0, 1].map(|i| crate::draw::HEAP_TEXTURES_CLASS_ONE[i].load(Ordering::Relaxed));
+                let [budget, used] = crate::host::host()
+                    .and_then(|h| h.video_memory())
+                    .map_or([0, 0], |[budget, used, ..]| [budget, used]);
+                tracing::info!(
+                    passes = crate::draw::HEAP_TEXTURE_PASSES.load(Ordering::Relaxed),
+                    first_arrivals = crate::draw::HEAP_TEXTURES_FIRST_ARRIVALS.load(Ordering::Relaxed),
+                    full = crate::draw::HEAP_TEXTURES_FULL.load(Ordering::Relaxed),
+                    reuploaded_full = crate::draw::HEAP_TEXTURES_REUPLOADED_FULL.load(Ordering::Relaxed),
+                    never_uploaded = never,
+                    recheck,
+                    held_for_room = crate::draw::HEAP_TEXTURES_HELD.load(Ordering::Relaxed),
+                    room = crate::draw::HEAP_TEXTURES_ROOM.load(Ordering::Relaxed) != 0,
+                    used_mb = used >> 20,
+                    budget_mb = budget >> 20,
+                    title_textures_mb = crate::resource::KINDS[1].load(Ordering::Relaxed) >> 20,
+                    tiles_mb = crate::tiles::given_total() >> 20,
+                    pool_texture_room_mb = crate::pool::texture_room() >> 20,
+                    "textures picked by index, the pass: first arrivals and full-card refusals since the start, the class 1 split and the slots held for card room at the last slow look, the card's room in the last pass (a five-second snapshot; `held_for_room` overlaps the class-1 split; `room` is the last pass's)"
+                );
+            }
             tracing::info!(
                 "slot writes past the lock of placed texture views (LEONIDA_SPANS_QUICK), since the start: {} of {}; \
                  notes that left the texture queue's lock alone (LEONIDA_QUEUE_MARKS): {} slot records, {} table reads, \

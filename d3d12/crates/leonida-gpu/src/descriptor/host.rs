@@ -1942,9 +1942,10 @@ impl TextureQueue {
 
     /// The card has no room for the host copy slot `index` needs: it is
     /// not handed out again before frame `due`, or before the card has
-    /// room again ([`TextureQueue::room`]). Nothing else of it changes: it
-    /// is not a slot "waiting for its memory", and when it is due it has
-    /// its old place among the slots never looked at. (It stayed due, so
+    /// room again ([`TextureQueue::room`]). Nothing else of it changes: a
+    /// slot looked at before is still waiting for its memory while it is
+    /// held (class 1, `census_split`), and a slot never looked at keeps its
+    /// old place among those. (It stayed due, so
     /// every pass on a full card looked at the same few hundred slots
     /// again and stopped there, and the slots behind them were never
     /// reached: the ones whose host copy exists and only wants bringing up
@@ -2028,6 +2029,16 @@ impl TextureQueue {
         self.slots.get(&index).map_or(0, |w| w.mapped)
     }
 
+    /// Whether slot `index` is still the write `write`, of [`waiting_kind`] 1
+    /// and never uploaded: looked at, nothing elsewhere, no re-look noted
+    /// (`checked.2 == 0`). The slots counted by [`crate::draw::HEAP_TEXTURES_FIRST_ARRIVALS`].
+    #[cfg(feature = "diagnostics")]
+    fn waiting_for_first_memory(&self, index: u32, write: u64) -> bool {
+        self.slots
+            .get(&index)
+            .is_some_and(|w| w.write == write && waiting_kind(w) == 1 && w.checked.2 == 0)
+    }
+
     /// For the frame line: slots in the queue; of them due at `frame`;
     /// waiting for their memory (looked at, never uploaded); uploaded in
     /// part; and the frames the oldest due one has waited since its write.
@@ -2039,6 +2050,28 @@ impl TextureQueue {
             c[4] = c[4].max(frame.saturating_sub(w.written));
         }
         c
+    }
+
+    /// [`TextureQueue::census`]'s class 1 (looked at, nothing uploaded), split
+    /// into the slots never uploaded and the ones uploaded whole and waiting
+    /// for a re-look ([`TextureQueue::recheck`]), then the slots held for card
+    /// room ([`TextureQueue::hold`], whichever kind they are, and only those
+    /// still held as the slot's current write: `put`/`take_out` do not prune
+    /// `held`). The held count **overlaps** the class 1 split: a held slot
+    /// that was looked at stays class 1. Diagnostics: walks every slot, so
+    /// read it on a slow beat, not every pass.
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn census_split(&self) -> [u64; 3] {
+        let held = self
+            .held
+            .iter()
+            .filter(|&(&index, &write)| self.slots.get(&index).is_some_and(|w| w.write == write))
+            .count() as u64;
+        let mut split = [0, 0, held];
+        for w in self.slots.values().filter(|w| w.mapped == 0 && w.looks > 0) {
+            split[usize::from(w.checked.2 != 0)] += 1;
+        }
+        split
     }
 }
 
@@ -3071,6 +3104,22 @@ impl HostHeap {
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
         let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         (if max == 0 { Vec::new() } else { textures.due(frame, max) }, textures.census(frame))
+    }
+
+    /// [`TextureQueue::census_split`] for the diagnostics line: the queue's
+    /// class 1 split into never uploaded and waiting for a re-look, and the
+    /// slots held for card room.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn texture_queue_census_split(&self) -> [u64; 3] {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).census_split()
+    }
+
+    /// Whether title slot `index`, as handed out with `write`, is still
+    /// waiting for its first memory (looked at, nothing uploaded, no re-look
+    /// noted): diagnostics.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn texture_slot_waiting_for_first_memory(&self, index: u32, write: u64) -> bool {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).waiting_for_first_memory(index, write)
     }
 
     /// A number that changes when a slot is written or made due anew, and
@@ -9054,6 +9103,95 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert_eq!(q.room(5), 1);
         assert!(q.due(5, 100).iter().any(|d| d.0 == 20));
         assert_eq!(q.room(6), 0);
+    }
+
+    /// A slot looked at with none of its memory mapped is due again from the
+    /// frame alone: no remap, write or other event has to wake it.
+    #[test]
+    fn a_slot_looked_at_without_memory_is_due_again_without_a_mapping_event() {
+        let mut q = TextureQueue::default();
+        q.written(7, 1, 0, false);
+        let write = q.due(1, 100).iter().find(|d| d.0 == 7).unwrap().1;
+        q.later(7, write, 1, 16);
+        assert!(!q.due(1, 100).iter().any(|d| d.0 == 7), "not due before its frame");
+        // Nothing told the queue anything since `later`: the frame alone.
+        assert!(q.due(2, 100).iter().any(|d| d.0 == 7), "due again at its frame");
+        assert_eq!(q.census(2)[2], 1, "looked at, nothing uploaded: class 1");
+        let write = q.due(2, 100).iter().find(|d| d.0 == 7).unwrap().1;
+        q.later(7, write, 2, 16);
+        assert!(q.due(4, 100).iter().any(|d| d.0 == 7), "and again, still without an event");
+    }
+
+    /// A slot uploaded whole and waiting for a re-look is class 1, as a slot
+    /// looked at and never uploaded is: the two populations are told apart.
+    #[test]
+    fn an_uploaded_slot_waiting_for_a_re_look_counts_in_class_one() {
+        let mut q = TextureQueue::default();
+        q.written(3, 1, 0, false);
+        let write = q.due(1, 100).iter().find(|d| d.0 == 3).unwrap().1;
+        q.recheck(3, write, 25, (0x1000, 0x2000), 0xabc, 1, 10);
+        assert_eq!(q.census(24), [1, 0, 1, 0, 0], "class 1 while it waits for its re-look");
+        assert_eq!(q.census_split(), [0, 1, 0], "the uploaded kind of class 1");
+        assert!(q.due(25, 100).iter().any(|d| d.0 == 3));
+    }
+
+    /// A slot held for lack of card room keeps the look that made it class 1:
+    /// `hold` does not reset `looks`.
+    #[test]
+    fn a_held_slot_that_was_looked_at_before_stays_in_class_one() {
+        let mut q = TextureQueue::default();
+        q.written(5, 1, 0, false);
+        let write = q.due(1, 100).iter().find(|d| d.0 == 5).unwrap().1;
+        q.later(5, write, 1, 16);
+        q.hold(5, write, 50);
+        assert_eq!(q.census(49)[2], 1, "held, but still looked at and not uploaded");
+        assert_eq!(q.census_split(), [1, 0, 1], "never uploaded, and one held");
+        assert!(!q.due(49, 100).iter().any(|d| d.0 == 5), "held until its frame");
+        assert!(q.due(50, 100).iter().any(|d| d.0 == 5));
+    }
+
+    /// The three populations at once: never uploaded, uploaded whole and
+    /// waiting for a re-look, and held for card room. The held slot here was
+    /// never looked at, so it is not also class 1; the split's first two add
+    /// up to the census.
+    #[test]
+    fn the_split_tells_never_uploaded_recheck_and_held_apart() {
+        let mut q = TextureQueue::default();
+        for index in 1..=3u32 {
+            q.written(index, 1, 0, false);
+        }
+        let due = q.due(1, 100);
+        let write = |index| due.iter().find(|d| d.0 == index).unwrap().1;
+        q.later(1, write(1), 1, 16);
+        q.recheck(2, write(2), 25, (0x1000, 0x2000), 0xabc, 1, 10);
+        q.hold(3, write(3), 50);
+        let split = q.census_split();
+        assert_eq!(split, [1, 1, 1], "one of each");
+        assert_eq!(split[0] + split[1], q.census(10)[2], "the class 1 split adds up");
+        assert_eq!(split[2], 1, "and the held slot is counted apart");
+    }
+
+    /// Nothing in the queue: the split is all zeros.
+    #[test]
+    fn an_empty_queue_splits_to_nothing() {
+        assert_eq!(TextureQueue::default().census_split(), [0, 0, 0]);
+    }
+
+    /// A hold left behind by a rewrite is not counted, and `room` clears it:
+    /// `put` and `take_out` do not prune `held`.
+    #[test]
+    fn a_stale_hold_is_not_counted_and_room_clears_it() {
+        let mut q = TextureQueue::default();
+        q.written(9, 1, 0, false);
+        let write = q.due(1, 100)[0].1;
+        q.hold(9, write, 50);
+        assert_eq!(q.census_split(), [0, 0, 1], "held as it is");
+        // The same slot written again: the old hold is no longer its write.
+        q.written(9, 2, 0, false);
+        assert_eq!(q.census_split(), [0, 0, 0], "a stale hold is not counted");
+        assert_eq!(q.census(2)[0], 1, "the slot is still queued");
+        assert_eq!(q.room(5), 0, "nothing of the slot's current write is held");
+        assert_eq!(q.census_split(), [0, 0, 0], "and the stale hold is gone");
     }
 
     #[test]
