@@ -416,6 +416,34 @@ consecutive thread ids, which `LEONIDA_GROUP_PACK=0` takes away again if a progr
 The translator already takes a console group-shared memory address as in bounds (a shortcut);
 packed, an address past the group's memory reaches the next slot's instead of the host's end.
 
+### Timed on the card (2026-12-09)
+
+`packing_times` (an ignored test) times one translated program with `k` console groups to a host group:
+200 dispatches a run, the least of three, between GPU timestamps, every store checked against the
+console's. On an RTX 4070 Ti SUPER (driver 621.01), console groups `[32,1,1]` and `[8,4,1]`, five runs
+back to back after the clocks settled (the spread was under 1 %):
+
+| groups | shape | k=0 | k=2 | k=4 | k=8 |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 8,192 | 32x1 | 5.1 µs | 3.7 (1.36x) | 3.7 (1.36x) | 5.2 (0.97x) |
+| 57,600 | 32x1 | 29.6 | 21.7 (1.36x) | 21.6 (1.37x) | 32.3 (0.92x) |
+| 8,192 | 8x4 | 5.1 | 3.8 (1.35x) | 3.8 (1.33x) | 4.1 (1.23x) |
+| 57,600 | 8x4 | 29.6 | 21.7 (1.36x) | 21.7 (1.36x) | 23.0 (1.29x) |
+
+The 1,024-group runs are 1.4 to 1.5 µs whatever the packing, within the timer. A first run on cold clocks
+read 37 and 38 µs at k=0 and 30 at k=4; let the card settle before trusting a single run. At the title's
+order of groups (57,600) **k=2 and k=4 are 1.36 times faster** on both shapes, and **k=8 is not**: 0.92x
+on 32x1, below k=4 on both. So the run to ask for is **k=2 or k=4, not 8**. What the k=4 host group takes
+away is launch and scheduling, which a program of no arithmetic or memory pays in full.
+
+**How much of it memory-heavy programs keep (a scratch build, not kept).** A 1,843,200-thread kernel
+(chasing 80 dependent scattered loads over 128 MiB, with 4, 16 or 40 live accumulators) timed at blocks of
+32, 64, 128 and 256 threads: at 4 and 16 accumulators larger blocks are 0.97 to 1.00x, and at 40 they are
+**0.78 to 0.83x** (32 is best). So the 1.36 is a ceiling for launch-bound programs; a register-heavy one
+can lose. Which of the title's 1,396 packed programs are which, and how much of the 31 ms of indirect and
+12.9 ms of dispatch time survives, only a run of the title can say. That makes `k=4` the one to run and
+`k=8` not worth one.
+
 ## Three picture faults looked into without the game (2026-11-27)
 
 From the code, the forks' histories, the frame listings of runs x2 and c1 and counts over a
