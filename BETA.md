@@ -13,6 +13,15 @@ its commit), plus the build below.
 
 ## This build
 
+- Updated on 2026-12-09 (batch 8): four pull requests that were waiting on code conflicts. #3484 decodes an XMA frame
+  that spans two published input buffers across both, instead of taking it for the end of the input. #3544 zeroes only
+  the prefix of a staging piece that held something before, not the whole buffer. #3582 has
+  `scripts/indirect_census.py` take the Present intervals' statistics from `scripts/present_windows.py` (same
+  numbers), so the two agree. #3504 keeps the Series X settings and its 4K interface canvas at 1080p and 1440p
+  (`LEONIDA_OUTPUT`), instead of laying the interface out for a smaller screen. Rust changed: the workspace's
+  `cargo check --locked` and the tests of the three crates it touches (`leonida-hle`, `leonida-gpu`, `leonida-loader`)
+  pass here; `switches.md` regenerated for the staging readback test's folder. The `diag` build was not run on this
+  batch.
 - Updated on 2026-12-09 (batch 7): five runtime changes. #3379 leaves out the traced shadow passes when the BVH
   builder is not there; #3402 makes other threads wait for the device-loss report (3 s, as an earlier port) before the run
   ends; #2851 adds `LEONIDA_TITLE_MEMORY_SCALE` (1 to 2.5, unset 1); #3198 adds `LEONIDA_MIN_WORKING_SET_MB` (opt-in);
@@ -108,6 +117,10 @@ its commit), plus the build below.
 
 | Pull request | Head | What it does | On by default here? | How to turn it off |
 |---|---|---|---|---|
+| #3484 | `24ea1c246` | audio: an XMA frame that spans two published input buffers is decoded across them, instead of being taken for the end of the input | yes (it is the fix) | no switch |
+| #3544 | `a2dfa9c39` | the staging pool zeroes only the prefix a piece held before, not the whole buffer it hands out | yes (it is the fix) | no switch |
+| #3582 | `baaf9967b` | tools: `indirect_census.py` takes the Present intervals' statistics from `present_windows.py` (same numbers) | tools only, same output | no switch |
+| #3504 | `d9cdb7386` | Series X at 1080p or 1440p (`LEONIDA_OUTPUT`) keeps the title's settings and its 4K interface canvas, instead of the layout a smaller screen gets | yes, when that output is asked for | `LEONIDA_OUTPUT=3840x2160`, the title's stock output |
 | #3379 | `c42ae891a` | traced shadow passes are left out when the BVH builder is not there (they shaded nothing and clogged the cold pipeline queue) | yes (the behaviour when the switch is unset) | `LEONIDA_SKIP_RT_SHADOW=0` runs them anyway; `=1` leaves them out even with the builder |
 | #3402 | `191c904f8` | other threads wait for the device-loss report before the run ends, so the report is written (3,000 ms, as an earlier port) | yes (`LEONIDA_REMOVAL_WAIT_MS`, 3,000 when unset) | `LEONIDA_REMOVAL_WAIT_MS=0` |
 | #2851 | `737fcd3dc` | `LEONIDA_TITLE_MEMORY_SCALE=<x>` (1 to 2.5) tells the title it has that many times its console's memory, in whole 2 MiB pages | no: a number the player chooses (1 when unset, as before) | unset it again (or `=1`) |
