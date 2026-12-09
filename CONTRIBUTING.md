@@ -120,7 +120,9 @@ How maintainers review and merge pull requests.
 **The beta branch**
 
 - `beta` is `main` plus pull requests under test, for players to try. How it is filled, checked and kept in step
-  with `main`: [docs/beta.md](docs/beta.md).
+  with `main`: [docs/beta.md](docs/beta.md). A pull request merged into beta is closed at that moment (the beta merge
+  commit and its `BETA.md` row take over); it still needs its own gate before `main`, and it is reopened rather than
+  doubled if it has to change.
 
 **Don't**
 

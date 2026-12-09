@@ -80,6 +80,29 @@ Lighter than for `main`, but every push:
 - A beta pull request whose head is now in `main` leaves the `BETA.md` table for the "Now in main" section (with
   the commit it was merged in), and its switch leaves `beta-defaults.txt`.
 
+## Closing a pull request that is in beta
+
+A pull request merged into beta is **closed when it goes in**, not when it reaches `main`. What takes the place of
+the open pull request is the `BETA.md` row and the merge commit:
+
+- the merge commit says `beta: merge #N (<head>)`, so the head stays the record of what was tested;
+- the `BETA.md` row says what it does, whether it is on by default, and how to turn it off;
+- the closing comment says `in beta at <beta sha>; still to merge into main`, with the row's name.
+
+What this does not change: **beta is not acceptance**. The change still has its own gate before `main` (the checks in
+`CONTRIBUTING.md`, the in-game run the team asks for). When that gate passes, the change is merged into `main` from
+the same head (a carry commit when `main` has moved), and its `BETA.md` row moves to "Now in main" with the commit it
+landed in.
+
+A closed pull request comes back by reopening it, not by opening a twin: a review follow-up, a failed gate or a
+conflict with `main` all continue on the same branch and the same discussion. If the author has gone, a maintainer
+carries the head into a new branch and names the old pull request in the new one.
+
+Why this way: the open list is then the work that is *not* in beta yet, which is the list a maintainer triages; the
+list of what beta carries is `BETA.md`, where `beta-defaults.txt` and the switches agree with it. Keeping both lists
+open meant the same change appeared in two places and the forge counted a hundred pull requests nobody had to act
+on.
+
 ## Turning a feature off quickly
 
 When a feature under test hurts players, take it off the defaults at once. Example: the heap twin (#3399) cost
