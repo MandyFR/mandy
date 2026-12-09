@@ -7964,12 +7964,8 @@ def run_gui() -> int:
         def refresh_hint(self):
             self.refresh_options()
             self.refresh_memory()
-            if self.process is not None:
-                self.hint_var.set("")
-            elif not game_exe_present(self.settings["game_dir"]):
-                self.hint_var.set("")
-            else:
-                self.hint_var.set(self.settings["game_dir"])
+            # (No line with the game folder's path under the state: Settings shows it.)
+            self.hint_var.set("")
             box = getattr(self, "folder_box", None)
             if box is not None:
                 if self.process is None and not game_exe_present(self.settings["game_dir"]):
