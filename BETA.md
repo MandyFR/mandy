@@ -13,6 +13,11 @@ its commit), plus the build below.
 
 ## This build
 
+- Updated on 2026-12-09 (batch 4): two corrections. #2999 prints a note when DLSS is asked for and no card is named
+  (Windows' default card may be the integrated chip, where DLSS cannot start). #3611 keeps the frame the Vulkan
+  runtime composed readable when the present comes back out of date, instead of dropping the sample. Checks: the
+  workspace's `cargo check --locked`, `tests/test_leonida_launcher.py`, `tests/test_win_launchers.py`, and `gta6rt`
+  built in RelWithDebInfo.
 - Updated on 2026-12-09 (later): the launcher's glass pass (`d0a18f30e9`): rounded cards and soft shadows drawn with
   Pillow, a halo background, compact label/value rows, a footer that no longer clips, one caption instead of two, and
   the Runtimes page in two columns. Without Pillow (or in `LEONIDA_LAUNCHER_FLAT=1`) it keeps the flat look.
@@ -84,6 +89,8 @@ its commit), plus the build below.
 
 | Pull request | Head | What it does | On by default here? | How to turn it off |
 |---|---|---|---|---|
+| #2999 | `a3e8e99a5` | `play-nvidia.ps1` says, when DLSS is asked for and no card is named, that Windows' default card may not be the NVIDIA one (a note, not a query) | always: two lines printed at start | no switch |
+| #3611 | `d3be81818` | the Vulkan runtime keeps the frame it composed readable when the present comes back out of date, instead of dropping the sample | yes (it is the fix) | no switch |
 | #2985 | `eed587858` | a GPU test record: NVIDIA GeForce RTX 5050 on Windows 11 | record only | no switch |
 | #3665 | `b04f7a3bf` | `findings.md`: group packing timed on the card (k=2 or 4, not 8), and what memory-heavy programs keep | not a behaviour | no switch |
 | #3419 | `a464a9f74` | tools: the game gate retries a pre-world launch and requires driver control for the world; docs and tests with it | tools only, always (already in beta by its content) | no switch |
