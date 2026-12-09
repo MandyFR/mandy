@@ -300,17 +300,48 @@ fn drive(
     Drive::Done
 }
 
-/// The precompile's progress line, every 1,000 pipelines: how many of how many, the share done, the time spent and
-/// the time left at the pace so far. It begins with "<made> of <all>" as the line always did (the play scripts and
-/// the launcher read it so), and the launcher shows it as one line rewritten in place.
-fn progress_line(made: usize, all: usize, secs: f64) -> String {
-    let pct = if all == 0 { 100 } else { made * 100 / all };
-    let left = if made == 0 || all <= made { 0.0 } else { secs * (all - made) as f64 / made as f64 };
+/// The precompile's progress line: how many of how many, the share done, the time spent and the time left. It
+/// begins with "<made> of <all>" as the line always did (the play scripts and the launcher read it so), and the
+/// launcher shows it as one line rewritten in place and as its bar.
+fn progress_line(made: usize, all: usize, secs: f64, left: f64) -> String {
+    let pct = (made * 100).checked_div(all).unwrap_or(100);
     format!(
         "{made} of {all} pipelines ({pct} %), {} spent, about {} left",
         minutes(secs),
         minutes(left)
     )
+}
+
+/// When the progress line goes out, and the time left it says. A line goes out at once for the first pipeline,
+/// then at most every 250 ms, and always for the last one. The time left is from the pace of the last 30 s, not
+/// from the start: the slowest pipelines are made first (`pipeline_tags`), and the start's pace made a precompile of
+/// about 25 min read as seven hours.
+#[derive(Default)]
+struct ProgressClock {
+    /// When the last line went out (seconds since the start).
+    last: Option<f64>,
+    /// (seconds since the start, pipelines made) at each line of the last 30 s.
+    seen: std::collections::VecDeque<(f64, usize)>,
+}
+
+impl ProgressClock {
+    const EVERY: f64 = 0.25;
+    const WINDOW: f64 = 30.0;
+
+    fn tick(&mut self, made: usize, all: usize, secs: f64) -> Option<String> {
+        if made < all && self.last.is_some_and(|l| secs - l < Self::EVERY) {
+            return None;
+        }
+        self.last = Some(secs);
+        self.seen.push_back((secs, made));
+        while self.seen.len() > 2 && self.seen.front().is_some_and(|&(t, _)| secs - t > Self::WINDOW) {
+            self.seen.pop_front();
+        }
+        let (t0, m0) = self.seen.front().copied().unwrap_or((0.0, 0));
+        let (dt, dm) = if secs - t0 >= 1.0 && made > m0 { (secs - t0, made - m0) } else { (secs, made) };
+        let left = if made == 0 || all <= made || dt <= 0.0 { 0.0 } else { (all - made) as f64 * dt / dm as f64 };
+        Some(progress_line(made, all, secs, left))
+    }
 }
 
 /// `secs` as "12 min 05 s", or "45 s" under a minute.
@@ -474,6 +505,7 @@ pub fn run(
     }
     let made_learned = AtomicUsize::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
+    let clock = Mutex::new(ProgressClock::default());
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
     let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
@@ -508,8 +540,10 @@ pub fn run(
                                 state.0.push(ms);
                                 state.1 += usize::from(!there);
                                 let count = state.0.len();
-                                if count.is_multiple_of(1000) {
-                                    say!("{}", progress_line(count, all.len(), began.elapsed().as_secs_f64()));
+                                // Every pipeline made counts at once: the line goes out as soon as one is ready,
+                                // at most four times a second (and always for the last one).
+                                if let Some(line) = lock(&clock).tick(count, all.len(), began.elapsed().as_secs_f64()) {
+                                    say!("{line}");
                                 }
                                 drop(state);
                                 if there || done_all {
@@ -1134,11 +1168,30 @@ mod tests {
     #[test]
     fn the_progress_line_says_the_share_and_the_time_left() {
         assert_eq!(
-            super::progress_line(1000, 4000, 30.0),
+            super::progress_line(1000, 4000, 30.0, 90.0),
             "1000 of 4000 pipelines (25 %), 30 s spent, about 1 min 30 s left"
         );
-        assert_eq!(super::progress_line(4000, 4000, 125.0), "4000 of 4000 pipelines (100 %), 2 min 05 s spent, about 0 s left");
-        assert_eq!(super::progress_line(0, 0, 0.0), "0 of 0 pipelines (100 %), 0 s spent, about 0 s left");
+        assert_eq!(super::progress_line(4000, 4000, 125.0, 0.0), "4000 of 4000 pipelines (100 %), 2 min 05 s spent, about 0 s left");
+    }
+
+    /// The line goes out for the first pipeline, then at most every 250 ms and always for the last; the time left
+    /// follows the pace of the last 30 s, not the slow start.
+    #[test]
+    fn the_progress_clock_follows_each_pipeline_and_the_recent_pace() {
+        let mut c = super::ProgressClock::default();
+        assert!(c.tick(1, 1000, 1.0).is_some(), "the first one");
+        assert!(c.tick(2, 1000, 1.1).is_none(), "under 250 ms");
+        assert!(c.tick(3, 1000, 1.3).is_some());
+        // A slow start: 10 made in the first 100 s, then 100 a second.
+        let mut c = super::ProgressClock::default();
+        c.tick(10, 10_000, 100.0);
+        for s in 1..=40 {
+            c.tick(10 + s * 100, 10_000, 100.0 + s as f64);
+        }
+        let line = c.tick(4_100, 10_000, 141.0).unwrap();
+        // 5,900 left at 100 a second: about a minute, not the 10 minutes the start's pace says.
+        assert!(line.contains("about 59 s left") || line.contains("about 1 min 00 s left"), "{line}");
+        assert!(c.tick(10_000, 10_000, 141.05).is_some(), "the last one always");
     }
 
     /// A process the player stopped from the launcher (its marker written before `taskkill /F`) ends as an
