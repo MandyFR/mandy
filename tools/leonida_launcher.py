@@ -7037,13 +7037,13 @@ def run_gui() -> int:
             self.rail_dot = self.status_dot(state, NAV)
             self.rail_dot.pack(side="left", anchor="n")
             self.rail_state = tk.StringVar(value="")
-            tk.Label(state, textvariable=self.rail_state, bg=NAV, fg=TEXT, font=("Segoe UI", 8), anchor="w",
+            tk.Label(state, textvariable=self.rail_state, bg=NAV, fg=TEXT, font=("Segoe UI", 9), anchor="w",
                      justify="left", wraplength=px(120)).pack(side="left", padx=(px(4), 0))
             self.rail_checked = tk.StringVar(value="")
-            tk.Label(foot, textvariable=self.rail_checked, bg=NAV, fg=MUTED, font=("Segoe UI", 8),
+            tk.Label(foot, textvariable=self.rail_checked, bg=NAV, fg=MUTED, font=("Segoe UI", 9),
                      anchor="w").pack(fill="x", pady=(0, px(4)))
             self.rail_info = tk.StringVar(value=self.rail_seen)
-            tk.Label(foot, textvariable=self.rail_info, bg=NAV, fg=FAINT, font=("Segoe UI", 8), anchor="w",
+            tk.Label(foot, textvariable=self.rail_info, bg=NAV, fg=MUTED, font=("Segoe UI", 9), anchor="w",
                      justify="left", wraplength=px(136)).pack(fill="x")
             tk.Label(foot, text=t("Unofficial \u00b7 Runs your own copy"), bg=NAV, fg=FAINT, font=("Segoe UI", 8),
                      anchor="w", wraplength=px(136), justify="left").pack(fill="x", pady=(px(8), 0))
@@ -7345,6 +7345,12 @@ def run_gui() -> int:
             self.log.configure(yscrollcommand=scroll.set)
             self.log.grid(row=0, column=0, sticky="nsew")
             scroll.grid(row=0, column=1, sticky="ns")
+            # An empty box says why it is empty, rather than standing there as a black hole.
+            self.log.tag_configure("empty", foreground=FAINT)
+            self.log_empty = True
+            self.log.configure(state="normal")
+            self.log.insert("end", t("No log yet: the lines appear while the game runs."), ("empty",))
+            self.log.configure(state="disabled")
             self.refresh_hint()
 
         def render_menu_settings(self, force=False):
@@ -7948,6 +7954,9 @@ def run_gui() -> int:
 
         def append(self, text):
             self.log.configure(state="normal")
+            if getattr(self, "log_empty", False):
+                self.log.delete("1.0", "end")
+                self.log_empty = False
             self.log.insert("end", text)
             self.log.see("end")
             self.log.configure(state="disabled")
@@ -8269,6 +8278,7 @@ def run_gui() -> int:
             if clear:
                 self.log.configure(state="normal")
                 self.log.delete("1.0", "end")
+                self.log_empty = False
                 self.log.configure(state="disabled")
             self.append("> " + " ".join(f'"{c}"' if " " in c else c for c in command) + "\n")
             # Update Mandy: HEAD and the launcher's files noted first, so finished sees a launcher change even when
@@ -8921,7 +8931,7 @@ def run_gui() -> int:
                      t("Mandy updated: {n} changes", n=count))
             tk.Label(toast, text=title, bg=PANEL2, fg=TEXT, font=("Segoe UI Semibold", 11),
                      anchor="w").pack(fill="x", padx=px(16), pady=(px(12), 0))
-            line = news_toast_text(news["page"]["days"])
+            line = t("The list is on the What's new page.")
             if line:
                 tk.Label(toast, text=line, bg=PANEL2, fg=MUTED, font=("Segoe UI", 9), anchor="w", justify="left",
                          wraplength=px(420)).pack(fill="x", padx=px(16), pady=(px(2), 0))
