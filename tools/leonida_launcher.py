@@ -8109,7 +8109,7 @@ def run_gui() -> int:
             self.prep_text = tk.StringVar()
             tk.Label(self.prep_box, textvariable=self.prep_text, bg=PANEL, fg=TEXT, font=("Segoe UI", F_BODY),
                      anchor="w", justify="left").grid(row=0, column=0, sticky="ew")
-            self.prep_bar = tk.Canvas(self.prep_box, height=px(10), bg=PANEL2, highlightthickness=0)
+            self.prep_bar = tk.Canvas(self.prep_box, height=px(20), bg=PANEL2, highlightthickness=0)
             self.prep_bar.grid(row=1, column=0, sticky="ew", pady=(px(4), 0))
             self.prep_bar.bind("<Configure>", lambda _e: self.draw_prep_bar(), add="+")
             self.prep_share = None
@@ -12163,7 +12163,8 @@ def run_gui() -> int:
             threading.Thread(target=work, daemon=True).start()
 
         def draw_prep_bar(self):
-            """The precompile bar: its share filled in violet; a moving stripe while the share is not known."""
+            """The precompile bar: its share filled in violet with the percentage over it; a moving stripe while the share
+            is not known."""
             bar = getattr(self, "prep_bar", None)
             if bar is None:
                 return
@@ -12176,6 +12177,9 @@ def run_gui() -> int:
                     bar.create_rectangle(x - w * 0.15, 0, x + w * 0.15, h, fill=VIOLET, width=0)
                 else:
                     bar.create_rectangle(0, 0, max(1, w * share), h, fill=VIOLET, width=0)
+                    # The share in the bar itself, to a tenth: it moves every few pipelines.
+                    bar.create_text(w // 2, h // 2, text=f"{share * 100:.1f} %", fill=TEXT,
+                                    font=("Segoe UI", F_BODY, "bold"))
 
         def precompile_progress(self, step, share, detail):
             """Shows the bar under PLAY: `step` and `detail` as its line, `share` (0-1, None: not known) filled."""
