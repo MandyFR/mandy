@@ -809,8 +809,13 @@ def for_card(settings: dict, card: dict) -> dict:
     return settings
 
 
-# The precompile's progress line (leonida warm, apps/leonida/src/warm.rs progress_line), shown in place.
+# The precompile's progress line (leonida warm, apps/leonida/src/warm.rs progress_line), shown in place and as the
+# bar under PLAY; the shaders' translation lines (translate.rs) likewise.
 PIPELINE_PROGRESS = re.compile(r"^\s*\d+ of \d+ pipelines \(")
+PIPELINE_PROGRESS_PARTS = re.compile(r"^\s*(\d+) of (\d+) pipelines \(\d+ %\),.*?about (.+?) left\s*$")
+SHADER_PROGRESS = re.compile(r"^\s*(\d+) shaders in the cache, [\d.]+ s\s*$")
+# The precompile has ended (warm's summary, or the first start's own line): the bar goes.
+PRECOMPILE_END = re.compile(r"\d+ made in \d+ s|The pipeline list is made|pipelines known, \d+ made before .*; 0 to make")
 
 SERIES_S_OUTPUT_LINES = 1080   # play-nvidia.ps1: $outHeight on the Series S profile
 # The switches whose settings the F1 menu's file also holds and that an AMD or Intel card cannot run (for_card),
@@ -8086,6 +8091,19 @@ def run_gui() -> int:
             PrimaryButton(self.folder_box, t("Choose game folder"), self.choose_game_folder, self.k,
                           bg=PANEL2).grid(row=3, column=0, sticky="w", padx=px(12), pady=(px(10), px(12)))
             self.folder_box.grid_remove()
+            # The precompile's bar, under PLAY while the shaders are translated and the pipelines made before the
+            # game (shown by precompile_progress, hidden again when it ends or the run does).
+            self.prep_box = tk.Frame(play, bg=PANEL)
+            self.prep_box.grid(row=3, column=0, columnspan=2, sticky="ew", padx=px(10), pady=(0, px(10)))
+            self.prep_box.columnconfigure(0, weight=1)
+            self.prep_text = tk.StringVar()
+            tk.Label(self.prep_box, textvariable=self.prep_text, bg=PANEL, fg=TEXT, font=("Segoe UI", F_BODY),
+                     anchor="w", justify="left").grid(row=0, column=0, sticky="ew")
+            self.prep_bar = tk.Canvas(self.prep_box, height=px(10), bg=PANEL2, highlightthickness=0)
+            self.prep_bar.grid(row=1, column=0, sticky="ew", pady=(px(4), 0))
+            self.prep_bar.bind("<Configure>", lambda _e: self.draw_prep_bar(), add="+")
+            self.prep_share = None
+            self.prep_box.grid_remove()
             # One line while the saved profile is Series X and Windows' commit limit is under what it needs
             # (memory_note); refresh_hint shows or hides it. A warning only: PLAY stays as it is.
             self.memory_line = tk.Label(play, text="", bg=PANEL, fg=WARN, font=("Segoe UI", F_SMALL), anchor="w",
@@ -8177,19 +8195,8 @@ def run_gui() -> int:
             self.log.configure(yscrollcommand=scroll.set)
             self.log.grid(row=0, column=0, sticky="nsew")
             scroll.grid(row=0, column=1, sticky="ns")
-            # An empty box says why it is empty, centred in the journal, rather than standing there as a black hole:
-            # a violet mark, then the launcher's own sentence. It goes away with the first line (append).
-            self.log_empty = True
-            self.log_empty_box = tk.Frame(box, bg=FIELD)
-            mark = tk.Canvas(self.log_empty_box, width=px(22), height=px(22), bg=FIELD, highlightthickness=0)
-            round_rect(mark, 1, 2, px(21), px(20), px(4), outline=VIOLET, fill="", width=1)
-            mark.create_line(px(6), px(8), px(16), px(8), fill=VIOLET, width=1)
-            mark.create_line(px(6), px(12), px(13), px(12), fill=VIOLET, width=1)
-            mark.pack(side="left", padx=(0, px(10)))
-            tk.Label(self.log_empty_box, text=t("No log yet: the lines appear while the game runs."), bg=FIELD,
-                     fg=FAINT, font=("Segoe UI", F_BODY), anchor="w", justify="left",
-                     wraplength=px(420)).pack(side="left")
-            self.log_empty_box.place(relx=0.5, rely=0.5, anchor="center")
+            # (An empty journal stays plain: the sentence that stood centred in it stayed over the first lines.)
+            self.log_empty = False
             self.render_chips()
             self.refresh_hint()
             self.draw_button()
@@ -9291,12 +9298,18 @@ def run_gui() -> int:
                     # place, so the Output panel shows where it stands instead of a hundred lines.
                     kept = []
                     for line in value:
-                        if PIPELINE_PROGRESS.match(line):
+                        progress = PIPELINE_PROGRESS.match(line) or SHADER_PROGRESS.match(line)
+                        if progress:
                             if kept:
                                 self.append("".join(kept))
                                 kept = []
-                            self.pipeline_progress(line.strip())
+                            if PIPELINE_PROGRESS.match(line):
+                                self.pipeline_progress(line.strip())
+                            else:
+                                self.shader_progress(line.strip())
                         else:
+                            if PRECOMPILE_END.search(line):
+                                self.precompile_done()
                             kept.append(line)
                     if kept:
                         self.append("".join(kept))
@@ -9308,9 +9321,13 @@ def run_gui() -> int:
                             self.set_state(state)
                 else:
                     self.finished(value)
+            # The shaders' bar moves while their count is not known.
+            if getattr(self, "prep_share", 0) is None:
+                self.draw_prep_bar()
             self.root.after(100 if self.lines.empty() else OUTPUT_RESUME_MS, self.pump)
 
         def finished(self, code):
+            self.precompile_done()
             quick = time.monotonic() - self.started < 30
             if code == 0 and self.kind == "game" and quick:
                 text = t("The game closed right after starting. Run in diagnostic mode, then send the newest log "
@@ -12135,25 +12152,71 @@ def run_gui() -> int:
                 self.lines.put(("fullcheck", None, ("done", result)))
             threading.Thread(target=work, daemon=True).start()
 
-        def pipeline_progress(self, line):
-            """The precompile's progress line, rewritten in place at the end of the Output panel."""
+        def draw_prep_bar(self):
+            """The precompile bar: its share filled in violet; a moving stripe while the share is not known."""
+            bar = getattr(self, "prep_bar", None)
+            if bar is None:
+                return
+            with contextlib.suppress(tk.TclError):
+                bar.delete("all")
+                w, h = bar.winfo_width(), bar.winfo_height()
+                share = self.prep_share
+                if share is None:
+                    x = (time.monotonic() * 0.35 % 1.0) * w
+                    bar.create_rectangle(x - w * 0.15, 0, x + w * 0.15, h, fill=VIOLET, width=0)
+                else:
+                    bar.create_rectangle(0, 0, max(1, w * share), h, fill=VIOLET, width=0)
+
+        def precompile_progress(self, step, share, detail):
+            """Shows the bar under PLAY: `step` and `detail` as its line, `share` (0-1, None: not known) filled."""
+            box = getattr(self, "prep_box", None)
+            if box is None:
+                return
+            with contextlib.suppress(tk.TclError):
+                self.prep_text.set(f"{step}  {detail}".strip())
+                self.prep_share = share
+                box.grid()
+                self.draw_prep_bar()
+
+        def precompile_done(self):
+            box = getattr(self, "prep_box", None)
+            if box is not None:
+                with contextlib.suppress(tk.TclError):
+                    box.grid_remove()
+
+        def progress_in_place(self, mark, text):
+            """A progress line of the precompile (`mark` names it), rewritten in place in the Output panel instead
+            of one line more each time."""
             self.log.configure(state="normal")
-            if getattr(self, "log_empty", False):
-                self.log.delete("1.0", "end")
-                self.log_empty = False
-                with contextlib.suppress(AttributeError, tk.TclError):
-                    self.log_empty_box.place_forget()
-            if "pipeprog" in self.log.mark_names() and self.log.get("pipeprog", "pipeprog lineend").strip():
-                self.log.delete("pipeprog", "pipeprog lineend")
+            if mark in self.log.mark_names() and self.log.get(mark, f"{mark} lineend").strip():
+                self.log.delete(mark, f"{mark} lineend")
             else:
                 if self.log.get("end-2c", "end-1c") not in ("", "\n"):
                     self.log.insert("end", "\n")
-                self.log.mark_set("pipeprog", "end-1c")
-                self.log.mark_gravity("pipeprog", "left")
+                self.log.mark_set(mark, "end-1c")
+                self.log.mark_gravity(mark, "left")
                 self.log.insert("end", "\n")
-            self.log.insert("pipeprog", t("Preparing the pipelines: {line}", line=line))
+            self.log.insert(mark, text)
             self.log.see("end")
             self.log.configure(state="disabled")
+
+        def pipeline_progress(self, line):
+            """The pipelines' progress line ("1000 of 94112 pipelines (1 %), ... about 41 min left"): in place in
+            the Output panel, and as the bar under PLAY with its share and the time left."""
+            self.progress_in_place("pipeprog", t("Preparing the pipelines: {line}", line=line))
+            m = PIPELINE_PROGRESS_PARTS.match(line)
+            if m:
+                made, total = int(m.group(1)), int(m.group(2))
+                share = made / total if total else 1.0
+                left = m.group(3) or ""
+                self.precompile_progress(t("Preparing the pipelines"),
+                                         share, t("{pct} % - about {left} left", pct=int(share * 100), left=left))
+
+        def shader_progress(self, line):
+            """The shaders' translation ("12000 shaders in the cache, 17 s"): one line in place, the bar moving."""
+            self.progress_in_place("shaderprog", t("Translating the shaders: {line}", line=line))
+            m = SHADER_PROGRESS.match(line)
+            self.precompile_progress(t("Translating the shaders"), None, m.group(1) if m else "")
 
         def full_check_update(self, what, value):
             """A "fullcheck" item of the output queue: the progress line rewritten in place, or the end."""

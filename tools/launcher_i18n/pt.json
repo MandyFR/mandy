@@ -637,7 +637,6 @@
   "Checking the runtimes ...": "A verificar os runtimes ...",
   "Runtimes: {error}": "Runtimes: {error}",
   "The list is on the What's new page.": "A lista está na página Novidades.",
-  "No log yet: the lines appear while the game runs.": "Ainda sem registo: as linhas aparecem durante um lançamento.",
   "The newest play log, crashes.log and Windows' crash record in one zip, in Downloads": "O registo de jogo mais recente, o crashes.log e o registo de falhas do Windows num zip, em Transferências",
   "Saving the logs ...": "A guardar os registos ...",
   "Could not save the logs: {error}": "Não foi possível guardar os registos: {error}",
@@ -676,5 +675,9 @@
   "Visual rendering installed: it applies at the next start.": "Renderização visual instalada: aplica-se no próximo arranque.",
   "Visual rendering not installed: {reason}. The launcher stays flat and tries again in {days} days, or after an update.": "Renderização visual não instalada: {reason}. O lançador fica plano e tenta de novo em {days} dias, ou após uma atualização.",
   "About 13 MB, for the window's glass look; the launcher runs flat without it and installs it by itself at a start": "Cerca de 13 MB, para o efeito visual da janela; sem ele o lançador fica plano, e instala-o ele mesmo no arranque",
-  "Preparing the pipelines: {line}": "Preparando os pipelines: {line}"
+  "Preparing the pipelines: {line}": "Preparando os pipelines: {line}",
+  "Preparing the pipelines": "Preparando os pipelines",
+  "Translating the shaders": "Traduzindo os shaders",
+  "Translating the shaders: {line}": "Traduzindo os shaders: {line}",
+  "{pct} % - about {left} left": "{pct} % - faltam cerca de {left}"
 }
