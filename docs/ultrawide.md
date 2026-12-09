@@ -127,10 +127,15 @@ Read from the 1.0.2.1 executable (offsets are RVAs; none of this is measured in 
   for 7:3 by whatever uses that function. The constant 16/9 at 0x615a1c0 is loaded by at least seven more
   instructions (0x73c7a7, 0x19148bc, 0x28c07bd, 0x3108ddd, 0x32be281, 0x3b6c5f5, 0x4163240), none of them read yet.
 
-`LEONIDA_OUTPUT=WIDTHxHEIGHT` (`d3d12/crates/leonida-loader/src/hooks.rs`, EXPERIMENTAL) changes the first three
-together: the 3840x2160 row, the reservation that fits it and the Settings viewport pointed at the row, after
-VIctory's native 1440p profile. `LEONIDA_OUTPUT_1440=1` is now the same with 2560x1440. A unit test checks the
-bytes each place holds against the 1.0.2.1 executable (`LEONIDA_GAME_DIR`).
+On Series X, `LEONIDA_OUTPUT=1920x1080` and `LEONIDA_OUTPUT=2560x1440` request the selected output and a
+3840x2160 legacy UI layout in the title's settings. The title uses its stock display modes and Settings preview
+viewport. Its UI pool holds two 4K legacy surfaces and two targets at the output size. `LEONIDA_OUTPUT_1440=1`
+selects the 1440p profile. The 3840x2160 output uses the stock Series X settings. The reduced-output profiles
+follow VIctory's `native_1440p.rs`.
+
+Other non-stock sizes through `LEONIDA_OUTPUT=WIDTHxHEIGHT` remain experimental. They change the 3840x2160 row,
+the reservation that fits it and the Settings viewport pointed at the row. A unit test checks the bytes these
+changes expect against the 1.0.2.1 executable (`LEONIDA_GAME_DIR`).
 
 The output size is now `LEONIDA_RESOLUTION` (`d3d12/crates/leonida-loader/src/resolution.rs`): unset or `auto` it
 is the player's screen (the largest size the loader writes that fits in it, 3440x1440 on an ultrawide one), `native`

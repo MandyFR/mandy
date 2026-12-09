@@ -10,6 +10,8 @@ use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
+mod native_sdr;
+
 /// First 16 hex digits of the BLAKE3 of the Series X 1.0.2.1 executable.
 const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
 
@@ -91,13 +93,11 @@ pub(crate) const OWN_UPSCALER_ENV: &str = "LEONIDA_OWN_UPSCALER";
 /// lines). A valid [`RENDER_SCALE_ENV`] wins over it.
 pub(crate) const RENDER_SCALE_MIN_ENV: &str = "LEONIDA_RENDER_SCALE_MIN";
 
-/// Leonida: environment variable that tops the title's output modes at 2560x1440 (Series X: the 3840x2160 row
-/// of its mode table becomes 2560x1440, so it never finds a 4K mode and presents 1440p): [`OUTPUT_ENV`] with
-/// `2560x1440`.
+/// A 2560x1440 output, equivalent to [`OUTPUT_ENV`] with `2560x1440`.
 pub(crate) const OUTPUT_1440_ENV: &str = "LEONIDA_OUTPUT_1440";
 
-/// Leonida: environment variable that sets the size of the title's largest output mode, `WIDTHxHEIGHT` (Series X:
-/// `2560x1440`, or a wide one such as `5040x2160` or `3440x1440`). EXPERIMENTAL, not run yet: three places change
+/// The title's output, `WIDTHxHEIGHT`. Series X at `1920x1080` or `2560x1440` uses the title's settings and a
+/// 4K UI canvas ([`native_sdr`]). Other non-stock sizes such as `5040x2160` or `3440x1440` are experimental: three places change
 /// together ([`output_patches`], after VIctory's native 1440p profile as `runtime/src/display_profile.h` records
 /// it). Alone, the mode row made the title stop at its own check at rva 0x247af2d a second after its window came
 /// up (2026-11-27 runs, render scale 0.75 and 1.0 alike): what is left of the memory reserved for its scanout
@@ -979,7 +979,7 @@ fn parse_scale(text: &str) -> Option<f32> {
 ///
 /// # Safety
 /// As `disarm_watchdog`.
-pub(crate) unsafe fn resolution_levers(base: usize, hash: &blake3::Hash) -> usize {
+pub(crate) unsafe fn resolution_levers(base: usize, hash: &blake3::Hash, series_x: bool) -> usize {
     let levers = Levers::from_env();
     if levers.is_empty() {
         return 0;
@@ -991,7 +991,7 @@ pub(crate) unsafe fn resolution_levers(base: usize, hash: &blake3::Hash) -> usiz
         return 0;
     }
     // SAFETY: forwarded from this function's contract.
-    unsafe { apply_levers(base, &levers) }
+    unsafe { apply_levers(base, &levers, series_x) }
 }
 
 /// The resolution levers the environment asks for, as [`resolution_levers`] reads them.
@@ -1043,7 +1043,7 @@ impl Levers {
 ///
 /// # Safety
 /// As `disarm_watchdog`.
-unsafe fn apply_levers(base: usize, levers: &Levers) -> usize {
+unsafe fn apply_levers(base: usize, levers: &Levers, series_x: bool) -> usize {
     let Levers { scale, min, own, fsr, output, series_s, aspect, resolution: asked_size } = levers;
     let (own, fsr) = (*own, *fsr);
     let mut applied = 0;
@@ -1186,6 +1186,10 @@ unsafe fn apply_levers(base: usize, levers: &Levers) -> usize {
         match parse_output(text) {
             // The title's own output.
             Some((3840, 2160)) => {}
+            Some(size @ ((1920, 1080) | (2560, 1440))) if series_x => {
+                // SAFETY: forwarded from this function's contract.
+                applied += unsafe { native_sdr::apply(base, size) };
+            }
             Some((width, height)) => {
                 tracing::warn!(width, height, "{OUTPUT_ENV}: experimental, the title's largest output mode is changed");
                 // SAFETY: forwarded from this function's contract.
@@ -1504,6 +1508,34 @@ mod tests {
     }
 
     #[test]
+    fn output_profiles_route_by_console_and_size() {
+        let mut image = vec![0_u8; OUTPUT_ROW + 16];
+        for ((width, height), x_uses_table, s_uses_table) in [
+            ((1920, 1080), false, true),
+            ((2560, 1440), false, true),
+            ((3840, 2160), false, false),
+            ((3440, 1440), true, true),
+            ((3840, 1080), true, true),
+        ] {
+            let patches = output_patches(width, height);
+            let levers = Levers { output: Some(format!("{width}x{height}")), ..Default::default() };
+            for (series_x, uses_table) in [(true, x_uses_table), (false, s_uses_table)] {
+                for patch in &patches {
+                    image[patch.rva..patch.rva + patch.expect.len()].copy_from_slice(&patch.expect);
+                }
+                // SAFETY: the synthetic image covers the output sites. Its zeroed settings store cannot
+                // pass the native branch's signature check, so that branch must leave the mode table alone.
+                let written = unsafe { apply_levers(image.as_mut_ptr() as usize, &levers, series_x) };
+                assert_eq!(written, if uses_table { patches.len() } else { 0 }, "{width}x{height}, Series X: {series_x}");
+                for patch in &patches {
+                    let expected = if uses_table { &patch.new } else { &patch.expect };
+                    assert_eq!(&image[patch.rva..patch.rva + expected.len()], expected);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_fidelityfx_patch_gives_every_console_the_series_s_answer() {
         // test al, al -> or al, 1; the mov eax, 6 and the cmovne eax, ecx after it stay.
         assert_eq!(FSR_UPSCALER.expect[..2], [0x84, 0xC0]);
@@ -1580,6 +1612,7 @@ mod tests {
         for p in output_patches(1280, 720).iter().chain(scales.iter().filter(|p| p.rva != 0x6300ba8)) {
             assert_eq!(at(p.rva, p.expect.len()), p.expect, "{}", p.what);
         }
+        native_sdr::assert_retail_expectations(at);
         for (value, rva) in FSR_SCALES {
             assert_eq!(at(rva, 4), value.to_le_bytes(), "{value} at {rva:#x}");
         }
@@ -1607,7 +1640,7 @@ mod tests {
             let out = crate::series_s_output::Output { width: w, height: h, scale };
             let levers = Levers { series_s: Some(out), ..Default::default() };
             // SAFETY: a buffer of the image's size; only its bytes change.
-            let applied = unsafe { apply_levers(image.as_mut_ptr() as usize, &levers) };
+            let applied = unsafe { apply_levers(image.as_mut_ptr() as usize, &levers, false) };
             assert!(applied >= 3 + 2 * usize::from(budgets), "{h}: {applied}");
             let size = u64::from_le_bytes(image[SETTINGS_CAVE + 34..SETTINGS_CAVE + 42].try_into().unwrap());
             assert_eq!((size as u32, (size >> 32) as u32), (w, h));
@@ -1635,7 +1668,7 @@ mod tests {
             let stock = image.clone();
             let levers = Levers { aspect: Some(output), ..Default::default() };
             // SAFETY: a buffer of the image's size; only its bytes change.
-            let applied = unsafe { apply_levers(image.as_mut_ptr() as usize, &levers) };
+            let applied = unsafe { apply_levers(image.as_mut_ptr() as usize, &levers, false) };
             assert!(applied >= 5, "{value}: {applied}");
             let row = &image[OUTPUT_ROW..OUTPUT_ROW + 8];
             let listed = crate::output_aspect::display_mode(output).unwrap_or((3840, 2160));
@@ -1659,7 +1692,7 @@ mod tests {
         let mut image = mapped();
         let levers = Levers { aspect: Some((3440, 1440)), scale: Some("1".to_owned()), ..Default::default() };
         // SAFETY: as above.
-        unsafe { apply_levers(image.as_mut_ptr() as usize, &levers) };
+        unsafe { apply_levers(image.as_mut_ptr() as usize, &levers, false) };
         assert_eq!(read_f32(&image, TEMPORAL_SCALE), 1.0);
         for p in series_x_rt_heap_patches(3200) {
             assert_eq!(image[p.rva..p.rva + p.new.len()], p.new[..], "{}", p.what);
@@ -1780,7 +1813,7 @@ mod tests {
                 bytes[p.rva..p.rva + p.expect.len()].copy_from_slice(p.expect);
             }
             // SAFETY: the buffer holds every place the levers read or write; only its bytes change.
-            unsafe { apply_levers(bytes.as_mut_ptr() as usize, &levers) };
+            unsafe { apply_levers(bytes.as_mut_ptr() as usize, &levers, false) };
             SERIES_S_LARGER.iter().all(|p| bytes[p.rva..p.rva + p.new.len()] == *p.new)
         };
         let s = |v: &str| Some(v.to_owned());
@@ -1839,7 +1872,7 @@ mod tests {
                 bytes[p.rva..p.rva + p.expect.len()].copy_from_slice(p.expect);
             }
             // SAFETY: the buffer holds every place the levers read or write; only its bytes change.
-            unsafe { resolution_levers(bytes.as_mut_ptr() as usize, hash) };
+            unsafe { resolution_levers(bytes.as_mut_ptr() as usize, hash, false) };
             SERIES_S_LARGER.iter().all(|p| bytes[p.rva..p.rva + p.new.len()] == *p.new)
         };
         // -Resolution 1080 on Series S, as the launcher sets it.
@@ -2063,13 +2096,13 @@ mod tests {
         let mut bytes = image();
         let levers = Levers { output: output.clone(), ..Default::default() };
         // SAFETY: the buffer holds every place the levers read or write; only its bytes change.
-        assert_eq!(unsafe { apply_levers(bytes.as_mut_ptr() as usize, &levers) }, 3);
+        assert_eq!(unsafe { apply_levers(bytes.as_mut_ptr() as usize, &levers, false) }, 3);
         // With an aspect asked for: neither is written.
         let mut bytes = image();
         let stock = bytes.clone();
         let levers = Levers { output, aspect: Some((3440, 1440)), ..Default::default() };
         // SAFETY: as above.
-        assert_eq!(unsafe { apply_levers(bytes.as_mut_ptr() as usize, &levers) }, 0);
+        assert_eq!(unsafe { apply_levers(bytes.as_mut_ptr() as usize, &levers, false) }, 0);
         assert!(bytes == stock, "nothing written");
     }
 
@@ -2149,7 +2182,7 @@ mod tests {
         let out = crate::series_s_output::Output { width: 3840, height: 2160, scale: 1.0 / 3.0 };
         let levers = Levers { series_s: Some(out), ..Default::default() };
         // SAFETY: the buffer holds every place the levers read or write; only its bytes change.
-        assert_eq!(unsafe { apply_levers(bytes.as_mut_ptr() as usize, &levers) }, 0);
+        assert_eq!(unsafe { apply_levers(bytes.as_mut_ptr() as usize, &levers, false) }, 0);
         assert!(bytes == stock, "nothing written");
     }
 

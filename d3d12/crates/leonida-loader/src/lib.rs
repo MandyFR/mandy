@@ -174,8 +174,8 @@ pub use tls::{title_tls_block, title_tls_index};
 pub use slots::SlotError;
 #[cfg(windows)]
 pub use windows::{
-    BindReport, LoadedImage, MissingImport, WithTitleDlls, before_hooks, load, load_title_dll,
-    load_title_dlls,
+    BindReport, LoadedImage, MissingImport, WithTitleDlls, before_hooks, load, load_series_x,
+    load_title_dll, load_title_dlls,
 };
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.

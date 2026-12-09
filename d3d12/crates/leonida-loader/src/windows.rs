@@ -55,6 +55,15 @@ pub struct BindReport {
 ///
 /// `dir` receives derived game data, so it must be outside the repository.
 pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
+    map_image(prepared, dir, false)
+}
+
+/// Maps the Series X executable with its 1080p or 1440p UI profile when requested.
+pub fn load_series_x(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
+    map_image(prepared, dir, true)
+}
+
+fn map_image(prepared: &PreparedImage, dir: &Path, series_x: bool) -> Result<LoadedImage> {
     leonida_core::ensure_outside_repo(dir)?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join(prepared.file_name());
@@ -100,7 +109,7 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         tracing::info!(applied, "title watchdog hooks ({})", crate::hooks::NO_WATCHDOG_ENV);
     }
     // SAFETY: just mapped, and no title code has run.
-    let levers = unsafe { crate::hooks::resolution_levers(loaded.base(), &prepared.original_hash) };
+    let levers = unsafe { crate::hooks::resolution_levers(loaded.base(), &prepared.original_hash, series_x) };
     if levers > 0 {
         tracing::warn!(
             applied = levers,

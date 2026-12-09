@@ -235,7 +235,12 @@ pub fn run(
         place_pieces: |base| unsafe { crate::event_pieces::place(base) },
         place_mips: |base| unsafe { crate::event_mips::place(base) },
     });
-    let image = leonida_loader::load(&prepared, &images)?;
+    // Series X keeps its settings and a 4K interface canvas at 1080p and 1440p
+    // (`LEONIDA_OUTPUT`, after `native_sdr`); Series S loads as it did.
+    let image = match console {
+        Console::SeriesX => leonida_loader::load_series_x(&prepared, &images),
+        Console::SeriesS => leonida_loader::load(&prepared, &images),
+    }?;
     // `LEONIDA_EVENT_MEMORY`: the write-combined heap's allocator entries for the GPU layer's books of that heap, the
     // heap's size and the alias pool's size and page table, and (diagnostics builds) mip streaming's decisions for the
     // mip counts; the loader's detours of those entries and its enlarging of the pool are not placed under the switch.
