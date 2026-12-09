@@ -308,6 +308,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_DEPTH_TWINS` | see the code |  |  |  | `leonida-gpu/resource.rs` | `LEONIDA_DEPTH_TWINS=0` makes none (such views stay null), `LEONIDA_DEPTH_TWINS=stencil` only those of formats with a stencil plane, `LEONIDA_DEPTH_TWINS=nodepth` none for the depth planes of such formats. |
 | `LEONIDA_DESERIALIZED_PIPELINES` | see the code |  |  |  | `leonida-gpu/device.rs` +2 | `LEONIDA_DESERIALIZED_PIPELINES` (off by default; unset, `0` or anything else keeps both methods failing as before): `1` and `2` build the compute pipelines of 0x218 only; `3` builds both 0x218 and the graphics pipelines... |
 | `LEONIDA_DIRECT_WRITES` | see the code |  |  |  | `leonida-gpu/host.rs` | `LEONIDA_DIRECT_WRITES=0` writes as before. |
+| `LEONIDA_DISTANT_RT_SHADOWS` | see the code |  |  |  | `leonida-gpu/pipeline.rs` | `LEONIDA_DISTANT_RT_SHADOWS=0`: [`DISTANT_SHADOW_PASSES`] are left out, as `LEONIDA_SKIP_PIPELINES` would leave them (added to its set, whatever the launcher put there). |
 | `LEONIDA_DLSS_DEPTH_INVERTED` | see the code |  |  |  | `leonida-gpu/dlss.rs` | ...`, `LEONIDA_DLSS_HDR=0\|1` (default: by the colour format), `LEONIDA_DLSS_DEPTH_INVERTED=0\|1` (default: by near &gt; far), `LEONIDA_DLSS_SHARPNESS=&lt;0..1&gt;`.... |
 | `LEONIDA_DLSS_HDR` | see the code |  |  |  | `leonida-gpu/dlss.rs` | ...ion vectors the other way), `LEONIDA_DLSS_JITTER_SIGN=-1`, `LEONIDA_DLSS_HDR=0\|1` (default: by the colour format), `LEONIDA_DLSS_DEPTH_INVERTED=0\|1` (default: by near &gt; far), `LEONIDA_DLSS_SHARPNESS=&lt;0..1&gt;`.... |
 | `LEONIDA_DLSS_JITTER_SIGN` | see the code |  |  |  | `leonida-gpu/dlss.rs` | ... `LEONIDA_DLSS_MV_SIGN=-1` (motion vectors the other way), `LEONIDA_DLSS_JITTER_SIGN=-1`, `LEONIDA_DLSS_HDR=0\|1` (default: by the colour format), `LEONIDA_DLSS_DEPTH_INVERTED=0\|1` (default: by near &gt; far), `LEONIDA_DLSS_... |
@@ -436,8 +437,10 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_HWRT_FREED_GATHERED` | on, `0` turns it off | yes |  |  | `leonida-gpu/hwrt.rs` +2 | Whether a page-mapping copy's unmapped views leave the tables in one walk at the copy's end (`LEONIDA_HWRT_FREED_GATHERED`, on unless `0`; `=0`: a walk per view, as before). |
 | `LEONIDA_HWRT_FREED_GATHERED_SCATTER` | see the code |  |  |  | `leonida-gpu/watch.rs` +1 | ...walk at the end of the call rather than one walk per page (`LEONIDA_HWRT_FREED_GATHERED_SCATTER`, off unless set and not `0`; it also needs `LEONIDA_HWRT_FREED_GATHERED`, on unless `0`).... |
 | `LEONIDA_HWRT_READABLE_PROBE` | see the code |  |  |  | `leonida-gpu/hwrt.rs` | `LEONIDA_HWRT_READABLE_PROBE=1` (off by default; a trial): [`readable_len`] reads one byte of each 4 KiB page ([`readable_len_probed`]) instead of asking `VirtualQuery` ([`readable_len_queried`], unset or `0`, as before)... |
-| `LEONIDA_HW_RT` | see the code |  | yes |  | `leonida-gpu/descriptor/host.rs` +20 | Hardware ray-tracing support (DXR 1.1: native BLAS/TLAS builds via `ID3D12Device5` / `ID3D12GraphicsCommandList4` and SM 6.6 `RayQuery` execution on the host GPU's RT cores). Gated behind `LEONIDA_HW_RT=1`. |
+| `LEONIDA_HW_RT` | see the code |  | yes |  | `leonida-gpu/descriptor/host.rs` +21 | Hardware ray-tracing support (DXR 1.1: native BLAS/TLAS builds via `ID3D12Device5` / `ID3D12GraphicsCommandList4` and SM 6.6 `RayQuery` execution on the host GPU's RT cores). Gated behind `LEONIDA_HW_RT=1`. |
 | `LEONIDA_HW_RT_COPY_BACK` | see the code |  |  |  | `leonida-gpu/shadow.rs` | With hardware ray tracing and `LEONIDA_HW_RT_COPY_BACK=1`: off, every shader write is copied back (trustno1-coder/VIctory-NVIDIA 9a427c14 did so always: with writes left on the card its lighting swapped between two state... |
+| `LEONIDA_HW_RT_POSITIONS` | see the code |  |  |  | `leonida-gpu/draw.rs` +7 | `LEONIDA_HW_RT_POSITIONS=1` (off by default; any other value or unset: off): with [`hw_rt`], a lifted query whose program reads the hit triangle's vertices from the structure (to make its normal) reads them from the host... |
+| `LEONIDA_HW_RT_POSITIONS_MB` | see the code |  |  |  | `leonida-gpu/hwrt/positions.rs` | The pool is made only with the switch on and hardware ray tracing running (`super::manager`), at `LEONIDA_HW_RT_POSITIONS_MB` MiB (512 unset). |
 | `LEONIDA_HW_RT_REFIT` | see the code |  |  |  | `leonida-gpu/hwrt.rs` | Whether per-frame dynamic BLAS `PERFORM_UPDATE` refits are enabled (on by default when `LEONIDA_HW_RT=1`; set `LEONIDA_HW_RT_REFIT=0` to force full BLAS rebuilds). |
 | `LEONIDA_HW_RT_REFIT_BUILT` | see the code |  |  |  | `leonida-gpu/hwrt.rs` | `LEONIDA_HW_RT_REFIT_BUILT=1` (off by default; a trial): a refit reads only a source whose build has been submitted. |
 | `LEONIDA_INDEX_HEAP_SPANS` | off unless set and not `0` | yes | yes | yes | `leonida-gpu/draw.rs` +1 |  |
@@ -1070,6 +1073,7 @@ Read by test code alone, or made up by it, one per line:
 - `LEONIDA_PROBE_STREAMLINE`
 - `LEONIDA_REF_PS`
 - `LEONIDA_REF_VS`
+- `LEONIDA_RT_DXIL_HASHES`
 - `LEONIDA_SAVE_CHILD`
 - `LEONIDA_SAVE_OP`
 - `LEONIDA_SAVE_STOP`
