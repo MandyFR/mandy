@@ -167,7 +167,7 @@ pub fn position_row(dxil: &[u8]) -> Option<u32> {
 pub use mesh_vs::mesh_vs;
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MESH_PAYLOAD_BYTES, MeshOut, mesh_payload, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MESH_PAYLOAD_BYTES, MeshOut, mesh_payload, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_HIT_ARRAYS, SLOT_HIT_POOL, SLOT_MEMORY, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX, USER_HIT_POSITIONS,
     MESH_OUT_BYTES, MESH_OUT_HEADER, SLOT_MESH_IN, SLOT_MESH_OUT,
     SLOT_STRIDE_CONSTANT, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_BIAS_MASK, VIEW_BIAS_SHIFT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRUCTURE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_PACK_GROUPS, USER_PACK_X, USER_PACK_Y, PACK_FOLD, pack_grid, pack_group, USER_PIXEL_MASK, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constant_marks, quad_pixels, quad_place, constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
@@ -445,6 +445,42 @@ pub fn counted_loops() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LEONIDA_COUNTED_LOOPS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt_positions`], for its thread only.
+    pub(crate) static TEST_HW_RT_POSITIONS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LEONIDA_HW_RT_POSITIONS=1` (off by default; any other value or unset:
+/// off): with [`hw_rt`], a lifted query whose program reads the hit
+/// triangle's vertices from the structure (to make its normal) reads them
+/// from the host's pool of hit-triangle positions ([`SLOT_HIT_POOL`]), where
+/// the host has a copy of that triangle; elsewhere, and without the pool, it
+/// keeps the made-up triangle it got before (one facing the ray, which left
+/// characters' eyes white under ray tracing). Only for queries of a structure
+/// bound as a root view (`lower/rayquery.rs`, `pool_vertex`). The host makes
+/// the pool when it is on and hardware ray tracing runs (`leonida-gpu`'s
+/// `hwrt::positions`): the one place the switch is read for the translator
+/// and the host. Off, every program is translated as before. Part of the
+/// translation: the shader cache keys on it (every `LEONIDA_*` name the
+/// translator reads, [`translation_fingerprint`]). (Ported from
+/// TrustNo1/Darner 75577da4 `DARNER_HW_RT_POSITIONS`, GPL-3.0; off by
+/// default here, as Darner has it with its earlier host side.)
+pub fn hw_rt_positions() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT_POSITIONS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| positions_on(std::env::var_os("LEONIDA_HW_RT_POSITIONS").as_deref()))
+}
+
+/// [`hw_rt_positions`] of the switch's value (`None`: unset): `1` on, any
+/// other value and unset off. Pure, for testing.
+pub(crate) fn positions_on(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
 }
 
 /// What became of a compute program's ray queries with [`hw_rt`].

@@ -44,6 +44,8 @@ use windows::core::{Interface, s};
 use crate::host::{HostList, host, retire, retire_resource};
 use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 
+mod positions;
+
 /// `LEONIDA_HW_RT=1` (off by default; a trial): hardware ray tracing asked
 /// for. Whether it runs is [`active`]: only on a card with DXR 1.1; on any
 /// other the title keeps its own `XboxBvhBuilder.dll` and the translator its
@@ -1212,6 +1214,11 @@ struct BlasRefs {
     /// The console BLAS of each slot of the table (0: empty): what the
     /// card's marks of use ([`Feedback`]) name.
     slots: Vec<u64>,
+    /// Their copies of positions (`LEONIDA_HW_RT_POSITIONS=1`, [`positions`];
+    /// empty without): kept as the BLASes are, so an instance array a TLAS
+    /// was built with never names a range given to another copy.
+    #[allow(dead_code)]
+    copies: Vec<Arc<positions::Range>>,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -1852,8 +1859,20 @@ fn remap_lookup(entries: &[[u64; 2]], key: u64) -> Remap {
 /// from console BLAS GPU VA to host DXR BLAS GPU VA via a power-of-2 linear
 /// probing hash table. Missing/zero BLASes get `InstanceMask = 0` and VA = 0
 /// so hardware traversal cleanly skips them without page faulting.
+///
+/// With `HIT_POSITIONS` defined (`LEONIDA_HW_RT_POSITIONS=1`, [`positions`]):
+/// beside the table a dword a slot (t2), the pool offset of its BLAS's copy
+/// of positions, and instance i's goes to dword i of the TLAS's instance
+/// array (u3), [`positions::NONE`] where the instance is masked. Without the
+/// define the shader is the one it was.
 const REMAP_HLSL: &str = r#"
+#ifdef HIT_POSITIONS
+#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2), SRV(t2), UAV(u3)"
+ByteAddressBuffer g_copies : register(t2);
+RWByteAddressBuffer g_array : register(u3);
+#else
 #define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)"
+#endif
 
 cbuffer Params : register(b0) {
     uint num_instances;
@@ -1904,6 +1923,9 @@ void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
         uint h_hi = 0;
         bool found = false;
         bool not_ready = false;
+#ifdef HIT_POSITIONS
+        uint hit_at = 0;
+#endif
 
         if ((c_lo | c_hi) != 0) {
             uint slot = hash_u64(c_lo, c_hi) & table_mask;
@@ -1919,6 +1941,9 @@ void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
                     // Named by an instance (built, waiting or evicted): the
                     // LRU's mark, read back once the list has run.
                     g_used.Store(at * 4, stamp);
+#ifdef HIT_POSITIONS
+                    hit_at = at;
+#endif
                     h_lo = entry.z;
                     h_hi = entry.w;
                     // Host address 0: its build waits for a later frame
@@ -1956,6 +1981,9 @@ void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
         g_dst.Store4(dst_off + 16, d1);
         g_dst.Store4(dst_off + 32, d2);
         g_dst.Store4(dst_off + 48, d3);
+#ifdef HIT_POSITIONS
+        g_array.Store(idx * 4, found ? g_copies.Load(hit_at * 4) : 0xFFFFFFFFu);
+#endif
     }
 
     GroupMemoryBarrierWithGroupSync();
@@ -2083,6 +2111,9 @@ struct HostAs {
     /// source. An `Arc` of its own, so that the submission step does not
     /// count as a holder of the entry (`Arc::strong_count` decides reuse).
     built: Arc<std::sync::atomic::AtomicBool>,
+    /// A BLAS: its copy of positions (`LEONIDA_HW_RT_POSITIONS=1`,
+    /// [`positions`]), written after each build and refit; `None` without.
+    copy: Mutex<Option<Arc<positions::Range>>>,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -2101,6 +2132,10 @@ impl Drop for HostAs {
         }
         if let Some(refs) = self.refs.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
             retire(refs);
+        }
+        // Its copy of positions goes back to the pool past them too.
+        if let Some(copy) = self.copy.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            retire(copy);
         }
     }
 }
@@ -2175,6 +2210,9 @@ struct CachedBlasTable {
     version: u64,
     cap: u32,
     entries: Vec<[u64; 2]>,
+    /// The pool offset of each slot's copy of positions
+    /// (`LEONIDA_HW_RT_POSITIONS=1`; empty without).
+    copies: Vec<u32>,
     /// The buffers of the BLASes in `entries`.
     refs: Option<Arc<BlasRefs>>,
 }
@@ -2234,6 +2272,10 @@ struct HwRtManager {
     readbacks: Mutex<LeasePool<ID3D12Resource>>,
     /// The BLAS budget in bytes and the frame it was looked at.
     blas_budget: Mutex<(u64, u64)>,
+    /// `LEONIDA_HW_RT_POSITIONS=1`: the pool of hit-triangle positions and
+    /// its pass ([`positions`]), and `REMAP_HLSL` with `HIT_POSITIONS`; `None`
+    /// without (the switch off, or the pool not made).
+    positions: Option<(positions::Positions, ID3D12RootSignature, ID3D12PipelineState)>,
 }
 
 // SAFETY: D3D12 devices, roots, PSOs and synchronized maps are free-threaded.
@@ -2312,6 +2354,9 @@ pub(crate) fn report_line(frames: f64) {
         tracing::info!("hardware RT: no DXR 1.1 manager (the card lacks tier 1.1, or it failed to start)");
         return;
     };
+    if let Some(line) = positions::report() {
+        tracing::info!("hardware RT: {line}");
+    }
     let (blas, tlas) = {
         let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
         map.values().fold((0u32, 0u32), |(b, t), e| if e.kind == AsKind::Blas { (b + 1, t) } else { (b, t + 1) })
@@ -2644,7 +2689,37 @@ impl HwRtManager {
             lru: Mutex::new(BlasLru::new(BLAS_KEEP_FRAMES)),
             readbacks: Mutex::new(LeasePool::new()),
             blas_budget: Mutex::new((BLAS_BUDGET_LEAST, u64::MAX)),
+            positions: Self::make_positions(device),
         })
+    }
+
+    /// The pool of hit-triangle positions and the remap that writes the
+    /// instance arrays, with `LEONIDA_HW_RT_POSITIONS=1` alone (the one switch
+    /// the translator reads too): `None` without, or where they cannot be
+    /// made (said).
+    #[allow(clippy::type_complexity)]
+    fn make_positions(device: &ID3D12Device) -> Option<(positions::Positions, ID3D12RootSignature, ID3D12PipelineState)> {
+        if !leonida_shader::emit::hw_rt_positions() {
+            return None;
+        }
+        let source = format!("#define HIT_POSITIONS\n{REMAP_HLSL}");
+        let remap = (|| -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
+            let code = crate::host::compile(&source, s!("remap"), s!("cs_5_1"))?;
+            // SAFETY: the compiled shader carries its own root signature.
+            unsafe {
+                let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
+                let pso: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                })?;
+                Ok((root, pso))
+            }
+        })();
+        let (root, pso) = remap
+            .inspect_err(|e| tracing::warn!(error = %e, "hardware ray tracing: the remap with positions could not be made; hit triangles stay made up"))
+            .ok()?;
+        Some((positions::Positions::new(device)?, root, pso))
     }
 
     fn build_empty_tlas(
@@ -2718,6 +2793,7 @@ impl HwRtManager {
             geom_keys: Vec::new(),
             num_descs: 0,
             refs: Mutex::new(None),
+            copy: Mutex::new(None),
             memory: None,
             // Built above, and waited for.
             built: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -2995,6 +3071,7 @@ impl HwRtManager {
             geom_keys,
             num_descs,
             refs: Mutex::new(None),
+            copy: Mutex::new(None),
             memory: (kind == AsKind::Blas).then(|| Arc::new(BlasMemory::new(alloc_size, &LEDGER))),
             built: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
@@ -3042,27 +3119,45 @@ impl HwRtManager {
             let (entries, named) = table_entries(cap, &live, &waiting);
             let mut held = Vec::with_capacity(named.len());
             let mut memory = Vec::with_capacity(named.len());
+            // (`LEONIDA_HW_RT_POSITIONS=1`: the copies of the BLASes named)
+            let mut copies = Vec::new();
+            let mut copy_at = HashMap::new();
             for i in named {
                 held.push(entries_of[i].buffer.clone());
                 if let Some(m) = &entries_of[i].memory {
                     memory.push(m.clone());
                 }
+                if self.positions.is_some()
+                    && let Some(r) = entries_of[i].copy.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                {
+                    copy_at.insert(live[i].0, r.at as u32);
+                    copies.push(r);
+                }
             }
             drop(entries_of);
             drop(map);
             let slots = entries.iter().map(|e| e[0]).collect();
+            cached.copies =
+                if self.positions.is_some() { positions::slot_copies(&entries, &copy_at) } else { Vec::new() };
             cached.entries = entries;
             cached.version = ver;
             cached.cap = cap;
             // The snapshot it replaces may still be held by TLASes: retired
             // with them.
-            if let Some(old) = cached.refs.replace(Arc::new(BlasRefs { held, memory, slots })) {
+            if let Some(old) = cached.refs.replace(Arc::new(BlasRefs { held, memory, slots, copies })) {
                 retire(old);
             }
         }
         // SAFETY: `dst_ptr` points to `cap` writable `[u64; 2]` slots from `plane_upload`.
         unsafe {
             std::ptr::copy_nonoverlapping(cached.entries.as_ptr(), dst_ptr, cap as usize);
+        }
+        // SAFETY: with positions the plane has `cap` dwords more after the
+        // slots (`execute_build`), and `copies` is `cap` long.
+        if self.positions.is_some() && cached.copies.len() == cap as usize {
+            unsafe {
+                std::ptr::copy_nonoverlapping(cached.copies.as_ptr(), dst_ptr.add(cap as usize).cast::<u32>(), cap as usize);
+            }
         }
         cached.refs.clone().unwrap_or_default()
     }
@@ -3136,10 +3231,46 @@ impl HwRtManager {
         Some(ret)
     }
 
+    /// `LEONIDA_HW_RT_POSITIONS=1`: the copies of positions of the BLASes
+    /// `wave` just built or refitted, from the inputs their builds read (still
+    /// readable here), into their ranges of the pool ([`positions`]). A BLAS
+    /// keeps its range while its geometries need the same bytes; a new range
+    /// makes the remap tables new (`as_map_version`), so a TLAS built after
+    /// names it. One the pool has no room for gets no copy (its instances read
+    /// [`positions::NONE`]: the made-up triangle).
+    fn write_copies(&self, list: &HostList, list4: &ID3D12GraphicsCommandList4, bound: &mut bool, wave: &[ReadyBlas<'_>]) {
+        let Some((p, _, _)) = &self.positions else { return };
+        let mut writes = Vec::with_capacity(wave.len());
+        let mut moved = false;
+        for r in wave {
+            let mut copy = r.dest_as.copy.lock().unwrap_or_else(|e| e.into_inner());
+            let made = positions::copy_for(copy.as_ref(), &r.geoms);
+            let same = matches!((&*copy, &made), (Some(a), Some(b)) if Arc::ptr_eq(a, b));
+            if !same {
+                moved = true;
+                // (the old range goes back past the lists that may read it)
+                if let Some(old) = std::mem::replace(&mut *copy, made.clone()) {
+                    retire(old);
+                }
+            }
+            if let Some(range) = made {
+                writes.push((r.geoms.as_slice(), range));
+            }
+        }
+        if moved {
+            self.as_map_version.fetch_add(1, Ordering::Release);
+        }
+        if !writes.is_empty() {
+            p.write_copies(list, list4, &writes);
+            *bound = true;
+        }
+    }
+
     fn emit_blas_wave(
         &self,
         list: &HostList,
         list4: &ID3D12GraphicsCommandList4,
+        bound: &mut bool,
         wave: &mut Vec<ReadyBlas<'_>>,
         wave_scratch: u64,
     ) {
@@ -3199,6 +3330,7 @@ impl HwRtManager {
                 }
             });
         }
+        self.write_copies(list, list4, bound, wave);
 
         let mut builds = 0u64;
         let mut refits = 0u64;
@@ -3230,6 +3362,7 @@ impl HwRtManager {
         &self,
         list: &HostList,
         list4: &ID3D12GraphicsCommandList4,
+        bound: &mut bool,
         stage: &mut Vec<u8>,
         prepared: &mut Vec<PreparedBlas<'_>>,
         work: &mut Work,
@@ -3256,7 +3389,7 @@ impl HwRtManager {
             // SAFETY: open list, pieces the list holds.
             unsafe { list4.ResourceBarrier(&to_read) };
         }
-        self.flush_blas_waves(list, list4, stage, prepared);
+        self.flush_blas_waves(list, list4, bound, stage, prepared);
         let to_uav: Vec<D3D12_RESOURCE_BARRIER> = touched
             .iter()
             .map(|b| {
@@ -3277,6 +3410,7 @@ impl HwRtManager {
         &self,
         list: &HostList,
         list4: &ID3D12GraphicsCommandList4,
+        bound: &mut bool,
         stage: &mut Vec<u8>,
         prepared: &mut Vec<PreparedBlas<'_>>,
     ) {
@@ -3482,7 +3616,7 @@ impl HwRtManager {
                     || (w.source_gpu_va != 0 && w.source_gpu_va == dest_gpu)
             });
             if !wave.is_empty() && (hazard || wave_scratch + need_aligned > MAX_WAVE_SCRATCH) {
-                self.emit_blas_wave(list, list4, &mut wave, wave_scratch);
+                self.emit_blas_wave(list, list4, bound, &mut wave, wave_scratch);
                 wave_scratch = 0;
             }
             let scratch_off = wave_scratch;
@@ -3499,7 +3633,7 @@ impl HwRtManager {
                 postbuild: pb.postbuild,
             });
         }
-        self.emit_blas_wave(list, list4, &mut wave, wave_scratch);
+        self.emit_blas_wave(list, list4, bound, &mut wave, wave_scratch);
     }
 
     /// What a BLAS request costs ([`Budget`]): a refit only when its source
@@ -3750,11 +3884,11 @@ impl HwRtManager {
                 // Cap per-chunk staging buffer at 16 MiB so large initial rehydrate
                 // batches stay friendly to upload-chunk pooling.
                 if stage.len() >= (16 << 20) {
-                    self.flush_blas_batch(list, &list4, &mut stage, &mut prepared, &mut work);
+                    self.flush_blas_batch(list, &list4, bound, &mut stage, &mut prepared, &mut work);
                 }
             }
         }
-        self.flush_blas_batch(list, &list4, &mut stage, &mut prepared, &mut work);
+        self.flush_blas_batch(list, &list4, bound, &mut stage, &mut prepared, &mut work);
         STATS[12].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
@@ -4159,7 +4293,14 @@ impl HwRtManager {
                     + self.lru.lock().unwrap_or_else(|e| e.into_inner()).evicted.len()
                     + self.as_map.read().unwrap_or_else(|e| e.into_inner()).len();
                 let cap = ((approx_blas + 1024) * 2).next_power_of_two().max(4096) as u32;
-                let table_bytes = u64::from(cap) * 16;
+                // `LEONIDA_HW_RT_POSITIONS=1`: a dword a slot after the table,
+                // the pool offset of its BLAS's copy, and this TLAS's instance
+                // array (none where the pool has no room: no array written).
+                let hit = self
+                    .positions
+                    .as_ref()
+                    .and_then(|p| positions::instance_array(b.dest_va, n).map(|a| (p, a)));
+                let table_bytes = u64::from(cap) * if hit.is_some() { 20 } else { 16 };
                 let tlas_va = b.dest_va;
                 // The marks of the BLASes its instances name (#3706): a
                 // word per slot, copied back, read when the list is reset.
@@ -4225,14 +4366,30 @@ impl HwRtManager {
                 // SAFETY: open list, live buffers kept on list, the title's binding is set again after it (`bound`).
                 unsafe {
                     list4.ResourceBarrier(std::slice::from_ref(&uav_barrier));
-                    list4.SetComputeRootSignature(&self.remap_root);
-                    list4.SetPipelineState(&self.remap_pso);
+                    match &hit {
+                        Some(((_, root, pso), _)) => {
+                            list4.SetComputeRootSignature(root);
+                            list4.SetPipelineState(pso);
+                        }
+                        None => {
+                            list4.SetComputeRootSignature(&self.remap_root);
+                            list4.SetPipelineState(&self.remap_pso);
+                        }
+                    }
                     list4.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
                     list4.SetComputeRootShaderResourceView(1, src_aligned);
                     list4.SetComputeRootShaderResourceView(2, table_buf.GetGPUVirtualAddress());
                     list4.SetComputeRootUnorderedAccessView(3, dst_inst_buf.GetGPUVirtualAddress());
                     list4.SetComputeRootUnorderedAccessView(4, stats_buf.GetGPUVirtualAddress());
                     list4.SetComputeRootUnorderedAccessView(5, used_va);
+                    if let Some(((p, _, _), array)) = &hit {
+                        // The slots' copies after the table; the array in the
+                        // pool (in unordered access for good), held by the
+                        // list while it runs.
+                        list4.SetComputeRootShaderResourceView(6, table_buf.GetGPUVirtualAddress() + u64::from(cap) * 16);
+                        list4.SetComputeRootUnorderedAccessView(7, p.gpu() + array.at);
+                        list.hold(Box::new(array.clone()));
+                    }
                     list4.Dispatch(n.div_ceil(64), 1, 1);
                     list4.ResourceBarrier(&[
                         inst_to_read,
@@ -5013,6 +5170,27 @@ pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Re
     Some((mgr.empty_tlas.gpu_va, mgr.empty_tlas.buffer.clone()))
 }
 
+/// The card address of the instance array of the top level at
+/// `console_tlas_va` in the pool of hit-triangle positions, for a program
+/// that reads them (`LEONIDA_HW_RT_POSITIONS=1`,
+/// `leonida_shader::emit::SLOT_HIT_ARRAYS`), held on `list`: `None` without
+/// the pool ([`positions::array`]).
+pub(crate) fn hit_positions_array(list: &HostList, console_tlas_va: u64) -> Option<u64> {
+    positions::array(list, console_tlas_va)
+}
+
+/// The bytes of the pool of hit-triangle positions
+/// (`leonida_shader::emit::USER_HIT_POSITIONS`), 0 without it.
+pub(crate) fn hit_positions_bytes() -> u32 {
+    positions::pool_size()
+}
+
+/// The pool of hit-triangle positions' card address
+/// (`leonida_shader::emit::SLOT_HIT_POOL`), `None` without it.
+pub(crate) fn hit_positions_pool() -> Option<u64> {
+    positions::pool()
+}
+
 /// Evicts any host acceleration structures keyed inside `[at, at + len)` when
 /// the title frees or unmaps that memory.
 pub(crate) fn title_memory_freed(at: usize, len: usize) {
@@ -5090,6 +5268,8 @@ pub(crate) fn title_memory_freed_many(ranges: &[(u64, u64)], by: FreedBy) {
     if spans.is_empty() {
         return;
     }
+    // (the instance arrays of top levels there, `LEONIDA_HW_RT_POSITIONS=1`)
+    positions::arrays_end(at as u64, len as u64);
     let Some(mgr) = manager() else { return };
     let gone = |va: u64| in_spans(&spans, va);
     let mut map = mgr.as_map.write().unwrap_or_else(|e| e.into_inner());

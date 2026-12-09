@@ -772,6 +772,11 @@ commits taken from elsewhere name the commit and its author.
 - **[D3D12 Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator)** by AMD (MIT, v3.3.0 as
   released): vendored unchanged in `crates/leonida-gpu/d3d12ma/` with its `LICENSE.txt` and `NOTICES.txt`, for the
   placement of textures in heaps (`texheap`, with the layer's C functions over it in `shim.cpp`).
+- **TrustNo1/Darner** (GPL-3.0-or-later): the hit triangles' real positions under hardware ray tracing
+  (`LEONIDA_HW_RT_POSITIONS`, off): the translator's read of a hit vertex from a pool of positions and the pool,
+  its ranges and the pass that writes the copies (Darner 75577da4), adapted to this tree's host side.
+- **recklessfish/CNF-Larp** (GPL-3.0-or-later): the layout of that pool of positions, its instance arrays and the
+  pass that writes the copies, which Darner took from it.
 - This fork's changes were made with [Claude Code](https://claude.com/claude-code).
 
 ## License
