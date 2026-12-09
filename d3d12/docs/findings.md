@@ -319,22 +319,29 @@ packed, an address past the group's memory reaches the next slot's instead of th
 
 `packing_times` (an ignored test) times one translated program with `k` console groups to a host group:
 200 dispatches a run, the least of three, between GPU timestamps, every store checked against the
-console's. On an RTX 4070 Ti SUPER (driver 621.01), console groups `[32,1,1]` and `[8,4,1]`:
+console's. On an RTX 4070 Ti SUPER (driver 621.01), console groups `[32,1,1]` and `[8,4,1]`, five runs
+back to back after the clocks settled (the spread was under 1 %):
 
 | groups | shape | k=0 | k=2 | k=4 | k=8 |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 8,192 | 32x1 | 5.1 µs | 3.7 (1.36x) | 3.7 (1.35x) | 5.2 (0.97x) |
-| 57,600 | 32x1 | 37.2 | 29.9 (1.24x) | 30.3 (1.23x) | 46.2 (0.80x) |
-| 8,192 | 8x4 | 5.1 | 3.8 (1.34x) | 3.8 (1.33x) | 4.1 (1.23x) |
-| 57,600 | 8x4 | 38.4 | 28.2 (1.36x) | 23.2 (1.66x) | 24.7 (1.56x) |
+| 8,192 | 32x1 | 5.1 µs | 3.7 (1.36x) | 3.7 (1.36x) | 5.2 (0.97x) |
+| 57,600 | 32x1 | 29.6 | 21.7 (1.36x) | 21.6 (1.37x) | 32.3 (0.92x) |
+| 8,192 | 8x4 | 5.1 | 3.8 (1.35x) | 3.8 (1.33x) | 4.1 (1.23x) |
+| 57,600 | 8x4 | 29.6 | 21.7 (1.36x) | 21.7 (1.36x) | 23.0 (1.29x) |
 
-The 1,024-group runs are 1.4 to 1.5 µs whatever the packing, within the timer. At the title's order of
-groups (57,600) **k=2 and k=4 pay, 1.23 to 1.66 times**, for a program with no arithmetic or memory - so
-what they take away is launch and scheduling, which the title's short groups pay too (its heavy programs
-measure 0.08 ms of arithmetic against 2.9 ms). **k=8 loses on the 32x1 shape** (0.80x at 57,600) and is
-below k=4 on both, so a run should ask for **k=2 or k=4, not 8**. A program whose registers cap the warps
-gains less than this one; only the title can show how much of the 31 ms of indirect and 12.9 ms of
-dispatch time it keeps.
+The 1,024-group runs are 1.4 to 1.5 µs whatever the packing, within the timer. A first run on cold clocks
+read 37 and 38 µs at k=0 and 30 at k=4; let the card settle before trusting a single run. At the title's
+order of groups (57,600) **k=2 and k=4 are 1.36 times faster** on both shapes, and **k=8 is not**: 0.92x
+on 32x1, below k=4 on both. So the run to ask for is **k=2 or k=4, not 8**. What the k=4 host group takes
+away is launch and scheduling, which a program of no arithmetic or memory pays in full.
+
+**How much of it memory-heavy programs keep (a scratch build, not kept).** A 1,843,200-thread kernel
+(chasing 80 dependent scattered loads over 128 MiB, with 4, 16 or 40 live accumulators) timed at blocks of
+32, 64, 128 and 256 threads: at 4 and 16 accumulators larger blocks are 0.97 to 1.00x, and at 40 they are
+**0.78 to 0.83x** (32 is best). So the 1.36 is a ceiling for launch-bound programs; a register-heavy one
+can lose. Which of the title's 1,396 packed programs are which, and how much of the 31 ms of indirect and
+12.9 ms of dispatch time survives, only a run of the title can say. That makes `k=4` the one to run and
+`k=8` not worth one.
 
 ## Three picture faults looked into without the game (2026-11-27)
 
