@@ -1997,17 +1997,19 @@ fn copy_texture_region_inner(
             // GPU wrote there.
             let (buffer, offset) = match owned_source(data as u64, bytes, || crate::shadow::find(data as u64, bytes)) {
                 OwnedSource::Refused => {
-                    crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
+                    crate::regions::refused(crate::regions::Refused::Source, data as usize, bytes as usize);
                     return;
                 }
                 OwnedSource::From(copy, at, through) => {
+                    use crate::host::card_constants::{SOURCE_IN_PLACE, SOURCE_THROUGH, count};
                     let Some(placed) = list.owned_source(&copy, data as usize, bytes as usize, at, through) else {
-                        crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
+                        crate::regions::refused(crate::regions::Refused::Source, data as usize, bytes as usize);
                         return;
                     };
                     if !through {
                         owned_in_place = Some(placed.0.clone());
                     }
+                    count(if through { SOURCE_THROUGH } else { SOURCE_IN_PLACE });
                     placed
                 }
                 OwnedSource::Not => match list.place_source(data as usize, bytes as usize) {
@@ -2328,7 +2330,11 @@ fn read_back(
             let made = list.copy_into_owned(&copy.buffer, |l| unsafe {
                 l.CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
             });
-            return if made { Ok(()) } else { Err("no host") };
+            if !made {
+                return Err("no host");
+            }
+            crate::host::card_constants::count(crate::host::card_constants::READ_BACK_INTO);
+            return Ok(());
         }
     }
     let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
@@ -2415,7 +2421,7 @@ enum OwnedSource {
     /// From this copy on the card at this byte: in place if `through` is false (the byte suits a placed footprint),
     /// else through a buffer of the list's own (`HostList::owned_source`).
     From(std::sync::Arc<crate::shadow::Shadow>, u64, bool),
-    /// Memory the GPU owns that no copy holds: not made, counted (`crate::regions::Refused::Copy`).
+    /// Memory the GPU owns that no copy holds: not made, counted (`crate::regions::Refused::Source`).
     Refused,
 }
 

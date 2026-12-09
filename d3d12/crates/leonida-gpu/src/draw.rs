@@ -7524,13 +7524,15 @@ impl State {
                                 }
                                 OwnedConstants::Card(shadow, why) => {
                                     shadow.refresh(list, address, len, ask);
-                                    match why {
-                                        CardWhy::Off256 => card_constants::count(card_constants::TABLE_OFF_256),
-                                        CardWhy::Room => card_constants::count(card_constants::TABLE_ROOM),
-                                        CardWhy::OffOwn => {}
-                                    }
                                     named_copy(&shadow, address, size, why);
                                     if let Some((buffer, at)) = list.card_constants_at(&shadow, address, len) {
+                                        // Counted once the copy is recorded: one the list has no room for is
+                                        // counted as refused alone.
+                                        match why {
+                                            CardWhy::Off256 => card_constants::count(card_constants::TABLE_OFF_256),
+                                            CardWhy::Room => card_constants::count(card_constants::TABLE_ROOM),
+                                            CardWhy::OffOwn => {}
+                                        }
                                         // SAFETY: a live buffer.
                                         let gpu = unsafe { buffer.GetGPUVirtualAddress() } + at;
                                         host.constant_at(index, &buffer, gpu, size);

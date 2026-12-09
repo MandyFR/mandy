@@ -417,9 +417,15 @@ title memory keeps what the CPU last wrote. Our readers read title memory there,
   copied on the card (`HostList::card_constants`), else filled from title memory and counted. The model asks
   `Shadow::owned()` alone; ours asks `regions::owned` and event memory too (`draw::gpus_own`), because our buffers of
   pieces are `owned` as well and their root views must stay as they are without `LEONIDA_WC_HEAP_SEEN`. The length is
-  ours (`rootsize::refresh_len` with the engine's size), as for the views read in place.
-- `HostList::card_constants_at` (`host/card_constants.rs`; the model's `host.rs`): one buffer of 1 MiB a list, made the
-  first time, used again from its start at the list's reset; `None` when full. Imposed by our runtime: the copy waits
+  the model's: the bytes to the copy's end, at most 64 KiB (`State::bind_all` gives a root constant view no engine size,
+  so `rootsize::refresh_len` does not cut it). Each such copy can take 64 KiB of the list's 1 MiB: 16 of them fill it, and
+  the views after that are filled from title memory and counted (as in the model).
+- `HostList::card_constants_at` (`host/card_constants.rs`; the model's `host.rs`): one buffer a list, made the first
+  time, used again from its start at the list's reset; copies take its first 1 MiB, `None` when that is full. Ours
+  makes the buffer 64 KiB longer than the bytes copies take (`card_constants::TAIL`): a root view has no size, and one
+  of the last copy reads up to 64 KiB from its start, which then lies inside the buffer (the model's buffer is 1 MiB,
+  and such a read runs past its end). Each list that copies once keeps its buffer for its life, as the model's does: up
+  to some 1.06 MiB of the card's memory per host list (the pool held about 630 in one run). Imposed by our runtime: the copy waits
   for everything recorded before it (`place::wait_for_all`, as `HostList::copy_on_card`) where the model records an
   unordered-access barrier (our layer orders its own copies on the card that way, and a copy on the card into the
   owned copy ends with that wait too); the owned copy is put back in the common state after the copy (as
@@ -439,17 +445,29 @@ title memory keeps what the CPU last wrote. Our readers read title memory there,
 - A copy into a texture from memory the GPU owns (`list::owned_source`, `HostList::owned_source`; the model's
   `owned_footprint_source`): from its copy on the card, in place where the offset suits a placed footprint, else
   through a buffer of the list's own (`HostList::between`, on 64 KiB, where the model makes one of the bytes' size); no
-  copy holding it: not made, counted (`Refused::Copy`, as the model). Imposed as above: the wait before is
+  copy holding it: not made, counted (`Refused::Source`; the model counts it with `Refused::Copy`, the title's buffer
+  copies with no host copy, and ours keeps the two apart for the frame line). Imposed as above: the wait before is
   `wait_for_all`; the copy's buffer is put back in the common state after it is read (after the texture copy, in
   place; after the copy into the buffer between, through it).
+- The owned copy's state: each of these copies takes it as in the common state, and puts it back there with a
+  transition from the copy's state, as `copy_on_card` did before. Where the list had promoted it to another read state
+  first (a view of it bound in place), the transition's state before is not the whole of its state: the debug layer
+  would say so; the global wait in front orders the work all the same. Not measured under the debug layer yet.
+- A constant view copied on the card holds the bytes of the moment its table was made (or its root view bound): a
+  table the list already made, or a root view it keeps (`fast_bind`), is used again by later draws of the list without
+  a new copy, so a GPU copy into the taken buffer between two passes of one list is not seen by the second pass through
+  a copied view (views bound in place read the bytes as they are). The model keeps a constant view's place for the
+  whole list too. Not counted yet.
 - With `LEONIDA_EVENT_MEMORY` off nothing is taken and these readers return before any of this
   (`owned_table_constants`, `owned_read_back` and `owned_source` ask the switch first; `gpus_own` asks
   `regions::owned`, one relaxed load while nothing is taken, the same without `LEONIDA_WC_HEAP_SEEN`, whose heap labels
   are what makes a take possible). Unit tests: `draw::owned_reader_tests` and two in `list::tests` (decisions, with
   copies of no host buffer) and `host::card_constants::tests` (the copies, on the software adapter).
-- Frame line (`wcheap::line`): the views bound where they are and copied on the card per frame, the model's
-  `CARD_CONSTANTS` 3 to 6 (its line is at debug level and holds the flights' and pieces' counts as well), and the
-  views filled from title memory and the read backs not made since the start.
+- Frame line (`wcheap::line`), per frame: the views bound where they are and copied on the card, the model's
+  `CARD_CONSTANTS` 3 to 6 (its line is at debug level and holds the flights' and pieces' counts as well), each counted
+  once its copy is recorded; and ours, the read backs made into a copy on the card and the copies into textures that
+  read one in place or through a buffer of the list's. Since the start: the views filled from title memory, the read
+  backs not made and the copies into textures not made.
 - Not ported (ours still reads title memory there, uncounted): rectangle lists whose vertices lie in a taken buffer
   (the model refuses them, `Refused::Rects`), and the model's count of every layer read of title memory inside a
   taken buffer (`regions::stale_read`).

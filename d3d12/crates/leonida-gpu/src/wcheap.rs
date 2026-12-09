@@ -272,7 +272,7 @@ pub(crate) fn line(frames: f64) {
          {} readback, {} overlap), {:.2} given back for a failed creation; {alive} alive, {:.1} MB; {} uploads ({:.1} MB, {} \
          without upload memory), {} stale entries, {} stale takes, {} read locks; title copies over memory the GPU owns: \
          {} not done (no host copy), {} partly over a taken buffer (in title memory); {}, {} filled from title memory; \
-         {} read backs into it not made",
+         {} read backs into it not made, {} copies from it into textures not made",
         now[TAKEN..TAKEN + 4].iter().sum::<u64>() as f64 / frames,
         now[TAKEN_RING] as f64 / frames,
         now[TAKEN_BYTES..TAKEN_BYTES + 4].iter().sum::<u64>() as f64 / frames / 1e3,
@@ -293,6 +293,7 @@ pub(crate) fn line(frames: f64) {
         crate::host::card_constants::owned_words(frames),
         crate::regions::refused_count(crate::regions::Refused::Constants),
         crate::regions::refused_count(crate::regions::Refused::ReadBack),
+        crate::regions::refused_count(crate::regions::Refused::Source),
     );
 }
 

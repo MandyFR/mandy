@@ -11,21 +11,29 @@
 //! Where ours differs (`docs/event-memory-gaps.md`): the copy waits for everything recorded before it
 //! ([`super::place::wait_for_all`], as `HostList::copy_on_card` does) where the reference waits for unordered access;
 //! the copy's buffer is put back in the common state after it, so that a later use in the list may promote it again,
-//! as our copies on the card do; and no list of what the copies read is kept for an order between host queues (the
-//! reference's `card_reads`): this host has one host queue.
+//! as our copies on the card do; no list of what the copies read is kept for an order between host queues (the
+//! reference's `card_reads`): this host has one host queue; and the buffer has [`TAIL`] bytes past what copies take,
+//! so that a root view of the last copy reads inside it.
 
 use std::sync::atomic::AtomicU64;
 
 use super::*;
 use crate::shadow::Shadow;
 
-/// The bytes of a list's buffer of constants on the card.
+/// The bytes of a list's buffer of constants on the card that copies take.
 pub(crate) const SIZE: u64 = 1 << 20;
 
-/// Since the last frame line: constant views of memory the GPU owns (`crate::draw`), by what became of them
-/// ([`TABLE_AT`], [`TABLE_OFF_256`], [`TABLE_ROOM`], [`ROOT_CARD`]). The reference port's `CARD_CONSTANTS` 3 to 6 (its
-/// others count readers of flights' bytes and pieces, not ported).
-static OWNED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Bytes the buffer has past [`SIZE`], which no copy takes: a root constant view has no size, and one of the last
+/// copy reads up to 64 KiB from its start (the host's largest constant buffer), which then lies inside the buffer.
+/// (Ours; the reference makes the buffer of [`SIZE`] bytes.)
+pub(crate) const TAIL: u64 = 1 << 16;
+
+/// Since the last frame line: what was read from memory the GPU owns on the card (`crate::draw`, `crate::list`), by
+/// kind ([`TABLE_AT`] to [`SOURCE_THROUGH`]), each counted once it is recorded. The first four are the reference port's
+/// `CARD_CONSTANTS` 3 to 6 (its others count readers of flights' bytes and pieces, not ported); the last three are
+/// ours.
+static OWNED: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+const KINDS: usize = 7;
 /// A table's constant view bound where it is, on 256 bytes of its copy's buffer with the view's room.
 pub(crate) const TABLE_AT: usize = 0;
 /// A table's constant view copied on the card for not lying on 256 bytes of its copy's buffer.
@@ -34,24 +42,30 @@ pub(crate) const TABLE_OFF_256: usize = 1;
 pub(crate) const TABLE_ROOM: usize = 2;
 /// A root constant view not on 256 bytes of its copy's buffer, copied on the card.
 pub(crate) const ROOT_CARD: usize = 3;
+/// A read back (a texture into a buffer) made into the copy on the card.
+pub(crate) const READ_BACK_INTO: usize = 4;
+/// A copy into a texture that read the copy on the card where it is.
+pub(crate) const SOURCE_IN_PLACE: usize = 5;
+/// A copy into a texture that read the copy on the card through a buffer of the list's.
+pub(crate) const SOURCE_THROUGH: usize = 6;
 
-/// One constant view of memory the GPU owns, counted as `what` ([`OWNED`]).
+/// One read of memory the GPU owns recorded on the card, counted as `what` ([`OWNED`]).
 pub(crate) fn count(what: usize) {
     OWNED[what].fetch_add(1, Ordering::Relaxed);
 }
 
-/// For the taken buffers' frame line (`crate::wcheap::line`): the constant views of [`OWNED`] since the last line,
-/// per frame.
+/// For the taken buffers' frame line (`crate::wcheap::line`): the counts of [`OWNED`] since the last line, per frame.
 pub(crate) fn owned_words(frames: f64) -> String {
-    let n: [f64; 4] = std::array::from_fn(|i| OWNED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let n: [f64; KINDS] = std::array::from_fn(|i| OWNED[i].swap(0, Ordering::Relaxed) as f64 / frames);
     words(n)
 }
 
-fn words(n: [f64; 4]) -> String {
+fn words(n: [f64; KINDS]) -> String {
     format!(
         "constant views of it: tables' {:.1} bound where they are, {:.1} copied on the card for not lying on 256 bytes, \
-         {:.1} for the view's room; root views not on 256 bytes {:.1} copied on the card",
-        n[TABLE_AT], n[TABLE_OFF_256], n[TABLE_ROOM], n[ROOT_CARD]
+         {:.1} for the view's room; root views not on 256 bytes {:.1} copied on the card; read backs into it {:.1} made \
+         on the card; copies from it into textures {:.1} read in place, {:.1} through a buffer of the list's",
+        n[TABLE_AT], n[TABLE_OFF_256], n[TABLE_ROOM], n[ROOT_CARD], n[READ_BACK_INTO], n[SOURCE_IN_PLACE], n[SOURCE_THROUGH]
     )
 }
 
@@ -69,8 +83,8 @@ impl CardConstants {
     }
 
     /// Records into `list` a copy of `len` bytes at `offset` of `source` into the buffer (made by `make`, of [`SIZE`]
-    /// bytes, the first time), behind `wait`: the buffer and the byte in it (on 256 bytes) they are at. `None`, with
-    /// nothing recorded, for no bytes, no buffer, or no room left in it.
+    /// and [`TAIL`] bytes, the first time), behind `wait`: the buffer and the byte in it (on 256 bytes) they are at.
+    /// `None`, with nothing recorded, for no bytes, no buffer, or no room left in its [`SIZE`] bytes.
     ///
     /// # Safety
     /// `list` is open; `source` is a live buffer that holds `[offset, offset + len)`, in the common state.
@@ -88,7 +102,7 @@ impl CardConstants {
         }
         let room = len.next_multiple_of(256);
         if self.0.is_none() {
-            self.0 = Some((make(SIZE)?, 0, false));
+            self.0 = Some((make(SIZE + TAIL)?, 0, false));
         }
         let (buffer, used, readable) = self.0.as_mut()?;
         let buffer: &ID3D12Resource = buffer;
@@ -210,10 +224,13 @@ mod tests {
     }
 
     /// Constants copied on the card land on 256 bytes of the list's one buffer, one after the other, each with its own
-    /// bytes from where the source holds them (off 256 bytes there), behind the caller's wait; with no room left in the
-    /// buffer, or for no bytes, nothing is copied, nothing is waited for and no other buffer is made (the reference
-    /// port's one buffer a list); after a reset the buffer is used again from its start.
-    /// Red before: no such copy existed (constant views of memory the GPU owns were filled from title memory).
+    /// bytes from where the source holds them (off 256 bytes there), behind the caller's wait; the buffer takes them
+    /// up to its last byte of [`SIZE`] and no further; with no room left, or for no bytes, nothing is copied, nothing
+    /// is waited for and no other buffer is made (the reference port's one buffer a list); after a reset the buffer is
+    /// used again from its start. The buffer is made [`TAIL`] bytes longer than [`SIZE`], so that a root view of the
+    /// last copy, which has no size, reads inside it.
+    /// Red before: no such copy existed (constant views of memory the GPU owns were filled from title memory); then,
+    /// the buffer was made of [`SIZE`] bytes only.
     #[test]
     fn constants_copied_on_the_card_land_on_256_bytes_of_the_lists_one_buffer() {
         let _turn = crate::indirect::tests::warp_turn();
@@ -221,8 +238,10 @@ mod tests {
         const BIG: u64 = 1 << 16;
         let from = source(&device, 2 * BIG);
         let made = std::cell::Cell::new(0);
+        let asked = std::cell::Cell::new(0);
         let make = |size| {
             made.set(made.get() + 1);
+            asked.set(size);
             Some(warp_buffer(&device, D3D12_HEAP_TYPE_DEFAULT, size, D3D12_RESOURCE_STATE_COMMON))
         };
         let waits = std::cell::Cell::new(0);
@@ -245,16 +264,22 @@ mod tests {
                 // What is left (64 KiB - 768 bytes) still takes a smaller copy, on 256 bytes.
                 let last = c.copy(list, make, wait, &from, 0x7f0, 0x100).expect("room for 256 bytes");
                 copied.push((last, 0x7f0, 0x100));
+                // Then the buffer takes copies up to its last byte exactly, and nothing past it.
+                let rest = SIZE - (768 + 15 * BIG + 0x100);
+                let exact = c.copy(list, make, wait, &from, 0x20, rest).expect("room for the rest, to the last byte");
+                copied.push((exact, 0x20, rest));
+                assert!(c.copy(list, make, wait, &from, 0, 1).is_none(), "full");
             }
         });
         assert_eq!(made.get(), 1, "one buffer a list");
+        assert_eq!(asked.get(), SIZE + TAIL, "made with room past its last copy");
         assert_eq!(full, Some(2 + 15), "nothing waited for when nothing is copied");
         assert_eq!(waits.get(), copied.len(), "a wait before each copy");
         let places: Vec<u64> = copied.iter().map(|((_, at), _, _)| *at).collect();
         // (0x123 bytes take 512.)
         assert_eq!(places[..4], [0, 256, 768, 768 + BIG]);
-        assert_eq!(copied.len(), 2 + 15 + 1);
-        assert_eq!(*places.last().unwrap(), 768 + 15 * BIG);
+        assert_eq!(copied.len(), 2 + 15 + 2);
+        assert_eq!(places[places.len() - 2..], [768 + 15 * BIG, 768 + 15 * BIG + 0x100]);
         assert!(places.iter().all(|at| at.is_multiple_of(256)));
         assert!(copied.iter().all(|((buffer, _), _, _)| buffer.as_raw() == copied[0].0.0.as_raw()));
         for ((buffer, at), offset, len) in &copied {
@@ -274,14 +299,17 @@ mod tests {
         assert!(back == (0..0x20).map(|i| pattern(0x300 + i)).collect::<Vec<u8>>());
     }
 
-    /// The frame line's words give each count per frame in its place.
+    /// The frame line's words give each count per frame in its place: the constant views, the read backs into
+    /// memory the GPU owns and the copies from it into textures.
+    /// Red before: the read backs and the texture copies made were not counted.
     #[test]
     fn the_words_give_each_count_in_its_place() {
-        let text = words([1.0, 2.0, 3.0, 4.0]);
+        let text = words([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
         assert_eq!(
             text,
             "constant views of it: tables' 1.0 bound where they are, 2.0 copied on the card for not lying on 256 bytes, \
-             3.0 for the view's room; root views not on 256 bytes 4.0 copied on the card"
+             3.0 for the view's room; root views not on 256 bytes 4.0 copied on the card; read backs into it 5.0 made \
+             on the card; copies from it into textures 6.0 read in place, 7.0 through a buffer of the list's"
         );
     }
 }
