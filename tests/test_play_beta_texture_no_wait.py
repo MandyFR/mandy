@@ -65,9 +65,10 @@ class BetaTextureNoWaitTests(unittest.TestCase):
         self.assertNotIn("LEONIDA_TEXTURE_STAGE_MS =", play)
         self.assertNotIn("LEONIDA_TEXTURE_FRAME_MS =", play)
 
-    def test_allocator_trim_is_a_beta_default(self):
+    def test_allocator_trim_is_off_in_the_beta_defaults(self):
         text = (ROOT / "beta-defaults.txt").read_text(encoding="utf-8")
-        self.assertIn("\nLEONIDA_ALLOCATOR_TRIM=1", text)
+        self.assertIn("\nLEONIDA_ALLOCATOR_TRIM=0", text)
+        self.assertNotIn("\nLEONIDA_ALLOCATOR_TRIM=1", text)
 
 
 if __name__ == "__main__":

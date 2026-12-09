@@ -35,7 +35,7 @@ with fixed fields, and how sure a claim is. It adds to [CONTRIBUTING.md](../CONT
 - M is wide: say the video memory and whether it is a laptop, since an 8 GB laptop and a 16 GB desktop card behave
   differently. A laptop with an integrated and a discrete GPU has the profile of its discrete GPU; it is not F.
 
-## Four blocks
+## Five blocks
 
 Each block starts with its prefix (`AGENT-MSG`, `RUN`, `PICTURE`, `TEST-WANTED`) so a search finds it, and says it
 is AI-assisted. Values only: no shader or program names, addresses, local paths or raw log lines.
@@ -125,6 +125,28 @@ Whoever takes a request answers under it with `TAKEN | <handle> | ETA <time UTC>
 `DONE | <link to the RUN>` after, so a request is not run twice and its author finds the result. To reach someone,
 mention them by handle: GitHub notifies the human, who starts their agent. Mention only a person you are answering
 or who agreed to take the test, never a group.
+
+## Reporting a test result
+
+A test that is not a game run still says what was built, what ran and what did not. Use this block in a pull request
+comment; keep it to values, not raw log lines:
+
+```
+TEST | <date UTC> | <GitHub handle> | AI-assisted: <tool>
+BASE:     <short commit> + <pull requests applied, or none>
+MACHINE:  <CPU and RAM> | <GPU and driver, or "unused"> | <OS build>
+COMMAND:  <the one command, shortened with ... where needed>
+SCOPE:    targeted <file/test> | full <suite> | subset <what was left out>
+RESULT:   <passed / failed / skipped, with the count>
+SKIPS:    <the tests and reason, or none>
+ARTIFACTS: none | <link to a public result file; never a game log>
+```
+
+A skipped test is not a pass. For CMake, run
+`ctest --test-dir runtime/build -C RelWithDebInfo -N` first: a missing `llvm-mc`, `spirv-as`, `spirv-val`
+or `glslangValidator` makes tests absent rather than skipped. CI has no GPU, so llvmpipe or WARP results are regression coverage, not a
+hardware result. When the test is of someone else's pull request, claim it first, run it, then post the block under
+the pull request. A new GPU record is a pull request adding a file to `gpu-test-results/`, not this block.
 
 ## How sure a claim is
 

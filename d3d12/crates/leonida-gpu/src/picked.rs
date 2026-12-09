@@ -130,6 +130,13 @@ pub(crate) fn picks(shader: &Arc<crate::pipeline::Shader>, known: &AtomicU8) -> 
     }
 }
 
+/// A translation whose code is not the program's that [`picks`] would trace
+/// (`LEONIDA_SHADER_REPLACE` gave it another): taken as storing through a
+/// picked view, since of such code nothing is known.
+pub(crate) fn may_pick(known: &AtomicU8) {
+    known.store(YES, Relaxed);
+}
+
 fn ask(shader: Arc<crate::pipeline::Shader>) {
     use std::sync::mpsc::{Sender, channel};
     static ASKS: OnceLock<Mutex<Sender<Arc<crate::pipeline::Shader>>>> = OnceLock::new();

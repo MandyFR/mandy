@@ -14,10 +14,11 @@ LEONIDA_MIP_BIAS=1
 # in the log and the picture stays SDR, as before. LEONIDA_HDR=0 turns it off.
 LEONIDA_HDR=1
 
-# Memory batch (2026-12-05): the allocator trimmed now and then. With LEONIDA_TEXTURE_NO_WAIT=1 (set in
-# d3d12\scripts\play-nvidia.ps1, beta texture block) on an RTX 4070: the same frame rate, a shorter longest frame and
-# less video memory in two pairs. LEONIDA_ALLOCATOR_TRIM=0 turns it off.
-LEONIDA_ALLOCATOR_TRIM=1
+# The allocator trim off (2026-12-08): taking command allocators anew cost frames once the event memory and the held
+# holes were on. Release, autopilot, order 0,1,1,0, two pairs each: RTX 4070 Laptop 21.7 against 20.7 frames/s median
+# and 42 against 54.5 frames over 100 ms (300 s); RTX 3090 29.2 against 27.7 and 63.5 against 92 (480 s); the same
+# memory. It was on since the memory batch of 2026-12-05. LEONIDA_ALLOCATOR_TRIM=1 turns it back on.
+LEONIDA_ALLOCATOR_TRIM=0
 
 # Texture smoothing (2026-12-05, after Darner's launcher: 24 ms a pass, 8 ms a frame): a pass over textures stops after
 # 24 ms (250 by default) and all of a frame's passes together after 8 ms (#3291, off by default); what does not fit waits
@@ -111,3 +112,8 @@ LEONIDA_HOLES_KEPT=all
 # (d3d12/docs/pipeline-list.md). Nothing changes when the game starts: everything is still precompiled first. The lock
 # is taken once per new key and twice a frame (Enlighted, 4853). LEONIDA_PIPELINE_TAGS=0 turns it off.
 LEONIDA_PIPELINE_TAGS=1
+
+# AMD Anti-Lag 2.0 on by default (2026-12-08, added with the beta batch of the day): the code has it opt-in; it is
+# turned on here so that an AMD card tests it. On a card whose driver does not give the interface it only writes one
+# line in the log. LEONIDA_ANTILAG2=0 turns it off.
+LEONIDA_ANTILAG2=1

@@ -53,7 +53,7 @@ fn raise_preserves_other_channels() {
     let want_warp = cfg!(feature = "diagnostics") && crate::switch::on("LEONIDA_D3D12_WARP");
     assert_eq!(software, want_warp, "actual test adapter class");
     eprintln!("readback adapter vendor={:#06x} software={software}", adapter.VendorId);
-    let shader = compile(&(source("LIGHT_TEST", [false; 4]) + PROBE), s!("scrub_probe"), s!("cs_5_1"))
+    let shader = compile(&(source("LIGHT_TEST", [false; 5]) + PROBE), s!("scrub_probe"), s!("cs_5_1"))
         .expect("ambient cleanup probe shader");
     let input_bytes = (inputs.len() * size_of::<[u32; 3]>()) as u64;
     let output_bytes = (inputs.len() * size_of::<[u32; 8]>()) as u64;

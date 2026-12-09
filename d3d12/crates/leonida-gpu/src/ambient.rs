@@ -284,6 +284,67 @@ fn reflect_most() -> f32 {
     set
 }
 
+/// A share of 0 to 1 (`None`: unset, empty or not a number in that range).
+fn share(set: &str) -> Option<f32> {
+    set.trim().parse().ok().filter(|v: &f32| v.is_finite() && (0.0..=1.0).contains(v))
+}
+
+/// Leonida: the share of the reflections kept by the rays-off path
+/// (`LEONIDA_REFLECT_MISS=<0 to 1>`; unset: 1, all of it, as before), applied
+/// right after `CS_UpdateHistory` before [`reflect_most`]'s bound. 0 is what
+/// the two other ports show without ray tracing tier 1.1: there the programs
+/// that trace are never dispatched (their structure view is not bound), so no
+/// missed ray ever brings the sky into the reflections.
+///
+/// Why: with `LEONIDA_BVH_MISS=1` every reflection ray of the title ends at the
+/// root of its walk (`emit/intersect.rs` `bvh`: the `MISS` words), so the
+/// title shades every one as a miss, with its sky (`CS_RayMiss*`), on every
+/// glossy texel whatever way it faces: car paint and white buses reflect the
+/// open sky along their sides and under them, where the title's own rays find
+/// the road and the car's shade (`-HardwareRT` shades them normally). The
+/// bound of [`reflect_most`] is one level for the whole picture (half the mean
+/// light of the screen): outdoors in daylight that is about the sky's level, so
+/// it hardly bites there. `LEONIDA_AB=<s>,LEONIDA_REFLECT_MISS` turns it on
+/// (the value asked, or 0) and off by turns.
+fn reflect_miss() -> f32 {
+    static SET: OnceLock<Option<f32>> = OnceLock::new();
+    let set = *SET.get_or_init(|| {
+        let v = share(&std::env::var("LEONIDA_REFLECT_MISS").unwrap_or_default());
+        if let Some(v) = v {
+            tracing::info!(share = v, "reflections of the rays-off path kept at that share (LEONIDA_REFLECT_MISS)");
+        }
+        v
+    });
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("LEONIDA_REFLECT_MISS") {
+        return if on { set.unwrap_or(0.0) } else { 1.0 };
+    }
+    set.unwrap_or(1.0)
+}
+
+/// Leonida: [`reflect_most`] bounds a reflection by the light around its own
+/// place on the screen (the stand-in's estimate there, the one the diffuse
+/// light is raised to) instead of the mean of the whole screen
+/// (`LEONIDA_REFLECT_LOCAL=1`; off by default). A car's side in its own shade
+/// then reflects no more than that shade has around it, not half the sunlit
+/// street's mean. `LEONIDA_AB=<s>,LEONIDA_REFLECT_LOCAL` turns it on and off by
+/// turns.
+fn reflect_local() -> bool {
+    static SET: OnceLock<bool> = OnceLock::new();
+    let set = *SET.get_or_init(|| crate::switch::on("LEONIDA_REFLECT_LOCAL"));
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("LEONIDA_REFLECT_LOCAL") {
+        return on;
+    }
+    set
+}
+
+/// Whether the reflections' guard after `CS_UpdateHistory` has anything to do:
+/// a bound (`most` > 0) or a share under 1.
+fn reflect_guarded(most: f32, miss: f32) -> bool {
+    most > 0.0 || miss < 1.0
+}
+
 /// The least diffuse light the estimate gives
 /// (`LEONIDA_AMBIENT_FLOOR=<level>`, with `LEONIDA_AMBIENT` a number; unset
 /// or 0: no floor), a warm fill shaded in creases as the constant stand-in
@@ -360,9 +421,9 @@ fn shade() -> [f32; 2] {
 const SOURCE: &str = r#"
 #if defined(PLACE) || defined(GATHER) || defined(RAISE)
 #define RESOLVE_DEPTH
-#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), DescriptorTable(SRV(t0))"
+#define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), DescriptorTable(SRV(t0))"
 #else
-#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #endif
 #define CX 64
 #define CY 36
@@ -374,6 +435,9 @@ cbuffer Set : register(b0) {
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float unused;
     float jump; float fresh; float dt; float lowest;
+    // The reflections' guard: the share of them kept, and 1 to bound them by the
+    // light around their own place rather than the whole screen's.
+    float miss; float local_bound; float spare0; float spare1;
 };
 // Cells: the light they send out (then, at CELLS, the slow mean), from
 // CELLS + 1 on where they are.
@@ -398,6 +462,17 @@ float3 seen(int2 p, float2 size) {
     float z = min(near / max(d, 1e-7), 1000.0);
     float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
+}
+// The surface's facing at a texel, towards the eye, from the depth `step` texels
+// around (the side nearer in depth on each axis, as `raise` takes it).
+float3 facing(int2 p, float2 size, int step) {
+    float3 c = seen(p, size);
+    float3 l = seen(p + int2(-step, 0), size), r = seen(p + int2(step, 0), size);
+    float3 u = seen(p + int2(0, -step), size), d = seen(p + int2(0, step), size);
+    float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
+    float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
+    float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
+    return dot(n, c) > 0.0 ? -n : n;
 }
 #endif
 
@@ -454,11 +529,15 @@ groupshared float3 tile_light[64];
 void gather(uint3 at : SV_DispatchThreadID, uint lid : SV_GroupIndex) {
     bool active = at.x < PX && at.y < PY;
     float3 p = 0;
+    float3 n = 0;
     float r2 = 0;
     if (active) {
         float2 size = float2(width, height);
-        p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
+        int2 texel = int2((float2(at.xy) + 0.5) * size / float2(PX, PY));
+        p = seen(texel, size);
         r2 = 0.25 + 0.0025 * p.z * p.z;
+        // (`LEONIDA_AMBIENT_COSINE`: the point's facing, over about a third of the grid's spacing.)
+        if (COSINE) n = facing(texel, size, max(int(size.x / float(PX * 3)), 1));
     }
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
@@ -474,6 +553,11 @@ void gather(uint3 at : SV_DispatchThreadID, uint lid : SV_GroupIndex) {
             float dd = dot(d, d);
             float w = c.w / (dd + r2);
             float3 dir = d / sqrt(dd + 0.25 * r2);
+            // A surface takes light from what lies before it, by the cosine: not
+            // from its own plane (a sunlit road lit again by its own sunlit
+            // cells) nor from behind it. (A little of everything stays, so that
+            // a point no cell faces is not left with nothing.)
+            if (COSINE) w *= 0.02 + saturate(dot(d * rsqrt(max(dd, 1e-6)), n));
             whole += w;
             toward += w * dir;
             light += w * L;
@@ -546,12 +630,22 @@ RWTexture2D<uint> kept : register(u0);
 [numthreads(8, 8, 1)]
 void guard_reflect(uint3 at : SV_DispatchThreadID) {
     if (at.x >= width || at.y >= height) return;
-    float3 c = unpack(kept[at.xy]);
-    float y = dot(c, LUMA);
-    float peak = max(c.r, max(c.g, c.b));
-    c = lerp(c, y.xxx, saturate((peak / max(y, 1e-6) - 2.0) * 0.5));
-    float cap = unused * max(dot(cells[CELLS].rgb, LUMA), 0.05);
-    if (y > cap) c *= cap / y;
+    // (`miss`: the share kept, `LEONIDA_REFLECT_MISS`; 1 unless asked.)
+    float3 c = unpack(kept[at.xy]) * miss;
+    if (unused > 0.0) {
+        float y = dot(c, LUMA);
+        float peak = max(c.r, max(c.g, c.b));
+        c = lerp(c, y.xxx, saturate((peak / max(y, 1e-6) - 2.0) * 0.5));
+        float around = dot(cells[CELLS].rgb, LUMA);
+        if (local_bound > 0.5) {
+            // The stand-in's light around this place of the screen (`LEONIDA_REFLECT_LOCAL`).
+            uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(width, height) * float2(PX, PY)), uint2(PX - 1, PY - 1));
+            uint at0 = (q.y * PX + q.x) * 3;
+            around = clean_channel(dot(float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w), LUMA));
+        }
+        float cap = unused * max(around, 0.05);
+        if (y > cap) c *= cap / y;
+    }
     kept[at.xy] = pack(c);
 }
 #endif
@@ -647,6 +741,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
 #endif
 "#;
 
+/// The passes' root constants, in dwords (the `Set` buffer of [`SOURCE`]).
+const WORDS: u32 = 20;
+
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
@@ -691,16 +788,29 @@ fn colour_drops() -> (bool, bool) {
     *ON.get_or_init(|| (crate::switch::on("LEONIDA_AMBIENT_GREEN"), crate::switch::on("LEONIDA_AMBIENT_BLUE")))
 }
 
-/// The passes' source for the part `part`, with the magenta, green and blue drops and the near estimate on
-/// or off as `[magenta, green, blue, near]` says.
-fn source(part: &str, [magenta, green, blue, near]: [bool; 4]) -> String {
+/// Leonida: whether the estimate weighs the light of each cell by the cosine between the point's facing and
+/// the way to the cell (`LEONIDA_AMBIENT_COSINE=1`; off by default until a run has shown it). Without it a
+/// point takes the mean of the cells around it whatever way it faces, its own plane included: a sunlit road
+/// is lit again by the sunlit road around it (the light the cells keep is the direct light the surfaces send
+/// out), white-grey with broad soft patches of the 64x36 cells, and the road beside a car takes the dark
+/// underside of the car as its light, a broad soft shade far around it. A surface is lit by what lies before
+/// it: its own plane and what is behind it count for (almost) nothing.
+fn cosine() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("LEONIDA_AMBIENT_COSINE"))
+}
+
+/// The passes' source for the part `part`, with the magenta, green and blue drops, the near estimate and the
+/// cosine weighing on or off as `[magenta, green, blue, near, cosine]` says.
+fn source(part: &str, [magenta, green, blue, near, cosine]: [bool; 5]) -> String {
     format!(
         "#define {part}\n#define MAGENTA_DROP {}\n#define GREEN_DROP {}\n#define BLUE_DROP {}\n\
-         #define NEAR_FOUND {}\n{SOURCE}",
+         #define NEAR_FOUND {}\n#define COSINE {}\n{SOURCE}",
         u32::from(magenta),
         u32::from(green),
         u32::from(blue),
         u32::from(near),
+        u32::from(cosine),
     )
 }
 
@@ -709,7 +819,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let mut resolve_root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
         let (green, blue) = colour_drops();
-        let options = [crate::toggled!("LEONIDA_AMBIENT_MAGENTA"), green, blue, near_found()];
+        let options = [crate::toggled!("LEONIDA_AMBIENT_MAGENTA"), green, blue, near_found(), cosine()];
         let code = crate::host::compile(&source(part, options), entry, s!("cs_5_1"))?;
         let root = if matches!(part, "PLACE" | "GATHER" | "RAISE") { &mut resolve_root } else { &mut root };
         // SAFETY: the root signature is inside the shader; plain creations.
@@ -813,7 +923,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Alpha && (constant > 0.0 || alpha() == 0.0) {
         return false;
     }
-    if role == Role::Reflect && (constant > 0.0 || reflect_most() == 0.0) {
+    if role == Role::Reflect && (constant > 0.0 || !reflect_guarded(reflect_most(), reflect_miss())) {
         return false;
     }
     // The first two of each role (one count for all hid the later roles).
@@ -830,7 +940,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 16];
+    let mut words = [0u32; WORDS as usize];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -847,6 +957,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Resolve {
         words[15] = floor().to_bits();
     }
+    words[16] = reflect_miss().to_bits();
+    words[17] = if reflect_local() { 1.0f32 } else { 0.0 }.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -858,7 +970,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         // The depth is bound only where it is read: a table nobody sets is
         // undefined on some drivers.
         l.SetComputeRootSignature(if views.depth.is_some() { &pass.resolve_root } else { &pass.root });
-        l.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, WORDS, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.image);
         l.SetComputeRootUnorderedAccessView(2, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(3, pass.points.GetGPUVirtualAddress());
@@ -916,6 +1028,37 @@ mod tests {
     }
 
     #[test]
+    fn reflection_shares() {
+        assert_eq!(share(""), None);
+        assert_eq!(share("0"), Some(0.0));
+        assert_eq!(share(" 0.25 "), Some(0.25));
+        assert_eq!(share("1"), Some(1.0));
+        assert_eq!(share("1.5"), None);
+        assert_eq!(share("-0.1"), None);
+        assert_eq!(share("nan"), None);
+        assert_eq!(share("off"), None);
+    }
+
+    /// The guard runs for a bound or a share under 1, and not when neither is asked.
+    #[test]
+    fn reflection_guard_runs_when_asked() {
+        assert!(!reflect_guarded(0.0, 1.0));
+        assert!(reflect_guarded(0.5, 1.0));
+        assert!(reflect_guarded(0.0, 0.0));
+        assert!(reflect_guarded(0.0, 0.25));
+        assert!(reflect_guarded(0.5, 0.0));
+    }
+
+    /// The reflections' guard compiles with every option on and off (no device needed).
+    #[test]
+    fn the_reflection_guard_compiles() {
+        for options in [[true; 5], [false; 5]] {
+            let compiled = crate::host::compile(&source("REFLECT", options), s!("guard_reflect"), s!("cs_5_1"));
+            assert!(compiled.as_ref().is_ok_and(|code| !code.is_empty()), "{options:?}: {compiled:?}");
+        }
+    }
+
+    #[test]
     fn roles_by_name() {
         assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."), Some(Role::Resolve));
         assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
@@ -939,8 +1082,10 @@ mod tests {
     /// needed, unlike [`the_passes_build`]).
     #[test]
     fn the_colour_drops_compile() {
-        for options in [[true; 4], [false; 4]] {
+        for options in [[true; 5], [false; 5]] {
             let compiled = crate::host::compile(&source("RAISE", options), s!("raise"), s!("cs_5_1"));
+            assert!(compiled.as_ref().is_ok_and(|code| !code.is_empty()), "{options:?}: {compiled:?}");
+            let compiled = crate::host::compile(&source("GATHER", options), s!("gather"), s!("cs_5_1"));
             assert!(compiled.as_ref().is_ok_and(|code| !code.is_empty()), "{options:?}: {compiled:?}");
         }
     }

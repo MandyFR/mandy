@@ -2058,6 +2058,8 @@ fn create() -> windows::core::Result<Host> {
         // The listed static samplers, before anything else makes one: their
         // places in the driver's table are then the same in every run.
         crate::pipeline::places::start(&device);
+        // `LEONIDA_ANTILAG2`: asked for with the device made, the driver's DLLs loaded with it.
+        crate::antilag::start(&device);
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
@@ -16851,6 +16853,12 @@ impl Meter {
                 crate::list::CLOSED_TAKEN[1].load(Ordering::Relaxed),
                 crate::descriptor::host::KEEP_BY_LIST[0].load(Ordering::Relaxed),
                 crate::descriptor::host::KEEP_BY_LIST[1].load(Ordering::Relaxed)
+            );
+            tracing::info!(
+                "shape numbers of the placed views the title wrote (LEONIDA_SHAPE_CACHE), since the start: {} found in \
+                 the writing thread's cache, {} asked of the table",
+                crate::descriptor::SHAPE_CACHE_COUNTS[0].load(Ordering::Relaxed),
+                crate::descriptor::SHAPE_CACHE_COUNTS[1].load(Ordering::Relaxed)
             );
             tracing::info!(
                 "slots of textures made while lists sent before them ran, shown once those had run (LEONIDA_SHOW_NEW_LATER={}), since the start: {}",

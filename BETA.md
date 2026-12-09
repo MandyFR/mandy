@@ -16,6 +16,23 @@ its commit), plus the build below.
 - Built on 2026-12-08 from `beta2` at `5160693e93`: beta2 (the memory work, with the vehicle spawn wait) promoted into beta by a commit that keeps both histories and takes beta2's tree (`a19b0801ed`).
 - Updated on 2026-12-08: held holes (`LEONIDA_HOLES_KEPT=all`) and pipeline tags (`LEONIDA_PIPELINE_TAGS=1`) on by default (`334d7a6f2e`).
 - Updated on 2026-12-08: NVIDIA's shader heap raised at every NVIDIA start, with or without ray tracing (#3637, `0a4d031100`).
+- Updated on 2026-12-08: `main` at `1862db42e` merged in (XCL credited for the console instruction decoder; docs only).
+- Updated on 2026-12-08: 15 pull requests added on top: #3565, #3574, #3576, #3594, #3601, #3604, #3605, #3606,  #3607, #3612, #3618, #3623, #3633, #3644, #3657. Tools, tests and documentation first; of the runtime changes,
+  #3618 is off unless a folder is given, #3623 is opt-in in the code and turned on here by `beta-defaults.txt`,
+  #3612's shape cache is on by default (`LEONIDA_SHAPE_CACHE=0` turns it off) and #3644 is a fix, as the table says.
+  #3634 (PSO release) is left out: it conflicts in code with #3618 in
+  `pipeline.rs` (both move the shader's host code), and comes in once one is fitted onto the other.
+- **Expect one long first start after this update.** #3618 adds files to the shader translator, so its fingerprint
+  changed: the cached translations no longer count, and the first start translates every shader again and builds their
+  pipelines once more (about an hour on some PCs, minutes on others). It is expected, it happens once, and it stays
+  valid afterwards. Going back to the beta of before this update and forward again pays it again.
+- Updated on 2026-12-08 (later): #3649 (a reusable `Scratch` for BCPack decodes) and #3655 (the shadow snapshot pool
+  drops a small return without taking its lock) added. #3429 (naming the module behind a missed heap view record) is
+  already in beta by its content: merging it adds nothing.
+- Updated on 2026-12-08 (later still): #3630 (the autopilot benchmark follows a recorded line; the mod ships disabled)
+  and #3631 (the loader's budgets for a pinned render scale of 1.0 at 3840x2160, DLAA) added. #3645 is left out: it
+  touches the shader translator, so it would force one more full recompile; it comes in with T8, in the same
+  translator change.
 - The lines below are the beta of 2026-12-04, kept as its history.
 - Updated on 2026-12-04: #3420 (LDS exact-first, enlighted) added on top at OreoFR's request, before its in-game run on the RTX 3090.
 - Only pull requests that compiled, passed their tests and were accepted by a separate reviewer are in it.
@@ -58,6 +75,25 @@ its commit), plus the build below.
 | #3401 | `ca67a50c7` | hardware ray tracing: a page-mapping copy walks the ray tracing tables once for all the ranges it frees, not once per range | yes (runtime default); only with hardware ray tracing | `LEONIDA_HWRT_FREED_GATHERED=0` |
 | #3408 | `41e56ebff` | a short notice on screen when Windows has less than 2 GB of commit memory left (the page file is nearly full) | yes (runtime default, 2048 MB) | `LEONIDA_LOW_COMMIT_MB=0` (another number moves the threshold) |
 | #3412 | `402eefcca` | Series S profile with its picture output at 2560x1440 or 3840x2160 through DLSS, instead of 1920x1080 | no: a player's choice (below) | it is off unless asked for |
+| #3565 | `f60fdd56` | documentation only: how agents pick and report the tests of a change | not a behaviour | no switch |
+| #3574 | `93d99a0a` | tools: the frame's walls (`walls.csv`) in the gate's `summary.json` and numeric telemetry ZIPs | tools only, always | no switch |
+| #3576 | `360763c8` | tools: verified A/B capture receipt ZIPs, checked against the other comparator | tools only | no switch |
+| #3594 | `c9e26f5e` | a GPU test record: RX 7900 XTX on Windows with AMD LLPC 26.11.2 | record only | no switch |
+| #3601 | `65b38e15` | test only: the offline xgameruntime test skips where the session's display power request is not supported | test only | no switch |
+| #3604 | `2bf99ffa` | test only: `title_window` skips where the session's window station has no display | test only | no switch |
+| #3605 | `72c2f16d` | tests: ask whether the session can show a window, not whether Tk starts | tests only | no switch |
+| #3606 | `77edcd0e` | `spirv_opt`: recognise instructions before quoted comments | tool only, same output | no switch |
+| #3607 | `b7c906c6` | `shader_meta`: reuse decoded SGPR writes in the dataflow | tool only, same answer | no switch |
+| #3612 | `ac7c42e6` | descriptor: a per-thread cache of the placed views' shape numbers | yes (it is a cache; the same numbers, computed once) | `LEONIDA_SHAPE_CACHE=0` |
+| #3618 | `1e26dee6` | `LEONIDA_SHADER_REPLACE=<dir>`: a program of the player's own (`<hash>.<stage>.dxil`) in place of the translation, checked before it is used | no: it needs a folder of the player's own programs | it is off unless a folder is given |
+| #3623 | `283a09d5` | AMD Anti-Lag 2.0 where the title's frame begins, when the driver gives its interface | yes (beta default; only acts on an AMD card that has it) | `LEONIDA_ANTILAG2=0` |
+| #3633 | `bf3ef8c9` | `LEONIDA_VRAM_BUDGET_MB=<MB>`: the card's budget as the texture pool's spare-block rule counts it | no: a number the player chooses (unset, the system's budget, as before) | it is unset by default; unset it again to return |
+| #3644 | `5b34cd15` | a save returns when its version is visible, and the flush follows | yes (it is the fix) | no switch |
+| #3657 | `cae39020` | tools: verify recorded replay capture archives before advancing a run series | tools only | no switch |
+| #3649 | `333181d0` | leonida-formats: a reusable `Scratch` buffer for BCPack decodes, so the histories and lane records are resized instead of allocated again | yes (an allocation cut; `decode` keeps its exact answer) | no switch |
+| #3655 | `e0881d3b` | the shadow snapshot pool drops a small return without taking its lock once the pool is full | yes (it is the fix) | no switch |
+| #3630 | `0b840a99` | mods/autopilot: the benchmark follows a recorded line, with a full tank, no traffic and a smooth indicator | no: the mod ships disabled (`"enabled": false` in `mods/autopilot/mod.json`); turn it on in the launcher | turn it off again in the launcher, or `"enabled": false` |
+| #3631 | `42dc1f05` | the loader gives a pinned render scale of 1.0 at 3840x2160 (DLAA) the budgets it needs, so the title no longer stops a few seconds after start | yes, when the start asks for that render scale (DLAA) | do not pin the render scale to 1 at 4K |
 | #3404 | `aa858e69f` | AMD's FSR 4 upscaler (AMD's signed PC DLL, FidelityFX SDK v2.4.0) makes the picture on AMD cards instead of the stretch to the screen | yes, on supported AMD cards only (see below); unchanged on NVIDIA and Intel | `LEONIDA_UPSCALE=stretch` |
 | #3403 | `a079dd5cf` | the relay is off on AMD cards when `LEONIDA_RELAY` is not set (Darner's players saw fewer device losses on AMD with it off) | yes on AMD cards (see below); unchanged on NVIDIA and Intel | `LEONIDA_RELAY=2` turns the relay back on |
 | #3420 | `6b3ad1688` | shader translation: programs that share work memory (LDS) take the exact path first (about 10 of 2,734 programs change; the two costliest drop from 417/427 barriers to 14/24). The shader cache is rebuilt once on the first start | yes (on by default in the PR itself) | `LEONIDA_LDS_EXACT_FIRST=0` |
