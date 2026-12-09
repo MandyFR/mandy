@@ -822,8 +822,8 @@ const POINT_BYTES: u64 = 160 * 90 * 48;
 
 /// Leonida: what of the depth-aware estimate is asked for
 /// (`LEONIDA_AMBIENT_DEPTH_AWARE`; off by default, read once when the passes
-/// are made). `1` (or `on`, `all`): both parts; otherwise a comma list of
-/// `depth` and `grid`. Off, the passes are compiled from the same text as
+/// are made). `1` (or `on`, `true`): `depth` alone; `all`: both parts;
+/// otherwise a comma list of `depth` and `grid`. Off, the passes are compiled from the same text as
 /// before and give the same picture.
 ///
 /// Why: in the shade beside a sunlit place (a car under a bridge, a sunlit
@@ -898,8 +898,11 @@ impl Aware {
 fn parse_aware(set: &str) -> Aware {
     let set = set.trim().to_ascii_lowercase();
     match set.as_str() {
-        "" | "0" | "off" => return Aware::OFF,
-        "1" | "on" | "all" => return Aware { depth: true, grid: true },
+        "" | "0" | "off" | "false" => return Aware::OFF,
+        // `1` is the cheap part alone: `grid` costs about six times the gather's card time, so it is asked for by
+        // name (or `all`), never turned on unseen.
+        "1" | "on" | "true" => return Aware { depth: true, grid: false },
+        "all" => return Aware { depth: true, grid: true },
         _ => {}
     }
     let mut aware = Aware::OFF;

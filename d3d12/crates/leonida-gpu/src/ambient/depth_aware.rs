@@ -5,6 +5,11 @@ use super::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC};
 
 /// The passes' text before the depth-aware parts were added, as it was on `beta` 09c58bec7e.
+///
+/// When the ambient shader is changed later, this test fails. Do not just copy the new text here: that keeps it
+/// green without proving anything. Change this copy the same way (with the change outside the `#ifdef` parts), so
+/// the test still shows that, with the switch off, the shader compiles to the code it would have without the
+/// depth-aware parts.
 const BEFORE: &str = include_str!("source_before.hlsl");
 
 /// Every pass, by its part and entry.
@@ -28,7 +33,10 @@ fn settings() {
     assert_eq!(parse_aware(""), Aware::OFF);
     assert_eq!(parse_aware("0"), Aware::OFF);
     assert_eq!(parse_aware("off"), Aware::OFF);
-    assert_eq!(parse_aware("1"), both);
+    assert_eq!(parse_aware("false"), Aware::OFF);
+    // `1` is depth alone: grid's cost only when asked for by name.
+    assert_eq!(parse_aware("1"), Aware { depth: true, grid: false });
+    assert_eq!(parse_aware("true"), Aware { depth: true, grid: false });
     assert_eq!(parse_aware(" ALL "), both);
     assert_eq!(parse_aware("depth"), Aware { depth: true, grid: false });
     assert_eq!(parse_aware("grid"), Aware { depth: false, grid: true });
