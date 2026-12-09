@@ -8788,7 +8788,11 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     if let Some(copy) = planned(address, end) {
         return Some(copy);
     }
+    if make_unlocked() {
+        return made_unlocked(address, len, end, any, counts);
+    }
     let mut map = buffers();
+    let held = std::time::Instant::now();
     let Some(key) = holding(&map, address, end) else {
         return missed(map, address, len, end, any, counts);
     };
@@ -8799,7 +8803,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(placed);
             return entry.shadow.clone();
         }
+        let making = std::time::Instant::now();
         let shadow = mirrored_copy(key.0, len)?;
+        let made = making.elapsed();
         if shadow.card.is_some() {
             note_carded(&shadow);
             shadow.elide_note_bounds();
@@ -8808,10 +8814,119 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // Copies of the same memory that are left out of the copy-back are not any more
         // (not under the lock: it looks at the tables).
         drop(map);
+        note_making(made, held.elapsed());
+        note_stored(&shadow);
         elide::made(&shadow);
         return Some(shadow);
     }
     entry.shadow.clone()
+}
+
+/// The rest of [`lookup`] with [`make_unlocked`]: a buffer's mirrored copy is made with no lock of the table held, as
+/// the model's `lookup` makes every copy (ref-larp `crates/larp-gpu/src/shadow.rs:4454`, GPL-3.0: decided under a lock,
+/// made with none, stored under the write lock with the entry looked up again, :4535-4608).
+///
+/// First, under the write lock, what is placed (`placed_copy`) is made and stored there, as without the switch: those
+/// were always made one at a time under that lock. The table counts as changed ([`BUFFERS_CHANGED`]) only if a copy is
+/// stored: that look changes nothing else, and each count voids every thread's remembered answers and every list's bound
+/// roots ([`answers`]). Then, with no lock held, the mirrored copy ([`mirrored`]); then under the write lock (counted, as
+/// the copy changes the answer) the entry is found again: if the buffer that holds the ask, its end or its class changed
+/// meanwhile the ask starts over, and if another thread stored a copy first that one is the answer. A copy made and not
+/// stored is let go with the table let go ([`lost`]); no submission named it, so it is not retired. Only `shadow` is set
+/// in the entry: what it noted meanwhile (`upload`, by a write lock's close) is kept. A thread finds the copy only once
+/// it is stored, made whole and registered (`note_carded`, the elision's bounds).
+#[cfg_attr(feature = "diagnostics", track_caller)]
+fn made_unlocked(address: u64, len: u64, end: u64, any: bool, counts: Option<(u64, u64)>) -> Option<Arc<Shadow>> {
+    'ask: loop {
+        let (key, seen, first) = {
+            let mut map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+            let held = std::time::Instant::now();
+            let Some(key) = holding(&map, address, end) else {
+                return missed(map, address, len, end, any, counts);
+            };
+            let entry = map.get_mut(&key)?;
+            if let Some(shadow) = &entry.shadow {
+                return Some(shadow.clone());
+            }
+            let bytes = entry.end - key.0;
+            if let Some(placed) = placed_copy(entry, key.0, bytes) {
+                // What threads remember of the table is of before (as `buffers`).
+                BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+                entry.shadow = Some(placed.clone());
+                return Some(placed);
+            }
+            let seen = Seen::of(entry);
+            drop(map);
+            (key, seen, held.elapsed())
+        };
+        let bytes = seen.end - key.0;
+        // Made with no lock held.
+        let making = std::time::Instant::now();
+        let copy = mirrored_copy(key.0, bytes)?;
+        let made = making.elapsed();
+        // Stored under the write lock, the entry found again.
+        let mut map = buffers();
+        let held = std::time::Instant::now();
+        let entry = match holding(&map, address, end) {
+            Some(k) if k == key => map.get_mut(&key).filter(|e| seen.holds(e)),
+            _ => None,
+        };
+        let Some(entry) = entry else {
+            drop(map);
+            note_making(made, first.max(held.elapsed()));
+            lost(copy);
+            continue 'ask;
+        };
+        if let Some(shadow) = &entry.shadow {
+            let shadow = shadow.clone();
+            drop(map);
+            note_making(made, first.max(held.elapsed()));
+            lost(copy);
+            return Some(shadow);
+        }
+        if copy.card.is_some() {
+            note_carded(&copy);
+            copy.elide_note_bounds();
+        }
+        entry.shadow = Some(copy.clone());
+        drop(map);
+        note_making(made, first.max(held.elapsed()));
+        note_stored(&copy);
+        // Copies of the same memory that are left out of the copy-back are not any more (not under the lock: it looks
+        // at the tables).
+        elide::made(&copy);
+        return Some(copy);
+    }
+}
+
+/// A mirrored copy [`made_unlocked`] made and did not store, let go with no lock of the table held (counted). The
+/// model's `lost` (ref-larp `crates/larp-gpu/src/shadow.rs:4615`), counted in release builds too.
+fn lost(copy: Arc<Shadow>) {
+    MADE[MADE_LOST].fetch_add(1, Ordering::Relaxed);
+    drop(copy);
+}
+
+/// A making of a mirrored copy took `made`, and held the table's write lock `held` at the longest ([`MADE`]).
+fn note_making(made: std::time::Duration, held: std::time::Duration) {
+    MADE[MADE_LONGEST].fetch_max(made.as_micros() as u64, Ordering::Relaxed);
+    MADE[MADE_HELD].fetch_max(held.as_micros() as u64, Ordering::Relaxed);
+}
+
+/// A mirrored copy was stored ([`MADE`]).
+fn note_stored(copy: &Shadow) {
+    MADE[MADE_STORED].fetch_add(1, Ordering::Relaxed);
+    if copy.card.is_some() {
+        MADE[MADE_CARDED].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// For the five-second line of the copies in the card's memory: [`MADE`] since the last report, per frame of the frames
+/// begun since ([`made_text`]).
+pub(crate) fn made_report() -> String {
+    static FROM: AtomicU64 = AtomicU64::new(0);
+    let now = crate::frame::current();
+    let frames = now.saturating_sub(FROM.swap(now, Ordering::Relaxed));
+    made_text(MADE.each_ref().map(|m| m.swap(0, Ordering::Relaxed)), frames, make_unlocked())
 }
 
 /// What [`lookup`] makes, under the table's write lock, of the title buffer `[start, start + len)` whose `entry` has no
@@ -8856,7 +8971,8 @@ fn placed_copy(entry: &mut Entry, start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// [`cards`], a buffer in the card's memory that shaders see, the one in the PC's memory then the CPU's side
 /// ([`card_for`]).
 ///
-/// The model's `mirrored` (ref-larp `crates/larp-gpu/src/shadow.rs:4666`, GPL-3.0), with our own lines and our `Card`.
+/// The model's `mirrored` (ref-larp `crates/larp-gpu/src/shadow.rs:4666`, GPL-3.0), with our own lines and our `Card`;
+/// where ours differs, see `d3d12/docs/event-memory-gaps.md`, "Mirrored copies made with no lock of the table held".
 #[cfg_attr(feature = "diagnostics", track_caller)]
 fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
@@ -8895,10 +9011,332 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     Some(shadow)
 }
 
-/// [`mirrored`], as the copy [`lookup`] stores.
+/// [`mirrored`], as the copy [`lookup`] stores; in a test, what the test's maker made in its place ([`Maker`]).
 #[cfg_attr(feature = "diagnostics", track_caller)]
 fn mirrored_copy(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    #[cfg(test)]
+    if let Some(make) = MAKER_IN_TEST.with(|m| m.borrow().clone()) {
+        return make(start, len);
+    }
     mirrored(start, len).map(Arc::new)
+}
+
+/// Whether a mirrored copy is made with no lock of the table held (`LEONIDA_SHADOW_MAKE_UNLOCKED=1`; off by default:
+/// under the table's write lock, as before). [`made_unlocked`], as the model's `lookup`: stored under the write lock
+/// with the entry looked up again. Read once; `LEONIDA_AB` can name it (diagnostics builds): each making goes by the
+/// phase it falls in.
+fn make_unlocked() -> bool {
+    #[cfg(test)]
+    if let Some(on) = MAKE_UNLOCKED_IN_TEST.get() {
+        return on;
+    }
+    crate::asked!("LEONIDA_SHADOW_MAKE_UNLOCKED")
+}
+
+/// Since the last [`made_report`]: mirrored copies [`lookup`] made and stored, those of them with a card side, those
+/// made and let go (another thread stored one first, or the buffer changed meanwhile), the longest making in
+/// microseconds, and the longest hold of the table's write lock by a making in microseconds.
+static MADE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const MADE_STORED: usize = 0;
+const MADE_CARDED: usize = 1;
+const MADE_LOST: usize = 2;
+const MADE_LONGEST: usize = 3;
+const MADE_HELD: usize = 4;
+
+/// The part of the frame line of the copies in the card's memory that says [`MADE`] as `made` counts it, per frame of
+/// `frames`, with the switch `on` ([`make_unlocked`]).
+fn made_text(made: [u64; 5], frames: u64, on: bool) -> String {
+    let per_frame = |i: usize| made[i] as f64 / frames.max(1) as f64;
+    format!(
+        "mirrored host copies made per frame (LEONIDA_SHADOW_MAKE_UNLOCKED={}): {:.2}, {:.2} of them with a card side, \
+         {:.2} made and let go (another's was stored first); the longest making {:.2} ms, the longest hold of the \
+         buffer table's write lock by one {:.2} ms",
+        u8::from(on),
+        per_frame(MADE_STORED),
+        per_frame(MADE_CARDED),
+        per_frame(MADE_LOST),
+        made[MADE_LONGEST] as f64 / 1e3,
+        made[MADE_HELD] as f64 / 1e3
+    )
+}
+
+/// A test's maker of mirrored copies, for this thread's asks ([`mirrored_copy`]).
+#[cfg(test)]
+type MakeInTest = Arc<dyn Fn(u64, u64) -> Option<Arc<Shadow>> + Send + Sync>;
+
+#[cfg(test)]
+thread_local! {
+    /// [`make_unlocked`] as a test forces it for this thread's calls ([`MakeUnlocked`]).
+    static MAKE_UNLOCKED_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// [`Maker`].
+    static MAKER_IN_TEST: std::cell::RefCell<Option<MakeInTest>> = const { std::cell::RefCell::new(None) };
+}
+
+/// [`make_unlocked`] on or off for this thread's calls while the guard lives, whatever the test process's environment
+/// says; as the environment has it again when dropped (a failed assertion too).
+#[cfg(test)]
+struct MakeUnlocked;
+
+#[cfg(test)]
+impl MakeUnlocked {
+    fn forced(on: bool) -> MakeUnlocked {
+        MAKE_UNLOCKED_IN_TEST.set(Some(on));
+        MakeUnlocked
+    }
+}
+
+#[cfg(test)]
+impl Drop for MakeUnlocked {
+    fn drop(&mut self) {
+        MAKE_UNLOCKED_IN_TEST.set(None);
+    }
+}
+
+/// While the guard lives, this thread's mirrored copies are what `make` makes ([`mirrored_copy`]): a test has no host
+/// to make buffers with.
+#[cfg(test)]
+struct Maker;
+
+#[cfg(test)]
+impl Maker {
+    fn set(make: impl Fn(u64, u64) -> Option<Arc<Shadow>> + Send + Sync + 'static) -> Maker {
+        MAKER_IN_TEST.with(|m| *m.borrow_mut() = Some(Arc::new(make)));
+        Maker
+    }
+}
+
+#[cfg(test)]
+impl Drop for Maker {
+    fn drop(&mut self) {
+        MAKER_IN_TEST.with(|m| *m.borrow_mut() = None);
+    }
+}
+
+#[cfg(test)]
+mod make_unlocked_tests {
+    use super::*;
+    use std::sync::Condvar;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    /// The CPU side of a test copy: never let go, as the copies (`Shadow::unbacked`).
+    fn memory() -> *mut u8 {
+        Box::leak(vec![0u8; PIECE].into_boxed_slice()).as_mut_ptr()
+    }
+
+    /// Makers in the making now, and the most there were at once.
+    #[derive(Default)]
+    struct Room {
+        inside: Mutex<(usize, usize)>,
+        moved: Condvar,
+    }
+
+    impl Room {
+        /// In, then out once `want` makers were in at once, or after `wait`.
+        fn wait_for(&self, want: usize, wait: Duration) {
+            let mut inside = self.inside.lock().unwrap();
+            inside.0 += 1;
+            inside.1 = inside.1.max(inside.0);
+            self.moved.notify_all();
+            let (mut inside, _) = self.moved.wait_timeout_while(inside, wait, |i| i.1 < want).unwrap();
+            inside.0 -= 1;
+        }
+
+        fn most(&self) -> usize {
+            self.inside.lock().unwrap().1
+        }
+    }
+
+    /// Two threads ask at once for the copy of a buffer that has none, with the switch: both make one with no lock of
+    /// the table held (both are in the making together), one is stored and is the answer of both, the other is let go;
+    /// the entry keeps the upload its taken buffer had noted. Red before: the second waited for the first's write lock.
+    #[test]
+    fn two_threads_make_a_new_copy_at_once_and_both_get_the_one_stored() {
+        let at = 0x7a10_0000_0000u64;
+        insert(0x51, at, 8, Registered::Taken(true));
+        let room = Arc::new(Room::default());
+        let makings = Arc::new(AtomicUsize::new(0));
+        let lost = MADE[MADE_LOST].load(Ordering::Relaxed);
+        let ask = |room: Arc<Room>, makings: Arc<AtomicUsize>| {
+            std::thread::spawn(move || {
+                let _on = MakeUnlocked::forced(true);
+                let _maker = Maker::set(move |start, len| {
+                    makings.fetch_add(1, Ordering::Relaxed);
+                    room.wait_for(2, Duration::from_secs(3));
+                    Some(Shadow::unbacked(start, memory(), len, false))
+                });
+                find(at, 8)
+            })
+        };
+        let threads = [ask(room.clone(), makings.clone()), ask(room.clone(), makings.clone())];
+        let [a, b] = threads.map(|t| t.join().expect("no panic").expect("a copy"));
+        assert_eq!(room.most(), 2, "both made their copy at once, with no lock held");
+        assert_eq!(makings.load(Ordering::Relaxed), 2);
+        assert!(Arc::ptr_eq(&a, &b), "one copy is the answer of both");
+        {
+            let map = buffers_read();
+            let entry = &map[&(at, 0x51)];
+            assert!(entry.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, &a)), "the one stored");
+            assert!(entry.taken && entry.upload, "the upload the entry had noted is kept");
+        }
+        assert!(MADE[MADE_LOST].load(Ordering::Relaxed) > lost, "the other copy was let go, counted");
+        unregister(0x51, at);
+    }
+
+    /// While a thread makes a buffer's copy with the switch, another reads the table and notes a close of the taken
+    /// buffer with no wait, and finds no copy; threads that look while it is stored find it whole (its card side
+    /// registered before any can find it), and the close noted meanwhile is kept. Red before: they waited for the
+    /// making, which held the write lock.
+    #[test]
+    fn a_reader_during_a_making_finds_no_copy_and_does_not_wait_for_it() {
+        let at = 0x7a20_0000_0000u64;
+        insert(0x52, at, 8, Registered::Taken(false));
+        let (inside_tx, inside_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let go_rx = Mutex::new(go_rx);
+        let maker = std::thread::spawn(move || {
+            let _on = MakeUnlocked::forced(true);
+            let _maker = Maker::set(move |start, len| {
+                inside_tx.send(()).ok();
+                let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                Some(Shadow::unbacked(start, memory(), len, true))
+            });
+            find(at, 8)
+        });
+        inside_rx.recv_timeout(Duration::from_secs(5)).expect("the making began");
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let none = peek(at, 8).is_none();
+            seen_tx.send((none, taken_written(at))).ok();
+        });
+        let seen = seen_rx.recv_timeout(Duration::from_secs(2));
+        let stop = Arc::new(AtomicBool::new(false));
+        let watcher = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut half = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    if let Some(copy) = peek(at, 8) {
+                        let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&(Arc::as_ptr(&copy) as usize));
+                        half += usize::from(copy.card.is_none() || !carded);
+                    }
+                }
+                half
+            })
+        };
+        go_tx.send(()).ok();
+        let copy = maker.join().expect("no panic").expect("a copy");
+        std::thread::sleep(Duration::from_millis(20));
+        stop.store(true, Ordering::Relaxed);
+        reader.join().expect("no panic");
+        assert_eq!(watcher.join().expect("no panic"), 0, "a copy found is whole");
+        assert_eq!(seen.ok(), Some((true, Some(false))), "no wait, no copy yet, the close noted for the making");
+        assert!(peek(at, 8).is_some_and(|s| Arc::ptr_eq(&s, &copy)));
+        assert!(buffers_read()[&(at, 0x52)].upload, "the close noted while the copy was made is kept");
+        unregister(0x52, at);
+    }
+
+    /// A buffer let go and another registered at its address, of another length, while its copy is made with the
+    /// switch: the copy made for the old one is let go and the ask starts over, so the new buffer gets a copy of its
+    /// own length. (Mutation-checked: without the entry's re-check the old copy is stored.)
+    #[test]
+    fn a_buffer_changed_during_the_making_gets_a_copy_of_its_own() {
+        let at = 0x7a70_0000_0000u64;
+        insert(0x55, at, 8, Registered::Mirrored);
+        let (inside_tx, inside_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let go_rx = Mutex::new(go_rx);
+        let makings = Arc::new(AtomicUsize::new(0));
+        let maker = {
+            let makings = makings.clone();
+            std::thread::spawn(move || {
+                let _on = MakeUnlocked::forced(true);
+                let _maker = Maker::set(move |start, len| {
+                    if makings.fetch_add(1, Ordering::Relaxed) == 0 {
+                        inside_tx.send(()).ok();
+                        let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                    }
+                    Some(Shadow::unbacked(start, memory(), len, false))
+                });
+                find(at, 8)
+            })
+        };
+        inside_rx.recv_timeout(Duration::from_secs(5)).expect("the making began");
+        unregister(0x55, at);
+        insert(0x55, at, 0x40, Registered::Mirrored);
+        go_tx.send(()).ok();
+        let copy = maker.join().expect("no panic").expect("a copy");
+        assert_eq!(makings.load(Ordering::Relaxed), 2, "made again for the new buffer");
+        assert_eq!(copy.len, 0x40, "the new buffer's copy");
+        assert!(buffers_read()[&(at, 0x55)].shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, &copy)));
+        unregister(0x55, at);
+    }
+
+    /// Without the switch the copy is made under the table's write lock, as before; with it, with none held.
+    #[test]
+    fn the_switch_says_whether_the_copy_is_made_under_the_write_lock() {
+        for (on, at) in [(false, 0x7a30_0000_0000u64), (true, 0x7a40_0000_0000u64)] {
+            insert(0x53, at, 8, Registered::Mirrored);
+            let _switch = MakeUnlocked::forced(on);
+            let under = Arc::new(AtomicBool::new(false));
+            let _maker = {
+                let under = under.clone();
+                Maker::set(move |start, len| {
+                    // Held by this thread, the lock is never to be had; else it is, at one try or another.
+                    let held = (0..50).all(|_| {
+                        let no = BUFFERS.try_read().is_err();
+                        if no {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        no
+                    });
+                    under.store(held, Ordering::Relaxed);
+                    Some(Shadow::unbacked(start, memory(), len, false))
+                })
+            };
+            assert!(find(at, 8).is_some(), "switch {on}");
+            assert_eq!(under.load(Ordering::Relaxed), !on, "switch {on}: made under the write lock");
+            unregister(0x53, at);
+        }
+    }
+
+    /// A making is counted for the frame line, with its card side and how long it took, whichever way it is made;
+    /// without the switch it held the table's write lock as long. (Other tests make copies at the same time: the
+    /// counts only go up, no test takes them.) Red before: nothing was counted.
+    #[test]
+    fn a_making_is_counted_with_its_card_side_and_its_time() {
+        for (on, at) in [(false, 0x7a50_0000_0000u64), (true, 0x7a60_0000_0000u64)] {
+            insert(0x54, at, 8, Registered::Mirrored);
+            let _switch = MakeUnlocked::forced(on);
+            let _maker = Maker::set(|start, len| {
+                std::thread::sleep(Duration::from_millis(3));
+                Some(Shadow::unbacked(start, memory(), len, true))
+            });
+            let [made, carded] = [MADE_STORED, MADE_CARDED].map(|i| MADE[i].load(Ordering::Relaxed));
+            assert!(find(at, 8).is_some(), "switch {on}");
+            assert!(MADE[MADE_STORED].load(Ordering::Relaxed) > made, "switch {on}: counted");
+            assert!(MADE[MADE_CARDED].load(Ordering::Relaxed) > carded, "switch {on}: with its card side");
+            assert!(MADE[MADE_LONGEST].load(Ordering::Relaxed) >= 3_000, "switch {on}: the making's microseconds");
+            if !on {
+                assert!(MADE[MADE_HELD].load(Ordering::Relaxed) >= 3_000, "the write lock held through the making");
+            }
+            unregister(0x54, at);
+        }
+    }
+
+    /// The frame line's part: per frame of those given (one at least), the longest times in ms.
+    #[test]
+    fn the_line_says_the_makings_per_frame_and_the_longest_in_ms() {
+        assert_eq!(
+            made_text([50, 20, 5, 2_500, 1_200], 10, true),
+            "mirrored host copies made per frame (LEONIDA_SHADOW_MAKE_UNLOCKED=1): 5.00, 2.00 of them with a card side, \
+             0.50 made and let go (another's was stored first); the longest making 2.50 ms, the longest hold of the \
+             buffer table's write lock by one 1.20 ms"
+        );
+        assert!(made_text([3, 0, 0, 0, 0], 0, false).starts_with(
+            "mirrored host copies made per frame (LEONIDA_SHADOW_MAKE_UNLOCKED=0): 3.00, 0.00 of them"
+        ));
+    }
 }
 
 /// Titles also use memory outside any buffer object as GPU memory (

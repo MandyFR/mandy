@@ -1193,7 +1193,8 @@ may not fit: the store reached 5.8 GB on a 24 GB card and about 4 GB on an 8 GB 
     nor `owned_upload_held`. A taken buffer's bytes go up with `objfeed::owned_up` under the write lock, as before.
   - `Mirrored` copies are still made under the write lock, as before: their making (`note_carded`, the elision book in
     `shadow/elide`) is registered in the same place as the table's entry, and a copy made and let go would run
-    `elide_gone` for a copy `elide::made` never saw.
+    `elide_gone` for a copy `elide::made` never saw. (`LEONIDA_SHADOW_MAKE_UNLOCKED=1` makes them with no lock held, see
+    "Mirrored copies made with no lock of the table held".)
   - `Plan::Fed` is decided by `event_memory::on()` and the answer of `heapfeed::fed_for` (which refuses a buffer outside the
     fed part) and not by `feeding`/`heap_buffer` under the read lock: our `fed_for` makes its own decisions (`PART`, `beside`).
     Where it answers `None` the copy is the mirrored one.
@@ -1467,3 +1468,41 @@ steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `
     addition to the model, which has none.
   - No test of `mirror_by` in `By::Drain` (the slot waits and `stated_late` is filled): it needs a made `HostHeap`
     (a Vulkan device) and a texture the title fills and has stated written, so it is for the card test.
+
+## Mirrored copies made with no lock of the table held (`leonida-gpu` `shadow`), behind `LEONIDA_SHADOW_MAKE_UNLOCKED`
+
+- The model's `lookup` (ref-larp `crates/larp-gpu/src/shadow.rs:4454`) decides under the read lock, makes every copy with
+  no lock of the table held (`mirrored`, :4666, for any title memory) and stores it under the write lock with the entry
+  looked up again (:4535-4608): an entry that changed meanwhile starts the ask over, a copy another thread stored first
+  is the answer, and the copy made and not stored is let go with the table let go (`lost`, :4615). Ours did that for
+  the owned and fed copies only (`planned`, see "The one Shadow, step 2"); a mirrored copy, its buffer in the PC's
+  memory and with `LEONIDA_CARD_BUFFERS_MIN_KB` its committed buffer on the card, was made under the write lock, which
+  every recording thread's find waits for.
+- With `LEONIDA_SHADOW_MAKE_UNLOCKED=1` (`shadow::made_unlocked`) ours does the same for mirrored copies. Off (the
+  default) the path is the one before, unchanged but for the making being a function of its own (`mirrored`, the model's
+  name) and the counts of the frame line.
+- Where ours differs, and why:
+  - What `lookup` places before a mirrored copy is made (`placed_copy`: a copy of memory the GPU owns, `port::place_for`,
+    `inplace::place_for`) is still made under the write lock, as before, in a first look at the entry: the model has no
+    placements, and theirs (the fed heap's and twin's buffers, the buffer objects' card sides, port 1, in place) were
+    always made one at a time under that lock. Only when none applies is the lock let go and the mirrored copy made.
+    That first look does not count as a change of the table (`BUFFERS_CHANGED`) unless it stores a copy: it changes
+    nothing else, and each count voids every thread's remembered answers and every list's bound roots
+    (`answers`, `LEONIDA_FAST_BIND`), so a making counts once, as before and as in the model.
+  - `note_carded` and `elide_note_bounds` run for the copy stored, under the write lock before it is stored, as they
+    did: a thread that finds the copy finds it registered. A copy let go never ran them; its drop takes back what its
+    making counted (`LIVE`, `CARD_BYTES`), and `elide_gone` has nothing to take back for a copy never promoted.
+  - `Seen` holds the entry's end and class (taken or not), as ours did for `planned`; ours has no buffer objects in the
+    table. What the entry notes meanwhile (`upload`, by a write lock's close) is kept: only `shadow` is set.
+  - The model's `note_small`/`SMALL` counts and `LOST` (diagnostics) are not ported; the frame line of the copies in the
+    card's memory says, per frame, the mirrored copies made, those with a card side, those let go, the longest making
+    and the longest hold of the table's write lock by one (`made_report`), in release builds too.
+  - Our line "a buffer's host copy is in the card's memory" stays at `info` (the model's is at `debug`): the runs count it.
+    It is said where the copy is made, so with the switch a copy let go says it too (the frame line counts those).
+  - A copy let go gives back its card bytes (`CARD_BYTES`, at its drop) but not what `cardmem::may_place` allowed it
+    since the layer's last look at the card (`PLACED_SINCE`, with `LEONIDA_EVENT_MEMORY`): 64 KiB or more per copy
+    let go, until that look. The model's `may_place` counts the same way.
+- Tests: `shadow::make_unlocked_tests`: two threads at once get the one copy stored and the other is let go; a reader
+  during a making waits for nothing and finds the copy whole; the switch off makes it under the write lock; the
+  makings are counted for the line; all red before. A buffer changed during the making gets a copy of its own
+  (written after the code, mutation-checked: without the entry's re-check it fails).
