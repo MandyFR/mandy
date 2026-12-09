@@ -6993,10 +6993,22 @@ def run_gui() -> int:
             nav.grid(row=0, column=0, sticky="ns")
             nav.grid_propagate(False)
             nav.pack_propagate(False)
-            tk.Label(nav, text="Mandy", bg=NAV, fg=TEXT, font=("Segoe UI Semibold", 15), anchor="w",
-                     padx=0, pady=0).pack(fill="x", padx=px(16), pady=(px(16), 0))
-            tk.Label(nav, text=t("Launcher"), bg=NAV, fg=MUTED, font=("Segoe UI", 9),
-                     anchor="w").pack(fill="x", padx=px(16), pady=(0, px(16)))
+            head = tk.Frame(nav, bg=NAV)
+            head.pack(fill="x", padx=px(16), pady=(px(16), px(16)))
+            self.logo_photo = None
+            try:
+                self.logo_photo = tk.PhotoImage(file=os.path.join(REPO, "assets", "logo.png"))
+                step = max(1, self.logo_photo.width() // px(34))
+                self.logo_photo = self.logo_photo.subsample(step, step)
+                tk.Label(head, image=self.logo_photo, bg=NAV, bd=0).pack(side="left", padx=(0, px(10)))
+            except Exception:  # noqa: BLE001 (no logo: the name alone, as before)
+                self.logo_photo = None
+            title = tk.Frame(head, bg=NAV)
+            title.pack(side="left", fill="x")
+            tk.Label(title, text="Mandy", bg=NAV, fg=TEXT, font=("Segoe UI Semibold", 15), anchor="w",
+                     padx=0, pady=0).pack(fill="x")
+            tk.Label(title, text=t("Launcher"), bg=NAV, fg=MUTED, font=("Segoe UI", 9),
+                     anchor="w").pack(fill="x")
             # Diagnostic mode's pill (refresh_dred) and a quiet Turn off under its words. Empty for a normal start.
             self.dred_tag = tk.Frame(nav, bg=NAV)
             self.dred_tag.pack(fill="x", padx=px(16))
