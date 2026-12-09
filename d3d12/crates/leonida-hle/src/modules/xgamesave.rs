@@ -350,6 +350,12 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         let Some((name, display, blobs)) = load(&version)? else {
             continue;
         };
+        // A version of another container's name is not this container's, and must not retire its
+        // older versions below. (From Darner 2d960278, GPL-3.0, itself after an earlier port's
+        // fix.)
+        if !is_named_folder(dir, &name) {
+            continue;
+        }
         if !whole(&version, blobs.len())? {
             torn.push(number);
             continue;
@@ -395,6 +401,15 @@ fn remove_below(dir: &Path, number: u64) {
             whole_set().remove(&entry.path());
         }
     }
+}
+
+/// Whether `dir` is the folder [`container_dir`] gives container `name` (Windows folder names are
+/// compared without case).
+fn is_named_folder(dir: &Path, name: &str) -> bool {
+    let expected = container_dir(Path::new(""), name);
+    dir.file_name()
+        .zip(expected.file_name())
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
 }
 
 /// The version of container `name` in `dir`; none for a missing container
@@ -1831,6 +1846,38 @@ mod tests {
             // Read again: the new version stays the container.
             assert_eq!(state(root), after, "{what}: second read");
         }
+    }
+
+    /// A newer version of another container's name in a slot's folder is
+    /// not the slot's: it neither hides nor removes the slot's save, and the
+    /// next update goes above it (after Darner 2d960278).
+    #[test]
+    fn a_newer_version_of_another_name_keeps_the_slots_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let slot = container_dir(root, "Slot");
+        assert_eq!(update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]), S_OK);
+        commit(&slot, 2, "another slot", "", &[("a", Source::Data(b"wrong slot"))]).unwrap();
+
+        assert_eq!(state(root), old_state());
+        assert!(slot.join("v1").is_dir(), "a version of another name removed the slot's save");
+
+        assert_eq!(update(root, "three", &[("a", Some("third a"))]), S_OK);
+        assert!(slot.join("v3").is_dir());
+        let blobs = vec![("a".into(), "third a".into()), ("b".into(), "old b".into())];
+        assert_eq!(state(root), Some(("three".into(), blobs)));
+    }
+
+    /// The folder test is the one [`container_dir`] names, case aside.
+    #[test]
+    fn a_container_folder_is_known_by_its_name() {
+        let root = Path::new("saves");
+        let slot = container_dir(root, "Slot");
+        assert!(is_named_folder(&slot, "Slot"));
+        let upper = root.join(slot.file_name().unwrap().to_string_lossy().to_uppercase());
+        assert!(is_named_folder(&upper, "Slot"));
+        assert!(!is_named_folder(&slot, "Slot2"));
+        assert!(!is_named_folder(&container_dir(root, "Slot2"), "Slot"));
     }
 
     /// With no readable version at all, reads and updates fail and nothing
