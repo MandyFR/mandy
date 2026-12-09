@@ -400,7 +400,7 @@
   "The branch is not a valid git branch name (no spaces, no .., not starting with -).": "Das ist kein gültiger Git-Branchname (keine Leerzeichen, kein .., kein - am Anfang).",
   "Give the repository's full address, like https://host/owner/name.": "Gib die vollständige Adresse des Repositorys an, z. B. https://host/besitzer/name.",
   "Change it only if Mandy moves to a new address: GitHub, GitLab, Codeberg or any git server, and its branch. Saved with Save.": "Nur ändern, wenn Mandy umzieht: GitHub, GitLab, Codeberg oder ein beliebiger Git-Server, und dessen Branch. Wird mit Speichern übernommen.",
-  "Update Mandy moves this copy to the branch {branch}.": "Mandy aktualisieren wechselt diese Kopie auf den Branch {branch}.",
+  "Update Mandy switches this copy to the {branch} branch.": "Mandy aktualisieren wechselt diese Kopie auf den Branch {branch}.",
   "Update source set to {url}.": "Update-Quelle gesetzt auf {url}.",
   "Branch": "Branch",
   "The address has spaces.": "Die Adresse enthält Leerzeichen.",
@@ -667,5 +667,13 @@
   "nothing": "keine",
   "Options": "Optionen",
   "Game": "Spiel",
-  "Importing the files of {name} from {folder}": "{name}: Dateien aus {folder} werden importiert"
+  "Importing the files of {name} from {folder}": "{name}: Dateien aus {folder} werden importiert",
+  "Install Pillow (visual effects)": "Pillow installieren (visuelle Effekte)",
+  "Pillow is already installed: the window has its glass look.": "Pillow ist bereits installiert: das Fenster hat seinen Glaseffekt.",
+  "Pillow is already being installed.": "Pillow wird bereits installiert.",
+  "Installing Pillow (about 13 MB) ...": "Pillow wird installiert (etwa 13 MB) ...",
+  "The installed app carries Pillow already: there is nothing to install.": "Die installierte App enthält Pillow bereits: es gibt nichts zu installieren.",
+  "Visual rendering installed: it applies at the next start.": "Visuelle Darstellung installiert: sie gilt ab dem nächsten Start.",
+  "Visual rendering not installed: {reason}. The launcher stays flat and tries again in {days} days, or after an update.": "Visuelle Darstellung nicht installiert: {reason}. Der Launcher bleibt flach und versucht es in {days} Tagen oder nach einem Update erneut.",
+  "About 13 MB, for the window's glass look; the launcher runs flat without it and installs it by itself at a start": "Etwa 13 MB für die visuellen Effekte des Fensters; ohne Pillow bleibt der Launcher flach, und er installiert es beim Start selbst"
 }

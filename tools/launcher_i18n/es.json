@@ -400,7 +400,7 @@
   "The branch is not a valid git branch name (no spaces, no .., not starting with -).": "No es un nombre de rama git válido (sin espacios, sin .., sin - al principio).",
   "Give the repository's full address, like https://host/owner/name.": "Indica la dirección completa del repositorio, como https://host/propietario/nombre.",
   "Change it only if Mandy moves to a new address: GitHub, GitLab, Codeberg or any git server, and its branch. Saved with Save.": "Cámbialo solo si Mandy se muda: GitHub, GitLab, Codeberg o cualquier servidor git, y su rama. Se guarda con Guardar.",
-  "Update Mandy moves this copy to the branch {branch}.": "Actualizar Mandy pasa esta copia a la rama {branch}.",
+  "Update Mandy switches this copy to the {branch} branch.": "Actualizar Mandy cambia esta copia a la rama {branch}.",
   "Update source set to {url}.": "Fuente de actualizaciones: {url}.",
   "Branch": "Rama",
   "The address has spaces.": "La dirección tiene espacios.",
@@ -667,5 +667,13 @@
   "nothing": "ninguno",
   "Options": "Opciones",
   "Game": "Juego",
-  "Importing the files of {name} from {folder}": "Importando los archivos de {name} desde {folder}"
+  "Importing the files of {name} from {folder}": "Importando los archivos de {name} desde {folder}",
+  "Install Pillow (visual effects)": "Instalar Pillow (efectos visuales)",
+  "Pillow is already installed: the window has its glass look.": "Pillow ya está instalado: la ventana tiene su efecto cristal.",
+  "Pillow is already being installed.": "Pillow ya se está instalando.",
+  "Installing Pillow (about 13 MB) ...": "Instalando Pillow (unos 13 MB) ...",
+  "The installed app carries Pillow already: there is nothing to install.": "La aplicación instalada ya incluye Pillow: no hay nada que instalar.",
+  "Visual rendering installed: it applies at the next start.": "Representación visual instalada: se aplica en el próximo inicio.",
+  "Visual rendering not installed: {reason}. The launcher stays flat and tries again in {days} days, or after an update.": "Representación visual no instalada: {reason}. El lanzador sigue plano y lo reintentará en {days} días o tras una actualización.",
+  "About 13 MB, for the window's glass look; the launcher runs flat without it and installs it by itself at a start": "Unos 13 MB, para el efecto visual de la ventana; sin él el lanzador queda plano, y lo instala él mismo al iniciar"
 }

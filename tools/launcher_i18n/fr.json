@@ -400,7 +400,7 @@
   "The branch is not a valid git branch name (no spaces, no .., not starting with -).": "Ce n'est pas un nom de branche git valide (pas d'espaces, pas de .., pas de - au début).",
   "Give the repository's full address, like https://host/owner/name.": "Donnez l'adresse complète du dépôt, comme https://hôte/propriétaire/nom.",
   "Change it only if Mandy moves to a new address: GitHub, GitLab, Codeberg or any git server, and its branch. Saved with Save.": "À changer seulement si Mandy déménage : GitHub, GitLab, Codeberg ou n'importe quel serveur git, et sa branche. Enregistré avec Enregistrer.",
-  "Update Mandy moves this copy to the branch {branch}.": "Mettre à jour Mandy passe cette copie sur la branche {branch}.",
+  "Update Mandy switches this copy to the {branch} branch.": "Mettre à jour Mandy bascule cette copie sur la branche {branch}.",
   "Update source set to {url}.": "Source des mises à jour : {url}.",
   "Branch": "Branche",
   "The address has spaces.": "L'adresse contient des espaces.",
@@ -667,5 +667,13 @@
   "nothing": "aucun",
   "Options": "Options",
   "Game": "Jeu",
-  "Importing the files of {name} from {folder}": "Importation des fichiers de {name} depuis {folder}"
+  "Importing the files of {name} from {folder}": "Importation des fichiers de {name} depuis {folder}",
+  "Install Pillow (visual effects)": "Installer Pillow (effets visuels)",
+  "Pillow is already installed: the window has its glass look.": "Pillow est déjà installé : la fenêtre a son rendu verre.",
+  "Pillow is already being installed.": "Pillow est déjà en cours d'installation.",
+  "Installing Pillow (about 13 MB) ...": "Installation de Pillow (environ 13 Mo) ...",
+  "The installed app carries Pillow already: there is nothing to install.": "L'application installée contient déjà Pillow : il n'y a rien à installer.",
+  "Visual rendering installed: it applies at the next start.": "Rendu visuel installé : il s'applique au prochain démarrage.",
+  "Visual rendering not installed: {reason}. The launcher stays flat and tries again in {days} days, or after an update.": "Rendu visuel non installé : {reason}. Le lanceur reste en plat et réessaie dans {days} jours, ou après une mise à jour.",
+  "About 13 MB, for the window's glass look; the launcher runs flat without it and installs it by itself at a start": "Environ 13 Mo, pour le rendu visuel de la fenêtre ; sans lui le lanceur reste plat, et il l'installe de lui-même au démarrage"
 }

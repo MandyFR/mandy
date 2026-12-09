@@ -202,7 +202,8 @@ python -I tools/rdna2spirv.py <work>/shaders/dxbc/disasm --out <scratch> --shard
   are the texture and model tools that import numpy or Pillow: `bc_feature.py`, `amd_swizzle.py`,
   `tile_probe.py`, `swizzle_search.py`, `tex_export.py`, `tex_mode_probe.py`, `calibrated_texture.py`,
   `world_grid_atlas.py`, `tex_headers.py` and `skinned_glb.py` (the last two fall back to the
-  standard library when numpy is absent).
+  standard library when numpy is absent), and `leonida_launcher.py` (Pillow for the window's glass look: it keeps
+  its flat look when the import fails).
 - Keep `make_game.py` working on Windows first: paths through `os.path`, no bash in the build.
 - Follow the shared coding, line-ending and report-path rules in [CONTRIBUTING.md](CONTRIBUTING.md#working-on-the-code),
   and the AI-assistance/model disclosure rules in [CONTRIBUTING.md](CONTRIBUTING.md#ai-assisted-contributions).
