@@ -1,26 +1,23 @@
 //! Compiled host pipelines kept on disk one file each: the driver's own blob
 //! of a pipeline (`ID3D12PipelineState::GetCachedBlob`), handed back to the
 //! driver when the same pipeline is made again (`CachedPSO`, a
-//! `D3D12_CACHED_PIPELINE_STATE`). `LEONIDA_PIPELINE_BLOBS` (on unless `0`): this store
-//! keeps the named host pipelines and the pipeline library
-//! ([`super::library`]) is neither loaded nor saved. On by default on this
-//! line (the test line, beta2); `0`: the library, as before. A first run
-//! with no blob folder yet fills it (the writer makes the folders).
+//! `D3D12_CACHED_PIPELINE_STATE`). This store is where the named host
+//! pipelines are kept ([`super::library`] names them). A first run with no
+//! blob folder yet fills it (the writer makes the folders).
 //!
-//! Why: the library is one file written whole at every save (1.3 GB and
-//! more), so it is not written while the title runs once it is larger than
-//! `LEONIDA_LIBRARY_PLAY_SAVE_MB`, and a run that ends badly loses every
-//! pipeline it compiled; its mapped pages read as zeros after a replace took
-//! three runs' devices (72, 73, 82). A blob is written once, by itself,
+//! Why: the D3D12 pipeline library earlier builds kept them in was one file
+//! written whole at every save (1.3 GB and more), so it was not written
+//! while the title ran once it was large, and a run that ended badly lost
+//! every pipeline it compiled; its mapped pages read as zeros after a
+//! replace took three runs' devices (72, 73, 82). A blob is written once, by itself,
 //! shortly after its pipeline is made, and nothing written is written again
 //! unless the driver refused it. The driver's own cache on disk (DXCache) is
 //! left as it is, beside this one.
 //!
-//! - Names: those of the library ([`super::library::name`]), static samplers
+//! - Names: [`super::library::name`], static samplers
 //!   included: on NVIDIA a pipeline with static samplers is kept only under
 //!   a name that holds their places, or not at all ([`super::places`]). A
-//!   blob is handed back as it was stored, the same hazard as a library
-//!   entry, so the same rule decides.
+//!   blob is handed back as it was stored ([`super::library::allows_static_samplers`]).
 //! - Files: under the cache folder, in a folder for the card and the driver
 //!   ([`BlobScope::folder`]), then a folder for the name's first two hex
 //!   digits, then `<name>.pso`. Each file is [`TAG`], the blob's length (u64,
@@ -51,29 +48,11 @@
 //!   state).
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-
-/// Whether `LEONIDA_PIPELINE_BLOBS` turns the blob store on: unset (on by
-/// default), or set to anything but `0`, `off` or `false`.
-fn switch(value: Option<&OsStr>) -> bool {
-    value.is_none_or(|v| {
-        let v = v.to_string_lossy();
-        let v = v.trim();
-        !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
-    })
-}
-
-/// Whether named host pipelines are kept as blobs (`LEONIDA_PIPELINE_BLOBS`, on
-/// unless `0`: then in the pipeline library, as before).
-pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| switch(std::env::var_os("LEONIDA_PIPELINE_BLOBS").as_deref()))
-}
 
 /// The card and driver a blob was made by: blobs of each are kept in a folder
 /// of their own ([`crate::host::Host::pipeline_identity`]).
@@ -293,13 +272,9 @@ fn remove_temporaries(dir: &Path) {
     }
 }
 
-/// This run's store: `None` while there is no host device, or with the
-/// switch off.
+/// This run's store: `None` while there is no host device.
 pub(super) fn store() -> Option<&'static Store> {
     static STORE: OnceLock<Option<Store>> = OnceLock::new();
-    if !on() {
-        return None;
-    }
     STORE
         .get_or_init(|| {
             let host = crate::host::host()?;
@@ -312,7 +287,7 @@ pub(super) fn store() -> Option<&'static Store> {
             });
             match &dir {
                 Some(dir) => {
-                    tracing::info!(folder = %dir.display(), "pipeline blobs: host pipelines are kept as blobs (LEONIDA_PIPELINE_BLOBS=0: in the library)");
+                    tracing::info!(folder = %dir.display(), "pipeline blobs: host pipelines are kept as blobs");
                     let dir = dir.clone();
                     let _ = std::thread::Builder::new()
                         .name("leonida-pipeline-blobs-tidy".into())
@@ -651,17 +626,6 @@ mod tests {
     const NAME: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
 
     #[test]
-    fn the_switch_is_on_unless_turned_off() {
-        assert!(switch(None));
-        assert!(switch(Some(OsStr::new("1"))));
-        assert!(switch(Some(OsStr::new("yes"))));
-        assert!(!switch(Some(OsStr::new("0"))));
-        assert!(!switch(Some(OsStr::new(" 0 "))));
-        assert!(!switch(Some(OsStr::new("OFF"))));
-        assert!(!switch(Some(OsStr::new("false"))));
-    }
-
-    #[test]
     fn a_file_reads_back_as_its_blob() {
         let blob = b"a blob of the driver's".repeat(40);
         let bytes = file_bytes(&blob);
@@ -742,7 +706,7 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
-        assert_eq!(beside, [OsStr::new(&format!("{NAME}.pso"))]);
+        assert_eq!(beside, [std::ffi::OsStr::new(&format!("{NAME}.pso"))]);
         // Not written over unless asked.
         let began = Instant::now();
         while store.waiting().contains_key(NAME) {
