@@ -40,10 +40,11 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
-/// Asked once a second.
+/// Asked once a second. With [`vram_cap_mb`] set, the budget is the smaller
+/// one it names.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
-    let limit = spares(memory, crate::host::keep_freed() && !pressure);
+    let limit = spare_limit(memory, vram_cap_mb());
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
@@ -75,7 +76,68 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     );
 }
 
+/// How many empty blocks stay ([`spares`]) by the card's memory as the cap
+/// ([`vram_cap_mb`]) counts it: while freed memory is kept
+/// ([`crate::host::keep_freed`]) and nothing is pressured.
+fn spare_limit(memory: Option<[u64; 4]>, cap_mb: Option<u64>) -> usize {
+    let keep = crate::host::keep_freed() && !crate::residency::pressured();
+    spare_limit_by(memory, cap_mb, keep)
+}
+
+/// [`spare_limit`] for a card whose memory is `memory`, with its freed
+/// memory kept (`keep`) or not: asked with the state of the PC given, as the
+/// tests do.
+fn spare_limit_by(memory: Option<[u64; 4]>, cap_mb: Option<u64>, keep: bool) -> usize {
+    spares(capped(memory, cap_mb), keep)
+}
+
 pub(crate) mod small;
+
+/// `LEONIDA_VRAM_BUDGET_MB=<MB>`: the card's budget as the spare-block rule ([`spares`]) counts it when the
+/// system gives more: empty blocks are kept only while the card's memory in use is under 85 % of this, so a
+/// lower number lets them go sooner and leaves room for what the card needs besides our blocks. Unset, or
+/// anything but whole megabytes over 0: the budget the system gives. `LEONIDA_AB` can turn it. The staging
+/// pool's empty blocks follow the same limit.
+fn vram_cap_mb() -> Option<u64> {
+    static SET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let set = *SET.get_or_init(cap_set);
+    // By turns under `LEONIDA_AB`: the phase says whether the switch counts.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let picked = crate::ab::pick("LEONIDA_VRAM_BUDGET_MB");
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    let picked = None;
+    counted(set, picked)
+}
+
+/// The cap `LEONIDA_VRAM_BUDGET_MB` sets now ([`vram_cap_mb`] reads it once).
+fn cap_set() -> Option<u64> {
+    budget_mb(std::env::var("LEONIDA_VRAM_BUDGET_MB").ok().as_deref())
+}
+
+/// [`vram_cap_mb`] from the variable's value: whole megabytes over 0, else none.
+fn budget_mb(text: Option<&str>) -> Option<u64> {
+    let mb = text.and_then(|v| v.trim().parse().ok())?;
+    (mb > 0).then_some(mb)
+}
+
+/// The cap in use: the switch's, unless a turn under `LEONIDA_AB` has it off (`picked`).
+fn counted(set: Option<u64>, picked: Option<bool>) -> Option<u64> {
+    match picked {
+        Some(false) => None,
+        _ => set,
+    }
+}
+
+/// `memory` ([`crate::host::Host::video_memory`]) with the card's budget no
+/// more than `cap_mb` ([`vram_cap_mb`]).
+fn capped(memory: Option<[u64; 4]>, cap_mb: Option<u64>) -> Option<[u64; 4]> {
+    let Some(cap) = cap_mb.map(|mb| mb.saturating_mul(1 << 20)) else {
+        return memory;
+    };
+    memory.map(|[budget, used, shared_budget, shared_used]| {
+        [budget.min(cap), used, shared_budget, shared_used]
+    })
+}
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
@@ -1068,6 +1130,106 @@ mod tests {
         assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
         assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
+    }
+
+    #[test]
+    fn a_budget_set_by_the_user_only_ever_lowers_the_cards() {
+        const MB: u64 = 1 << 20;
+        let system = Some([7381 * MB, 6000 * MB, 100, 200]);
+        assert_eq!(
+            capped(system, None),
+            system,
+            "no switch: what the system gives"
+        );
+        assert_eq!(
+            capped(system, Some(9000)),
+            system,
+            "a higher number does not raise it"
+        );
+        assert_eq!(
+            capped(system, Some(5000)),
+            Some([5000 * MB, 6000 * MB, 100, 200])
+        );
+        assert_eq!(
+            capped(None, Some(5000)),
+            None,
+            "no numbers of the card: none still"
+        );
+        // 6,000 MB in use is 81 % of what the system gives: the blocks stay; of 6,400 MB it is 94 %: they go.
+        assert_eq!(spares(system, true), SPARE_KEPT);
+        assert_eq!(spares(capped(system, Some(6400)), true), SPARE);
+        assert_eq!(
+            spares(capped(system, Some(6400)), false),
+            SPARE,
+            "nothing kept: as before"
+        );
+        assert_eq!(spares(capped(None, Some(6400)), true), SPARE);
+    }
+
+    #[test]
+    fn the_switch_is_whole_megabytes_over_zero() {
+        assert_eq!(budget_mb(None), None);
+        assert_eq!(budget_mb(Some("")), None);
+        assert_eq!(budget_mb(Some("0")), None);
+        assert_eq!(budget_mb(Some("-1")), None);
+        assert_eq!(budget_mb(Some("6000.5")), None);
+        assert_eq!(budget_mb(Some("much")), None);
+        assert_eq!(budget_mb(Some("6000")), Some(6000));
+        assert_eq!(budget_mb(Some(" 6000 ")), Some(6000));
+        assert_eq!(budget_mb(Some("+6000")), Some(6000));
+    }
+
+    #[test]
+    fn a_turn_under_leonida_ab_decides_whether_the_switch_counts() {
+        assert_eq!(
+            counted(Some(6000), None),
+            Some(6000),
+            "not named in LEONIDA_AB: as set"
+        );
+        assert_eq!(counted(Some(6000), Some(true)), Some(6000));
+        assert_eq!(
+            counted(Some(6000), Some(false)),
+            None,
+            "the phase without it: the system's budget"
+        );
+        assert_eq!(
+            counted(None, Some(true)),
+            None,
+            "nothing set: a phase cannot set it"
+        );
+    }
+
+    /// `LEONIDA_VRAM_BUDGET_MB` is read from the environment.
+    #[test]
+    fn the_cap_comes_from_its_variable() {
+        // SAFETY: the system locks the process's environment block; no other
+        // test reads this variable.
+        unsafe { std::env::set_var("LEONIDA_VRAM_BUDGET_MB", "6000") };
+        let set = cap_set();
+        unsafe { std::env::remove_var("LEONIDA_VRAM_BUDGET_MB") };
+        assert_eq!(set, Some(6000));
+    }
+
+    /// The limit [`room`] sets counts the cap: with the card at 6,000 MB of
+    /// 7,381 MB in use and freed memory kept, two empty blocks by a 6,400 MB
+    /// cap, where 9,000 MB or none leaves the kept number; with nothing kept,
+    /// the cap changes nothing. The state of the PC is given, so this holds
+    /// on any machine.
+    #[test]
+    fn the_limit_room_sets_counts_the_cap() {
+        let system = Some([7381 << 20, 6000 << 20, 100 << 20, 200 << 20]);
+        assert_eq!(spare_limit_by(system, Some(6400), true), SPARE);
+        assert_eq!(
+            spare_limit_by(system, Some(9000), true),
+            SPARE_KEPT,
+            "a cap above what the system gives: its budget, and the card under 85 % of it"
+        );
+        assert_eq!(
+            spare_limit_by(system, Some(6400), false),
+            SPARE,
+            "nothing kept: the cap changes nothing"
+        );
+        assert_eq!(spare_limit_by(system, None, false), SPARE);
     }
 
     #[test]

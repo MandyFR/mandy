@@ -1118,7 +1118,7 @@ pub(super) fn allows_static_samplers(host: &crate::host::Host) -> bool {
 }
 
 /// Writes the library and the early list if pipelines were added since the
-/// last save and `SAVE_EVERY` has passed (or `now`).
+/// last save and [`save_every`] has passed (or `now`).
 /// The largest library ([`save`]) written while the title runs, in bytes (`LEONIDA_LIBRARY_PLAY_SAVE_MB`, 256 when
 /// unset; a large value writes it whatever its size, as before). Larger, it is written at the end of the run only.
 fn in_play_most() -> u64 {
@@ -1138,9 +1138,51 @@ pub(crate) fn save_now() {
     save(true);
 }
 
+/// The time between two saves a worker asks for after a pipeline (`LEONIDA_PIPELINE_SAVE_EVERY=<seconds>`; unset or
+/// not a whole number: 20, as before; `0`: none, only the saves asked for `now`, at the end of the run and the
+/// menu's). OreoFR 2026-12-09: on an RTX 4070 Laptop three of the six worst stalls of a 300 s autopilot run (887,
+/// 217 and 239 ms) fell in the five seconds of one of these saves; the switch is there to measure it.
+fn save_every() -> Option<std::time::Duration> {
+    static EVERY: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| save_every_for(std::env::var("LEONIDA_PIPELINE_SAVE_EVERY").ok().as_deref()))
+}
+
+fn save_every_for(value: Option<&str>) -> Option<std::time::Duration> {
+    match value.map(str::trim).and_then(|v| v.parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(s) => Some(std::time::Duration::from_secs(s)),
+        None => Some(std::time::Duration::from_secs(20)),
+    }
+}
+
+#[cfg(test)]
+mod save_every_tests {
+    use super::save_every_for;
+    use std::time::Duration;
+
+    #[test]
+    fn the_save_interval_is_20_s_unless_set() {
+        assert_eq!(save_every_for(None), Some(Duration::from_secs(20)));
+        assert_eq!(save_every_for(Some("")), Some(Duration::from_secs(20)));
+        assert_eq!(save_every_for(Some("soon")), Some(Duration::from_secs(20)));
+        assert_eq!(save_every_for(Some(" 120 ")), Some(Duration::from_secs(120)));
+        assert_eq!(save_every_for(Some("0")), None);
+    }
+}
+
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+    // `LEONIDA_PIPELINE_SAVE_EVERY=0`: a worker's save after a pipeline is not made; only those asked for `now`.
+    let Some(save_every) = save_every() else {
+        if !now {
+            return;
+        }
+        return save_with(now, &LAST, std::time::Duration::ZERO);
+    };
+    save_with(now, &LAST, save_every);
+}
+
+fn save_with(now: bool, last_save: &Mutex<Option<std::time::Instant>>, save_every: std::time::Duration) {
     let Some(dir) = DIR.get() else { return };
     // With the blobs on there is no library: the writer writes them, a save waits for it and writes the lists.
     let blobs = super::blobs::on();
@@ -1167,9 +1209,9 @@ pub(crate) fn save(now: bool) {
         return;
     }
     {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = last_save.lock().unwrap_or_else(|e| e.into_inner());
         // (While the book is made at the menu the whole library is written, but not every 20 s.)
-        let every = if super::make::precompiling() { SAVE_EVERY * 6 } else { SAVE_EVERY };
+        let every = if super::make::precompiling() { save_every * 6 } else { save_every };
         if !now && last.is_some_and(|t| t.elapsed() < every) {
             return;
         }

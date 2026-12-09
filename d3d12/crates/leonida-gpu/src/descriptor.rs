@@ -1417,14 +1417,11 @@ fn words_for(view: View) -> [u32; 2] {
             }
             View::Placed(unordered, resource, desc) => {
                 let (shape, address) = shape_of(*unordered, resource, desc);
-                if address >> PLACED_ADDRESS_BITS == 0 {
-                    // Nearly every placed view has a shape seen before.
-                    let known = views_read().shape_index.get(&shape).copied();
-                    let shape = known.or_else(|| views_write().shape(shape));
-                    if let Some(shape) = shape {
-                        NAMED_WHOLE[1].fetch_add(1, Relaxed);
-                        return placed_words(shape, address);
-                    }
+                if address >> PLACED_ADDRESS_BITS == 0
+                    && let Some(shape) = shape_number(shape)
+                {
+                    NAMED_WHOLE[1].fetch_add(1, Relaxed);
+                    return placed_words(shape, address);
                 }
             }
             _ => {}
@@ -1435,6 +1432,71 @@ fn words_for(view: View) -> [u32; 2] {
         return words;
     }
     views_write().entry(view)
+}
+
+/// The number of `shape` among the shapes of placed views, or `None` when full.
+/// Shapes only grow in [`Views::shapes`] and never change number, so each thread
+/// caches the shape numbers it has looked up in [`SHAPES_WRITTEN`].
+fn shape_number(shape: Shape) -> Option<u32> {
+    if !shape_cache() {
+        return shape_number_locked(shape);
+    }
+    let slot = shape_slot(&shape);
+    let kept = SHAPES_WRITTEN.with_borrow(|written| match written.get(slot) {
+        Some(Some((seen, number))) if *seen == shape => Some(*number),
+        _ => None,
+    });
+    shape_cache_counted(kept.is_some());
+    if kept.is_some() {
+        return kept;
+    }
+    let number = shape_number_locked(shape)?;
+    SHAPES_WRITTEN.with_borrow_mut(|written| {
+        if written.is_empty() {
+            written.resize(SHAPES_WRITTEN_SLOTS, None);
+        }
+        written[slot] = Some((shape, number));
+    });
+    Some(number)
+}
+
+/// Looks up or inserts `shape` under the [`VIEWS`] lock.
+fn shape_number_locked(shape: Shape) -> Option<u32> {
+    let known = views_read().shape_index.get(&shape).copied();
+    known.or_else(|| views_write().shape(shape))
+}
+
+/// Whether [`shape_number`] caches shape numbers per thread (`LEONIDA_SHAPE_CACHE=0`
+/// reads the shared [`VIEWS`] table directly; by turns under A/B).
+fn shape_cache() -> bool {
+    #[cfg(test)]
+    if let Some(on) = SHAPE_CACHE_TEST.get() {
+        return on;
+    }
+    #[cfg(windows)]
+    {
+        crate::toggled!("LEONIDA_SHAPE_CACHE")
+    }
+    #[cfg(not(windows))]
+    {
+        static ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("LEONIDA_SHAPE_CACHE").is_none_or(|v| v != "0"));
+        *ON
+    }
+}
+
+/// Entries in the per-thread placed-view shape cache ([`SHAPES_WRITTEN`]); power of two.
+const SHAPES_WRITTEN_SLOTS: usize = 1 << 12;
+
+/// Direct-mapped slot index for `shape` in [`SHAPES_WRITTEN`].
+fn shape_slot(&(unordered, resource, rest): &Shape) -> usize {
+    const BITS: u32 = SHAPES_WRITTEN_SLOTS.trailing_zeros();
+    let mut hash = u64::from(unordered);
+    for pair in resource.chunks_exact(2).chain(rest.chunks_exact(2)) {
+        let words = u64::from(pair[0]) | u64::from(pair[1]) << 32;
+        hash = (hash.rotate_left(5) ^ words).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    (hash >> (u64::BITS - BITS)) as usize
 }
 
 fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
@@ -1503,6 +1565,8 @@ pub(crate) fn list_lock_fast() -> bool {
 thread_local! {
     /// A test's own setting of [`list_lock_fast`] on its thread.
     pub(crate) static LIST_LOCK_FAST_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's own override for [`shape_cache`] on the current thread.
+    static SHAPE_CACHE_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Slots in a page of [`Slots`].
@@ -1874,14 +1938,32 @@ thread_local! {
     static SHAPES_SEEN: std::cell::RefCell<Vec<Option<Shape>>> = const { std::cell::RefCell::new(Vec::new()) };
     /// This thread's answers from the cache and reads under the lock, not yet in [`VIEW_CACHE_COUNTS`].
     static VIEW_CACHE_LOCAL: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+    /// Direct-mapped cache of placed-view shape numbers this thread resolved ([`shape_number`]).
+    static SHAPES_WRITTEN: std::cell::RefCell<Vec<Option<(Shape, u32)>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// This thread's buffered hits/misses not yet flushed to [`SHAPE_CACHE_COUNTS`].
+    static SHAPE_CACHE_LOCAL: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// The views [`view_at`] answered from this thread's cache, and those it read under the lock with the cache on,
 /// since the start (added 1,024 at a time).
 pub(crate) static VIEW_CACHE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Placed-view shape hits in the writer's thread cache (`[0]`) vs table reads (`[1]`), flushed in 1,024-step batches.
+pub(crate) static SHAPE_CACHE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 fn view_cache_counted(hit: bool) {
-    VIEW_CACHE_LOCAL.with(|local| {
+    counted(&VIEW_CACHE_LOCAL, &VIEW_CACHE_COUNTS, hit);
+}
+
+fn shape_cache_counted(hit: bool) {
+    counted(&SHAPE_CACHE_LOCAL, &SHAPE_CACHE_COUNTS, hit);
+}
+
+fn counted(
+    local: &'static std::thread::LocalKey<std::cell::Cell<(u32, u32)>>,
+    totals: &[std::sync::atomic::AtomicU64; 2],
+    hit: bool,
+) {
+    local.with(|local| {
         let (mut hits, mut misses) = local.get();
         if hit {
             hits += 1;
@@ -1890,8 +1972,8 @@ fn view_cache_counted(hit: bool) {
         }
         if hits + misses >= 1024 {
             use std::sync::atomic::Ordering::Relaxed;
-            VIEW_CACHE_COUNTS[0].fetch_add(u64::from(hits), Relaxed);
-            VIEW_CACHE_COUNTS[1].fetch_add(u64::from(misses), Relaxed);
+            totals[0].fetch_add(u64::from(hits), Relaxed);
+            totals[1].fetch_add(u64::from(misses), Relaxed);
             (hits, misses) = (0, 0);
         }
         local.set((hits, misses));
@@ -3786,6 +3868,91 @@ mod tests {
         let View::Placed(unordered, resource, desc) = view else { unreachable!() };
         let (shape, address) = shape_of(*unordered, resource, desc);
         placed_words(views_write().shape(shape).expect("room for a shape"), address)
+    }
+
+    fn second_view_while_the_table_is_held(cache: bool, wait: std::time::Duration) -> ([u32; 2], Option<[u32; 2]>) {
+        use std::sync::mpsc::channel;
+        let (first, second) = (placed_view(0x7e, 0x7a10_0000), placed_view(0x7e, 0x7a20_0000));
+        let ((first_tx, first_rx), (go_tx, go_rx)) = (channel(), channel::<()>());
+        let ((held_tx, held_rx), (release_tx, release_rx)) = (channel(), channel::<()>());
+        let (second_tx, second_rx) = channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                SHAPE_CACHE_TEST.set(Some(cache));
+                first_tx.send(words_for(first)).unwrap();
+                go_rx.recv().unwrap();
+                second_tx.send(words_for(second)).unwrap();
+            });
+            let before = first_rx.recv().expect("the first view is written");
+            scope.spawn(move || {
+                let held = views_write();
+                held_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                drop(held);
+            });
+            held_rx.recv().expect("the table is held");
+            go_tx.send(()).unwrap();
+            let answered = second_rx.recv_timeout(wait).ok();
+            release_tx.send(()).unwrap();
+            (before, answered)
+        })
+    }
+
+    #[test]
+    fn a_shape_written_before_is_found_without_the_views_lock() {
+        if !inline() {
+            return;
+        }
+        let (before, answered) = second_view_while_the_table_is_held(true, std::time::Duration::from_secs(10));
+        let answered = answered.expect("the second view of a shape waited for the table's lock");
+        assert_eq!(words_kind(before), PLACED);
+        assert_eq!(words_kind(answered), PLACED);
+        assert_eq!(words_shape(answered), words_shape(before), "one shape, one number");
+        assert_eq!(view_at(answered[0], answered[1]), Some(placed_view(0x7e, 0x7a20_0000)));
+    }
+
+    #[test]
+    fn without_the_shape_cache_the_second_view_waits_for_the_views_lock() {
+        if !inline() {
+            return;
+        }
+        let (before, answered) = second_view_while_the_table_is_held(false, std::time::Duration::from_millis(400));
+        assert_eq!(answered, None, "no cache: the table is asked, and it is held");
+        let again = words_for(placed_view(0x7e, 0x7a20_0000));
+        assert_eq!(words_shape(again), words_shape(before), "one shape, one number");
+    }
+
+    #[test]
+    fn shape_number_from_the_cache_matches_the_table() {
+        let View::Placed(unordered, resource, desc) = placed_view(0x7f, 0x7a30_0000) else { unreachable!() };
+        let (shape, _) = shape_of(unordered, &resource, &desc);
+        let (uncached, populated, cached, locked, slot_value) = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    SHAPE_CACHE_TEST.set(Some(false));
+                    let uncached = shape_number(shape).expect("room for a shape");
+                    SHAPE_CACHE_TEST.set(Some(true));
+                    let populated = shape_number(shape).expect("room for a shape");
+                    let slot_value = SHAPES_WRITTEN.with_borrow(|written| written[shape_slot(&shape)]);
+                    let cached = shape_number(shape).expect("room for a shape");
+                    let locked = shape_number_locked(shape).expect("room for a shape");
+                    (uncached, populated, cached, locked, slot_value)
+                })
+                .join()
+                .unwrap()
+        });
+        assert_eq!(slot_value, Some((shape, uncached)));
+        assert_eq!(populated, uncached);
+        assert_eq!(cached, uncached);
+        assert_eq!(cached, locked);
+    }
+
+    fn words_kind(words: [u32; 2]) -> u32 {
+        words[1] >> KIND_SHIFT
+    }
+
+    fn words_shape(words: [u32; 2]) -> u64 {
+        payload(words[0], words[1]) >> PLACED_ADDRESS_BITS
     }
 
     /// A view with `n` in every word, of a kind that changes with every other `n`: words of two of them are the

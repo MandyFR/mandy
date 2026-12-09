@@ -27,6 +27,8 @@ mod aftermath;
 #[cfg(all(windows, feature = "aftermath"))]
 mod pix;
 #[cfg(windows)]
+mod antilag;
+#[cfg(windows)]
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
@@ -252,6 +254,8 @@ mod sampler;
 mod stall;
 #[cfg(windows)]
 pub mod shader_cache;
+#[cfg(windows)]
+mod shader_replace;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]

@@ -54,6 +54,12 @@ went with it. A `#N` from before that date is an **old** number and links nowher
   reference covering Python stdlib (`python -I tests/test_<name>.py`) vs `pytest` (`python -m pytest` for files using
   `tests/requirements.txt` or without `__main__`), docs checks, viewer `.cjs` tests, the semantic translator suite,
   `rpf9dump`, `runtime/` CMake/CTest, `d3d12/` Cargo, and `launcher/native/`.
+- **Local test hygiene:** keep test state out of the real user profile. Use a throw-away `APPDATA`, `LOCALAPPDATA`,
+  `XDG_CONFIG_HOME` (copy the setup in `tests/test_leonida_launcher.py`) and pass an explicit temporary
+  desktop to shortcut tests as `DesktopShortcutTests` does; never let a test write
+  `%APPDATA%\Leonida\launcher.json` or a Desktop shortcut for the person running it. Tk tests need a display: report
+  "skipped (no display)", not “passed”. Keep caches, work folders and logs outside the repository, and run
+  `python -I scripts/check_no_game_data.py` before and after.
 - **GPU and pipeline tests:** small hand-written RDNA2 programs in `runtime/test/shaders` (`build.py` with `llvm-mc`
   from LLVM 21+, `check.py` on your GPU; see [docs/testing.md](docs/testing.md)). The optional
   `vk_pipeline_check <spirv dir> [cache.bin] [--jobs N]` builds a module (and compute pipeline) for every translated

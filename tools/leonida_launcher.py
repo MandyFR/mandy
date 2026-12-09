@@ -201,7 +201,7 @@ DEFAULTS: dict = {
     "frame_gen": 0,          # -FrameGen <n>, 0 = the script's own choice (2x on RTX 40 and 50 with NVIDIA's files)
     "no_frame_gen": False,   # -NoFrameGen: none at all (with frame_gen 0)
     "fsr_frame_gen": False,  # -FsrFrameGen: AMD's FSR 3 frame generation instead of DLSS's
-    "fg_limit": "",          # LEONIDA_FG_LIMIT_FPS: "" = auto (the runtime's default), "0" = none, or shown frames a second
+    "fg_limit": "",          # LEONIDA_FG_LIMIT_FPS: "" = the default (200 shown a second since 2026-12-09), "auto" = follows the PC, "0" = none, or shown frames a second
     "aspect": "",            # -Aspect <shape>, empty = 16:9
     "present_scale": "",     # -PresentScale, with -Aspect; empty = the script's default (fit)
     "adapter": "",           # -Adapter <part of the card's name, or #index>
@@ -235,7 +235,7 @@ DEFAULTS: dict = {
 }
 # The remembered answer to "Install the build tools?".
 # The frame limits Settings offers (LEONIDA_FG_LIMIT_FPS); "" leaves the runtime's own, which follows the PC.
-FG_LIMITS = ("", "30", "40", "60", "0")
+FG_LIMITS = ("", "auto", "30", "40", "60", "0")
 # The languages the window is translated into (tools/launcher_i18n/<code>.json); "" follows the system.
 LANGUAGES = ("", "en", "fr", "es", "pt", "de")
 CHANNELS = ("", "main", "beta")   # the status corner's branch menu (channel_repo)
@@ -9383,7 +9383,8 @@ def run_gui() -> int:
                               "makes 2x. On Series X a number also brings DLSS in (Quality unless a DLSS mode is "
                               "chosen)."))
             self.select(frames, "fg_limit", s["fg_limit"], t("Frame limit"),
-                        [("", t("Auto")), ("30", "30"), ("40", "40"), ("60", "60"), ("0", t("No limit"))],
+                        [("", t("Default")), ("auto", t("Auto")), ("30", "30"), ("40", "40"), ("60", "60"),
+                         ("0", t("No limit"))],
                         small=t("Auto follows your PC"), width=10,
                         tip=t("Auto: the limit follows what your PC holds, so frames come evenly. A number holds the "
                               "frames shown to it; No limit leaves them free."))

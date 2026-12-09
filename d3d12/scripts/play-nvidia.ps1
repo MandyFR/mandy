@@ -541,7 +541,11 @@ if (-not $FrameGen -and -not $NoFrameGen -and -not (@($CardMask) -contains 'NoFr
         # The fixed 28 held the rendered frames to 14 wherever the title made more: Series S on an RTX 4070
         # Laptop renders about 25 a second, and the 28 cap showed 28 where some 50 could be shown.
         # -More @{LEONIDA_FG_LIMIT_FPS='28'}: the fixed limit, as before.
-        $settings.LEONIDA_FG_LIMIT_FPS = 'auto'
+        # 200 since 2026-12-09 (OreoFR; the runtime's default when unset too, fg.rs DEFAULT_LIMIT_FPS): 'auto' kept the
+        # rendered frames at the rate they had just come at. RTX 4070 Laptop, Series S, DLSS Quality, generation 2x,
+        # autopilot 300 s: 16 to 17 rendered a second with 'auto', 21.7 (about 43 shown) with 200, 23.4 without
+        # generation. The other ports of the title set no limit. -More @{LEONIDA_FG_LIMIT_FPS='auto'}: the followed limit.
+        $settings.LEONIDA_FG_LIMIT_FPS = '200'
     }
 }
 if ($Fullscreen) { $settings.LEONIDA_FULLSCREEN = '1' }
