@@ -1,0 +1,242 @@
+{
+ "D3D12": {
+  "archive": "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/1.620.2/microsoft.direct3d.d3d12.1.620.2.nupkg",
+  "archive_sha256": "70489669C2BBEAF318B62D72B0AC3E753D521387BFC848C9763791C4E920BFCC",
+  "base": "",
+  "files": [
+   {
+    "name": "D3D12Core.dll",
+    "sha256": "70a6d47d335b4a15180544c01a35b84474522a369dc582d85fe057313a3aeaa0",
+    "source": "build/native/bin/x64/D3D12Core.dll"
+   },
+   {
+    "name": "LICENSE.txt",
+    "sha256": "c30b054818f141f016901bbb6260069bed3bdb0ee30bbad52f389258ec1a50af",
+    "source": "LICENSE.txt"
+   },
+   {
+    "name": "LICENSE-CODE.txt",
+    "sha256": "903df5512f7d02609fed0c780a9b704f5a3eeb6e4d84ebe42a29845c81899a3c",
+    "source": "LICENSE-CODE.txt"
+   }
+  ],
+  "folder": "D3D12",
+  "label": "Microsoft Direct3D 12 Agility SDK 1.620.2",
+  "signer": "Microsoft Corporation"
+ },
+ "DLSS": {
+  "archive": "",
+  "archive_sha256": "",
+  "base": "",
+  "files": [
+   {
+    "name": "nvngx_dlss.dll",
+    "sha256": "d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e",
+    "source": "lib/Windows_x86_64/rel/nvngx_dlss.dll"
+   },
+   {
+    "name": "LICENSE.txt",
+    "sha256": "d4216e39ebef5f9b50a6712ebb37beeb5379862a67733a9999c651f21592aaf0",
+    "source": "LICENSE.txt"
+   }
+  ],
+  "folder": "dlss",
+  "label": "NVIDIA DLSS 310.9.16",
+  "signer": "NVIDIA Corporation"
+ },
+ "DLSSINT8": {
+  "archive": "https://github.com/sdli1995/dlssg_for_sm86/releases/download/0.4.3-bugfix2/dlssg-release-0.4.3-bugfix2-x64.zip",
+  "archive_sha256": "032735c063d372d52961ca4583d449fa2f800be74d5d6373da3ee9b574bc0860",
+  "base": "",
+  "files": [
+   {
+    "name": "dlssg_sm86.dll",
+    "sha256": "898190fe1521027cd6b3a2a881a2558a993be7dbf9c94ec90c6128e36f634a56",
+    "source": "version.dll"
+   },
+   {
+    "name": "dlssg_sm86/backend/sm86_backend.dll",
+    "sha256": "2e73ff16db16cf75bd9aecfdbe918520c112db4595572602bab0be311e472fdb",
+    "source": "dlssg_sm86/backend/sm86_backend.dll"
+   },
+   {
+    "name": "dlssg_sm86/kernels/fg_kernels.dll",
+    "sha256": "1b98a185873edefbfac0fbc2874b1da85289b84c963d340f87c7cc5e7eaff7b3",
+    "source": "dlssg_sm86/kernels/fg_kernels.dll"
+   },
+   {
+    "name": "dlssg_sm86/runtime/nvngx_dlssg.dll",
+    "sha256": "cadee1aa6db3907babdc3285da2aebc4553d92b89c38ba3eae8abd8bba1bea72",
+    "source": "dlssg_sm86/runtime/nvngx_dlssg.dll"
+   },
+   {
+    "name": "dlssg_sm86/sr/nvngx_dlss.dll",
+    "sha256": "858ccff96360c3098db9264cd6f13d04a027e09b6ce7ad5bbc297570e824b4f2",
+    "source": "dlssg_sm86/sr/nvngx_dlss.dll"
+   },
+   {
+    "name": "dlssg_sm86/sr/sr_kernels.dll",
+    "sha256": "da77fb2ee39137145545511b68a179c85942b32615ddc615dcc4807a9c48801c",
+    "source": "dlssg_sm86/sr/sr_kernels.dll"
+   },
+   {
+    "name": "dlssg_sm86/rr/nvngx_dlssd.dll",
+    "sha256": "8be37e0da7a04852a84e45315f7d231ca59a3c3c71f6b4ea9680e883966b3cbf",
+    "source": "dlssg_sm86/rr/nvngx_dlssd.dll"
+   },
+   {
+    "name": "dlssg_sm86/rr/rr_kernels.dll",
+    "sha256": "66450c1e516c8341323adb95eb4b872b8165ee6bec0edc0c7919368c94d4cc7a",
+    "source": "dlssg_sm86/rr/rr_kernels.dll"
+   },
+   {
+    "name": "THIRD_PARTY_NOTICES.txt",
+    "sha256": "4963071aad4988b4b2323a35eb36ae0fbb23faba3d50be03cf0d85313f5206b9",
+    "source": "THIRD_PARTY_NOTICES.txt"
+   }
+  ],
+  "folder": "dlss-int8",
+  "label": "DLSS INT8 Accelerator 0.4.3-bugfix2",
+  "signer": ""
+ },
+ "DLSSRR": {
+  "archive": "",
+  "archive_sha256": "",
+  "base": "",
+  "files": [
+   {
+    "name": "nvngx_dlssd.dll",
+    "sha256": "b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee",
+    "source": "nvngx_dlssd.dll"
+   }
+  ],
+  "folder": "dlss",
+  "label": "NVIDIA DLSS Ray Reconstruction 310.9.16",
+  "signer": "NVIDIA Corporation"
+ },
+ "FSR": {
+  "archive": "",
+  "archive_sha256": "",
+  "base": "",
+  "files": [
+   {
+    "name": "amd_fidelityfx_loader_dx12.dll",
+    "sha256": "e2191d3c0828be45eb8affd4e3ec0378f2293adc345b772a7170edcf3b021ecb",
+    "source": "signedbin/amd_fidelityfx_loader_dx12.dll"
+   },
+   {
+    "name": "amd_fidelityfx_upscaler_dx12.dll",
+    "sha256": "aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace",
+    "source": "signedbin/amd_fidelityfx_upscaler_dx12.dll"
+   },
+   {
+    "name": "amd_fidelityfx_framegeneration_dx12.dll",
+    "sha256": "e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6",
+    "source": "signedbin/amd_fidelityfx_framegeneration_dx12.dll"
+   },
+   {
+    "name": "LICENSE.md",
+    "sha256": "32357259b965d6a8001e9e508ba60eda6034027c5923a7d226ffbaff813c2bfb",
+    "source": "docs/license.md"
+   }
+  ],
+  "folder": "fsr",
+  "label": "AMD FidelityFX SDK 2.4.0",
+  "signer": "Advanced Micro Devices"
+ },
+ "MFG": {
+  "archive": "https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.7.3/MFGUnlocker-v1.7.3.zip",
+  "archive_sha256": "004A22747FD00AA0EA906B5D9A6F2F7EF35578631B7F3849DA73CBA811CD1222",
+  "base": "",
+  "files": [
+   {
+    "name": "MFGUnlocker.dll",
+    "sha256": "ae31d1d40ad47c017e7a61c94b40ee828475ebc544bf4a84711c70b7fa46db7c",
+    "source": "MFGUnlocker.dll"
+   }
+  ],
+  "folder": "mfg",
+  "label": "Universal MFG-Unlocker 1.7.3 (dashdogy/MFG-Unlocker)",
+  "signer": ""
+ },
+ "SDL3": {
+  "archive": "https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20-win32-x64.zip",
+  "archive_sha256": "368BED8B24E44AD9EA372990814F2343FCFB9E468ABB7F8F4A3BC146C7304752",
+  "base": "",
+  "files": [
+   {
+    "name": "SDL3.dll",
+    "sha256": "66844f10251cc1c10619ed5d8e4e3224f564900ee6d69ba87d63de782addae40",
+    "source": "SDL3.dll"
+   },
+   {
+    "name": "sdl3-license.txt",
+    "sha256": "1c040b8271b37e5076359f8fd54240e371114112924d2df81ef87c7d6a1dfdfd",
+    "source": "LICENSE.txt"
+   }
+  ],
+  "folder": "",
+  "label": "SDL3 3.4.20",
+  "signer": ""
+ },
+ "Streamline": {
+  "archive": "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip",
+  "archive_sha256": "32041E51DB0CAB709A271B72A352281B690C2ABBD669A827809401A5DD23956B",
+  "base": "",
+  "files": [
+   {
+    "name": "sl.interposer.dll",
+    "sha256": "b1d7395aebd7b9722841d64dcf7433680020b6a8e421f851c16d5ba0c2182edf",
+    "source": "bin/x64/sl.interposer.dll"
+   },
+   {
+    "name": "sl.common.dll",
+    "sha256": "38eea3b4209afc455636ea372b5933d65fcc13becec6c84d101dcfc4d8648f75",
+    "source": "bin/x64/sl.common.dll"
+   },
+   {
+    "name": "sl.dlss_g.dll",
+    "sha256": "3ed9538df724993bea8a050195a6a78b9c8c8a566d5b05ade477aab3c390e90f",
+    "source": "bin/x64/sl.dlss_g.dll"
+   },
+   {
+    "name": "sl.reflex.dll",
+    "sha256": "443577e869352436ff7ec8f4d9c90418d3e95368436ce219261e0f4f07a38122",
+    "source": "bin/x64/sl.reflex.dll"
+   },
+   {
+    "name": "sl.pcl.dll",
+    "sha256": "5698c38e722318681f215c9fe68e45b9bedd51378acc699d8eee26e961e57770",
+    "source": "bin/x64/sl.pcl.dll"
+   },
+   {
+    "name": "nvngx_dlssg.dll",
+    "sha256": "8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7",
+    "source": "bin/x64/nvngx_dlssg.dll"
+   },
+   {
+    "name": "license.txt",
+    "sha256": "7b6f23e7d6f3ad6292f9308d2b42cdc3d82ae4e9b2abb55f230279d83bedd43d",
+    "source": "license.txt"
+   },
+   {
+    "name": "3rd-party-licenses.md",
+    "sha256": "cb251639994465f31d2178c16acedf1ff4f9cef1c370a09782ed36d4c86c1dca",
+    "source": "3rd-party-licenses.md"
+   },
+   {
+    "name": "nvngx_dlss.license.txt",
+    "sha256": "3027f23ca5a46dd9cb8183fbd522983a86f64d7daac5982912bf9f214671f294",
+    "source": "bin/x64/nvngx_dlss.license.txt"
+   },
+   {
+    "name": "reflex.license.txt",
+    "sha256": "ebf83c07fb3b2939908c3795d887afde3161c89a28ba391724efc784ce1bdabe",
+    "source": "bin/x64/reflex.license.txt"
+   }
+  ],
+  "folder": "streamline",
+  "label": "NVIDIA Streamline 2.14.16",
+  "signer": "NVIDIA Corporation"
+ }
+}
