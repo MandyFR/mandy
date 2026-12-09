@@ -677,5 +677,7 @@
   "About 13 MB, for the window's glass look; the launcher runs flat without it and installs it by itself at a start": "Environ 13 Mo, pour le rendu visuel de la fenêtre ; sans lui le lanceur reste plat, et il l'installe de lui-même au démarrage",
   "Preparing the pipelines": "Préparation des pipelines",
   "Translating the shaders": "Traduction des shaders",
-  "{made} / {total} ({pct} %) - about {left} left": "{made} / {total} ({pct} %) - encore environ {left}"
+  "{made} / {total} ({pct} %) - about {left} left": "{made} / {total} ({pct} %) - encore environ {left}",
+  "{pct} % - about {left} left": "{pct} % - environ {left} restantes",
+  "{made} / {total} steps": "{made} / {total} étapes"
 }

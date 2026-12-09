@@ -300,18 +300,25 @@ fn drive(
     Drive::Done
 }
 
-/// The precompile's progress for the launcher's bar (`MANDY_LAUNCHER=1`): `@progress pipelines <made> <all>
-/// <seconds left>`, which the launcher reads and never shows as a line.
-fn progress_line(made: usize, all: usize, _secs: f64, left: f64) -> String {
-    format!("@progress pipelines {made} {all} {:.0}", left.max(0.0))
+/// A step's progress for the launcher's bar (`MANDY_LAUNCHER=1`): `@progress <what> <made> <all> <seconds left>`
+/// (`pipelines`, `shaders`), which the launcher reads and never shows as a line.
+pub(crate) fn progress_line(what: &str, made: usize, all: usize, _secs: f64, left: f64) -> String {
+    format!("@progress {what} {made} {all} {:.0}", left.max(0.0))
+}
+
+/// Whether the launcher started this process (`MANDY_LAUNCHER=1`): its steps then tell their progress as
+/// [`progress_line`]s for its bar instead of a line every thousand.
+pub(crate) fn for_launcher() -> bool {
+    std::env::var_os("MANDY_LAUNCHER").is_some_and(|v| v == "1")
 }
 
 /// When the progress line goes out, and the time left it says. A line goes out at once for the first pipeline,
 /// then at most every 250 ms, and always for the last one. The time left is from the pace of the last 30 s, not
 /// from the start: the slowest pipelines are made first (`pipeline_tags`), and the start's pace made a precompile of
 /// about 25 min read as seven hours.
-#[derive(Default)]
-struct ProgressClock {
+pub(crate) struct ProgressClock {
+    /// What the lines count (`pipelines`, `shaders`).
+    what: &'static str,
     /// When the last line went out (seconds since the start).
     last: Option<f64>,
     /// (seconds since the start, pipelines made) at each line of the last 30 s.
@@ -322,7 +329,11 @@ impl ProgressClock {
     const EVERY: f64 = 0.25;
     const WINDOW: f64 = 30.0;
 
-    fn tick(&mut self, made: usize, all: usize, secs: f64) -> Option<String> {
+    pub(crate) fn new(what: &'static str) -> Self {
+        Self { what, last: None, seen: std::collections::VecDeque::new() }
+    }
+
+    pub(crate) fn tick(&mut self, made: usize, all: usize, secs: f64) -> Option<String> {
         if made < all && self.last.is_some_and(|l| secs - l < Self::EVERY) {
             return None;
         }
@@ -334,7 +345,7 @@ impl ProgressClock {
         let (t0, m0) = self.seen.front().copied().unwrap_or((0.0, 0));
         let (dt, dm) = if secs - t0 >= 1.0 && made > m0 { (secs - t0, made - m0) } else { (secs, made) };
         let left = if made == 0 || all <= made || dt <= 0.0 { 0.0 } else { (all - made) as f64 * dt / dm as f64 };
-        Some(progress_line(made, all, secs, left))
+        Some(progress_line(self.what, made, all, secs, left))
     }
 }
 
@@ -493,8 +504,8 @@ pub fn run(
     }
     let made_learned = AtomicUsize::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
-    let clock = Mutex::new(ProgressClock::default());
-    let for_launcher = std::env::var_os("MANDY_LAUNCHER").is_some_and(|v| v == "1");
+    let clock = Mutex::new(ProgressClock::new("pipelines"));
+    let for_launcher = for_launcher();
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
     let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
@@ -1162,20 +1173,20 @@ mod tests {
     /// The launcher's progress line: made, all and the seconds left, for its bar.
     #[test]
     fn the_progress_line_is_for_the_launchers_bar() {
-        assert_eq!(super::progress_line(1000, 4000, 30.0, 90.4), "@progress pipelines 1000 4000 90");
-        assert_eq!(super::progress_line(4000, 4000, 125.0, 0.0), "@progress pipelines 4000 4000 0");
+        assert_eq!(super::progress_line("pipelines", 1000, 4000, 30.0, 90.4), "@progress pipelines 1000 4000 90");
+        assert_eq!(super::progress_line("pipelines", 4000, 4000, 125.0, 0.0), "@progress pipelines 4000 4000 0");
     }
 
     /// The line goes out for the first pipeline, then at most every 250 ms and always for the last; the time left
     /// follows the pace of the last 30 s, not the slow start.
     #[test]
     fn the_progress_clock_follows_each_pipeline_and_the_recent_pace() {
-        let mut c = super::ProgressClock::default();
+        let mut c = super::ProgressClock::new("pipelines");
         assert!(c.tick(1, 1000, 1.0).is_some(), "the first one");
         assert!(c.tick(2, 1000, 1.1).is_none(), "under 250 ms");
         assert!(c.tick(3, 1000, 1.3).is_some());
         // A slow start: 10 made in the first 100 s, then 100 a second.
-        let mut c = super::ProgressClock::default();
+        let mut c = super::ProgressClock::new("pipelines");
         c.tick(10, 10_000, 100.0);
         for s in 1..=40 {
             c.tick(10 + s * 100, 10_000, 100.0 + s as f64);

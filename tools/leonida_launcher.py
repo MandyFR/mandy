@@ -812,6 +812,11 @@ def for_card(settings: dict, card: dict) -> dict:
 # The precompile's progress line (leonida warm, apps/leonida/src/warm.rs progress_line), shown in place and as the
 # bar under PLAY; the shaders' translation lines (translate.rs) likewise.
 PIPELINE_PROGRESS = re.compile(r"^\s*@progress pipelines (\d+) (\d+) (\d+)\s*$")
+# leonida.exe's translation of the shaders for the bar: `@progress shaders <kB read> <kB in all> <seconds left>`.
+SHADERS_PROGRESS = re.compile(r"^\s*@progress shaders (\d+) (\d+) (\d+)\s*$")
+# cargo's own progress line while it builds the runtime (CARGO_TERM_PROGRESS_WHEN=always: written with a carriage
+# return between two, no new line): "    Building [=====>   ] 120/345: leonida-gpu".
+CARGO_PROGRESS = re.compile(r"Building \[[^\]]*\] (\d+)/(\d+)")
 SHADER_PROGRESS = re.compile(r"^\s*(\d+) shaders in the cache, [\d.]+ s\s*$")
 def duration_text(seconds: int) -> str:
     """Seconds left as the bar says them: "45 s", "12 min", "1 h 05"."""
@@ -5524,7 +5529,10 @@ def spawn(command: list[str], cwd: str) -> subprocess.Popen:
         os.remove(STOP_MARKER)   # a stop asked of an earlier process is not this one's
     # MANDY_LAUNCHER: leonida.exe writes its precompile progress for the launcher's bar (one "@progress" line as each
     # pipeline is ready) instead of a line every 1,000 for a console; not a LEONIDA_ name, which the play script clears.
-    kwargs["env"] = {**os.environ, "LEONIDA_STOP_MARKER": STOP_MARKER, "MANDY_LAUNCHER": "1"}
+    # CARGO_TERM_PROGRESS_*: cargo writes its "Building [...] n/m" line without a terminal too, for the bar when the
+    # runtime is built (the Update's rebuild, a PLAY that builds it first); never a window of its own.
+    kwargs["env"] = {**os.environ, "LEONIDA_STOP_MARKER": STOP_MARKER, "MANDY_LAUNCHER": "1",
+                     "CARGO_TERM_PROGRESS_WHEN": "always", "CARGO_TERM_PROGRESS_WIDTH": "100"}
     if WINDOWS:
         kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
     else:
@@ -9308,13 +9316,25 @@ def run_gui() -> int:
                     # place, so the Output panel shows where it stands instead of a hundred lines.
                     kept = []
                     for line in value:
-                        progress = PIPELINE_PROGRESS.match(line) or SHADER_PROGRESS.match(line)
+                        # cargo's progress: carriage-return pieces of a line; the bar takes the last count, the
+                        # Output panel what is after the last carriage return ("Compiling ...").
+                        if "\r" in line:
+                            built = CARGO_PROGRESS.findall(line)
+                            if built:
+                                self.build_progress(int(built[-1][0]), int(built[-1][1]))
+                            line = line.rsplit("\r", 1)[-1]
+                            if not line.strip() or CARGO_PROGRESS.search(line):
+                                continue
+                        progress = (PIPELINE_PROGRESS.match(line) or SHADERS_PROGRESS.match(line)
+                                    or SHADER_PROGRESS.match(line))
                         if progress:
                             if kept:
                                 self.append("".join(kept))
                                 kept = []
                             if PIPELINE_PROGRESS.match(line):
                                 self.pipeline_progress(line.strip())
+                            elif SHADERS_PROGRESS.match(line):
+                                self.shaders_progress(line.strip())
                             else:
                                 self.shader_progress(line.strip())
                         else:
@@ -12226,6 +12246,23 @@ def run_gui() -> int:
                 t("Preparing the pipelines"), share,
                 t("{made} / {total} ({pct} %) - about {left} left", made=f"{made:,}".replace(",", " "),
                   total=f"{total:,}".replace(",", " "), pct=int(share * 100), left=duration_text(left)))
+
+        def shaders_progress(self, line):
+            """leonida.exe's `@progress shaders <kB read> <kB in all> <seconds left>`: the translation's share, by
+            what it has read of the game's shader files (their count is known only at the end)."""
+            m = SHADERS_PROGRESS.match(line)
+            if not m:
+                return
+            read, total, left = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            share = min(1.0, read / total) if total else 1.0
+            self.precompile_progress(t("Translating the shaders"), share,
+                                     t("{pct} % - about {left} left", pct=int(share * 100), left=duration_text(left)))
+
+        def build_progress(self, built, total):
+            """cargo's "Building [...] n/m" while the runtime is built: the bar under PLAY, its steps counted."""
+            share = min(1.0, built / total) if total else None
+            self.precompile_progress(t("Building the runtime"), share,
+                                     t("{made} / {total} steps", made=built, total=total))
 
         def shader_progress(self, line):
             """The shaders' translation ("12000 shaders in the cache, 17 s"): the bar under PLAY only."""

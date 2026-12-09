@@ -677,5 +677,7 @@
   "About 13 MB, for the window's glass look; the launcher runs flat without it and installs it by itself at a start": "Etwa 13 MB für die visuellen Effekte des Fensters; ohne Pillow bleibt der Launcher flach, und er installiert es beim Start selbst",
   "Preparing the pipelines": "Pipelines werden vorbereitet",
   "Translating the shaders": "Shader werden übersetzt",
-  "{made} / {total} ({pct} %) - about {left} left": "{made} / {total} ({pct} %) - noch etwa {left}"
+  "{made} / {total} ({pct} %) - about {left} left": "{made} / {total} ({pct} %) - noch etwa {left}",
+  "{pct} % - about {left} left": "{pct} % - noch etwa {left}",
+  "{made} / {total} steps": "{made} / {total} Schritte"
 }
