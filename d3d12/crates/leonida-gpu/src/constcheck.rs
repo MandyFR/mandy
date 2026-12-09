@@ -94,7 +94,10 @@ pub(crate) struct Held {
 /// if views the runtime mapped show every byte of it now.
 fn readable(from: u64, to: u64) -> Option<crate::watch::Reading> {
     let (at, len) = (from as usize, (to - from) as usize);
-    let held = crate::watch::title_memory_reading_now(at, len)?;
+    // An earlier port asked its mapping table for this range alone. This crate's gate holds every mapping still, or
+    // answers none while any is changing, so it takes no range: the stricter of the two, and a caller that would
+    // rather not wait still does not.
+    let held = crate::watch::title_memory_reading_now()?;
     crate::titleviews::shown(at, len).then_some(held)
 }
 

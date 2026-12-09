@@ -334,6 +334,53 @@ pub(crate) type FastMap<K, V> = std::collections::HashMap<K, V, FastHash>;
 #[allow(dead_code)] // the texture block's, not wired yet
 pub(crate) type FastSet<K> = std::collections::HashSet<K, FastHash>;
 
+/// A buffer emptied for its next use that keeps its capacity up to this many bytes: past it, the memory is given
+/// back (an earlier port's budget for the containers [`Reuse`] serves).
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // the ported files' containers, not wired yet
+const KEEP_BYTES: usize = 256 << 10;
+
+/// Emptied for the next use, with its capacity kept up to [`KEEP_BYTES`]. The elements are dropped in the same
+/// order either way. An earlier port's trait, for the buffers and sets its files keep from one list to the next.
+#[cfg(feature = "vodka")]
+#[allow(dead_code)] // the ported files' containers, not wired yet
+pub(crate) trait Reuse {
+    fn reuse(&mut self);
+}
+
+#[cfg(feature = "vodka")]
+impl<T> Reuse for Vec<T> {
+    fn reuse(&mut self) {
+        if self.capacity().saturating_mul(std::mem::size_of::<T>()) > KEEP_BYTES {
+            *self = Vec::new();
+        } else {
+            self.clear();
+        }
+    }
+}
+
+#[cfg(feature = "vodka")]
+impl<K, V, S: Default> Reuse for std::collections::HashMap<K, V, S> {
+    fn reuse(&mut self) {
+        if self.capacity().saturating_mul(std::mem::size_of::<(K, V)>()) > KEEP_BYTES {
+            *self = Self::default();
+        } else {
+            self.clear();
+        }
+    }
+}
+
+#[cfg(feature = "vodka")]
+impl<K, S: Default> Reuse for std::collections::HashSet<K, S> {
+    fn reuse(&mut self) {
+        if self.capacity().saturating_mul(std::mem::size_of::<K>()) > KEEP_BYTES {
+            *self = Self::default();
+        } else {
+            self.clear();
+        }
+    }
+}
+
 /// Lets go of an object whose release has settled: here, at once. (The model hands it to a reaper thread within a
 /// byte budget; ours has none for single objects, `docs/event-memory-gaps.md`.) `bytes` is what it holds.
 #[allow(dead_code)] // the texture block's, not wired yet

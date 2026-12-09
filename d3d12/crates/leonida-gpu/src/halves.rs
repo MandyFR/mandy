@@ -114,12 +114,12 @@ pub(crate) fn translated(hash: &str, stage: &str, host: &leonida_shader::emit::H
     }
     add(N::Programs, 1);
     add(N::Places, host.half_views.len() as u64);
-    add(N::Accesses, u64::from(host.half_accesses));
+    // An earlier port's translator also counted the accesses lowered to unsigned integers
+    // (`HostShader::half_accesses`); this crate's keeps the places, so the line names them alone.
     tracing::debug!(
         stage,
         hash,
         places = ?host.half_views,
-        accesses = host.half_accesses,
         "16-bit halves: the shader moves them through table views as unsigned integers (places: root parameter, \
          dword)"
     );
@@ -128,11 +128,9 @@ pub(crate) fn translated(hash: &str, stage: &str, host: &leonida_shader::emit::H
 /// Counts: since the start unless said.
 #[derive(Clone, Copy)]
 pub(crate) enum N {
-    /// Programs translated that name half places, their places, their
-    /// accesses lowered as unsigned integers.
+    /// Programs translated that name half places, their places.
     Programs,
     Places,
-    Accesses,
     /// Per frame: stage binds of such programs, half places looked at,
     /// unsigned twins made, lists made afresh for them (not kept for other
     /// stages).
@@ -144,7 +142,7 @@ pub(crate) enum N {
     Unhandled,
 }
 #[cfg(feature = "diagnostics")]
-const COUNTS: usize = 8;
+const COUNTS: usize = 7;
 #[cfg(feature = "diagnostics")]
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -173,12 +171,11 @@ pub(crate) fn report(frames: f64) {
         })
         .collect();
     tracing::debug!(
-        "  halves through 16-bit views: programs naming half places {} ({} places, {} accesses as unsigned integers); \
-         per frame: binds {:.1}, places looked at {:.1}, unsigned twins made {:.1}, lists made afresh {:.1}; views at \
-         half places by format since the start (0: none or not a typed buffer view): {}; not served exactly {}",
+        "  halves through 16-bit views: programs naming half places {} ({} places); per frame: binds {:.1}, places \
+         looked at {:.1}, unsigned twins made {:.1}, lists made afresh {:.1}; views at half places by format since \
+         the start (0: none or not a typed buffer view): {}; not served exactly {}",
         at(N::Programs),
         at(N::Places),
-        at(N::Accesses),
         per_frame(N::Binds),
         per_frame(N::Looked),
         per_frame(N::Twins),

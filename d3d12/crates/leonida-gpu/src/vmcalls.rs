@@ -259,31 +259,10 @@ pub(crate) fn mapping_note(what: usize, n: u64) {
 #[cfg(feature = "diagnostics")]
 const CALLERS: usize = 4;
 
-/// [`crate::mapping_change`].
-#[cfg(feature = "diagnostics")]
-pub(crate) fn mapping_change(origin: crate::MappingOrigin, map: bool, pages: u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let o = match origin {
-        crate::MappingOrigin::Scatter => 0,
-        crate::MappingOrigin::Title { at, image } => {
-            stats::IMAGE.store(image, Relaxed);
-            // The first `CALLERS` addresses seen keep a slot each.
-            let slot = (at != 0)
-                .then(|| {
-                    stats::CALLERS.iter().position(|c| match c.compare_exchange(0, at, Relaxed, Relaxed) {
-                        Ok(_) => true,
-                        Err(held) => held == at,
-                    })
-                })
-                .flatten();
-            1 + slot.unwrap_or(CALLERS)
-        }
-    };
-    let c = &stats::ORIGINS[o];
-    let i = if map { 0 } else { 2 };
-    c[i].fetch_add(1, Relaxed);
-    c[i + 1].fetch_add(pages, Relaxed);
-}
+// An earlier port's `mapping_change(origin: crate::MappingOrigin, ..)` filled the per-origin counters above
+// (`stats::ORIGINS`, `stats::IMAGE`, `stats::CALLERS`) from the layer that makes the mapping, which named the
+// origin (`MappingOrigin`: a scattered mapping, or the title's own call from a return address). This crate's layer
+// does not carry that type yet, and nothing calls the function until it does; the counters stay for it.
 
 /// In `crate::watch::title_memory_remapped`: a guarded block's aliases
 /// released, `opened` of them given write access back.
@@ -346,8 +325,8 @@ impl Drop for Entered {
 /// The report, with the copy statistics.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {
-    #[cfg(feature = "diagnostics")]
-    crate::watch::calls::report(frames);
+    // An earlier port's `watch::calls::report` (the title-memory calls of its own watch) has no counterpart here:
+    // this crate's watch keeps no such counters, so the report is the calls above alone.
     use std::sync::atomic::Ordering::Relaxed;
     let per = |v: u64| v as f64 / frames;
     let mut all = [0u64; 4];

@@ -152,6 +152,8 @@ pub(crate) fn submission() -> Opened {
 }
 
 impl Drop for Opened {
+    #[allow(clippy::drop_non_drop)] // the point is to end the zone now: without the profiler feature `Zone` has no
+    // `Drop` of its own, and the drop is a no-op whose order still matters once it has one.
     fn drop(&mut self) {
         if !leonida_tracy::ON {
             return;
@@ -166,6 +168,7 @@ impl Drop for Opened {
 }
 
 /// The next stage of a submission (or the next part of a place).
+#[allow(clippy::drop_non_drop)] // as in `Opened::drop`: the order the zones end in, not a destructor.
 pub(crate) fn to(place: Place) {
     if !leonida_tracy::ON {
         return;
