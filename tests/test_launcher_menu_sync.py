@@ -66,7 +66,7 @@ class MenuToLauncherTests(unittest.TestCase):
         self.assertTrue(s["series_s"])
         self.assertFalse(s["series_x"])
         self.assertEqual((s["frame_gen"], s["no_frame_gen"], s["fsr_frame_gen"]), (3, False, False))
-        self.assertTrue(s["hardware_rt"])
+        self.assertEqual(s["rt_quality"], "medium")   # the menu's Ray tracing On: the choice's Medium
         self.assertEqual((s["aspect"], s["present_scale"]), ("21:9", "stretch"))
         self.assertFalse(s["dlss"])
         self.assertTrue(s["smooth_motion"])
@@ -84,6 +84,32 @@ class MenuToLauncherTests(unittest.TestCase):
         self.assertEqual(new, settings())
         self.assertEqual(launcher.menu_note("rt", menu, new), "F1 menu: Ray tracing (real lighting): On")
         self.assertEqual(launcher.menu_note("profile", menu, new), "F1 menu: xbox")
+
+    def test_the_ray_tracing_choice_and_the_menus_lines(self):
+        s = settings()
+        get = lambda menu: launcher.menu_to_launcher("rt", menu, s)   # noqa: E731
+        for quality in ("auto", "low", "medium", "high", "ultra"):
+            self.assertEqual(get({"LEONIDA_RT_QUALITY": quality}), {"rt_quality": quality})
+            self.assertEqual(get({"LEONIDA_RT_QUALITY": quality.upper(), "LEONIDA_HW_RT": ""}), {"rt_quality": quality})
+        # Off (or unset) with the menu's Ray tracing On: Medium, as an older launcher.json's hardware ray tracing.
+        self.assertEqual(get({"LEONIDA_RT_QUALITY": "", "LEONIDA_HW_RT": "1"}), {"rt_quality": "medium"})
+        self.assertEqual(get({"LEONIDA_HW_RT": "1"}), {"rt_quality": "medium"})
+        for menu in ({"LEONIDA_RT_QUALITY": ""}, {"LEONIDA_RT_QUALITY": "off"}, {"LEONIDA_HW_RT": ""},
+                     {"LEONIDA_RT_QUALITY": "", "LEONIDA_HW_RT": "0"}):
+            self.assertEqual(get(menu), {"rt_quality": "off"}, menu)
+        # What Settings has no choice for: left, with the note.
+        self.assertIsNone(get({"LEONIDA_RT_QUALITY": "extreme"}))
+        self.assertIsNone(get({"LEONIDA_BVH_BUILDER": "1"}))
+        self.assertEqual(launcher.MENU_SYNC_KEYS["rt"], ("rt_quality",))
+        self.assertIn("LEONIDA_RT_QUALITY", launcher.MENU_FOR_OPTION["rt"])
+        # The F1 menu's newer Ultra is taken; the launcher's newer Off takes the menu's lines out.
+        new, writes, taken, _ = launcher.decide_menu_sync(s, {"LEONIDA_RT_QUALITY": "ultra"}, time.time(), NVIDIA)
+        self.assertEqual((new["rt_quality"], taken, writes), ("ultra", ["rt"], {}))
+        mine = dict(settings(), menu_sync=launcher.menu_sync_store({"rt": time.time() + 60}))
+        new, writes, taken, written = launcher.decide_menu_sync(mine, {"LEONIDA_RT_QUALITY": "high"}, time.time(),
+                                                                NVIDIA)
+        self.assertEqual((new["rt_quality"], written), ("off", ["rt"]))
+        self.assertEqual(writes, {"LEONIDA_RT_QUALITY": None, "LEONIDA_HW_RT": "", "LEONIDA_BVH_BUILDER": ""})
 
     def test_frame_generation_and_upscaler_values(self):
         s = settings()
@@ -150,13 +176,16 @@ class LauncherToMenuTests(unittest.TestCase):
         self.assertEqual(launcher.launcher_to_menu("fg_mode", settings(frame_gen=2)),
                          {"LEONIDA_FRAME_GEN": "2", "LEONIDA_FSR_FRAMEGEN": ""})
         self.assertEqual(launcher.launcher_to_menu("fg_mode", s), {"LEONIDA_FRAME_GEN": None, "LEONIDA_FSR_FRAMEGEN": ""})
-        self.assertEqual(launcher.launcher_to_menu("rt", settings(hardware_rt=True)),
-                         {"LEONIDA_HW_RT": "1", "LEONIDA_BVH_BUILDER": ""})
+        self.assertEqual(launcher.launcher_to_menu("rt", settings(rt_quality="high")),
+                         {"LEONIDA_RT_QUALITY": "high", "LEONIDA_HW_RT": "", "LEONIDA_BVH_BUILDER": ""})
+        self.assertEqual(launcher.launcher_to_menu("rt", s),
+                         {"LEONIDA_RT_QUALITY": None, "LEONIDA_HW_RT": "", "LEONIDA_BVH_BUILDER": ""})
         self.assertEqual(launcher.launcher_to_menu("smooth_motion", s), {"LEONIDA_MENU_SMOOTH_MOTION": "0"})
         # Every value written reads back as the same launcher choice.
         for option in launcher.MENU_SYNC_KEYS:
             for case in (s, settings(series_s=True, dlss=False, smooth_motion=True, fsr_frame_gen=True,
-                                     hardware_rt=True, aspect="auto", present_scale="fit"),
+                                     rt_quality="ultra", aspect="auto", present_scale="fit"),
+                         settings(rt_quality="auto"),
                          settings(frame_gen=4, dlss_mode="quality", aspect="21:9")):
                 lines = {k: v for k, v in launcher.launcher_to_menu(option, case).items() if v is not None}
                 self.assertTrue(launcher.menu_agrees(option, case, lines), (option, lines))
@@ -378,7 +407,7 @@ class WindowTests(unittest.TestCase):
                 root.event_generate("<FocusIn>", when="now")
                 root.update()
                 seen.update(rt=app.vars["rt"].get(), aspect=app.choices["aspect"][app.vars["aspect"].get()],
-                            hw_saved=launcher.load_settings()["hardware_rt"])
+                            rt_saved=launcher.load_settings()["rt_quality"])
                 # A change in Settings, saved: written into the F1 file, other lines kept.
                 app.vars["fg_mode"].set("off")
                 app.save()
@@ -388,13 +417,13 @@ class WindowTests(unittest.TestCase):
             got = self.window(tmp, body, settings(language="en", game_dir=""))
         seen = got["body"]
         self.assertEqual((seen["profile"], seen["fg"], seen["mult"], seen["note"]), ("s", "dlss", "3", ""))
-        self.assertEqual((seen["rt"], seen["aspect"], seen["hw_saved"]), ("hw", "21:9", True))
+        self.assertEqual((seen["rt"], seen["aspect"], seen["rt_saved"]), ("Medium", "21:9", "medium"))
         self.assertEqual(seen["file"], HEADER + b"LEONIDA_MENU_CONSOLE=series-s\r\nLEONIDA_FRAME_GEN=\r\n"
                                                 b"LEONIDA_FPS_CAP=60\r\nLEONIDA_HW_RT=1\r\nLEONIDA_ASPECT=21:9\r\n"
                                                 b"LEONIDA_FSR_FRAMEGEN=\r\n")
         self.assertEqual(seen["note_after"], "")
         saved = got["saved"]
-        self.assertTrue(saved["series_s"] and saved["no_frame_gen"] and saved["hardware_rt"])
+        self.assertTrue(saved["series_s"] and saved["no_frame_gen"] and saved["rt_quality"] == "medium")
         self.assertIn("fg_mode", launcher.menu_sync_times(saved))
 
 

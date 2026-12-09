@@ -1120,7 +1120,7 @@ fn init(device: &ID3D12Device) -> anyhow::Result<Fg> {
         tracing::info!("frame generation: Reflex sleeps where the title begins a frame and marks its own events (LEONIDA_FG_MARKERS=0: at our present)");
     }
     if limit_follows() && reflex_on() {
-        tracing::info!("frame generation: the frame limit follows the rate frames are rendered at (LEONIDA_FG_LIMIT_FPS unset or auto; a number fixes it)");
+        tracing::info!("frame generation: the frame limit follows the rate frames are rendered at (LEONIDA_FG_LIMIT_FPS=auto; unset is a fixed 200, a number fixes it)");
     }
     Ok(Fg { sl: s, state: Mutex::new(State::default()) })
 }

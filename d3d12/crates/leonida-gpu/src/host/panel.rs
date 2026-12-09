@@ -237,7 +237,7 @@ impl History {
 /// DLSS's mode for an upscale from `render` lines to `output` (`crate::list::dlss_mode`'s ratios).
 fn dlss_mode_name(render: u32, output: u32) -> &'static str {
     match crate::list::dlss_mode(render, output) {
-        2 if render >= output => "DLAA",
+        5 => "DLAA",
         2 => tr("Quality"),
         1 => tr("Balanced"),
         0 => tr("Performance"),
@@ -314,28 +314,29 @@ fn styled(
         None => row("Output", format!("{}{hdr}", size([output.0, output.1])), t),
     });
     let fg = hud::frame_generation();
-    let badges = look::badges(hud::upscaler().as_ref(), &fg, leonida_menu::i18n::current());
-    let upscaler = match upscale {
-        Some((true, scene, out)) => {
+    // What made the picture (`hud::upscaler`): the upscaler's name, then DLSS's mode and model, or the FSR provider.
+    let lang = leonida_menu::i18n::current();
+    let up = hud::upscaler();
+    let badges = look::badges(up.as_ref(), &fg, lang);
+    let name = up.as_ref().map_or_else(|| tr("the game's own").to_owned(), |u| u.name(false, lang));
+    let upscaler = match (&up, upscale) {
+        (Some(look::Up::Dlss(..)), Some((_, scene, out))) => {
             let preset = std::env::var("LEONIDA_DLSS_PRESET").ok().filter(|p| !p.trim().is_empty());
             let preset = preset.map_or_else(|| tr("default model").to_owned(), |p| trf("preset {p}", &[("p", p.trim())]));
-            row(
-                "Upscaler",
-                format!("{} \u{b7} {} \u{b7} {preset}", facts::dlss().badge(), dlss_mode_name(scene[1], out[1])),
-                colour::PINK,
-            )
+            row("Upscaler", format!("{name} \u{b7} {} \u{b7} {preset}", dlss_mode_name(scene[1], out[1])), colour::PINK)
         }
-        Some((false, ..)) => row("Upscaler", tr("stretch").into(), t),
-        None => row("Upscaler", tr("the game's own").into(), m),
+        (Some(look::Up::Fsr(v)), _) => {
+            let provider = v.map(|v| format!(" \u{b7} {}.{}.{}", v[0], v[1], v[2])).unwrap_or_default();
+            row("Upscaler", format!("{name}{provider}"), colour::PINK)
+        }
+        (Some(look::Up::Simple), _) => row("Upscaler", name, t),
+        _ => row("Upscaler", name, m),
     };
     picture.push(upscaler);
-    let fg_text = match &fg.running {
-        look::FgRun::Dlss(per, tech) => (format!("{} {per}x", tech.badge()), colour::TEXT),
-        look::FgRun::Fsr(tech) => (format!("{} 2x", tech.badge()), colour::TEXT),
-        look::FgRun::Off => match &fg.off_reason {
-            Some(r) => (trf("off: {reason}", &[("reason", tr(r))]), colour::WARN),
-            None => (tr("off").to_owned(), colour::TEXT),
-        },
+    let fg_text = match (fg.running.name(), &fg.off_reason) {
+        (Some(name), _) => (name, colour::TEXT),
+        (None, Some(r)) => (trf("off: {reason}", &[("reason", tr(r))]), colour::WARN),
+        (None, None) => (tr("off").to_owned(), colour::TEXT),
     };
     let on = |var: &str| std::env::var_os(var).is_some_and(|v| v == "1");
     let rt = if on("LEONIDA_HW_RT") {
@@ -360,13 +361,13 @@ fn styled(
         let bar = if vram_ink == colour::TEXT { colour::VIOLET } else { vram_ink };
         memory.push(Line::Bar((vram / vram_budget) as f32, bar));
     }
-    memory.push(row("Game RAM \u{b7} shared", format!("{:.1} GB \u{b7} {:.1} GB", gb(private), gb(shared)), t));
+    // What the game really holds in the PC's memory (its working set): the figure that fills a 16-32 GB PC. What it
+    // has reserved (private bytes) and the PC memory the card reads stay in the details.
+    memory.push(row("Game RAM", format!("{:.1} GB", gb(working)), t));
     if let Some([total, free, commit]) = facts::memory() {
-        memory.push(row(
-            "Free RAM \u{b7} RAM + page file left",
-            format!("{:.1} / {:.0} GB \u{b7} {:.1} GB", gb(free), gb(total), gb(commit)),
-            if gb(commit) < 2.0 { colour::WARN } else { t },
-        ));
+        memory.push(row("Free RAM", format!("{:.1} / {:.0} GB", gb(free), gb(total)), t));
+        // Last line: what Windows can still promise (RAM and page file); under 2 GB the game may be closed by it.
+        memory.push(row("RAM + page file left", format!("{:.1} GB", gb(commit)), if gb(commit) < 2.0 { colour::WARN } else { t }));
     }
 
     // CPU and shaders.
@@ -383,7 +384,7 @@ fn styled(
         n => row("Shaders", trf("{n} compiling", &[("n", &n.to_string())]), colour::WARN),
     });
 
-    history.push([fps as f32, cpu.map_or(0.0, |c| c.0 as f32 * 100.0), gb(private) as f32, vram as f32]);
+    history.push([fps as f32, cpu.map_or(0.0, |c| c.0 as f32 * 100.0), gb(working) as f32, vram as f32]);
     let graph = |i: usize, label: &str, ink, range| Graph {
         label: label.into(),
         values: history.0[i].iter().copied().collect(),
@@ -417,7 +418,8 @@ fn styled(
         ("Copy back".to_owned(), format!("{:.1} ms", c[5] / 1e3)),
         ("MB up".to_owned(), format!("{:.0}", c[7] / 1e6)),
         ("Textures \u{b7} back MB".to_owned(), format!("{:.0} \u{b7} {:.0}", c[4] / 1e6, c[6] / 1e6)),
-        ("In memory".to_owned(), format!("{:.1} GB", gb(working))),
+        ("Reserved RAM".to_owned(), format!("{:.1} GB", gb(private))),
+        ("Shared with card".to_owned(), format!("{:.1} GB", gb(shared))),
     ];
     if DIAGNOSTICS {
         // Diagnostics builds only: the recorder's time and the pipeline waits are measured there alone.

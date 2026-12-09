@@ -98,22 +98,19 @@ static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None)
 /// kept and the bytes of their host code. None of them is ever let go.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// What the shader table and the pipeline library keep in memory:
-/// containers and their bytes, translations and their bytes, the bytes of
-/// the library's file (kept whole while the library lives) and what its
-/// last save wrote.
+/// What the shader table keeps in memory, and what the pipeline saves
+/// wrote: containers and their bytes, translations and their bytes, and
+/// the bytes of blobs the last pipeline save found written.
 #[cfg(windows)]
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-pub(crate) fn kept() -> [u64; 7] {
+pub(crate) fn kept() -> [u64; 5] {
     use std::sync::atomic::Ordering::Relaxed;
     [
         KEPT[0].load(Relaxed),
         KEPT[1].load(Relaxed),
         KEPT[2].load(Relaxed),
         KEPT[3].load(Relaxed),
-        library::BLOB.load(Relaxed),
         library::SAVED.load(Relaxed),
-        library::TRIMMED_BYTES.load(Relaxed),
     ]
 }
 
@@ -1511,28 +1508,23 @@ mod make;
 #[cfg(windows)]
 pub(crate) mod places;
 
-/// Lets the pipeline library's mapped file go from memory when no pipeline
-/// has loaded for a while (`library::trim`); called by the host's sweep.
-#[cfg(windows)]
-pub(crate) fn trim_library() {
-    library::trim();
-}
-
-/// The pipeline library's part of the report when the host device is
+/// The pipeline makings' part of the report when the host device is
 /// removed (`library::removal_note`).
 #[cfg(windows)]
 pub(crate) fn library_removal_note() -> String {
     library::removal_note()
 }
 
-/// Keeps compiled host pipelines, and the list of title pipelines to start
-/// early, in `dir` (a folder of the cache) across runs.
+/// Keeps compiled host pipelines (as blobs), and the list of title pipelines
+/// to start early, in `dir` (a folder of the cache) across runs. The old
+/// pipeline library's file there is removed the first time.
 #[cfg(windows)]
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     library::use_pipeline_cache(dir);
 }
 
-/// Saves the pipeline cache now if anything was added (at the end of a run).
+/// Saves the pipeline cache now (at the end of a run): waits for the blob
+/// writer and writes the lists if anything changed.
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
     library::save(true);

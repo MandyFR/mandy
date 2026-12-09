@@ -95,8 +95,17 @@ fn provider_version(name: &str) -> Option<[u16; 4]> {
     (parts.next().is_none() && v[0] > 0).then_some(v)
 }
 
-/// The last upscale of ours (`crate::list::upscale`): 1 DLSS, 2 a stretch;
-/// the scene's and the output's size. Noted only while the panel asks.
+/// Who made an upscale of ours (`crate::list::upscale`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ran {
+    Dlss = 1,
+    Stretch = 2,
+    /// AMD's PC upscaler (`LEONIDA_UPSCALE=fsr4`).
+    Fsr4 = 3,
+}
+
+/// The last upscale of ours: who made it ([`Ran`]), the scene's and the output's size. Noted only while F3 shows
+/// something.
 static UPSCALE: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
 static WANTED: AtomicBool = AtomicBool::new(false);
 
@@ -110,26 +119,41 @@ pub(super) fn want_upscale(on: bool) {
     WANTED.store(on, Ordering::Relaxed);
 }
 
-/// An upscale was recorded: `dlss` or a stretch, from `scene` to `output`.
-pub(crate) fn note_upscale(dlss: bool, scene: [u32; 2], output: [u32; 2]) {
-    let values = [if dlss { 1 } else { 2 }, scene[0], scene[1], output[0], output[1]];
+/// An upscale was recorded by `by`, from `scene` to `output`.
+pub(crate) fn note_upscale(by: Ran, scene: [u32; 2], output: [u32; 2]) {
+    let values = [by as u32, scene[0], scene[1], output[0], output[1]];
     for (slot, v) in UPSCALE.iter().zip(values) {
         slot.store(v, Ordering::Relaxed);
     }
 }
 
-/// The last upscale noted: whether it was DLSS, the scene's and the output's size.
-pub(super) fn upscale() -> Option<(bool, [u32; 2], [u32; 2])> {
+/// The last upscale noted: who made it, the scene's and the output's size. None: no upscale of ours (the title's
+/// own runs), or none noted yet.
+pub(super) fn upscale() -> Option<(Ran, [u32; 2], [u32; 2])> {
     let v: Vec<u32> = UPSCALE.iter().map(|a| a.load(Ordering::Relaxed)).collect();
-    (v[0] != 0).then(|| (v[0] == 1, [v[1], v[2]], [v[3], v[4]]))
+    let by = match v[0] {
+        1 => Ran::Dlss,
+        2 => Ran::Stretch,
+        3 => Ran::Fsr4,
+        _ => return None,
+    };
+    Some((by, [v[1], v[2]], [v[3], v[4]]))
 }
 
-/// Whether the last upscale was DLSS's (none noted: `LEONIDA_UPSCALE=dlss` asked).
-pub(super) fn dlss_upscales() -> bool {
-    match upscale() {
-        Some((dlss, ..)) => dlss,
-        None => false,
-    }
+/// The version of the FSR provider AMD's PC upscaler runs (`[4, 1, 2, 0]`), once loaded.
+pub(super) fn fsr4_version() -> Option<[u16; 4]> {
+    crate::fsr4::picked().and_then(provider_version)
+}
+
+/// Whether a DLSS `preset` (`LEONIDA_DLSS_PRESET`) is one of DLSS 4.5's models (M, L).
+pub(super) fn dlss_45(preset: &str) -> bool {
+    matches!(preset.trim().to_ascii_uppercase().as_str(), "M" | "L")
+}
+
+/// Whether the title's own upscale is FidelityFX's FSR 3.1: on Series S, and on Series X when the launcher makes
+/// the title upscale through it (`LEONIDA_FSR_UPSCALER=1`); else it is the title's own temporal upscaler.
+pub(super) fn own_is_fsr(series_s: bool, fsr_upscaler: Option<&str>) -> bool {
+    series_s || fsr_upscaler.is_some_and(|v| v.trim() == "1")
 }
 
 /// CPU use since the last call, as shares (0 to 1) of the whole PC: this
@@ -238,9 +262,20 @@ mod tests {
 
     #[test]
     fn upscales_are_noted_as_given() {
-        note_upscale(true, [1280, 720], [1920, 1080]);
-        assert_eq!(upscale(), Some((true, [1280, 720], [1920, 1080])));
-        assert!(dlss_upscales());
+        note_upscale(Ran::Fsr4, [1280, 720], [1920, 1080]);
+        assert_eq!(upscale(), Some((Ran::Fsr4, [1280, 720], [1920, 1080])));
+        note_upscale(Ran::Dlss, [1280, 720], [1920, 1080]);
+        assert_eq!(upscale().map(|u| u.0), Some(Ran::Dlss));
+        note_upscale(Ran::Stretch, [960, 540], [1920, 1080]);
+        assert_eq!(upscale(), Some((Ran::Stretch, [960, 540], [1920, 1080])));
+    }
+
+    #[test]
+    fn dlss_models_and_the_titles_own_upscaler_are_told_apart() {
+        assert!(dlss_45("M") && dlss_45(" l ") && !dlss_45("K") && !dlss_45("") && !dlss_45("J"));
+        assert!(own_is_fsr(true, None));
+        assert!(own_is_fsr(false, Some("1")));
+        assert!(!own_is_fsr(false, None) && !own_is_fsr(false, Some("0")));
     }
 
     #[test]

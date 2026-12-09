@@ -289,6 +289,55 @@ fn work_area_of_display(display: u32) -> Option<RECT> {
     search.area
 }
 
+/// Leonida: the size in pixels of the screen the title's window will open on ([`fit`]: the display `LEONIDA_MONITOR`
+/// names when it is connected, else the primary one), its display mode, which DPI scaling does not change; none when
+/// it is not read. leonida.exe reads it at the start for the output size's auto (`leonida_loader::resolution`), before
+/// the title makes its window.
+pub fn screen_size() -> Option<(u32, u32)> {
+    let device = display_asked().and_then(device_of_display);
+    let named = device.as_ref().and_then(|name| display_mode(name.as_ptr()));
+    named.or_else(|| display_mode(std::ptr::null()))
+}
+
+/// The current display mode of the display `device` (a NUL-terminated device name; null: the primary display).
+fn display_mode(device: *const u16) -> Option<(u32, u32)> {
+    use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    let mut dm = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    // SAFETY: `dm` is ours with its size set; `device` is null or a NUL-terminated name.
+    let ok = unsafe { EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS, &mut dm) } != 0;
+    (ok && dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0).then_some((dm.dmPelsWidth, dm.dmPelsHeight))
+}
+
+/// The device name (`\\.\DISPLAY<n>`, NUL-terminated) of the connected display Windows numbers `display`.
+fn device_of_display(display: u32) -> Option<[u16; 32]> {
+    use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW};
+    struct Search {
+        display: u32,
+        device: Option<[u16; 32]>,
+    }
+    unsafe extern "system" fn visit(monitor: HMONITOR, _: HDC, _: *mut RECT, search: LPARAM) -> BOOL {
+        // SAFETY: `search` is the caller's `Search`, alive for the whole enumeration; `info` has its size set.
+        unsafe {
+            let search = &mut *(search as *mut Search);
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(monitor, (&raw mut info).cast()) != 0
+                && display_number(&info.szDevice) == Some(search.display)
+            {
+                search.device = Some(info.szDevice);
+                return 0;
+            }
+        }
+        1
+    }
+    let mut search = Search { display, device: None };
+    // SAFETY: the callback only reads the monitors and writes `search`, which outlives the call.
+    unsafe {
+        EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(visit), (&raw mut search) as LPARAM);
+    }
+    search.device
+}
+
 fn parse_window_limit(value: &str) -> Option<(i32, i32)> {
     let (width, height) = value.trim().split_once(['x', 'X'])?;
     let (width, height) = (width.trim().parse().ok()?, height.trim().parse().ok()?);
@@ -542,6 +591,11 @@ extern "system" fn window_proc(
         // SAFETY: a null cursor hides it while it is over this window.
         unsafe { wm::SetCursor(std::ptr::null_mut()) };
         return 1;
+    }
+    // Leonida: while the F1 menu is open the mouse is the menu's: the wheel scrolls it (`leonida_gpu::MENU_WHEEL`) and
+    // no mouse message reaches the title (its GameInput mouse is held still too: gameinput).
+    if leonida_gpu::menu_takes_mouse(message, wparam) {
+        return 0;
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {

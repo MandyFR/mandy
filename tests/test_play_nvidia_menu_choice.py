@@ -230,7 +230,9 @@ class MenuRestartArgsTests(unittest.TestCase):
             )
             for saved, args, scale, upscaler, own in cases:
                 with self.subTest(saved=saved, args=args):
-                    menu.write_text(f"LEONIDA_UPSCALE={saved}\n", encoding="utf-8")
+                    # The output pinned at 1920x1080: -Resolution's scale is a share of the output, which follows
+                    # the screen of the PC running this otherwise (the F1 rework's auto output resolution).
+                    menu.write_text(f"LEONIDA_RESOLUTION=1920x1080\nLEONIDA_UPSCALE={saved}\n", encoding="utf-8")
                     res = subprocess.run([*command, f"{launch} {args}"], env=env, capture_output=True, text=True, encoding="utf-8",
                                          errors="replace", timeout=60)
                     self.assertEqual(res.returncode, 0, res.stderr)
@@ -306,7 +308,8 @@ class MenuRestartArgsTests(unittest.TestCase):
                         elif file.exists():
                             file.unlink()
                     if "menu" in there:
-                        menu.write_text("LEONIDA_UPSCALE=dlss\n", encoding="utf-8")
+                        # The output pinned at 1920x1080, as above: it follows the screen otherwise.
+                        menu.write_text("LEONIDA_RESOLUTION=1920x1080\nLEONIDA_UPSCALE=dlss\n", encoding="utf-8")
                     elif menu.exists():
                         menu.unlink()
                     env["PATH"] = (str(tools) + os.pathsep if "cargo" in there else "") + no_cargo
