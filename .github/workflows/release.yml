@@ -72,7 +72,11 @@ jobs:
       - name: Build tool (PyInstaller, bootloader compiled from source)
         env:
           PYINSTALLER_COMPILE_BOOTLOADER: "1"
-        run: python -m pip install --no-binary pyinstaller "pyinstaller==${PYINSTALLER_VERSION}"
+        run: |
+          python -m pip install --no-binary pyinstaller "pyinstaller==${PYINSTALLER_VERSION}"
+          # The launcher draws its scene background, its rounded cards and their soft shadows with Pillow, pinned as
+          # in tests/requirements.txt. Without it at build time the frozen launcher keeps the flat fallback.
+          python -m pip install "Pillow==13.0.0"
       # Mandy's icon from its picture, standard library only (tools/mandy_deps.py, shared with the launcher).
       - name: Icon
         run: |
