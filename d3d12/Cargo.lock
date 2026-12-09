@@ -365,6 +365,7 @@ dependencies = [
  "blake3",
  "leonida-core",
  "leonida-formats",
+ "leonida-game",
  "leonida-gpu",
  "leonida-loader",
  "leonida-menu",

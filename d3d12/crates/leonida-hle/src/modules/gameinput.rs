@@ -26,6 +26,12 @@ use crate::{HleExport, HleModule};
 mod family;
 mod hid;
 mod kbm;
+#[cfg(feature = "vodka")]
+pub(crate) mod menumouse;
+#[cfg(feature = "vodka")]
+pub mod mnk;
+#[cfg(feature = "vodka")]
+mod script;
 mod tape;
 mod taps;
 

@@ -15,6 +15,7 @@ leonida-loader.workspace = true
 leonida-menu.workspace = true
 leonida-pe.workspace = true
 leonida-formats.workspace = true
+leonida-game.workspace = true
 opus-pure.workspace = true
 zlib-rs.workspace = true
 tracing.workspace = true
@@ -62,7 +63,7 @@ tempfile.workspace = true
 diagnostics = ["leonida-gpu/diagnostics", "leonida-loader/diagnostics", "dep:windows", "dep:windows-core"]
 mimalloc = ["leonida-gpu/mimalloc"]
 # Modules ported from VODKA (skuza-oss/vodka, GPL-3.0), off by default.
-vodka = []
+vodka = ["leonida-game/vodka"]
 
 [lints]
 workspace = true

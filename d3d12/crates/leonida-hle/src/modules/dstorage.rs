@@ -37,6 +37,10 @@ use leonida_formats::bcpack::{self, Tables};
 use leonida_gpu::mips::Destination;
 
 mod destinations;
+#[cfg(feature = "vodka")]
+mod stats;
+#[cfg(feature = "vodka")]
+mod store;
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};

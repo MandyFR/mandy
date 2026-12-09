@@ -34,9 +34,13 @@ pub mod lifecycle;
 pub mod media;
 #[cfg(windows)]
 pub mod net;
+#[cfg(feature = "vodka")]
+pub mod placement;
 pub mod rpcrt4;
 pub mod speech;
 pub mod storage;
+#[cfg(feature = "vodka")]
+pub mod waits;
 pub mod xasync;
 #[cfg(windows)]
 pub mod xboxbvh;

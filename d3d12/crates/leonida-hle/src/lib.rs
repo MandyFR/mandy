@@ -21,6 +21,14 @@ mod registry;
 pub mod runtime;
 #[cfg(feature = "vodka")]
 mod firstperson;
+#[cfg(feature = "vodka")]
+mod mouselook;
+#[cfg(feature = "vodka")]
+mod native_actions;
+#[cfg(feature = "vodka")]
+mod rainrange;
+#[cfg(feature = "vodka")]
+mod vehicle;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

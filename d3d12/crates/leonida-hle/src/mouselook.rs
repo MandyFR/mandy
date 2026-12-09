@@ -99,7 +99,7 @@ pub fn installed() -> bool {
 /// `NativeAim` not off and the image (`blake3_hex`) is [`BUILD`]. Call
 /// before the title runs.
 pub fn install_for(blake3_hex: &str, base: usize) {
-    let Some(aim) = crate::modules::gameinput::aim_settings() else { return };
+    let Some(aim) = crate::modules::gameinput::mnk::aim_settings() else { return };
     if !aim.native {
         tracing::info!("mouse aiming: through the right stick (NativeAim = 0)");
         return;
@@ -628,7 +628,7 @@ use crate::modules::gameinput::menumouse::{self as mm, UiMode};
 /// What the mouse is for now: the map, a menu, or the world (also with F10
 /// open, or without the hooks).
 pub fn ui_mode() -> UiMode {
-    if !MENUS_ON.load(Ordering::Relaxed) || crate::modules::gameinput::f10_open() {
+    if !MENUS_ON.load(Ordering::Relaxed) || crate::modules::gameinput::mnk::menu_open() {
         return UiMode::None;
     }
     if map_active() {

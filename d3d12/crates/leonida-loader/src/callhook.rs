@@ -1,5 +1,5 @@
 
-// Only the entry hook and the after-stub are taken (the call-site redirect and `patch_bytes` are left out).
+// The entry hook, the call-site redirect and the after-stub are taken (`patch_bytes` is left out).
 //! Small hooks in the title's code: a function entry turned into a jump to a thunk (entry hook). Same mechanism as the static TLS redirect (`crate::tls`):
 //! generated code on a page within `rel32` reach of the image, the title's
 //! bytes rewritten while no title code runs, after checking them.
@@ -45,6 +45,13 @@ pub type Before = unsafe extern "C" fn(*mut Regs);
 /// Called when a function whose return an [`after_stub`] took returns:
 /// its `rax`, and the slot to write the real return address into.
 pub type After = unsafe extern "C" fn(u64, *mut u64);
+
+/// Whether `code` (5 bytes at address `site`) is `call target`.
+pub fn is_call_to(code: &[u8], site: usize, target: usize) -> bool {
+    code.len() >= 5
+        && code[0] == 0xE8
+        && (site as i64 + 5 + i64::from(i32::from_le_bytes([code[1], code[2], code[3], code[4]]))) as usize == target
+}
 
 /// The thunk: saves, calls `before`, restores, runs `replaced`, jumps to
 /// `resume`. Position independent.
@@ -124,6 +131,25 @@ fn rel32(from_end: usize, to: usize) -> Result<[u8; 4]> {
         Ok(r) => Ok(r.to_le_bytes()),
         Err(_) => bail!("hook thunk out of rel32 reach"),
     }
+}
+
+/// Redirects the `call target` at `site` to a thunk that runs `before`,
+/// then `target`. Refuses (and changes nothing) unless the 5 bytes there
+/// are that call.
+///
+/// # Safety
+/// `site` is mapped title code that no thread runs yet.
+pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Result<()> {
+    // SAFETY: the caller's mapped code.
+    let found = unsafe { std::slice::from_raw_parts(site as *const u8, 5) };
+    if !is_call_to(found, site, target) {
+        bail!("bytes at {site:#x} are {found:02x?}, not a call to {target:#x}");
+    }
+    let thunk = place(site, &before_thunk(before as usize, &[], target))?;
+    let mut call = vec![0xE8];
+    call.extend(rel32(site + 5, thunk)?);
+    // SAFETY: the caller's promise.
+    unsafe { write_code(site, &call) }
 }
 
 /// Turns the function entry at `entry`, whose first bytes must be
@@ -244,5 +270,56 @@ mod tests {
         let back = RETURNED.lock().unwrap().clone();
         assert_eq!(back.iter().map(|b| b.0).collect::<Vec<_>>(), [42, 15]);
         assert_eq!(back[0].1, seen[0].ret);
+    }
+
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn note_call(_: *mut Regs) {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A page with `call target` at its start, then `ret`, a pad, and
+    /// `target`: `mov eax, 7; ret`. Returns (site, target).
+    fn call_site() -> (usize, usize) {
+        // Relative to the end of the call (offset 5): 9 - 5 = 4.
+        let code = [
+            0xE8, 4, 0, 0, 0, // call +9
+            0xC3, // ret
+            0xCC, 0xCC, 0xCC, // pad
+            0xB8, 7, 0, 0, 0, // mov eax, 7
+            0xC3, // ret
+        ];
+        let site = code_page(note_call as *const () as usize, &code);
+        (site, site + 9)
+    }
+
+    #[test]
+    fn a_call_site_redirect_sees_the_call_and_keeps_its_result() {
+        let (site, target) = call_site();
+        // SAFETY: our page, not running: the call is not there.
+        assert!(unsafe { redirect_call(site, target + 1, note_call) }.is_err());
+        // SAFETY: our page, not running.
+        unsafe { redirect_call(site, target, note_call) }.unwrap();
+        let f: extern "C" fn() -> u32 = unsafe { std::mem::transmute(site) };
+        CALLS.store(0, Ordering::Relaxed);
+        assert_eq!(f(), 7);
+        assert_eq!(f(), 7);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 2);
+        // SAFETY: as above: the bytes are still the call.
+        assert_eq!(unsafe { std::slice::from_raw_parts(site as *const u8, 1) }, &[0xE8]);
+    }
+
+    #[test]
+    fn a_call_is_recognised_by_its_target_and_address() {
+        let site = 0x1400_0000usize;
+        // call 0x1400_0000 + 5 + 0x10
+        let call = [0xE8, 0x10, 0, 0, 0];
+        assert!(is_call_to(&call, site, site + 5 + 0x10));
+        assert!(!is_call_to(&call, site, site + 5 + 0x11));
+        assert!(!is_call_to(&call, site + 0x10, site + 5 + 0x10));
+        // Not a call.
+        assert!(!is_call_to(&[0xE9, 0x10, 0, 0, 0], site, site + 0x15));
+        // Too short to be one.
+        assert!(!is_call_to(&[0xE8, 0x10], site, site));
     }
 }
