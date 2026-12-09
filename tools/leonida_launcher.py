@@ -809,6 +809,9 @@ def for_card(settings: dict, card: dict) -> dict:
     return settings
 
 
+# The precompile's progress line (leonida warm, apps/leonida/src/warm.rs progress_line), shown in place.
+PIPELINE_PROGRESS = re.compile(r"^\s*\d+ of \d+ pipelines \(")
+
 SERIES_S_OUTPUT_LINES = 1080   # play-nvidia.ps1: $outHeight on the Series S profile
 # The switches whose settings the F1 menu's file also holds and that an AMD or Intel card cannot run (for_card),
 # passed as play-d3d12.ps1's -CardMask: play-nvidia.ps1 leaves the menu's values for them out of this start only and
@@ -9284,7 +9287,19 @@ def run_gui() -> int:
                         if len(kept) != len(value):
                             self.launcher_updated = True
                         value = kept
-                    self.append("".join(value))
+                    # The precompile's progress ("1000 of 93397 pipelines (1 %), ...") is one line rewritten in
+                    # place, so the Output panel shows where it stands instead of a hundred lines.
+                    kept = []
+                    for line in value:
+                        if PIPELINE_PROGRESS.match(line):
+                            if kept:
+                                self.append("".join(kept))
+                                kept = []
+                            self.pipeline_progress(line.strip())
+                        else:
+                            kept.append(line)
+                    if kept:
+                        self.append("".join(kept))
                     if self.kind == "game":
                         state = self.state
                         for line in value:
@@ -12119,6 +12134,26 @@ def run_gui() -> int:
                     result["file"] = write_full_check(result)
                 self.lines.put(("fullcheck", None, ("done", result)))
             threading.Thread(target=work, daemon=True).start()
+
+        def pipeline_progress(self, line):
+            """The precompile's progress line, rewritten in place at the end of the Output panel."""
+            self.log.configure(state="normal")
+            if getattr(self, "log_empty", False):
+                self.log.delete("1.0", "end")
+                self.log_empty = False
+                with contextlib.suppress(AttributeError, tk.TclError):
+                    self.log_empty_box.place_forget()
+            if "pipeprog" in self.log.mark_names() and self.log.get("pipeprog", "pipeprog lineend").strip():
+                self.log.delete("pipeprog", "pipeprog lineend")
+            else:
+                if self.log.get("end-2c", "end-1c") not in ("", "\n"):
+                    self.log.insert("end", "\n")
+                self.log.mark_set("pipeprog", "end-1c")
+                self.log.mark_gravity("pipeprog", "left")
+                self.log.insert("end", "\n")
+            self.log.insert("pipeprog", t("Preparing the pipelines: {line}", line=line))
+            self.log.see("end")
+            self.log.configure(state="disabled")
 
         def full_check_update(self, what, value):
             """A "fullcheck" item of the output queue: the progress line rewritten in place, or the end."""

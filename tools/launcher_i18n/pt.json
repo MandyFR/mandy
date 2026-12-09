@@ -675,5 +675,6 @@
   "The installed app carries Pillow already: there is nothing to install.": "A aplicação instalada já inclui o Pillow: não há nada para instalar.",
   "Visual rendering installed: it applies at the next start.": "Renderização visual instalada: aplica-se no próximo arranque.",
   "Visual rendering not installed: {reason}. The launcher stays flat and tries again in {days} days, or after an update.": "Renderização visual não instalada: {reason}. O lançador fica plano e tenta de novo em {days} dias, ou após uma atualização.",
-  "About 13 MB, for the window's glass look; the launcher runs flat without it and installs it by itself at a start": "Cerca de 13 MB, para o efeito visual da janela; sem ele o lançador fica plano, e instala-o ele mesmo no arranque"
+  "About 13 MB, for the window's glass look; the launcher runs flat without it and installs it by itself at a start": "Cerca de 13 MB, para o efeito visual da janela; sem ele o lançador fica plano, e instala-o ele mesmo no arranque",
+  "Preparing the pipelines: {line}": "Preparando os pipelines: {line}"
 }

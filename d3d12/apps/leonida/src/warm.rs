@@ -300,6 +300,25 @@ fn drive(
     Drive::Done
 }
 
+/// The precompile's progress line, every 1,000 pipelines: how many of how many, the share done, the time spent and
+/// the time left at the pace so far. It begins with "<made> of <all>" as the line always did (the play scripts and
+/// the launcher read it so), and the launcher shows it as one line rewritten in place.
+fn progress_line(made: usize, all: usize, secs: f64) -> String {
+    let pct = if all == 0 { 100 } else { made * 100 / all };
+    let left = if made == 0 || all <= made { 0.0 } else { secs * (all - made) as f64 / made as f64 };
+    format!(
+        "{made} of {all} pipelines ({pct} %), {} spent, about {} left",
+        minutes(secs),
+        minutes(left)
+    )
+}
+
+/// `secs` as "12 min 05 s", or "45 s" under a minute.
+fn minutes(secs: f64) -> String {
+    let s = secs.max(0.0).round() as u64;
+    if s < 60 { format!("{s} s") } else { format!("{} min {:02} s", s / 60, s % 60) }
+}
+
 fn folder() -> Result<PathBuf> {
     let cfg = leonida_core::Config::load()?;
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
@@ -490,7 +509,7 @@ pub fn run(
                                 state.1 += usize::from(!there);
                                 let count = state.0.len();
                                 if count.is_multiple_of(1000) {
-                                    say!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
+                                    say!("{}", progress_line(count, all.len(), began.elapsed().as_secs_f64()));
                                 }
                                 drop(state);
                                 if there || done_all {
@@ -1111,6 +1130,17 @@ fn make_here(dir: &Path, these: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// The progress line keeps its "<made> of <all>" head and says the share done and the time left.
+    #[test]
+    fn the_progress_line_says_the_share_and_the_time_left() {
+        assert_eq!(
+            super::progress_line(1000, 4000, 30.0),
+            "1000 of 4000 pipelines (25 %), 30 s spent, about 1 min 30 s left"
+        );
+        assert_eq!(super::progress_line(4000, 4000, 125.0), "4000 of 4000 pipelines (100 %), 2 min 05 s spent, about 0 s left");
+        assert_eq!(super::progress_line(0, 0, 0.0), "0 of 0 pipelines (100 %), 0 s spent, about 0 s left");
+    }
+
     /// A process the player stopped from the launcher (its marker written before `taskkill /F`) ends as an
     /// interrupt, whatever its exit code; without the marker its reason stays as it was.
     #[test]
