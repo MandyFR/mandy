@@ -10470,22 +10470,6 @@ mod owned_reader_tests {
         }
     }
 
-    /// `LEONIDA_EVENT_MEMORY` on for this thread while it lives.
-    struct EventMemory;
-
-    impl EventMemory {
-        fn on() -> Self {
-            crate::event_memory::ON_IN_TEST.set(true);
-            EventMemory
-        }
-    }
-
-    impl Drop for EventMemory {
-        fn drop(&mut self) {
-            crate::event_memory::ON_IN_TEST.set(false);
-        }
-    }
-
     /// What [`OwnedConstants`] says, to compare: its kind, the host GPU address bound, the reason for a copy on the
     /// card, and whether the copy it names is `copy`.
     fn said(c: OwnedConstants, copy: &Arc<Shadow>) -> (&'static str, Option<u64>, Option<CardWhy>, bool) {
@@ -10514,7 +10498,7 @@ mod owned_reader_tests {
             said(owned_table_constants(address, size, || Some(of.clone())), of)
         };
         let taken = Taken::new(start, 0x1000);
-        let on = EventMemory::on();
+        let on = crate::event_memory::Forced::on();
         assert_eq!(ask(&copy, start + 0x200, 0x40), ("at", Some(GPU + 0x200), None, true), "on 256 bytes");
         assert_eq!(ask(&copy, start + 0x210, 0x40), ("card", None, Some(CardWhy::Off256), true), "off 256 bytes");
         assert_eq!(ask(&copy, start + 0xfe0, 0x40).0, "refused", "running out of the taken buffer");
@@ -10526,8 +10510,10 @@ mod owned_reader_tests {
         );
         assert_eq!(ask(&elsewhere, start + 0x10_0210, 0x40).0, "not", "memory not taken");
         drop(on);
+        let off = crate::event_memory::Forced::off();
         assert_eq!(ask(&copy, start + 0x200, 0x40).0, "not", "event memory off");
         assert_eq!(ask(&copy, start + 0x210, 0x40).0, "not", "event memory off");
+        drop(off);
         drop(taken);
     }
 
@@ -10552,7 +10538,7 @@ mod owned_reader_tests {
     }
 
     /// A root constant view of a taken buffer off 256 bytes of its copy is copied on the card, its bytes to the copy's
-    /// end (at most 64 KiB); on 256 bytes it is read in place, and so is a root shader resource view. With event memory
+    /// end, at most 64 KiB; on 256 bytes it is read in place, and so is a root shader resource view. With event memory
     /// off, in memory not taken, or through a copy that is not the GPU's, it is filled from title memory as before.
     /// Red before: off 256 bytes it was always filled from title memory.
     #[test]
@@ -10562,15 +10548,47 @@ mod owned_reader_tests {
         let copy = Shadow::owned_unbacked(start, 0x1000, GPU);
         let mirrored = Shadow::unbacked(start, std::ptr::null_mut(), 0x1000, false);
         let elsewhere = Shadow::owned_unbacked(start + 0x10_0000, 0x1000, GPU + 0x10_0000);
-        let taken = Taken::new(start, 0x1000);
-        let on = EventMemory::on();
+        // A copy of 128 KiB, all of it taken: a root view copies 64 KiB of it, no more.
+        let big_start = start + 0x20_0000;
+        let big = Shadow::owned_unbacked(big_start, 0x2_0000, GPU + 0x20_0000);
+        let taken = (Taken::new(start, 0x1000), Taken::new(big_start, 0x2_0000));
+        let on = crate::event_memory::Forced::on();
         assert_eq!(root_read(&copy, start + 0x10, false, 0), RootRead::Card(0xff0));
+        assert_eq!(root_read(&big, big_start + 0x10, false, 0), RootRead::Card(0x1_0000), "64 KiB at most");
         assert_eq!(root_read(&copy, start + 0x100, false, 0), RootRead::InPlace(GPU + 0x100, 0xf00));
         assert_eq!(root_read(&copy, start + 0x10, true, 0), RootRead::InPlace(GPU + 0x10, 0xff0));
         assert_eq!(root_read(&mirrored, start + 0x10, false, 0), RootRead::Fill(0xff0), "not the GPU's");
         assert_eq!(root_read(&elsewhere, start + 0x10_0010, false, 0), RootRead::Fill(0xff0), "not taken");
         drop(on);
+        let off = crate::event_memory::Forced::off();
         assert_eq!(root_read(&copy, start + 0x10, false, 0), RootRead::Fill(0xff0), "event memory off");
+        drop(off);
         drop(taken);
+    }
+
+    /// Through `root_view` itself, on a host list: a root constant view of a taken buffer off 256 bytes of its copy is
+    /// bound at the start of the constants the list copied on the card (the copy's 0xff0 bytes, 4 KiB of them taken),
+    /// and counted; one on 256 bytes is bound at its copy on the card, and nothing more is copied.
+    /// Red before: the view off 256 bytes was bound at scratch memory filled from title memory, and nothing was copied
+    /// on the card.
+    #[test]
+    fn a_root_view_of_a_taken_buffer_is_bound_from_its_copy_on_the_card() {
+        use crate::host::card_constants::{ROOT_CARD, counted};
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let list = host.new_list().expect("a host list");
+        let buffer = crate::resource::TakenBuffer::new(0x1000);
+        let at = buffer.at;
+        let _on = crate::event_memory::Forced::on();
+        let before = counted(ROOT_CARD);
+        let gpu = root_view(&list, at + 0x10, false, 0).expect("a root view");
+        let (constants, used) = list.card_constants_in_use().expect("constants copied on the card");
+        assert_eq!((gpu, used), (constants, 0x1000));
+        assert_eq!(counted(ROOT_CARD) - before, 1, "counted once copied");
+        let copy = crate::shadow::find(at, 1).expect("its copy");
+        assert!(copy.owned(), "its copy is the GPU's");
+        assert_eq!(root_view(&list, at + 0x100, false, 0), Some(copy.gpu(at + 0x100)), "on 256 bytes: in place");
+        assert_eq!(list.card_constants_in_use().map(|c| c.1), Some(0x1000), "nothing more copied");
     }
 }

@@ -5025,30 +5025,15 @@ mod tests {
     #[cfg(windows)]
     mod owned {
         use super::*;
-
-        /// `LEONIDA_EVENT_MEMORY` on for this thread while it lives.
-        struct EventMemory;
-
-        impl EventMemory {
-            fn on() -> Self {
-                crate::event_memory::ON_IN_TEST.set(true);
-                EventMemory
-            }
-        }
-
-        impl Drop for EventMemory {
-            fn drop(&mut self) {
-                crate::event_memory::ON_IN_TEST.set(false);
-            }
-        }
+        use crate::event_memory::Forced;
 
         /// A host GPU address of a copy's buffer (on 64 KiB, as a buffer's).
         const GPU: u64 = 0x10_0000_0000;
 
         /// A read back into a taken buffer goes straight into its copy on the card, at the copy's offset, where the
-        /// title pitches its rows as the host does and the offset suits a placed footprint (512 bytes); elsewhere, or
-        /// with no copy, it is not made. With event memory off, and into memory not taken, it goes through title
-        /// memory as before.
+        /// title pitches its rows as the host does and the offset suits a placed footprint (512 bytes); elsewhere, with
+        /// no copy, or with a copy that does not hold all of it, it is not made. One that runs out of the taken buffer,
+        /// with event memory off, or into memory not taken, goes through title memory as before.
         /// Red before: every read back landed in title memory only, which the card's readers of a taken buffer never
         /// read.
         #[test]
@@ -5059,6 +5044,8 @@ mod tests {
             // Addresses no other test uses.
             let start = 0x6f00_0000_0000usize;
             let copy = Shadow::owned_unbacked(start as u64, 0x1000, GPU);
+            // A copy of the first 512 bytes only.
+            let short = Shadow::owned_unbacked(start as u64, 0x200, GPU);
             let elsewhere = Shadow::owned_unbacked(start as u64 + 0x10_0000, 0x1000, GPU + 0x10_0000);
             // Five texels of 16 bytes (RGBA32F) in a row: 80 bytes, which the host pitches at 256, as the title does
             // here.
@@ -5068,6 +5055,9 @@ mod tests {
             // Two rows 80 bytes apart: not as the host pitches them.
             let tight = PlacedFootprint::for_test(0, 2, 5, 2, 80);
             let (tight_host, _) = tight.host_rows().expect("a known format");
+            // Two rows 256 bytes apart: 336 bytes.
+            let two = PlacedFootprint::for_test(0, 2, 5, 2, 256);
+            let (two_host, _) = two.host_rows().expect("a known format");
             let said = |r: OwnedReadBack, of: &Arc<Shadow>| match r {
                 OwnedReadBack::Not => ("not", None),
                 OwnedReadBack::Refused => ("refused", None),
@@ -5078,7 +5068,7 @@ mod tests {
             };
             let mut want = host;
             want.offset = 0x200;
-            let on = EventMemory::on();
+            let on = Forced::on();
             let _taken = Taken::new(start, 0x1000);
             assert_eq!(into(start + 0x200, &copy), ("into", Some((want, true))), "at the copy's offset");
             assert_eq!(into(start + 0x100, &copy).0, "refused", "off a placed footprint's 512 bytes");
@@ -5089,14 +5079,20 @@ mod tests {
             );
             let none = said(owned_read_back(start as u64 + 0x200, bytes, title, host, || None), &copy);
             assert_eq!(none.0, "refused", "no copy");
+            assert_eq!(into(start + 0x200, &short).0, "refused", "a copy that does not hold it");
+            let past = owned_read_back(start as u64 + 0xf00, 336, two, two_host, || Some(copy.clone()));
+            assert_eq!(said(past, &copy).0, "not", "running out of the taken buffer, as the model");
             assert_eq!(into(start + 0x10_0200, &elsewhere).0, "not", "memory not taken");
             drop(on);
+            let off = Forced::off();
             assert_eq!(into(start + 0x200, &copy).0, "not", "event memory off");
+            drop(off);
         }
 
         /// A copy into a texture from a taken buffer reads its copy on the card: in place where the byte suits a
-        /// placed footprint (512 bytes), else through a buffer of the list's own; with no copy it is not made. With
-        /// event memory off, and from memory not taken, it reads title memory as before.
+        /// placed footprint (512 bytes; not on 256 bytes alone), else through a buffer of the list's own; with no copy,
+        /// or a copy that does not hold all of it, it is not made. One that runs out of the taken buffer, with event
+        /// memory off, or from memory not taken, reads title memory as before.
         /// Red before: it was always filled from title memory, which does not hold what a GPU copy put into a taken
         /// buffer.
         #[test]
@@ -5106,6 +5102,8 @@ mod tests {
             // Addresses no other test uses.
             let start = 0x6f40_0000_0000usize;
             let copy = Shadow::owned_unbacked(start as u64, 0x1000, GPU);
+            // A copy of the first 512 bytes only.
+            let short = Shadow::owned_unbacked(start as u64, 0x200, GPU);
             let elsewhere = Shadow::owned_unbacked(start as u64 + 0x10_0000, 0x1000, GPU + 0x10_0000);
             let said = |r: OwnedSource, of: &Arc<Shadow>| match r {
                 OwnedSource::Not => ("not", None),
@@ -5115,15 +5113,57 @@ mod tests {
             let from = |data: usize, bytes: u64, of: &Arc<Shadow>| {
                 said(owned_source(data as u64, bytes, || Some(of.clone())), of)
             };
-            let on = EventMemory::on();
+            let on = Forced::on();
             let _taken = Taken::new(start, 0x1000);
             assert_eq!(from(start + 0x200, 0x100, &copy), ("from", Some((0x200, false, true))), "in place");
             assert_eq!(from(start + 0x210, 0x100, &copy), ("from", Some((0x210, true, true))), "through a buffer");
+            assert_eq!(from(start + 0x100, 0x100, &copy), ("from", Some((0x100, true, true))), "on 256 bytes only");
             assert_eq!(said(owned_source(start as u64 + 0x200, 0x100, || None), &copy).0, "refused", "no copy");
+            assert_eq!(from(start + 0x100, 0x200, &short).0, "refused", "a copy that does not hold it");
             assert_eq!(from(start + 0xf80, 0x100, &copy).0, "not", "running out of the taken buffer, as the model");
             assert_eq!(from(start + 0x10_0200, 0x100, &elsewhere).0, "not", "memory not taken");
             drop(on);
+            let off = Forced::off();
             assert_eq!(from(start + 0x200, 0x100, &copy).0, "not", "event memory off");
+            drop(off);
+        }
+
+        /// A title texture in memory of the test's own (64x64 RGBA8, one level, a render target), made as
+        /// `crate::resource::texture_at` makes one for views the title placed (as `host::copyback_tests` makes one).
+        fn title_texture() -> This {
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+            const RENDER_TARGET_FLAG: u32 = 0x1;
+            let desc = [3u32, 0, 0, 0, 64, 0, 64, 0x1_0001, 28, 1, 0, 0x105, RENDER_TARGET_FLAG, 0];
+            let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+            // SAFETY: memory of our own that stays.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+            assert!(!at.is_null());
+            crate::resource::texture_at(at as u64, &desc).unwrap()
+        }
+
+        /// Through `read_back` itself, on a host list: the title's read back of a texture into a taken buffer is
+        /// recorded into the buffer's copy on the card, and counted; none goes through a read-back buffer into title
+        /// memory.
+        /// Red before: it went through a read-back buffer into title memory, and nothing was counted.
+        #[test]
+        fn a_read_back_into_a_taken_buffer_is_recorded_into_its_copy_on_the_card() {
+            use crate::host::card_constants::{READ_BACK_INTO, counted};
+            use crate::resource::PlacedFootprint;
+            let Some(host) = crate::host::host() else {
+                return; // no host GPU
+            };
+            let list = host.new_list().expect("a host list");
+            let texture = title_texture();
+            // The texture's 64 rows of 256 bytes, pitched as the host pitches them, at the buffer's start.
+            let buffer = crate::resource::TakenBuffer::new(0x4000);
+            let _on = Forced::on();
+            let dst = CopyLocation { resource: buffer.buffer, kind: 1, footprint: PlacedFootprint::for_test(0, 28, 64, 64, 256) };
+            let src = CopyLocation { resource: texture, kind: 0, footprint: PlacedFootprint::for_test(0, 0, 0, 0, 0) };
+            let before = counted(READ_BACK_INTO);
+            assert_eq!(super::super::read_back(&list, dst, 0, 0, 0, src, std::ptr::null()), Ok(()));
+            assert_eq!(counted(READ_BACK_INTO) - before, 1, "recorded into the copy on the card");
+            let copy = crate::shadow::find(buffer.at, 0x4000).expect("the buffer's copy");
+            assert!(copy.owned(), "its copy is the GPU's");
         }
     }
 }

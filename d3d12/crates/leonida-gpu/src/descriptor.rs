@@ -3318,6 +3318,84 @@ mod tests {
         );
     }
 
+    /// Through the draw's table loop itself (`crate::draw::State::tables`, on host lists): of a table's two constant
+    /// views of a taken buffer, the one on 256 bytes of its copy is bound on the copy and the other is copied on the
+    /// card into the list's constants, each counted. On a list whose constants are full, the second is filled from
+    /// title memory and counted as refused alone, not as copied.
+    /// Red before: both were filled from title memory and nothing was counted; then, the copy was counted before it was
+    /// made, so the full list counted it as copied too.
+    #[cfg(windows)]
+    #[test]
+    fn a_tables_constant_views_of_a_taken_buffer_are_read_from_its_copy_on_the_card() {
+        use crate::host::card_constants::{SIZE, TABLE_AT, TABLE_OFF_256, counted};
+        use crate::regions::{Refused, refused_count};
+        use leonida_shader::{ResourceType, RootType, UsedResource};
+        let Some(device) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let buffer = crate::resource::TakenBuffer::new(0x2_0000);
+        let at = buffer.at;
+        let _on = crate::event_memory::Forced::on();
+        // A table of two constant views of the buffer: 256 bytes on 256 bytes of it, 64 bytes off them.
+        let views = |list: &crate::host::HostList| {
+            let desc = HeapDesc {
+                kind: VIEWS_KIND,
+                count: 2,
+                flags: SHADER_VISIBLE,
+                nodes: 1,
+            };
+            let none = Placement {
+                address: 0,
+                size: 0,
+            };
+            let mut h: This = std::ptr::null();
+            assert_eq!(create(desc, none, &mut h), S_OK);
+            let title = heap(h);
+            let (first, second) = (title.handle(0).unwrap(), title.handle(1).unwrap());
+            let cbv = |address: u64, size: u32| [address as u32, (address >> 32) as u32, size, 0];
+            create_cbv(std::ptr::null(), &cbv(at + 0x100, 0x100), first);
+            create_cbv(std::ptr::null(), &cbv(at + 0x210, 0x40), second);
+            let mut state = crate::draw::State::default();
+            state.set_heaps(&[h]);
+            state.set_table(true, 1, first);
+            let cbv_at = |dwords: u32| UsedResource {
+                kind: ResourceType::Cbv,
+                root: RootType::Table,
+                table_offset_dwords: dwords,
+                lower_bound: 0,
+                stride: 8,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            };
+            let plan = crate::draw::TablePlan::new(&[cbv_at(0), cbv_at(8)], &[]);
+            let made = state.tables(list, &plan, &[], true);
+            assert!(made.iter().all(|&(_, offset)| offset != u32::MAX), "the table found its dynamic slots");
+            drop(state);
+            slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        };
+        let (bound, copied, refused) = (counted(TABLE_AT), counted(TABLE_OFF_256), refused_count(Refused::Constants));
+        let list = device.new_list().expect("a host list");
+        views(&list);
+        assert_eq!(counted(TABLE_AT) - bound, 1, "the view on 256 bytes bound on the copy");
+        assert_eq!(counted(TABLE_OFF_256) - copied, 1, "the view off 256 bytes copied on the card");
+        assert_eq!(list.card_constants_in_use().map(|c| c.1), Some(256), "its 64 bytes, on 256");
+        assert_eq!(refused_count(Refused::Constants), refused);
+        // A list whose constants are full: 16 copies of 64 KiB.
+        let full = device.new_list().expect("a host list");
+        let copy = crate::shadow::find(at, 0x2_0000).expect("the buffer's copy");
+        assert!(copy.owned(), "its copy is the GPU's");
+        for _ in 0..SIZE >> 16 {
+            assert!(full.card_constants_at(&copy, at, 1 << 16).is_some());
+        }
+        assert!(full.card_constants_at(&copy, at, 0x40).is_none(), "full");
+        views(&full);
+        assert_eq!(counted(TABLE_AT) - bound, 2, "bound on the copy again");
+        assert_eq!(counted(TABLE_OFF_256) - copied, 1, "not counted as copied");
+        assert_eq!(refused_count(Refused::Constants) - refused, 1, "counted as refused");
+        assert_eq!(full.card_constants_in_use().map(|c| c.1), Some(SIZE));
+    }
+
     /// The list of ours ahead of a frame (`crate::draw::passes_ahead`) is
     /// recorded for the view heap a draw had set while the title has it, and
     /// a heap the title lets go of is no longer looked at.

@@ -398,7 +398,7 @@ without the switch nothing is placed). Where ours differs from the model followe
   declared writes then write stays in the card side that list holds, and does not come back (the class's rule says
   none does).
 
-### Readers of memory the GPU owns (`leonida-gpu` `draw`, `list`, `host::card_constants`, `host::place`, `regions`, `shadow`)
+### Readers of memory the GPU owns (`leonida-gpu` `draw`, `list`, `host::card_constants`, `host::place`, `regions`, `shadow`, `event_memory`)
 
 A taken buffer's bytes are in its copy on the card alone: a GPU copy into it is made there (`list::memory_sides`), and
 title memory keeps what the CPU last wrote. Our readers read title memory there, and a 3090 run with
@@ -461,8 +461,11 @@ title memory keeps what the CPU last wrote. Our readers read title memory there,
 - With `LEONIDA_EVENT_MEMORY` off nothing is taken and these readers return before any of this
   (`owned_table_constants`, `owned_read_back` and `owned_source` ask the switch first; `gpus_own` asks
   `regions::owned`, one relaxed load while nothing is taken, the same without `LEONIDA_WC_HEAP_SEEN`, whose heap labels
-  are what makes a take possible). Unit tests: `draw::owned_reader_tests` and two in `list::tests` (decisions, with
-  copies of no host buffer) and `host::card_constants::tests` (the copies, on the software adapter).
+  are what makes a take possible). Unit tests: `draw::owned_reader_tests` and `list::tests::owned` (the decisions, with
+  copies of no host buffer, with the switch forced on or off whatever the test process's environment says,
+  `event_memory::Forced`), `host::card_constants::tests` (the copies, on the software adapter), and three on host
+  lists through the callers themselves: the table loop (`descriptor::tests`, `State::tables`), `draw::root_view` and
+  `list::read_back`.
 - Frame line (`wcheap::line`), per frame: the views bound where they are and copied on the card, the model's
   `CARD_CONSTANTS` 3 to 6 (its line is at debug level and holds the flights' and pieces' counts as well), each counted
   once its copy is recorded; and ours, the read backs made into a copy on the card and the copies into textures that

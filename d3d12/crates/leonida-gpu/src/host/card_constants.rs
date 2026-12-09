@@ -54,6 +54,12 @@ pub(crate) fn count(what: usize) {
     OWNED[what].fetch_add(1, Ordering::Relaxed);
 }
 
+/// How many were counted as `what` so far (no line takes them in a test).
+#[cfg(test)]
+pub(crate) fn counted(what: usize) -> u64 {
+    OWNED[what].load(Ordering::Relaxed)
+}
+
 /// For the taken buffers' frame line (`crate::wcheap::line`): the counts of [`OWNED`] since the last line, per frame.
 pub(crate) fn owned_words(frames: f64) -> String {
     let n: [f64; KINDS] = std::array::from_fn(|i| OWNED[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -167,6 +173,14 @@ impl HostList {
         // SAFETY: an open list (a draw of it is being bound); the copy's buffer is live (the caller's refresh keeps it
         // for the list) and holds the range (checked above), in the common state between the layer's uses.
         unsafe { constants.copy(&self.list, make, wait, &shadow.buffer, offset, len) }
+    }
+
+    /// The list's constants buffer on the card, if one was made: its host GPU address and the bytes copies took.
+    #[cfg(test)]
+    pub(crate) fn card_constants_in_use(&self) -> Option<(u64, u64)> {
+        let constants = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: a live buffer.
+        constants.0.as_ref().map(|(buffer, used, _)| (unsafe { buffer.GetGPUVirtualAddress() }, *used))
     }
 }
 

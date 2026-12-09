@@ -5081,6 +5081,34 @@ pub(crate) fn test_buffer(width: u64) -> This {
     out
 }
 
+/// A title buffer of `len` bytes ([`test_buffer`]) whose memory is taken for the GPU (`crate::regions::take`) before
+/// anything asks for its copy, so that its copy is made on the card at the first ask (`crate::shadow::find`); released,
+/// and its memory given back, when dropped (a failed assertion too).
+#[cfg(all(test, windows))]
+pub(crate) struct TakenBuffer {
+    pub(crate) buffer: This,
+    /// Its memory's first byte.
+    pub(crate) at: u64,
+}
+
+#[cfg(all(test, windows))]
+impl TakenBuffer {
+    pub(crate) fn new(len: u64) -> TakenBuffer {
+        let buffer = test_buffer(len);
+        let at = buffer_bytes(buffer).expect("a buffer").0 as u64;
+        assert!(crate::regions::take(at as usize, len as usize));
+        TakenBuffer { buffer, at }
+    }
+}
+
+#[cfg(all(test, windows))]
+impl Drop for TakenBuffer {
+    fn drop(&mut self) {
+        crate::regions::untake(self.at as usize);
+        crate::object::slot::<extern "system" fn(This) -> u32>(self.buffer, 0x10)(self.buffer);
+    }
+}
+
 #[cfg(all(test, windows))]
 mod idle_rank_tests {
     use super::idle_rank;

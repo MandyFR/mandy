@@ -44,6 +44,10 @@ pub fn on() -> bool {
     if ON_IN_TEST.get() {
         return true;
     }
+    #[cfg(test)]
+    if OFF_IN_TEST.get() {
+        return false;
+    }
     asked() != Asked::Off
 }
 
@@ -51,6 +55,36 @@ pub fn on() -> bool {
 thread_local! {
     /// The switch on for this thread's calls, in a test.
     pub(crate) static ON_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The switch off for this thread's calls, in a test, whatever `LEONIDA_EVENT_MEMORY` the test process has.
+    static OFF_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The switch as this thread's calls see it while the guard lives, on or off whatever the test process's environment
+/// says; as the environment has it again when dropped (a failed assertion too).
+#[cfg(test)]
+pub(crate) struct Forced;
+
+#[cfg(test)]
+impl Forced {
+    pub(crate) fn on() -> Forced {
+        OFF_IN_TEST.set(false);
+        ON_IN_TEST.set(true);
+        Forced
+    }
+
+    pub(crate) fn off() -> Forced {
+        ON_IN_TEST.set(false);
+        OFF_IN_TEST.set(true);
+        Forced
+    }
+}
+
+#[cfg(test)]
+impl Drop for Forced {
+    fn drop(&mut self) {
+        ON_IN_TEST.set(false);
+        OFF_IN_TEST.set(false);
+    }
 }
 
 /// Whether the switch asks for the check (`check`).
@@ -75,5 +109,25 @@ mod tests {
         for off in [None, Some(""), Some("0"), Some("2"), Some("on"), Some("true")] {
             assert_eq!(parse(off), Asked::Off, "{off:?}");
         }
+    }
+
+    /// A test forces the switch on or off for its thread, whatever `LEONIDA_EVENT_MEMORY` the test process has, and
+    /// gives it back as the environment has it when the guard goes.
+    /// Red before: a test could force it on, never off.
+    #[test]
+    fn a_test_forces_the_switch_on_or_off_for_its_thread() {
+        let asked = asked() != Asked::Off;
+        {
+            let _off = Forced::off();
+            assert!(!on());
+        }
+        assert_eq!(on(), asked);
+        {
+            let _on = Forced::on();
+            assert!(on());
+            let _off = Forced::off();
+            assert!(!on(), "the last guard made decides");
+        }
+        assert_eq!(on(), asked);
     }
 }
