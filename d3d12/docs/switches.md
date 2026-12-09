@@ -202,7 +202,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_ASK_EARLY` | see the code |  |  |  | `leonida-gpu/watch.rs` | Whether a thread asks, between a submission's askings, about the memory they found written (`LEONIDA_ASK_EARLY=&lt;ms&gt;` between its rounds; off unless given: in run cpu-2 the submissions' own askings were none the cheaper f... |
 | `LEONIDA_ASK_GAP_KB` | see the code | yes |  |  | `leonida-gpu/watch.rs` | ...ritten pages costs 30-70 microseconds whatever the range). `LEONIDA_ASK_GAP_KB=&lt;KiB&gt;`, 8192 by default.... |
 | `LEONIDA_ASK_GAP_KB_AB` | see the code |  |  | yes | `leonida-gpu/watch.rs` | Named in `LEONIDA_AB`, the gap asked for against `LEONIDA_ASK_GAP_KB_AB` (256 when not set). |
-| `LEONIDA_ASK_ONCE` | see the code |  |  |  | `leonida-gpu/host.rs` +1 | Whether a submission asks the kernel once, before its first refresh, about every range its lists refresh (`LEONIDA_ASK_ONCE=1`; off by default). |
+| `LEONIDA_ASK_ONCE` | see the code |  |  |  | `leonida-gpu/host.rs` +2 | Whether a submission asks the kernel once, before its first refresh, about every range its lists refresh (`LEONIDA_ASK_ONCE=1`; off by default). |
 | `LEONIDA_ASK_RANGES` | on, `0` turns it off | yes |  |  | `leonida-gpu/watch.rs` | Whether an asking for a submission holds the page ranges it asks the kernel about and no others (`LEONIDA_ASK_RANGES=0`: all of memory, as before). [`ask_ahead`] and [`ask_rest`] held everything ([`Asking::hold_all`]) wh... |
 | `LEONIDA_ASPECT` | see the code |  | yes |  | `leonida-gpu/aspect.rs` +4 | Two settings, the ones `docs/ultrawide.md` gives the Vulkan runtime: - `LEONIDA_ASPECT=21:9\|32:9\|16:9\|W:H\|&lt;decimal&gt;\|auto`: the shape the title's window is made in (`auto`: the primary monitor's). |
 | `LEONIDA_ASYNC_PRELUDES` | off unless set and not `0` | yes |  | yes | `leonida-gpu/host.rs` +1 | `LEONIDA_ASYNC_PRELUDES` (off by default; `LEONIDA_AB` can switch it, diagnostics builds): a submission's preludes are recorded by a thread kept for it, while the submitting thread goes on with the last refreshes, the sn... |
@@ -290,7 +290,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_COPY_BACK` | on, `0` turns it off | yes |  | yes | `leonida-gpu/host.rs` +2 | Copies and resolves into textures the title fills go back the same way (`LEONIDA_COPY_BACK`; `0`: they stay on the host, as before): the title streams the small levels of a texture into memory by a copy, then samples the... |
 | `LEONIDA_COPY_BESIDE` | see the code | yes |  | yes | `leonida-gpu/titlewrite.rs` | ...`]: the title's `memcpy`, `memmove` and `memset` are ours (`LEONIDA_COPY_BESIDE=1`; off unless asked for).... |
 | `LEONIDA_COPY_CLIP` | see the code |  |  |  | `leonida-gpu/list.rs` | Whether a texture to texture copy whose region does not fit its destination level is cut to what fits (on; `LEONIDA_COPY_CLIP=0`: passed on whole, as before). |
-| `LEONIDA_COPY_MODE` | see the code |  |  |  | `leonida-gpu/copystat.rs` | `LEONIDA_COPY_MODE=plain` copies without the mapped-page guard, `none` skips the copies (both for timing only). |
+| `LEONIDA_COPY_MODE` | see the code |  |  |  | `leonida-gpu/copystat.rs` +1 | `LEONIDA_COPY_MODE=plain` copies without the mapped-page guard, `none` skips the copies (both for timing only). |
 | `LEONIDA_COPY_OVER_TITLE` | see the code |  |  |  | `leonida-gpu/list.rs` | The first copy into a texture of the title's: what it does not write is zeros, as in a texture that was an allocation of its own (`LEONIDA_COPY_OVER_TITLE=title`: what title memory holds, which may be another texture's:... |
 | `LEONIDA_COPY_RANGE_SEARCH` | off unless set and not `0` | yes |  |  | `leonida-gpu/shadow.rs` | Whether [`send_copied`] finds the copies that hold the bytes by the range kept in [`CARDED`] (`LEONIDA_COPY_RANGE_SEARCH=1`; off by default; `LEONIDA_AB` can turn it). |
 | `LEONIDA_COPY_RUNS_GROUPED` | on, `0` turns it off | yes |  |  | `leonida-gpu/copy_queue.rs` | `LEONIDA_COPY_RUNS_GROUPED` (on by default, as the model always runs; `=0` the old path; `LEONIDA_AB` can switch it, diagnostics builds): the copy queue's runs by the model's grouping, where a copy that overlaps no other... |
@@ -450,7 +450,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_INDIRECT_RUNS` | off unless set and not `0` |  |  | yes | `leonida-gpu/draw.rs` | `LEONIDA_INDIRECT_RUNS=1` (diagnostics; off): [`INDIRECT_RUNS`] counted, which copies every indirect execution's root arguments. |
 | `LEONIDA_INDIRECT_WIDE` | see the code |  |  | yes | `leonida-gpu/indirect.rs` | ...h, 2^20 ([`SOURCE`]'s GROUPS) what is bounded here anyway (`LEONIDA_INDIRECT_WIDE=0`: 65,535; a record that asks for more still runs 65,535).... |
 | `LEONIDA_INDIRECT_WINDOW` | see the code |  | yes |  | `leonida-gpu/draw.rs` +3 | Whether indirect draws that read record after record of one argument buffer are clamped a window at a time (`LEONIDA_INDIRECT_WINDOW=1`; off by default). |
-| `LEONIDA_INPLACE` | see the code |  |  | yes | `leonida-gpu/inplace.rs` +1 | `LEONIDA_INPLACE`: 0 (unset) off. 1: a window of title memory outside buffers that lies in private memory committed whole is not copied: a part of the title's allocation is opened as a host heap and the window is a buffe... |
+| `LEONIDA_INPLACE` | see the code |  |  | yes | `leonida-gpu/inplace.rs` +2 | `LEONIDA_INPLACE`: 0 (unset) off. 1: a window of title memory outside buffers that lies in private memory committed whole is not copied: a part of the title's allocation is opened as a host heap and the window is a buffe... |
 | `LEONIDA_INPLACE_MB` | see the code |  |  |  | `leonida-gpu/inplace.rs` | The most title memory in place at once, in bytes (`LEONIDA_INPLACE_MB`, 4096): opening locks the pages into the PC's memory, also those the title never touched. |
 | `LEONIDA_INPLACE_PROBE` | see the code |  |  |  | `leonida-gpu/host.rs` +1 | This file holds the two openings Direct3D has, a probe that says what this PC's driver makes of them (`LEONIDA_INPLACE_PROBE`), and a census of which title memory could be opened. |
 | `LEONIDA_INPLACE_PROBE_MB` | see the code |  |  |  | `leonida-gpu/inplace.rs` |  |
@@ -549,6 +549,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_PAIRED_SHADER_DIR` | see the code |  |  |  | `leonida-gpu/shader_cache.rs` |  |
 | `LEONIDA_PANEL` | off unless set and not `0` |  |  | yes | `leonida-gpu/host/hud.rs` +5 | The pill takes the place of the frame-rate line (`LEONIDA_FPS_LINE`, on unless `0`: the pill is shown at start); with `LEONIDA_PANEL=1` the panel is. |
 | `LEONIDA_PANEL_STYLE` | see the code |  |  |  | `leonida-gpu/host/hud.rs` +4 | `LEONIDA_PANEL_STYLE=classic` keeps the old look: the white-on-black dot letters of the panel, the frame-rate line and the F1 settings menu, F3 showing and hiding the panel alone. |
+| `LEONIDA_PARTIAL_DETILE` | off unless set and not `0` | yes |  |  | `leonida-gpu/texture.rs` | Whether a write the write watch sees in a texture has only the levels and layers on the pages written read and detiled (`LEONIDA_PARTIAL_DETILE=1`; off by default so all of it is read as before, and `LEONIDA_AB` can turn... |
 | `LEONIDA_PARTIAL_WRITTEN` | on, `0` turns it off | yes |  | yes | `leonida-gpu/texture.rs` | Whether a write the guards see makes a partly mapped texture read again the next frame ([`partial_due`]; `LEONIDA_PARTIAL_WRITTEN=0`: every 30th frame only, as before; `LEONIDA_AB` can turn it while the title runs). |
 | `LEONIDA_PASSES_AHEAD` | see the code | yes |  |  | `leonida-gpu/draw.rs` +1 | ...f ours that is sent ahead of the frame's first submission (`LEONIDA_PASSES_AHEAD`: 1 or 0, or 2 for [`passes_ahead_where_sent`]; unset: with `LEONIDA_THIN=1`).... |
 | `LEONIDA_PENDING_FAST` | on, `0` turns it off | yes |  |  | `leonida-gpu/shadow.rs` | Whether a copy that no submission's shaders may be writing says so without the lock of its declared ranges (`LEONIDA_PENDING_FAST=0`: the lock is taken to find the list empty, as before). |
@@ -1060,6 +1061,7 @@ Read by test code alone, or made up by it, one per line:
 - `LEONIDA_BLOCK_WAY`
 - `LEONIDA_CONSOLE_DXC`
 - `LEONIDA_COPY_QUEUE_TEST_CHILD`
+- `LEONIDA_DETILE_CHILD`
 - `LEONIDA_DIFF_ONLY`
 - `LEONIDA_EXIT_CHILD`
 - `LEONIDA_HOST_LOCK_CHILD`
