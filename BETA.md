@@ -13,6 +13,10 @@ its commit), plus the build below.
 
 ## This build
 
+- Updated on 2026-12-09 (port, paid lot): the replacement rules by shader hash now run (`6553721062`), and `hle` got
+  its input and settings parents (`738a43b704`): SDL pads, input counters, the F10 menu and the storage queue depth.
+  Both are behind `vodka`, off by default. **The shader translator's fingerprint changed again**: the next start
+  translates every shader once more (minutes), then stays valid.
 - Updated on 2026-12-09 (batch 5): #3663 adds `LEONIDA_WC_NO_BACK_ANY=1`: the write-combined path that
   `LEONIDA_WC_NO_BACK` takes when the title's buffer has a card-side copy is taken where it has none, which is the
   case for 2-4 GB cards started with `LEONIDA_CARD_BUFFERS_MB=0`. Off by default; a player who does not set it sees
