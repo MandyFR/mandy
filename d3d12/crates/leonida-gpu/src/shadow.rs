@@ -8795,85 +8795,11 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
         let len = entry.end - key.0;
-        // Rounded up so that views ending in the buffer's last 256 bytes fit.
-        // Shaders write some buffers (unordered access), so not upload memory.
-        let size = len.next_multiple_of(1 << 16);
-        // In place, if asked for and the memory can be opened
-        // (`crate::inplace::place_for`): the buffer is the title's own
-        // memory. Not the big ones `cards` puts in the card's memory: those
-        // are read too often to stay in the PC's.
-        let big = cards() && (size >= card_limits().0 || card_all());
-        // Renderer port 1 (`crate::port`, `LEONIDA_PORT_CONSTANTS=1`): the
-        // title's 32-bit graphics heap in place, big or not.
-        // Memory the GPU owns (a taken buffer): its copy is a buffer of the card's own, nothing is copied to it.
-        if crate::regions::owned(key.0 as usize, len as usize)
-            && let Some(owned) = Shadow::owned_copy(key.0, len, false)
-        {
-            let owned = Arc::new(owned);
-            if let Some(rb) = owned.readback() {
-                rb.copy_made(&owned);
-            }
-            // A taken buffer's bytes the CPU wrote before its copy was made go up now, with the table held: no
-            // other thread finds the copy before they are queued.
-            if std::mem::take(&mut entry.upload) && owned.taken {
-                crate::objfeed::owned_up(&owned);
-            }
-            entry.shadow = Some(owned);
+        if let Some(placed) = placed_copy(entry, key.0, len) {
+            entry.shadow = Some(placed);
             return entry.shadow.clone();
         }
-        if let Some(placed) = crate::port::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
-            return entry.shadow.clone();
-        }
-        if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
-            return entry.shadow.clone();
-        }
-        let (buffer, data) = host()?.shared_buffer(size)?;
-        crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
-        // A big one, with `cards`: shaders get a buffer in the card's own
-        // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size) {
-            Some(on_card) => {
-                crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
-                tracing::info!(
-                    start = format_args!("{:#x}", key.0),
-                    len,
-                    "a buffer's host copy is in the card's memory"
-                );
-                let card = Card {
-                    staging: buffer,
-                    before: Mutex::default(),
-                    dirty: Mutex::default(),
-                    sent: Mutex::default(),
-                touched: Default::default(),
-                has_dirty: Default::default(),
-                has_sent: Default::default(),
-                    size,
-                    on_card: 0,
-                };
-                (on_card, Some(card))
-            }
-            None => (buffer, None),
-        };
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        if len >= 16 << 20 {
-            tracing::info!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "large buffer copied to the host"
-            );
-        } else {
-            tracing::debug!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "buffer copied to the host"
-            );
-        }
-        let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
-        shadow.card = card;
-        let shadow = Arc::new(shadow);
+        let shadow = mirrored_copy(key.0, len)?;
         if shadow.card.is_some() {
             note_carded(&shadow);
             shadow.elide_note_bounds();
@@ -8886,6 +8812,93 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         return Some(shadow);
     }
     entry.shadow.clone()
+}
+
+/// What [`lookup`] makes, under the table's write lock, of the title buffer `[start, start + len)` whose `entry` has no
+/// copy, before it makes a mirrored one: a copy of memory the GPU owns, or the buffer in place. `None`: neither.
+fn placed_copy(entry: &mut Entry, start: u64, len: u64) -> Option<Arc<Shadow>> {
+    // Rounded up so that views ending in the buffer's last 256 bytes fit.
+    // Shaders write some buffers (unordered access), so not upload memory.
+    let size = len.next_multiple_of(1 << 16);
+    // In place, if asked for and the memory can be opened
+    // (`crate::inplace::place_for`): the buffer is the title's own
+    // memory. Not the big ones `cards` puts in the card's memory: those
+    // are read too often to stay in the PC's.
+    let big = cards() && (size >= card_limits().0 || card_all());
+    // Renderer port 1 (`crate::port`, `LEONIDA_PORT_CONSTANTS=1`): the
+    // title's 32-bit graphics heap in place, big or not.
+    // Memory the GPU owns (a taken buffer): its copy is a buffer of the card's own, nothing is copied to it.
+    if crate::regions::owned(start as usize, len as usize)
+        && let Some(owned) = Shadow::owned_copy(start, len, false)
+    {
+        let owned = Arc::new(owned);
+        if let Some(rb) = owned.readback() {
+            rb.copy_made(&owned);
+        }
+        // A taken buffer's bytes the CPU wrote before its copy was made go up now, with the table held: no
+        // other thread finds the copy before they are queued.
+        if std::mem::take(&mut entry.upload) && owned.taken {
+            crate::objfeed::owned_up(&owned);
+        }
+        return Some(owned);
+    }
+    if let Some(placed) = crate::port::place_for(start, len, false) {
+        return Some(Arc::new(Shadow::placed(placed, start, len, false)));
+    }
+    if !big && let Some(placed) = crate::inplace::place_for(start, len, false) {
+        return Some(Arc::new(Shadow::placed(placed, start, len, false)));
+    }
+    None
+}
+
+/// A mirrored copy of the title buffer `[start, start + len)`: a buffer in the PC's memory of its size on 64 KiB (views
+/// ending in the buffer's last 256 bytes fit; shaders write some buffers, so not upload memory), and, for a big one with
+/// [`cards`], a buffer in the card's memory that shaders see, the one in the PC's memory then the CPU's side
+/// ([`card_for`]).
+///
+/// The model's `mirrored` (ref-larp `crates/larp-gpu/src/shadow.rs:4666`, GPL-3.0), with our own lines and our `Card`.
+#[cfg_attr(feature = "diagnostics", track_caller)]
+fn mirrored(start: u64, len: u64) -> Option<Shadow> {
+    let size = len.next_multiple_of(1 << 16);
+    let (buffer, data) = host()?.shared_buffer(size)?;
+    crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
+    // A big one, with `cards`: shaders get a buffer in the card's own
+    // memory, and the one just made is the CPU's side.
+    let (buffer, card) = match card_for(size) {
+        Some(on_card) => {
+            crate::host::name(&on_card, || format!("title buffer {start:#x}+{len:#x} on the card"));
+            tracing::info!(start = format_args!("{start:#x}"), len, "a buffer's host copy is in the card's memory");
+            let card = Card {
+                staging: buffer,
+                before: Mutex::default(),
+                dirty: Mutex::default(),
+                sent: Mutex::default(),
+                touched: Default::default(),
+                has_dirty: Default::default(),
+                has_sent: Default::default(),
+                size,
+                on_card: 0,
+            };
+            (on_card, Some(card))
+        }
+        None => (buffer, None),
+    };
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    if len >= 16 << 20 {
+        tracing::info!(start = format_args!("{start:#x}"), len, "large buffer copied to the host");
+    } else {
+        tracing::debug!(start = format_args!("{start:#x}"), len, "buffer copied to the host");
+    }
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.card = card;
+    Some(shadow)
+}
+
+/// [`mirrored`], as the copy [`lookup`] stores.
+#[cfg_attr(feature = "diagnostics", track_caller)]
+fn mirrored_copy(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    mirrored(start, len).map(Arc::new)
 }
 
 /// Titles also use memory outside any buffer object as GPU memory (
