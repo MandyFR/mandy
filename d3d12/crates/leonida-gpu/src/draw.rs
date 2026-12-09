@@ -3695,6 +3695,14 @@ impl State {
         if kind == leonida_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
         }
+        // `LEONIDA_HW_RT_POSITIONS=1`: the pool of hit-triangle positions'
+        // bytes, 0 without it (the program then reads neither the pool nor
+        // the instance arrays, left unbound below). (After TrustNo1/Darner
+        // 75577da4, GPL-3.0.)
+        #[cfg(windows)]
+        if kind == leonida_shader::emit::USER_HIT_POSITIONS {
+            return crate::hwrt::hit_positions_bytes();
+        }
         // The console grid of a packed program: the dispatch sets it (`pack_of`).
         if is_pack_word(kind) {
             return 0;
@@ -4192,6 +4200,11 @@ impl State {
                     }
                 }
             }
+            // `LEONIDA_HW_RT_POSITIONS=1`: the console addresses of the top
+            // levels bound at the structures' slots, for the instance arrays
+            // of the root UAVs beside them (`leonida_shader::emit::SLOT_HIT_ARRAYS`).
+            #[cfg(windows)]
+            let mut hit_tlas = [0u64; (leonida_shader::emit::SLOT_TLAS_MAX - leonida_shader::emit::SLOT_TLAS_BASE + 1) as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for (at, &(slot, param)) in views.iter().enumerate() {
                     if srv && slot == leonida_shader::emit::SLOT_MESH_IN {
@@ -4252,6 +4265,7 @@ impl State {
                             once!(slot, "a ray query without hardware ray tracing on: the dispatch is dropped");
                             return false;
                         }
+                        hit_tlas[usize::from(slot - leonida_shader::emit::SLOT_TLAS_BASE)] = console_va;
                         // SAFETY: an open list; `tlas_gpu_va` keeps the host
                         // structure on it.
                         unsafe {
@@ -4315,6 +4329,29 @@ impl State {
             for &(slot, param) in &stage.root_uavs {
                 if slot == leonida_shader::emit::SLOT_MESH_OUT {
                     // Ours: the mesh buffer, bound by `mesh_as_compute`.
+                    continue;
+                }
+                #[cfg(windows)]
+                if leonida_shader::emit::hw_rt_positions()
+                    && (slot == leonida_shader::emit::SLOT_HIT_POOL
+                        || (leonida_shader::emit::SLOT_HIT_ARRAYS..=leonida_shader::emit::SLOT_TLAS_MAX).contains(&slot))
+                {
+                    // Ours (`LEONIDA_HW_RT_POSITIONS=1`): the pool of
+                    // hit-triangle positions, or the instance array of the
+                    // top level bound beside it. Without the pool neither is
+                    // bound: the program reads them only where
+                    // `USER_HIT_POSITIONS` is not 0, which it then is. (The
+                    // pool lives as long as the process, the array while the
+                    // list holds it.) (After TrustNo1/Darner 75577da4, GPL-3.0.)
+                    let gpu = if slot == leonida_shader::emit::SLOT_HIT_POOL {
+                        crate::hwrt::hit_positions_pool()
+                    } else {
+                        let k = usize::from(slot - leonida_shader::emit::SLOT_HIT_ARRAYS);
+                        crate::hwrt::hit_positions_array(list, hit_tlas[k])
+                    };
+                    if let Some(gpu) = gpu {
+                        self.put_view(l, compute, crate::rootcache::Kind::Uav, param, gpu);
+                    }
                     continue;
                 }
                 if slot == leonida_shader::emit::SLOT_FAULTS {

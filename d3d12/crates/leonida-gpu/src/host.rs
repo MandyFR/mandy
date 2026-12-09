@@ -2450,6 +2450,20 @@ pub fn chosen_card_memory() -> Option<u64> {
     (memory > 0).then_some(memory)
 }
 
+/// Whether the card the host device will be made on (as [`chosen_card_memory`] picks it) runs
+/// hardware ray tracing as `crate::hwrt` needs it (DXR 1.1 and shader model 6.6), asked with a
+/// device of its own made and let go here, before the host's (`LEONIDA_PREFER_HW_RT=1` only).
+/// `false` when it cannot tell.
+pub fn chosen_card_has_hardware_rt() -> bool {
+    let Some(adapter) = chosen_adapter_logged(false) else { return false };
+    let mut device: Option<ID3D12Device> = None;
+    // SAFETY: a device made on a live adapter, only queried and then released.
+    if unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+        return false;
+    }
+    device.is_some_and(|d| crate::hwrt::supported(&d))
+}
+
 /// The vendor of the card the device will be on, before it is made: the chosen card's, unless that
 /// refuses a 12_0 device (asked with no device made: a null result pointer only checks support),
 /// then the default card's, as `Host::new` falls back to it. No device is made here, so this can

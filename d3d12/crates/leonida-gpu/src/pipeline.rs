@@ -1073,9 +1073,34 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
     static HASHES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("LEONIDA_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_hashes(&value).into_iter().collect()
+        let mut hashes: std::collections::HashSet<String> = parse_skip_hashes(&value).into_iter().collect();
+        if distant_rt_shadows_left_out(std::env::var_os("LEONIDA_DISTANT_RT_SHADOWS").as_deref()) {
+            hashes.extend(DISTANT_SHADOW_PASSES.iter().map(|h| (*h).to_owned()));
+            tracing::info!("LEONIDA_DISTANT_RT_SHADOWS=0: the four distant ray-traced shadow passes are left out");
+        }
+        hashes
     });
     first_listed(hashes, &p.shaders)
+}
+
+/// The distant ray-traced shadow passes (wave32 compute programs whose ray
+/// queries are lifted with `LEONIDA_HW_RT=1`) that Darner's testers saw draw
+/// dark stripes and a black circle in far shadows, and that Darner leaves out
+/// by default since 2026-12-08 (TrustNo1/Darner 2c04cc3c and e5bd929e,
+/// `DISTANT_SHADOW_PASSES`, GPL-3.0). Hashes as `LEONIDA_SKIP_PIPELINES`
+/// takes them; all four are among `scripts/rt_off_hashes.txt`'s.
+#[cfg(any(windows, test))]
+const DISTANT_SHADOW_PASSES: [&str; 4] = ["a1b20bc47e3c9597", "e8c962358d862e3f", "17829ac71aab4e8d", "afeea48bbb9913ad"];
+
+/// `LEONIDA_DISTANT_RT_SHADOWS=0`: [`DISTANT_SHADOW_PASSES`] are left out, as
+/// `LEONIDA_SKIP_PIPELINES` would leave them (added to its set, whatever the
+/// launcher put there). Unset or any other value: they run, as before (Darner
+/// leaves them out unless its F1 row asks for them; here that would change
+/// the picture of every hardware ray-tracing run, so it is asked for). Pure,
+/// for testing.
+#[cfg(any(windows, test))]
+fn distant_rt_shadows_left_out(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "0")
 }
 
 /// The hash of the first of `shaders` that `hashes` lists.
@@ -1662,6 +1687,21 @@ mod kept_tests {
 
 #[cfg(test)]
 mod tests {
+    /// `LEONIDA_DISTANT_RT_SHADOWS`: `0` leaves the four passes out; unset or
+    /// any other value runs them, as before. The four are full hashes the
+    /// skip list takes.
+    #[test]
+    fn distant_rt_shadows_are_left_out_only_when_asked() {
+        use std::ffi::OsStr;
+        assert!(!super::distant_rt_shadows_left_out(None));
+        assert!(super::distant_rt_shadows_left_out(Some(OsStr::new("0"))));
+        for on in ["1", "", "off"] {
+            assert!(!super::distant_rt_shadows_left_out(Some(OsStr::new(on))), "{on:?}");
+        }
+        #[cfg(windows)]
+        assert_eq!(super::parse_skip_hashes(&super::DISTANT_SHADOW_PASSES.join(",")).len(), 4);
+    }
+
     #[cfg(windows)]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {

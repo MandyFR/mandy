@@ -18,6 +18,12 @@
 //! and every post-loop BVH memory load accounted for) is left untouched so it
 //! safely falls back to the software `intersect.rs` lowering.
 //!
+//! A program that reads the hit triangle's three vertices from the structure
+//! gets a made-up triangle facing the ray (`AttrKind::SynthTriVertex`); with
+//! `LEONIDA_HW_RT_POSITIONS=1` it reads them from the host's pool of
+//! hit-triangle positions where there is a copy ([`pool_vertex`], ported from
+//! TrustNo1/Darner 75577da4, GPL-3.0).
+//!
 //! Ported from Leslie-d-a/VIctory-NVIDIA-HWRT 570a7f7c (hwrt branch 7fdb87fa);
 //! original by dakisback2/VIctory-Nvidia-Linux 85b0b11b (GPL-3.0). Adapted to
 //! this tree's lowering; their tests (which read the title's shader cache) are
@@ -25,7 +31,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use super::super::shader::{SLOT_TLAS_BASE, SLOT_TLAS_MAX, rq_op};
+use super::super::shader::{SLOT_HIT_ARRAYS, SLOT_HIT_POOL, SLOT_TLAS_BASE, SLOT_TLAS_MAX, Shader, USER_HIT_POSITIONS, rq_op};
 use super::{Bin, Cast, Fields, Inst, Lower, Operand, Parts, Reg, Site, Stop, Term, V, Val, Why, pred};
 use super::super::bitcode::{Attr, Tag};
 use crate::ir::{EXEC, Program, Value};
@@ -162,6 +168,11 @@ pub(super) struct Accumulator {
     /// Additional SSA values inside `L` (e.g. post-`tri_commit_merge` copies)
     /// that resolve to this accumulator outside `L`.
     pub out_vals: Vec<Value>,
+    /// A running minimum of candidate distances (`acc = min(acc, t)`, or
+    /// `acc = t` under `t < acc`): see [`accumulator_is_min_t`]. After
+    /// `Proceed()` such a value is kept only if it is below `CommittedRayT`
+    /// (with [`min_t_clamp`]).
+    pub min_t: bool,
 }
 
 /// An inlined non-opaque candidate callback subgraph inside a lifted BVH loop.
@@ -4925,11 +4936,13 @@ fn classify_live_outs(
                     let in_loop_vals: Vec<Value> = expand_forward_in_loop(ir, hp, header, loop_blocks)
                         .into_iter()
                         .collect();
+                    let min_t = accumulator_is_min_t(ir, hp, &in_loop_vals, next_val, cb, loop_blocks);
                     accumulators.push(Accumulator {
                         header_phi: hp,
                         in_loop_vals,
                         next_val,
                         out_vals: vec![v],
+                        min_t,
                     });
                     idx
                 };
@@ -5019,11 +5032,14 @@ fn classify_live_outs(
                         let idx = accumulators.len();
                         acc_by_phi.insert(hp, idx);
                         let in_loop_vals: Vec<Value> = expanded.into_iter().collect();
+                        let min_t =
+                            accumulator_is_min_t(ir, hp, &in_loop_vals, next_val, cb, loop_blocks);
                         accumulators.push(Accumulator {
                             header_phi: hp,
                             in_loop_vals,
                             next_val,
                             out_vals: Vec::new(),
+                            min_t,
                         });
                         break;
                     }
@@ -5136,6 +5152,116 @@ fn is_only_exec_or_dead_outside(
 /// Given a header PHI `hp` and its loop-exit/back-edge value `out_v`, traces
 /// `out_v` back into `callback` to find the SSA value computed inside the
 /// callback that produces the updated accumulator.
+/// Whether the callback accumulator `hp` (copies `old`, next value `next_val`)
+/// is a running minimum of candidate distances: every value it can take is
+/// its old value, the candidate's `t` or `v_min_f32` of those (through
+/// `v_mov_b32`, `v_cndmask_b32` without modifiers and PHIs inside the loop),
+/// and it is either a `v_min_f32` or a `t` taken under a `t < acc` compare
+/// in the callback.
+///
+/// The console walks the structure nearest box first and stops looking past
+/// a committed hit, so such a minimum ends up holding the candidates nearer
+/// than the final hit and nothing behind it. DXR presents every candidate
+/// nearer than the current committed `t`, but in an order of its own: one
+/// behind the final hit can be seen before the hit is committed, and the
+/// minimum then depends on the host's order (interior tests that compare it
+/// with tolerances from their constants flicker). Keeping it only when it is
+/// below the final `CommittedRayT` gives, in any order, the minimum over the
+/// candidates nearer than the final hit, the value the console's order
+/// gives. After Darner (TrustNo1/Darner, GPL-3.0).
+fn accumulator_is_min_t(
+    ir: &IrIndex<'_>,
+    hp: Value,
+    old: &[Value],
+    next_val: Value,
+    cb: &Callback,
+    loop_blocks: &HashSet<usize>,
+) -> bool {
+    let is_old = |v: Value| v == hp || old.contains(&v);
+    let mut t_vals: HashSet<Value> = HashSet::from([cb.cand_t]);
+    let (mut saw_t, mut saw_min) = (false, false);
+    let mut seen = HashSet::new();
+    let mut work = vec![next_val];
+    while let Some(v) = work.pop() {
+        if !seen.insert(v) || is_old(v) {
+            continue;
+        }
+        if v == cb.cand_t {
+            saw_t = true;
+            continue;
+        }
+        if let Some(&site) = ir.def_inst.get(&v) {
+            let inst = ir.inst(site);
+            let Fields::Valu(val) = &inst.fields else { return false };
+            if !loop_blocks.contains(&site.0)
+                || val.neg != 0
+                || val.abs != 0
+                || val.clamp
+                || val.omod != 0
+                || val.sdwa.is_some()
+                || val.dpp.is_some()
+            {
+                return false;
+            }
+            let n = match inst.name() {
+                "v_mov_b32" => 1,
+                "v_cndmask_b32" => 2,
+                "v_min_f32" => {
+                    saw_min = true;
+                    2
+                }
+                _ => return false,
+            };
+            if val.src.len() < n {
+                return false;
+            }
+            for op in &val.src[..n] {
+                let Some(x) = read_op(inst, op) else { return false };
+                if inst.name() == "v_mov_b32" && x == cb.cand_t {
+                    t_vals.insert(v);
+                }
+                work.push(x);
+            }
+        } else if let Some(&(pb, pi)) = ir.def_phi.get(&v) {
+            if !loop_blocks.contains(&pb) {
+                return false;
+            }
+            work.extend(ir.p.blocks[pb].phis[pi].args.iter().copied());
+        } else {
+            return false;
+        }
+    }
+    if !saw_t {
+        return false;
+    }
+    if saw_min {
+        return true;
+    }
+    // `acc = t` only under `t < acc` (`v_cmp[x]_lt_f32 t, acc` / `_gt_f32 acc, t`).
+    callback_sites(ir.p, cb).into_iter().any(|site| {
+        let inst = ir.inst(site);
+        let Fields::Valu(val) = &inst.fields else { return false };
+        if val.neg != 0 || val.abs != 0 || val.src.len() < 2 {
+            return false;
+        }
+        let (a, b) = (read_op(inst, &val.src[0]), read_op(inst, &val.src[1]));
+        let (Some(a), Some(b)) = (a, b) else { return false };
+        match inst.name() {
+            "v_cmp_lt_f32" | "v_cmpx_lt_f32" => t_vals.contains(&a) && is_old(b),
+            "v_cmp_gt_f32" | "v_cmpx_gt_f32" => is_old(a) && t_vals.contains(&b),
+            _ => false,
+        }
+    })
+}
+
+/// `LEONIDA_HWRT_MIN_T=1` (off by default, under test): [`Accumulator::min_t`]
+/// live-outs are kept only below the committed hit. In the shader cache key.
+/// After Darner (TrustNo1/Darner, GPL-3.0).
+fn min_t_clamp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_HWRT_MIN_T").is_ok_and(|v| v.trim() == "1"))
+}
+
 fn find_callback_accumulator_next(
     ir: &IrIndex<'_>,
     hp: Value,
@@ -8253,6 +8379,22 @@ impl<'a> Lower<'a> {
         // 6. Materialize all live-out committed values in `done_blk`!
         self.cur = done_blk;
         let mut cached_t: Option<V> = None;
+        // `LEONIDA_HWRT_MIN_T=1` (off, under test): a running minimum of
+        // candidate distances keeps only what is nearer than the final hit
+        // (`accumulator_is_min_t`): the same in any order, as the console's
+        // pruned walk gives it.
+        let mut acc_outs = acc_phis.clone();
+        if min_t_clamp() && q.accumulators.iter().any(|a| a.min_t) {
+            let t_f = self.s.ray_query_state_f32(done_blk, rq, rq_op::COMMITTED_RAY_T);
+            cached_t = Some(self.as_int(t_f));
+            for (i, a) in q.accumulators.iter().enumerate() {
+                if a.min_t {
+                    let acc_f = self.as_float(acc_phis[i]);
+                    let nearer = self.s.m.cmp(done_blk, pred::OLT, acc_f, t_f);
+                    acc_outs[i] = self.s.m.select(done_blk, nearer, acc_phis[i], acc_inits[i]);
+                }
+            }
+        }
         let mut cached_sent: Option<V> = None;
         let mut cached_u: Option<V> = None;
         let mut cached_v: Option<V> = None;
@@ -8303,7 +8445,7 @@ impl<'a> Lower<'a> {
                     self.s.m.select(done_blk, ff, k_fe, k_ff)
                 }),
                 LiveOutKind::IterOverflowZero | LiveOutKind::DeadZero => zero,
-                LiveOutKind::Accumulator(idx) => acc_phis[idx],
+                LiveOutKind::Accumulator(idx) => acc_outs[idx],
             };
             rq_live_vals.push(v);
         }
@@ -8351,7 +8493,32 @@ impl<'a> Lower<'a> {
 
     /// Emits DXIL `RayQuery` state getter(s) for `kind` on `rq` in `self.cur`,
     /// returning the 1, 3, or 4 `i32` words to store into `dst..dst+N`.
-    fn emit_rq_attr_words(&mut self, rq: V, candidate: bool, kind: AttrKind) -> Vec<V> {
+    fn emit_rq_attr_words(&mut self, rq: V, qidx: usize, candidate: bool, kind: AttrKind) -> Vec<V> {
+        if let AttrKind::SynthTriVertex(role) = kind {
+            let made = self.synth_tri_vertex(rq, candidate, role);
+            // `LEONIDA_HW_RT_POSITIONS=1`: the hit triangle's own vertex where
+            // the host has a copy of it, for a structure bound as a root view
+            // (one picked from the heap has no instance array beside it).
+            // (Ported from TrustNo1/Darner 75577da4, GPL-3.0.)
+            let TlasSource::RootTable { tlas_slot } = self.rq.query_list[qidx].tlas else {
+                return made.to_vec();
+            };
+            if !super::super::hw_rt_positions() {
+                return made.to_vec();
+            }
+            let ops = if candidate {
+                [rq_op::CANDIDATE_INSTANCE_INDEX, rq_op::CANDIDATE_GEOMETRY_INDEX, rq_op::CANDIDATE_PRIMITIVE_INDEX]
+            } else {
+                [rq_op::COMMITTED_INSTANCE_INDEX, rq_op::COMMITTED_GEOMETRY_INDEX, rq_op::COMMITTED_PRIMITIVE_INDEX]
+            };
+            let c = self.cur;
+            let ids = ops.map(|op| self.s.ray_query_state_i32(c, rq, op));
+            let size = self.host_word(RootType::Other(USER_HIT_POSITIONS), 0, 0);
+            let array = SLOT_HIT_ARRAYS + (tlas_slot - SLOT_TLAS_BASE);
+            let (end, words) = pool_vertex(&mut self.s, c, size, array, ids, role, made);
+            self.cur = end;
+            return words.to_vec();
+        }
         let c = self.cur;
         match kind {
             AttrKind::InstanceId => {
@@ -8410,69 +8577,77 @@ impl<'a> Lower<'a> {
                     .collect()
             }
             AttrKind::ConstU32(k) => vec![self.s.m.i32(k)],
-            AttrKind::SynthTriVertex(0) => {
-                let z = self.s.m.i32(0);
-                vec![z, z, z]
-            }
-            AttrKind::SynthTriVertex(idx) => {
-                // Build a branchless Duff orthonormal basis `(t1, t2)` whose cross product
-                // equals `n = -normalize(ObjectRayDir) * (FrontFace ? 1 : -1)` so downstream
-                // `ObjectToWorld3x3 * n * (FrontFace ? 1 : -1)` yields `-normalize(WorldRayDir)`.
-                let (dir_op, ff_op) = if candidate {
-                    (rq_op::CANDIDATE_OBJECT_RAY_DIR, rq_op::CANDIDATE_TRIANGLE_FRONT_FACE)
-                } else {
-                    (rq_op::COMMITTED_OBJECT_RAY_DIR, rq_op::COMMITTED_TRIANGLE_FRONT_FACE)
-                };
-                let dx = self.s.ray_query_state_vec_f32(c, rq, dir_op, 0);
-                let dy = self.s.ray_query_state_vec_f32(c, rq, dir_op, 1);
-                let dz = self.s.ray_query_state_vec_f32(c, rq, dir_op, 2);
-                let ff = self.s.ray_query_state_i1(c, rq, ff_op);
-
-                let xx = self.s.m.bin(c, Bin::Mul, dx, dx);
-                let yy = self.s.m.bin(c, Bin::Mul, dy, dy);
-                let zz = self.s.m.bin(c, Bin::Mul, dz, dz);
-                let xy = self.s.m.bin(c, Bin::Add, xx, yy);
-                let len_sq = self.s.m.bin(c, Bin::Add, xy, zz);
-                let eps = self.s.m.f32(1e-12f32.to_bits());
-                let k_one = self.s.m.f32(1.0f32.to_bits());
-                let k_neg1 = self.s.m.f32((-1.0f32).to_bits());
-                let k_zero = self.s.m.f32(0.0f32.to_bits());
-                let ok_len = self.s.m.cmp(c, pred::OGE, len_sq, eps);
-                let safe_len_sq = self.s.m.select(c, ok_len, len_sq, k_one);
-                let inv_len = self.unary(25, safe_len_sq);
-                let flip = self.s.m.select(c, ff, k_neg1, k_one);
-                let scale = self.s.m.bin(c, Bin::Mul, inv_len, flip);
-                let nx = self.s.m.bin(c, Bin::Mul, dx, scale);
-                let ny = self.s.m.bin(c, Bin::Mul, dy, scale);
-                let nz = self.s.m.bin(c, Bin::Mul, dz, scale);
-
-                let nz_ge0 = self.s.m.cmp(c, pred::OGE, nz, k_zero);
-                let s = self.s.m.select(c, nz_ge0, k_one, k_neg1);
-                let s_plus_nz = self.s.m.bin(c, Bin::Add, s, nz);
-                let a = self.s.m.bin(c, Bin::SDiv, k_neg1, s_plus_nz);
-                let nxy = self.s.m.bin(c, Bin::Mul, nx, ny);
-                let b = self.s.m.bin(c, Bin::Mul, nxy, a);
-
-                let (vx, vy, vz) = if idx == 1 {
-                    let nx2 = self.s.m.bin(c, Bin::Mul, nx, nx);
-                    let snx2 = self.s.m.bin(c, Bin::Mul, s, nx2);
-                    let snx2a = self.s.m.bin(c, Bin::Mul, snx2, a);
-                    let x = self.s.m.bin(c, Bin::Add, k_one, snx2a);
-                    let y = self.s.m.bin(c, Bin::Mul, s, b);
-                    let snx = self.s.m.bin(c, Bin::Mul, s, nx);
-                    let z = self.s.m.bin(c, Bin::Sub, k_zero, snx);
-                    (x, y, z)
-                } else {
-                    let ny2 = self.s.m.bin(c, Bin::Mul, ny, ny);
-                    let ny2a = self.s.m.bin(c, Bin::Mul, ny2, a);
-                    let y = self.s.m.bin(c, Bin::Add, s, ny2a);
-                    let z = self.s.m.bin(c, Bin::Sub, k_zero, ny);
-                    (b, y, z)
-                };
-                vec![self.as_int(vx), self.as_int(vy), self.as_int(vz)]
-            }
+            AttrKind::SynthTriVertex(_) => unreachable!("read above"),
         }
     }
+
+    /// The made-up hit-triangle vertex `idx` (0 to 2) of query `rq`, as
+    /// `i32` words: vertex 0 at the origin, 1 and 2 a basis whose cross
+    /// product faces the ray, so the normal made of them is the ray's
+    /// reverse (what a lifted query gives without the host's positions).
+    fn synth_tri_vertex(&mut self, rq: V, candidate: bool, idx: u8) -> [V; 3] {
+        let c = self.cur;
+        if idx == 0 {
+            let z = self.s.m.i32(0);
+            return [z, z, z];
+        }
+        // Build a branchless Duff orthonormal basis `(t1, t2)` whose cross product
+        // equals `n = -normalize(ObjectRayDir) * (FrontFace ? 1 : -1)` so downstream
+        // `ObjectToWorld3x3 * n * (FrontFace ? 1 : -1)` yields `-normalize(WorldRayDir)`.
+        let (dir_op, ff_op) = if candidate {
+            (rq_op::CANDIDATE_OBJECT_RAY_DIR, rq_op::CANDIDATE_TRIANGLE_FRONT_FACE)
+        } else {
+            (rq_op::COMMITTED_OBJECT_RAY_DIR, rq_op::COMMITTED_TRIANGLE_FRONT_FACE)
+        };
+        let dx = self.s.ray_query_state_vec_f32(c, rq, dir_op, 0);
+        let dy = self.s.ray_query_state_vec_f32(c, rq, dir_op, 1);
+        let dz = self.s.ray_query_state_vec_f32(c, rq, dir_op, 2);
+        let ff = self.s.ray_query_state_i1(c, rq, ff_op);
+
+        let xx = self.s.m.bin(c, Bin::Mul, dx, dx);
+        let yy = self.s.m.bin(c, Bin::Mul, dy, dy);
+        let zz = self.s.m.bin(c, Bin::Mul, dz, dz);
+        let xy = self.s.m.bin(c, Bin::Add, xx, yy);
+        let len_sq = self.s.m.bin(c, Bin::Add, xy, zz);
+        let eps = self.s.m.f32(1e-12f32.to_bits());
+        let k_one = self.s.m.f32(1.0f32.to_bits());
+        let k_neg1 = self.s.m.f32((-1.0f32).to_bits());
+        let k_zero = self.s.m.f32(0.0f32.to_bits());
+        let ok_len = self.s.m.cmp(c, pred::OGE, len_sq, eps);
+        let safe_len_sq = self.s.m.select(c, ok_len, len_sq, k_one);
+        let inv_len = self.unary(25, safe_len_sq);
+        let flip = self.s.m.select(c, ff, k_neg1, k_one);
+        let scale = self.s.m.bin(c, Bin::Mul, inv_len, flip);
+        let nx = self.s.m.bin(c, Bin::Mul, dx, scale);
+        let ny = self.s.m.bin(c, Bin::Mul, dy, scale);
+        let nz = self.s.m.bin(c, Bin::Mul, dz, scale);
+
+        let nz_ge0 = self.s.m.cmp(c, pred::OGE, nz, k_zero);
+        let s = self.s.m.select(c, nz_ge0, k_one, k_neg1);
+        let s_plus_nz = self.s.m.bin(c, Bin::Add, s, nz);
+        let a = self.s.m.bin(c, Bin::SDiv, k_neg1, s_plus_nz);
+        let nxy = self.s.m.bin(c, Bin::Mul, nx, ny);
+        let b = self.s.m.bin(c, Bin::Mul, nxy, a);
+
+        let (vx, vy, vz) = if idx == 1 {
+            let nx2 = self.s.m.bin(c, Bin::Mul, nx, nx);
+            let snx2 = self.s.m.bin(c, Bin::Mul, s, nx2);
+            let snx2a = self.s.m.bin(c, Bin::Mul, snx2, a);
+            let x = self.s.m.bin(c, Bin::Add, k_one, snx2a);
+            let y = self.s.m.bin(c, Bin::Mul, s, b);
+            let snx = self.s.m.bin(c, Bin::Mul, s, nx);
+            let z = self.s.m.bin(c, Bin::Sub, k_zero, snx);
+            (x, y, z)
+        } else {
+            let ny2 = self.s.m.bin(c, Bin::Mul, ny, ny);
+            let ny2a = self.s.m.bin(c, Bin::Mul, ny2, a);
+            let y = self.s.m.bin(c, Bin::Add, s, ny2a);
+            let z = self.s.m.bin(c, Bin::Sub, k_zero, ny);
+            (b, y, z)
+        };
+        [self.as_int(vx), self.as_int(vy), self.as_int(vz)]
+    }
+
 
     /// Emits a DXIL `RayQuery` attribute state getter in place of a
     /// `global_load_dword*` reading an instance or BLAS triangle node.
@@ -8491,7 +8666,8 @@ impl<'a> Lower<'a> {
                 self.write(inst, Reg::V(reg), v, guard);
                 return Ok(());
             }
-            AttrKind::SynthTriVertex(0) => {
+            // (Read from the query with `LEONIDA_HW_RT_POSITIONS=1`.)
+            AttrKind::SynthTriVertex(0) if !super::super::hw_rt_positions() => {
                 let z = self.s.m.i32(0);
                 for comp in 0..3u8 {
                     self.write(inst, Reg::V(reg + (comp)), z, guard);
@@ -8515,7 +8691,7 @@ impl<'a> Lower<'a> {
                         .m
                         .terminate(pre_blk, Term::CondBr(g, load_blk, join_blk));
                     self.cur = load_blk;
-                    let words = self.emit_rq_attr_words(rq, al.candidate, al.kind);
+                    let words = self.emit_rq_attr_words(rq, qidx, al.candidate, al.kind);
                     let load_end = self.cur;
                     self.s.m.terminate(load_end, Term::Br(join_blk));
                     self.cur = join_blk;
@@ -8526,7 +8702,7 @@ impl<'a> Lower<'a> {
                         self.write(inst, Reg::V(reg + comp as u8), phi, Some(g));
                     }
                 } else {
-                    let words = self.emit_rq_attr_words(rq, al.candidate, al.kind);
+                    let words = self.emit_rq_attr_words(rq, qidx, al.candidate, al.kind);
                     for (comp, w) in words.into_iter().enumerate() {
                         self.write(inst, Reg::V(reg + comp as u8), w, None);
                     }
@@ -8572,7 +8748,7 @@ impl<'a> Lower<'a> {
                         .ok_or("RayQuery handle not yet allocated for merged attribute load")?;
                     let is_last = pos + 1 == queries.len() && !has_none;
                     if is_last {
-                        let words = self.emit_rq_attr_words(rq, false, al.kind);
+                        let words = self.emit_rq_attr_words(rq, qidx, false, al.kind);
                         let end_blk = self.cur;
                         self.s.m.terminate(end_blk, Term::Br(join_blk));
                         for (c, w) in words.into_iter().enumerate() {
@@ -8588,7 +8764,7 @@ impl<'a> Lower<'a> {
                             .m
                             .terminate(cur_blk, Term::CondBr(eq, hit_blk, next_blk));
                         self.cur = hit_blk;
-                        let words = self.emit_rq_attr_words(rq, false, al.kind);
+                        let words = self.emit_rq_attr_words(rq, qidx, false, al.kind);
                         let end_blk = self.cur;
                         self.s.m.terminate(end_blk, Term::Br(join_blk));
                         for (c, w) in words.into_iter().enumerate() {
@@ -8641,6 +8817,107 @@ fn whole_wave_side_effect(inst: &Inst) -> bool {
                 || name.contains("permute")
                 || name == "ds_nop")
 }
+/// `LEONIDA_HW_RT_POSITIONS=1`: vertex `role` (0 to 2) of a hit triangle as
+/// the host's pool of positions holds it ([`SLOT_HIT_POOL`]), as `i32` words,
+/// from `block` on. `ids` are the hit's instance, geometry and primitive
+/// indices, `size` the pool's bytes ([`USER_HIT_POSITIONS`]), `array` the root
+/// UAV of the instance array of the structure traced. Where there is no copy
+/// (no pool bound, an instance's dword of `u32::MAX`, a copy's header or
+/// triangle not inside the pool, a geometry or triangle past the copy's
+/// counts) the words are `made` (the made-up vertex, as without the switch).
+/// Nothing is read where `size` is 0; every pool read is clamped into the
+/// pool, so a wrong offset gives a wrong vertex, never a read past it. Returns
+/// the block after the read and the words. (Ported from TrustNo1/Darner
+/// 75577da4 `rayquery.rs` `pool_vertex`, GPL-3.0.)
+pub(in crate::emit) fn pool_vertex(
+    s: &mut Shader,
+    block: usize,
+    size: V,
+    array: u8,
+    ids: [V; 3],
+    role: u8,
+    made: [V; 3],
+) -> (usize, [V; 3]) {
+    /// `n` dwords at byte `at` of `h` (raw), as `i32`; with `size`, an `at`
+    /// past `size - 4n` reads at 0.
+    fn load(s: &mut Shader, c: usize, h: V, at: V, n: u8, size: Option<V>) -> [V; 3] {
+        let at = match size {
+            Some(size) => {
+                let room = s.m.i32(4 * u32::from(n));
+                let last = s.m.bin(c, Bin::Sub, size, room);
+                let inside = s.m.cmp(c, pred::IULE, at, last);
+                let zero = s.m.i32(0);
+                s.m.select(c, inside, at, zero)
+            }
+            None => at,
+        };
+        let (res, i32t) = (s.t.res_ret, s.t.i32);
+        let (iu, mask, align) = (s.m.undef(i32t), s.m.i8((1 << n) - 1), s.m.i32(4));
+        let r = s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[h, at, iu, mask, align]);
+        let mut w = [iu; 3];
+        for (k, w) in w.iter_mut().enumerate().take(usize::from(n)) {
+            let f = s.m.extract(c, r, k as u32);
+            *w = s.m.cast(c, Cast::Bitcast, f, i32t);
+        }
+        w
+    }
+    let zero = s.m.i32(0);
+    let bound = s.m.cmp(block, pred::NE, size, zero);
+    let (c, join) = (s.m.new_block(), s.m.new_block());
+    s.m.terminate(block, Term::CondBr(bound, c, join));
+    let pool = s.root_uav_handle(SLOT_HIT_POOL);
+    let array = s.root_uav_handle(array);
+    let [instance, geometry, primitive] = ids;
+    let (k2, k4, k8, k36) = (s.m.i32(2), s.m.i32(4), s.m.i32(8), s.m.i32(36));
+    // The copy of the instance's bottom level (an index DXR keeps inside the
+    // array): its header inside the pool (`u32::MAX` is not, the pool being
+    // under 4 GiB).
+    let at = s.m.bin(c, Bin::Shl, instance, k2);
+    let [offset, ..] = load(s, c, array, at, 1, None);
+    let last = s.m.bin(c, Bin::Sub, size, k8);
+    let copy = s.m.cmp(c, pred::IULE, offset, last);
+    let base = s.m.select(c, copy, offset, zero);
+    // dword 0: G, the geometries; dword 1 + g: geometry g's first triangle;
+    // dword G + 1: the triangles.
+    let [geometries, ..] = load(s, c, pool, base, 1, Some(size));
+    let has_geometry = s.m.cmp(c, pred::IULT, geometry, geometries);
+    let g = s.m.select(c, has_geometry, geometry, zero);
+    let g4 = s.m.bin(c, Bin::Shl, g, k2);
+    let at = s.m.bin(c, Bin::Add, base, k4);
+    let at = s.m.bin(c, Bin::Add, at, g4);
+    let [first, ..] = load(s, c, pool, at, 1, Some(size));
+    let header = s.m.bin(c, Bin::Shl, geometries, k2);
+    let header = s.m.bin(c, Bin::Add, base, header);
+    let at = s.m.bin(c, Bin::Add, header, k4);
+    let [triangles, ..] = load(s, c, pool, at, 1, Some(size));
+    let n = s.m.bin(c, Bin::Add, first, primitive);
+    let in_copy = s.m.cmp(c, pred::IULT, n, triangles);
+    let no_wrap = s.m.cmp(c, pred::IUGE, n, first);
+    // Triangle n at 4 * (G + 2) + 36 * n of the copy: three float3.
+    let tri = s.m.bin(c, Bin::Mul, n, k36);
+    let at = s.m.bin(c, Bin::Add, header, k8);
+    let at = s.m.bin(c, Bin::Add, at, tri);
+    let vertex = s.m.i32(12 * u32::from(role));
+    let at = s.m.bin(c, Bin::Add, at, vertex);
+    let k12 = s.m.i32(12);
+    let last = s.m.bin(c, Bin::Sub, size, k12);
+    let in_pool = s.m.cmp(c, pred::IULE, at, last);
+    let ok = s.m.bin(c, Bin::And, copy, has_geometry);
+    let ok = s.m.bin(c, Bin::And, ok, in_copy);
+    let ok = s.m.bin(c, Bin::And, ok, no_wrap);
+    let ok = s.m.bin(c, Bin::And, ok, in_pool);
+    let read = load(s, c, pool, at, 3, Some(size));
+    let words: [V; 3] = std::array::from_fn(|k| s.m.select(c, ok, read[k], made[k]));
+    s.m.terminate(c, Term::Br(join));
+    let i32t = s.t.i32;
+    let out = std::array::from_fn(|k| {
+        let phi = s.m.phi(join, i32t);
+        s.m.set_phi(phi, vec![(words[k], c), (made[k], block)]);
+        phi
+    });
+    (join, out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

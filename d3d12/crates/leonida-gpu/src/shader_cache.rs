@@ -64,6 +64,8 @@ fn build() -> [u8; 32] {
         // executable had cached with the switch unset.
         for name in [
             "LEONIDA_BVH_MISS",
+            // Darner: a running minimum of hit distances kept below the committed hit.
+            "LEONIDA_HWRT_MIN_T",
             // LOCAL: colours and image stores with NaN made 0.
             "LEONIDA_NAN_SCRUB",
             // LOCAL (fxceless #1216): constant buffer slots marked.

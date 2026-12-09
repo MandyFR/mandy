@@ -787,6 +787,12 @@ impl HostPipeline {
                     // address and its fault notes.
                     let ours = if uav {
                         slot == leonida_shader::emit::SLOT_FAULTS || slot == leonida_shader::emit::SLOT_MESH_OUT
+                            // (hit-triangle positions, `LEONIDA_HW_RT_POSITIONS=1`: the pool and
+                            // the instance arrays beside the structures)
+                            || (leonida_shader::emit::hw_rt_positions()
+                                && (slot == leonida_shader::emit::SLOT_HIT_POOL
+                                    || (leonida_shader::emit::SLOT_HIT_ARRAYS..=leonida_shader::emit::SLOT_TLAS_MAX)
+                                        .contains(&slot)))
                     } else {
                         slot == leonida_shader::emit::SLOT_STRIDES
                             || slot == leonida_shader::emit::SLOT_TABLE_STRIDES

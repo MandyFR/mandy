@@ -624,6 +624,15 @@ if ($HardwareRT) {
 } elseif ($RayTracing) {
     # The title's own rays light the picture: no stand-in beside them.
     $settings.LEONIDA_BVH_BUILDER = '1'; $settings.LEONIDA_AMBIENT = '0'; $settings.Remove('LEONIDA_AMBIENT_MOST')
+}
+if ($HardwareRT -or $RayTracing) {
+    # The touches tuned on runs without rays (the fog bounded by the light around, the specks guard, the reflections
+    # capped at half, the composite's linear samplers) stay out while the title's own rays light the picture: they
+    # cut what the rays compute (the reflections at half: a flat picture with rays, 4070, 2026-12-09). NaN scrubbing
+    # stays: it is a fix of its own. -More @{NAME='value'} still sets any of them.
+    foreach ($touch in 'LEONIDA_AMBIENT_AIR', 'LEONIDA_AMBIENT_ALPHA', 'LEONIDA_REFLECT_MOST', 'LEONIDA_STATIC_SAMPLERS_LINEAR') {
+        $settings.Remove($touch)
+    }
 } else {
     # Leonida: ray tracing mostly off, as before the renderer changed. Ray walks end at the root (emit/intersect.rs),
     # and rt_off_hashes.txt lists the 1,000 CS_RaytracingResolve and 34 traced-shadow shaders, which are skipped:
