@@ -13,6 +13,16 @@ its commit), plus the build below.
 
 ## This build
 
+- Updated on 2026-12-09: the launcher's second pass (`9e1f7c05d1`): `Jouer` gets a state dot and chips, label/value
+  rows and a one-line update bar, `Sortie` a short toolbar, the rail drawn glyphs, and a `Runtimes` page with one card
+  per component of `tools/runtimes.json` (Verify / Import / Folder, and a checked count). Pillow ships with the build
+  (`07dc994639`); a source checkout installs it in the background at startup and keeps the flat look until it lands.
+- Updated on 2026-12-09: the expensive half of the port (`87984eb9a5`), off by default behind `vodka`: the settings
+  layer, the input statistics, the prompts and three shader modules, with the seam that lets them compile. 24 files
+  that need APIs this tree does not carry stay undeclared; the commit lists them and says why.
+- **Expect one long first start after this update.** The port changes the shader translator's fingerprint: the cached
+  translations no longer count, and the first start translates every shader again and builds their pipelines once more
+  (about an hour on some PCs, minutes on others). It is expected, it happens once, and it stays valid afterwards.
 - Built on 2026-12-08 from `beta2` at `5160693e93`: beta2 (the memory work, with the vehicle spawn wait) promoted into beta by a commit that keeps both histories and takes beta2's tree (`a19b0801ed`).
 - Updated on 2026-12-08: held holes (`LEONIDA_HOLES_KEPT=all`) and pipeline tags (`LEONIDA_PIPELINE_TAGS=1`) on by default (`334d7a6f2e`).
 - Updated on 2026-12-08: NVIDIA's shader heap raised at every NVIDIA start, with or without ray tracing (#3637, `0a4d031100`).
