@@ -659,5 +659,6 @@
   "{made} / {total} ({pct} %) - about {left} left": "{made} / {total} ({pct} %) - noch etwa {left}",
   "{pct} % - about {left} left": "{pct} % - noch etwa {left}",
   "{made} / {total} steps": "{made} / {total} Schritte",
-  "{total} pipelines to make": "{total} Pipelines vorzubereiten"
+  "{total} pipelines to make": "{total} Pipelines vorzubereiten",
+  "No beta available": "Keine Beta verfügbar"
 }

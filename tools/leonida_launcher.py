@@ -348,6 +348,9 @@ if FROZEN:
 # ---------------------------------------------------------------- main and beta: two copies side by side
 
 BETA_BRANCH = "beta"   # main plus the pull requests under test, rebuilt at most once a day (history rewritten)
+# No beta is offered for now: beta is being rebuilt on a new base that this launcher cannot run. The branch menu shows
+# it greyed ("No beta available") and a copy set to beta runs main again (active_channel).
+BETA_AVAILABLE = False
 BETA_FILE = "BETA.md"  # the beta branch's list of pull requests and switches, with its "Built on ..." line
 
 
@@ -365,6 +368,8 @@ def same_folder(a: str, b: str) -> bool:
 def active_channel(settings: dict, home: str, is_repo=None) -> str:
     """"beta" when the beta copy is the one in use (chosen and there, or the launcher started from it), else "main"."""
     is_repo = is_repo or is_mandy_repo
+    if not BETA_AVAILABLE:
+        return "main"
     beta = beta_folder(settings, home)
     if same_folder(home, beta):
         return "beta"
@@ -2582,8 +2587,12 @@ def branch_menu_rows(settings: dict, channel: str) -> list[dict]:
     """The branch popup's lines, in order: {"value", "help" (a grey line under it, "" for none), "active" (the value
     shown, which gets the check mark), "beta" (drawn in the beta accent)}."""
     current, choices = branch_menu(settings, channel)
-    return [{"value": value, "help": t("changes under test") if value == BETA_BRANCH else "",
-             "active": value == current, "beta": value == BETA_BRANCH} for value in choices]
+    def help_line(value):
+        if value != BETA_BRANCH:
+            return ""
+        return t("changes under test") if BETA_AVAILABLE else t("No beta available")
+    return [{"value": value, "help": help_line(value), "active": value == current, "beta": value == BETA_BRANCH,
+             "disabled": value == BETA_BRANCH and not BETA_AVAILABLE} for value in choices]
 
 
 def menu_step(index: int, delta: int, count: int) -> int:
@@ -2602,7 +2611,7 @@ def branch_menu_plan(settings: dict, channel: str, choice: str, beta_present: bo
     "main_update" (the main copy follows main again instead of its custom branch: the normal Update Mandy). Only a
     move to beta asks first."""
     current, choices = branch_menu(settings, channel)
-    if choice == current or choice not in choices:
+    if choice == current or choice not in choices or (choice == BETA_BRANCH and not BETA_AVAILABLE):
         return {"action": "none", "confirm": False, "changes": {}, "then": None}
     if choice == BETA_BRANCH:
         if beta_present:
@@ -6231,7 +6240,7 @@ def run_gui() -> int:
                 self.close()
 
         def pick(self, index):
-            if not 0 <= index < len(self.rows):
+            if not 0 <= index < len(self.rows) or self.rows[index].get("disabled"):
                 return
             value = self.rows[index]["value"]
             self.close()
@@ -6253,13 +6262,15 @@ def run_gui() -> int:
             c.delete("all")
             round_rect(c, 0, 0, w - 1, self.h - 1, px(10), fill=PANEL2, outline=EDGE)
             for index, (row, (top, bottom)) in enumerate(zip(self.rows, self.spans)):
-                if index == self.hover:
+                off = row.get("disabled", False)
+                if index == self.hover and not off:
                     round_rect(c, px(4), top, w - px(5), bottom, px(7), fill=RAISED, outline="")
                 mid = top + self.line // 2
                 r = max(2, int(3.5 * k))
-                c.create_oval(px(14) - r, mid - r, px(14) + r, mid + r, fill=branch_dot(row["value"]), outline="")
+                c.create_oval(px(14) - r, mid - r, px(14) + r, mid + r,
+                              fill=FAINT if off else branch_dot(row["value"]), outline="")
                 c.create_text(px(25), mid, text=row["value"], anchor="w", font=("Segoe UI", 9),
-                              fill=BETA_TEXT if row["beta"] else TEXT)
+                              fill=FAINT if off else BETA_TEXT if row["beta"] else TEXT)
                 if row["help"]:
                     c.create_text(px(25), mid + px(15), text=row["help"], anchor="w", font=("Segoe UI", 8),
                                   fill=MUTED)

@@ -1,4 +1,4 @@
-# Beta branch only (BETA.md): the switches of the pull requests under test, on by default here.
+# The switches on by default at every start (they came from the beta branch's tests, kept on when beta became main).
 # d3d12\scripts\play-nvidia.ps1 (every start on Windows: the launcher and scripts\play-d3d12.ps1 go through it) sets
 # each NAME=value below only when the start does not set it already: a value you give with -More @{NAME='value'},
 # in the launcher's Advanced mode or in the F1 menu's file always wins, so NAME=0 there turns one off.

@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class BetaHolesKeptTests(unittest.TestCase):
     def test_held_holes_are_a_beta_default(self):
-        lines = (ROOT / "beta-defaults.txt").read_text(encoding="utf-8").splitlines()
+        lines = (ROOT / "defaults.txt").read_text(encoding="utf-8").splitlines()
         self.assertIn("LEONIDA_HOLES_KEPT=all", [line.strip() for line in lines])
 
     def test_the_play_set_leaves_it_to_the_beta_defaults(self):

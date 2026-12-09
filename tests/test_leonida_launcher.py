@@ -4871,6 +4871,12 @@ class AutoPresetTests(unittest.TestCase):
 
 class BranchMenuTests(unittest.TestCase):
     """The status corner's main/beta menu: two copies side by side, main's never touched by beta."""
+    def setUp(self):
+        # The beta flow as it works when a beta is offered (BETA_AVAILABLE); NoBetaTests covers none offered.
+        patcher = patch.object(launcher, "BETA_AVAILABLE", True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
 
     HOME = os.path.abspath(os.path.join("C:\\", "Mandy", "repo"))
 

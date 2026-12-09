@@ -69,7 +69,7 @@ its commit), plus the build below.
 - Updated on 2026-12-08: NVIDIA's shader heap raised at every NVIDIA start, with or without ray tracing (#3637, `0a4d031100`).
 - Updated on 2026-12-08: `main` at `1862db42e` merged in (XCL credited for the console instruction decoder; docs only).
 - Updated on 2026-12-08: 15 pull requests added on top: #3565, #3574, #3576, #3594, #3601, #3604, #3605, #3606,  #3607, #3612, #3618, #3623, #3633, #3644, #3657. Tools, tests and documentation first; of the runtime changes,
-  #3618 is off unless a folder is given, #3623 is opt-in in the code and turned on here by `beta-defaults.txt`,
+  #3618 is off unless a folder is given, #3623 is opt-in in the code and turned on here by `defaults.txt`,
   #3612's shape cache is on by default (`LEONIDA_SHAPE_CACHE=0` turns it off) and #3644 is a fix, as the table says.
   #3634 (PSO release) is left out: it conflicts in code with #3618 in
   `pipeline.rs` (both move the shader's host code), and comes in once one is fitted onto the other.
@@ -108,9 +108,9 @@ its commit), plus the build below.
 - Updated on 2026-12-04: `main` at `f22b9fa64` merged in (#3482: the texture frame ceiling's review follow-ups, off by default, nothing changes for players).
 - Updated on 2026-12-04: `main` at `6491bc1a1` merged in (#3486: LEONIDA_AB phases report CPU time; #3487: the gate ignores crashes.log entries older than the run, LEONIDA_SUSPEND_DEADLINE_MS; nothing changes for players by default).
 - Updated on 2026-12-04: `main` at `0036195a7` merged in (#3455: the launcher's What's new page, Direct3D 12 runtime menu, play log, F1/launcher sync, game file checks, mod manager fixes for the installed app; `release.yml` conflict resolved with main's version).
-- Updated on 2026-12-05: memory batch at OreoFR's request (no rebuild): `LEONIDA_TEXTURE_NO_WAIT=1` (textures drawn without waiting; set in `d3d12/scripts/play-nvidia.ps1`, beta texture block, since the play set says 0) and `LEONIDA_ALLOCATOR_TRIM=1` (`beta-defaults.txt`). RTX 4070, two pairs on/off: same frame rate, longest frame about 70 ms shorter, 130-220 MB less video memory. `=0` turns either off.
+- Updated on 2026-12-05: memory batch at OreoFR's request (no rebuild): `LEONIDA_TEXTURE_NO_WAIT=1` (textures drawn without waiting; set in `d3d12/scripts/play-nvidia.ps1`, beta texture block, since the play set says 0) and `LEONIDA_ALLOCATOR_TRIM=1` (`defaults.txt`). RTX 4070, two pairs on/off: same frame rate, longest frame about 70 ms shorter, 130-220 MB less video memory. `=0` turns either off.
 - Updated on 2026-12-05: `main` at `f4b0404e9` merged in (#3483: the gate exports its run numbers; #3500: an ExecuteIndirect census tied to the CPU A/B phases; tools only, nothing changes for players).
-- Updated on 2026-12-05: texture smoothing on by default at OreoFR's request (no rebuild): `LEONIDA_TEXTURE_STAGE_MS=24` and `LEONIDA_TEXTURE_FRAME_MS=8` (#3291) in `beta-defaults.txt`, as an earlier port's launcher sets them. RTX 4070, automatic teleport tour, per-frame times: frames over 100 ms 28 -> 10, 99th percentile 113 -> 84 ms, same frame rate (one pair so far). The GXDK batch (#3472-#3478) stays in.
+- Updated on 2026-12-05: texture smoothing on by default at OreoFR's request (no rebuild): `LEONIDA_TEXTURE_STAGE_MS=24` and `LEONIDA_TEXTURE_FRAME_MS=8` (#3291) in `defaults.txt`, as an earlier port's launcher sets them. RTX 4070, automatic teleport tour, per-frame times: frames over 100 ms 28 -> 10, 99th percentile 113 -> 84 ms, same frame rate (one pair so far). The GXDK batch (#3472-#3478) stays in.
   the upscale record now (#3378's "motion vectors jittered" keeps bit 2, #3404's FSR 4 moved to bit 3, the field of view
   in the high half), and FSR 4's context takes the title's flags, its jitter flag included, as DLSS does. Whichever of
   the two is merged into `main` second needs the same fit.
@@ -179,7 +179,7 @@ Switches are set in the launcher's Advanced mode (Settings) or with `-More @{NAM
 
 ### Beta defaults
 
-`beta-defaults.txt`, at the repository's root and on this branch only, lists the switches turned on here so that
+`defaults.txt`, at the repository's root and on this branch only, lists the switches turned on here so that
 the pull requests under test are tested: `LEONIDA_MIP_BIAS=1`, `LEONIDA_HDR=1` (the heap twin was taken off this list: see #3399's row). `d3d12\scripts\play-nvidia.ps1`,
 which every start on Windows goes through (the launcher and `scripts\play-d3d12.ps1` included), sets each one only
 when the start does not set it already, and says at the start which it set ("Beta defaults ..."). A value you set

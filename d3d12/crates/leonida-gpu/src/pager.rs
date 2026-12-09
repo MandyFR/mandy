@@ -183,7 +183,7 @@ fn as_asked(bytes: u64) -> Option<u64> {
 /// kept mip levels' ceiling it raises, `crate::mips`); a third of the card's
 /// memory (about 2222 MB there) gave stalls of 2.6 s, so the default is a
 /// fixed figure, not a share of the card.
-// The pager, and so this default, runs only with the event memory on (`LEONIDA_EVENT_MEMORY=1`, which beta-defaults.txt
+// The pager, and so this default, runs only with the event memory on (`LEONIDA_EVENT_MEMORY=1`, which defaults.txt
 // sets for the beta builds); without it nothing here is asked and the title keeps its own pool.
 const DEFAULT_BUDGET: u64 = 2500 << 20;
 // Never above the title's own pool, 6236 MB.

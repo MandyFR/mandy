@@ -57,7 +57,7 @@ class BetaTextureNoWaitTests(unittest.TestCase):
         self.assertEqual(self.start(menu={"LEONIDA_TEXTURE_NO_WAIT": "0"})["LEONIDA_TEXTURE_NO_WAIT"], "0")
 
     def test_texture_smoothing_is_a_beta_default(self):
-        text = (ROOT / "beta-defaults.txt").read_text(encoding="utf-8")
+        text = (ROOT / "defaults.txt").read_text(encoding="utf-8")
         self.assertIn("\nLEONIDA_TEXTURE_STAGE_MS=24", text)
         self.assertIn("\nLEONIDA_TEXTURE_FRAME_MS=8", text)
         play = SCRIPT.read_text(encoding="utf-8-sig")
@@ -66,7 +66,7 @@ class BetaTextureNoWaitTests(unittest.TestCase):
         self.assertNotIn("LEONIDA_TEXTURE_FRAME_MS =", play)
 
     def test_allocator_trim_is_off_in_the_beta_defaults(self):
-        text = (ROOT / "beta-defaults.txt").read_text(encoding="utf-8")
+        text = (ROOT / "defaults.txt").read_text(encoding="utf-8")
         self.assertIn("\nLEONIDA_ALLOCATOR_TRIM=0", text)
         self.assertNotIn("\nLEONIDA_ALLOCATOR_TRIM=1", text)
 

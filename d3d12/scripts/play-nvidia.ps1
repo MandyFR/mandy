@@ -854,14 +854,14 @@ if (-not $NoPrecompile) { $settings.LEONIDA_PIPELINE_BOOK = '1' } else { $settin
 # -More wins over the menu, except on a SAVE AND RESTART: there it is the start before's -More again, and a value
 # the menu saved for the same setting was chosen after it.
 foreach ($k in $More.Keys) { if (-not ($MenuRestart -and $menu.Contains($k))) { $settings[$k] = $More[$k] } }
-# Beta branch only (BETA.md): beta-defaults.txt at the repository's root turns on the switches of the pull requests
+# Leonida: defaults.txt at the repository's root turns on the switches of the pull requests
 # under test, each only where this start does not set it already (-More, the launcher's Advanced mode, the F1 menu's
 # file, this script): a value set there wins, `=0` turns one off.
-$betaApplied = @()
-foreach ($entry in (Read-SettingsFile (Join-Path (Split-Path $root) 'beta-defaults.txt')).GetEnumerator()) {
-    if (-not $settings.ContainsKey($entry.Key)) { $settings[$entry.Key] = $entry.Value; $betaApplied += "$($entry.Key)=$($entry.Value)" }
+$defaultsApplied = @()
+foreach ($entry in (Read-SettingsFile (Join-Path (Split-Path $root) 'defaults.txt')).GetEnumerator()) {
+    if (-not $settings.ContainsKey($entry.Key)) { $settings[$entry.Key] = $entry.Value; $defaultsApplied += "$($entry.Key)=$($entry.Value)" }
 }
-if ($betaApplied) { Write-Host "Beta defaults (beta-defaults.txt; a value you set yourself wins): $($betaApplied -join ', ')" }
+if ($defaultsApplied) { Write-Host "Defaults (defaults.txt; a value you set yourself wins): $($defaultsApplied -join ', ')" }
 # Leonida: LEONIDA_RT_QUALITY=auto|low|medium|high|ultra (-More, the F1 menu's file or the environment; off by default): the
 # title's ray-traced shadows at that quality, the sun's never below Medium (leonida-loader
 # title_settings.rs writes them into the title's settings block at each apply; after the dilih fork, GPL-3.0). The
@@ -914,9 +914,9 @@ if ($betaAmd.Count -and -not $relayChosen -and $settings.ContainsKey('LEONIDA_RE
 }
 # End of the beta relay block.
 # Beta branch only (BETA.md, memory batch 2026-12-05): textures drawn without waiting for their pages. The play set above
-# says LEONIDA_TEXTURE_NO_WAIT=0, so beta-defaults.txt alone could not turn it on: unless the player chose it (-More or
+# says LEONIDA_TEXTURE_NO_WAIT=0, so defaults.txt alone could not turn it on: unless the player chose it (-More or
 # the launcher's Advanced mode, the F1 menu's file), it is 1 here. On an RTX 4070 (two pairs on/off with
-# LEONIDA_ALLOCATOR_TRIM=1, also in beta-defaults.txt): the same frame rate, the longest frame about 70 ms shorter and
+# LEONIDA_ALLOCATOR_TRIM=1, also in defaults.txt): the same frame rate, the longest frame about 70 ms shorter and
 # 130-220 MB less video memory both times. A texture that arrives while the runtime remaps may show a frame later.
 # LEONIDA_TEXTURE_NO_WAIT=0 turns it back off.
 $noWaitChosen = $More.ContainsKey('LEONIDA_TEXTURE_NO_WAIT') -or $menu.Contains('LEONIDA_TEXTURE_NO_WAIT')
