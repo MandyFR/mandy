@@ -2649,6 +2649,9 @@ pub(crate) struct HostList {
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
+    /// Leonida: a device-local buffer that constant views of the list read, filled by copies on the card
+    /// ([`HostList::card_constants`], memory the GPU owns).
+    card_constants: Mutex<card_constants::CardConstants>,
     /// Scratch buffers of the batched clamps (`crate::indirect::batch`), and
     /// how many batches of this recording have a place in them.
     batch_args: Mutex<(Vec<ID3D12Resource>, u32)>,
@@ -7665,6 +7668,8 @@ mod hud;
 mod trainer;
 // Leonida: our overlays on a layer of their own under frame generation (`LEONIDA_HUD_AFTER_FG`).
 mod ui_layer;
+// Leonida: constants a list copies on the card for constant views of memory the GPU owns (`crate::draw`).
+pub(crate) mod card_constants;
 mod place;
 mod send;
 // Leonida: what the texture block puts ahead of a submission's lists (`LEONIDA_EVENT_MEMORY`).
@@ -8170,6 +8175,7 @@ impl Host {
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
+                card_constants: Mutex::default(),
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
@@ -11653,6 +11659,8 @@ impl HostList {
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
         crate::query::on_host::reset(self);
+        // Every submission of the list has run: its constants buffer on the card is free, and in the common state again.
+        self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).reset();
         // The marks a recording took are read at its landing (when it has one); a list taken into use again starts
         // with none (the model's `clear` resets `zones` too). Without this, every reuse adds the old marks to the new
         // recording: the sums grow without bound and a long run fills the list's marks.

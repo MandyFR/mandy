@@ -5843,10 +5843,17 @@ impl Shadow {
     }
 
     /// Whether the memory is the GPU's (`crate::regions::owned`): the copy is the only holder of its bytes, in the
-    /// card's memory.
-    #[allow(dead_code)] // asked by the readers of title memory of the taken buffers, a later step
+    /// card's memory. (A buffer of pieces is too, [`Shadow::of_pieces`].)
     pub(crate) fn owned(&self) -> bool {
         self.owned
+    }
+
+    /// Bytes from a title address to the end of the host buffer: a copy of memory the GPU owns is made on 64 KiB
+    /// ([`Shadow::owned_copy`]), so a view the host wants on 256 bytes has room past the title's last byte. After the
+    /// reference port's shadow.rs::Shadow::room.
+    pub(crate) fn room(&self, address: u64) -> u64 {
+        let width = if self.owned { self.len.next_multiple_of(1 << 16) } else { self.len };
+        (self.start + width).saturating_sub(address)
     }
 
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
@@ -7696,6 +7703,19 @@ impl Shadow {
                 on_card: 0,
             });
         }
+        let shadow = Arc::new(shadow);
+        std::mem::forget(shadow.clone());
+        shadow
+    }
+
+    /// A copy of memory the GPU owns, shaped as [`Shadow::owned_copy`]'s, of title memory `[start, start + len)`, its
+    /// buffer at host GPU address `gpu` (on 64 KiB, as a buffer's), with no host buffer behind it. Never let go.
+    pub(crate) fn owned_unbacked(start: u64, len: u64, gpu: u64) -> Arc<Shadow> {
+        // SAFETY: an interface pointer nothing calls.
+        let none = unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
+        let mut shadow = Shadow::new(none, std::ptr::null_mut(), gpu, start, len);
+        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.owned = true;
         let shadow = Arc::new(shadow);
         std::mem::forget(shadow.clone());
         shadow

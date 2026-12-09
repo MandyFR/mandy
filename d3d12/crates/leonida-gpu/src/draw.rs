@@ -3000,7 +3000,53 @@ type TargetKey = (usize, (usize, [u32; 7]));
 ///
 /// A shader resource view with the engine's `size` (`crate::rootsize`; 0: none) is brought up to date for that
 /// many bytes only; the view itself still runs to the copy's end.
+///
+/// A constant buffer of memory the GPU owns (a taken buffer, `crate::wcheap`) not on 256 bytes of its copy is copied
+/// on the card into the list's constants ([`RootRead::Card`]): title memory does not hold its bytes.
 fn root_view(list: &HostList, address: u64, srv: bool, size: u64) -> Option<u64> {
+    let shadow = crate::shadow::find(address, 1)?;
+    let ask = || {
+        crate::askwhy::Ask::new(if !srv { crate::askwhy::Who::RootCbv } else if size == 0 { crate::askwhy::Who::RootSrv } else { crate::askwhy::Who::RootSrvSized }, (size != 0).then_some(size))
+    };
+    match root_read(&shadow, address, srv, size) {
+        RootRead::InPlace(gpu, len) => {
+            shadow.refresh(list, address, len, ask());
+            #[cfg(feature = "diagnostics")]
+            crate::book::root(gpu, len);
+            Some(gpu)
+        }
+        // Memory the GPU owns: from its copy, on the card where the list stands (after the reference port's
+        // draw.rs::root_view); filled from title memory, counted, where the list has no room for it.
+        RootRead::Card(len) => {
+            shadow.refresh(list, address, len, ask());
+            if let Some(gpu) = list.card_constants(&shadow, address, len) {
+                crate::host::card_constants::count(crate::host::card_constants::ROOT_CARD);
+                return Some(gpu);
+            }
+            crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
+            list.fill_scratch(address as *const u8, len)
+        }
+        RootRead::Fill(len) => list.fill_scratch(address as *const u8, len),
+    }
+}
+
+/// Where a root view reads ([`root_read`]).
+#[derive(Debug, PartialEq, Eq)]
+enum RootRead {
+    /// Where it is: at this host GPU address of its copy's buffer, brought up to date for this many bytes.
+    InPlace(u64, u64),
+    /// This many bytes copied on the card from its copy's buffer into the list's constants
+    /// (`HostList::card_constants`): a constant buffer not on 256 bytes of its copy, in memory the GPU owns
+    /// ([`gpus_own`]).
+    Card(u64),
+    /// This many bytes of title memory, filled into the list's scratch memory at submission: a constant buffer not on
+    /// 256 bytes of its copy.
+    Fill(u64),
+}
+
+/// Where a root view (`srv`: of a shader resource, else of a constant buffer) at `address`, of host copy `shadow`,
+/// reads ([`root_view`]).
+fn root_read(shadow: &crate::shadow::Shadow, address: u64, srv: bool, size: u64) -> RootRead {
     static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
         std::env::var("LEONIDA_ROOT_VIEW_MB")
@@ -3008,19 +3054,122 @@ fn root_view(list: &HostList, address: u64, srv: bool, size: u64) -> Option<u64>
             .and_then(|v| v.parse::<u64>().ok())
             .map_or(u64::MAX, |mb| mb << 20)
     });
-    let shadow = crate::shadow::find(address, 1)?;
     let len = shadow
         .left(address)
         .min(if srv { limit } else { 1 << 16 });
     let len = if size == 0 { len } else { crate::rootsize::refresh_len(size, len) };
     let gpu = shadow.gpu(address);
-    if srv || gpu % 256 == 0 {
-        shadow.refresh(list, address, len, crate::askwhy::Ask::new(if !srv { crate::askwhy::Who::RootCbv } else if size == 0 { crate::askwhy::Who::RootSrv } else { crate::askwhy::Who::RootSrvSized }, (size != 0).then_some(size)));
-        #[cfg(feature = "diagnostics")]
-        crate::book::root(gpu, len);
-        return Some(gpu);
+    if srv || gpu.is_multiple_of(256) {
+        return RootRead::InPlace(gpu, len);
     }
-    list.fill_scratch(address as *const u8, len)
+    if gpus_own(shadow, address, len) {
+        return RootRead::Card(len);
+    }
+    RootRead::Fill(len)
+}
+
+/// Whether `len` bytes at `address`, read through host copy `shadow`, are memory the GPU owns whose bytes that copy
+/// alone holds: a taken buffer (`crate::wcheap`, `crate::regions::owned`) with `LEONIDA_EVENT_MEMORY`, its copy the
+/// GPU's ([`crate::shadow::Shadow::owned`]). Not a buffer of pieces, which `crate::regions` does not hold and whose
+/// readers are their own (`crate::pieces`). Never without event memory and the write-combined heap's labels
+/// (`crate::regions::reserved`): nothing is taken then, and the first question is one relaxed load.
+fn gpus_own(shadow: &crate::shadow::Shadow, address: u64, len: u64) -> bool {
+    crate::regions::owned(address as usize, len as usize) && crate::event_memory::on() && shadow.owned()
+}
+
+/// Where a table's constant view reads its constants when they lie in memory the GPU owns ([`owned_table_constants`]).
+enum OwnedConstants {
+    /// Not memory the GPU owns: read as any other view.
+    Not,
+    /// Bound where it is: at this host GPU address of its copy's buffer (on 256 bytes, with the view's room).
+    At(std::sync::Arc<crate::shadow::Shadow>, u64),
+    /// Copied on the card from its copy into the list's constants (`HostList::card_constants_at`), for this reason.
+    Card(std::sync::Arc<crate::shadow::Shadow>, CardWhy),
+    /// Memory the GPU owns with no copy of it that is the GPU's (none holds the view whole, or the view runs out of
+    /// the memory): filled from title memory, counted (`crate::regions::Refused::Constants`).
+    Refused,
+}
+
+/// Why a table's constant view of memory the GPU owns is copied on the card ([`OwnedConstants::Card`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CardWhy {
+    /// Not on 256 bytes of its copy's buffer.
+    Off256,
+    /// No room for the view in its copy's buffer.
+    Room,
+    /// On 256 bytes of the buffer, but not of the copy's own bytes.
+    OffOwn,
+}
+
+impl CardWhy {
+    fn text(self) -> &'static str {
+        match self {
+            CardWhy::Off256 => "not on 256 bytes of the host buffer",
+            CardWhy::Room => "no room for the view in the host buffer",
+            CardWhy::OffOwn => "not on 256 bytes of the host buffer's own bytes",
+        }
+    }
+}
+
+/// Where a table's constant view of `size` bytes at `address` reads its constants when they lie in memory the GPU owns
+/// (a taken buffer, `crate::wcheap`, with `LEONIDA_EVENT_MEMORY`): title memory does not hold them (a GPU copy into a
+/// taken buffer is made on the card only, `crate::list` `memory_sides`), its copy on the card does. `find` gives the
+/// host copy holding the view. After the reference port's draw.rs::table_constants: its `on_card` for memory the GPU
+/// owns ([`on_card`]), and the refusal behind it. Nothing changes without event memory (nothing is taken then).
+fn owned_table_constants(
+    address: u64,
+    size: u32,
+    find: impl FnOnce() -> Option<std::sync::Arc<crate::shadow::Shadow>>,
+) -> OwnedConstants {
+    if !crate::event_memory::on() {
+        return OwnedConstants::Not;
+    }
+    let (at, len) = (address as usize, size as usize);
+    if crate::regions::owned(at, len)
+        && let Some(shadow) = find().filter(|s| s.owned())
+    {
+        return on_card(shadow, address, size);
+    }
+    if crate::regions::touches_owned(at, len) {
+        return OwnedConstants::Refused;
+    }
+    OwnedConstants::Not
+}
+
+/// Where a table's constant view of `size` bytes at `address`, in copy `shadow` of memory the GPU owns, reads: on 256
+/// bytes with the view's room it is read where it is, as the console reads it and as a root view is ([`root_view`]):
+/// the title's barriers order the read behind the write. Elsewhere it is copied on the card into the list's constants.
+/// After the reference port's draw.rs::table_constants (`on_card`).
+fn on_card(shadow: std::sync::Arc<crate::shadow::Shadow>, address: u64, size: u32) -> OwnedConstants {
+    let gpu = shadow.gpu(address);
+    let why = if !gpu.is_multiple_of(256) {
+        CardWhy::Off256
+    } else if shadow.room(address) < u64::from(size).next_multiple_of(256) {
+        CardWhy::Room
+    } else if shadow.offset_in(address).is_some_and(|at| at.is_multiple_of(256)) {
+        return OwnedConstants::At(shadow, gpu);
+    } else {
+        CardWhy::OffOwn
+    };
+    OwnedConstants::Card(shadow, why)
+}
+
+/// A table's constant view copied on the card ([`OwnedConstants::Card`]): the first copies in each 64 KiB of title
+/// memory are named (debug), since what the title keeps there says what would let the view be bound. After the
+/// reference port's draw.rs::table_constants (`on_card`).
+fn named_copy(shadow: &crate::shadow::Shadow, address: u64, size: u32, why: CardWhy) {
+    static NAMED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+    let (start, len) = shadow.span();
+    let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    if named.len() < 32 && !named.contains(&(address >> 16)) {
+        named.push(address >> 16);
+        tracing::debug!(
+            "constant view: copied on the card ({}): title {address:#x}, {size} bytes, {:#x} bytes into the copy of \
+             {start:#x}+{len:#x}",
+            why.text(),
+            address - start,
+        );
+    }
 }
 
 macro_rules! once {
@@ -7354,6 +7503,43 @@ impl State {
                                 }
                             }
                         }
+                        // Memory the GPU owns (a taken buffer, `crate::wcheap`): its bytes are in its copy on the card
+                        // alone, read there ([`owned_table_constants`]); where that copy cannot give them, filled from
+                        // title memory below, counted.
+                        {
+                            use crate::host::card_constants;
+                            let len = u64::from(size);
+                            let ask = crate::askwhy::Ask::sized(crate::askwhy::Who::TableCbv, len);
+                            let refused = || {
+                                crate::regions::refused(crate::regions::Refused::Constants, address as usize, size as usize)
+                            };
+                            match owned_table_constants(address, size, || crate::shadow::find(address, len)) {
+                                OwnedConstants::Not => {}
+                                OwnedConstants::Refused => refused(),
+                                OwnedConstants::At(shadow, gpu) => {
+                                    shadow.refresh(list, address, len, ask);
+                                    card_constants::count(card_constants::TABLE_AT);
+                                    host.constant_at(index, &shadow.buffer, gpu, size);
+                                    continue;
+                                }
+                                OwnedConstants::Card(shadow, why) => {
+                                    shadow.refresh(list, address, len, ask);
+                                    match why {
+                                        CardWhy::Off256 => card_constants::count(card_constants::TABLE_OFF_256),
+                                        CardWhy::Room => card_constants::count(card_constants::TABLE_ROOM),
+                                        CardWhy::OffOwn => {}
+                                    }
+                                    named_copy(&shadow, address, size, why);
+                                    if let Some((buffer, at)) = list.card_constants_at(&shadow, address, len) {
+                                        // SAFETY: a live buffer.
+                                        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + at;
+                                        host.constant_at(index, &buffer, gpu, size);
+                                        continue;
+                                    }
+                                    refused();
+                                }
+                            }
+                        }
                         // Where the bytes the card holds are the only ones, the copy below reads title
                         // memory instead: counted per frame with `LEONIDA_FRESH_TABLE_STATS=1`, so that a run
                         // says how often the card's own path would have to serve them. The three cases are
@@ -10254,5 +10440,135 @@ mod wait_tests {
         state.waited = true;
         state.reset(std::ptr::null());
         assert!(!state.waited);
+    }
+}
+
+#[cfg(test)]
+mod owned_reader_tests {
+    use super::*;
+    use crate::shadow::Shadow;
+    use std::sync::Arc;
+
+    /// A host GPU address of a copy's buffer (on 64 KiB, as a buffer's).
+    const GPU: u64 = 0x10_0000_0000;
+
+    /// A range taken for the GPU (`crate::regions::take`) for a test, given back when dropped (a failed assertion too).
+    struct Taken(usize);
+
+    impl Taken {
+        fn new(at: u64, len: u64) -> Self {
+            assert!(crate::regions::take(at as usize, len as usize));
+            Self(at as usize)
+        }
+    }
+
+    impl Drop for Taken {
+        fn drop(&mut self) {
+            crate::regions::untake(self.0);
+        }
+    }
+
+    /// `LEONIDA_EVENT_MEMORY` on for this thread while it lives.
+    struct EventMemory;
+
+    impl EventMemory {
+        fn on() -> Self {
+            crate::event_memory::ON_IN_TEST.set(true);
+            EventMemory
+        }
+    }
+
+    impl Drop for EventMemory {
+        fn drop(&mut self) {
+            crate::event_memory::ON_IN_TEST.set(false);
+        }
+    }
+
+    /// What [`OwnedConstants`] says, to compare: its kind, the host GPU address bound, the reason for a copy on the
+    /// card, and whether the copy it names is `copy`.
+    fn said(c: OwnedConstants, copy: &Arc<Shadow>) -> (&'static str, Option<u64>, Option<CardWhy>, bool) {
+        match c {
+            OwnedConstants::Not => ("not", None, None, false),
+            OwnedConstants::Refused => ("refused", None, None, false),
+            OwnedConstants::At(s, gpu) => ("at", Some(gpu), None, Arc::ptr_eq(&s, copy)),
+            OwnedConstants::Card(s, why) => ("card", None, Some(why), Arc::ptr_eq(&s, copy)),
+        }
+    }
+
+    /// A table's constant view of a taken buffer reads its copy on the card: on 256 bytes of the copy it is bound
+    /// there, off 256 bytes it is copied on the card. One that runs out of the taken buffer, or whose copy is not the
+    /// GPU's, is refused (filled from title memory, counted). With event memory off, and in memory not taken (a copy the
+    /// GPU owns, as a buffer of pieces is), nothing changes: it is read as any view.
+    /// Red before: every table constant view was filled from title memory, which does not hold the bytes a GPU copy put
+    /// into a taken buffer.
+    #[test]
+    fn a_table_constant_view_of_a_taken_buffer_reads_its_copy_on_the_card() {
+        // Addresses no other test uses.
+        let start = 0x6c00_0000_0000u64;
+        let copy = Shadow::owned_unbacked(start, 0x1000, GPU);
+        let mirrored = Shadow::unbacked(start, std::ptr::null_mut(), 0x1000, false);
+        let elsewhere = Shadow::owned_unbacked(start + 0x10_0000, 0x1000, GPU + 0x10_0000);
+        let ask = |of: &Arc<Shadow>, address: u64, size: u32| {
+            said(owned_table_constants(address, size, || Some(of.clone())), of)
+        };
+        let taken = Taken::new(start, 0x1000);
+        let on = EventMemory::on();
+        assert_eq!(ask(&copy, start + 0x200, 0x40), ("at", Some(GPU + 0x200), None, true), "on 256 bytes");
+        assert_eq!(ask(&copy, start + 0x210, 0x40), ("card", None, Some(CardWhy::Off256), true), "off 256 bytes");
+        assert_eq!(ask(&copy, start + 0xfe0, 0x40).0, "refused", "running out of the taken buffer");
+        assert_eq!(ask(&mirrored, start + 0x210, 0x40).0, "refused", "a copy that is not the GPU's");
+        assert_eq!(
+            said(owned_table_constants(start + 0x210, 0x40, || None), &copy).0,
+            "refused",
+            "no copy"
+        );
+        assert_eq!(ask(&elsewhere, start + 0x10_0210, 0x40).0, "not", "memory not taken");
+        drop(on);
+        assert_eq!(ask(&copy, start + 0x200, 0x40).0, "not", "event memory off");
+        assert_eq!(ask(&copy, start + 0x210, 0x40).0, "not", "event memory off");
+        drop(taken);
+    }
+
+    /// The reference's cases of a table's view in a copy of memory the GPU owns: bound where it is on 256 bytes with
+    /// the view's room (past the title's bytes, to the copy's 64 KiB), else copied for not lying on 256 bytes or for
+    /// the room.
+    #[test]
+    fn a_view_in_a_copy_the_gpu_owns_is_bound_on_256_bytes_with_its_room() {
+        // Addresses no other test uses.
+        let start = 0x6e00_0000_0000u64;
+        let copy = Shadow::owned_unbacked(start, 0x1_0000, GPU);
+        let at = |address: u64, size: u32| said(on_card(copy.clone(), address, size), &copy);
+        assert_eq!(at(start + 0xff00, 0x100), ("at", Some(GPU + 0xff00), None, true));
+        assert_eq!(at(start + 0xff00, 0x101), ("card", None, Some(CardWhy::Room), true));
+        assert_eq!(at(start + 0xff10, 0x10), ("card", None, Some(CardWhy::Off256), true));
+        // A copy of 0x1000 bytes is made on 64 KiB: a view of its last bytes has room past them.
+        let small = Shadow::owned_unbacked(start + 0x10_0000, 0x1000, GPU + 0x10_0000);
+        assert_eq!(
+            said(on_card(small.clone(), start + 0x10_0f00, 0x200), &small),
+            ("at", Some(GPU + 0x10_0f00), None, true)
+        );
+    }
+
+    /// A root constant view of a taken buffer off 256 bytes of its copy is copied on the card, its bytes to the copy's
+    /// end (at most 64 KiB); on 256 bytes it is read in place, and so is a root shader resource view. With event memory
+    /// off, in memory not taken, or through a copy that is not the GPU's, it is filled from title memory as before.
+    /// Red before: off 256 bytes it was always filled from title memory.
+    #[test]
+    fn a_root_constant_view_of_a_taken_buffer_off_256_bytes_is_copied_on_the_card() {
+        // Addresses no other test uses.
+        let start = 0x6d00_0000_0000u64;
+        let copy = Shadow::owned_unbacked(start, 0x1000, GPU);
+        let mirrored = Shadow::unbacked(start, std::ptr::null_mut(), 0x1000, false);
+        let elsewhere = Shadow::owned_unbacked(start + 0x10_0000, 0x1000, GPU + 0x10_0000);
+        let taken = Taken::new(start, 0x1000);
+        let on = EventMemory::on();
+        assert_eq!(root_read(&copy, start + 0x10, false, 0), RootRead::Card(0xff0));
+        assert_eq!(root_read(&copy, start + 0x100, false, 0), RootRead::InPlace(GPU + 0x100, 0xf00));
+        assert_eq!(root_read(&copy, start + 0x10, true, 0), RootRead::InPlace(GPU + 0x10, 0xff0));
+        assert_eq!(root_read(&mirrored, start + 0x10, false, 0), RootRead::Fill(0xff0), "not the GPU's");
+        assert_eq!(root_read(&elsewhere, start + 0x10_0010, false, 0), RootRead::Fill(0xff0), "not taken");
+        drop(on);
+        assert_eq!(root_read(&copy, start + 0x10, false, 0), RootRead::Fill(0xff0), "event memory off");
+        drop(taken);
     }
 }

@@ -398,6 +398,46 @@ without the switch nothing is placed). Where ours differs from the model followe
   declared writes then write stays in the card side that list holds, and does not come back (the class's rule says
   none does).
 
+### Readers of memory the GPU owns (`leonida-gpu` `draw`, `host::card_constants`, `regions`, `shadow`)
+
+A taken buffer's bytes are in its copy on the card alone: a GPU copy into it is made there (`list::memory_sides`), and
+title memory keeps what the CPU last wrote. Our readers read title memory there, and a 3090 run with
+`LEONIDA_WC_HEAP_SEEN=1` drew a black 3D picture; the copy-destination takes (binds 0x104 and 0x108) alone did it, and
+0x104 buffers are read through constant views only. Ported from the model, with what differs:
+
+- A table's constant view (`draw::owned_table_constants`, `on_card`; the model's `table_constants` with `on_card(.., 3)`):
+  over memory the GPU owns whose copy is the GPU's, on 256 bytes of the copy with the view's room it is bound there
+  (`Shadow::room`, the model's), else copied on the card into the list's constants (`HostList::card_constants_at`).
+  A view that meets owned memory and that its copy cannot give (none holds it whole, the copy is not the GPU's, or the
+  list's constants have no room) is filled from title memory and counted (`regions::Refused::Constants`, the model's).
+  The model's flights branch (`on_card(.., 0)`, bytes flights' shaders write) and its pieces branch are not part of
+  this: our pieces keep their own branch just above (`pieces::readable_unwritten`), and `regions` does not hold
+  pieces, so nothing of theirs changes.
+- A root constant view not on 256 bytes of its copy (`draw::root_read`, `RootRead::Card`; the model's `root_view`):
+  copied on the card (`HostList::card_constants`), else filled from title memory and counted. The model asks
+  `Shadow::owned()` alone; ours asks `regions::owned` and event memory too (`draw::gpus_own`), because our buffers of
+  pieces are `owned` as well and their root views must stay as they are without `LEONIDA_WC_HEAP_SEEN`. The length is
+  ours (`rootsize::refresh_len` with the engine's size), as for the views read in place.
+- `HostList::card_constants_at` (`host/card_constants.rs`; the model's `host.rs`): one buffer of 1 MiB a list, made the
+  first time, used again from its start at the list's reset; `None` when full. Imposed by our runtime: the copy waits
+  for everything recorded before it (`place::wait_for_all`, as `HostList::copy_on_card`) where the model records an
+  unordered-access barrier (our layer orders its own copies on the card that way, and a copy on the card into the
+  owned copy ends with that wait too); the owned copy is put back in the common state after the copy (as
+  `copy_on_card`: its use later in the list promotes it again); and the model's `card_reads` (what the list's copies on
+  the card read, for the order between its host queues, `Touch`) is not kept: this host has one host queue, and the
+  caller's `Shadow::refresh` keeps the copy for the list as the model's does.
+- With `LEONIDA_EVENT_MEMORY` off nothing is taken and both readers return before any of this (`owned_table_constants`
+  asks the switch first; `gpus_own` asks `regions::owned`, one relaxed load while nothing is taken, the same without
+  `LEONIDA_WC_HEAP_SEEN`, whose heap labels are what makes a take possible). Unit tests: `draw::owned_reader_tests`
+  (decisions, with copies of no host buffer) and `host::card_constants::tests` (the copies, on the software adapter).
+- Frame line (`wcheap::line`): the views bound where they are and copied on the card per frame, the model's
+  `CARD_CONSTANTS` 3 to 6 (its line is at debug level and holds the flights' and pieces' counts as well), and the
+  views filled from title memory since the start.
+- Not ported yet (ours still reads title memory there, uncounted): read backs into a taken buffer (the model's
+  `read_back` writes its copy), copies into a texture from one (`owned_footprint_source`), rectangle lists whose
+  vertices lie in a taken buffer (the model refuses them, `Refused::Rects`), and the model's count of every layer read
+  of title memory inside a taken buffer (`regions::stale_read`).
+
 ### Readback objects (`leonida-gpu` `copyback::readbacks`, `copyback`; `wcheap`, `shadow`, `objfeed`, `host`)
 
 The model's `copyback::readbacks` (readback objects: taken at their creation, copied back behind the submissions that

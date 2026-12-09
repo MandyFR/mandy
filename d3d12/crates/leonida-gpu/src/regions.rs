@@ -71,7 +71,6 @@ pub(crate) fn owned(at: usize, len: usize) -> bool {
 }
 
 /// Whether any of `[at, at + len)` is memory the GPU owns.
-#[allow(dead_code)] // asked by the readers of title memory the readback objects need (`crate::copyback`), a later step
 pub(crate) fn touches_owned(at: usize, len: usize) -> bool {
     if !ANY_OWNED.load(Relaxed) {
         return false;
@@ -144,25 +143,31 @@ pub(crate) fn taken_now() -> [u64; 2] {
     std::array::from_fn(|i| TAKEN_NOW[i].load(Relaxed))
 }
 
-/// A title copy that met memory the GPU owns and could not be done as the title asked.
+/// Something of the title's that met memory the GPU owns and could not be done as the title asked.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Refused {
-    /// A side the GPU owns with no host copy that holds the whole range: the copy is not done.
+    /// A title copy with a side the GPU owns and no host copy that holds the whole range: the copy is not done.
     Copy = 0,
-    /// A side partly over a taken buffer: done in title memory, whose bytes there are not the GPU's.
+    /// A title copy with a side partly over a taken buffer: done in title memory, whose bytes there are not the GPU's.
     CopyPart = 1,
+    /// A constant view of it (a table's or a root view) that its copy on the card could not give: filled from title
+    /// memory (the reference port's `Refused::Constants`, `crate::draw`).
+    Constants = 2,
 }
 
 /// What each [`Refused`] kind says, once.
-const REFUSED_SAID: [&str; 2] = [
+const REFUSED_SAID: [&str; 3] = [
     "a title copy with a side the GPU owns found no host copy holding it, and is not done",
     "a title copy lies partly over a taken buffer and is done in title memory, whose bytes there are not the GPU's",
+    "a constant view of it is filled from title memory (no host copy that is the GPU's, or no room on the card for \
+     the list)",
 ];
 
 /// How many of each [`Refused`] kind.
-static REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static REFUSED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// A title copy of `[at, at + len)` (its destination) was refused as `kind`: counted, the first of each kind said.
+/// Something of `[at, at + len)` (a title copy's destination, a view's bytes) was refused as `kind`: counted, the first
+/// of each kind said.
 pub(crate) fn refused(kind: Refused, at: usize, len: usize) {
     if REFUSED[kind as usize].fetch_add(1, Relaxed) == 0 {
         tracing::warn!(
@@ -174,7 +179,7 @@ pub(crate) fn refused(kind: Refused, at: usize, len: usize) {
     }
 }
 
-/// How many title copies were refused as `kind` so far.
+/// How many were refused as `kind` so far.
 pub(crate) fn refused_count(kind: Refused) -> u64 {
     REFUSED[kind as usize].load(Relaxed)
 }
