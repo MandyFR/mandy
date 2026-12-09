@@ -15,7 +15,7 @@
 //! root views, and the pool's size ([`pool_size`]).
 //!
 //! The pool is made only with the switch on and hardware ray tracing running
-//! (`super::manager`), at `LEONIDA_HW_RT_POSITIONS_MB` MiB (512 unset).
+//! (`super::manager`), at `LEONIDA_HW_RT_POSITIONS_MB` MiB (128 unset).
 //!
 //! Ported from TrustNo1/Darner 75577da4 (`crates/darner-gpu/src/hwrt/`, the
 //! pool, its ranges, the copies' pass, GPL-3.0); the layout and the pass come
@@ -47,9 +47,12 @@ pub(super) fn pool_bytes() -> u64 {
     })
 }
 
-/// [`pool_bytes`] unset: Darner's default. A copy is 36 bytes a triangle:
-/// 512 MiB hold 14.9 million; the pool is card memory for the process's life.
-const POOL_MB: u64 = 512;
+/// [`pool_bytes`] unset. A copy is 36 bytes a triangle: 128 MiB hold 3.7
+/// million; the pool is card memory for the process's life, taken whole at
+/// the start. Darner's 512 held 16 MiB at most in a city, none refused (RTX
+/// 4070 Laptop 8 GB, Series S, autopilot, 2026-12-09): 384 MiB of card memory
+/// back on an 8 GB card, with eight times that use still in room.
+const POOL_MB: u64 = 128;
 
 /// An instance array's dword for an instance whose bottom level has no copy.
 pub(super) const NONE: u32 = u32::MAX;
