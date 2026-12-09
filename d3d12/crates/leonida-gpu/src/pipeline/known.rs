@@ -662,6 +662,15 @@ pub fn use_library(dir: PathBuf) {
     super::library::use_pipeline_cache(dir);
 }
 
+/// Leonida: waits for the blob writer to write every blob a precompile process kept (ten minutes at most), without
+/// the lists beside them, which the precompile's one store process writes (several processes write blobs at once;
+/// each blob is written whole under a temporary name, the lists are not).
+pub fn flush_blobs() {
+    if !super::blobs::flush(std::time::Duration::from_secs(600)) {
+        tracing::warn!("pipeline blobs: the writer has not written all it was given in ten minutes");
+    }
+}
+
 /// Leonida: waits for the blob writer to write every blob [`store`] kept (ten minutes at most), then writes the
 /// lists beside them: the process ends next.
 pub fn save_library() {

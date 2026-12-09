@@ -637,7 +637,7 @@ pub fn run(
     let mut todo: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            into_blobs(made_now.contains(key), bad.contains(key), early.contains(key))
+            into_blobs(made_now.contains(key), bad.contains(key))
         })
         .collect();
     todo.sort_by_key(|&n| &keys[n]);
@@ -660,8 +660,13 @@ fn learned_counts(keys: usize, learned_from: usize, todo: &[usize]) -> (usize, u
 /// was removed (no hang, no page fault, the library file whole) during a burst of their first loads in a new place,
 /// twice (RTX 3060, driver 621.40, 2026-12-01); with them kept out, a run of the same settings stayed up. The cause
 /// inside the driver is not known.
-fn into_blobs(made: bool, bad: bool, early: bool) -> bool {
-    made && !bad && early
+///
+/// Since 2026-12-09 every pipeline the precompile made goes through the blob step, drawn or not, as the other ports
+/// keep one blob per pipeline made: the precompile's work no longer lives in the driver's own cache alone (whose
+/// default size of 4 GB a few translations fill). The crash above came with the old pipeline library, one file the
+/// game loaded whole; blobs are separate files read one at a time.
+fn into_blobs(made: bool, bad: bool) -> bool {
+    made && !bad
 }
 
 /// Leonida: what `warm-done.txt` notes pipelines made by: the translation's fingerprint, with the
@@ -1151,6 +1156,11 @@ fn make(dir: &Path, these: &str) -> Result<()> {
 fn make_here(dir: &Path, these: &str) -> Result<()> {
     let these: Vec<usize> = these.split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
     let cfg = leonida_core::Config::load()?;
+    // Each pipeline made here keeps its blob at once, as the game looks it up (the pipeline cache in use, the
+    // static samplers in the game's places), as the other ports keep one blob per pipeline they make: the
+    // precompile's work no longer waits for a second pass that makes every pipeline again for its blob. The store
+    // after the processes passes over those with a blob and writes the lists.
+    known::use_library(dir.to_path_buf());
     leonida_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
     let mut out = std::io::stdout();
     known::make(dir, &these, |n, came| {
@@ -1163,6 +1173,8 @@ fn make_here(dir: &Path, these: &str) -> Result<()> {
             std::process::exit(1);
         }
     });
+    // The blobs this process kept, written before it ends (not the lists: the store writes those).
+    known::flush_blobs();
     // Without what a run's end does (nothing to save, the host's threads).
     let _ = out.flush();
     std::process::exit(0)
@@ -1237,16 +1249,14 @@ cccc k3
         assert!(reused.is_empty());
     }
 
+    /// Every pipeline made goes into the blobs, drawn with or not.
     #[test]
-    fn only_pipelines_drawn_with_go_into_the_blobs() {
-        // Made here, drawn with in an earlier run: kept.
-        assert!(into_blobs(true, false, true));
-        // Made here by -PrecompileAll, never drawn with: the driver's cache only.
-        assert!(!into_blobs(true, false, false));
+    fn every_pipeline_made_goes_into_the_blobs() {
+        assert!(into_blobs(true, false));
         // One that failed before is left out.
-        assert!(!into_blobs(true, true, true));
+        assert!(!into_blobs(true, true));
         // Not made: nothing to keep.
-        assert!(!into_blobs(false, false, true));
+        assert!(!into_blobs(false, false));
     }
 
     #[test]
