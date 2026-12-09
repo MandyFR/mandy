@@ -775,12 +775,14 @@ fn log_memory() {
     let stagings = crate::texture::let_go();
     let census = crate::resource::census();
     let kinds: Vec<u64> = crate::resource::KINDS.iter().map(|k| k.load(Relaxed)).collect();
-    let card = crate::host::host()
+    // The host device as made already: a log line does not make it (from
+    // Darner d130dbc6, GPL-3.0, itself after an earlier port's fix).
+    let card = crate::host::made_host()
         .and_then(|h| h.video_memory())
         .unwrap_or_default();
     // Everything the system says of the two memory groups, beside the
     // budget and use the lines below print.
-    if let Some(h) = crate::host::host() {
+    if let Some(h) = crate::host::made_host() {
         h.log_video_memory("with the memory line");
     }
     // What the device itself holds of it, counted where it is made and
