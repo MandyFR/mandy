@@ -300,16 +300,10 @@ fn drive(
     Drive::Done
 }
 
-/// The precompile's progress line: how many of how many, the share done, the time spent and the time left. It
-/// begins with "<made> of <all>" as the line always did (the play scripts and the launcher read it so), and the
-/// launcher shows it as one line rewritten in place and as its bar.
-fn progress_line(made: usize, all: usize, secs: f64, left: f64) -> String {
-    let pct = (made * 100).checked_div(all).unwrap_or(100);
-    format!(
-        "{made} of {all} pipelines ({pct} %), {} spent, about {} left",
-        minutes(secs),
-        minutes(left)
-    )
+/// The precompile's progress for the launcher's bar (`MANDY_LAUNCHER=1`): `@progress pipelines <made> <all>
+/// <seconds left>`, which the launcher reads and never shows as a line.
+fn progress_line(made: usize, all: usize, _secs: f64, left: f64) -> String {
+    format!("@progress pipelines {made} {all} {:.0}", left.max(0.0))
 }
 
 /// When the progress line goes out, and the time left it says. A line goes out at once for the first pipeline,
@@ -342,12 +336,6 @@ impl ProgressClock {
         let left = if made == 0 || all <= made || dt <= 0.0 { 0.0 } else { (all - made) as f64 * dt / dm as f64 };
         Some(progress_line(made, all, secs, left))
     }
-}
-
-/// `secs` as "12 min 05 s", or "45 s" under a minute.
-fn minutes(secs: f64) -> String {
-    let s = secs.max(0.0).round() as u64;
-    if s < 60 { format!("{s} s") } else { format!("{} min {:02} s", s / 60, s % 60) }
 }
 
 fn folder() -> Result<PathBuf> {
@@ -506,6 +494,7 @@ pub fn run(
     let made_learned = AtomicUsize::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let clock = Mutex::new(ProgressClock::default());
+    let for_launcher = std::env::var_os("MANDY_LAUNCHER").is_some_and(|v| v == "1");
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
     let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
@@ -540,10 +529,16 @@ pub fn run(
                                 state.0.push(ms);
                                 state.1 += usize::from(!there);
                                 let count = state.0.len();
-                                // Every pipeline made counts at once: the line goes out as soon as one is ready,
-                                // at most four times a second (and always for the last one).
-                                if let Some(line) = lock(&clock).tick(count, all.len(), began.elapsed().as_secs_f64()) {
-                                    say!("{line}");
+                                // Started by the launcher: its bar follows every pipeline made (a line as soon as
+                                // one is ready, at most four times a second, and for the last one). In a console:
+                                // a line every 1,000, as before.
+                                let secs = began.elapsed().as_secs_f64();
+                                if for_launcher {
+                                    if let Some(line) = lock(&clock).tick(count, all.len(), secs) {
+                                        say!("{line}");
+                                    }
+                                } else if count.is_multiple_of(1000) {
+                                    say!("{count} of {}, {secs:.0} s", all.len());
                                 }
                                 drop(state);
                                 if there || done_all {
@@ -1164,14 +1159,11 @@ fn make_here(dir: &Path, these: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    /// The progress line keeps its "<made> of <all>" head and says the share done and the time left.
+    /// The launcher's progress line: made, all and the seconds left, for its bar.
     #[test]
-    fn the_progress_line_says_the_share_and_the_time_left() {
-        assert_eq!(
-            super::progress_line(1000, 4000, 30.0, 90.0),
-            "1000 of 4000 pipelines (25 %), 30 s spent, about 1 min 30 s left"
-        );
-        assert_eq!(super::progress_line(4000, 4000, 125.0, 0.0), "4000 of 4000 pipelines (100 %), 2 min 05 s spent, about 0 s left");
+    fn the_progress_line_is_for_the_launchers_bar() {
+        assert_eq!(super::progress_line(1000, 4000, 30.0, 90.4), "@progress pipelines 1000 4000 90");
+        assert_eq!(super::progress_line(4000, 4000, 125.0, 0.0), "@progress pipelines 4000 4000 0");
     }
 
     /// The line goes out for the first pipeline, then at most every 250 ms and always for the last; the time left
@@ -1190,7 +1182,7 @@ mod tests {
         }
         let line = c.tick(4_100, 10_000, 141.0).unwrap();
         // 5,900 left at 100 a second: about a minute, not the 10 minutes the start's pace says.
-        assert!(line.contains("about 59 s left") || line.contains("about 1 min 00 s left"), "{line}");
+        assert!(line.ends_with(" 59") || line.ends_with(" 60"), "{line}");
         assert!(c.tick(10_000, 10_000, 141.05).is_some(), "the last one always");
     }
 

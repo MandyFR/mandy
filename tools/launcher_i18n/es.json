@@ -675,9 +675,7 @@
   "Visual rendering installed: it applies at the next start.": "Representación visual instalada: se aplica en el próximo inicio.",
   "Visual rendering not installed: {reason}. The launcher stays flat and tries again in {days} days, or after an update.": "Representación visual no instalada: {reason}. El lanzador sigue plano y lo reintentará en {days} días o tras una actualización.",
   "About 13 MB, for the window's glass look; the launcher runs flat without it and installs it by itself at a start": "Unos 13 MB, para el efecto visual de la ventana; sin él el lanzador queda plano, y lo instala él mismo al iniciar",
-  "Preparing the pipelines: {line}": "Preparando los pipelines: {line}",
   "Preparing the pipelines": "Preparando los pipelines",
   "Translating the shaders": "Traduciendo los shaders",
-  "Translating the shaders: {line}": "Traduciendo los shaders: {line}",
-  "{pct} % - about {left} left": "{pct} % - quedan unos {left}"
+  "{made} / {total} ({pct} %) - about {left} left": "{made} / {total} ({pct} %) - quedan unos {left}"
 }

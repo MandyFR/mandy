@@ -811,9 +811,17 @@ def for_card(settings: dict, card: dict) -> dict:
 
 # The precompile's progress line (leonida warm, apps/leonida/src/warm.rs progress_line), shown in place and as the
 # bar under PLAY; the shaders' translation lines (translate.rs) likewise.
-PIPELINE_PROGRESS = re.compile(r"^\s*\d+ of \d+ pipelines \(")
-PIPELINE_PROGRESS_PARTS = re.compile(r"^\s*(\d+) of (\d+) pipelines \(\d+ %\),.*?about (.+?) left\s*$")
+PIPELINE_PROGRESS = re.compile(r"^\s*@progress pipelines (\d+) (\d+) (\d+)\s*$")
 SHADER_PROGRESS = re.compile(r"^\s*(\d+) shaders in the cache, [\d.]+ s\s*$")
+def duration_text(seconds: int) -> str:
+    """Seconds left as the bar says them: "45 s", "12 min", "1 h 05"."""
+    if seconds < 60:
+        return f"{seconds} s"
+    if seconds < 3600:
+        return f"{seconds // 60} min"
+    return f"{seconds // 3600} h {seconds % 3600 // 60:02d}"
+
+
 # The precompile has ended (warm's summary, or the first start's own line): the bar goes.
 PRECOMPILE_END = re.compile(r"\d+ made in \d+ s|The pipeline list is made|pipelines known, \d+ made before .*; 0 to make")
 
@@ -5514,7 +5522,9 @@ def spawn(command: list[str], cwd: str) -> subprocess.Popen:
     kwargs: dict = {}
     with contextlib.suppress(OSError):
         os.remove(STOP_MARKER)   # a stop asked of an earlier process is not this one's
-    kwargs["env"] = {**os.environ, "LEONIDA_STOP_MARKER": STOP_MARKER}
+    # MANDY_LAUNCHER: leonida.exe writes its precompile progress for the launcher's bar (one "@progress" line as each
+    # pipeline is ready) instead of a line every 1,000 for a console; not a LEONIDA_ name, which the play script clears.
+    kwargs["env"] = {**os.environ, "LEONIDA_STOP_MARKER": STOP_MARKER, "MANDY_LAUNCHER": "1"}
     if WINDOWS:
         kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
     else:
@@ -12201,20 +12211,20 @@ def run_gui() -> int:
             self.log.configure(state="disabled")
 
         def pipeline_progress(self, line):
-            """The pipelines' progress line ("1000 of 94112 pipelines (1 %), ... about 41 min left"): in place in
-            the Output panel, and as the bar under PLAY with its share and the time left."""
-            self.progress_in_place("pipeprog", t("Preparing the pipelines: {line}", line=line))
-            m = PIPELINE_PROGRESS_PARTS.match(line)
-            if m:
-                made, total = int(m.group(1)), int(m.group(2))
-                share = made / total if total else 1.0
-                left = m.group(3) or ""
-                self.precompile_progress(t("Preparing the pipelines"),
-                                         share, t("{pct} % - about {left} left", pct=int(share * 100), left=left))
+            """leonida.exe's `@progress pipelines <made> <all> <seconds left>`, as each pipeline is ready: the bar
+            under PLAY only (never a line in the Output panel)."""
+            m = PIPELINE_PROGRESS.match(line)
+            if not m:
+                return
+            made, total, left = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            share = made / total if total else 1.0
+            self.precompile_progress(
+                t("Preparing the pipelines"), share,
+                t("{made} / {total} ({pct} %) - about {left} left", made=f"{made:,}".replace(",", " "),
+                  total=f"{total:,}".replace(",", " "), pct=int(share * 100), left=duration_text(left)))
 
         def shader_progress(self, line):
-            """The shaders' translation ("12000 shaders in the cache, 17 s"): one line in place, the bar moving."""
-            self.progress_in_place("shaderprog", t("Translating the shaders: {line}", line=line))
+            """The shaders' translation ("12000 shaders in the cache, 17 s"): the bar under PLAY only."""
             m = SHADER_PROGRESS.match(line)
             self.precompile_progress(t("Translating the shaders"), None, m.group(1) if m else "")
 
