@@ -151,14 +151,8 @@ impl Config {
                 PathBuf::new()
             }
         });
-        let data_dir = from_env("LEONIDA_DATA_DIR").unwrap_or_else(|| {
-            let packaged = game_dir.join("data");
-            if packaged.is_absolute() && packaged.is_dir() {
-                packaged
-            } else {
-                base.join("data")
-            }
-        });
+        let data_dir = from_env("LEONIDA_DATA_DIR")
+            .unwrap_or_else(|| default_data_dir(beside, &game_dir, base));
         Self {
             paths: Paths {
                 game_dir,
@@ -315,6 +309,29 @@ pub fn writable_dir(path: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// The game's own id: a data folder holding it is one leonida.exe writes (saves, settings).
+const TITLE_ID: &str = "7952987A";
+
+/// Where the saves and settings live when nothing says: the package's `data\` (the parent of `bin\` that holds
+/// the launcher, or the launcher's own folder), else the game folder's `data\` only when it already holds the game's
+/// id (the game dump has a `data\` of its own, with `ttdb`, that must never be taken for it), else the launcher's
+/// config folder.
+fn default_data_dir(beside: Option<&Path>, game_dir: &Path, base: &Path) -> PathBuf {
+    let packaged = beside
+        .into_iter()
+        .flat_map(|dir| [dir.parent().map(|p| p.join("data")), Some(dir.join("data"))])
+        .flatten()
+        .find(|dir| dir.is_absolute() && dir.join(TITLE_ID).is_dir());
+    if let Some(dir) = packaged {
+        return dir;
+    }
+    let in_game = game_dir.join("data");
+    if in_game.is_absolute() && in_game.join(TITLE_ID).is_dir() {
+        return in_game;
+    }
+    base.join("data")
+}
+
 pub fn data_dir(path: &Path) -> Result<PathBuf> {
     let dir = writable_dir(path)?;
     writable_dir(&dir.join("7952987A"))?;
@@ -379,6 +396,25 @@ pub fn migrate_core_exe(paths: &mut Paths, _beside: Option<&Path>) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn data_folder_is_the_packages_never_the_game_dumps_own() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("pkg").join("bin");
+        let game = root.path().join("game");
+        let base = root.path().join("base");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(game.join("data").join("ttdb")).unwrap();
+        // The game dump's data (ttdb) is not taken; nothing else: the launcher's own.
+        assert_eq!(super::default_data_dir(Some(&bin), &game, &base), base.join("data"));
+        // The package's data with the game's id wins.
+        std::fs::create_dir_all(root.path().join("pkg").join("data").join("7952987A")).unwrap();
+        assert_eq!(super::default_data_dir(Some(&bin), &game, &base), root.path().join("pkg").join("data"));
+        // Without a package, a game data folder that already holds the id is taken.
+        std::fs::create_dir_all(game.join("data").join("7952987A")).unwrap();
+        assert_eq!(super::default_data_dir(None, &game, &base), game.join("data"));
+    }
+
     use super::*;
 
     #[test]
