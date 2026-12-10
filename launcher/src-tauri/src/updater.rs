@@ -451,6 +451,8 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     match (first, second) {
         (
             "mandy.exe" | "leonida.exe" | "mandy-launcher.exe" | "LICENSE" | "README.md"
+            // Microsoft's Visual C++ runtime, shipped beside leonida.exe (app-local copy): the game's own imports.
+            | "vcruntime140.dll" | "vcruntime140_1.dll" | "msvcp140.dll"
             | "CHANGELOG.md",
             None,
         ) => Some(clean),
@@ -704,7 +706,16 @@ mod tests {
     }
 
     #[test]
-    fn archive_extraction_updates_release_files_and_preserves_user_data() {
+    fn visual_cpp_runtime_dlls_are_release_files() {
+        for name in ["vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"] {
+            assert_eq!(allowed_release_entry(name), Some(PathBuf::from(name)));
+        }
+        assert_eq!(allowed_release_entry("msvcp140_atomic_wait.dll"), None);
+        assert_eq!(allowed_release_entry("bin/vcruntime140.dll"), None);
+    }
+
+    #[test]
+        fn archive_extraction_updates_release_files_and_preserves_user_data() {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().join("data");
         fs::create_dir_all(&data_dir).unwrap();
