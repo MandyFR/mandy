@@ -58,6 +58,15 @@ fn naming_of<'a>(parts: impl Iterator<Item = &'a [u8]>) -> String {
     h.finalize().to_hex()[..12].to_owned()
 }
 
+/// Leonida (this base, not Mandy's): the replacement shaders this process opened (`crate::shader_replace::identity`:
+/// whether they are off, every file's name in the folder and bytes, its variant folders' too; not where the folder
+/// is), 12 hex digits. The first start's note follows it after [`naming`]: a package update that changes only them
+/// names the replaced programs' blobs otherwise and makes the first start go over the list again before the title.
+/// Asked after the replacements are opened (`super::known::use_translations`).
+pub fn replacements() -> String {
+    blake3::hash(&crate::shader_replace::identity()).to_hex()[..12].to_owned()
+}
+
 /// The most compiles this PC's memory lets run at once, as the game caps its own workers: the precompile caps its
 /// processes by it.
 pub fn compile_memory_cap() -> usize {

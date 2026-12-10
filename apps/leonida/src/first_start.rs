@@ -12,7 +12,8 @@
 //!
 //! (On this base: the note follows the shipped list, this PC's translation and driver (the book's `fingerprint`),
 //! and, not Mandy's, the source that names the blobs besides the translation (`precompile::naming`: a build that
-//! names them otherwise, its translation unchanged, would leave them to be compiled in the game); with no blobs
+//! names them otherwise, its translation unchanged, would leave them to be compiled in the game) and the replacement
+//! shaders in use (`precompile::replacements`: a package update that changes only them, likewise); with no blobs
 //! folder, the list alone, and counts as done only while this device's blobs are on
 //! disk ([`due_now`]): a new translation or driver makes the first start due again (a new driver has a blobs folder
 //! of its own, empty, and the whole list is compiled again: Mandy's precompile also made it again then, its marks
@@ -124,7 +125,8 @@ pub(crate) trait Steps {
     /// the note's id follows.
     fn identity(&mut self, pipelines: &Path) -> anyhow::Result<String>;
     /// Leonida (this base, not Mandy's): the hash of the source that names the blobs besides the translation
-    /// (`leonida_gpu::pipeline::precompile::naming`), which the note's id also follows.
+    /// (`leonida_gpu::pipeline::precompile::naming`) and of the replacement shaders in use (`replacements`, asked after
+    /// the identity), which the note's id also follows.
     fn naming(&mut self) -> String;
     /// After the identity: whether this device keeps pipeline blobs in a folder (none with no adapter or driver
     /// identity: then nothing made is kept for a later start).
@@ -148,7 +150,9 @@ impl Steps for Real {
     }
 
     fn naming(&mut self) -> String {
-        leonida_gpu::pipeline::precompile::naming().to_owned()
+        // (After the identity, whose set-up opened the replacement shaders as the game opens them.)
+        use leonida_gpu::pipeline::precompile::{naming, replacements};
+        format!("{}{}", naming(), replacements())
     }
 
     fn blobs_folder(&mut self) -> bool {
@@ -182,7 +186,8 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
     // Leonida (this base): one first start at a time on this folder; the note is read once it is ours.
     let _held = folder_lock(&pipelines, true);
     // Leonida (this base): the list is made for this translation and driver: the note's id also follows the book's
-    // fingerprint, and (not Mandy's, review A M2) the source that names the blobs besides the translation.
+    // fingerprint, and (not Mandy's, review A M2) the source that names the blobs besides the translation and the
+    // replacement shaders.
     let identity = match steps.identity(&pipelines) {
         Ok(identity) => identity,
         Err(e) => {
@@ -337,8 +342,9 @@ fn note_end(path: &Path, id: &str, made: anyhow::Result<()>) {
 }
 
 /// Leonida (this base): [`due`] for the list's precompile for this translation, driver and blob naming (`id`: the
-/// list's hash, the book's fingerprint and the naming's hash): done only while what was made is kept (`kept`, looked at only then: this device's blobs
-/// on disk, or none to keep). With the blobs folder deleted the list is made again whole. Another translation's id is
+/// list's hash, the book's fingerprint, the naming's hash and the replacement shaders' digest): done only while what
+/// was made is kept (`kept`, looked at only then: this device's blobs on disk, or none to keep). With the blobs folder
+/// deleted the list is made again whole. Another translation's id (or naming, or set of replacement shaders) is
 /// another: every listed pipeline is looked at again, and only one whose blob is not there is compiled. A new
 /// driver's id is another too, and its blobs folder (one per card and driver) is empty: the whole list is compiled
 /// again.
@@ -356,7 +362,7 @@ const NOTHING_DUE: &str = "pipelines: the list was made before, nothing to make"
 /// Leonida (this base): what the step says when the list was made here before ([`made_for_another_build`]). It begins
 /// as the first start's lines beta's launcher shows under PLAY (`launcher/src-tauri/src/process.rs`,
 /// `first_start_note`).
-const MADE_AGAIN: &str = "The pipeline list's precompile runs again (made here for another translation, driver or naming of the pipeline blobs, or its blobs are gone): the list is gone over before the game, and only a pipeline without its blob is compiled.";
+const MADE_AGAIN: &str = "The pipeline list's precompile runs again (made here for another translation, driver, naming of the pipeline blobs or set of replacement shaders, or its blobs are gone): the list is gone over before the game, and only a pipeline without its blob is compiled.";
 
 /// Leonida (this base): whether the note says the list `list_hash` was made here before (for another translation or
 /// driver, or for this one, its blobs gone since).
@@ -1101,11 +1107,13 @@ mod tests {
     /// benchmark's: `LEONIDA_BENCH_MAX_MINUTES`, `LEONIDA_MODS`, `LEONIDA_LANGUAGE`, or one added later) changed alone
     /// between two starts makes nothing again: the note's id is the list's hash, the book's fingerprint (the
     /// translation, which takes in only the translator's own switches, `leonida_shader::SWITCHES`, and the host; the
-    /// driver) and the naming hash (source files), none of which reads the environment otherwise. Each start is a
-    /// process of its own with the id's parts as the product computes them ([`Real`]'s identity and naming; the blobs
-    /// taken as kept). A translation switch changed alone does make it again: the check can fail. (Beta's warm manifest
-    /// held every `LEONIDA_` variable but a deny-list, and such a variable re-ran the first start: on an RTX 4070 the
-    /// second start made all 93,562 pipelines again, Oreo, 2026-12-10; #3693 then gave the manifest an allowlist.)
+    /// driver), the naming hash (source files) and the replacement shaders' digest (the files of the folder
+    /// `LEONIDA_SHADER_REPLACE` names or the exe's, or that it is `0`), none of which reads the environment otherwise.
+    /// Each start is a process of its own with the id's parts as the product computes them ([`Real`]'s identity and
+    /// naming; the blobs taken as kept). A translation switch changed alone does make it again: the check can fail.
+    /// (Beta's warm manifest held every `LEONIDA_` variable but a deny-list, and such a variable re-ran the first start:
+    /// on an RTX 4070 the second start made all 93,562 pipelines again, Oreo, 2026-12-10; #3693 then gave the manifest
+    /// an allowlist.)
     #[test]
     fn a_setting_the_translation_does_not_read_makes_nothing_again() {
         let starts = |tag: &str, name: &str, values: [&str; 2]| {
@@ -1129,6 +1137,85 @@ mod tests {
             starts("switch", leonida_shader::SWITCHES[0], ["0", "1"]),
             ["make", "make"],
             "a translation switch changed alone"
+        );
+    }
+
+    /// Leonida (this base, the owner's choice after review): the replacement shaders (the `shader-replace` files, which
+    /// a package update changes) are part of the note's id by what they hold, not by where they are: the same files
+    /// make nothing again; other bytes in a file, a second file, a file in a variant folder (`heap-2097152`) and other
+    /// bytes in each make the list again (the replaced pipelines' blobs are named from their code: they are made before
+    /// the title, not in the game), and so does switching them off; the same files in a folder moved elsewhere, or
+    /// named in another spelling, make nothing. The book's fingerprint, which the precompile's marks follow, stays the
+    /// same throughout: a replacement update makes only the renamed blobs, not the whole list. Each start is a process
+    /// of its own with the id's parts as the product computes them ([`Real`]'s identity and naming; the blobs taken as
+    /// kept); the reader refuses these bytes with a warning, and the folder's files count all the same.
+    #[test]
+    fn a_change_of_the_replacement_shaders_makes_the_list_again() {
+        let root = sides_root("replacements");
+        let (folder, moved) = (root.join("shader-replace"), root.join("moved shader-replace"));
+        let put = |name: &str, bytes: &[u8]| {
+            let file = folder.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, bytes).unwrap();
+        };
+        // A start: whether it made the list, and the book's fingerprint it took.
+        let start = |extra: &[(&str, &str)]| {
+            let text = side_output(&root, "real-id", "made", extra);
+            let line = |what: &str| {
+                let found = text.lines().find_map(|l| l.strip_prefix(what));
+                found.unwrap_or_else(|| panic!("no {what}line in {text}")).trim().to_owned()
+            };
+            (line("made "), line("fingerprint "))
+        };
+        let (first, second, variant) = (
+            "0000000000000001.compute.dxil",
+            "0000000000000002.compute.dxil",
+            "heap-2097152/0000000000000001.compute.dxil",
+        );
+        let mut starts: Vec<(&str, String, String)> = Vec::new();
+        let mut run = |what: &'static str, extra: &[(&str, &str)]| {
+            let (made, fingerprint) = start(extra);
+            starts.push((what, made, fingerprint));
+        };
+        put(first, b"one");
+        run("first", &[]);
+        run("the same files", &[]);
+        put(first, b"two");
+        run("other bytes", &[]);
+        put(second, b"a");
+        run("a second file", &[]);
+        put(second, b"b");
+        run("other bytes in the second file", &[]);
+        put(variant, b"a");
+        run("a file in a variant folder", &[]);
+        put(variant, b"b");
+        run("other bytes in the variant folder's file", &[]);
+        std::fs::rename(&folder, &moved).unwrap();
+        let elsewhere = moved.display().to_string();
+        run("the same files moved elsewhere", &[("LEONIDA_SHADER_REPLACE", elsewhere.as_str())]);
+        let spelled = format!("{}/", elsewhere.replace('\\', "/"));
+        run("the same folder spelled otherwise", &[("LEONIDA_SHADER_REPLACE", spelled.as_str())]);
+        run("switched off", &[("LEONIDA_SHADER_REPLACE", "0")]);
+        let _ = std::fs::remove_dir_all(&root);
+        let said: Vec<(&str, &str)> = starts.iter().map(|(what, made, _)| (*what, made.as_str())).collect();
+        assert_eq!(
+            said,
+            [
+                ("first", "make"),
+                ("the same files", "nothing"),
+                ("other bytes", "make"),
+                ("a second file", "make"),
+                ("other bytes in the second file", "make"),
+                ("a file in a variant folder", "make"),
+                ("other bytes in the variant folder's file", "make"),
+                ("the same files moved elsewhere", "nothing"),
+                ("the same folder spelled otherwise", "nothing"),
+                ("switched off", "make"),
+            ]
+        );
+        assert!(
+            starts.iter().all(|(_, _, fingerprint)| *fingerprint == starts[0].2),
+            "the replacement shaders changed the book's fingerprint, which the precompile's marks follow: {starts:?}"
         );
     }
 
@@ -1401,11 +1488,14 @@ mod tests {
         }
         if mode == "real-id" {
             // `ensure` with the id's parts as the product computes them ([`Real`]: the book's fingerprint after the
-            // store's set-up, the naming hash), the blobs taken as kept: whether this start made the list.
-            struct RealId(bool);
+            // store's set-up, the naming hash), the blobs taken as kept: whether this start made the list, and (a
+            // second line) the book's fingerprint it took, which the precompile's marks follow.
+            struct RealId(bool, String);
             impl Steps for RealId {
                 fn identity(&mut self, pipelines: &Path) -> anyhow::Result<String> {
-                    Real.identity(pipelines)
+                    let identity = Real.identity(pipelines)?;
+                    self.1.clone_from(&identity);
+                    Ok(identity)
                 }
                 fn naming(&mut self) -> String {
                     Real.naming()
@@ -1422,9 +1512,10 @@ mod tests {
                     Ok(())
                 }
             }
-            let mut steps = RealId(false);
+            let mut steps = RealId(false, String::new());
             ensure_with(&root.join("title").join("title.exe"), &root.join("list.bin"), &mut steps);
             println!("{what} {}", if steps.0 { "make" } else { "nothing" });
+            println!("fingerprint {}", steps.1);
             return;
         }
         if mode == "met" {
