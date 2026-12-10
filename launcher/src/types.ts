@@ -120,6 +120,8 @@ export interface ProcessStatus {
   done: number | null
   total: number | null
   failed: boolean
+  /** PLAY in diagnostic mode (device-removed data on; the logs folder opens at the end). */
+  diagnostic?: boolean
 }
 
 export interface LogLine {
@@ -211,4 +213,36 @@ export interface SaveSource {
   label: string
   slots: number
   newest: number
+}
+
+/** A file of the game folder that does not match the package's manifest (diagnostics.rs). */
+export interface GameFileProblem {
+  name: string
+  kind: 'missing' | 'size' | 'changed' | 'unreadable'
+  found: number | null
+  expected: number
+}
+
+/** The full check's progress (`gamefiles-progress` events). */
+export interface GameFilesProgress {
+  doneFiles: number
+  totalFiles: number
+  doneBytes: number
+  totalBytes: number
+  file: string
+}
+
+/** The full check of the game's files: every SHA-256 against the manifest. */
+export interface GameFilesCheck {
+  state: 'ok' | 'bad' | 'cancelled' | 'noFolder'
+  total: number
+  problems: GameFileProblem[]
+  bytes: number
+  seconds: number
+  checkedAt: number
+}
+
+export interface SavedLogs {
+  path: string
+  warning: string | null
 }

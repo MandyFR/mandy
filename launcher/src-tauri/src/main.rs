@@ -2,6 +2,7 @@
 
 mod bindings;
 mod config;
+mod diagnostics;
 mod hardware;
 mod pcsetup;
 mod process;
@@ -13,7 +14,11 @@ mod updater;
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -28,6 +33,10 @@ struct Launcher {
     operations: Arc<Mutex<()>>,
     settings_io: Arc<Mutex<()>>,
     runner: process::Runner,
+    /// The full game file check is running (PLAY waits for it).
+    file_check: Arc<AtomicBool>,
+    /// Asks the running full check to stop.
+    file_check_cancel: Arc<AtomicBool>,
 }
 
 type Reply<T> = std::result::Result<T, String>;
@@ -138,13 +147,89 @@ fn start_process(
     config: Config,
     kind: process::Kind,
     changes: Values,
+    diagnostic: Option<bool>,
 ) -> Reply<()> {
     let _operation = state
         .operations
         .try_lock()
         .map_err(|_| "Runtime installation is in progress".to_owned())?;
+    if state.file_check.load(Ordering::SeqCst) {
+        return Err("The game files are being checked: wait until the check ends, or cancel it in PC Setup.".to_owned());
+    }
     let _settings = state.settings_io.lock().unwrap();
-    reply(state.runner.start(app, &state.base, config, kind, changes))
+    reply(state.runner.start(app, &state.base, config, kind, changes, diagnostic.unwrap_or(false)))
+}
+
+/// Mandy's "Copy my info": the launcher, the PC, the options PLAY passes and the game folder's state, as text.
+#[tauri::command]
+async fn copy_info(state: State<'_, Launcher>, config: Config, diagnostic: bool) -> Reply<String> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || diagnostics::collect_info(&config, &base, diagnostic))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedLogs {
+    path: PathBuf,
+    /// Why leonida.exe made no zip (the zip then holds the launcher's files only).
+    warning: Option<String>,
+}
+
+/// Mandy's "Save logs for a bug report": `leonida.exe zip-logs` with the launcher's own files added, then Explorer
+/// on the zip.
+#[tauri::command]
+async fn save_logs(state: State<'_, Launcher>, config: Config, diagnostic: bool) -> Reply<SavedLogs> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            let (path, warning) = diagnostics::save_logs(&config, &base, diagnostic)?;
+            diagnostics::reveal(&path)?;
+            Ok(SavedLogs { path, warning })
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// The full check of the game's files: every file's SHA-256 against the manifest, in the background, with its
+/// progress as `gamefiles-progress` events; the result goes to the logs folder too (Copy my info reads it).
+#[tauri::command]
+async fn check_game_files(app: AppHandle, state: State<'_, Launcher>, config: Config) -> Reply<diagnostics::FullCheck> {
+    if state.runner.busy() {
+        return Err("Close the game first: the check reads the files it uses.".to_owned());
+    }
+    if state.file_check.swap(true, Ordering::SeqCst) {
+        return Err("The game files are already being checked.".to_owned());
+    }
+    state.file_check_cancel.store(false, Ordering::SeqCst);
+    let (running, cancel, base) = (state.file_check.clone(), state.file_check_cancel.clone(), state.base.clone());
+    let result = async_runtime::spawn_blocking(move || {
+        use tauri::Emitter;
+        let mut shown = Instant::now();
+        let result = diagnostics::full_check(&config.paths.game_dir, diagnostics::manifest(), &cancel, |progress| {
+            if shown.elapsed().as_millis() >= 200 || progress.done_files == progress.total_files {
+                shown = Instant::now();
+                let _ = app.emit("gamefiles-progress", progress);
+            }
+        });
+        if matches!(result.state, "ok" | "bad") {
+            let logs = base.join("logs");
+            let _ = fs::create_dir_all(&logs)
+                .and_then(|()| fs::write(logs.join(diagnostics::FULL_CHECK_FILE), diagnostics::full_check_text(&result)));
+        }
+        result
+    })
+    .await
+    .map_err(|error| error.to_string());
+    running.store(false, Ordering::SeqCst);
+    result
+}
+
+#[tauri::command]
+fn cancel_game_files_check(state: State<'_, Launcher>) {
+    state.file_check_cancel.store(true, Ordering::SeqCst);
 }
 
 #[tauri::command]
@@ -395,6 +480,8 @@ fn main() {
                 operations: Arc::default(),
                 settings_io: Arc::default(),
                 runner: process::Runner::default(),
+                file_check: Arc::default(),
+                file_check_cancel: Arc::default(),
             });
             let window = &app.config().app.windows[0];
             tauri::WebviewWindowBuilder::from_config(app, window)?
@@ -421,6 +508,10 @@ fn main() {
             reset_bindings,
             start_process,
             stop_process,
+            copy_info,
+            save_logs,
+            check_game_files,
+            cancel_game_files_check,
             runtime_status,
             install_runtimes,
             import_runtime,

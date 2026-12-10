@@ -104,7 +104,7 @@ fn run(program: &str, args: &[&str]) -> Option<String> {
 }
 
 /// The data of value `name` under `key` as `reg query` prints it.
-fn reg_value(key: &str, name: &str) -> Option<String> {
+pub(crate) fn reg_value(key: &str, name: &str) -> Option<String> {
     let text = run("reg.exe", &["query", key, "/v", name])?;
     parse_reg_value(&text, name)
 }
@@ -153,19 +153,19 @@ fn elevated_powershell(script: &str) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Default)]
-struct Facts {
-    gpu: String,
+pub(crate) struct Facts {
+    pub(crate) gpu: String,
     vendor: u32,
-    vram_gb: f64,
+    pub(crate) vram_gb: f64,
     /// NVIDIA's driver version (e.g. 572.16), from the user-mode driver version.
     nvidia_driver: Option<(u32, u32)>,
     /// Hardware (non-software) adapters.
     adapters: usize,
-    ram_gb: f64,
+    pub(crate) ram_gb: f64,
 }
 
 #[cfg(windows)]
-fn facts() -> Facts {
+pub(crate) fn facts() -> Facts {
     use windows::Win32::{
         Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIFactory6, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE},
         System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
@@ -218,7 +218,7 @@ fn facts() -> Facts {
 }
 
 #[cfg(not(windows))]
-fn facts() -> Facts {
+pub(crate) fn facts() -> Facts {
     Facts::default()
 }
 
@@ -445,25 +445,32 @@ fn hags_check(title: &'static str, mode: Option<u32>) -> Check {
     }
 }
 
-/// Files of the game dump whose absence the title asserts on.
-const GAME_FILES: &[(&str, &str)] = &[
-    ("appdata0.rpf", "appdata0.rpf next to game_scarlett_master.exe"),
-    (r"data\ttdb\graphics\ttdb_graphics.ttpf", r"data\ttdb\graphics\ttdb_graphics.ttpf"),
-];
-
-fn check_game_files(game_dir: &Path) -> Check {
+/// The game folder against the package's manifest (diagnostics.rs): every file there with its size, one stat each,
+/// the check PLAY makes before it starts. The full SHA-256 check is the button under the table.
+fn check_game_files(game_dir: &Path, advanced: &str) -> Check {
     let title = "Game files";
     if game_dir.as_os_str().is_empty() {
         return Check::new("gamefiles", title, Status::Info, "Choose the game folder in Settings → Game & Paths first.");
     }
-    let missing: Vec<&str> = GAME_FILES.iter().filter(|(p, _)| !game_dir.join(p).is_file()).map(|(_, l)| *l).collect();
-    let all = GAME_FILES.len().to_string();
-    let measured = fact("{found} of {all} files", [("found", (GAME_FILES.len() - missing.len()).to_string()), ("all", all.clone())]);
-    let expected = fact("{all} files the game checks at start", [("all", all)]);
-    let check = if missing.is_empty() {
-        Check::new("gamefiles", title, Status::Ok, "The files the game checks at start are there.")
+    if crate::diagnostics::file_check_skipped(advanced, std::env::var(crate::diagnostics::SKIP_FILE_CHECK).ok().as_deref()) {
+        return Check::new("gamefiles", title, Status::Info, "Not checked: LEONIDA_SKIP_FILE_CHECK is set.");
+    }
+    let files = crate::diagnostics::manifest();
+    let problems = crate::diagnostics::size_problems(game_dir, files);
+    let all = files.len().to_string();
+    let measured = fact("{found} of {all} files", [("found", (files.len() - problems.len()).to_string()), ("all", all.clone())]);
+    let expected = fact("{all} files with their sizes", [("all", all)]);
+    let check = if problems.is_empty() {
+        Check::new("gamefiles", title, Status::Ok, "Every file of the package is there with its size.")
     } else {
-        Check::new("gamefiles", title, Status::Bad, format!("Missing: {}. Re-copy your game dump.", missing.join(", ")))
+        let names: Vec<&str> = problems.iter().take(5).map(|p| p.name.as_str()).collect();
+        let more = if problems.len() > names.len() { format!(" (+{})", problems.len() - names.len()) } else { String::new() };
+        Check::new(
+            "gamefiles",
+            title,
+            Status::Bad,
+            format!("Missing or of another size: {}{more}. PLAY refuses this folder: copy the whole game again from your Xbox.", names.join(", ")),
+        )
     };
     check.facts(Some(measured), expected)
 }
@@ -582,7 +589,7 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     checks.extend(check_nvprofile(&facts, exe, root));
     checks.extend(check_gpu_preference(&facts, exe));
     checks.extend(check_hags(&facts));
-    checks.push(check_game_files(&config.paths.game_dir));
+    checks.push(check_game_files(&config.paths.game_dir, &config.launch.advanced));
     checks.push(check_controllers(&procs));
     checks.extend(check_overlays(&procs));
     checks.push(check_memory(&facts, &config.paths.cache_dir));
@@ -785,9 +792,11 @@ mod tests {
         assert_eq!(off.expected, Some(fact("On or Windows default", [])));
         let memory = check_memory(&Facts { ram_gb: 31.8, ..Facts::default() }, Path::new(""));
         assert_eq!(memory.measured, Some(fact("{ram} GB RAM", [("ram", "32".into())])));
-        let files = check_game_files(Path::new("Z:/no/such/folder"));
-        assert_eq!(files.measured, Some(fact("{found} of {all} files", [("found", "0".into()), ("all", "2".into())])));
-        assert!(check_game_files(Path::new("")).measured.is_none());
+        let files = check_game_files(Path::new("Z:/no/such/folder"), "");
+        assert_eq!(files.measured, Some(fact("{found} of {all} files", [("found", "0".into()), ("all", "109".into())])));
+        assert!(matches!(files.status, Status::Bad));
+        assert!(check_game_files(Path::new(""), "").measured.is_none());
+        assert!(matches!(check_game_files(Path::new("Z:/x"), "LEONIDA_SKIP_FILE_CHECK=1").status, Status::Info));
         // Serialized as the interface reads it: a template and its values.
         let json = serde_json::to_string(&fact("{gb} GB", [("gb", "8".into())])).unwrap();
         assert_eq!(json, r#"{"text":"{gb} GB","vars":{"gb":"8"}}"#);
