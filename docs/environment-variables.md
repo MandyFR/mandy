@@ -9,9 +9,10 @@ Use the global `--lang <TAG>` option to choose the display language for a comman
 | Command | Description |
 |---|---|
 | `leonida.exe run "<game_exe>" --execute [--console series-x\|series-s] [--stream-budget <MB>] [--card-budget <MB>]` | Runs the title (normally invoked via `series-s.cmd` / `series-x.cmd`). `--stream-budget` caps memory for streamed textures and geometry. `--card-budget` caps the GPU memory budget used by the layer at the lower of the requested and system budgets. Each accepts 1 to 1,048,576 MiB and overrides its saved setting. |
-| `leonida.exe nv-profile` | Shows the current NVIDIA driver shader heap (`0x001ABC0F`) setting for `leonida.exe` (no Admin needed). |
-| `leonida.exe nv-profile --mb 2048` *(or `1024`)* | Creates/updates the `"Leonida (shader heap)"` NVIDIA driver profile (run from **Administrator** PowerShell/CMD). |
-| `leonida.exe nv-profile --remove` | Removes the `"Leonida (shader heap)"` NVIDIA profile (requires Administrator). |
+| `leonida.exe nv-profile` | Shows the current NVIDIA driver shader heap (`0x001ABC0F`) setting for `leonida.exe` and `leonida_sm.exe` (no Admin needed). `nvprofile` is the same command. |
+| `leonida.exe nv-profile --check` | Says only whether the shader heap is 1 GiB or more, by its exit code: `0` raised, `1` not raised (the driver's 512 MiB), `2` no answer (no NVIDIA driver, or an error). Read only; the launcher asks it before PLAY. |
+| `leonida.exe nv-profile --mb 2048` *(or `1024`)* | Creates/updates Mandy's `"Mandy (shader heap)"` NVIDIA driver profile for `leonida.exe`, `leonida_sm.exe` and any `--exe <name>` given (run from **Administrator** PowerShell/CMD). An exe already in another profile gets the heap set in that one. |
+| `leonida.exe nv-profile --remove` | Removes the `"Mandy (shader heap)"` NVIDIA profile (requires Administrator). |
 | `leonida.exe zip-logs` | Bundles the `*.log` and `*.txt` files from `logs/` and `bin/logs/` (kept under those paths in the archive, so two `play.log` files stay apart), `options.ini`, `BUILD.txt`, `controls.ini`, `crashes.log`, `settings.ini`, and the text files beside the compiled pipelines (`static-samplers.txt`, `quad-pipelines.txt`, `drawn-pipelines.txt`, from `LEONIDA_PIPELINE_CACHE_DIR` or `pipelines\` under the cache) into `leonida-logs-<timestamp>.zip`. The zip goes to `Leonida\logs\` when that folder exists, otherwise to the package root (`Leonida\`). Common profile paths in text are masked. Review the archive before sharing. |
 | `leonida.exe config` | Displays active `LEONIDA_GAME_DIR`, `LEONIDA_CACHE_DIR`, and `LEONIDA_DATA_DIR` paths. |
 

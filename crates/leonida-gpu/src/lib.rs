@@ -92,6 +92,8 @@ mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
+#[cfg(windows)]
+pub mod nvprofile;
 pub mod object;
 pub mod overlay;
 mod output_mode;

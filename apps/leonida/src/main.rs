@@ -16,8 +16,6 @@ mod hud_virtual;
 mod inspect;
 mod mips;
 mod mods;
-#[cfg(windows)]
-mod nvprofile;
 mod out;
 mod player;
 mod pieces;
@@ -32,6 +30,8 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
+#[cfg(windows)]
+use leonida_gpu::nvprofile;
 
 /// The process's allocator: mimalloc v3 (3.3.2, as the `mimalloc` crate
 /// bundles it with its default features), whose per-thread heaps keep the
@@ -180,18 +180,23 @@ enum Command {
     Config,
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
-    /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
-    /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
+    /// NVIDIA's shader heap for the game, through a driver profile of Mandy's own ("Mandy (shader
+    /// heap)"): 1 or 2 GiB instead of the driver's 512 MiB, against device losses (0x887A0005) with ray
+    /// tracing. Without an option: what applies now (reads only). Writing needs an administrator prompt.
     #[cfg(windows)]
+    #[command(visible_alias = "nvprofile")]
     NvProfile {
-        /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
-        #[arg(long, value_name = "MB")]
+        /// Set the heap to this many MiB (1024 or 2048) for leonida.exe and leonida_sm.exe.
+        #[arg(long, conflicts_with = "remove")]
         mb: Option<u32>,
-        /// Remove the "Leonida (shader heap)" profile (requires Administrator).
-        #[arg(long, conflicts_with_all = ["mb", "exes"])]
+        /// Delete Mandy's profile: the driver's own settings apply again.
+        #[arg(long)]
         remove: bool,
-        /// Extra executable names to include alongside `leonida.exe`.
-        #[arg(long = "exe", value_name = "EXE")]
+        /// Only say whether the heap is 1 GiB or more (exit code 0), not (1), or no NVIDIA driver (2).
+        #[arg(long, conflicts_with_all = ["mb", "remove"])]
+        check: bool,
+        /// More exe names to set or show, besides leonida.exe and leonida_sm.exe.
+        #[arg(long = "exe")]
         exes: Vec<String>,
     },
 }
@@ -309,17 +314,44 @@ fn main() -> Result<()> {
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
-        Command::NvProfile { mb, remove, exes } => {
-            let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
-            if remove {
-                nvprofile::remove()
-            } else if let Some(mb) = mb {
-                nvprofile::install(mb, &names)
-            } else {
-                nvprofile::status(&names)
+        Command::NvProfile {
+            mb,
+            remove,
+            check,
+            exes,
+        } => {
+            let exes = nvprofile::exe_names(&with_own_name(nvprofile::own_name(), exes));
+            if check {
+                std::process::exit(check_code(nvprofile::check(&exes)));
+            }
+            match (mb, remove) {
+                (_, true) => nvprofile::remove(),
+                (Some(mb), false) => nvprofile::install(mb, &exes),
+                (None, false) => nvprofile::status(&exes),
             }
         }
     }
+}
+
+/// `nv-profile --check`'s exit code, which the launcher reads: 0 the heap is 1 GiB or more, 1 it is
+/// not (the driver's 512 MiB), 2 no answer (no NVIDIA driver, or an error).
+#[cfg(windows)]
+fn check_code(answer: Result<bool>) -> i32 {
+    match answer {
+        Ok(true) => 0,
+        Ok(false) => 1,
+        Err(e) => {
+            println!("no answer: {e:#}");
+            2
+        }
+    }
+}
+
+/// The names `nv-profile` is given besides `leonida.exe` and `leonida_sm.exe`: this exe's own
+/// first, since the start reads the heap by it (`nvprofile::query_heap_mb`), then those of `--exe`.
+#[cfg(windows)]
+fn with_own_name(own: String, exes: Vec<String>) -> Vec<String> {
+    std::iter::once(own).chain(exes).collect()
 }
 
 #[cfg(test)]
@@ -356,28 +388,147 @@ mod tests {
         .is_ok());
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn nv_profile_remove_rejects_install_and_executable_arguments() {
-        for args in [["--mb", "1024"], ["--exe", "other.exe"]] {
-            let parsed = Cli::try_parse_from(["leonida", "nv-profile", "--remove", args[0], args[1]]);
-            assert_eq!(
-                parsed.err().unwrap().kind(),
-                clap::error::ErrorKind::ArgumentConflict
-            );
-        }
-        assert!(Cli::try_parse_from(["leonida", "nv-profile", "--remove"]).is_ok());
-        assert!(
-            Cli::try_parse_from(["leonida", "nv-profile", "--mb", "1024", "--exe", "other.exe"])
-                .is_ok()
-        );
-    }
-
     #[test]
     fn config_distinguishes_a_game_file_from_its_directory() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         assert_eq!(describe_game_dir(Some(dir)), dir.display().to_string());
         assert!(describe_game_dir(Some(&dir.join("Cargo.toml"))).contains("expected a directory"));
+    }
+}
+
+/// `leonida nv-profile` (also `nvprofile`) as Mandy had it, and the exit codes the launcher reads.
+#[cfg(all(test, windows))]
+mod nv_profile_tests {
+    use super::{Cli, Command, check_code, nvprofile, with_own_name};
+    use clap::Parser;
+    use clap::error::ErrorKind;
+
+    /// The options `args` (after `leonida`) parse to: `--mb`, `--remove`, `--check`, `--exe`.
+    fn parsed(args: &[&str]) -> Result<(Option<u32>, bool, bool, Vec<String>), ErrorKind> {
+        let cli = Cli::try_parse_from(std::iter::once("leonida").chain(args.iter().copied()))
+            .map_err(|e| e.kind())?;
+        match cli.command {
+            Command::NvProfile {
+                mb,
+                remove,
+                check,
+                exes,
+            } => Ok((mb, remove, check, exes)),
+            _ => panic!("{args:?} is not nv-profile"),
+        }
+    }
+
+    #[test]
+    fn without_an_option_it_shows_what_applies_under_both_names() {
+        for name in ["nv-profile", "nvprofile"] {
+            assert_eq!(parsed(&[name]), Ok((None, false, false, vec![])), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_launchers_command_lines_parse_under_both_names() {
+        // launcher/src-tauri/src/process.rs: `--check` before PLAY, then `--mb` elevated on its answer 1.
+        for name in ["nv-profile", "nvprofile"] {
+            assert_eq!(parsed(&[name, "--check"]), Ok((None, false, true, vec![])));
+            assert_eq!(
+                parsed(&[name, "--mb", "1024"]),
+                Ok((Some(1024), false, false, vec![]))
+            );
+            assert_eq!(
+                parsed(&[name, "--mb", "2048"]),
+                Ok((Some(2048), false, false, vec![]))
+            );
+            assert_eq!(parsed(&[name, "--remove"]), Ok((None, true, false, vec![])));
+        }
+    }
+
+    #[test]
+    fn beta_s_other_callers_parse() {
+        // The menu's `set_heap` (leonida-hle settings/extra.rs), the advisor and the .bat launcher.
+        assert_eq!(
+            parsed(&[
+                "nv-profile",
+                "--mb",
+                "2048",
+                "--exe",
+                "game_scarlett_master.exe"
+            ]),
+            Ok((
+                Some(2048),
+                false,
+                false,
+                vec!["game_scarlett_master.exe".to_owned()]
+            ))
+        );
+        assert_eq!(
+            parsed(&["nv-profile", "--exe", "a.exe", "--exe", "b"]),
+            Ok((None, false, false, vec!["a.exe".to_owned(), "b".to_owned()]))
+        );
+    }
+
+    #[test]
+    fn check_and_writes_do_not_go_together() {
+        for args in [
+            &["nv-profile", "--check", "--mb", "1024"][..],
+            &["nv-profile", "--check", "--remove"],
+            &["nv-profile", "--mb", "1024", "--remove"],
+        ] {
+            assert_eq!(parsed(args), Err(ErrorKind::ArgumentConflict), "{args:?}");
+        }
+    }
+
+    /// `--cache` (the driver's shader disk cache size) is deliberately not ported: with full pipeline
+    /// blobs, our own blobs serve and the driver's disk cache does not matter.
+    #[test]
+    fn there_is_no_cache_option() {
+        assert_eq!(
+            parsed(&["nv-profile", "--cache"]),
+            Err(ErrorKind::UnknownArgument)
+        );
+    }
+
+    #[test]
+    fn check_answers_with_mandys_exit_codes() {
+        assert_eq!(check_code(Ok(true)), 0, "raised");
+        assert_eq!(check_code(Ok(false)), 1, "the driver's 512 MiB");
+        assert_eq!(
+            check_code(Err(anyhow::anyhow!("no nvapi64.dll"))),
+            2,
+            "no answer"
+        );
+    }
+
+    /// A runtime that does not know the command (or an option) ends with clap's usage error, 2: the
+    /// launcher reads it as no answer, never as a heap to raise.
+    #[test]
+    fn a_usage_error_reads_as_no_answer() {
+        let err = Cli::try_parse_from(["leonida", "nv-profile", "--no-such-option"])
+            .err()
+            .unwrap();
+        assert_eq!(err.exit_code(), check_code(Err(anyhow::anyhow!("usage"))));
+    }
+
+    #[test]
+    fn the_exe_names_take_this_exes_own_name() {
+        let names = |own: &str, extra: &[&str]| {
+            let extra = extra.iter().map(|s| (*s).to_owned()).collect();
+            nvprofile::exe_names(&with_own_name(own.to_owned(), extra))
+        };
+        assert_eq!(names("leonida.exe", &[]), ["leonida.exe", "leonida_sm.exe"]);
+        assert_eq!(
+            names("leonida.exe", &["game_scarlett_master.exe"]),
+            ["leonida.exe", "leonida_sm.exe", "game_scarlett_master.exe"]
+        );
+        // A renamed runtime: the start reads the heap by this exe's own name (`query_heap_mb`).
+        assert_eq!(
+            names("leonida-diag.exe", &["other"]),
+            [
+                "leonida.exe",
+                "leonida_sm.exe",
+                "leonida-diag.exe",
+                "other.exe"
+            ]
+        );
     }
 }
 
