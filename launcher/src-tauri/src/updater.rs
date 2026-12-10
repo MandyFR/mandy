@@ -67,7 +67,7 @@ pub struct UpdateInfo {
     pub asset_url: Option<String>,
     pub asset_size: Option<u64>,
     pub checksums_url: Option<String>,
-    /// Which release host this came from ("GitHub" or "git.gtahub.st").
+    /// Which release host this came from ("GitHub" or "Mandy's Forgejo").
     pub source: String,
 }
 
@@ -755,9 +755,10 @@ mod tests {
         ));
         assert!(!allowed_update_url("http://github.com/leonida/mandy"));
         assert!(allowed_update_url(
-            "https://git.gtahub.st/attachments/0b5a598c-ceb8-453a-b96b-795148bcf850"
+            "https://clearfieldswimming.com/attachments/0b5a598c-ceb8-453a-b96b-795148bcf850"
         ));
-        assert!(!allowed_update_url("https://git.gtahub.st.evil.example/x.zip"));
+        assert!(!allowed_update_url("https://clearfieldswimming.com.evil.example/x.zip"));
+        assert!(!allowed_update_url("https://git.gtahub.st/attachments/x"));
         assert!(!allowed_update_url("https://evil.example.com/mandy-win64.zip"));
     }
 
@@ -766,7 +767,7 @@ mod tests {
     #[ignore]
     fn mirror_release_is_usable() {
         let info = check_source(Source::Mirror).expect("mirror answers");
-        assert_eq!(info.source, "git.gtahub.st");
+        assert_eq!(info.source, "Mandy's Forgejo");
         assert!(info.asset_url.as_deref().is_some_and(allowed_update_url));
         assert!(info.checksums_url.as_deref().is_some_and(allowed_update_url));
         println!("mirror latest v{} {:?}", info.latest_version, info.asset_url);

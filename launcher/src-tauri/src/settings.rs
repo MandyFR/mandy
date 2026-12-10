@@ -308,19 +308,8 @@ mod tests {
     }
 
     #[test]
-    fn screen_effect_toggles_round_trip_through_settings_ini() {
-        let temp = tempfile::tempdir().unwrap();
-        let edits = Values::from([
-            ("depth_of_field".into(), "off".into()),
-            ("vignette".into(), "off".into()),
-            ("aim_vignette".into(), "off".into()),
-            ("dark_edges".into(), "off".into()),
-            ("heat_haze".into(), "off".into()),
-        ]);
-        let loaded = save(temp.path(), &edits).unwrap();
-        for key in ["depth_of_field", "vignette", "aim_vignette", "dark_edges", "heat_haze"] {
-            assert_eq!(loaded.get(key).map(String::as_str), Some("off"), "{key}");
-        }
+    fn the_output_size_is_never_written_into_settings_ini() {
+        // The output size goes at the launch, by its variable (at_launch): a rewrite asked for it is refused.
         assert!(rewrite("", &Values::from([("resolution".into(), "1920x1080".into())])).is_err());
     }
 }

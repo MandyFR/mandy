@@ -709,9 +709,11 @@ mod tests {
         let own = mandy.join(TITLE).join("saves").join("old");
         fs::create_dir_all(&own).unwrap();
 
+        // The real %LOCALAPPDATA% may hold other data folders of this PC: only the one given is checked.
         let found = find_saves(&mandy, Some(&leonida));
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].slots, 1);
+        let given: Vec<_> = found.iter().filter(|f| f.data_dir == leonida).collect();
+        assert_eq!(given.len(), 1);
+        assert_eq!(given[0].slots, 1);
 
         let message = import_saves(&leonida, &mandy).unwrap();
         assert!(message.contains("Imported 1"), "{message}");
