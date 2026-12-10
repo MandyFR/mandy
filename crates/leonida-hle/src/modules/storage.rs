@@ -103,8 +103,18 @@ fn disk_free_result(ok: i32, free: u64) -> Option<u64> {
     (ok != 0).then_some(free)
 }
 
-/// What the host disk under `dir` has free, or `None` when it cannot be queried.
+/// What the host disk under `dir` has free, or `None` when it cannot be
+/// queried. `dir` need not exist yet (the title's storage folder on a fresh
+/// install): the nearest folder above it that does answers for its drive,
+/// and only when even the drive's root does not answer is it unknown.
 pub(crate) fn disk_free(dir: &Path) -> Option<u64> {
+    dir.ancestors()
+        .filter(|at| !at.as_os_str().is_empty() && at.is_dir())
+        .find_map(free_of)
+}
+
+/// `GetDiskFreeSpaceExW` on a folder that exists.
+fn free_of(dir: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
     let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
     let mut free = 0;
@@ -159,12 +169,25 @@ extern "system" fn prompt_result(_: This, block: *mut AsyncBlock) -> HRESULT {
 
 #[cfg(test)]
 mod tests {
-    use super::disk_free_result;
+    use super::{disk_free, disk_free_result};
 
     #[test]
     fn failed_disk_space_query_is_not_reported_as_unlimited() {
         assert_eq!(disk_free_result(0, u64::MAX), None);
         assert_eq!(disk_free_result(1, 4096), Some(4096));
+    }
+
+    /// On a fresh install the title's storage folder does not exist yet; its
+    /// drive's free space is still known (asked of the nearest folder that
+    /// exists), so the title does not see a full disk.
+    #[test]
+    fn a_folder_not_made_yet_reports_its_drives_free_space() {
+        let base = std::env::temp_dir();
+        let missing = base.join(format!("leonida-disk-free-{}", std::process::id())).join("not").join("yet");
+        assert!(!missing.exists());
+        assert!(disk_free(&base).is_some(), "the temp folder's drive must answer");
+        assert!(disk_free(&missing).is_some(), "a folder not made yet counted as no free space");
+        assert!(!missing.exists(), "asking must not make the folder");
     }
 }
 
