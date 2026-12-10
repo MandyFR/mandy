@@ -7,6 +7,7 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod game_actions;
 mod header;
 mod heap_events;
 mod hooks;
@@ -17,6 +18,8 @@ mod mips;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
+mod out;
+mod player;
 mod pieces;
 mod run;
 mod shader;

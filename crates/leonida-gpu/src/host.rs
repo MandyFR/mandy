@@ -17290,6 +17290,9 @@ impl Host {
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
+        // The Lua mods are told a frame is presented (one load with
+        // LEONIDA_LUA=0; never waits for them).
+        leonida_lua::tick();
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; leonida's own stays out.
         let streamline = crate::slfg::live();
@@ -17586,6 +17589,8 @@ impl Host {
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
+            // The Lua mods' thread starts with the first presenter (nothing with LEONIDA_LUA=0).
+            leonida_lua::start();
             Ok(Presenter {
                 swap_chain,
                 width,

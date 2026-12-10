@@ -64,6 +64,10 @@ pub fn run(
     drop(prepared);
     leonida_hle::runtime::set_main_image(image.base());
     leonida_hle::runtime::set_image_path(image.base(), exe);
+    // Where the Lua mods' memory scan looks (`LEONIDA_LUA=0`: nothing reads it).
+    leonida_lua::set_image(image.base(), image.info().size_of_image as usize);
+    // `leonida.teleport` and the player's position for the mods (player.rs).
+    crate::player::install(image.base(), image.info().size_of_image as usize);
     leonida_hle::modules::kernel::set_title_args(exe, title_args);
     println!(
         "mapped at      {:#x} (preferred {:#x})",
@@ -243,6 +247,10 @@ pub fn run(
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
+    // The game actions (`LEONIDA_GAME_ACTIONS=1`, game_actions.rs): the title's cheat update, once a
+    // frame, goes through the runtime, which runs there what the Lua mods (and the trainer) ask.
+    // SAFETY: the image stays mapped, and nothing of it has run yet.
+    let _ = unsafe { crate::game_actions::install(image.base(), image.info()) };
     dlss(&hash, &image)?;
     if leonida_hle::modules::d3d12x::virtual_hud()
         && let Some(mode) = leonida_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
