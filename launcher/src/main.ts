@@ -1156,7 +1156,51 @@ function renderQuickGraphicsInner(): string {
         renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate),
       )}
     </div>
-    ${renderMfgBannerOnPlay()}`
+    ${renderMfgBannerOnPlay()}
+    ${renderFgToolsOnPlay()}`
+}
+
+/** `leonida fg-tools --json`: what the game would find for frame generation (an MFG Unlocker or OptiScaler beside
+ * it) and what it would do with them. Null when this leonida.exe cannot say. */
+interface FgTools {
+  card: string
+  mfg_unlocker: { path: string; version: string | null } | null
+  optiscaler: { path: string; version: string | null } | null
+  lines: { level: 'info' | 'warn'; text: string }[]
+  summary: string
+}
+let fgTools: FgTools | null = null
+
+async function refreshFgTools(): Promise<void> {
+  if (!config.paths.leonidaExe) return
+  try {
+    fgTools = await invoke<FgTools | null>('fg_tools', { config })
+  } catch {
+    fgTools = null
+  }
+  if (tab === 'Play') updateQuickGraphics()
+}
+
+/** A line under the frame generation settings when a tool of the player's own (an MFG Unlocker or OptiScaler) sits
+ * beside the game: what was found and what the game will do with it, in the game's words, its warnings first. */
+function renderFgToolsOnPlay(): string {
+  const found = fgTools
+  if (!found || (!found.mfg_unlocker && !found.optiscaler)) return ''
+  const warns = found.lines.filter(line => line.level === 'warn')
+  const names = [
+    found.optiscaler ? `OptiScaler${found.optiscaler.version ? ` ${found.optiscaler.version}` : ''}` : '',
+    found.mfg_unlocker ? `MFG Unlocker${found.mfg_unlocker.version ? ` ${found.mfg_unlocker.version}` : ''}` : '',
+  ].filter(Boolean)
+  return `
+    <div class="mfg-inline-bar${warns.length ? ' is-missing' : ''}">
+      <div class="mfg-inline-info">
+        <span class="dot ${warns.length ? 'warn' : 'ok'}"></span>
+        <span>
+          <strong>${esc(t('Found beside the game'))}: ${esc(names.join(', '))}</strong>
+          <span class="mfg-inline-sub">${esc(warns.length ? warns[0].text : found.summary)}</span>
+        </span>
+      </div>
+    </div>`
 }
 
 function updateQuickGraphics(): void {
@@ -3372,6 +3416,7 @@ function setLanguage(value: string): void {
 
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
   Object.assign(config.launch, { [key]: value })
+  if (key === 'useMfgUnlocker') void refreshFgTools()
   const field = launchFields.find(f => f.key === key)
   const label = key === 'resolution' ? t('Resolution') : field?.label ?? key
   const valStr =
@@ -5020,6 +5065,7 @@ async function main(): Promise<void> {
   }
   if (!setupSeen) selectTab('Setup')
   else void refreshSetup()
+  void refreshFgTools()
 
   void invoke<Hardware>('hardware_info')
     .then(result => {

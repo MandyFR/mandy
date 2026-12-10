@@ -906,5 +906,6 @@
   "{done} / {total} files · {read} of {size} · {file}": "{done} / {total} Dateien · {read} von {size} · {file}",
   "{found} bytes, {expected} expected": "{found} Bytes, {expected} erwartet",
   "{n} of {total} files differ from the package.": "{n} von {total} Dateien weichen vom Originalspiel ab.",
-  "{size} read in {time}": "{size} gelesen in {time}"
+  "{size} read in {time}": "{size} gelesen in {time}",
+  "Found beside the game": "Neben dem Spiel gefunden"
 }
