@@ -1214,6 +1214,8 @@ async function answerRecommend(action: 'apply' | 'decline'): Promise<void> {
     recommendReport = report
     setNotice(action === 'apply' ? t('Recommended settings applied.') : t('Kept your settings.'))
   } catch (error) {
+    // leonida.exe refused the answer (its last stderr line): nothing was written, so the launcher options stay as
+    // they are and the card stays up for another try.
     setNotice(error, true)
   } finally {
     recommendBusy = false

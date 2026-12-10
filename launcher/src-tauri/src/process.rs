@@ -530,26 +530,54 @@ pub fn fg_tools(config: &Config, root: &Path) -> Result<Option<serde_json::Value
 
 /// `leonida.exe recommend <game exe>`: the settings that work best on this PC beside what is set now (JSON), with
 /// PLAY's environment so it reads the same settings file. `action` "apply" writes the proposed lines, "decline"
-/// notes the player's no; anything else only reads. None when this leonida.exe has no such command.
+/// notes the player's no; anything else only reads. None when this leonida.exe has no such command. An answer
+/// (apply or decline) that fails or does not end is an error carrying leonida.exe's last stderr line, so the
+/// launcher does not report a change that was not written.
 pub fn recommend(config: &Config, root: &Path, action: &str) -> Result<Option<serde_json::Value>> {
     let mut child = prepare_env(config, root, Kind::Play)?;
     child.current_dir(root).env("NO_COLOR", "1").arg("recommend").arg(config.paths.game_dir.join(GAME_EXE));
-    match action {
-        "apply" => {
-            child.arg("--apply");
-        }
-        "decline" => {
-            child.arg("--decline");
-        }
-        _ => {}
+    let answer = match action {
+        "apply" => Some("--apply"),
+        "decline" => Some("--decline"),
+        _ => None,
+    };
+    if let Some(flag) = answer {
+        child.arg(flag);
     }
     let Some(out) = output_within(&mut child, ASK_LIMIT).context("Starting leonida.exe recommend")? else {
+        if let Some(flag) = answer {
+            anyhow::bail!("leonida.exe recommend {flag} did not answer within {} s", ASK_LIMIT.as_secs());
+        }
         return Ok(None);
     };
     if !out.status.success() {
+        if let Some(flag) = answer {
+            return Err(answer_failed(flag, out.status.code(), &out.stderr));
+        }
         return Ok(None);
     }
     Ok(parse_report(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// The last non-empty line of a child's stderr.
+fn last_stderr_line(stderr: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
+}
+
+/// The error of a recommend answer that leonida.exe refused: its last stderr line, else its exit code.
+fn answer_failed(flag: &str, code: Option<i32>, stderr: &[u8]) -> anyhow::Error {
+    match last_stderr_line(stderr) {
+        Some(line) => anyhow::anyhow!("leonida.exe recommend {flag} failed: {line}"),
+        None => match code {
+            Some(code) => anyhow::anyhow!("leonida.exe recommend {flag} failed (exit code {code})"),
+            None => anyhow::anyhow!("leonida.exe recommend {flag} failed"),
+        },
+    }
 }
 
 /// A report printed as one JSON object, possibly over several lines and after log lines: from the first line that
@@ -1276,6 +1304,15 @@ mod tests {
 ").is_none());
         assert!(parse_fg_tools("[1,2]
 ").is_none());
+    }
+
+    #[test]
+    fn a_refused_recommend_answer_carries_the_last_stderr_line() {
+        let error = answer_failed("--apply", Some(1), b"INFO reading settings\r\nerror: settings.ini is read-only\r\n\r\n");
+        assert_eq!(error.to_string(), "leonida.exe recommend --apply failed: error: settings.ini is read-only");
+        let error = answer_failed("--decline", Some(2), b"  \n");
+        assert_eq!(error.to_string(), "leonida.exe recommend --decline failed (exit code 2)");
+        assert_eq!(last_stderr_line(b""), None);
     }
 
     #[test]
