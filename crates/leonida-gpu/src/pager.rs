@@ -1197,6 +1197,13 @@ fn starved_line(r: Refused, since: Option<std::time::Duration>, budget: u64) -> 
 /// Whether [`starved_line`] was said.
 static STARVED_SAID: AtomicBool = AtomicBool::new(false);
 
+/// Whether the refusals `r` under a budget from `from` say the WARN line
+/// now: they starve streaming ([`starved_by_asked_budget`]) and `said`
+/// ([`STARVED_SAID`] in a run) was not yet set, which this sets.
+fn starved_say_once(said: &AtomicBool, r: Refused, from: u8) -> bool {
+    starved_by_asked_budget(r, from) && !said.swap(true, Relaxed)
+}
+
 static REFUSALS: Mutex<Refusals> = Mutex::new(Refusals::new());
 /// [`Refusals::held`] as of the last report, so a report with nothing
 /// refused and nothing held skips the lock.
@@ -1242,7 +1249,7 @@ pub(crate) fn line(frames: f64) {
         let (used, budget) = title_use();
         let from = BUDGET_FROM.load(Relaxed);
         tracing::info!("{}", refusals_line(r, since, used, budget, budget_from(from)));
-        if starved_by_asked_budget(r, from) && !STARVED_SAID.swap(true, Relaxed) {
+        if starved_say_once(&STARVED_SAID, r, from) {
             tracing::warn!("{}", starved_line(r, since, budget));
         }
     }
@@ -1460,6 +1467,23 @@ mod tests {
         assert!(line.contains("+0x2279daa"), "{line}");
         let first = starved_line(storm, None, 2600 << 20);
         assert!(first.contains("since the start"), "{first}");
+    }
+
+    #[test]
+    fn the_starved_warning_is_said_once_a_run() {
+        let said = AtomicBool::new(false);
+        let storm = refused(28_034_417, 4_842_576_000_000, 0, 0);
+        let blip = refused(4, 4 << 16, 0, 0);
+        // Neither a blip nor a budget the user did not set uses up the once.
+        assert!(!starved_say_once(&said, blip, BUDGET_ASKED));
+        assert!(!starved_say_once(&said, storm, BUDGET_AUTO));
+        assert!(!said.load(Relaxed));
+        // The first starving period says it, and no later one does.
+        assert!(starved_say_once(&said, storm, BUDGET_ASKED));
+        assert!(said.load(Relaxed));
+        for _ in 0..3 {
+            assert!(!starved_say_once(&said, storm, BUDGET_ASKED));
+        }
     }
 
     #[test]
