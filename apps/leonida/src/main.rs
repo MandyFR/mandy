@@ -159,6 +159,10 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
+        /// A script that ran `leonida first-start` itself just before says so: the first start is not run
+        /// again before the title.
+        #[arg(long)]
+        first_start_tried: bool,
         /// The console model the title sees (device type, memory). Without
         /// it, the one chosen in the settings menu, else Series X.
         #[arg(long, value_enum)]
@@ -325,6 +329,7 @@ fn main() -> Result<()> {
             unimplemented,
             strict,
             execute,
+            first_start_tried,
             console,
             stream_budget,
             card_budget,
@@ -360,8 +365,10 @@ fn main() -> Result<()> {
             // (On this base: only when the title really starts, `--execute`.)
             #[cfg(windows)]
             if execute {
-                first_start::before_title(&exe);
+                first_start::before_title(&exe, first_start_tried);
             }
+            #[cfg(not(windows))]
+            let _ = first_start_tried;
             run::run(
                 &exe,
                 unimplemented,

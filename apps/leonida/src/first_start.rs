@@ -160,6 +160,7 @@ impl Steps for Real {
 
 /// [`ensure`] for the shipped list `list`, its steps done by `steps`.
 fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
+    let began = std::time::Instant::now();
     // Leonida (this base): the game's folder its pipelines folder follows, for this process and its processes, before
     // anything reads it.
     step_env(game);
@@ -192,7 +193,10 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
     };
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     match due_now(&text, &id, || !blobs || steps.kept(&pipelines, &identity)) {
-        Due::Done => return,
+        Due::Done => {
+            say!("{NOTHING_DUE} ({} ms)", began.elapsed().as_millis());
+            return;
+        }
         Due::GaveUp => {
             say!("The pipeline list's precompile failed twice on this PC: the game starts without it (some pipelines are made while playing).");
             return;
@@ -243,6 +247,10 @@ fn due_now(note: &str, id: &str, kept: impl FnOnce() -> bool) -> Due {
         due => due,
     }
 }
+
+/// Leonida (this base): what a start says when nothing is due, with the milliseconds its check took (`pipelines: ... (N
+/// ms)`). It begins with `pipelines:`, the lines of the step beta's launcher is to show as they are under PLAY.
+const NOTHING_DUE: &str = "pipelines: the list was made before, nothing to make";
 
 /// Leonida (this base): what the step says when the list was made here before ([`made_for_another_build`]). It begins
 /// as the first start's lines beta's launcher shows under PLAY (`launcher/src-tauri/src/process.rs`,
@@ -326,14 +334,21 @@ pub(crate) fn run(game: &Path) -> anyhow::Result<()> {
 /// one waits. (On this base the child is started at each start with a shipped list, and finds whether it is due.)
 /// The title's process keeps its address space as the title wants it (the libraries the precompile
 /// loads would otherwise take addresses the title's image wants).
-pub(crate) fn before_title(game: &Path) {
+pub(crate) fn before_title(game: &Path, tried: bool) {
+    before_title_with(game, tried, shipped);
+}
+
+/// [`before_title`] with the shipped list found by `list`.
+fn before_title_with(game: &Path, tried: bool, list: impl FnOnce() -> Option<PathBuf>) {
     // A play script that ran `leonida first-start` just before says so: one attempt a start.
-    if std::env::var_os("LEONIDA_FIRST_START_TRIED").is_some() {
+    // (On this base on `run`'s command line, `--first-start-tried`: Mandy's `LEONIDA_FIRST_START_TRIED` is not read,
+    // as one left in the player's environment, which a `.bat` launcher inherits, skipped the step at every start.)
+    if tried {
         return;
     }
     // (On this base: whether the list is due depends on this build's identity, which needs the device: the step's
     // own process decides, at once when everything is there, `ensure`.)
-    if shipped().is_none() {
+    if list().is_none() {
         return;
     }
     start_and_wait(game);
@@ -472,6 +487,45 @@ mod tests {
         let made = "identity+locked+folder,import+locked,make+locked";
         assert_eq!(steps, format!("{made}|identity+locked+folder,kept|{made}"));
         assert_eq!(note, "started L-B1;done L-B1;started L-B2;done L-B2");
+    }
+
+    /// Leonida (this base): a start that finds nothing due says so in one line, `pipelines: ... (N ms)` (the lines of
+    /// the step beta's launcher is to show as they are under PLAY begin with `pipelines:`): the next start of the same
+    /// build (the second of three) says it, the starts that make the list do not.
+    #[test]
+    fn a_start_with_nothing_to_make_says_so() {
+        let root = sides_root("nothing-due");
+        let text = side_output(&root, "steps", "steps", &[]);
+        let _ = std::fs::remove_dir_all(&root);
+        let said: Vec<&str> = text
+            .lines()
+            .filter(|l| l.starts_with("pipelines: the list was made before, nothing to make ("))
+            .collect();
+        assert_eq!(said.len(), 1, "{text}");
+        let ms = said[0]
+            .strip_prefix("pipelines: the list was made before, nothing to make (")
+            .and_then(|rest| rest.strip_suffix(" ms)"));
+        assert!(
+            ms.is_some_and(|ms| ms.parse::<u64>().is_ok()),
+            "{}",
+            said[0]
+        );
+    }
+
+    /// Leonida (this base): only `run`'s own `--first-start-tried` keeps it from starting the first start before the
+    /// title: a `LEONIDA_FIRST_START_TRIED` left in the environment (a `.bat` launcher inherits the player's) skipped
+    /// it at every start.
+    #[test]
+    fn only_runs_own_flag_skips_the_first_start() {
+        let root = sides_root("tried");
+        let said = side(
+            &root,
+            "before-title",
+            "started",
+            &[("LEONIDA_FIRST_START_TRIED", "1")],
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(said, "1 0", "processes started without, then with the flag");
     }
 
     /// Leonida (this base): a list made for this build counts as kept, though no manifest of it is on disk, when none
@@ -642,6 +696,18 @@ mod tests {
     /// `mode` is `game` or `step`, `what` `env` (the settings the identity takes in, no device) or `identity` (the
     /// manifest's identity each loads, with a device). Its line's value.
     fn side(root: &Path, mode: &str, what: &str, extra: &[(&str, &str)]) -> String {
+        let text = side_output(root, mode, what, extra);
+        let found = text
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{what} ")));
+        found
+            .unwrap_or_else(|| panic!("{mode}: no {what} line in {text}"))
+            .trim()
+            .to_owned()
+    }
+
+    /// What a side ([`side`]) wrote on its standard output, whole.
+    fn side_output(root: &Path, mode: &str, what: &str, extra: &[(&str, &str)]) -> String {
         let (cache, data, game) = (root.join("cache"), root.join("data"), root.join("game d\u{e9}"));
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command
@@ -664,10 +730,9 @@ mod tests {
             command.env(key, value);
         }
         let out = command.output().unwrap();
-        let text = String::from_utf8_lossy(&out.stdout);
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
         assert!(out.status.success(), "{mode}: {text}\n{}", String::from_utf8_lossy(&out.stderr));
-        let found = text.lines().find_map(|l| l.strip_prefix(&format!("{what} ")));
-        found.unwrap_or_else(|| panic!("{mode}: no {what} line in {text}")).trim().to_owned()
+        text
     }
 
     /// A folder for the sides ([`side`]): the cache, the data with a choice of the settings menu (no title manifest:
@@ -704,7 +769,7 @@ mod tests {
     }
 
     /// Leonida (this base): the settings the warm manifest's identity takes in are the same in the game (the menu's
-    /// choices in its environment, the launcher's `LEONIDA_FIRST_START_TRIED`) and in the precompile's store
+    /// choices in its environment, a `LEONIDA_FIRST_START_TRIED` left in it) and in the precompile's store
     /// process (the dispatch's and `ensure`'s settings, the store's own set-up), each set up by the functions the
     /// product runs; another `LEONIDA_` setting on one side splits them. No device: in every test run.
     #[test]
@@ -789,6 +854,18 @@ mod tests {
         leonida_core::logging::init();
         let game_dir = PathBuf::from(std::env::var_os("LEONIDA_GAME_DIR").unwrap());
         let root = game_dir.parent().unwrap().to_path_buf();
+        if mode == "before-title" {
+            // `run`'s call before the title with a shipped list, without and with its `--first-start-tried`: the
+            // processes it started.
+            let (game, list) = (Path::new("no_test_is_named_so"), root.join("list.bin"));
+            let _ = crate::warm::tests::started_in_job();
+            before_title_with(game, false, || Some(list.clone()));
+            let without = crate::warm::tests::started_in_job().len();
+            before_title_with(game, true, || Some(list.clone()));
+            let with = crate::warm::tests::started_in_job().len();
+            println!("{what} {without} {with}");
+            return;
+        }
         if mode == "kept" {
             // Whether this build's made list counts as kept with no manifest to keep, and then whether the first
             // start's own step says so (only then: otherwise it asks the device).
