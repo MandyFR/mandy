@@ -189,7 +189,7 @@
 | Phases A/B dans un run et temps par image | Mesurer deux réglages dans la même partie | `leonida.rs`, `ab.rs` | `LEONIDA_AB`, `LEONIDA_FRAME_TIMES` | base des mesures de findings | `LEONIDA_AB` porté (#3692, builds `diagnostics`, seul `LEONIDA_GUARD_HOT` câblé) ; `LEONIDA_FRAME_TIMES` absent (`CARD_TIMES` déjà là) | **haute** (équipe) |
 | Scripts de porte et de comparaison | Portes de 300 s, ABBA, statistiques des présents | `scripts/game-gate.ps1`, `game-abba.ps1`, `ab_cpu.py`, `bench_compare.py`, `present_windows.py`, `indirect_census.py` | — | — | équivalent partiel : `tools/measure/analyze.py`, `tools/frame-report/` ; `ab_cpu.py` porté en `tools/measure/ab_phases.py` (#3692) | moyenne |
 | Tracy, PIX, Aftermath, DRED, rejeu de listes | — | `leonida-tracy`, `pix.rs`, `replay/` | `LEONIDA_RECORD*` | — | déjà là | basse |
-| Contrôle « aucune donnée du jeu », `switches.md` généré | Règles dures du dépôt | `scripts/check_no_game_data.py`, `tools/d3d12_switches.py`, `tests/test_d3d12_switches.py` | — | CI | absent | moyenne |
+| Contrôle « aucune donnée du jeu », `switches.md` généré | Règles dures du dépôt | `scripts/check_no_game_data.py`, `tools/d3d12_switches.py`, `tests/test_d3d12_switches.py` | — | CI | contrôle porté (`tools/no-game-data/`, workflow `no-game-data.yml`) ; `switches.md` généré absent | moyenne |
 
 ## 8. Scripts, réglages par défaut, notes pour les joueurs
 
