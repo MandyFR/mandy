@@ -328,10 +328,10 @@ fn taken(path: &Path) -> bool {
 const COMMIT_TRIES: u64 = 64;
 
 /// `e` with the step and the path it failed on, of the same kind, so the log
-/// of a failed save says which operation the host refused.
-fn at(step: &str, path: &Path) -> impl FnOnce(std::io::Error) -> std::io::Error {
-    let what = format!("{step} {}", path.display());
-    move |e| std::io::Error::new(e.kind(), format!("{what}: {e}"))
+/// of a failed save says which operation the host refused. The message is
+/// only formatted when there is an error.
+fn at<'a>(step: &'a str, path: &'a Path) -> impl FnOnce(std::io::Error) -> std::io::Error + 'a {
+    move |e| std::io::Error::new(e.kind(), format!("{step} {}: {e}", path.display()))
 }
 
 /// Writes the container's next version in `dir` and commits it, numbered
