@@ -523,6 +523,7 @@ fn first_start_note(text: &str) -> bool {
         "The pipeline list is made",
         "The pipeline list's precompile",
         "Another first start is making",
+        "pipelines: the list was made before",
     ]
     .iter()
     .any(|prefix| text.starts_with(prefix))

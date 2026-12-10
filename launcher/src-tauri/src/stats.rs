@@ -58,6 +58,8 @@ pub enum Event {
     Summary { count: u64, secs: Option<f64> },
     /// The first start with this list: everything is made now.
     FirstStart,
+    /// The start with nothing due: `pipelines: the list was made before, nothing to make (<ms> ms)`.
+    Checked { secs: f64 },
 }
 
 /// One run's state between its lines (a first start's precompile is the full one).
@@ -139,6 +141,10 @@ pub fn parse(text: &str) -> Option<Event> {
     if text.starts_with("First start with this pipeline list") {
         return Some(Event::FirstStart);
     }
+    if let Some(rest) = text.strip_prefix("pipelines: the list was made before, nothing to make (") {
+        let ms = rest.strip_suffix(" ms)").and_then(|v| v.trim().parse::<f64>().ok())?;
+        return Some(Event::Checked { secs: ms / 1000.0 });
+    }
     parse_start(text).or_else(|| parse_kept(text)).or_else(|| parse_made(text)).or_else(|| parse_summary(text))
 }
 
@@ -170,6 +176,9 @@ impl Stats {
             Event::Kept { kept, total, secs } => {
                 self.ready = Some(kept);
                 self.known = Some(total.max(kept));
+                self.last_check_secs = Some(secs);
+            }
+            Event::Checked { secs } => {
                 self.last_check_secs = Some(secs);
             }
             Event::Summary { count, secs } => {
@@ -227,6 +236,10 @@ mod tests {
 
     #[test]
     fn the_short_pipelines_line_is_read_defensively() {
+        assert_eq!(
+            parse("pipelines: the list was made before, nothing to make (2350 ms)"),
+            Some(Event::Checked { secs: 2.35 })
+        );
         assert_eq!(parse("pipelines: 93505 ready in 36 s"), Some(Event::Summary { count: 93505, secs: Some(36.0) }));
         assert_eq!(parse("pipelines: 93505, checked 36s"), Some(Event::Summary { count: 93505, secs: Some(36.0) }));
         assert_eq!(parse("pipelines: 93505 (2.5 s)"), Some(Event::Summary { count: 93505, secs: Some(2.5) }));
