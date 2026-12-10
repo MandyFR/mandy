@@ -254,7 +254,7 @@ const PACKAGES: &[Package] = &[
     Package {
         id: "mfg",
         title: "Universal MFG-Unlocker 1.7.3",
-        detail: "Unlocks native Streamline DLSS Frame Generation (2×–4×) on GeForce RTX 20/30/40 series (dashdogy/MFG-Unlocker).",
+        detail: "Unlocks native Streamline DLSS Frame Generation (2×–4×) on GeForce RTX 20/30 series (dashdogy/MFG-Unlocker).",
         folder: "mfg",
         source: Source::Archive {
             url: "https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.7.3/MFGUnlocker-v1.7.3.zip",

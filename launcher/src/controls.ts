@@ -497,7 +497,7 @@ export const runtimeHighlights: Record<string, string> = {
   'dlss-int8': t('RTX 20/30 INT8 Acceleration'),
   fsr: t('Universal FSR'),
   streamline: t('DLSS Frame Gen + Reflex'),
-  mfg: t('RTX 20/30/40 DLSS FG Unlocker'),
+  mfg: t('RTX 20/30 DLSS FG Unlocker'),
 }
 
 /* Crisp 1.5px stroke monochrome SVG icons (100% inline, CSP 'self' compliant) */

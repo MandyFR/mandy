@@ -1075,8 +1075,8 @@ function renderMfgBannerOnPlay(): string {
             <span class="mfg-inline-sub">${
               enabled
                 ? usingDlssFg
-                  ? esc(t('Active · DLSS Frame Gen unlocked for RTX 20/30/40'))
-                  : esc(t('Ready · unlocks DLSS Frame Gen (2×–4×) on RTX 20/30/40'))
+                  ? esc(t('Active · DLSS Frame Gen unlocked for RTX 20/30'))
+                  : esc(t('Ready · unlocks DLSS Frame Gen (2×–4×) on RTX 20/30'))
                 : esc(t('Installed but turned off'))
             }</span>
           </span>
@@ -1101,7 +1101,7 @@ function renderMfgBannerOnPlay(): string {
         <span class="dot warn"></span>
         <span>
           <strong>${esc(t('Unlock Native DLSS Frame Generation'))}</strong>
-          <span class="mfg-inline-sub">${esc(t('Install Streamline + built-in MFG-Unlocker (RTX 20/30/40) — much cleaner than FSR FG.'))}</span>
+          <span class="mfg-inline-sub">${esc(t('Install Streamline + built-in MFG-Unlocker (RTX 20/30) — much cleaner than FSR FG.'))}</span>
         </span>
       </div>
       <div class="mfg-inline-actions">
@@ -1513,9 +1513,9 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
     const stack = dlssFgStackState()
     if (stack.checked) {
       if (stack.streamlineReady && stack.mfgReady) {
-        desc = t('MFG-Unlocker v1.7.3 verified — unlocks native DLSS Frame Gen (2×–4×) on RTX 20/30/40.')
+        desc = t('MFG-Unlocker v1.7.3 verified — unlocks native DLSS Frame Gen (2×–4×) on RTX 20/30.')
       } else {
-        desc = t('Requires NVIDIA Streamline + MFG-Unlocker runtimes to unlock DLSS Frame Gen on RTX 20/30/40.')
+        desc = t('Requires NVIDIA Streamline + MFG-Unlocker runtimes to unlock DLSS Frame Gen on RTX 20/30.')
         extraAction = `<button type="button" class="btn sm primary" data-action="install-dlss-fg">${icons.download}<span>${esc(t('Install'))}</span></button>`
       }
     }
@@ -1670,7 +1670,7 @@ function renderUpscalingCallout(): string {
       <div class="callout-body">
         <span class="callout-icon">${icons.spark}</span>
         <p class="callout-text">
-          ${t('<strong>Native DLSS Frame Gen (RTX 20/30/40/50):</strong> Built-in <strong>MFG-Unlocker v1.7.3</strong> unlocks NVIDIA Streamline DLSS Frame Generation (2×–4×) + Reflex with far cleaner image quality than FSR Frame Gen.')}
+          ${t('<strong>Native DLSS Frame Gen (RTX 20/30):</strong> Built-in <strong>MFG-Unlocker v1.7.3</strong> unlocks NVIDIA Streamline DLSS Frame Generation (2×–4×) + Reflex with far cleaner image quality than FSR Frame Gen.')}
         </p>
       </div>
       <div class="callout-actions">
