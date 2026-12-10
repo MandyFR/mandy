@@ -1,6 +1,6 @@
 //! Environment-variable feature flags for GPU CPU-overhead optimizations.
-//! Every optimization defaults to ON; set `<FLAG>=0` or `<FLAG>=off` to
-//! disable it for A/B testing without rebuilding.
+//! Every optimization defaults to ON; set `<FLAG>=0`, `off`, `false` or `no`
+//! to disable it for A/B testing without rebuilding.
 
 use std::sync::OnceLock;
 
@@ -13,14 +13,18 @@ pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     })
 }
 
+/// The values that turn a flag off.
+const OFF_WORDS: [&str; 4] = ["0", "off", "false", "no"];
+
 /// Whether a flag's value leaves its optimization on: unset, or anything but
-/// `0` / `off`. The value is trimmed first: `set LEONIDA_OPT_COPY_BATCH=0 ` in a
+/// `0` / `off` / `false` / `no` (any case), the off words of
+/// `leonida_core::switch`. The value is trimmed first: `set LEONIDA_OPT_COPY_BATCH=0 ` in a
 /// `.cmd` keeps the space, and the switch must still turn the path off.
 fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
     value
         .and_then(|v| v.to_str())
         .map(str::trim)
-        .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
+        .is_none_or(|v| !OFF_WORDS.iter().any(|w| v.eq_ignore_ascii_case(w)))
 }
 
 #[inline]
@@ -109,6 +113,9 @@ mod tests {
         assert!(flag_on(Some(OsStr::new("1"))));
         assert!(flag_on(Some(OsStr::new("on"))));
         assert!(flag_on(Some(OsStr::new(""))));
+        assert!(flag_on(Some(OsStr::new("true"))));
+        assert!(flag_on(Some(OsStr::new("yes"))));
+        assert!(flag_on(Some(OsStr::new("nope"))));
     }
 
     #[test]
