@@ -100,6 +100,15 @@ pub(crate) fn opt_heap_claim() -> bool {
     env_bool(&ON, "LEONIDA_OPT_HEAP_CLAIM", "heap buffer pass frame claimed before its lock")
 }
 
+/// Whether a card-copy sweep (`shadow::card_dirty`) trusts the lock-free
+/// dirty and sent hints to skip clean cards, or the whole sweep when none is
+/// set.
+#[inline]
+pub(crate) fn opt_card_dirty_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LEONIDA_OPT_CARD_DIRTY_FAST", "lock-free card_dirty fast path")
+}
+
 #[inline]
 pub(crate) fn opt_skip_untouched_lists() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
