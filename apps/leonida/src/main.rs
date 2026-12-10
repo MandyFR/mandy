@@ -7,6 +7,7 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod fgtools;
 #[cfg(windows)]
 mod first_start;
 mod game_actions;
@@ -259,6 +260,14 @@ enum Command {
     Config,
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
+    /// The frame generation tools a player installed next to this exe (MFG Unlocker, OptiScaler), found by
+    /// their version resource, and what a start with the same environment would do about them
+    /// (docs/frame-generation.md). Reads only.
+    FgTools {
+        /// One line of JSON instead of text (what the launcher reads).
+        #[arg(long)]
+        json: bool,
+    },
     /// NVIDIA's shader heap for the game, through a driver profile of Mandy's own ("Mandy (shader
     /// heap)"): 1 or 2 GiB instead of the driver's 512 MiB, against device losses (0x887A0005) with ray
     /// tracing. Without an option: what applies now (reads only). Writing needs an administrator prompt.
@@ -431,6 +440,7 @@ fn main() -> Result<()> {
         Command::FirstStart { game } => first_start::run(&game),
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
+        Command::FgTools { json } => mods::fg_tools_report(json),
         #[cfg(windows)]
         Command::NvProfile {
             mb,

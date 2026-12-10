@@ -78,6 +78,58 @@ pub fn enabled() -> bool {
     parse_enabled(std::env::var("LEONIDA_MFG_UNLOCKER").ok().as_deref())
 }
 
+pub(crate) fn parse_off(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+}
+
+/// Whether `LEONIDA_MFG_UNLOCKER` says off in words (`0`, `false`, `off`, `no`; the settings menu's Off
+/// sets `0`). Unset is not off: an MFG Unlocker found in leonida's own folders is then used on RTX 20/30
+/// without being asked for (`leonida run`, `fgtools`); this keeps it out.
+pub fn explicitly_off() -> bool {
+    parse_off(std::env::var("LEONIDA_MFG_UNLOCKER").ok().as_deref())
+}
+
+/// A DLL path given as the value of `LEONIDA_MFG_UNLOCKER` (the launcher passes the unlocker's file there):
+/// any value that is not an on/off word and ends in `.dll`.
+pub(crate) fn parse_dll_value(value: Option<&str>) -> Option<std::path::PathBuf> {
+    let value = value?.trim().trim_matches('"');
+    let is_dll = value.len() > 4 && value.get(value.len() - 4..).is_some_and(|ext| ext.eq_ignore_ascii_case(".dll"));
+    (is_dll && !parse_enabled(Some(value)) && !parse_off(Some(value))).then(|| std::path::PathBuf::from(value))
+}
+
+/// The external unlocker DLL the player named: `LEONIDA_MFG_UNLOCKER_DLL`, else a `.dll` path given as
+/// `LEONIDA_MFG_UNLOCKER`'s value.
+pub fn named_dll() -> Option<std::path::PathBuf> {
+    std::env::var_os("LEONIDA_MFG_UNLOCKER_DLL")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| parse_dll_value(std::env::var("LEONIDA_MFG_UNLOCKER").ok().as_deref()))
+}
+
+/// What `leonida run` found of OptiScaler next to `leonida.exe`, as a sentence for the menu's status.
+static OPTISCALER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Records that OptiScaler is next to `leonida.exe`, with a sentence on what it does with frame
+/// generation (the first call stands). With it, DLSS-G's count of generated frames is not OptiScaler's,
+/// so `crate::slfg` does not read "no generated frame shown" as a failed start.
+pub fn set_optiscaler(note: String) {
+    let _ = OPTISCALER.set(note);
+}
+
+/// The sentence given to [`set_optiscaler`], if OptiScaler was found.
+pub fn optiscaler() -> Option<&'static str> {
+    OPTISCALER.get().map(String::as_str)
+}
+
+/// The unlocker's note and OptiScaler's, as one sentence.
+pub(crate) fn join_notes(unlocker: Option<String>, optiscaler: Option<&str>) -> Option<String> {
+    match (unlocker, optiscaler) {
+        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+        (Some(a), None) => Some(a),
+        (None, b) => b.map(str::to_owned),
+    }
+}
+
 /// Records whether an external `mfg\winmm.dll` / `MFGUnlocker.dll` was loaded.
 pub fn set_external_loaded(loaded: bool) {
     EXTERNAL_LOADED.store(loaded, Ordering::Release);
@@ -843,6 +895,10 @@ pub(crate) fn status_note_with(
 
 /// Optional status note for the overlay menu explaining Ada hold, rejection, or active unlocker state.
 pub fn status_note() -> Option<String> {
+    join_notes(unlocker_note(), optiscaler())
+}
+
+fn unlocker_note() -> Option<String> {
     status_note_with(
         arch(),
         enabled(),
@@ -1124,6 +1180,38 @@ mod tests {
         assert_eq!(effective_max_generated_with(1, Arch::Ada, true, true, false, false, true, 5), 5);
         assert_eq!(effective_max_generated_with(1, Arch::AmpereTuring, true, false, false, false, false, 5), 1);
         assert_eq!(effective_max_generated_with(5, Arch::AmpereTuring, true, false, false, false, false, 5), 5);
+    }
+
+    #[test]
+    fn off_in_words_is_not_unset() {
+        for v in ["0", "false", "OFF", " no\r"] {
+            assert!(parse_off(Some(v)), "{v:?}");
+            assert!(!parse_enabled(Some(v)), "{v:?}");
+        }
+        for v in ["", "1", "on", "auto", r"C:\Leonida\mfg\MFGUnlocker.dll"] {
+            assert!(!parse_off(Some(v)), "{v:?}");
+        }
+        assert!(!parse_off(None));
+    }
+
+    /// The launcher passes the unlocker's file as `LEONIDA_MFG_UNLOCKER`'s value.
+    #[test]
+    fn a_dll_path_as_the_value_names_the_unlocker() {
+        let path = r"C:\Leonida\mfg\MFGUnlocker.dll";
+        assert_eq!(parse_dll_value(Some(path)), Some(std::path::PathBuf::from(path)));
+        assert_eq!(parse_dll_value(Some(" \"D:\\x\\WINMM.DLL\" ")), Some(std::path::PathBuf::from(r"D:\x\WINMM.DLL")));
+        for v in ["1", "0", "on", "off", "", ".dll", r"C:\Leonida\mfg"] {
+            assert_eq!(parse_dll_value(Some(v)), None, "{v:?}");
+        }
+        assert_eq!(parse_dll_value(None), None);
+    }
+
+    #[test]
+    fn the_optiscaler_note_follows_the_unlocker_note() {
+        assert_eq!(join_notes(None, None), None);
+        assert_eq!(join_notes(Some("A.".into()), None).as_deref(), Some("A."));
+        assert_eq!(join_notes(None, Some("B.")).as_deref(), Some("B."));
+        assert_eq!(join_notes(Some("A.".into()), Some("B.")).as_deref(), Some("A. B."));
     }
 
     #[test]
