@@ -35,4 +35,6 @@ jobs:
       - name: No game data under another name
         run: python3 -I tools/no-game-data/check_no_game_data.py
       - name: The check's own tests
-        run: python3 -I tools/no-game-data/test_check_no_game_data.py
+        run: |
+          python3 -I tools/no-game-data/test_check_no_game_data.py
+          python3 -I tools/no-game-data/test_no_game_data_workflow.py
