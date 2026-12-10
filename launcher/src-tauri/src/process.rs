@@ -1033,7 +1033,7 @@ fn diagnose_panic(kind: Kind, code: Option<i32>, panic: &str) -> String {
         at.push('…');
     }
     format!(
-        "{} stopped on an internal Mandy error{code}: {at}. Update Mandy to the latest version; if it still happens, report it on GitHub with your logs (Console → Open Logs Folder).",
+        "{} stopped on an internal Mandy error{code}: {at}. Update Mandy to the latest version; if it still happens, report it on Mandy's Forgejo with your logs (Console → Open Logs Folder).",
         kind.label()
     )
 }
@@ -1121,7 +1121,7 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
     } else if lower.contains("sl.") || lower.contains("mfgunlocker") || lower.contains("nvngx") {
         "It came from DLSS / Frame Generation: turn off Built-in MFG-Unlocker or Frame Generation and update your NVIDIA driver."
     } else {
-        "Update your GPU driver, try with Frame Generation and Built-in MFG-Unlocker off, and click Play again. If it keeps happening, report it on GitHub with your logs (Console -> Open Logs Folder)."
+        "Update your GPU driver, try with Frame Generation and Built-in MFG-Unlocker off, and click Play again. If it keeps happening, report it on Mandy's Forgejo with your logs (Console -> Open Logs Folder)."
     };
     message.push_str(hint);
     message

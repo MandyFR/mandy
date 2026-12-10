@@ -8,10 +8,10 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 
 | Exit Code (Decimal) | Hex Code | Meaning | Primary Fix |
 |---|---|---|---|
-| **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA:** Run `leonida.exe nv-profile --mb 2048` (or `1024`) as Admin.<br>**AMD / Low VRAM:** Use `series-s.cmd`, lower `stream_budget`, delete `Leonida\cache`. |
+| **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA:** Run `leonida.exe nv-profile --mb 2048` (or `1024`) as Admin.<br>**AMD / Low VRAM:** Use `series-s.cmd`, leave `stream_budget = default` (automatic; a budget far below it can trigger the `+0x2279daa` crash, section 3), lower **Texture Detail**, delete `Leonida\cache`. |
 | **`-2005270522`** | `0x887A0006` | `DXGI_ERROR_DEVICE_HUNG` | See section 2A. Include the removal reason and DRED output from `play.log` when reporting the hang. |
 | **`-1073741819`** | `0xC0000005` | Access violation | If `crashes.log` names `amdxc64.dll` during shader compilation on Windows Radeon, see section 2B for the AMD build. |
-| **`-1073740791`** | `0xC0000409` | Intentional abort (`WaterTarget: no host copy of the texture; stopping`) | **Laptops/Dual-GPU:** Force `Leonida\bin\leonida.exe` to **High Performance GPU** in Windows Graphics Settings.<br>**8 GB GPUs:** Use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
+| **`-1073740791`** | `0xC0000409` | Intentional abort (`WaterTarget: no host copy of the texture; stopping`) | **Laptops/Dual-GPU:** Force `Leonida\bin\leonida.exe` to **High Performance GPU** in Windows Graphics Settings.<br>**8 GB GPUs:** Use `series-s.cmd` and leave the streaming budget in the launcher (or `stream_budget` in the `F1` menu) at default (automatic; a budget far below it can trigger the `+0x2279daa` crash). |
 | **`78`** | `0x4E` | leonida's own stop: the GPU has no DirectX ray tracing (`host device: unsupported GPU` in `play.log`) | Not supported (see the GTX 10-Series entry in section 4). `LEONIDA_ALLOW_NO_RT=1` runs anyway, expect a crash in 3D scenes. Under Wine/Proton, check `VKD3D_CONFIG` for `nodxr`. |
 | **`-2147483645`** | `0x80000003` | Engine breakpoint / assertion (`int3`) | Check the `+0x...` offset in `Leonida\data\7952987A\crashes.log` against **Section 3** below! (Usually missing `ttdb_graphics.ttpf` or custom `resolution` in `settings.ini`). |
 
@@ -35,7 +35,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 - **On AMD GPUs (e.g., RX 6700 XT / 6900 XT / 7000 / 9000):**
   - Launch with **`series-s.cmd`** first (Series X mode allocates significantly larger heaps and ray-tracing pools).
   - Delete `Leonida\cache` after updating drivers or `leonida.exe`.
-  - In `options.ini`, set `stream_budget = 2500` (for 8–12 GB cards) to prevent VRAM eviction hangs during world entry.
+  - Leave the streaming budget in the launcher (or `stream_budget` in the `F1` menu) at default: on cards under 10 GiB the budget is already lowered automatically, and a budget far below it can trigger the `+0x2279daa` crash (section 3).
 - **Which D3D12 runtime runs:** leonida.exe asks Windows for the Agility SDK runtime in `bin\D3D12\` (1.620). If that `D3D12Core.dll` is missing, or is another version, leonida uses Windows' own runtime or the file's version, and says so in the log (`D3D12 runtime: asking Windows for SDK version ...`). To bisect a device removal, `set LEONIDA_AGILITY=0` runs on Windows' own D3D12 runtime instead (it also turns byte-offset buffer views off).
 
 ### B. `exit -1073741819` (`0xC0000005`) on AMD RX 9060 XT / RX 9070 / RX 9070 XT
@@ -56,7 +56,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   - Go to **Windows Settings > System > Display > Graphics**, click **Add desktop app**, browse to `Leonida\bin\leonida.exe`, and set it to **High Performance**.
 - **Fix 2 (Tight VRAM on 6–8 GB GPUs):**
   - Use **`series-s.cmd`** (not `series-x.cmd`).
-  - Edit `Leonida\options.ini` and set `stream_budget = 2000` (or `2500`).
+  - Leave the streaming budget in the launcher (or `stream_budget` in the `F1` menu) at default: on cards under 10 GiB the streaming budget is already lowered to a third of the card's memory (`play.log`: `the title's pool budget lowered from ...`). Do not set it below that value: a starved budget can crash at `+0x2279daa` (section 3). Lower **Texture Detail** in `F10` instead.
   - Close VRAM-heavy background apps (web browsers, Wallpaper Engine, hardware-accelerated overlays).
 
 ### D. `Error: no replacement shaders: none of these folders exists`
@@ -90,6 +90,11 @@ Match the **`+0x...`** offset after `dll` to the table below:
   2. You can also keep output resolution higher and lower **`Upscaler Scale`** in the `F1` menu (`Quality` / `Balanced` / `Performance`) to reduce internal rendering load.
   3. For **21:9 / 32:9 Ultrawide**, use `resolution = 3440x1440` or `5120x1440` (or [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide)).
 
+### `+0x2473e88` — Crashes Seconds After the First Frame, at a High Render Size
+- **Registers:** `rcx = 0x80000000`, `rax` above it (for example `0x975d0000`)
+- **Exact Cause:** The title's render-target alias pool is full: the render targets alive at one render step (`rax` bytes) are more than the pool (`rcx`, 2 GiB in older builds). Seen at startup on 16+ GB cards with `series-x.cmd`, `resolution = 3840x2160`, `upscaler_mode = native` and every quality option at `ultra`.
+- **Fix:** Fixed in Leonida beta: the pool is now the largest the title can count (0xFFFF pages of 64 KiB, 4 GiB less 64 KiB). Its pages are reserved, never committed, so this costs address space and no memory. `play.log` says `hook: alias pool of 0xffff pages (4095 MiB)` at startup (older builds: `0x8000 pages (2048 MiB)`, at debug level only). On an older build, lower the render size (`upscaler_mode = quality` or `balanced`) or set the quality options back to `default`.
+
 ### `+0x2219650` — Crashes During Boot Screens on Series S
 - **Registers:** `rdx = rdi = 0x882000`, `r8 = rsi = 0x10000`
 - **Exact Cause:** Series S mode does not support native `1920x1080` DLAA (`upscaler_mode = native`).
@@ -107,6 +112,15 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Registers:** `rax = 0x17fb0`, `rbx = 0x50`, `rsi = r8 = 0x6c0`
 - **Exact Cause:** The game could not set up your default playback device (it uses Windows spatial audio, `ISpatialAudioClient`, on it) and went on without an audio output. In that mode its audio mix takes the audio stream lock and returns without giving it back (a bug in the game that a console never reaches). The audio thread then waits on that lock forever, nothing empties the effect command buffers the game fills every tick, and the game breaks when one is full.
 - **Fix:** Fixed in leonida: the game's early return now goes through its own unlocking exit, so the game keeps running. It has no sound while it has no output, and the log says so (`audio: the title found no audio output it could use`); it may stay silent until the playback device changes or you restart the game. What may help: on the one PC where this was seen, the default playback device had never had its spatial sound set, and setting it once (**Settings → System → Sound → your device → Spatial sound → Windows Sonic for Headphones**, then back to **Off** if you like) made the game's setup succeed from then on. Which step of the setup failed there is not known.
+
+### `+0x2279daa` — Crashes Minutes Into Play at a Scripted Streaming Wait
+- **Seen on:** 6 GB and 8 GB cards with the streaming budget set well below the title's own.
+- **Exact Cause:** The title's own streaming deadlock check. During a scripted prestream (prologue, story transitions, heists) the game waits on its stream pool; when the pool is held full by a budget far below what the title is sized for (just under 4000 MB with `series-s.cmd`, just under 6000 MB with `series-x.cmd`), the queued loads stop moving and the title breaks. On cards under 10 GiB the budget is already lowered automatically to a third of the card's memory; a manual `stream_budget` can push it lower still. When a budget asked for at launch is refusing thousands of loads a minute, `play.log` says so once at WARN: `streamed memory: the title's budget of N MB was asked for at launch, and ... streamed loads were refused`.
+- **What helps (likely, not certain):**
+  1. Set the streaming budget in the launcher (or `stream_budget` in the `F1` menu) to default; never below the automatic value.
+  2. On 6–8 GB cards use `series-s.cmd` and lower **Texture Detail** in `F10` rather than `stream_budget`.
+  3. If the card has room (the `card memory` line of `play.log` below its budget), raise `stream_budget` a few hundred MB above the automatic value.
+  4. On 16 GB RAM PCs, keep a page file of 16 GB or more on an SSD.
 
 ### `+0x2215c35` or `+0x23cf683` — Freeze for 30 Seconds Followed by Crash
 - **Exact Cause:** The title's 30-second hang watchdog fired because the main loop stalled (usually heavy first-time shader compilation or disk I/O stall).

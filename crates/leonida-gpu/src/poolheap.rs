@@ -132,7 +132,11 @@ const UNLIKE: usize = 4;
 const BUSY: usize = 5;
 const NO_HEAP: usize = 6;
 const REFUSED: usize = 7;
-const COUNTS: usize = 8;
+/// Heaps made whose residency priority was asked for
+/// ([`pool_heap_priority`]), and of them those the device took.
+const PRIORITY_ASKED: usize = 8;
+const PRIORITY_SET: usize = 9;
+const COUNTS: usize = 10;
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// Of the layout made last: members, the bytes of a host copy each, the
 /// heaps' bytes.
@@ -405,6 +409,20 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             return Err(Why::NoHeap);
         };
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
+        // The pool's members are the title's render targets and depth
+        // buffers, the other textures its passes write and its pass-lived
+        // buffers. With a host copy each, the committed ones are tagged by
+        // `crate::resource` (`residency::for_texture_flags`: targets and
+        // depth high, written textures elevated). Placed here they all take
+        // their heap's priority, the targets' (high), unless turned off
+        // (`residency::alias_pool`, LEONIDA_RESIDENCY_ALIAS_POOL=0): the heap
+        // is the hot memory of every pass, whatever it holds.
+        if let Some(priority) = pool_heap_priority(crate::residency::alias_pool()) {
+            COUNT[PRIORITY_ASKED].fetch_add(1, Relaxed);
+            if crate::residency::set_heap(&host.device, &heap, priority) {
+                COUNT[PRIORITY_SET].fetch_add(1, Relaxed);
+            }
+        }
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         held += desc.SizeInBytes;
         heaps.push(heap);
@@ -431,6 +449,28 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         .map(|(i, o)| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc }))
         .collect();
     Ok(Layout { range, placement, heaps, places })
+}
+
+/// The residency priority of the pool's heaps, with the switch
+/// (`crate::residency::alias_pool`) `on`: the render targets' own
+/// ([`Priority::Critical`](crate::residency::Priority::Critical)), not the
+/// elevated tier under it, which still ranks below the card buffer heaps a
+/// new heap takes room from; with it off, the heaps keep the default.
+fn pool_heap_priority(on: bool) -> Option<crate::residency::Priority> {
+    on.then_some(crate::residency::Priority::Critical)
+}
+
+/// Whether the pool's heaps got their residency priority, for the report:
+/// `off` when none was asked for (the switch off, or no heap made yet),
+/// `yes` when every heap asked for took it, `no` when any did not
+/// (`SetResidencyPriority` unsupported or failed).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+fn priority_applied(asked: u64, set: u64) -> &'static str {
+    match (asked, set) {
+        (0, _) => "off",
+        (asked, set) if set >= asked => "yes",
+        _ => "no",
+    }
 }
 
 /// The size and alignment of a texture of `desc` made castable to `casts`,
@@ -473,7 +513,8 @@ pub(crate) fn report() {
          of {} members, {} MB with memory of its own each, {} MB in its heaps; host copies placed in a heap since the start: \
          {} textures, {} buffers; made with memory of their own: {} not in the layout (made after it), {} of another \
          description than laid out, {} whose placement the host refused (each expected 0); layouts put off because the \
-         pages' table was busy {}, heaps refused {}",
+         pages' table was busy {}, heaps refused {}; heaps at the render targets' residency priority: applied {} ({} of \
+         {} asked)",
         u8::from(crate::cardmem::share_pool()),
         c[LAID_OUT],
         LAST[0].load(Relaxed),
@@ -486,5 +527,31 @@ pub(crate) fn report() {
         c[REFUSED],
         c[BUSY],
         c[NO_HEAP],
+        priority_applied(c[PRIORITY_ASKED], c[PRIORITY_SET]),
+        c[PRIORITY_SET],
+        c[PRIORITY_ASKED],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{pool_heap_priority, priority_applied};
+    use crate::residency::Priority;
+
+    #[test]
+    fn the_report_says_whether_the_pools_heaps_got_their_priority() {
+        assert_eq!(priority_applied(0, 0), "off");
+        assert_eq!(priority_applied(3, 3), "yes");
+        assert_eq!(priority_applied(3, 2), "no");
+        assert_eq!(priority_applied(1, 0), "no");
+    }
+
+    #[test]
+    fn the_pools_heaps_take_the_render_targets_priority_when_on() {
+        // The render targets' tier, not the elevated one under it, and the
+        // default priority (no call) with the switch off.
+        assert_eq!(pool_heap_priority(true), Some(Priority::Critical));
+        assert_ne!(pool_heap_priority(true), Some(Priority::Elevated));
+        assert_eq!(pool_heap_priority(false), None);
+    }
 }

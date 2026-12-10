@@ -16,34 +16,29 @@ use zip::ZipArchive;
 
 use crate::{config::Config, process};
 
-pub const REPO: &str = "leonida/mandy";
-
-/// Where releases are published: Mandy's Forgejo first (its release JSON has GitHub's shape); GitHub only when
-/// the Forgejo cannot be reached.
+/// Where releases are published: Mandy's Forgejo, and nowhere else. There is no second host to fall back on: a
+/// repository of the same name on another forge is not ours, and the launcher would install what it serves.
+/// When the Forgejo cannot be reached, the check fails and nothing is installed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
-    GitHub,
     Mirror,
 }
 
 impl Source {
     fn name(self) -> &'static str {
         match self {
-            Source::GitHub => "GitHub",
             Source::Mirror => "Mandy's Forgejo",
         }
     }
 
     fn latest_api(self) -> String {
         match self {
-            Source::GitHub => format!("https://api.github.com/repos/{REPO}/releases/latest"),
             Source::Mirror => "https://clearfieldswimming.com/api/v1/repos/leonida/mandy/releases/latest".to_owned(),
         }
     }
 
     fn latest_page(self) -> String {
         match self {
-            Source::GitHub => format!("https://github.com/{REPO}/releases/latest"),
             Source::Mirror => "https://clearfieldswimming.com/leonida/mandy/releases/latest".to_owned(),
         }
     }
@@ -67,7 +62,7 @@ pub struct UpdateInfo {
     pub asset_url: Option<String>,
     pub asset_size: Option<u64>,
     pub checksums_url: Option<String>,
-    /// Which release host this came from ("GitHub" or "Mandy's Forgejo").
+    /// Which release host this came from (always "Mandy's Forgejo").
     pub source: String,
 }
 
@@ -190,13 +185,8 @@ fn allowed_update_url(url: &str) -> bool {
     let host = rest.split('/').next().unwrap_or("");
     matches!(
         host,
-        "api.github.com"
-            | "github.com"
-            | "objects.githubusercontent.com"
-            | "release-assets.githubusercontent.com"
-            | "uploads.github.com"
-            | "clearfieldswimming.com"
-            | "git.leonida.now"
+        // Mandy's Forgejo and its old name only: no other forge serves Mandy's releases.
+        "clearfieldswimming.com" | "git.leonida.now"
     )
 }
 
@@ -230,25 +220,16 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// The latest release, from GitHub or, when GitHub fails, from the mirror.
+/// The latest release, from Mandy's Forgejo only (see [`Source`]).
 pub fn check() -> Result<UpdateInfo> {
-    match check_source(Source::Mirror) {
-        Ok(info) => Ok(info),
-        Err(mirror) => check_source(Source::GitHub).map_err(|github| {
-            anyhow!("Could not check for updates. Mandy's Forgejo: {mirror:#}. GitHub: {github:#}")
-        }),
-    }
+    check_source(Source::Mirror)
+        .map_err(|mirror| anyhow!("Could not check for updates: Mandy's Forgejo cannot be reached ({mirror:#}). Try again later."))
 }
 
 fn check_source(source: Source) -> Result<UpdateInfo> {
     let url = source.latest_api();
     let client = http_client(Duration::from_secs(20))?;
-    let mut request = client.get(&url).header("Accept", "application/json");
-    if source == Source::GitHub {
-        request = request
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28");
-    }
+    let request = client.get(&url).header("Accept", "application/json");
     let name = source.name();
     let response = request
         .send()
@@ -590,7 +571,7 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
     Ok((launcher_bytes, installed_mandy_exe))
 }
 
-/// Download, SHA-256 verify, extract, self-replace, and relaunch Mandy from the latest GitHub Release.
+/// Download, SHA-256 verify, extract, self-replace, and relaunch Mandy from the latest release on Mandy's Forgejo.
 pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Result<UpdateInfo> {
     let info = check()?;
     if !info.update_available {
@@ -612,23 +593,7 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Res
     };
 
     let client = http_client(Duration::from_secs(300))?;
-    let temp = match download_verified_zip(app, &client, &info, &install_dir) {
-        Ok(temp) => temp,
-        // GitHub answered the check but the download failed: take the same
-        // version from the mirror, verified against the mirror's checksums.
-        Err(github) if info.source == Source::GitHub.name() => {
-            let mirror = check_source(Source::Mirror).map_err(|e| {
-                anyhow!("Download from GitHub failed ({github:#}); the mirror could not be reached either ({e:#})")
-            })?;
-            ensure!(
-                mirror.latest_version == info.latest_version,
-                "Download from GitHub failed ({github:#}); the mirror does not have v{} yet",
-                info.latest_version
-            );
-            download_verified_zip(app, &client, &mirror, &install_dir)?
-        }
-        Err(error) => return Err(error),
-    };
+    let temp = download_verified_zip(app, &client, &info, &install_dir)?;
 
     emit_progress(
         app,
@@ -718,6 +683,17 @@ mod tests {
     }
 
     #[test]
+    fn releases_come_from_mandys_forgejo_only() {
+        // One host: a repository of the same name elsewhere is not ours, and the launcher would install it.
+        for url in [Source::Mirror.latest_api(), Source::Mirror.latest_page()] {
+            assert!(url.starts_with("https://clearfieldswimming.com/"), "{url}");
+        }
+        let source = include_str!("updater.rs");
+        assert!(!source.contains(concat!("api.git", "hub.com")), "a second release host came back");
+        assert!(!source.contains(concat!("https://git", "hub.com/")), "a second release host came back");
+    }
+
+    #[test]
         fn archive_extraction_updates_release_files_and_preserves_user_data() {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().join("data");
@@ -760,14 +736,14 @@ mod tests {
     }
 
     #[test]
-    fn allowed_github_hosts_rejects_untrusted_urls() {
+    fn allowed_hosts_are_mandys_forgejo_only() {
         assert!(allowed_update_url(
             "https://git.leonida.now/leonida/mandy/releases/download/v0.2.0/mandy-win64.zip"
         ));
-        assert!(allowed_update_url(
-            "https://objects.githubusercontent.com/abc/mandy-win64.zip"
-        ));
-        assert!(!allowed_update_url("http://github.com/leonida/mandy"));
+        // Another forge's download hosts are refused, even over https.
+        assert!(!allowed_update_url(concat!("https://objects.git", "hubusercontent.com/abc/mandy-win64.zip")));
+        assert!(!allowed_update_url(concat!("https://git", "hub.com/leonida/mandy/releases/download/v1/mandy-win64.zip")));
+        assert!(!allowed_update_url(concat!("http://git", "hub.com/leonida/mandy")));
         assert!(allowed_update_url(
             "https://clearfieldswimming.com/attachments/0b5a598c-ceb8-453a-b96b-795148bcf850"
         ));
