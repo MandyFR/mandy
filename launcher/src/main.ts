@@ -1673,7 +1673,7 @@ function renderAppearanceSection(): string {
             <div class="setting-label-row">
               <span class="setting-label">${esc(t('Color Theme'))}</span>
             </div>
-            <p class="setting-desc">${esc(t('Applies to the Mandy launcher and all in-game overlays (F9 performance HUD, F10 menu, pipeline progress). Default: Ember.'))}</p>
+            <p class="setting-desc">${esc(t('Applies to the Mandy launcher and all in-game overlays (F3 performance panel, F1 menu, pipeline progress). Default: Mandy.'))}</p>
           </div>
           <div class="setting-control-cell">
             <div class="theme-presets-inline">${chips}</div>

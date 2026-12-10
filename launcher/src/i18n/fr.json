@@ -27,7 +27,6 @@
   "Built-in MFG-Unlocker": "MFG-Unlocker intégré",
   "Automatically unlocks native Streamline DLSS Frame Generation (2×–4×) on GeForce RTX 20/30/40 GPUs.": "Débloque automatiquement la génération d’images DLSS native de Streamline (2× à 4×) sur les GeForce RTX 20/30/40.",
   "Performance Overlay": "Affichage des performances",
-  "Shows frame time, FPS, and VRAM usage on screen (toggle anytime with F9).": "Affiche à l’écran le temps par image, les FPS et la VRAM utilisée (F9 pour l’activer ou le masquer à tout moment).",
   "Ultrawide": "Ultra-large",
   "Loads the bundled VI-Ultrawide mod by outcome: renders at your monitor's own resolution (21:9, 32:9) with the HUD and menus fitted to it. Options in ultrawide\\uw-options.ini.": "Charge le mod VI-Ultrawide fourni (par outcome) : le jeu s’affiche à la résolution de votre écran (21:9, 32:9), avec l’interface et les menus adaptés. Options dans ultrawide\\uw-options.ini.",
   "Skip Intro Movies": "Passer les vidéos d’intro",
@@ -332,7 +331,6 @@
   "Interface size": "Taille de l’interface",
   "Auto grows the launcher with its window, so a maximized window on a big screen gets bigger text and controls.": "Auto agrandit le lanceur avec sa fenêtre : une fenêtre agrandie sur un grand écran a du texte et des boutons plus gros.",
   "Color Theme": "Thème de couleurs",
-  "Applies to the Mandy launcher and all in-game overlays (F9 performance HUD, F10 menu, pipeline progress). Default: Ember.": "S’applique au lanceur Mandy et à tous les affichages en jeu (performances F9, menu F10, progression des pipelines). Par défaut : Ember.",
   "Palette Studio": "Atelier des couleurs",
   "Fine-tune individual background, surface, text, and accent colors for both launcher and overlays.": "Ajustez une à une les couleurs du fond, des surfaces, du texte et d’accent, pour le lanceur et les affichages en jeu.",
   "Loading bindings.ini…": "Chargement de bindings.ini…",
@@ -585,7 +583,6 @@
   "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one). Needs DLSS, FSR or DittoSR upscaling.": "Images générées entre les images du jeu : une à cinq pour chacune (2x à 6x ; FSR et DittoSR en font une). Demande l’upscaling DLSS, FSR ou DittoSR.",
   "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), or DittoSR's (its ini's frame_gen=1). Each works with each upscaler.": "Ce qui génère les images entre celles du jeu : la génération d’images DLSS de NVIDIA, celle d’AMD FSR, MVFG, celle de la couche (toutes les cartes, jusqu’à 6x) ou celle de DittoSR (frame_gen=1 dans son ini). Chacune marche avec chaque upscaler.",
   "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. Boost also holds the card at its highest clock. NVIDIA cards.": "Le pilote lance le calcul de chaque image le plus tard possible pour la carte, pour que les actions à la manette s’affichent plus tôt. Boost garde aussi la carte à sa fréquence maximale. Cartes NVIDIA.",
-  "Streamed textures one or two levels coarser than the title asks for, at every distance: each level down takes about three quarters off the nearest textures' memory on the card. For a card whose memory fills (the VRAM row of the panel, F9).": "Textures streamées un ou deux niveaux plus grossières que ce que demande le jeu, à toutes les distances : chaque niveau en moins retire environ les trois quarts de la mémoire des textures les plus proches sur la carte. Pour une carte dont la mémoire se remplit (ligne VRAM du panneau, F9).",
   "Opt-in NVIDIA NVAPI CPU-visible VRAM for NVIDIA GPUs with Resizable BAR / expanded BAR1 (> 256 MiB) when D3D12 GPU_UPLOAD is unavailable (e.g. RTX 20 Turing or Windows 10 / pre-24H2 RTX 30/40/50). Off by default; takes effect on next start.": "VRAM visible par le CPU via NVAPI, à activer soi-même, pour les cartes NVIDIA avec Resizable BAR / BAR1 étendu (> 256 Mio) quand le GPU_UPLOAD de D3D12 n’est pas disponible (par ex. RTX 20 Turing, ou RTX 30/40/50 sous Windows 10 / avant 24H2). Désactivé par défaut ; pris en compte au prochain démarrage.",
   "The view from the character's eyes, on foot and driving (the title has it, no control of its reaches it). F7 switches it too. Game build 1.0.2.1 only.": "La vue depuis les yeux du personnage, à pied et en conduisant (le jeu l’a, mais aucune de ses commandes n’y mène). F7 la bascule aussi. Build 1.0.2.1 du jeu seulement.",
   "The title's own render size as a part of the output size; while DLSS or FSR upscales its size is used instead.": "La taille de rendu du jeu, en fraction de la taille de sortie ; quand DLSS ou FSR agrandit l’image, c’est leur taille qui compte.",
@@ -806,5 +803,8 @@
   "Choose the game folder in Settings → Game & Paths first.": "Choisissez d’abord le dossier du jeu dans Réglages → Jeu et dossiers.",
   "The files the game checks at start are there.": "Les fichiers que le jeu vérifie au démarrage sont présents.",
   "None running. If buttons still feel swapped, turn off Steam Input for Mandy (when added to Steam) and the controller's own remap app (e.g. SCUF).": "Aucun en cours. Si des boutons semblent encore inversés, désactivez Steam Input pour Mandy (s’il est ajouté à Steam) et l’application de remappage de la manette (par ex. SCUF).",
-  "Runtimes installed and verified.": "Runtimes installés et vérifiés."
+  "Runtimes installed and verified.": "Runtimes installés et vérifiés.",
+  "Streamed textures one or two levels coarser than the title asks for, at every distance: each level down takes about three quarters off the nearest textures' memory on the card. For a card whose memory fills (the VRAM row of the panel, F3).": "Textures streamées un ou deux niveaux plus grossières que ce que demande le jeu, à toutes les distances : chaque niveau en moins retire environ les trois quarts de la mémoire des textures les plus proches sur la carte. Pour une carte dont la mémoire se remplit (ligne VRAM du panneau, F3).",
+  "Shows frame time, FPS, and VRAM usage on screen (toggle anytime with F3).": "Affiche à l’écran le temps par image, les FPS et la VRAM utilisée (F3 pour l’activer ou le masquer à tout moment).",
+  "Applies to the Mandy launcher and all in-game overlays (F3 performance panel, F1 menu, pipeline progress). Default: Mandy.": "S’applique au lanceur Mandy et à tous les affichages en jeu (performances F3, menu F1, progression des pipelines). Par défaut : Mandy."
 }

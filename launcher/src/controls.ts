@@ -102,7 +102,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'perfOverlay',
     label: t('Performance Overlay'),
-    description: t('Shows frame time, FPS, and VRAM usage on screen (toggle anytime with F9).'),
+    description: t('Shows frame time, FPS, and VRAM usage on screen (toggle anytime with F3).'),
     control: 'toggle',
   },
   {
