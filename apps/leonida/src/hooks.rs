@@ -491,6 +491,18 @@ mod alias_pool_tests {
     }
 
     #[test]
+    fn the_card_memory_picks_the_pool_when_nothing_is_asked() {
+        use super::{alias_pages_for_card, ALIAS_PAGES_FROM_MB};
+        // An 8 GB card: the 2 GiB pool (the larger one cost ~10 % of the frames there).
+        assert_eq!(alias_pages_for_card(8 * 1024), ALIAS_PAGES_LEAST);
+        assert_eq!(alias_pages_for_card(ALIAS_PAGES_FROM_MB - 1), ALIAS_PAGES_LEAST);
+        // From 10 GiB, and when the card is not known: the larger pool (4K ultra broke under it).
+        assert_eq!(alias_pages_for_card(ALIAS_PAGES_FROM_MB), ALIAS_PAGES);
+        assert_eq!(alias_pages_for_card(24 * 1024), ALIAS_PAGES);
+        assert_eq!(alias_pages_for_card(0), ALIAS_PAGES);
+    }
+
+    #[test]
     fn alias_pages_variable_takes_counts_from_the_old_pool_to_the_most() {
         assert_eq!(alias_pages_asked("0x8000"), Some(0x8000));
         assert_eq!(alias_pages_asked(" 0X8000 "), Some(0x8000));
@@ -547,18 +559,40 @@ fn alias_pages_asked(value: &str) -> Option<u32> {
     (ALIAS_PAGES_LEAST..=ALIAS_PAGES).contains(&count).then_some(count)
 }
 
+/// The card memory from which the larger pool is given by default: the
+/// cards that can run 3840x2160 at ultra, where 2 GiB broke. Under it the
+/// larger pool cost frames: on an 8 GB RTX 4070 Laptop (1080p, DLSS
+/// Quality, the Vice City autopilot bench) the median fell from 20.3 to
+/// 18.4 fps and the 5th percentile from 18.1 to 16.2 with 0xFFFF pages
+/// against 0x8000, the same build and save.
+const ALIAS_PAGES_FROM_MB: u64 = 10 * 1024;
+
+/// The alias pool's page count when `LEONIDA_ALIAS_PAGES` is not given, by
+/// the card's memory in MB (`leonida_gpu::hwinfo`, 0 when not known): the
+/// larger pool from [`ALIAS_PAGES_FROM_MB`] or when not known, the 2 GiB
+/// pool under it.
+fn alias_pages_for_card(vram_mb: u64) -> u32 {
+    if vram_mb == 0 || vram_mb >= ALIAS_PAGES_FROM_MB {
+        ALIAS_PAGES
+    } else {
+        ALIAS_PAGES_LEAST
+    }
+}
+
 /// The alias pool's page count for this run: `LEONIDA_ALIAS_PAGES` when it
-/// is one [`alias_pages_asked`] takes, else [`ALIAS_PAGES`].
+/// is one [`alias_pages_asked`] takes, else [`alias_pages_for_card`].
 fn alias_pages() -> u32 {
+    let by_card = || alias_pages_for_card(leonida_gpu::hwinfo::detect().vram_mb);
     let Ok(value) = std::env::var("LEONIDA_ALIAS_PAGES") else {
-        return ALIAS_PAGES;
+        return by_card();
     };
     alias_pages_asked(&value).unwrap_or_else(|| {
+        let kept = by_card();
         tracing::warn!(
             "hook: LEONIDA_ALIAS_PAGES={value:?} is not a page count from {ALIAS_PAGES_LEAST:#x} to \
-             {ALIAS_PAGES:#x}: {ALIAS_PAGES:#x} kept"
+             {ALIAS_PAGES:#x}: {kept:#x} kept (by the card's memory)"
         );
-        ALIAS_PAGES
+        kept
     })
 }
 
