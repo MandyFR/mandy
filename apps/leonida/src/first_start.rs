@@ -910,6 +910,37 @@ mod tests {
         assert_eq!(said, "0#started L;done L", "no blobs folder, then the note");
     }
 
+    /// Leonida (this base): a precompile (`leonida warm`, as the first start runs it) that left planned pipelines
+    /// unmade, or that its store did not keep, ends with an error that counts them: the first start then notes
+    /// `failed`. Two listed pipelines, the blobs off (the marks are trusted): none made before, and each process ends
+    /// before it begins one (it is this test program, which runs no test on `warm --these`; the retry switch on, so
+    /// none is blamed, and about 30 s of pauses): 2 unmade. Or both made before: only the store runs, and its process
+    /// ends badly: 2 unkept.
+    #[test]
+    #[ignore = "needs a D3D12 device: cargo test -p leonida a_precompile_counts_what_it_left_unmade_or_unkept -- --ignored"]
+    fn a_precompile_counts_what_it_left_unmade_or_unkept() {
+        let off = [
+            ("LEONIDA_PIPELINE_BLOBS", "0"),
+            ("LEONIDA_WARM_BY_CONTENT", "0"),
+            ("LEONIDA_WARM_ROUNDS", "1"),
+            ("LEONIDA_WARM_DONE_ALL", "0"),
+        ];
+        let retry = [&off[..], &[("LEONIDA_WARM_START_RETRY", "1")]].concat();
+        let (first, second) = (sides_root("warm-unmade"), sides_root("warm-unkept"));
+        let unmade = side(&first, "warm-run", "unmade", &retry);
+        let unkept = side(&second, "warm-run", "unkept", &off);
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&second);
+        assert_eq!(
+            unmade,
+            "2 planned pipelines were not made and 0 were not kept as blobs"
+        );
+        assert_eq!(
+            unkept,
+            "0 planned pipelines were not made and 2 were not kept as blobs"
+        );
+    }
+
     /// The first start's own steps ([`Real`]: the identity, the blobs folder, the look at what was made, with a
     /// device), with nothing imported and no pipeline made.
     struct RealButNothingMade;
@@ -1041,6 +1072,39 @@ mod tests {
                 "{what} {}#{}",
                 steps.asked.join(","),
                 note.lines().collect::<Vec<_>>().join(";")
+            );
+            return;
+        }
+        if mode == "warm-run" {
+            // `leonida warm` as the first start runs it (`warm::run`, with a device) on two pipelines in the lists of
+            // the title given: none made before (`unmade`), or both marked made under this build's mark (`unkept`).
+            // How it ends.
+            use crate::shipped::tests::{container, game_with, list_naming};
+            let game = root.join("title").join("title.exe");
+            step_env(&game);
+            let dir = crate::warm::folder().unwrap();
+            let (one, two) = (
+                container(b"hand-made stand-in one"),
+                container(b"hand-made stand-in two"),
+            );
+            let files = game_with(&[&one], &two);
+            let list = root.join("listed.bin");
+            std::fs::write(&list, list_naming(&[&one, &two])).unwrap();
+            import_shipped(&list, &dir, &files.join("title.exe"));
+            let _ = std::fs::remove_dir_all(&files);
+            let keys = leonida_hle::known_pipelines::keys(&dir);
+            assert_eq!(keys.len(), 2, "the two pipelines listed");
+            if what == "unkept" {
+                crate::warm::store_set_up(&dir).unwrap();
+                let fingerprint = leonida_hle::known_pipelines::fingerprint();
+                let mark = crate::warm::driver_mark(&fingerprint);
+                let marks: String = keys.iter().map(|key| format!("{mark} {key}\n")).collect();
+                std::fs::write(dir.join("warm-done.txt"), marks).unwrap();
+            }
+            let ended = crate::warm::run(None, None, false, false, None, false, &[]);
+            println!(
+                "{what} {}",
+                ended.map_or_else(|e| format!("{e:#}"), |()| "ok".to_owned())
             );
             return;
         }

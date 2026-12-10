@@ -795,7 +795,7 @@ fn into_blobs(made: bool, bad: bool) -> bool {
 /// executable's name after it where that is not `leonida` (the driver's cache on disk is the name's;
 /// the launcher's Smooth Motion copy runs as `leonida_sm.exe`). `leonida.exe` keeps the bare
 /// fingerprint the precompile noted before names were.
-fn driver_mark(fingerprint: &str) -> String {
+pub(crate) fn driver_mark(fingerprint: &str) -> String {
     let name = std::env::current_exe()
         .ok()
         .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
