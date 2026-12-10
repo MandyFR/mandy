@@ -8,10 +8,10 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 
 | Exit Code (Decimal) | Hex Code | Meaning | Primary Fix |
 |---|---|---|---|
-| **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA:** Run `leonida.exe nv-profile --mb 2048` (or `1024`) as Admin.<br>**AMD / Low VRAM:** Use `series-s.cmd`, lower `stream_budget`, delete `Leonida\cache`. |
+| **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA:** Run `leonida.exe nv-profile --mb 2048` (or `1024`) as Admin.<br>**AMD / Low VRAM:** Use `series-s.cmd`, leave `stream_budget = default` (automatic; a budget far below it can trigger the `+0x2279daa` crash, section 3), lower **Texture Detail**, delete `Leonida\cache`. |
 | **`-2005270522`** | `0x887A0006` | `DXGI_ERROR_DEVICE_HUNG` | See section 2A. Include the removal reason and DRED output from `play.log` when reporting the hang. |
 | **`-1073741819`** | `0xC0000005` | Access violation | If `crashes.log` names `amdxc64.dll` during shader compilation on Windows Radeon, see section 2B for the AMD build. |
-| **`-1073740791`** | `0xC0000409` | Intentional abort (`WaterTarget: no host copy of the texture; stopping`) | **Laptops/Dual-GPU:** Force `Leonida\bin\leonida.exe` to **High Performance GPU** in Windows Graphics Settings.<br>**8 GB GPUs:** Use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
+| **`-1073740791`** | `0xC0000409` | Intentional abort (`WaterTarget: no host copy of the texture; stopping`) | **Laptops/Dual-GPU:** Force `Leonida\bin\leonida.exe` to **High Performance GPU** in Windows Graphics Settings.<br>**8 GB GPUs:** Use `series-s.cmd` and leave the streaming budget in the launcher (or `stream_budget` in the `F1` menu) at default (automatic; a budget far below it can trigger the `+0x2279daa` crash). |
 | **`78`** | `0x4E` | leonida's own stop: the GPU has no DirectX ray tracing (`host device: unsupported GPU` in `play.log`) | Not supported (see the GTX 10-Series entry in section 4). `LEONIDA_ALLOW_NO_RT=1` runs anyway, expect a crash in 3D scenes. Under Wine/Proton, check `VKD3D_CONFIG` for `nodxr`. |
 | **`-2147483645`** | `0x80000003` | Engine breakpoint / assertion (`int3`) | Check the `+0x...` offset in `Leonida\data\7952987A\crashes.log` against **Section 3** below! (Usually missing `ttdb_graphics.ttpf` or custom `resolution` in `settings.ini`). |
 
@@ -35,7 +35,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 - **On AMD GPUs (e.g., RX 6700 XT / 6900 XT / 7000 / 9000):**
   - Launch with **`series-s.cmd`** first (Series X mode allocates significantly larger heaps and ray-tracing pools).
   - Delete `Leonida\cache` after updating drivers or `leonida.exe`.
-  - In `options.ini`, set `stream_budget = 2500` (for 8–12 GB cards) to prevent VRAM eviction hangs during world entry.
+  - Leave the streaming budget in the launcher (or `stream_budget` in the `F1` menu) at default: on cards under 10 GiB the budget is already lowered automatically, and a budget far below it can trigger the `+0x2279daa` crash (section 3).
 - **Which D3D12 runtime runs:** leonida.exe asks Windows for the Agility SDK runtime in `bin\D3D12\` (1.620). If that `D3D12Core.dll` is missing, or is another version, leonida uses Windows' own runtime or the file's version, and says so in the log (`D3D12 runtime: asking Windows for SDK version ...`). To bisect a device removal, `set LEONIDA_AGILITY=0` runs on Windows' own D3D12 runtime instead (it also turns byte-offset buffer views off).
 
 ### B. `exit -1073741819` (`0xC0000005`) on AMD RX 9060 XT / RX 9070 / RX 9070 XT
@@ -56,7 +56,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   - Go to **Windows Settings > System > Display > Graphics**, click **Add desktop app**, browse to `Leonida\bin\leonida.exe`, and set it to **High Performance**.
 - **Fix 2 (Tight VRAM on 6–8 GB GPUs):**
   - Use **`series-s.cmd`** (not `series-x.cmd`).
-  - Leave `stream_budget = default` in `Leonida\options.ini`: on cards under 10 GiB the streaming budget is already lowered to a third of the card's memory (`play.log`: `the title's pool budget lowered from ...`). Do not set it below that value: a starved budget can crash at `+0x2279daa` (section 3). Lower **Texture Detail** in `F10` instead.
+  - Leave the streaming budget in the launcher (or `stream_budget` in the `F1` menu) at default: on cards under 10 GiB the streaming budget is already lowered to a third of the card's memory (`play.log`: `the title's pool budget lowered from ...`). Do not set it below that value: a starved budget can crash at `+0x2279daa` (section 3). Lower **Texture Detail** in `F10` instead.
   - Close VRAM-heavy background apps (web browsers, Wallpaper Engine, hardware-accelerated overlays).
 
 ### D. `Error: no replacement shaders: none of these folders exists`
@@ -117,7 +117,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Seen on:** 6 GB and 8 GB cards with the streaming budget set well below the title's own.
 - **Exact Cause:** The title's own streaming deadlock check. During a scripted prestream (prologue, story transitions, heists) the game waits on its stream pool; when the pool is held full by a budget far below what the title is sized for (just under 4000 MB with `series-s.cmd`, just under 6000 MB with `series-x.cmd`), the queued loads stop moving and the title breaks. On cards under 10 GiB the budget is already lowered automatically to a third of the card's memory; a manual `stream_budget` can push it lower still. When a budget asked for at launch is refusing thousands of loads a minute, `play.log` says so once at WARN: `streamed memory: the title's budget of N MB was asked for at launch, and ... streamed loads were refused`.
 - **What helps (likely, not certain):**
-  1. Set `stream_budget = default` in `Leonida\options.ini`; never below the automatic value.
+  1. Set the streaming budget in the launcher (or `stream_budget` in the `F1` menu) to default; never below the automatic value.
   2. On 6–8 GB cards use `series-s.cmd` and lower **Texture Detail** in `F10` rather than `stream_budget`.
   3. If the card has room (the `card memory` line of `play.log` below its budget), raise `stream_budget` a few hundred MB above the automatic value.
   4. On 16 GB RAM PCs, keep a page file of 16 GB or more on an SSD.

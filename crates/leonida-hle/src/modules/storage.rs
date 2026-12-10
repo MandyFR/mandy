@@ -98,8 +98,23 @@ fn used_bytes(dir: &Path) -> u64 {
         .sum()
 }
 
-/// What the host disk under `dir` has free (unlimited if unknown).
-pub(crate) fn disk_free(dir: &Path) -> u64 {
+/// Interprets `GetDiskFreeSpaceExW`: a failed query is unknown, not unlimited.
+fn disk_free_result(ok: i32, free: u64) -> Option<u64> {
+    (ok != 0).then_some(free)
+}
+
+/// What the host disk under `dir` has free, or `None` when it cannot be
+/// queried. `dir` need not exist yet (the title's storage folder on a fresh
+/// install): the nearest folder above it that does answers for its drive,
+/// and only when even the drive's root does not answer is it unknown.
+pub(crate) fn disk_free(dir: &Path) -> Option<u64> {
+    dir.ancestors()
+        .filter(|at| !at.as_os_str().is_empty() && at.is_dir())
+        .find_map(free_of)
+}
+
+/// `GetDiskFreeSpaceExW` on a folder that exists.
+fn free_of(dir: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
     let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
     let mut free = 0;
@@ -113,10 +128,7 @@ pub(crate) fn disk_free(dir: &Path) -> u64 {
             null,
         )
     };
-    if ok != 0 {
-        return free;
-    }
-    u64::MAX
+    disk_free_result(ok, free)
 }
 
 fn space() -> SpaceInfo {
@@ -125,7 +137,8 @@ fn space() -> SpaceInfo {
     let free = title.storage_bytes.saturating_sub(used);
     SpaceInfo {
         // Writable now: the quota's rest, as far as the host disk allows.
-        available_free: free.min(disk_free(&title.storage)),
+        // Unknown host free space must not be presented as writable capacity.
+        available_free: free.min(disk_free(&title.storage).unwrap_or(0)),
         total_free: free,
         used,
         total: title.storage_bytes,
@@ -152,6 +165,30 @@ extern "system" fn prompt_for_space(_: This, bytes: u64, block: *mut AsyncBlock)
 extern "system" fn prompt_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
     xasync::XAsyncGetResult(block, (&raw const PROMPT).cast(), 0, none, none.cast())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{disk_free, disk_free_result};
+
+    #[test]
+    fn failed_disk_space_query_is_not_reported_as_unlimited() {
+        assert_eq!(disk_free_result(0, u64::MAX), None);
+        assert_eq!(disk_free_result(1, 4096), Some(4096));
+    }
+
+    /// On a fresh install the title's storage folder does not exist yet; its
+    /// drive's free space is still known (asked of the nearest folder that
+    /// exists), so the title does not see a full disk.
+    #[test]
+    fn a_folder_not_made_yet_reports_its_drives_free_space() {
+        let base = std::env::temp_dir();
+        let missing = base.join(format!("leonida-disk-free-{}", std::process::id())).join("not").join("yet");
+        assert!(!missing.exists());
+        assert!(disk_free(&base).is_some(), "the temp folder's drive must answer");
+        assert!(disk_free(&missing).is_some(), "a folder not made yet counted as no free space");
+        assert!(!missing.exists(), "asking must not make the folder");
+    }
 }
 
 static VTABLE: Methods<8> = Methods([

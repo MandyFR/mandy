@@ -53,7 +53,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
 
-const INTERPOSER: &str = "sl.interposer.dll";
+pub(crate) const INTERPOSER: &str = "sl.interposer.dll";
 /// The project id NGX is given (engine "custom", no NVIDIA application id).
 const PROJECT_ID: &CStr = c"4e1b7a3c-52d9-4f60-8c2e-91a7d3b5f04c";
 const ENGINE_VERSION: &CStr = c"leonida 0.1";
@@ -219,7 +219,7 @@ fn usual_dirs() -> Vec<PathBuf> {
 
 /// What Streamline loads from its folder for frame generation, besides the
 /// interposer: the plugins of the features [`init`] asks for.
-const PLUGINS: [&str; 4] = ["sl.common.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll"];
+pub(crate) const PLUGINS: [&str; 4] = ["sl.common.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll"];
 
 /// A file of Streamline's that is not there, and the folders it was looked
 /// for in.
