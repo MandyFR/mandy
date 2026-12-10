@@ -26,7 +26,7 @@ creates the pipelines.
 `-Warmup` runs of each arm, A then B, that are left out: each arm's pipeline cache warms), then writes
 `abba.txt`: each arm's median per measure and the paired difference B - A, with its 95 % interval and whether
 it is a real gap or not told from noise (two pairs at least). Each measured run is checked from its report
-(measures, its arm's settings in the settings line, the same build as its arm's first run); a run that fails
+(measures, its arm's settings in the settings line, the build most of its arm's runs had); a run that fails
 is left out with its pair, and `abba.txt` says why. Exit code 0 with a comparison, 1 without a whole pair.
 Mandy's `scripts/game-abba.ps1` (tag `avant-fork-0912`) on this bench: her gate runs and
 `d3d12_ab_compare.py` are not on this base, and a failed run's slot is not run again.
@@ -34,5 +34,6 @@ Mandy's `scripts/game-abba.ps1` (tag `avant-fork-0912`) on this bench: her gate 
     powershell -File tools\autopilot-bench\Run-AutopilotAbba.ps1 -A "LEONIDA_X=0" -B "LEONIDA_X=1" -Pairs 3
     powershell -File tools\autopilot-bench\Run-AutopilotAbba.ps1 -LeonidaA <a\leonida.exe> -LeonidaB <b\leonida.exe>
 
-`-A`/`-B` are `NAME=value;...` for that arm's runs only; bench.ini and the LEONIDA_* variables set before give
+`-A`/`-B` are `LEONIDA_NAME=value;...` (LEONIDA_* names only) for that arm's runs only; a name the other arm
+sets takes back the value it had before the session. bench.ini and the LEONIDA_* variables set before give
 the rest. `-DryRun` prints the order, `-Reread <session folder>` writes the table again from runs already made.
