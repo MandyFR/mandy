@@ -1772,9 +1772,16 @@ struct Span<T = crate::shadow::Shadow> {
 /// The winning recorder claims `frame` atomically before acquiring
 /// `WHOLE_PASS`, so same-frame sibling recording threads return immediately
 /// instead of stalling on `WHOLE_PASS` while the pass sweeps descriptors and
-/// queues refreshes on the winning list. `WHOLE_PASS` still serializes
-/// overlapping passes from different frames, and `completed` lets a delayed
-/// earlier frame skip if a newer frame already finished while it waited.
+/// queues refreshes on the winning list. On that default path a sibling
+/// records without waiting for those refreshes, as it did before the claim
+/// (the frame was stamped when the pass was admitted): the refreshes go on
+/// the winner's list, and what the title writes between lists of one frame
+/// is seen a frame late. `WHOLE_PASS` still serializes overlapping passes
+/// from different frames, and `completed` (set by [`Self::finish`], once
+/// the refreshes are queued) lets a delayed earlier frame skip if a newer
+/// frame already finished while it waited. Only the serial path
+/// (`LEONIDA_OPT_HEAP_CLAIM=0`) makes a sibling that missed the fast check
+/// wait until the refreshes are queued.
 struct HeapPass<'a> {
     completed: &'a AtomicU64,
     stamp: u64,
@@ -1838,6 +1845,9 @@ impl<'a> HeapPass<'a> {
         })
     }
 
+    /// Marks the frame done, once the pass has queued its refreshes: a
+    /// delayed earlier frame, and on the serial path a same-frame sibling
+    /// waiting on the lock, then skips.
     fn finish(self) {
         self.completed.fetch_max(self.stamp, Ordering::Release);
     }
