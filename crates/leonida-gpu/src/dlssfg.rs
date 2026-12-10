@@ -516,6 +516,9 @@ fn available_dlss() -> Result<u32, String> {
     if let Some(note) = count_note(most, crate::dlss::model_folder().is_some(), dlssg_version) {
         tracing::info!("{note}");
     }
+    // NGX may load the model only when it makes the feature: then
+    // [`before_present`] looks after it is made.
+    check_loaded_dlssg();
     crate::mfg::try_unlock_loaded_providers();
     Ok(most.unwrap_or(1).clamp(1, MOST_GENERATED))
 }
@@ -591,41 +594,115 @@ fn dlssg_version_said(loaded: Option<[u16; 4]>, in_folder: Option<[u16; 4]>) -> 
     }
 }
 
+const DLSSG_FILE: &str = "nvngx_dlssg.dll";
+
+/// The `nvngx_dlssg.dll` this process has loaded by that name: its path and
+/// its file version (none where the file has no version resource).
+fn loaded_dlssg() -> Option<(std::path::PathBuf, Option<[u16; 4]>)> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+    let name: Vec<u16> = DLSSG_FILE.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: a terminated name.
+    let module = unsafe { GetModuleHandleW(name.as_ptr()) };
+    if module.is_null() {
+        return None;
+    }
+    let mut path = [0u16; 1024];
+    // SAFETY: a module's handle and a buffer of the length given.
+    let length =
+        unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) } as usize;
+    // The whole buffer: a path cut short.
+    let path = path
+        .get(..length)
+        .filter(|p| !p.is_empty() && p.len() < 1024)?;
+    let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(path));
+    let version = std::fs::read(&path).ok().and_then(|file| file_version(&file));
+    Some((path, version))
+}
+
 /// [`dlssg_version_said`] of this process and its model folder; the
 /// folder's file is read only where none is loaded.
 fn dlssg_version() -> String {
-    use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
-    const FILE: &str = "nvngx_dlssg.dll";
-    let loaded = || {
-        let name: Vec<u16> = FILE.encode_utf16().chain(Some(0)).collect();
-        // SAFETY: a terminated name.
-        let module = unsafe { GetModuleHandleW(name.as_ptr()) };
-        if module.is_null() {
-            return None;
-        }
-        let mut path = [0u16; 1024];
-        // SAFETY: a module's handle and a buffer of the length given.
-        let length =
-            unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) } as usize;
-        // The whole buffer: a path cut short.
-        let path = path
-            .get(..length)
-            .filter(|p| !p.is_empty() && p.len() < 1024)?;
-        file_version(&std::fs::read(std::ffi::OsString::from_wide(path)).ok()?)
-    };
     let in_folder = || {
         let folder = crate::dlss::model_folder()?;
-        file_version(&std::fs::read(std::path::Path::new(&folder).join(FILE)).ok()?)
+        file_version(&std::fs::read(std::path::Path::new(&folder).join(DLSSG_FILE)).ok()?)
     };
-    let loaded = loaded();
+    let loaded = loaded_dlssg().and_then(|(_, version)| version);
     let in_folder = if loaded.is_none() { in_folder() } else { None };
     dlssg_version_said(loaded, in_folder)
 }
 
+/// The version of `nvngx_dlssg.dll` the launcher's DLSS runtime installs in
+/// LEONIDA_DLSS_PATH (`bin\dlss\`): the one whose evaluations run here. The
+/// driver's own copy (310.2.1.0 in its DriverStore) returns 0xBAD00005
+/// (InvalidParameter) from the first evaluation, and DLSS is given up after
+/// [`FAILURES_TO_GIVE_UP`] of them.
+const PACKAGE_DLSSG: [u16; 4] = [310, 9, 16, 0];
+
+/// Whether the startup warning about the loaded model was decided (a loaded
+/// `nvngx_dlssg.dll` was found and looked at), so it is said at most once.
+static DLSSG_CHECKED: AtomicBool = AtomicBool::new(false);
+
+/// Set where NGX made its frame generation feature, so [`before_present`]
+/// looks at the model NGX then has loaded, outside every lock.
+static NGX_MADE: AtomicBool = AtomicBool::new(false);
+
+/// The warning to give where the `nvngx_dlssg.dll` NGX loaded (at `path`,
+/// of `version`) is the driver's own copy (a path under its DriverStore) or
+/// older than [`PACKAGE_DLSSG`]: NGX looks beside leonida.exe, then in
+/// LEONIDA_DLSS_PATH, and only then takes the driver's. None where the
+/// loaded file is the package's or newer. `folder_named` is as for
+/// [`models_place`].
+fn driver_dlssg_warning(path: &str, version: Option<[u16; 4]>, folder_named: bool) -> Option<String> {
+    let lower = path.to_ascii_lowercase().replace('/', "\\");
+    let drivers = lower.contains("\\driverstore\\");
+    let older = version.is_some_and(|v| v < PACKAGE_DLSSG);
+    if !drivers && !older {
+        return None;
+    }
+    let dotted = |v: [u16; 4]| format!("{}.{}.{}.{}", v[0], v[1], v[2], v[3]);
+    let whose = if drivers { "the driver's own copy" } else { "older than the package's" };
+    let version = version.map_or("of unknown version".to_owned(), |v| format!("version {}", dotted(v)));
+    let place = if folder_named {
+        String::new()
+    } else {
+        " (LEONIDA_DLSS_PATH names no model folder now)".to_owned()
+    };
+    Some(format!(
+        "DLSS frame generation: the nvngx_dlssg.dll NGX loaded is {whose}, {version}, at {path}; its evaluations may \
+         fail (0xbad00005 InvalidParameter) and DLSS frame generation then goes off after {FAILURES_TO_GIVE_UP} \
+         failures\n  to try: put the package's nvngx_dlssg.dll ({} or newer; the launcher's DLSS runtime installs \
+         it) in LEONIDA_DLSS_PATH{place}",
+        dotted(PACKAGE_DLSSG)
+    ))
+}
+
+/// Says [`driver_dlssg_warning`] once, the first time a loaded
+/// `nvngx_dlssg.dll` is found. Reads the file: called where no lock of the
+/// present is held.
+fn check_loaded_dlssg() {
+    if DLSSG_CHECKED.load(Relaxed) {
+        return;
+    }
+    let Some((path, version)) = loaded_dlssg() else { return };
+    if DLSSG_CHECKED.swap(true, Relaxed) {
+        return;
+    }
+    if let Some(warning) = driver_dlssg_warning(
+        &path.to_string_lossy(),
+        version,
+        crate::dlss::model_folder().is_some(),
+    ) {
+        tracing::warn!("{warning}");
+    }
+}
+
 #[cfg(test)]
 mod dlssg_version_tests {
-    use super::{NO_UPSCALER, count_note, dlssg_version, dlssg_version_said, file_version, models_place, no_upscaler};
+    use super::{
+        NO_UPSCALER, count_note, dlssg_version, dlssg_version_said, driver_dlssg_warning, file_version, models_place,
+        no_upscaler,
+    };
 
     /// A `VS_FIXEDFILEINFO` up to its file version.
     fn fixed(structure: u32, version: [u16; 4]) -> Vec<u8> {
@@ -709,6 +786,40 @@ mod dlssg_version_tests {
     fn something_is_said_of_this_process() {
         let said = dlssg_version();
         assert!(said.contains("nvngx_dlssg.dll"), "{said}");
+    }
+
+    const DRIVERS: &str = r"C:\WINDOWS\System32\DriverStore\FileRepository\nv_dispig.inf_amd64_x\nvngx_dlssg.dll";
+
+    #[test]
+    fn the_drivers_copy_is_warned_of_with_its_version_and_path() {
+        let warning = driver_dlssg_warning(DRIVERS, Some([310, 2, 1, 0]), true).expect("a warning");
+        assert!(warning.contains("the driver's own copy, version 310.2.1.0"), "{warning}");
+        assert!(warning.contains(DRIVERS), "{warning}");
+        assert!(warning.contains("after 8 failures"), "{warning}");
+        assert!(
+            warning.ends_with("put the package's nvngx_dlssg.dll (310.9.16.0 or newer; the launcher's DLSS runtime installs it) in LEONIDA_DLSS_PATH"),
+            "{warning}"
+        );
+    }
+
+    #[test]
+    fn the_drivers_copy_is_warned_of_whatever_its_version() {
+        let lower = DRIVERS.to_ascii_lowercase().replace('\\', "/");
+        for version in [Some([310, 9, 16, 0]), Some([311, 0, 0, 0]), None] {
+            assert!(driver_dlssg_warning(DRIVERS, version, true).is_some());
+            assert!(driver_dlssg_warning(&lower, version, true).is_some());
+        }
+    }
+
+    #[test]
+    fn an_older_copy_elsewhere_is_warned_of_and_the_packages_is_not() {
+        let beside = r"C:\Games\Leonida\bin\dlss\nvngx_dlssg.dll";
+        let warning = driver_dlssg_warning(beside, Some([310, 2, 1, 0]), false).expect("a warning");
+        assert!(warning.contains("older than the package's, version 310.2.1.0"), "{warning}");
+        assert!(warning.ends_with("(LEONIDA_DLSS_PATH names no model folder now)"), "{warning}");
+        assert_eq!(driver_dlssg_warning(beside, Some([310, 9, 16, 0]), true), None);
+        assert_eq!(driver_dlssg_warning(beside, Some([310, 10, 0, 0]), true), None);
+        assert_eq!(driver_dlssg_warning(beside, None, true), None);
     }
 
     #[test]
@@ -1729,6 +1840,7 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
         NGX_REFUSAL.store(result, Relaxed);
         return None;
     }
+    NGX_MADE.store(true, Relaxed);
     Some(NgxFeature { handle: handle as usize, params: params as usize })
 }
 
@@ -1741,6 +1853,9 @@ static NGX_REFUSAL: AtomicU32 = AtomicU32::new(0);
 /// NGX refused its feature at any size since the last present. DLSS goes
 /// off at this present ([`wanted`] is asked after).
 pub(crate) fn before_present() {
+    if NGX_MADE.swap(false, Relaxed) {
+        check_loaded_dlssg();
+    }
     take_refusal(&NGX_REFUSAL, &GAVE_UP, || {
         refusal_to_try(
             crate::mfg::external_loaded(),
