@@ -363,10 +363,17 @@ fn check_hags(facts: &Facts) -> Option<Check> {
     }
     let title = "Hardware-accelerated GPU scheduling";
     let mode = reg_value(GRAPHICS_KEY, "HwSchMode").and_then(|d| dword(&d));
-    Some(match mode {
-        Some(2) => Check::new("hags", title, Status::Ok, "On (needed for DLSS Frame Generation)."),
-        _ => Check::new("hags", title, Status::Warn, "Off: DLSS Frame Generation cannot run without it.").fix("Turn on", true, true),
-    })
+    Some(hags_check(title, mode))
+}
+
+/// HwSchMode 1 is HAGS turned off on purpose; no value at all is Windows' own default, under which DLSS Frame
+/// Generation has run (RTX 4070 laptop, 2x, 9 Dec 2026): only an explicit 1 is worth a warning.
+fn hags_check(title: &str, mode: Option<u32>) -> Check {
+    match mode {
+        Some(1) => Check::new("hags", title, Status::Warn, "Turned off: DLSS Frame Generation may not start.").fix("Turn on", true, true),
+        Some(2) => Check::new("hags", title, Status::Ok, "On."),
+        _ => Check::new("hags", title, Status::Ok, "Windows default."),
+    }
 }
 
 /// Files of the game dump whose absence the title asserts on.
@@ -678,6 +685,13 @@ mod tests {
         assert_eq!(parse_pagefile(r"C:\pagefile.sys 16 4096"), Pagefile::Custom(4096));
         assert_eq!(parse_pagefile(r"C:\pagefile.sys 1024 2048\0D:\pagefile.sys 8192 32768"), Pagefile::Custom(32768));
         assert_eq!(parse_pagefile(""), Pagefile::None);
+    }
+
+    #[test]
+    fn hags_warns_only_when_turned_off() {
+        assert!(matches!(hags_check("t", Some(1)).status, Status::Warn));
+        assert!(matches!(hags_check("t", Some(2)).status, Status::Ok));
+        assert!(matches!(hags_check("t", None).status, Status::Ok));
     }
 
     #[test]
