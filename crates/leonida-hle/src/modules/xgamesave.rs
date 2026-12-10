@@ -331,7 +331,30 @@ const COMMIT_TRIES: u64 = 64;
 /// of a failed save says which operation the host refused. The message is
 /// only formatted when there is an error.
 fn at<'a>(step: &'a str, path: &'a Path) -> impl FnOnce(std::io::Error) -> std::io::Error + 'a {
-    move |e| std::io::Error::new(e.kind(), format!("{step} {}: {e}", path.display()))
+    move |e| wrap(e, format_args!("{step} {}", path.display()), path)
+}
+
+/// `e` of the same kind, said of `what`. For "already exists" it adds what
+/// is on disk at `target` (file, folder or other): the datum a log of
+/// os error 183 lacked.
+fn wrap(e: std::io::Error, what: std::fmt::Arguments<'_>, target: &Path) -> std::io::Error {
+    if e.kind() == std::io::ErrorKind::AlreadyExists {
+        let found = on_disk(target);
+        std::io::Error::new(e.kind(), format!("{what} ({found} there): {e}"))
+    } else {
+        std::io::Error::new(e.kind(), format!("{what}: {e}"))
+    }
+}
+
+/// What is on disk at `path`, as a log reads it.
+fn on_disk(path: &Path) -> String {
+    match path.symlink_metadata() {
+        Ok(m) if m.is_file() => "a file".to_owned(),
+        Ok(m) if m.is_dir() => "a folder".to_owned(),
+        Ok(_) => "a link or other entry".to_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "nothing".to_owned(),
+        Err(e) => format!("an entry that cannot be read ({e})"),
+    }
 }
 
 /// Writes the container's next version in `dir` and commits it, numbered
@@ -387,7 +410,12 @@ fn commit(
 /// Writes a complete version into `staged` (a name free now), flushed to
 /// disk.
 fn stage(staged: &Path, name: &str, display: &str, blobs: &[(&str, Source<'_>)]) -> std::io::Result<()> {
-    std::fs::create_dir_all(staged).map_err(at("create", staged))?;
+    // Two steps, so a failure says whether the container folder or the
+    // staging folder was refused.
+    if let Some(container) = staged.parent() {
+        std::fs::create_dir_all(container).map_err(at("create container folder", container))?;
+    }
+    std::fs::create_dir(staged).map_err(at("create staging folder", staged))?;
     let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
         let mut file = std::fs::File::create(&path).map_err(at("create", &path))?;
         file.write_all(data).map_err(at("write", &path))?;
@@ -398,9 +426,13 @@ fn stage(staged: &Path, name: &str, display: &str, blobs: &[(&str, Source<'_>)])
         match source {
             Source::Data(data) => write(path, data)?,
             // Files are never changed in place, so sharing one is safe.
-            Source::Kept(from) => std::fs::hard_link(from, &path)
-                .or_else(|_| std::fs::copy(from, &path).map(drop))
-                .map_err(at("keep", from))?,
+            // A failed link falls back to a copy; when both fail, the copy's
+            // error is returned and the link's is kept in the message.
+            Source::Kept(from) => std::fs::hard_link(from, &path).or_else(|link| {
+                std::fs::copy(from, &path).map(drop).map_err(|e| {
+                    wrap(e, format_args!("keep {} as {} (link: {link})", from.display(), path.display()), &path)
+                })
+            })?,
         }
     }
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
@@ -742,6 +774,47 @@ fn colliding_blob_names_in_one_update_do_not_meet_at_one_file() {
     let expected: Vec<(String, Vec<u8>)> = [("DATA", &b"upper"[..]), ("Data", b"last"), ("data", b"kept")]
         .iter().map(|(n, d)| ((*n).to_owned(), d.to_vec())).collect();
     assert_eq!(read.unwrap(), expected);
+}
+
+/// A kept blob whose file is gone fails the save with NotFound, naming the
+/// step, the file and where it was to go; nothing staged is left.
+#[cfg(test)]
+#[test]
+fn keeping_a_missing_file_names_the_step_and_both_paths() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("leonida-keep-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "box-a");
+    let missing = root.join("missing-blob");
+    let result = commit(&dir, 1, "box-a", "", &[("a", Source::Kept(missing.clone()))]);
+    let left: Vec<_> = std::fs::read_dir(&dir).map(|d| d.flatten().map(|e| e.file_name()).collect()).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&root);
+    let e = result.expect_err("nothing to keep");
+    assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
+    let message = e.to_string();
+    assert!(message.starts_with("keep "), "{message}");
+    assert!(message.contains(&missing.display().to_string()), "{message}");
+    assert!(message.contains(&dir.join("v1.new").join("0").display().to_string()), "{message}");
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// A container folder whose name is taken by a file fails at the step that
+/// creates it, with its path, the host's own error kind and what is there.
+#[cfg(all(test, windows))]
+#[test]
+fn a_file_in_place_of_the_container_folder_is_named() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("leonida-parent-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "box-a");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(&dir, b"not a folder").unwrap();
+    let result = commit(&dir, 1, "box-a", "", &[("a", Source::Data(b"data"))]);
+    let host = std::fs::create_dir_all(&dir).expect_err("the host refuses it too").kind();
+    let _ = std::fs::remove_dir_all(&root);
+    let e = result.expect_err("the container folder cannot be made");
+    assert_eq!(e.kind(), host, "{e}");
+    assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
+    let message = e.to_string();
+    assert!(message.starts_with(&format!("create container folder {} (a file there)", dir.display())), "{message}");
 }
 
 /// A `v<N>.new` an earlier save left and that cannot be removed (here a
