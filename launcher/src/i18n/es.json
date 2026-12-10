@@ -747,7 +747,7 @@
   "0.0 EV": "0,0 EV",
   "Microsoft’s Direct3D 12 runtime.": "El runtime Direct3D 12 de Microsoft.",
   "Window and controller support.": "Gestión de la ventana y los mandos.",
-  "DLSS upscaling for GeForce RTX.": "Escalado DLSS para GeForce RTX.",
+  "DLSS upscaling and frame generation for GeForce RTX.": "Escalado y generación de fotogramas DLSS para GeForce RTX.",
   "DLSS Ray Reconstruction denoiser (nvngx_dlssd.dll) for GeForce RTX.": "Eliminador de ruido DLSS Ray Reconstruction (nvngx_dlssd.dll) para GeForce RTX.",
   "Hardware INT8 Tensor Core acceleration for DLSS SR & Ray Reconstruction on GeForce RTX 20/30 (sdli1995/dlssg_for_sm86).": "Aceleración INT8 por los Tensor Cores para el DLSS SR y la Ray Reconstruction en GeForce RTX 20/30 (sdli1995/dlssg_for_sm86).",
   "FSR upscaling and universal 2× frame generation for any Direct3D 12 GPU.": "Escalado FSR y generación de fotogramas 2× universal para cualquier tarjeta Direct3D 12.",
