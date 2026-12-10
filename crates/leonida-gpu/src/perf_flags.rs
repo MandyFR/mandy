@@ -57,6 +57,14 @@ pub(crate) fn opt_release_held() -> bool {
     )
 }
 
+/// Whether a reset of a recycled title list skips the draw state's second
+/// clear when nothing touched the state since it was recycled.
+#[inline]
+pub(crate) fn opt_recycled_clean() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LEONIDA_OPT_RECYCLED_CLEAN", "skip the second clear of an untouched recycled draw state")
+}
+
 #[inline]
 pub(crate) fn opt_skip_untouched_lists() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
