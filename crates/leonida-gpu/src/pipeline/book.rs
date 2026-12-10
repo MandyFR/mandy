@@ -25,13 +25,14 @@ use super::make::Pending;
 
 /// `LEONIDA_PIPELINE_LEARN` (on by default on this line; `0`: off): the host pipelines the game made that the title never
 /// created (made again for the formats bound at a draw, the masked twins of its pixel shaders) are put down
-/// in `learned-pipelines.bin` beside the book, on this PC alone ([`learn`]), and the next `leonida warm`
-/// and precompilation (`LEONIDA_PRECOMPILE_ALL`) make them with the book's ([`walk_listed`]): the book holds
+/// in `learned-pipelines.bin` beside the book, on this PC alone (`learn`), and the next `leonida warm`
+/// and precompilation (`LEONIDA_PRECOMPILE_ALL`) make them with the book's (`walk_listed`): the book holds
 /// what the title creates, some 89,000 pipelines, and a session draws with these others too, each compiled
 /// in the game the first time. Needs the book (`LEONIDA_PIPELINE_BOOK`, on by default) in the game: the learned
 /// records name its shaders' file.
 ///
-/// (On this base: the quad mask variants of `quad-pipelines.txt`'s keys, see the module.)
+/// (On this base: the quad mask variants of `quad-pipelines.txt`'s keys, see the module; there is no
+/// `learned-pipelines.bin`, no `LEONIDA_PIPELINE_BOOK` and no `LEONIDA_PRECOMPILE_ALL`.)
 pub fn learn_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LEONIDA_PIPELINE_LEARN").is_none_or(|v| v != "0"))
@@ -210,7 +211,7 @@ pub fn names(dir: &Path, which: &[usize], _threads: usize) -> Vec<Option<String>
     if which.is_empty() {
         return Vec::new();
     }
-    super::manifest::load();
+    load_manifest();
     let keys = keys(dir);
     which
         .iter()
@@ -311,6 +312,42 @@ fn wanted(dir: &Path, which: &[usize]) -> HashMap<usize, Arc<Pending>> {
         .collect()
 }
 
+/// Leonida (this base): whether the store keeps a pipeline: it has a host pipeline (`made`), and the manifest names
+/// a blob for it (`name`) that is on disk.
+fn kept(made: bool, name: Option<String>, on_disk: impl Fn(&str) -> bool) -> bool {
+    made && name.is_some_and(|name| on_disk(&name))
+}
+
+/// Leonida (this base): loads the warm manifest of this run's identity, the host device made first (the blobs'
+/// folder and the identity follow it: before it, nothing is loaded, and the store would name nothing).
+pub fn load_manifest() {
+    crate::host::host();
+    super::manifest::load();
+}
+
+/// Leonida (this base): the pipelines this build's warm manifest on disk names (after the device); `None` without
+/// one: what the game will pass over undescribed.
+pub fn manifest_entries() -> Option<usize> {
+    crate::host::host();
+    super::blobs::entries_dir().and_then(super::manifest::entries_on_disk_for)
+}
+
+/// Leonida (this base): the most compiles this PC's memory lets run at once, as the game caps its own workers: the
+/// precompile caps its processes by it.
+pub fn compile_memory_cap() -> usize {
+    super::make::compile_memory_cap()
+}
+
+/// Leonida (this base): the identity of the warm manifest this process loaded, in hex; `None` while none is.
+pub fn manifest_identity() -> Option<String> {
+    super::manifest::loaded_identity_hex()
+}
+
+/// Leonida (this base): the digest of the settings this process's manifest identity takes in.
+pub fn env_identity() -> String {
+    super::manifest::env_hex()
+}
+
 /// Makes `p` as the game's workers make a pipeline nothing has asked for yet (for its blob, written by the
 /// blobs' writer): whether it has a host pipeline.
 fn make_one(p: &Pending) -> bool {
@@ -331,7 +368,7 @@ pub fn store(
     threads: usize,
     each: impl FnMut(usize, Option<(f64, bool)>) + Send,
 ) {
-    super::manifest::load();
+    load_manifest();
     let made = wanted(dir, which);
     let each = Mutex::new(each);
     let tell = |n: usize, came: Option<(f64, bool)>| {
@@ -344,12 +381,15 @@ pub fn store(
                 while let Some(&n) =
                     which.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
                 {
-                    let Some(p) = made.get(&n) else { continue };
+                    let Some(p) = made.get(&n) else {
+                        // A record that cannot be made: answered, its blob not kept.
+                        tell(n, None);
+                        tell(n, Some((0.0, false)));
+                        continue;
+                    };
                     tell(n, None);
                     let began = Instant::now();
-                    let kept = make_one(p)
-                        && super::manifest::expected(p.key())
-                            .is_some_and(|name| super::blobs::on_disk(&name));
+                    let kept = kept(make_one(p), super::manifest::expected(p.key()), super::blobs::on_disk);
                     tell(n, Some((began.elapsed().as_secs_f64() * 1e3, kept)));
                 }
             });
@@ -363,7 +403,12 @@ pub fn store(
 pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
     let made = wanted(dir, which);
     for &n in which {
-        let Some(p) = made.get(&n) else { continue };
+        let Some(p) = made.get(&n) else {
+            // A record that cannot be made (a container the store lacks): answered as having no host pipeline.
+            each(n, None);
+            each(n, Some((0.0, false)));
+            continue;
+        };
         each(n, None);
         let began = Instant::now();
         let there = make_one(p);
@@ -419,6 +464,38 @@ mod tests {
         assert_eq!(bad_keys(&text, fp), HashSet::from([b, d]));
         // The older form `<fingerprint> <key>` gives no reason: out as before.
         assert_eq!(bad_keys(&format!("{fp} {a}\n"), fp), HashSet::from([a]));
+    }
+
+    /// Leonida (this base): a record naming a container the store lacks is answered as having no host pipeline,
+    /// as a refused one: the precompile counts it (its progress reaches the end) instead of waiting for it.
+    #[test]
+    fn a_record_that_cannot_be_made_is_answered() {
+        let dir = std::env::temp_dir().join(format!("leonida-book-unmakeable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // One compute creation naming a container (stage 5, its short hash) the store lacks: no store at all.
+        let mut list = b"VICPSOS1".to_vec();
+        let mut body = vec![1, 5];
+        body.extend(0x0123_4567_89ab_cdefu64.to_le_bytes());
+        body.push(0);
+        list.extend((body.len() as u32).to_le_bytes());
+        list.extend(body);
+        std::fs::write(dir.join("created-pipelines.bin"), list).unwrap();
+        assert_eq!(keys(&dir).len(), 1);
+        let mut told = Vec::new();
+        make(&dir, &[0], |n, came| told.push((n, came)));
+        assert_eq!(told, [(0, None), (0, Some((0.0, false)))]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Leonida (this base): the store counts a pipeline kept only if it has a host pipeline and the manifest
+    /// names a blob that is on disk.
+    #[test]
+    fn a_pipeline_is_kept_only_with_its_blob_on_disk() {
+        let on = |name: &str| name == "there";
+        assert!(kept(true, Some("there".to_owned()), on));
+        assert!(!kept(true, Some("gone".to_owned()), on), "named, its blob not on disk");
+        assert!(!kept(true, None, on), "not named in the manifest");
+        assert!(!kept(false, Some("there".to_owned()), on), "no host pipeline");
     }
 
     fn keyed(index: u64, key: &str, makeable: bool, quad_able: Option<bool>) -> Keyed {
