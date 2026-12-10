@@ -17340,10 +17340,11 @@ impl Host {
             };
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
-            if let Some(panel) = overlay {
-                // Until the list that copies from it has run.
-                retire(panel);
-            }
+            let overlay_ack = overlay.and_then(|recorded| {
+                // Until the list that copies from them has run.
+                retire(recorded.keep);
+                recorded.ack
+            });
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
@@ -17353,7 +17354,9 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
-                presented(p.swap_chain.Present(0, present_flags()));
+                let result = p.swap_chain.Present(0, present_flags());
+                presented(result);
+                crate::overlay::acknowledge(result, overlay_ack);
                 if streamline {
                     crate::slfg::after_present();
                 }

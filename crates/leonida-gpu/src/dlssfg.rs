@@ -1490,19 +1490,22 @@ impl Presenting {
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
         });
-        if let Some(panel) = panel {
+        let overlay_ack = panel.and_then(|recorded| {
             // Until that list has run (or at once, if it did not).
-            self.retire(Box::new(panel));
-        }
+            self.retire(Box::new(recorded.keep));
+            recorded.ack
+        });
         if ran {
-            self.present();
+            self.present(overlay_ack);
         }
     }
 
-    fn present(&self) {
+    fn present(&self, ack: Option<crate::overlay::PresentAck>) {
         let _zone = leonida_tracy::zone!("frame generation: swap chain Present");
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
+        let result = unsafe { self.swap_chain.Present(0, crate::host::present_flags()) };
+        crate::host::presented(result);
+        crate::overlay::acknowledge(result, ack);
         PRESENTED.fetch_add(1, Relaxed);
     }
 
