@@ -777,12 +777,17 @@ pub(super) fn known_build(game: &Game) -> bool {
         && game.size >= BUILD_PLAYER_PED + 8
 }
 
+/// Whether `start` (the bytes read where 1.0.2.1 has the resolver, `None` if unreadable) is that resolver's start.
+fn resolver_is_known(start: Option<&[u8]>) -> bool {
+    start == Some(&FN_ENTITY_FROM_REF_START[..])
+}
+
 /// The current vehicle's table entry, through the title's resolver (1.0.2.1 only: the caller checks the build).
 unsafe fn vehicle_entry(game: &Game) -> Result<usize, String> {
     // SAFETY: forwarded from this function's contract.
     let car = unsafe { game.vehicle_ref() }?;
     let start = crate::player::mem::read_vec(game.base + FN_ENTITY_FROM_REF, FN_ENTITY_FROM_REF_START.len());
-    if start.as_deref() != Some(&FN_ENTITY_FROM_REF_START[..]) {
+    if !resolver_is_known(start.as_deref()) {
         return Err("the title's vehicle resolver is not where 1.0.2.1 has it".into());
     }
     // SAFETY: the title's own resolver (its first bytes checked above), called as its vehicle commands call it: a pointer to the two slots.
@@ -885,6 +890,17 @@ unsafe fn flip(game: &Game) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_resolver_is_called_only_on_its_own_start() {
+        let known = super::FN_ENTITY_FROM_REF_START;
+        assert!(super::resolver_is_known(Some(&known)));
+        let mut other = known;
+        other[8] ^= 1;
+        assert!(!super::resolver_is_known(Some(&other)), "another build's call target");
+        assert!(!super::resolver_is_known(Some(&known[..8])), "a short read");
+        assert!(!super::resolver_is_known(None), "an unreadable page");
+    }
+
     use super::*;
 
     #[test]

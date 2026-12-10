@@ -14286,8 +14286,9 @@ fn lua_read(address: usize, out: &mut [u8]) -> bool {
 }
 
 /// The Lua mods' checked write into title memory: false where a page of the
-/// range is not mapped or not writable (the kernel writes nothing it cannot;
-/// under Wine a read of our own process does the same check).
+/// range is not mapped or not writable. The kernel writes nothing on such a
+/// page, but the pages before it may already be written (a partial copy);
+/// under Wine a read of our own process does the same check.
 fn lua_write(address: usize, data: &[u8]) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
