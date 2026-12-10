@@ -25,7 +25,10 @@ import os
 import re
 import subprocess
 import time
-import xml.etree.ElementTree as ET
+try:
+    import xml.etree.ElementTree as ET
+except ImportError:  # an installed launcher whose Python was frozen without xml (Mandy 1.5.0): no event details
+    ET = None
 import zipfile
 
 MAX_LINES = 25
@@ -385,6 +388,8 @@ def parse_app_error_events(xml_text: str) -> list[dict]:
     (AppName, ModuleName, ModuleVersion, ExceptionCode, FaultingOffset, ...) and "time", the Unix time it was logged
     (None when it does not say). An event that does not parse is skipped."""
     events = []
+    if ET is None:
+        return events
     for chunk in re.findall(r"<Event[ >].*?</Event>", xml_text or "", re.DOTALL):
         try:
             root = ET.fromstring(chunk)

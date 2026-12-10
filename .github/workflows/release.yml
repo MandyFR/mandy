@@ -122,6 +122,8 @@ jobs:
             --hidden-import traceback \
             --hidden-import types \
             --hidden-import zlib \
+            --hidden-import xml.etree.ElementTree \
+            --hidden-import xml.parsers.expat \
             tools/leonida_launcher.py
           test -f dist/Mandy/Mandy.exe
       # The installer: tools/mandy_setup.py frozen into one exe (--onefile: one file to download), carrying the
