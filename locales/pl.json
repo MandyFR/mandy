@@ -212,8 +212,6 @@
         "menu.when.now": "teraz",
         "menu.when.reset": "teraz, z resetem",
         "menu.when.start": "nast. start",
-        "overlay.compiling_pipelines": "Kompilacja shaderów",
-        "overlay.loading_pipelines": "Wczytywanie shaderów z pamięci podręcznej",
         "pool.alias_pool": "pula aliasów, współdzielona",
         "pool.bind": "wiązania, tabele",
         "pool.copies": "kopie pamięci gry",

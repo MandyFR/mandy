@@ -328,14 +328,14 @@ pub(crate) fn run(action: Action) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashSet;
 
     use leonida_gpu::pipeline::shipped::{FILE_NAME, short_of};
 
     use super::*;
 
-    fn temp_dir(tag: &str) -> PathBuf {
+    pub(crate) fn temp_dir(tag: &str) -> PathBuf {
         static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
@@ -349,7 +349,7 @@ mod tests {
 
     /// A hand-made container stand-in, never a title's shader: a container
     /// header with no parts, then `text`.
-    fn container(text: &[u8]) -> Vec<u8> {
+    pub(crate) fn container(text: &[u8]) -> Vec<u8> {
         let total = 32 + text.len();
         let mut c = b"DXBC".to_vec();
         c.extend([0x11; 16]);
@@ -362,7 +362,7 @@ mod tests {
 
     /// A list of compute creations naming `containers`, as the game lists
     /// them: per record one shader (stage 5) by its short hash, no stream.
-    fn list_naming(containers: &[&[u8]]) -> Vec<u8> {
+    pub(crate) fn list_naming(containers: &[&[u8]]) -> Vec<u8> {
         let mut list = b"VICPSOS1".to_vec();
         for c in containers {
             let mut body = vec![1, 5];
@@ -390,7 +390,7 @@ mod tests {
 
     /// A game folder with its shader archive (two containers among other
     /// bytes) and an executable holding a third.
-    fn game_with(rpf: &[&[u8]], exe: &[u8]) -> PathBuf {
+    pub(crate) fn game_with(rpf: &[&[u8]], exe: &[u8]) -> PathBuf {
         let game = temp_dir("game");
         let mut archive = b"9FPR other archive bytes ".to_vec();
         for c in rpf {

@@ -979,7 +979,9 @@ static FUNCTIONS: Table<24> = {
 
 mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
+pub mod book;
 mod created;
+mod guard;
 pub use created::shipped;
 pub(crate) mod host;
 mod known;
@@ -1020,19 +1022,14 @@ pub fn feed_watchdog_at(at: usize) {
     make::feed_watchdog_at(at);
 }
 
-/// Whether the title is kept at its menu while its pipelines are made
-/// (`make::holding_input`).
-pub fn holding_input() -> bool {
-    make::holding_input()
+/// The title's render phases are built (`make::render_phases_built`):
+/// nothing waits here, the title's pipelines were made before it by the
+/// first start.
+pub fn render_phases_built() {
+    make::render_phases_built();
 }
 
-/// Holds the calling title thread until every queued pipeline is made
-/// (`make::wait_until_all_made`).
-pub fn wait_until_all_made() {
-    make::wait_until_all_made();
-}
-
-/// The detour that calls [`wait_until_all_made`] is placed
+/// The detour that calls [`render_phases_built`] is placed
 /// (`make::render_phases_hooked`).
 pub fn render_phases_hooked() {
     make::render_phases_hooked();

@@ -216,8 +216,6 @@
         "menu.when.now": "立即生效",
         "menu.when.reset": "立即生效(重置)",
         "menu.when.start": "下次启动",
-        "overlay.compiling_pipelines": "正在编译管线",
-        "overlay.loading_pipelines": "正在加载管线缓存",
         "pool.alias_pool": "别名池/共享",
         "pool.bind": "绑定暂存/表",
         "pool.copies": "游戏内存拷贝",

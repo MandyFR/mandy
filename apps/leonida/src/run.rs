@@ -36,17 +36,9 @@ pub fn run(
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = leonida_hle::runtime::Title::from_manifest(&manifest);
-    let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
-    let keep = leonida_hle::settings::layer_value(&settings, "keep_graphics_pipelines");
-    let keep_env = std::env::var_os("LEONIDA_KEEP_GRAPHICS_PIPELINES");
-    leonida_hle::modules::d3d12x::configure_graphics_pipeline_residency(keep_graphics_pipelines(
-        keep_env.as_deref(),
-        keep.as_deref(),
-    ));
+    let settings = settings_path(&cfg, title_dir);
+    use_caches(&cfg, &settings)?;
     let images = cfg.cache_subdir("images")?;
-    leonida_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
-    // Our replacement shaders, before the title starts.
-    leonida_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.
     leonida_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
     // Keep an owner in this scope until the watchdog guard has joined its worker.
@@ -306,6 +298,98 @@ pub fn run(
     Ok(())
 }
 
+/// The title's caches as the game uses them, set before the title starts:
+/// the graphics pipelines' residency, the shader translations and the
+/// compiled pipelines' folder, our replacement shaders. The warm manifest's
+/// identity follows them; the precompile's processes set up the same
+/// (`first_start` test `the_game_and_the_precompile_name_the_same_manifest`).
+pub(crate) fn use_caches(cfg: &leonida_core::Config, settings: &Path) -> Result<()> {
+    let keep = leonida_hle::settings::layer_value(settings, "keep_graphics_pipelines");
+    let keep_env = std::env::var_os("LEONIDA_KEEP_GRAPHICS_PIPELINES");
+    leonida_hle::modules::d3d12x::configure_graphics_pipeline_residency(keep_graphics_pipelines(
+        keep_env.as_deref(),
+        keep.as_deref(),
+    ));
+    leonida_hle::modules::d3d12x::use_shader_cache(
+        cfg.cache_subdir("shaders")?,
+        pipelines_dir(cfg, settings)?,
+    );
+    // Our replacement shaders, before the title starts.
+    leonida_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+    Ok(())
+}
+
+/// The title's settings file: `settings.ini` in the data folder's folder of
+/// the title's id, from the package's `MicrosoftGame.config` in `title_dir`
+/// (id 0 without one).
+pub(crate) fn settings_path(cfg: &leonida_core::Config, title_dir: &Path) -> std::path::PathBuf {
+    let manifest =
+        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    let title = leonida_hle::runtime::Title::from_manifest(&manifest);
+    cfg.data_dir
+        .join(format!("{:08X}", title.id))
+        .join("settings.ini")
+}
+
+/// `LEONIDA_PRECOMPILE_TITLE`: the title's folder the precompile before the
+/// title works for, set by `leonida first-start <exe>` (and `leonida warm
+/// --shaders <the game's folder>`) for itself and the processes it starts
+/// ([`precompile_for`]). Runtime-only: no blob's name follows it.
+const PRECOMPILE_TITLE: &str = "LEONIDA_PRECOMPILE_TITLE";
+
+/// The title's folder of `game`: the title's executable or a file beside it
+/// (`shaders.rpf`), or the folder itself.
+pub(crate) fn title_folder(game: &Path) -> std::path::PathBuf {
+    if game.is_dir() {
+        game.to_path_buf()
+    } else {
+        game.parent().map_or_else(|| ".".into(), Path::to_path_buf)
+    }
+}
+
+/// The title's folder the precompile's pipelines folder follows: the one it
+/// was given (`asked`, [`PRECOMPILE_TITLE`]), else `LEONIDA_GAME_DIR`, else
+/// the current folder.
+fn precompile_title(
+    asked: Option<&std::ffi::OsStr>,
+    game_dir: Option<&Path>,
+) -> std::path::PathBuf {
+    asked
+        .filter(|asked| !asked.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| game_dir.map(Path::to_path_buf))
+        .unwrap_or_else(|| ".".into())
+}
+
+/// The precompile works for the title in `title` (its folder), in this
+/// process and those it starts ([`PRECOMPILE_TITLE`]).
+pub(crate) fn precompile_for(title: &Path) {
+    // SAFETY: set before the precompile starts a thread or a process; nothing reads the environment meanwhile.
+    unsafe { std::env::set_var(PRECOMPILE_TITLE, title) };
+}
+
+/// The folder compiled pipelines are kept in for the precompile's title
+/// ([`precompile_title`]), as `run` takes it for that title's executable.
+pub(crate) fn pipelines_folder() -> Result<std::path::PathBuf> {
+    let cfg = leonida_core::Config::load()?;
+    let title = precompile_title(
+        std::env::var_os(PRECOMPILE_TITLE).as_deref(),
+        cfg.game_dir.as_deref(),
+    );
+    pipelines_folder_for(&cfg, &title)
+}
+
+/// The folder compiled pipelines are kept in for the title in `title` (its
+/// folder), as `run` takes it for its executable there ([`pipelines_dir`]):
+/// `LEONIDA_PIPELINE_CACHE_DIR`, else `pipeline_cache_dir` of that title's
+/// settings file, else the cache's `pipelines`.
+pub(crate) fn pipelines_folder_for(
+    cfg: &leonida_core::Config,
+    title: &Path,
+) -> Result<std::path::PathBuf> {
+    pipelines_dir(cfg, &settings_path(cfg, title))
+}
+
 /// The folder compiled pipelines are kept in: `LEONIDA_PIPELINE_CACHE_DIR`,
 /// else `pipeline_cache_dir` of the title's settings file (read here, before
 /// the title starts), else the cache's `pipelines`. A folder asked for that
@@ -341,7 +425,7 @@ pub(crate) fn pipelines_dir(cfg: &leonida_core::Config, settings: &Path) -> Resu
 
 /// Whether warmed graphics pipelines stay resident: `LEONIDA_KEEP_GRAPHICS_PIPELINES`
 /// when set, else `keep_graphics_pipelines` in settings.ini. The variable is read
-/// trimmed, as `LEONIDA_PRELOAD` is: cmd's `set LEONIDA_KEEP_GRAPHICS_PIPELINES=1 && ...`
+/// trimmed: cmd's `set LEONIDA_KEEP_GRAPHICS_PIPELINES=1 && ...`
 /// leaves `1 `, which was read as off with no word. Any value but `0` or `1` is
 /// still off, and is now said.
 fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>) -> bool {
@@ -358,6 +442,78 @@ fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>)
             );
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod precompile_folder_tests {
+    use std::path::Path;
+
+    use super::{pipelines_folder_for, precompile_title, title_folder};
+
+    /// The precompile works for the title it was given (`LEONIDA_PRECOMPILE_TITLE`, set by `leonida first-start
+    /// <exe>`), not `LEONIDA_GAME_DIR` nor the current folder; without one given, `LEONIDA_GAME_DIR`.
+    #[test]
+    fn the_precompile_works_for_the_title_it_was_given() {
+        let (given, game_dir) = (Path::new("D:\\games\\title"), Path::new("E:\\other"));
+        assert_eq!(
+            precompile_title(Some(given.as_os_str()), Some(game_dir)),
+            given
+        );
+        assert_eq!(precompile_title(None, Some(game_dir)), game_dir);
+        assert_eq!(
+            precompile_title(Some("".as_ref()), Some(game_dir)),
+            game_dir
+        );
+        assert_eq!(precompile_title(None, None), Path::new("."));
+        // An executable or `shaders.rpf` names its folder; a folder, itself.
+        let dir = std::env::temp_dir();
+        assert_eq!(title_folder(&dir.join("title.exe")), dir);
+        assert_eq!(title_folder(&dir.join("shaders.rpf")), dir);
+        assert_eq!(title_folder(&dir), dir);
+    }
+
+    /// The precompile's pipelines folder is the one `run` takes for the same executable: `pipeline_cache_dir`
+    /// of that title's settings file, whatever `LEONIDA_GAME_DIR` names.
+    #[test]
+    fn the_pipelines_folder_follows_the_titles_settings() {
+        if std::env::var_os("LEONIDA_PIPELINE_CACHE_DIR").is_some() {
+            eprintln!(
+                "skipped: LEONIDA_PIPELINE_CACHE_DIR is set, it names the folder before the settings do"
+            );
+            return;
+        }
+        let root =
+            std::env::temp_dir().join(format!("leonida-precompile-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (title, other, chosen) = (
+            root.join("title"),
+            root.join("other"),
+            root.join("chosen pipelines"),
+        );
+        for dir in [&title, &other, &root.join("data").join("1234ABCD")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        // The title's manifest gives its id: its settings are in `data\1234ABCD`.
+        std::fs::write(
+            title.join("MicrosoftGame.config"),
+            "<Game><TitleId>1234ABCD</TitleId></Game>",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("data").join("1234ABCD").join("settings.ini"),
+            format!("[layer]\npipeline_cache_dir = {}\n", chosen.display()),
+        )
+        .unwrap();
+        let cfg = leonida_core::Config {
+            game_dir: Some(other.clone()),
+            cache_dir: root.join("cache"),
+            data_dir: root.join("data"),
+        };
+        let folder = pipelines_folder_for(&cfg, &title_folder(&title.join("title.exe"))).unwrap();
+        assert_eq!(folder, std::path::absolute(&chosen).unwrap());
+        assert_ne!(folder, cfg.cache_dir.join("pipelines"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

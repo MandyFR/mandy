@@ -216,8 +216,6 @@
         "menu.when.now": "immédiat",
         "menu.when.reset": "immédiat(reset)",
         "menu.when.start": "proch. lanc.",
-        "overlay.compiling_pipelines": "Compilation des pipelines",
-        "overlay.loading_pipelines": "Chargement du cache des pipelines",
         "pool.alias_pool": "pool alias",
         "pool.bind": "tables de liaison",
         "pool.copies": "copies mémoire",

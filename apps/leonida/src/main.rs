@@ -7,6 +7,8 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+#[cfg(windows)]
+mod first_start;
 mod game_actions;
 mod header;
 mod heap_events;
@@ -24,6 +26,8 @@ mod shader;
 mod shipped;
 mod subrender;
 mod translate;
+#[cfg(windows)]
+mod warm;
 mod ziplogs;
 
 use std::path::PathBuf;
@@ -155,6 +159,10 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
+        /// A script that ran `leonida first-start` itself just before says so: the first start is not run
+        /// again before the title.
+        #[arg(long)]
+        first_start_tried: bool,
         /// The console model the title sees (device type, memory). Without
         /// it, the one chosen in the settings menu, else Series X.
         #[arg(long, value_enum)]
@@ -174,6 +182,52 @@ enum Command {
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
         title_args: Vec<String>,
+    },
+    /// Translate every shader found (as `translate` finds them) into the
+    /// shader cache, so that no run has to: a few minutes, once per change
+    /// of the translator.
+    Shaders {
+        paths: Vec<PathBuf>,
+        /// Worker threads (default: every logical core).
+        #[arg(long)]
+        jobs: Option<usize>,
+    },
+    /// Make the host pipelines of every pipeline the title ever created
+    /// (runs write them down in the pipelines folder, `created-pipelines.bin`),
+    /// so that their blobs are on disk before a run needs one: once per
+    /// change of the translator or the driver. Goes on where it was stopped.
+    #[cfg(windows)]
+    Warm {
+        /// Processes at once (default: two thirds of the logical cores).
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// At most this many pipelines.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Those made before too.
+        #[arg(long)]
+        again: bool,
+        /// Only the pipelines earlier runs drew with (`early-pipelines.txt`;
+        /// nothing on this base writes it yet, so this makes none).
+        #[arg(long)]
+        used: bool,
+        /// (What the processes it starts are given.)
+        #[arg(long, hide = true)]
+        these: Option<String>,
+        /// (With --these: the process that puts them into the pipeline library.)
+        #[arg(long, hide = true)]
+        store: bool,
+        /// The player's game folder (or its `shaders.rpf`): the pipelines folder
+        /// is the one `run` takes for that game (else `LEONIDA_GAME_DIR`'s).
+        #[arg(long)]
+        shaders: Vec<PathBuf>,
+    },
+    /// The first start with the shipped pipeline list: translates the game's shaders and makes every pipeline of
+    /// the list, once per list (`run` does it by itself before the title; this is the same step alone).
+    #[cfg(windows)]
+    FirstStart {
+        /// The title's executable (its folder holds shaders.rpf).
+        game: PathBuf,
     },
     /// Show the paths the environment gives (`LEONIDA_GAME_DIR`,
     /// `LEONIDA_CACHE_DIR`, `LEONIDA_DATA_DIR`) and check them.
@@ -275,6 +329,7 @@ fn main() -> Result<()> {
             unimplemented,
             strict,
             execute,
+            first_start_tried,
             console,
             stream_budget,
             card_budget,
@@ -303,6 +358,17 @@ fn main() -> Result<()> {
                 advisor::check(heap);
                 mods::load_all(host);
             }
+            // The first start with the shipped pipeline list makes every pipeline of it before the title, whatever
+            // started this exe (first_start.rs).
+            // (On this base: after the settings menu's choices, which `run` puts in the environment: the first
+            // start's processes then name their blobs and manifest as the game does.)
+            // (On this base: only when the title really starts, `--execute`.)
+            #[cfg(windows)]
+            if execute {
+                first_start::before_title(&exe, first_start_tried);
+            }
+            #[cfg(not(windows))]
+            let _ = first_start_tried;
             run::run(
                 &exe,
                 unimplemented,
@@ -314,6 +380,29 @@ fn main() -> Result<()> {
                 &title_args,
             )
         }
+        Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
+        #[cfg(windows)]
+        Command::Warm {
+            jobs,
+            limit,
+            again,
+            used,
+            these,
+            store,
+            shaders,
+        } => {
+            // On this base: the game's folder given names the pipelines folder as `run` takes it for that
+            // game (its processes inherit it).
+            if these.is_none()
+                && let Some(game) = shaders.first()
+            {
+                run::precompile_for(&run::title_folder(game));
+            }
+            warm::run(jobs, limit, again, used, these, store, &shaders)
+        }
+        #[cfg(windows)]
+        // On this base: the pipelines folder is the one `run` takes for this executable (`first_start::ensure`).
+        Command::FirstStart { game } => first_start::run(&game),
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]

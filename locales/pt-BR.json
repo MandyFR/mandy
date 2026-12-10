@@ -212,8 +212,6 @@
         "menu.when.now": "agora",
         "menu.when.reset": "agora(reinicia)",
         "menu.when.start": "próx. início",
-        "overlay.compiling_pipelines": "Compilando pipelines",
-        "overlay.loading_pipelines": "Carregando cache de pipelines",
         "pool.alias_pool": "pool alias compart.",
         "pool.bind": "bind scratch/tabelas",
         "pool.copies": "cópias de memória",

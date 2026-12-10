@@ -82,14 +82,10 @@ Since **v1.1.8 (#852)**, `leonida.exe` automatically prefers high-performance ha
 >
 > **Prefer separate one-click launchers for KB+M, Xbox, and PlayStation gamepads?** See [docs/launchers/README.md](launchers/README.md) for pure-ASCII `.bat` templates with matching on-screen prompts (`keys` / `xbox` / `playstation` + DualSense adaptive triggers).
 
-### Step 5 — Wait for Shader Precompilation at Startup!
-On first launch (or after clearing `Leonida\cache`), **all keyboard, mouse, and controller input is intentionally held** until the pipeline compilation counter at the top of the window reaches 100%. Once `play.log` prints:
-```text
-pipelines: every queued one is made, the title gets its input
-```
-your controller, keyboard, and mouse will immediately work!
+### Step 5 — The First Start Prepares the Pipelines
+Before the game window opens the first time, `leonida.exe` puts the pipeline list shipped with it (`shipped-pipelines.bin`) into your pipeline lists, translates the game's shaders and makes every listed pipeline, in processes of its own (`leonida.exe first-start`); the console or the launcher shows the progress. It is done once per shipped list, and again for a new leonida build or driver: after a new build that pass goes over the whole list again and compiles only what changed; after a driver update it compiles the whole list again (compiled pipelines are kept per driver). When nothing is due, the start says `pipelines: the list was made before, nothing to make` and goes on. In the game, only a pipeline the list never saw is compiled, when the game first needs it; it is listed for the next start. The first start needs `shipped-pipelines.bin` beside `leonida.exe`: without it, it does nothing.
 
-Right after the counter reaches 100%, the title lands on its idle screen, which can look like a plain grey screen that waits for a **Start** press — that is expected, not a hang. Press **Enter** (keyboard) or **Start**/**A** (controller) to continue to the title menu.
+Right after the title starts, it lands on its idle screen, which can look like a plain grey screen that waits for a **Start** press — that is expected, not a hang. Press **Enter** (keyboard) or **Start**/**A** (controller) to continue to the title menu.
 
 ---
 

@@ -213,8 +213,6 @@
         "menu.when.now": "subito",
         "menu.when.reset": "subito, ripristina",
         "menu.when.start": "prossimo avvio",
-        "overlay.compiling_pipelines": "Compilazione delle pipeline",
-        "overlay.loading_pipelines": "Caricamento delle pipeline",
         "pool.alias_pool": "pool alias, condiviso",
         "pool.bind": "bind scratch, tabelle",
         "pool.copies": "copie memoria gioco",

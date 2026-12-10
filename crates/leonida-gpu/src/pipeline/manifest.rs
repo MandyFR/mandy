@@ -47,8 +47,11 @@ const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
-/// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 15] = [
+/// runtime knobs, logging, this switch itself, the precompile's before the
+/// title (`leonida first-start`, `leonida warm`: set in its processes and not
+/// in the game's, or holding a launcher's process id), and the run's folders
+/// (the blobs' own folder is a part of its own, [`Parts::dir`]).
+const RUNTIME_ONLY: [&str; 23] = [
     "LEONIDA_PRELOAD",
     "LEONIDA_KEEP_GRAPHICS_PIPELINES",
     "LEONIDA_KEEP_DRAWN_PIPELINES",
@@ -64,9 +67,81 @@ const RUNTIME_ONLY: [&str; 15] = [
     "LEONIDA_TRACY_FINE",
     "LEONIDA_TRACY_WAIT",
     "LEONIDA_WARM_MANIFEST",
+    "LEONIDA_STOP_MARKER",
+    "LEONIDA_FIRST_START_TRIED",
+    "LEONIDA_PIPELINE_LEARN",
+    "LEONIDA_PIPELINE_BOOK",
+    "LEONIDA_PRECOMPILE_TITLE",
+    "LEONIDA_DATA_DIR",
+    "LEONIDA_GAME_DIR",
+    "LEONIDA_CACHE_DIR",
+];
+/// Nor do the settings menu's choices (`run::menu_choices` in `leonida`:
+/// the controls, the prompts, the pad's triggers, lightbar and rumble, the
+/// panels, the picture's mode and stretch, frame generation's backend and
+/// unlocker, the advisor) and the launchers' input and bookkeeping variables
+/// (`docs/launchers`): they change the presentation, the panels and the
+/// input, not a pipeline's translation, and a player who changes one keeps
+/// the manifest (and the precompile's marks, `super::book::fingerprint`).
+const MENU_AND_LAUNCHER: [&str; 25] = [
+    "LEONIDA_CONTROLS",
+    "LEONIDA_PROMPTS",
+    "LEONIDA_DS_TRIGGERS",
+    "LEONIDA_DS_TRIGGER_STRENGTH",
+    "LEONIDA_DS_LIGHTBAR",
+    "LEONIDA_DS_HAPTICS",
+    "LEONIDA_HAPTICS_GAIN_DB",
+    "LEONIDA_MFG_UNLOCKER",
+    "LEONIDA_FG_BACKEND",
+    "LEONIDA_PERF_OVERLAY",
+    "LEONIDA_NO_ADVISOR",
+    "LEONIDA_STRETCH",
+    "LEONIDA_DISPLAY_MODE",
+    "LEONIDA_PANEL_CORNER",
+    "LEONIDA_PANEL_OPACITY",
+    "LEONIDA_PANEL_SMALL_DETAIL",
+    "LEONIDA_PANEL_SCALE",
+    "LEONIDA_PANEL_COLOR",
+    "LEONIDA_KEYBOARD_DRIVING",
+    "LEONIDA_MOUSE_CAMERA",
+    "LEONIDA_VEHICLE_AUTO_CENTER",
+    "LEONIDA_CONTROLS_INI",
+    "LEONIDA_ROOT",
+    "LEONIDA_OLD_CP",
+    "LEONIDA_GAME_EXE",
+];
+/// Nor do the other variables beta's launcher (`launcher/src-tauri`), the docs
+/// launchers and the controls' store set: the upscalers' and frame
+/// generation's files (read when those are made, never for a title
+/// pipeline), the overlay, input, the storage cache, the sub-render threads,
+/// and those this runtime does not read at all (`LAZY_PIPELINES`, `RT`,
+/// `MIP_BIAS`, `ULTRAWIDE`, `OWNED`, the DLSS INT8 pair, `OVERLAY_THEME`,
+/// `MNK_BINDINGS`, `NV_PROFILE`; a sampler's bias would be in the static
+/// samplers' part of its own).
+const LAUNCHER_ONLY: [&str; 20] = [
+    "LEONIDA_DLSS_PRESET",
+    "LEONIDA_DLSS_INT8",
+    "LEONIDA_DLSS_INT8_DIR",
+    "LEONIDA_DLSS_PATH",
+    "LEONIDA_FSR_PATH",
+    "LEONIDA_STREAMLINE_DIR",
+    "LEONIDA_OVERLAY_THEME",
+    "LEONIDA_OWNED",
+    "LEONIDA_ULTRAWIDE",
+    "LEONIDA_SUBRENDER_WORKERS",
+    "LEONIDA_DSTORAGE_CACHE_GB",
+    "LEONIDA_MNK_BINDINGS",
+    "LEONIDA_LAZY_PIPELINES",
+    "LEONIDA_RT",
+    "LEONIDA_MIP_BIAS",
+    "LEONIDA_NV_PROFILE",
+    "LEONIDA_MFG_UNLOCKER_DLL",
+    "LEONIDA_MOUSE_SENS",
+    "LEONIDA_MOUSE_INVERT_Y",
+    "LEONIDA_WHEEL_SCROLL_INVERT",
 ];
 /// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LEONIDA_PRELOAD_", "LEONIDA_LOG_"];
+const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LEONIDA_PRELOAD_", "LEONIDA_LOG_", "LEONIDA_WARM_"];
 
 /// `LEONIDA_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,6 +199,8 @@ struct Loaded {
     mode: Mode,
     path: PathBuf,
     identity: [u8; IDENTITY],
+    /// This run's parts' digests, written beside the manifest ([`PARTS_FILE`]).
+    digests: Vec<(String, String)>,
     state: Mutex<State>,
 }
 
@@ -141,8 +218,9 @@ fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
     loaded.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Reads the manifest of this build, if it is on (`make::listed`, before
-/// the listed pipelines are queued; until then every pipeline is made as
+/// Reads the manifest of this build, if it is on (at the title's first
+/// creation, `make::first_creation`, and in the precompile's processes,
+/// `super::book::load_manifest`; until then every pipeline is made as
 /// without one). Hashes the executable, on the calling thread.
 pub(crate) fn load() {
     if MANIFEST.get().is_some() {
@@ -158,12 +236,28 @@ pub(crate) fn load() {
         return;
     };
     let began = std::time::Instant::now();
-    let Some(identity) = identity_now(dir) else { return };
+    let Some(parts) = parts_now(dir) else { return };
+    let (identity, digests) = (parts.identity(), parts.digests());
     let path = dir.join(FILE);
     let (entries, found) = match std::fs::read(&path) {
         Ok(bytes) => match decode(&bytes, &identity) {
             Some(entries) => (entries, "this build's"),
-            None => (Entries::new(), "another build's, replaced at the next save"),
+            None => {
+                // Said at info: a manifest this process does not read (another identity) costs a description of
+                // each pipeline it would pass over, and makes the first start run again: that shows nowhere else.
+                let written = std::fs::read_to_string(dir.join(PARTS_FILE)).unwrap_or_default();
+                let file_identity = bytes.get(MAGIC.len()..HEADER).map(|id| {
+                    blake3::Hash::from_bytes(id.try_into().unwrap_or([0; 32])).to_hex()[..16]
+                        .to_owned()
+                });
+                tracing::info!(
+                    this_run = %&blake3::Hash::from_bytes(identity).to_hex()[..16],
+                    file = file_identity.as_deref().unwrap_or("unreadable"),
+                    differing = %differing(&digests, &parse_digests(&written)).join(", "),
+                    "pipeline warm manifest: written for another identity, not used (replaced at the next save)"
+                );
+                (Entries::new(), "another build's, replaced at the next save")
+            }
         },
         Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
         Err(e) => {
@@ -172,7 +266,16 @@ pub(crate) fn load() {
         }
     };
     let count = entries.len();
-    let loaded = Loaded { mode, path, identity, state: Mutex::new(State { entries, dirty: false }) };
+    let loaded = Loaded {
+        mode,
+        path,
+        identity,
+        digests,
+        state: Mutex::new(State {
+            entries,
+            dirty: false,
+        }),
+    };
     if MANIFEST.set(loaded).is_err() {
         return;
     }
@@ -180,8 +283,73 @@ pub(crate) fn load() {
     if count > 0 {
         tracing::info!(entries = count, ?mode, ms, "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed");
     } else {
-        tracing::debug!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
+        // At info: a run that finds none (no precompile for this build, or its manifest not written) says so.
+        tracing::info!(
+            file = found,
+            ?mode,
+            ms,
+            "pipeline warm manifest: no entries"
+        );
     }
+}
+
+/// The pipelines named by this run's manifest on disk for the blobs in `dir`
+/// (written by a run or a precompile of this build); `None` without one.
+pub(super) fn entries_on_disk_for(dir: &Path) -> Option<usize> {
+    if !on_disk_for(dir) {
+        return None;
+    }
+    let len = std::fs::metadata(dir.join(FILE)).ok()?.len() as usize;
+    Some(len.saturating_sub(HEADER) / RECORD)
+}
+
+/// The identity of the manifest loaded in this process ([`load`]), in hex:
+/// `None` while none is loaded.
+pub(super) fn loaded_identity_hex() -> Option<String> {
+    MANIFEST.get().map(|loaded| {
+        blake3::Hash::from_bytes(loaded.identity)
+            .to_hex()
+            .to_string()
+    })
+}
+
+/// The settings this process's manifest identity takes in ([`blob_env`]),
+/// as one digest: the same in the game and in the precompile's processes, or
+/// they name two manifests.
+pub(super) fn env_hex() -> String {
+    let mut hash = blake3::Hasher::new();
+    for (key, value) in blob_env(std::env::vars_os()) {
+        hash.update(&(key.len() as u64).to_le_bytes());
+        hash.update(&key);
+        hash.update(&(value.len() as u64).to_le_bytes());
+        hash.update(&value);
+    }
+    hash.finalize().to_hex().to_string()
+}
+
+/// The identity of this run's manifest for the blobs in `dir`, in hex
+/// ([`Parts`]): what the precompile's marks of pipelines made follow
+/// (`super::book::fingerprint`). `None` if the executable cannot be read.
+pub(super) fn identity_hex(dir: &Path) -> Option<String> {
+    identity_now(dir).map(|identity| blake3::Hash::from_bytes(identity).to_hex().to_string())
+}
+
+/// Whether the manifest of this run's identity for the blobs in `dir` is on
+/// disk (written by a run or a precompile of this build).
+pub(super) fn on_disk_for(dir: &Path) -> bool {
+    let Some(identity) = identity_now(dir) else {
+        return false;
+    };
+    let mut head = [0u8; HEADER];
+    std::fs::File::open(dir.join(FILE))
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))
+        .is_ok_and(|()| &head[..MAGIC.len()] == MAGIC && head[MAGIC.len()..] == identity[..])
+}
+
+/// Leonida (this base): whether `LEONIDA_WARM_MANIFEST` leaves the manifest on (any mode but [`Mode::Off`]), read
+/// now: without it no manifest is written, by the game or by the precompile's store.
+pub(super) fn switched_on() -> bool {
+    parse_mode(std::env::var_os("LEONIDA_WARM_MANIFEST").as_deref()) != Mode::Off
 }
 
 /// The mode of a loaded manifest; [`Mode::Off`] without one.
@@ -270,6 +438,13 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
     let bytes = encode(&loaded.identity, entries);
     match write_whole(&loaded.path, &bytes) {
         Ok(()) => {
+            // Beside it, its parts' digests: a run of another identity says which differ ([`load`]).
+            if let Some(dir) = loaded.path.parent() {
+                let _ = write_whole(
+                    &dir.join(PARTS_FILE),
+                    digests_text(&loaded.digests).as_bytes(),
+                );
+            }
             tracing::debug!(
                 entries = count,
                 skipped = SKIPPED.load(Ordering::Relaxed),
@@ -383,7 +558,35 @@ struct Parts {
     env: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
+/// The file beside the manifest that holds its parts' digests
+/// ([`Parts::digests`]): a manifest of another identity then says which parts
+/// differ.
+const PARTS_FILE: &str = "warm-manifest-v1.parts.txt";
+
 impl Parts {
+    /// Each part's digest, by name; the settings one by one (`env <name>`).
+    fn digests(&self) -> Vec<(String, String)> {
+        let hex = |bytes: &[u8]| blake3::hash(bytes).to_hex()[..16].to_owned();
+        let mut driver = vec![u8::from(self.driver.is_some())];
+        driver.extend_from_slice(&self.driver.unwrap_or(0).to_le_bytes());
+        driver.push(u8::from(self.blackwell));
+        let mut all = vec![
+            ("dir".to_owned(), hex(&self.dir)),
+            ("exe".to_owned(), hex(&self.exe)),
+            ("translation".to_owned(), hex(&self.translation)),
+            ("diagnostics".to_owned(), hex(&[u8::from(self.diagnostics)])),
+            ("replacements".to_owned(), hex(&self.replacements)),
+            ("driver".to_owned(), hex(&driver)),
+            ("samplers".to_owned(), hex(self.samplers)),
+            ("d3d12".to_owned(), hex(&self.modules[0])),
+            ("d3d12core".to_owned(), hex(&self.modules[1])),
+        ];
+        for (key, value) in &self.env {
+            all.push((format!("env {}", String::from_utf8_lossy(key)), hex(value)));
+        }
+        all
+    }
+
     fn identity(&self) -> [u8; IDENTITY] {
         let mut hash = blake3::Hasher::new();
         let mut part = |bytes: &[u8]| {
@@ -413,8 +616,60 @@ impl Parts {
     }
 }
 
+/// [`Parts::digests`] as written beside the manifest, a line each.
+fn digests_text(digests: &[(String, String)]) -> String {
+    digests
+        .iter()
+        .map(|(name, hex)| format!("{name}={hex}\n"))
+        .collect()
+}
+
+/// [`digests_text`] read back.
+fn parse_digests(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(n, h)| (n.to_owned(), h.to_owned()))
+        .collect()
+}
+
+/// The names of the parts whose digests differ between this run's (`now`) and
+/// those written beside a manifest (`then`), a setting set on one side only
+/// included.
+fn differing(now: &[(String, String)], then: &[(String, String)]) -> Vec<String> {
+    use std::collections::HashMap;
+    if then.is_empty() {
+        return vec!["unknown (no parts written beside it)".to_owned()];
+    }
+    let then_map: HashMap<&str, &str> =
+        then.iter().map(|(n, h)| (n.as_str(), h.as_str())).collect();
+    let now_map: HashMap<&str, &str> = now.iter().map(|(n, h)| (n.as_str(), h.as_str())).collect();
+    // The fixed parts in their order, then the settings by name.
+    let fixed = now
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .filter(|n| !n.starts_with("env "));
+    let mut settings: Vec<&str> = now_map
+        .keys()
+        .chain(then_map.keys())
+        .copied()
+        .filter(|n| n.starts_with("env "))
+        .collect();
+    settings.sort_unstable();
+    settings.dedup();
+    fixed
+        .chain(settings)
+        .filter(|n| now_map.get(n) != then_map.get(n))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// This run's identity, `None` (no manifest) if the executable cannot be read.
 fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
+    parts_now(dir).map(|parts| parts.identity())
+}
+
+/// This run's [`Parts`], `None` if the executable cannot be read.
+fn parts_now(dir: &Path) -> Option<Parts> {
     let exe = match exe_hash() {
         Ok(exe) => exe,
         Err(e) => {
@@ -436,7 +691,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
         env: blob_env(std::env::vars_os()),
     };
-    Some(parts.identity())
+    Some(parts)
 }
 
 /// The settings a translation runs with, as the shader cache's identity
@@ -539,6 +794,8 @@ fn affects_blobs(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
     (key.starts_with("LEONIDA_") || key.starts_with("VKD3D_"))
         && !RUNTIME_ONLY.contains(&key.as_str())
+        && !MENU_AND_LAUNCHER.contains(&key.as_str())
+        && !LAUNCHER_ONLY.contains(&key.as_str())
         && !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
 }
 
@@ -651,6 +908,159 @@ mod tests {
         }
         for knob in RUNTIME_ONLY {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
+        }
+    }
+
+    /// The first start's and the precompile's switches (`leonida
+    /// first-start`, `leonida warm`) are set in their processes and not in
+    /// the game's (`LEONIDA_WARM_AUTO_USED=0`), or hold a launcher's process
+    /// id (the stop marker's path): a blob's name follows from none of them,
+    /// so the game reads the manifest the precompile wrote.
+    #[test]
+    fn the_precompiles_switches_change_no_blob_name() {
+        let switches = [
+            "LEONIDA_STOP_MARKER",
+            "LEONIDA_FIRST_START_TRIED",
+            "LEONIDA_PIPELINE_LEARN",
+            "LEONIDA_PIPELINE_BOOK",
+            "LEONIDA_PRECOMPILE_TITLE",
+            "LEONIDA_WARM_AUTO_USED",
+            "LEONIDA_WARM_START_RETRY",
+            "LEONIDA_WARM_ROUNDS",
+            "LEONIDA_WARM_BY_CONTENT",
+            "LEONIDA_WARM_LIBRARY",
+        ];
+        for switch in switches {
+            assert!(!affects_blobs(OsStr::new(switch)), "{switch}");
+        }
+        let base = [(
+            OsString::from("LEONIDA_SHADER_REPLACE"),
+            OsString::from("1"),
+        )];
+        let with = base.iter().cloned().chain(
+            switches
+                .iter()
+                .map(|k| (OsString::from(k), OsString::from("C:/t/x 7.flag"))),
+        );
+        assert_eq!(blob_env(with), blob_env(base.into_iter()));
+    }
+
+    /// The settings menu's choices (`run::menu_choices`) and the launcher's input and bookkeeping variables
+    /// change only the picture's presentation, the panel and the input: no blob's name follows them, so changing
+    /// a control setting or a launcher keeps the manifest. A variable that is none of these still changes it.
+    #[test]
+    fn the_menus_and_the_launchers_settings_change_no_blob_name() {
+        for setting in MENU_AND_LAUNCHER {
+            assert!(!affects_blobs(OsStr::new(setting)), "{setting}");
+        }
+        for setting in [
+            "LEONIDA_CONTROLS",
+            "leonida_prompts",
+            "LEONIDA_PANEL_COLOR",
+            "LEONIDA_MOUSE_CAMERA",
+        ] {
+            assert!(!affects_blobs(OsStr::new(setting)), "{setting}");
+        }
+        let base = [(
+            OsString::from("LEONIDA_SHADER_REPLACE"),
+            OsString::from("1"),
+        )];
+        let changed = base.iter().cloned().chain([
+            (OsString::from("LEONIDA_CONTROLS"), OsString::from("mnk")),
+            (OsString::from("LEONIDA_PROMPTS"), OsString::from("keys")),
+        ]);
+        assert_eq!(blob_env(changed), blob_env(base.iter().cloned()));
+        // A setting of the translation or of the host still does.
+        for setting in [
+            "LEONIDA_SHADER_REPLACE",
+            "LEONIDA_HOST_FLOAT",
+            "VKD3D_CONFIG",
+        ] {
+            assert!(affects_blobs(OsStr::new(setting)), "{setting}");
+        }
+    }
+
+    /// Leonida (this base): the other variables beta's launcher (`launcher/src-tauri`), the docs launchers and the
+    /// controls' store set change no blob name: the upscalers' and frame generation's files, the overlay, input,
+    /// the storage cache, the sub-render threads, and those this runtime does not read at all. A player who
+    /// changes one keeps the precompile's manifest.
+    #[test]
+    fn the_launchers_other_settings_change_no_blob_name() {
+        for setting in [
+            "LEONIDA_DLSS_PRESET",
+            "LEONIDA_DLSS_INT8",
+            "LEONIDA_DLSS_INT8_DIR",
+            "LEONIDA_DLSS_PATH",
+            "LEONIDA_FSR_PATH",
+            "LEONIDA_STREAMLINE_DIR",
+            "LEONIDA_OVERLAY_THEME",
+            "LEONIDA_OWNED",
+            "LEONIDA_ULTRAWIDE",
+            "LEONIDA_SUBRENDER_WORKERS",
+            "LEONIDA_DSTORAGE_CACHE_GB",
+            "LEONIDA_MNK_BINDINGS",
+            "LEONIDA_LAZY_PIPELINES",
+            "LEONIDA_RT",
+            "LEONIDA_MIP_BIAS",
+            "LEONIDA_NV_PROFILE",
+            "LEONIDA_MFG_UNLOCKER_DLL",
+            "LEONIDA_MOUSE_SENS",
+            "LEONIDA_MOUSE_INVERT_Y",
+            "LEONIDA_WHEEL_SCROLL_INVERT",
+        ] {
+            assert!(!affects_blobs(OsStr::new(setting)), "{setting}");
+        }
+        assert!(affects_blobs(OsStr::new("LEONIDA_SHADER_REPLACE")));
+    }
+
+    /// Where the cache, the data and the game are (the run's folders) changes no blob's name: the blobs' own
+    /// folder is a part of its own. Two runs of one build with other data folders read one manifest.
+    #[test]
+    fn the_runs_folders_change_no_blob_name() {
+        for setting in ["LEONIDA_DATA_DIR", "LEONIDA_GAME_DIR", "LEONIDA_CACHE_DIR"] {
+            assert!(!affects_blobs(OsStr::new(setting)), "{setting}");
+        }
+    }
+
+    /// A manifest of another identity says which of its parts differ from this run's, from the digests
+    /// written beside it, and names the settings that differ.
+    #[test]
+    fn a_manifest_of_another_identity_says_which_parts_differ() {
+        let mut now = sample_parts();
+        let then = now.clone();
+        assert!(differing(&now.digests(), &then.digests()).is_empty());
+        now.translation = [7; 32];
+        now.env
+            .push((b"LEONIDA_NEW_SETTING".to_vec(), b"1".to_vec()));
+        now.env.retain(|(k, _)| k != b"LEONIDA_SHADER_REPLACE");
+        let text = digests_text(&then.digests());
+        assert_eq!(
+            differing(&now.digests(), &parse_digests(&text)),
+            [
+                "translation",
+                "env LEONIDA_NEW_SETTING",
+                "env LEONIDA_SHADER_REPLACE"
+            ]
+        );
+        // Nothing written beside it (a manifest of an older build): said as unknown.
+        assert_eq!(
+            differing(&now.digests(), &parse_digests("")),
+            ["unknown (no parts written beside it)"]
+        );
+    }
+
+    fn sample_parts() -> Parts {
+        Parts {
+            dir: b"C:/cache/pipelines/blobs-windows-v1-x".to_vec(),
+            exe: [1; 32],
+            translation: [2; 32],
+            diagnostics: false,
+            replacements: [3; 32],
+            driver: Some(1),
+            blackwell: false,
+            samplers: b"title places",
+            modules: [b"d3d12.dll".to_vec(), b"D3D12Core.dll".to_vec()],
+            env: vec![(b"LEONIDA_SHADER_REPLACE".to_vec(), b"1".to_vec())],
         }
     }
 
