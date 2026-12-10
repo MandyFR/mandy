@@ -364,9 +364,7 @@ fn main() -> Result<()> {
             // start's processes then name their blobs and manifest as the game does.)
             // (On this base: only when the title really starts, `--execute`.)
             #[cfg(windows)]
-            if execute {
-                first_start::before_title(&exe, first_start_tried);
-            }
+            first_start_before_title(&exe, execute, first_start_tried);
             #[cfg(not(windows))]
             let _ = first_start_tried;
             run::run(
@@ -420,6 +418,15 @@ fn main() -> Result<()> {
             exes,
             |code| std::process::exit(code),
         ),
+    }
+}
+
+/// `run`'s first start before the title ([`first_start::before_title`]): only when the title really starts
+/// (`--execute`), and `--first-start-tried` given on to it. (In a function of its own for its test.)
+#[cfg(windows)]
+fn first_start_before_title(exe: &std::path::Path, execute: bool, first_start_tried: bool) {
+    if execute {
+        first_start::before_title(exe, first_start_tried);
     }
 }
 
@@ -543,6 +550,35 @@ mod tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         assert_eq!(describe_game_dir(Some(dir)), dir.display().to_string());
         assert!(describe_game_dir(Some(&dir.join("Cargo.toml"))).contains("expected a directory"));
+    }
+
+    /// `run --execute` starts the first start's process before the title, `--first-start-tried` keeps it from
+    /// starting, and `run` without `--execute` never starts it: from the command line as it is read, through what
+    /// `main` calls. (The process is this test program, which runs no test on `first-start <name>`; the shipped list
+    /// is the source tree's.)
+    #[cfg(windows)]
+    #[test]
+    fn runs_command_line_decides_whether_the_first_start_starts() {
+        let started = |options: &[&str]| {
+            let args = ["leonida", "run", "no_test_is_named_so"];
+            let cli = Cli::try_parse_from(args.iter().chain(options)).unwrap();
+            let super::Command::Run {
+                exe,
+                execute,
+                first_start_tried,
+                ..
+            } = cli.command
+            else {
+                panic!("{options:?}: not run");
+            };
+            let _ = crate::warm::tests::started_in_job();
+            super::first_start_before_title(&exe, execute, first_start_tried);
+            crate::warm::tests::started_in_job().len()
+        };
+        assert_eq!(started(&["--execute"]), 1, "run --execute");
+        let tried = ["--execute", "--first-start-tried"];
+        assert_eq!(started(&tried), 0, "--first-start-tried");
+        assert_eq!(started(&[]), 0, "without --execute");
     }
 }
 
