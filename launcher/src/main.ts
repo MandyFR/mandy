@@ -1156,7 +1156,137 @@ function renderQuickGraphicsInner(): string {
         renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate),
       )}
     </div>
-    ${renderMfgBannerOnPlay()}`
+    ${renderMfgBannerOnPlay()}
+    ${renderFgToolsOnPlay()}
+    ${renderRecommendOnPlay()}`
+}
+
+/** `leonida recommend`: the settings that work best on this PC beside what is set now. */
+interface RecommendLine {
+  key: string
+  launcher_option: string | null
+  current: string
+  proposed: string
+  change: boolean
+  reason: string
+}
+interface RecommendReport {
+  new_install: boolean
+  answer: string | null
+  settings: RecommendLine[]
+  changes: number
+  hardware: { summary: string }
+}
+let recommendReport: RecommendReport | null = null
+let recommendBusy = false
+
+async function refreshRecommend(): Promise<void> {
+  if (!config.paths.leonidaExe || !config.paths.gameDir) return
+  try {
+    recommendReport = await invoke<RecommendReport | null>('recommend', { config, action: 'read' })
+  } catch {
+    recommendReport = null
+  }
+  if (tab === 'Play') updateQuickGraphics()
+}
+
+/** The launcher's own options among the proposed lines (console, budgets): the launcher passes them on the command
+ * line, which wins over the settings file, so they are set here too. */
+function applyRecommendedLauncherOptions(lines: RecommendLine[]): void {
+  for (const line of lines) {
+    if (!line.change || !line.launcher_option) continue
+    if (line.launcher_option === 'console') setLaunchOptionValue('console', line.proposed)
+    else if (line.launcher_option === 'stream_budget' || line.launcher_option === 'card_budget') {
+      const mb = Number.parseInt(line.proposed, 10)
+      setLaunchOptionValue(line.launcher_option === 'stream_budget' ? 'streamBudget' : 'cardBudget', Number.isFinite(mb) ? mb : null)
+    }
+  }
+}
+
+async function answerRecommend(action: 'apply' | 'decline'): Promise<void> {
+  if (recommendBusy || !recommendReport) return
+  recommendBusy = true
+  const lines = recommendReport.settings
+  try {
+    const report = await invoke<RecommendReport | null>('recommend', { config, action })
+    if (action === 'apply') applyRecommendedLauncherOptions(lines)
+    recommendReport = report
+    setNotice(action === 'apply' ? t('Recommended settings applied.') : t('Kept your settings.'))
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    recommendBusy = false
+    if (tab === 'Play') updateQuickGraphics()
+  }
+}
+
+/** Offered once, on a new install the player has not answered yet, when something would change. */
+function renderRecommendOnPlay(): string {
+  const r = recommendReport
+  if (!r || !r.new_install || r.answer !== null || r.changes === 0) return ''
+  const changed = r.settings.filter(line => line.change)
+  const items = changed
+    .slice(0, 6)
+    .map(line => `<li><code>${esc(line.key)}</code> → <strong>${esc(line.proposed)}</strong> <span class="mfg-inline-sub">${esc(line.reason)}</span></li>`)
+    .join('')
+  return `
+    <div class="mfg-inline-bar">
+      <div class="mfg-inline-info">
+        <span class="dot ok"></span>
+        <span>
+          <strong>${esc(t('Recommended settings for this PC'))}</strong>
+          <span class="mfg-inline-sub">${esc(r.hardware.summary)}</span>
+          <ul class="recommend-list">${items}</ul>
+        </span>
+      </div>
+      <div class="mfg-inline-actions">
+        <button type="button" class="btn sm" data-action="recommend-decline"${recommendBusy ? ' disabled' : ''}>${esc(t('No thanks'))}</button>
+        <button type="button" class="btn sm primary" data-action="recommend-apply"${recommendBusy ? ' disabled' : ''}>${esc(t('Apply'))}</button>
+      </div>
+    </div>`
+}
+
+/** `leonida fg-tools --json`: what the game would find for frame generation (an MFG Unlocker or OptiScaler beside
+ * it) and what it would do with them. Null when this leonida.exe cannot say. */
+interface FgTools {
+  card: string
+  mfg_unlocker: { path: string; version: string | null } | null
+  optiscaler: { path: string; version: string | null } | null
+  lines: { level: 'info' | 'warn'; text: string }[]
+  summary: string
+}
+let fgTools: FgTools | null = null
+
+async function refreshFgTools(): Promise<void> {
+  if (!config.paths.leonidaExe) return
+  try {
+    fgTools = await invoke<FgTools | null>('fg_tools', { config })
+  } catch {
+    fgTools = null
+  }
+  if (tab === 'Play') updateQuickGraphics()
+}
+
+/** A line under the frame generation settings when a tool of the player's own (an MFG Unlocker or OptiScaler) sits
+ * beside the game: what was found and what the game will do with it, in the game's words, its warnings first. */
+function renderFgToolsOnPlay(): string {
+  const found = fgTools
+  if (!found || (!found.mfg_unlocker && !found.optiscaler)) return ''
+  const warns = found.lines.filter(line => line.level === 'warn')
+  const names = [
+    found.optiscaler ? `OptiScaler${found.optiscaler.version ? ` ${found.optiscaler.version}` : ''}` : '',
+    found.mfg_unlocker ? `MFG Unlocker${found.mfg_unlocker.version ? ` ${found.mfg_unlocker.version}` : ''}` : '',
+  ].filter(Boolean)
+  return `
+    <div class="mfg-inline-bar${warns.length ? ' is-missing' : ''}">
+      <div class="mfg-inline-info">
+        <span class="dot ${warns.length ? 'warn' : 'ok'}"></span>
+        <span>
+          <strong>${esc(t('Found beside the game'))}: ${esc(names.join(', '))}</strong>
+          <span class="mfg-inline-sub">${esc(warns.length ? warns[0].text : found.summary)}</span>
+        </span>
+      </div>
+    </div>`
 }
 
 function updateQuickGraphics(): void {
@@ -3372,6 +3502,7 @@ function setLanguage(value: string): void {
 
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
   Object.assign(config.launch, { [key]: value })
+  if (key === 'useMfgUnlocker') void refreshFgTools()
   const field = launchFields.find(f => f.key === key)
   const label = key === 'resolution' ? t('Resolution') : field?.label ?? key
   const valStr =
@@ -3975,6 +4106,12 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       drawSettingsTabContent()
       break
     }
+    case 'recommend-apply':
+      void answerRecommend('apply')
+      break
+    case 'recommend-decline':
+      void answerRecommend('decline')
+      break
     case 'apply-best-preset':
       applyBestPreset()
       break
@@ -5020,6 +5157,8 @@ async function main(): Promise<void> {
   }
   if (!setupSeen) selectTab('Setup')
   else void refreshSetup()
+  void refreshFgTools()
+  void refreshRecommend()
 
   void invoke<Hardware>('hardware_info')
     .then(result => {

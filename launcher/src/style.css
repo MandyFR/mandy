@@ -1455,6 +1455,13 @@ dd {
   color: var(--fg-muted);
 }
 
+.recommend-list {
+  margin: 8px 0 0;
+  padding-left: 16px;
+  display: grid;
+  gap: 4px;
+}
+
 .mfg-inline-actions {
   display: flex;
   align-items: center;

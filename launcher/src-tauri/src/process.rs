@@ -268,6 +268,34 @@ fn game_language(config: &Config, data_dir: &Path) -> Option<&'static str> {
 }
 
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
+    let mut child = prepare_env(config, root, kind)?;
+    if kind != Kind::Play {
+        return Ok(child);
+    }
+    let (paths, launch) = (&config.paths, &config.launch);
+    child
+        .arg("run")
+        .arg(paths.game_dir.join(GAME_EXE))
+        .arg("--execute")
+        .args(["--console", &launch.console]);
+    for (flag, value) in [
+        ("--stream-budget", launch.stream_budget),
+        ("--card-budget", launch.card_budget),
+    ] {
+        if let Some(value) = value {
+            child.arg(flag).arg(value.to_string());
+        }
+    }
+    child.arg("--");
+    if launch.skip_intro {
+        child.arg("-skipToIIS");
+    }
+    Ok(child)
+}
+
+/// The child with what PLAY says to the game in its environment (and, for the shader and profile tools, their
+/// arguments too); `prepare_command` adds PLAY's own arguments.
+fn prepare_env(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
     let paths = &config.paths;
     let mut child = command(&paths.leonida_exe);
     child.current_dir(root);
@@ -380,6 +408,10 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
                 eprintln!("could not write {}: {error}", ini.display());
             }
         }
+    } else if !launch.use_mfg_unlocker {
+        // The player's "off" is said to the game: it finds an unlocker in `mfg\` by itself and would turn it on
+        // for an RTX 20/30 otherwise. (Left unset when it is on but not found: the game reports that.)
+        child.env("LEONIDA_MFG_UNLOCKER", "0");
     }
     if launch.resolution != DEFAULT {
         let resolution = SETTINGS.iter().find(|def| def.key == "resolution").unwrap();
@@ -431,24 +463,60 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child.env(name, value);
     }
 
-    child
-        .arg("run")
-        .arg(paths.game_dir.join(GAME_EXE))
-        .arg("--execute")
-        .args(["--console", &launch.console]);
-    for (flag, value) in [
-        ("--stream-budget", launch.stream_budget),
-        ("--card-budget", launch.card_budget),
-    ] {
-        if let Some(value) = value {
-            child.arg(flag).arg(value.to_string());
-        }
-    }
-    child.arg("--");
-    if launch.skip_intro {
-        child.arg("-skipToIIS");
-    }
     Ok(child)
+}
+
+/// What the game would find for frame generation with PLAY's settings: `leonida.exe fg-tools --json` run with
+/// the same environment (the card, an MFG Unlocker or OptiScaler found beside it, what is chosen and why). None
+/// when this leonida.exe has no such command (an older build) or its answer is not JSON.
+pub fn fg_tools(config: &Config, root: &Path) -> Result<Option<serde_json::Value>> {
+    let mut child = prepare_env(config, root, Kind::Play)?;
+    child.current_dir(root).env("NO_COLOR", "1").arg("fg-tools").arg("--json");
+    let out = child.stdin(std::process::Stdio::null()).output().context("Starting leonida.exe fg-tools")?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    Ok(parse_fg_tools(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// `leonida.exe recommend <game exe>`: the settings that work best on this PC beside what is set now (JSON), with
+/// PLAY's environment so it reads the same settings file. `action` "apply" writes the proposed lines, "decline"
+/// notes the player's no; anything else only reads. None when this leonida.exe has no such command.
+pub fn recommend(config: &Config, root: &Path, action: &str) -> Result<Option<serde_json::Value>> {
+    let mut child = prepare_env(config, root, Kind::Play)?;
+    child.current_dir(root).env("NO_COLOR", "1").arg("recommend").arg(config.paths.game_dir.join(GAME_EXE));
+    match action {
+        "apply" => {
+            child.arg("--apply");
+        }
+        "decline" => {
+            child.arg("--decline");
+        }
+        _ => {}
+    }
+    let out = child.stdin(std::process::Stdio::null()).output().context("Starting leonida.exe recommend")?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    Ok(parse_report(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// A report printed as one JSON object, possibly over several lines and after log lines: from the first line that
+/// opens it to the end.
+pub fn parse_report(stdout: &str) -> Option<serde_json::Value> {
+    let start = stdout.lines().position(|line| line.trim_start().starts_with('{'))?;
+    let text: Vec<&str> = stdout.lines().skip(start).collect();
+    serde_json::from_str::<serde_json::Value>(&text.join("\n")).ok().filter(|v| v.is_object())
+}
+
+/// The report's line in `leonida fg-tools --json`'s output: the last line that reads as a JSON object.
+pub fn parse_fg_tools(stdout: &str) -> Option<serde_json::Value> {
+    stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|line| line.starts_with('{'))
+        .find_map(|line| serde_json::from_str::<serde_json::Value>(line).ok().filter(|v| v.is_object()))
 }
 
 /// Mandy's advanced options (`parse_advanced`): `NAME=value` pairs separated by `;` or new lines, each NAME a
@@ -810,10 +878,10 @@ impl Runner {
                 ensure_nvprofile(&config.paths.leonida_exe, root, output);
             }
             Kind::Shaders => {
-                first
-                    .arg("prepare-shaders")
-                    .arg(&config.paths.game_dir)
-                    .arg("--pipelines");
+                // The real precompile: the game's shaders translated and every pipeline of the shipped list made,
+                // as PLAY does before the title (`run` calls the same step). An older build without it falls back
+                // below.
+                first.arg("first-start").arg(config.paths.game_dir.join(GAME_EXE));
             }
             Kind::Profile => {
                 first.args([NV_PROFILE, "--check"]);
@@ -909,7 +977,7 @@ impl Runner {
                 {
                     fault.push(line.text.trim().trim_start_matches("leonida: ").to_owned());
                 }
-                unknown_prepare |= lower.contains("prepare-shaders")
+                unknown_prepare |= (lower.contains("first-start") || lower.contains("prepare-shaders"))
                     && (lower.contains("unrecognized subcommand")
                         || lower.contains("unknown command")
                         || lower.contains("unexpected argument")
@@ -1130,6 +1198,34 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pretty_report_is_read_after_log_lines() {
+        let out = "INFO hello
+{
+  \"version\": 1,
+  \"changes\": 2
+}
+";
+        assert_eq!(parse_report(out).unwrap()["changes"], 2);
+        assert!(parse_report("error: unrecognized subcommand
+").is_none());
+    }
+
+    #[test]
+    fn the_fg_tools_report_is_its_last_json_line() {
+        let out = "INFO something
+{\"card\":\"ada\",\"summary\":\"x\"}
+";
+        let value = parse_fg_tools(out).unwrap();
+        assert_eq!(value["card"], "ada");
+        assert!(parse_fg_tools("error: unrecognized subcommand 'fg-tools'
+").is_none());
+        assert!(parse_fg_tools("{not json
+").is_none());
+        assert!(parse_fg_tools("[1,2]
+").is_none());
+    }
 
     #[test]
     fn cpp_exceptions_show_what_was_thrown() {

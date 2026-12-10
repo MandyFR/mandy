@@ -360,6 +360,26 @@ async fn pc_fix(state: State<'_, Launcher>, config: Config, id: String) -> Reply
     reply(result)
 }
 
+/// What the game would find for frame generation with these settings (`leonida.exe fg-tools --json`); null when
+/// this leonida.exe cannot say.
+#[tauri::command]
+async fn fg_tools(state: State<'_, Launcher>, config: Config) -> Reply<Option<serde_json::Value>> {
+    let root = runtime_root(&state, &config);
+    async_runtime::spawn_blocking(move || process::fg_tools(&config, &root).ok().flatten())
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// The settings `leonida.exe recommend` proposes for this PC; `action` "apply" or "decline" answers it.
+#[tauri::command]
+async fn recommend(state: State<'_, Launcher>, config: Config, action: String) -> Reply<Option<serde_json::Value>> {
+    let root = runtime_root(&state, &config);
+    async_runtime::spawn_blocking(move || process::recommend(&config, &root, &action))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| format!("{error:#}"))
+}
+
 #[tauri::command]
 fn find_saves(data_dir: PathBuf, extra: Option<PathBuf>) -> Vec<pcsetup::SaveSource> {
     pcsetup::find_saves(&data_dir, extra.as_deref())
@@ -521,6 +541,8 @@ fn main() {
             open_link,
             pc_checks,
             pc_fix,
+            fg_tools,
+            recommend,
             find_saves,
             import_saves,
         ])
