@@ -198,6 +198,10 @@ const LEFT_SHOULDER: u32 = 0x400;
 const RIGHT_SHOULDER: u32 = 0x800;
 const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
+/// The pad buttons of the chords that open and close the settings menu (RB
+/// with Right, View + Menu, LB + RB + View): kept from acting until let go
+/// once the menu opened (`crate::settings`), unlike the others held then.
+pub(crate) const MENU_CHORD_BUTTONS: u32 = RIGHT_SHOULDER | RIGHT | VIEW | MENU | LEFT_SHOULDER;
 
 /// Devices: host pad slots, the keyboard's stand-in pad, the keyboard.
 const PADS: usize = 4;
@@ -459,14 +463,14 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
-/// The performance panel's key, F9 (`leonida_gpu::overlay::perf`): each
+/// The performance panel's key, F3 (`leonida_gpu::overlay::perf`): each
 /// press shows the next size or hides the panel.
 /// The title is not given the key.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
-    const F9: u8 = 0x78;
+    const F3: u8 = 0x72;
     // (The panel also reads the key itself now and then, for when the title does not poll.)
-    leonida_gpu::overlay::perf::key(keys.iter().any(|k| k.virtual_key == F9));
-    keys.retain(|k| k.virtual_key != F9);
+    leonida_gpu::overlay::perf::key(keys.iter().any(|k| k.virtual_key == F3));
+    keys.retain(|k| k.virtual_key != F3);
     keys
 }
 
@@ -501,10 +505,11 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 /// a single poll.
 fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, u32, Vec<u8>) {
     use crate::settings as menu;
-    // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down,
-    // Q and E (the tabs of the new look), Space and F (back to the default:
-    // the row, the tab).
-    const KEYS: [(u8, u32); 15] = [
+    // Virtual keys: F1 (and F10, its old key), F7, the arrows, Enter, Escape,
+    // Tab, Page Up, Page Down, Q and E (the tabs of the new look), Space and F
+    // (back to the default: the row, the tab).
+    const KEYS: [(u8, u32); 16] = [
+        (0x70, menu::TOGGLE),
         (0x79, menu::TOGGLE),
         (0x76, menu::FIRST_PERSON),
         (0x26, menu::UP),
@@ -538,7 +543,13 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
     for pad in pads.iter().flatten() {
-        // Controller toggle for the F10 settings menu (Issue #32):
+        // RB with the d-pad's Right opens and closes the menu, alone: neither
+        // the next tab nor Right.
+        if pad.buttons & (RIGHT_SHOULDER | RIGHT) == RIGHT_SHOULDER | RIGHT {
+            held |= menu::TOGGLE;
+            continue;
+        }
+        // Controller toggle for the settings menu (Issue #32) as well:
         // View + Menu (Back+Start / Create+Options) or LB + RB + View.
         const CHORD_VIEW_MENU: u32 = VIEW | MENU;
         const CHORD_BUMPERS_VIEW: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | VIEW;
@@ -571,6 +582,23 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
         menu::from_pad(pad_pressed && keys.is_empty());
     }
     menu::input_with_state(held, pad_buttons, &raw_vks)
+}
+
+#[cfg(test)]
+#[test]
+fn the_menu_opens_on_f1_its_old_f10_and_rb_with_right_alone() {
+    use crate::settings as menu;
+    let key = |vk| KeyState { scan_code: 0, code_point: 0, virtual_key: vk, dead_key: false };
+    let pad = |buttons| [Some(PadState { buttons, ..Default::default() }), None, None, None];
+    assert_eq!(menu_poll_state(&[None; PADS], &[key(0x70)]).0, menu::TOGGLE, "F1");
+    assert_eq!(menu_poll_state(&[None; PADS], &[key(0x79)]).0, menu::TOGGLE, "F10");
+    assert_eq!(menu_poll_state(&[None; PADS], &[key(0x72)]).0, 0, "F3 is the panel's");
+    assert_eq!(menu_poll_state(&[None; PADS], &[key(0x78)]).0, 0, "F9 is nobody's");
+    let (held, buttons, _) = menu_poll_state(&pad(RIGHT_SHOULDER | RIGHT), &[]);
+    assert_eq!((held, buttons), (menu::TOGGLE, RIGHT_SHOULDER | RIGHT), "neither the next tab nor Right");
+    assert_eq!(menu_poll_state(&pad(RIGHT_SHOULDER), &[]).0, menu::NEXT_PAGE);
+    assert_eq!(menu_poll_state(&pad(RIGHT), &[]).0, menu::RIGHT);
+    assert_eq!(menu_poll_state(&pad(VIEW | MENU), &[]).0, menu::TOGGLE, "the old chord stays");
 }
 
 #[cfg(test)]
