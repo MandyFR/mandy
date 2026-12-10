@@ -245,8 +245,8 @@ const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
 ];
 
-/// The folder `mandy.exe` runs from (its runtimes, the MFG ini), or the
-/// launcher's own folder when mandy.exe is not chosen yet.
+/// The folder `leonida.exe` runs from (its runtimes, the MFG ini), or the
+/// launcher's own folder when leonida.exe is not chosen yet.
 fn runtime_root(state: &Launcher, config: &Config) -> PathBuf {
     process::runtime_dir(&config.paths.leonida_exe).unwrap_or_else(|_| state.base.clone())
 }

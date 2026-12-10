@@ -328,7 +328,7 @@ fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<Check> {
     let title = "NVIDIA shader cache profile";
     let code = command(exe).current_dir(root).arg("nvprofile").status().ok()?.code();
     Some(match code {
-        Some(0) => Check::new("nvprofile", title, Status::Ok, "The driver's shader heap is raised for mandy.exe (fewer 0x887A0005 device resets)."),
+        Some(0) => Check::new("nvprofile", title, Status::Ok, "The driver's shader heap is raised for leonida.exe (fewer 0x887A0005 device resets)."),
         Some(2) => Check::new("nvprofile", title, Status::Warn, "The driver's shader heap is at its default 512 MB: 8 GB cards can hit 0x887A0005 device resets.")
             .fix("Apply NVIDIA profile", true, false),
         _ => Check::new("nvprofile", title, Status::Info, "Could not be checked."),
@@ -343,7 +343,7 @@ fn check_gpu_preference(facts: &Facts, exe: &Path) -> Option<Check> {
     if facts.adapters < 2 || !exe.is_file() {
         return None;
     }
-    let title = "GPU used by mandy.exe";
+    let title = "GPU used by leonida.exe";
     Some(if gpu_pref_value(exe).is_some_and(|v| v.contains("GpuPreference=2")) {
         Check::new("gpupref", title, Status::Ok, "Set to High performance.")
     } else {
@@ -527,7 +527,7 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
             if !status.success() {
                 bail!("Windows refused the GPU preference.");
             }
-            Ok("mandy.exe now runs on the High performance GPU.".into())
+            Ok("leonida.exe now runs on the High performance GPU.".into())
         }
         other => bail!("Nothing to apply for {other}"),
     }
@@ -685,8 +685,8 @@ mod tests {
         let text = "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\...\\GraphicsDrivers\r\n    HwSchMode    REG_DWORD    0x2\r\n\r\n";
         assert_eq!(parse_reg_value(text, "HwSchMode").as_deref(), Some("0x2"));
         assert_eq!(dword("0x2"), Some(2));
-        let text = "    F:\\Games\\mandy.exe    REG_SZ    GpuPreference=2;\r\n";
-        assert_eq!(parse_reg_value(text, "F:\\Games\\mandy.exe").as_deref(), Some("GpuPreference=2;"));
+        let text = "    F:\\Games\\leonida.exe    REG_SZ    GpuPreference=2;\r\n";
+        assert_eq!(parse_reg_value(text, "F:\\Games\\leonida.exe").as_deref(), Some("GpuPreference=2;"));
     }
 
     #[test]

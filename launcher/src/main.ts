@@ -544,7 +544,7 @@ function getTopbarSubtitle(): string {
         ? t('Mandy v{version} · Quick settings save automatically and apply when the game starts.', {
             version: boot?.appVersion ?? '',
           })
-        : t('Two steps: point Mandy at the game and at mandy.exe. Everything else is set up for you.')
+        : t('Two steps: point Mandy at the game and at leonida.exe. Everything else is set up for you.')
     case 'Setup':
       return t('Checks your PC for the usual causes of crashes and low FPS, and fixes them in one click.')
     case 'Settings':
@@ -919,7 +919,7 @@ function renderFirstRunSetup(): string {
         <li class="setup-step ${step2Done ? 'done' : step1Done ? 'now' : ''}">
           <span class="step-num">${step2Done ? icons.check : '2'}</span>
           <div class="step-copy">
-            <strong>${esc(t('Locate mandy.exe'))}</strong>
+            <strong>${esc(t('Locate leonida.exe'))}</strong>
             <small class="${pathStates.leonidaExe.state === 'error' ? 'bad' : ''}">${esc(
               step2Done ? config.paths.leonidaExe : pathStates.leonidaExe.state === 'error' ? pathStates.leonidaExe.detail : t('Found automatically when placed beside the launcher'),
             )}</small>
@@ -2262,7 +2262,7 @@ function renderRuntimes(): string {
             </article>`
         })
         .join('')
-    : `<div class="empty-state">${esc(runtimeLoading ? t('Verifying local runtime SHA-256 digests…') : t('Configure mandy.exe first to inspect runtimes.'))}</div>`
+    : `<div class="empty-state">${esc(runtimeLoading ? t('Verifying local runtime SHA-256 digests…') : t('Configure leonida.exe first to inspect runtimes.'))}</div>`
 
   return `
     <div class="runtimes-stack">
@@ -2276,7 +2276,7 @@ function renderRuntimes(): string {
             </span>
           </div>
           <div class="runtimes-dir">
-            <span class="runtimes-dir-text" title="${esc(root || t('Not configured'))}">${esc(root || t('Configure mandy.exe to set runtime directory'))}</span>
+            <span class="runtimes-dir-text" title="${esc(root || t('Not configured'))}">${esc(root || t('Configure leonida.exe to set runtime directory'))}</span>
             ${root ? `<button type="button" class="btn sm icon-only ghost" data-action="copy-runtime-dir" title="${esc(t('Copy runtime folder path'))}" aria-label="${esc(t('Copy runtime folder path'))}">${icons.copy}</button>` : ''}
           </div>
         </div>

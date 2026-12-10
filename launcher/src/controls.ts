@@ -20,10 +20,10 @@ export const pathFields: PathFieldMeta[] = [
   },
   {
     key: 'leonidaExe',
-    label: t('Mandy Core (mandy.exe)'),
-    shortLabel: 'mandy.exe',
+    label: t('Mandy Core (leonida.exe)'),
+    shortLabel: 'leonida.exe',
     ext: 'exe',
-    help: t('Path to mandy.exe'),
+    help: t('Path to leonida.exe'),
   },
   {
     key: 'dataDir',

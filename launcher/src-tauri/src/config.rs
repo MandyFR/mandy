@@ -133,14 +133,10 @@ impl Config {
             .flatten()
             .filter(|dir| !dir.as_os_str().is_empty())
             .flat_map(|dir| {
-                [
-                    dir.join("mandy.exe"),
-                    dir.join("bin").join("mandy.exe"),
-                    dir.join("leonida.exe"),
-                    dir.join("bin").join("leonida.exe"),
-                ]
+                // The game's runtime is leonida.exe; the launcher is Mandy.exe, never taken for it.
+                [dir.join("leonida.exe"), dir.join("bin").join("leonida.exe")]
             })
-            .find(|file| file.is_file())
+            .find(|file| file.is_file() && !is_this_launcher(file))
             .unwrap_or_default();
         let bindings = from_env("LEONIDA_MNK_BINDINGS").unwrap_or_else(|| {
             let file = game_dir.join("bindings.ini");
@@ -326,7 +322,7 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
                     && path
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
-                "Select the Mandy executable (mandy.exe)"
+                "Select the game's runtime (leonida.exe)"
             );
         }
         "dataDir" => {
@@ -357,29 +353,13 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
-    let is_legacy_name = paths
-        .leonida_exe
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("leonida.exe"));
-    if is_legacy_name
-        && let Some(parent) = paths.leonida_exe.parent()
-    {
-        let sibling = parent.join("mandy.exe");
-        if sibling.is_file() {
-            paths.leonida_exe = sibling;
-            return true;
-        }
-    }
-    if (paths.leonida_exe.as_os_str().is_empty() || !paths.leonida_exe.is_file())
-        && let Some(dir) = beside
-    {
-        let beside_mandy = dir.join("mandy.exe");
-        if beside_mandy.is_file() {
-            paths.leonida_exe = beside_mandy;
-            return true;
-        }
+/// The runtime's exe as configured stays as it is: the runtime is leonida.exe, and the launcher (Mandy.exe) is
+/// never taken for it (an older rule moved a configured leonida.exe to a mandy.exe beside it, which is now the
+/// launcher itself and made it start itself again and again). A configured path that is this launcher is cleared.
+pub fn migrate_core_exe(paths: &mut Paths, _beside: Option<&Path>) -> bool {
+    if !paths.leonida_exe.as_os_str().is_empty() && is_this_launcher(&paths.leonida_exe) {
+        paths.leonida_exe = PathBuf::new();
+        return true;
     }
     false
 }
@@ -412,20 +392,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn migrates_legacy_leonida_exe_to_mandy_exe() {
-        let dir = tempfile::tempdir().unwrap();
-        let legacy = dir.path().join("leonida.exe");
-        let mandy = dir.path().join("mandy.exe");
-        fs::write(&legacy, b"old").unwrap();
-        fs::write(&mandy, b"new").unwrap();
-        let mut paths = Paths {
-            leonida_exe: legacy,
-            ..Paths::default()
-        };
-        assert!(migrate_core_exe(&mut paths, None));
-        assert_eq!(paths.leonida_exe, mandy);
-    }
 
     #[test]
     fn config_round_trips_paths_launch_and_palette() {
@@ -450,4 +416,11 @@ mod tests {
             "#333333"
         );
     }
+}
+
+/// Whether `file` is this launcher's own exe (Mandy.exe): it must never be taken for the game's runtime, which
+/// it would start again and again.
+fn is_this_launcher(file: &std::path::Path) -> bool {
+    let canon = |p: &std::path::Path| std::fs::canonicalize(p).ok();
+    std::env::current_exe().ok().and_then(|me| canon(&me)).is_some_and(|me| canon(file) == Some(me))
 }
