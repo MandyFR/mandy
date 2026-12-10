@@ -23,6 +23,7 @@ mod player;
 mod pieces;
 mod run;
 mod shader;
+mod shipped;
 mod subrender;
 mod translate;
 mod ziplogs;
@@ -134,6 +135,13 @@ enum Command {
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<std::num::NonZeroUsize>,
+    },
+    /// The pipeline list shipped with leonida (`shipped-pipelines.bin`):
+    /// made from the earlier line's recipes, checked against a player's
+    /// game, put into a player's lists before the first start.
+    ShippedPipelines {
+        #[command(subcommand)]
+        action: shipped::Action,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -253,6 +261,7 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
         }
+        Command::ShippedPipelines { action } => shipped::run(action),
         Command::Run {
             exe,
             unimplemented,

@@ -1754,3 +1754,8 @@ mod seed_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// The pipeline list shipped with the program, and its import into a
+/// player's lists (`shipped-pipelines.bin`).
+#[path = "created/shipped.rs"]
+pub mod shipped;
