@@ -327,6 +327,49 @@ fn taken(path: &Path) -> bool {
 /// Numbers past a taken one that a commit tries before it gives up.
 const COMMIT_TRIES: u64 = 64;
 
+/// Why a name a commit or a delete wants cannot be used.
+enum InTheWay {
+    /// Something is there (path and what is on disk).
+    Taken(String),
+    /// A real error: what is there could not be removed, or the host would
+    /// not say whether anything is there.
+    Failed(std::io::Error),
+}
+
+/// `path` as a version to commit to: free, or in the way. A version already
+/// there is never replaced.
+fn free_version(path: &Path) -> Result<(), InTheWay> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(InTheWay::Taken(format!("{} ({} there)", path.display(), on_disk(path)))),
+        Err(e) => Err(InTheWay::Failed(at("inspect", path)(e))),
+    }
+}
+
+/// `path`, a leftover name (staging, removed container), made free: it was,
+/// or what was there is removed now.
+fn clear_leftover(path: &Path) -> Result<(), InTheWay> {
+    if !taken(path) {
+        return Ok(());
+    }
+    std::fs::remove_dir_all(path).map_err(|e| InTheWay::Failed(at("remove leftover", path)(e)))
+}
+
+/// Whether a rename's error says the target name is taken.
+fn name_taken(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty)
+}
+
+/// The error of a search for a free name that ran out of tries: of the kind
+/// of the last real error met on the way, with its message, or "already
+/// exists" when every name was simply taken.
+fn exhausted(what: std::fmt::Arguments<'_>, real: Option<std::io::Error>) -> std::io::Error {
+    match real {
+        Some(e) => std::io::Error::new(e.kind(), format!("{what}; last error: {e}")),
+        None => std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{what}: every name is taken")),
+    }
+}
+
 /// `e` with the step and the path it failed on, of the same kind, so the log
 /// of a failed save says which operation the host refused. The message is
 /// only formatted when there is an error.
@@ -374,33 +417,42 @@ fn commit(
 ) -> std::io::Result<()> {
     let version = |n: u64| dir.join(format!("v{n}"));
     let staging = |n: u64| dir.join(format!("v{n}.new"));
+    let first = number;
+    let last = first.saturating_add(COMMIT_TRIES);
+    let none_free = |real: Option<std::io::Error>| {
+        exhausted(format_args!("no free save version number in v{first}..=v{last} in {}", dir.display()), real)
+    };
+    // The last real error met, kept for the message if every number fails.
+    let mut real = None;
+    let mut number = first;
     // A leftover staging folder is cleared when it can be; one that cannot
     // makes its number unusable.
-    let usable = |n: u64| {
-        let staged = staging(n);
-        !taken(&version(n)) && (!taken(&staged) || std::fs::remove_dir_all(&staged).is_ok())
-    };
-    let first = number;
-    let next = |n: u64| {
-        n.checked_add(1).filter(|&m| m - first <= COMMIT_TRIES).ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                format!("no free save version number from v{first} in {}", dir.display()),
-            )
-        })
-    };
-    let mut number = number;
-    while !usable(number) {
-        number = next(number)?;
+    loop {
+        match free_version(&version(number)).and_then(|()| clear_leftover(&staging(number))) {
+            Ok(()) => break,
+            Err(InTheWay::Taken(_)) => {}
+            Err(InTheWay::Failed(e)) => real = Some(e),
+        }
+        if number == last {
+            return Err(none_free(real));
+        }
+        number += 1;
     }
     let staged = staging(number);
-    let result = stage(&staged, name, display, blobs).and_then(|()| loop {
-        match std::fs::rename(&staged, version(number)) {
-            Ok(()) => break Ok(()),
-            Err(_) if taken(&version(number)) => number = next(number)?,
-            Err(e) => break Err(at("commit", &version(number))(e)),
-        }
-    });
+    let result = match stage(&staged, name, display, blobs) {
+        Err(e) => Err(e),
+        Ok(()) => loop {
+            let target = version(number);
+            match std::fs::rename(&staged, &target) {
+                Ok(()) => break Ok(()),
+                // Only an error that says the name is taken moves on; the
+                // last one is the error returned if no number is left.
+                Err(e) if name_taken(&e) && number < last => number += 1,
+                Err(e) if name_taken(&e) => break Err(none_free(Some(at("commit", &target)(e)))),
+                Err(e) => break Err(at("commit", &target)(e)),
+            }
+        },
+    };
     if result.is_err() {
         let _ = std::fs::remove_dir_all(&staged);
     }
@@ -840,6 +892,85 @@ fn a_stuck_staging_leftover_does_not_block_saving() {
     assert_eq!(read.unwrap()[0].1, b"twelve");
 }
 
+/// A commit tries its number and the 64 above it, then gives up in finite
+/// time: with v1 to v64 taken it lands on v65, with v1 to v65 taken it fails
+/// ("already exists": every name was simply taken) and leaves nothing
+/// staged.
+#[cfg(test)]
+#[test]
+fn a_commit_gives_up_after_its_tries_and_leaves_nothing_staged() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("leonida-bound-{}-{unique}", std::process::id()));
+    let outcome = |taken: u64| {
+        let dir = container_dir(&root.join(taken.to_string()), "box-a");
+        for n in 1..=taken {
+            std::fs::create_dir_all(dir.join(format!("v{n}"))).unwrap();
+        }
+        let result = commit(&dir, 1, "box-a", "", &[("a", Source::Data(b"data"))]);
+        let staged = std::fs::read_dir(&dir).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".new")).count();
+        let landed = dir.join(format!("v{}", taken + 1)).join(MANIFEST).is_file();
+        (result, staged, landed)
+    };
+    let (fits, fits_staged, landed) = outcome(COMMIT_TRIES);
+    let (full, full_staged, _) = outcome(COMMIT_TRIES + 1);
+    let _ = std::fs::remove_dir_all(&root);
+    fits.expect("v65 is free");
+    assert!(landed, "the save is v65");
+    let e = full.expect_err("v1 to v65 are taken");
+    assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
+    assert!(e.to_string().contains("v1..=v65"), "{e}");
+    assert_eq!((fits_staged, full_staged), (0, 0));
+}
+
+/// When numbers are out of reach for a real reason (here a stuck `v<N>.new`
+/// that cannot be removed), running out of tries reports that error, its
+/// kind and the step and path it came from, not "already exists".
+#[cfg(test)]
+#[test]
+fn running_out_of_numbers_reports_the_real_cause() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("leonida-cause-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "box-a");
+    std::fs::create_dir_all(&dir).unwrap();
+    for n in 1..=COMMIT_TRIES + 1 {
+        std::fs::write(dir.join(format!("v{n}.new")), b"not a folder").unwrap();
+    }
+    let host = std::fs::remove_dir_all(dir.join("v65.new")).expect_err("the host cannot remove it").kind();
+    let result = commit(&dir, 1, "box-a", "", &[("a", Source::Data(b"data"))]);
+    let _ = std::fs::remove_dir_all(&root);
+    let e = result.expect_err("no number is usable");
+    assert_eq!(e.kind(), host, "{e}");
+    assert_ne!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
+    let message = e.to_string();
+    assert!(message.contains(&format!("remove leftover {}", dir.join("v65.new").display())), "{message}");
+}
+
+/// A delete tries `.gone` and the 64 names after it, then gives up in finite
+/// time with the container left as it was: with `.gone` to `.63.gone` stuck
+/// it goes through, with `.64.gone` stuck too it fails.
+#[cfg(test)]
+#[test]
+fn a_delete_gives_up_after_its_tries() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("leonida-gone-bound-{}-{unique}", std::process::id()));
+    let outcome = |stuck: u64| {
+        let root = root.join(stuck.to_string());
+        let dir = container_dir(&root, "box-a");
+        commit(&dir, 1, "box-a", "", &[("a", Source::Data(b"data"))]).unwrap();
+        for n in 0..stuck {
+            let gone = if n == 0 { dir.with_extension("gone") } else { dir.with_extension(format!("{n}.gone")) };
+            std::fs::write(gone, b"not a folder").unwrap();
+        }
+        (delete(&root, "box-a"), dir.exists())
+    };
+    let fits = outcome(COMMIT_TRIES);
+    let full = outcome(COMMIT_TRIES + 1);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(fits, (S_OK, false));
+    assert_eq!(full, (NO_ACCESS, true));
+}
+
 /// A `.gone` folder an earlier delete could not remove (a file in it held
 /// open) does not block the next delete of the container: renaming onto
 /// it failed (ERROR_DIR_NOT_EMPTY).
@@ -1083,14 +1214,27 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     }
     // A `.gone` an earlier delete could not remove (a file in it held open)
     // takes no part: the rename goes to the first free name instead.
-    let mut gone = dir.with_extension("gone");
-    let _ = std::fs::remove_dir_all(&gone);
-    for n in 1..=COMMIT_TRIES {
-        if !taken(&gone) {
-            break;
+    let gone_name = |n: u64| match n {
+        0 => dir.with_extension("gone"),
+        n => dir.with_extension(format!("{n}.gone")),
+    };
+    let mut real = None;
+    let mut gone = None;
+    for n in 0..=COMMIT_TRIES {
+        match clear_leftover(&gone_name(n)) {
+            Ok(()) => {
+                gone = Some(gone_name(n));
+                break;
+            }
+            Err(InTheWay::Taken(_)) => {}
+            Err(InTheWay::Failed(e)) => real = Some(e),
         }
-        gone = dir.with_extension(format!("{n}.gone"));
     }
+    let Some(gone) = gone else {
+        let tried = dir.display();
+        let e = exhausted(format_args!("no free name to delete {tried} as (.gone to .{COMMIT_TRIES}.gone)"), real);
+        return io_error(&dir, &e);
+    };
     if let Err(e) = std::fs::rename(&dir, &gone) {
         return io_error(&dir, &e);
     }
