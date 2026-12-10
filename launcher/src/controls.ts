@@ -1,3 +1,4 @@
+import { t } from './i18n'
 import type { Definition, LaunchOptions, Paths, SettingsTab } from './types'
 
 export interface PathFieldMeta {
@@ -13,44 +14,44 @@ export interface PathFieldMeta {
 export const pathFields: PathFieldMeta[] = [
   {
     key: 'gameDir',
-    label: 'Game Folder',
-    shortLabel: 'Game',
-    help: 'Folder containing game_scarlett_master.exe',
+    label: t('Game Folder'),
+    shortLabel: t('Game'),
+    help: t('Folder containing game_scarlett_master.exe'),
   },
   {
     key: 'leonidaExe',
-    label: 'Mandy Core (mandy.exe)',
+    label: t('Mandy Core (mandy.exe)'),
     shortLabel: 'mandy.exe',
     ext: 'exe',
-    help: 'Path to mandy.exe',
+    help: t('Path to mandy.exe'),
   },
   {
     key: 'dataDir',
-    label: 'Data Directory',
-    shortLabel: 'Data',
-    help: 'Saves and settings.ini',
+    label: t('Data Directory'),
+    shortLabel: t('Data'),
+    help: t('Saves and settings.ini'),
   },
   {
     key: 'cacheDir',
-    label: 'Shader Cache Directory',
-    shortLabel: 'Cache',
-    help: 'Compiled shaders and pipeline cache',
+    label: t('Shader Cache Directory'),
+    shortLabel: t('Cache'),
+    help: t('Compiled shaders and pipeline cache'),
   },
   {
     key: 'bindings',
-    label: 'Mouse & Keyboard Bindings',
-    shortLabel: 'Bindings',
+    label: t('Mouse & Keyboard Bindings'),
+    shortLabel: t('Bindings'),
     optional: true,
     ext: 'ini',
-    help: 'Optional custom bindings.ini file',
+    help: t('Optional custom bindings.ini file'),
   },
   {
     key: 'shaderReplace',
-    label: 'Shader Replacements Folder',
-    shortLabel: 'Shaders',
+    label: t('Shader Replacements Folder'),
+    shortLabel: t('Shaders'),
     optional: true,
     advanced: true,
-    help: 'Leave blank to use bundled shader-replace/',
+    help: t('Leave blank to use bundled shader-replace/'),
   },
 ]
 
@@ -73,113 +74,113 @@ const pairChoices = (...values: string[]): [string, string][] => values.map(v =>
 export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'console',
-    label: 'Console Profile',
-    description: 'Series S uses less VRAM and hits 60 FPS more easily; Series X uses higher console presets.',
+    label: t('Console Profile'),
+    description: t('Series S uses less VRAM and hits 60 FPS more easily; Series X uses higher console presets.'),
     control: 'segmented',
     choices: [
-      ['series-s', 'Series S'],
-      ['series-x', 'Series X'],
+      ['series-s', t('Series S')],
+      ['series-x', t('Series X')],
     ],
   },
   {
     key: 'rt',
-    label: 'Ray Tracing (Advanced)',
+    label: t('Ray Tracing (Advanced)'),
     description:
-      'GTA VI requires hardware ray tracing for lighting. Turning RT Off is only for GPUs without DXR and causes broken lighting and blown-out bloom.',
+      t('GTA VI requires hardware ray tracing for lighting. Turning RT Off is only for GPUs without DXR and causes broken lighting and blown-out bloom.'),
     control: 'segmented',
     choices: [
-      ['hardware', 'Hardware'],
-      ['off', 'Off'],
+      ['hardware', t('Hardware')],
+      ['off', t('Off')],
     ],
   },
   {
     key: 'useMfgUnlocker',
-    label: 'Built-in MFG-Unlocker',
-    description: 'Automatically unlocks native Streamline DLSS Frame Generation (2×–4×) on GeForce RTX 20/30/40 GPUs.',
+    label: t('Built-in MFG-Unlocker'),
+    description: t('Automatically unlocks native Streamline DLSS Frame Generation (2×–4×) on GeForce RTX 20/30/40 GPUs.'),
     control: 'toggle',
   },
   {
     key: 'perfOverlay',
-    label: 'Performance Overlay',
-    description: 'Shows frame time, FPS, and VRAM usage on screen (toggle anytime with F9).',
+    label: t('Performance Overlay'),
+    description: t('Shows frame time, FPS, and VRAM usage on screen (toggle anytime with F9).'),
     control: 'toggle',
   },
   {
     key: 'ultrawide',
-    label: 'Ultrawide',
-    description: 'Loads the bundled VI-Ultrawide mod by outcome: renders at your monitor\'s own resolution (21:9, 32:9) with the HUD and menus fitted to it. Options in ultrawide\\uw-options.ini.',
+    label: t('Ultrawide'),
+    description: t('Loads the bundled VI-Ultrawide mod by outcome: renders at your monitor\'s own resolution (21:9, 32:9) with the HUD and menus fitted to it. Options in ultrawide\\uw-options.ini.'),
     control: 'toggle',
   },
   {
     key: 'skipIntro',
-    label: 'Skip Intro Movies',
-    description: 'Jumps straight past startup logos to the title screen.',
+    label: t('Skip Intro Movies'),
+    description: t('Jumps straight past startup logos to the title screen.'),
     control: 'toggle',
   },
   {
     key: 'lazyPipelines',
-    label: 'Lazy Pipeline Compilation',
-    description: 'Developer/benchmark shortcut — keep Off for normal gameplay to avoid 2–8s single-threaded compile freezes.',
+    label: t('Lazy Pipeline Compilation'),
+    description: t('Developer/benchmark shortcut — keep Off for normal gameplay to avoid 2–8s single-threaded compile freezes.'),
     control: 'toggle',
   },
   {
     key: 'subrenderWorkers',
-    label: 'Subrender Workers',
-    description: 'Command recording threads. Recommended: 5–8 workers.',
+    label: t('Subrender Workers'),
+    description: t('Command recording threads. Recommended: 5–8 workers.'),
     control: 'select',
     choices: pairChoices(...Array.from({ length: 16 }, (_, i) => String(i + 1))),
   },
   {
     key: 'dlssPreset',
-    label: 'DLSS Render Preset',
-    description: 'Transformer / CNN render preset for DLSS. Layer defaults to Preset K.',
+    label: t('DLSS Render Preset'),
+    description: t('Transformer / CNN render preset for DLSS. Layer defaults to Preset K.'),
     control: 'select',
-    choices: [['default', 'Default (K)'], ...pairChoices('M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A')],
+    choices: [['default', t('Default (K)')], ...pairChoices('M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A')],
   },
   {
     key: 'dlssInt8',
-    label: 'DLSS INT8 Acceleration (RTX 20/30)',
-    description: 'Hardware INT8 Tensor Core kernels for DLSS SR & Ray Reconstruction on RTX 20/30 GPUs (dlssg_sm86). Auto accelerates RR (all modes) & SR Performance/Ultra Perf; Preset M/L forces INT8 on all quality modes including Quality. With the MFG Unlocker on, the INT8 package does DLSS frame generation itself and the Unlocker is not loaded (the two crash together).',
+    label: t('DLSS INT8 Acceleration (RTX 20/30)'),
+    description: t('Hardware INT8 Tensor Core kernels for DLSS SR & Ray Reconstruction on RTX 20/30 GPUs (dlssg_sm86). Auto accelerates RR (all modes) & SR Performance/Ultra Perf; Preset M/L forces INT8 on all quality modes including Quality. With the MFG Unlocker on, the INT8 package does DLSS frame generation itself and the Unlocker is not loaded (the two crash together).'),
     control: 'select',
     choices: [
-      ['off', 'Off (Stock FP16)'],
-      ['auto-precision', 'Auto · Precision (INT8)'],
-      ['auto-performance', 'Auto · Performance (INT8 2:4)'],
-      ['m-int8', 'Preset M · Precision (INT8)'],
-      ['m-perf', 'Preset M · Performance (INT8 2:4)'],
-      ['l-int8', 'Preset L · Precision (INT8)'],
-      ['l-perf', 'Preset L · Performance (INT8 2:4)'],
+      ['off', t('Off (Stock FP16)')],
+      ['auto-precision', t('Auto · Precision (INT8)')],
+      ['auto-performance', t('Auto · Performance (INT8 2:4)')],
+      ['m-int8', t('Preset M · Precision (INT8)')],
+      ['m-perf', t('Preset M · Performance (INT8 2:4)')],
+      ['l-int8', t('Preset L · Precision (INT8)')],
+      ['l-perf', t('Preset L · Performance (INT8 2:4)')],
     ],
   },
   {
     key: 'mipBias',
-    label: 'Texture Mip Bias',
-    description: 'Overrides layer texture mip bias. Negative values make textures sharper.',
+    label: t('Texture Mip Bias'),
+    description: t('Overrides layer texture mip bias. Negative values make textures sharper.'),
     control: 'decimal',
-    placeholder: 'Auto',
+    placeholder: t('Auto'),
   },
   {
     key: 'streamBudget',
-    label: 'Stream Budget',
-    description: 'Caps texture and geometry streaming memory requested by the title.',
+    label: t('Stream Budget'),
+    description: t('Caps texture and geometry streaming memory requested by the title.'),
     control: 'integer',
     min: 1,
-    placeholder: 'Default',
+    placeholder: t('Default'),
     unit: 'MB',
   },
   {
     key: 'cardBudget',
-    label: 'Card VRAM Budget',
-    description: 'Caps the VRAM allocation budget used by the compatibility layer.',
+    label: t('Card VRAM Budget'),
+    description: t('Caps the VRAM allocation budget used by the compatibility layer.'),
     control: 'integer',
     min: 1,
-    placeholder: 'Default',
+    placeholder: t('Default'),
     unit: 'MB',
   },
   {
     key: 'dstorageCacheGb',
-    label: 'DirectStorage Cache Cap',
-    description: 'Maximum decoded data kept in the DirectStorage disk cache.',
+    label: t('DirectStorage Cache Cap'),
+    description: t('Maximum decoded data kept in the DirectStorage disk cache.'),
     control: 'integer',
     min: 0,
     placeholder: '256',
@@ -187,30 +188,30 @@ export const launchFields: LaunchFieldMeta[] = [
   },
   {
     key: 'mfgUnlocker',
-    label: 'Custom MFG-Unlocker DLL',
-    description: 'Optional override DLL path. Leave blank to use the built-in verified mfg/MFGUnlocker.dll.',
+    label: t('Custom MFG-Unlocker DLL'),
+    description: t('Optional override DLL path. Leave blank to use the built-in verified mfg/MFGUnlocker.dll.'),
     control: 'dll',
   },
   {
     key: 'ultimateEdition',
-    label: 'Ultimate Edition',
-    description: 'Owned add-on entitlement · 9PN4LLBR8RCH',
+    label: t('Ultimate Edition'),
+    description: t('Owned add-on entitlement · 9PN4LLBR8RCH'),
     control: 'toggle',
   },
   {
     key: 'viceCityPack',
-    label: 'Vice City Pack',
-    description: 'Owned add-on entitlement · 9PLVSSH8849X',
+    label: t('Vice City Pack'),
+    description: t('Owned add-on entitlement · 9PLVSSH8849X'),
     control: 'toggle',
   },
 ]
 
 export const settingsTabs: { id: SettingsTab; label: string }[] = [
-  { id: 'graphics', label: 'Graphics' },
-  { id: 'upscaling', label: 'Upscaling & Frame Gen' },
-  { id: 'keybinds', label: 'Keybinds' },
-  { id: 'game', label: 'Game & Paths' },
-  { id: 'advanced', label: 'Advanced' },
+  { id: 'graphics', label: t('Graphics') },
+  { id: 'upscaling', label: t('Upscaling & Frame Gen') },
+  { id: 'keybinds', label: t('Keybinds') },
+  { id: 'game', label: t('Game & Paths') },
+  { id: 'advanced', label: t('Advanced') },
 ]
 
 export interface KeybindActionMeta {
@@ -227,90 +228,90 @@ export interface KeybindGroupMeta {
 }
 
 export const sprintModeOptions: SegmentedOption[] = [
-  { value: 'tap', label: 'Tap A' },
-  { value: 'holda', label: 'Hold A' },
-  { value: 'click', label: 'Click LS' },
-  { value: 'hold', label: 'Hold LS' },
+  { value: 'tap', label: t('Tap A') },
+  { value: 'holda', label: t('Hold A') },
+  { value: 'click', label: t('Click LS') },
+  { value: 'hold', label: t('Hold LS') },
 ]
 
 export const promptStyleOptions: SegmentedOption[] = [
-  { value: 'auto', label: 'Auto (PC)' },
-  { value: 'keys', label: 'PC Keys' },
-  { value: 'xbox', label: 'Xbox' },
-  { value: 'playstation', label: 'PlayStation' },
+  { value: 'auto', label: t('Auto (PC)') },
+  { value: 'keys', label: t('PC Keys') },
+  { value: 'xbox', label: t('Xbox') },
+  { value: 'playstation', label: t('PlayStation') },
 ]
 
 export const autoCenterOptions: SegmentedOption[] = [
-  { value: 'auto', label: 'Auto (1.5s)' },
-  { value: 'off', label: 'Off' },
-  { value: 'on', label: 'Stock' },
+  { value: 'auto', label: t('Auto (1.5s)') },
+  { value: 'off', label: t('Off') },
+  { value: 'on', label: t('Stock') },
 ]
 
 export const keybindGroups: KeybindGroupMeta[] = [
   {
-    title: 'Native PC Actions',
+    title: t('Native PC Actions'),
     actions: [
-      { key: 'Headlights', label: 'Headlights', pad: 'Native', description: 'Toggles vehicle headlights without ducking (H by default).' },
-      { key: 'QuickThrow', label: 'Quick Throw / Detonate', pad: 'Native', description: 'Throws equipped throwable while aiming and detonates explosives (G by default).' },
-      { key: 'SwitchShoulder', label: 'Swap Camera Shoulder', pad: 'Native', description: 'Swaps left/right aiming shoulder without jumping (X by default).' },
-      { key: 'Dive', label: 'Dive Underwater', pad: 'Native', description: 'Dives underwater while swimming (Ctrl by default).' },
-      { key: 'VehicleAim', label: 'Drive-By Aim', pad: 'Native', description: 'Aims from cars and boats without braking or opening the Weapon Wheel (RMB by default).' },
-      { key: 'Focus', label: 'Focus / Special Ability', pad: 'LS+RS', description: 'Single-button Focus / Special trigger (CapsLock or Mouse4 by default).' },
+      { key: 'Headlights', label: t('Headlights'), pad: 'Native', description: t('Toggles vehicle headlights without ducking (H by default).') },
+      { key: 'QuickThrow', label: t('Quick Throw / Detonate'), pad: 'Native', description: t('Throws equipped throwable while aiming and detonates explosives (G by default).') },
+      { key: 'SwitchShoulder', label: t('Swap Camera Shoulder'), pad: 'Native', description: t('Swaps left/right aiming shoulder without jumping (X by default).') },
+      { key: 'Dive', label: t('Dive Underwater'), pad: 'Native', description: t('Dives underwater while swimming (Ctrl by default).') },
+      { key: 'VehicleAim', label: t('Drive-By Aim'), pad: 'Native', description: t('Aims from cars and boats without braking or opening the Weapon Wheel (RMB by default).') },
+      { key: 'Focus', label: t('Focus / Special Ability'), pad: 'LS+RS', description: t('Single-button Focus / Special trigger (CapsLock or Mouse4 by default).') },
     ],
   },
   {
-    title: 'Vehicles & Aircraft',
+    title: t('Vehicles & Aircraft'),
     actions: [
-      { key: 'Handbrake', label: 'Handbrake', pad: 'Car A', description: 'Car handbrake while driving; Space stays Jump on foot and boats.' },
-      { key: 'AircraftYawLeft', label: 'Aircraft Yaw Left', pad: 'Air X', description: 'Rudder yaw left while flying planes, helicopters, or blimps (Q by default).' },
-      { key: 'AircraftYawRight', label: 'Aircraft Yaw Right', pad: 'Air B', description: 'Rudder yaw right while flying planes, helicopters, or blimps (E by default).' },
+      { key: 'Handbrake', label: t('Handbrake'), pad: 'Car A', description: t('Car handbrake while driving; Space stays Jump on foot and boats.') },
+      { key: 'AircraftYawLeft', label: t('Aircraft Yaw Left'), pad: 'Air X', description: t('Rudder yaw left while flying planes, helicopters, or blimps (Q by default).') },
+      { key: 'AircraftYawRight', label: t('Aircraft Yaw Right'), pad: 'Air B', description: t('Rudder yaw right while flying planes, helicopters, or blimps (E by default).') },
     ],
   },
   {
-    title: 'Movement & Sprint',
+    title: t('Movement & Sprint'),
     actions: [
-      { key: 'MoveUp', label: 'Move Forward / Accelerate', pad: 'LS Up', description: 'Walk, run, or accelerate vehicles forward.' },
-      { key: 'MoveDown', label: 'Move Backward / Brake', pad: 'LS Down', description: 'Walk backward or brake/reverse vehicles.' },
-      { key: 'MoveLeft', label: 'Move Left / Steer Left', pad: 'LS Left', description: 'Strafe or steer left.' },
-      { key: 'MoveRight', label: 'Move Right / Steer Right', pad: 'LS Right', description: 'Strafe or steer right.' },
-      { key: 'Sprint', label: 'Auto-Sprint Key (Optional)', pad: 'Sprint', description: 'Optional extra auto-sprint key (Shift already sprints via A on Classic scheme).' },
+      { key: 'MoveUp', label: t('Move Forward / Accelerate'), pad: 'LS Up', description: t('Walk, run, or accelerate vehicles forward.') },
+      { key: 'MoveDown', label: t('Move Backward / Brake'), pad: 'LS Down', description: t('Walk backward or brake/reverse vehicles.') },
+      { key: 'MoveLeft', label: t('Move Left / Steer Left'), pad: 'LS Left', description: t('Strafe or steer left.') },
+      { key: 'MoveRight', label: t('Move Right / Steer Right'), pad: 'LS Right', description: t('Strafe or steer right.') },
+      { key: 'Sprint', label: t('Auto-Sprint Key (Optional)'), pad: 'Sprint', description: t('Optional extra auto-sprint key (Shift already sprints via A on Classic scheme).') },
     ],
   },
   {
-    title: 'Combat & Actions',
+    title: t('Combat & Actions'),
     actions: [
-      { key: 'RT', label: 'Fire / Attack', pad: 'RT', description: 'Primary trigger (shoot on foot, fire in vehicles).' },
-      { key: 'LT', label: 'Aim / Brake', pad: 'LT', description: 'Left trigger (aim on foot, cinematic speed down).' },
-      { key: 'A', label: 'Run / Sprint / Confirm', pad: 'A', description: 'Hold Shift to run/sprint on Classic scheme; Enter confirms menus.' },
-      { key: 'B', label: 'Reload / Cancel / Melee', pad: 'B', description: 'Reload weapon, melee, or go back in menus.' },
-      { key: 'X', label: 'Jump / Climb / Boat Jump', pad: 'X', description: 'Jump, climb, boat jump, or Cinematic Auto Drive.' },
-      { key: 'Y', label: 'Enter / Exit Vehicle', pad: 'Y', description: 'Enter, hijack, or exit vehicles.' },
-      { key: 'LB', label: 'Weapon Wheel', pad: 'LB', description: 'Hold Tab for Weapon Wheel (mouse selects; scroll cycles items).' },
-      { key: 'RB', label: 'Cover / Car Fire', pad: 'RB', description: 'Take cover on foot or fire from vehicles.' },
-      { key: 'LS', label: 'Crouch / Horn / Gear', pad: 'LS', description: 'Crouch on foot, horn in cars, landing gear in aircraft.' },
-      { key: 'RS', label: 'Look Behind', pad: 'RS', description: 'Look behind on foot and in vehicles (C or Middle Click).' },
+      { key: 'RT', label: t('Fire / Attack'), pad: 'RT', description: t('Primary trigger (shoot on foot, fire in vehicles).') },
+      { key: 'LT', label: t('Aim / Brake'), pad: 'LT', description: t('Left trigger (aim on foot, cinematic speed down).') },
+      { key: 'A', label: t('Run / Sprint / Confirm'), pad: 'A', description: t('Hold Shift to run/sprint on Classic scheme; Enter confirms menus.') },
+      { key: 'B', label: t('Reload / Cancel / Melee'), pad: 'B', description: t('Reload weapon, melee, or go back in menus.') },
+      { key: 'X', label: t('Jump / Climb / Boat Jump'), pad: 'X', description: t('Jump, climb, boat jump, or Cinematic Auto Drive.') },
+      { key: 'Y', label: t('Enter / Exit Vehicle'), pad: 'Y', description: t('Enter, hijack, or exit vehicles.') },
+      { key: 'LB', label: t('Weapon Wheel'), pad: 'LB', description: t('Hold Tab for Weapon Wheel (mouse selects; scroll cycles items).') },
+      { key: 'RB', label: t('Cover / Car Fire'), pad: 'RB', description: t('Take cover on foot or fire from vehicles.') },
+      { key: 'LS', label: t('Crouch / Horn / Gear'), pad: 'LS', description: t('Crouch on foot, horn in cars, landing gear in aircraft.') },
+      { key: 'RS', label: t('Look Behind'), pad: 'RS', description: t('Look behind on foot and in vehicles (C or Middle Click).') },
     ],
   },
   {
-    title: 'Menus & D-Pad',
+    title: t('Menus & D-Pad'),
     actions: [
-      { key: 'Menu', label: 'Pause Menu', pad: 'Menu', description: 'Opens the game pause menu and map.' },
-      { key: 'View', label: 'Change Camera', pad: 'View', description: 'Cycles camera distance and first-person view.' },
-      { key: 'DpadUp', label: 'D-Pad Up / Phone', pad: 'D-Up', description: 'Opens phone / navigates up.' },
-      { key: 'DpadDown', label: 'D-Pad Down', pad: 'D-Down', description: 'Character wheel / radar zoom.' },
-      { key: 'DpadLeft', label: 'D-Pad Left', pad: 'D-Left', description: 'Left contextual action / radio.' },
-      { key: 'DpadRight', label: 'Interact / D-Pad Right', pad: 'D-Right', description: 'Context interact, partner menu, and headlights fallback (E or Right).' },
+      { key: 'Menu', label: t('Pause Menu'), pad: 'Menu', description: t('Opens the game pause menu and map.') },
+      { key: 'View', label: t('Change Camera'), pad: 'View', description: t('Cycles camera distance and first-person view.') },
+      { key: 'DpadUp', label: t('D-Pad Up / Phone'), pad: 'D-Up', description: t('Opens phone / navigates up.') },
+      { key: 'DpadDown', label: t('D-Pad Down'), pad: 'D-Down', description: t('Character wheel / radar zoom.') },
+      { key: 'DpadLeft', label: t('D-Pad Left'), pad: 'D-Left', description: t('Left contextual action / radio.') },
+      { key: 'DpadRight', label: t('Interact / D-Pad Right'), pad: 'D-Right', description: t('Context interact, partner menu, and headlights fallback (E or Right).') },
     ],
   },
   {
-    title: 'Minigame Right-Stick Controls',
+    title: t('Minigame Right-Stick Controls'),
     collapsible: true,
     actions: [
-      { key: 'RightStickMouse', label: 'Hold for Mouse Right-Stick', pad: '360° RS', description: 'Hold Alt to steer the 360° Right Stick with mouse during hotwiring, lockpicking, or fishing (auto-activates in detected minigames).' },
-      { key: 'LookUp', label: 'Right Stick Up', pad: 'RS Up', description: 'Keyboard Right Stick up fallback (I by default).' },
-      { key: 'LookDown', label: 'Right Stick Down', pad: 'RS Down', description: 'Keyboard Right Stick down fallback (K by default).' },
-      { key: 'LookLeft', label: 'Right Stick Left', pad: 'RS Left', description: 'Keyboard Right Stick left fallback (J by default).' },
-      { key: 'LookRight', label: 'Right Stick Right', pad: 'RS Right', description: 'Keyboard Right Stick right fallback (L by default).' },
+      { key: 'RightStickMouse', label: t('Hold for Mouse Right-Stick'), pad: '360° RS', description: t('Hold Alt to steer the 360° Right Stick with mouse during hotwiring, lockpicking, or fishing (auto-activates in detected minigames).') },
+      { key: 'LookUp', label: t('Right Stick Up'), pad: 'RS Up', description: t('Keyboard Right Stick up fallback (I by default).') },
+      { key: 'LookDown', label: t('Right Stick Down'), pad: 'RS Down', description: t('Keyboard Right Stick down fallback (K by default).') },
+      { key: 'LookLeft', label: t('Right Stick Left'), pad: 'RS Left', description: t('Keyboard Right Stick left fallback (J by default).') },
+      { key: 'LookRight', label: t('Right Stick Right'), pad: 'RS Right', description: t('Keyboard Right Stick right fallback (L by default).') },
     ],
   },
 ]
@@ -377,26 +378,26 @@ export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition
 
 /** Friendly player-facing description overrides for common settings.ini fields. */
 export const friendlyDescriptions: Record<string, string> = {
-  display_mode: 'Borderless fills the whole monitor with Direct Flip and instant Alt+Tab (default). Windowed uses a standard movable frame. Alt+Enter toggles anytime.',
-  hdr: 'HDR10 output (BT.2020 PQ). Requires Windows HDR enabled on an HDR display; falls back cleanly to SDR otherwise (applies on next launch).',
-  resolution: 'Output display resolution.',
-  frame_rate: 'Target frame-rate cap. Leave Auto or pick 60 for smooth pacing.',
-  upscaler: 'Render at a lower internal resolution and reconstruct cleanly with DLSS or FSR.',
-  upscaler_mode: 'Higher quality renders more native pixels; Performance gives more FPS.',
-  ray_reconstruction: 'Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction (Preset F). Requires nvngx_dlssd.dll in Runtimes.',
-  upscaler_sharpening: 'Post-upscale sharpening strength (HDR-safe AMD RCAS/CAS for DLSS, built-in RCAS for FSR).',
-  upscaler_sharpener: 'DLSS sharpening filter: RCAS prevents halos and damps RT grain (default); CAS adds extra micro-contrast pop.',
-  frame_generation: 'Inserts generated frames between rendered frames for smoother motion.',
-  frame_generator: 'DLSS uses NVIDIA Streamline (highest image quality); FSR works on any GPU.',
-  reflex: 'Reduces input latency, especially helpful with DLSS Frame Generation.',
-  texture_detail: 'Lowering texture detail saves VRAM on 8 GB GPUs.',
-  motion_blur: 'Camera and object motion blur.',
-  depth_of_field: 'Experimental. Off keeps distant scenes and backgrounds sharp (applies on next launch).',
-  vignette: 'Experimental. Off removes corner darkening; uses translated composite shader on next launch.',
-  aim_vignette: 'Experimental (build 1.0.2.1). Off removes extra dark vignette when aiming or driving fast.',
-  dark_edges: 'Experimental (partial). Off removes dark top/bottom/side screen gradients; re-enable if blocky artifacts appear.',
-  heat_haze: 'Experimental. Off skips heat shimmer distortion in early composite & scattering while keeping sky/atmosphere intact.',
-  gamma: 'Display brightness curve. Auto matches the console default (2.40).',
+  display_mode: t('Borderless fills the whole monitor with Direct Flip and instant Alt+Tab (default). Windowed uses a standard movable frame. Alt+Enter toggles anytime.'),
+  hdr: t('HDR10 output (BT.2020 PQ). Requires Windows HDR enabled on an HDR display; falls back cleanly to SDR otherwise (applies on next launch).'),
+  resolution: t('Output display resolution.'),
+  frame_rate: t('Target frame-rate cap. Leave Auto or pick 60 for smooth pacing.'),
+  upscaler: t('Render at a lower internal resolution and reconstruct cleanly with DLSS or FSR.'),
+  upscaler_mode: t('Higher quality renders more native pixels; Performance gives more FPS.'),
+  ray_reconstruction: t('Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction (Preset F). Requires nvngx_dlssd.dll in Runtimes.'),
+  upscaler_sharpening: t('Post-upscale sharpening strength (HDR-safe AMD RCAS/CAS for DLSS, built-in RCAS for FSR).'),
+  upscaler_sharpener: t('DLSS sharpening filter: RCAS prevents halos and damps RT grain (default); CAS adds extra micro-contrast pop.'),
+  frame_generation: t('Inserts generated frames between rendered frames for smoother motion.'),
+  frame_generator: t('DLSS uses NVIDIA Streamline (highest image quality); FSR works on any GPU.'),
+  reflex: t('Reduces input latency, especially helpful with DLSS Frame Generation.'),
+  texture_detail: t('Lowering texture detail saves VRAM on 8 GB GPUs.'),
+  motion_blur: t('Camera and object motion blur.'),
+  depth_of_field: t('Experimental. Off keeps distant scenes and backgrounds sharp (applies on next launch).'),
+  vignette: t('Experimental. Off removes corner darkening; uses translated composite shader on next launch.'),
+  aim_vignette: t('Experimental (build 1.0.2.1). Off removes extra dark vignette when aiming or driving fast.'),
+  dark_edges: t('Experimental (partial). Off removes dark top/bottom/side screen gradients; re-enable if blocky artifacts appear.'),
+  heat_haze: t('Experimental. Off skips heat shimmer distortion in early composite & scattering while keeping sky/atmosphere intact.'),
+  gamma: t('Display brightness curve. Auto matches the console default (2.40).'),
 }
 
 export interface SegmentedOption {
@@ -407,65 +408,65 @@ export interface SegmentedOption {
 
 export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
   display_mode: [
-    { value: 'default', label: 'Borderless', matches: ['default', 'borderless'] },
-    { value: 'windowed', label: 'Windowed' },
+    { value: 'default', label: t('Borderless'), matches: ['default', 'borderless'] },
+    { value: 'windowed', label: t('Windowed') },
   ],
   hdr: [
-    { value: 'default', label: 'Off', matches: ['default', 'off'] },
-    { value: 'on', label: 'On' },
+    { value: 'default', label: t('Off'), matches: ['default', 'off'] },
+    { value: 'on', label: t('On') },
   ],
   frame_rate: [
-    { value: 'default', label: 'Auto' },
+    { value: 'default', label: t('Auto') },
     { value: '30', label: '30' },
     { value: '40', label: '40' },
     { value: '60', label: '60' },
   ],
   upscaler: [
-    { value: 'default', label: 'Auto' },
-    { value: 'off', label: 'Off' },
+    { value: 'default', label: t('Auto') },
+    { value: 'off', label: t('Off') },
     { value: 'dlss', label: 'DLSS' },
     { value: 'fsr', label: 'FSR' },
   ],
   ray_reconstruction: [
-    { value: 'off', label: 'Off', matches: ['default', 'off'] },
-    { value: 'on', label: 'On' },
+    { value: 'off', label: t('Off'), matches: ['default', 'off'] },
+    { value: 'on', label: t('On') },
   ],
   upscaler_sharpener: [
     { value: 'default', label: 'RCAS', matches: ['default', 'rcas'] },
     { value: 'cas', label: 'CAS' },
   ],
   frame_generation: [
-    { value: 'default', label: 'Off', matches: ['default', 'off'] },
+    { value: 'default', label: t('Off'), matches: ['default', 'off'] },
     { value: '2x', label: '2×' },
     { value: '3x', label: '3×' },
     { value: '4x', label: '4×' },
   ],
   frame_generator: [
-    { value: 'default', label: 'Auto' },
+    { value: 'default', label: t('Auto') },
     { value: 'dlss', label: 'DLSS' },
     { value: 'fsr', label: 'FSR' },
   ],
   reflex: [
-    { value: 'default', label: 'Auto' },
-    { value: 'off', label: 'Off' },
-    { value: 'on', label: 'On' },
-    { value: 'boost', label: 'Boost' },
+    { value: 'default', label: t('Auto') },
+    { value: 'off', label: t('Off') },
+    { value: 'on', label: t('On') },
+    { value: 'boost', label: t('Boost') },
   ],
   texture_detail: [
-    { value: 'default', label: 'Full', matches: ['default', 'full'] },
-    { value: '1 level down', label: '−1 Level' },
-    { value: '2 levels down', label: '−2 Levels' },
+    { value: 'default', label: t('Full'), matches: ['default', 'full'] },
+    { value: '1 level down', label: t('−1 Level') },
+    { value: '2 levels down', label: t('−2 Levels') },
   ],
   taa: [
-    { value: 'default', label: 'Auto' },
-    { value: '0', label: 'Off (0)' },
+    { value: 'default', label: t('Auto') },
+    { value: '0', label: t('Off (0)') },
     { value: '1', label: '1' },
     { value: '2', label: '2' },
   ],
   motion_blur: [
-    { value: 'default', label: 'Auto' },
-    { value: 'off', label: 'Off' },
-    { value: 'on', label: 'On' },
+    { value: 'default', label: t('Auto') },
+    { value: 'off', label: t('Off') },
+    { value: 'on', label: t('On') },
   ],
 }
 
@@ -474,36 +475,36 @@ export function isBinarySwitchDef(def: Definition): boolean {
 }
 
 export function advancedGroup({ key }: Definition): string {
-  if (key.includes('shadow') || key.startsWith('rt_') || key === 'bvh_quality') return 'Shadows & Ray Tracing'
+  if (key.includes('shadow') || key.startsWith('rt_') || key === 'bvh_quality') return t('Shadows & Ray Tracing')
   if (
     /(lighting|illumination|transmission|subsurface|volumetrics|lens_flares|timecycle)/.test(key) &&
     !key.startsWith('water_')
   ) {
-    return 'Lighting & Global Illumination'
+    return t('Lighting & Global Illumination')
   }
-  if (/(water|mirror|reflection|ssro)/.test(key)) return 'Water & Reflections'
-  if (key.startsWith('vehicle_') || key.startsWith('ped_')) return 'World, Vehicles & Peds'
-  if (/(lod|texture|tex_|mip|cull|imposter)/.test(key) && !key.startsWith('weapon_')) return 'LOD & Streaming'
-  return 'World, Vehicles & Peds'
+  if (/(water|mirror|reflection|ssro)/.test(key)) return t('Water & Reflections')
+  if (key.startsWith('vehicle_') || key.startsWith('ped_')) return t('World, Vehicles & Peds')
+  if (/(lod|texture|tex_|mip|cull|imposter)/.test(key) && !key.startsWith('weapon_')) return t('LOD & Streaming')
+  return t('World, Vehicles & Peds')
 }
 
 export const advancedGroups = [
-  'Shadows & Ray Tracing',
-  'Lighting & Global Illumination',
-  'Water & Reflections',
-  'LOD & Streaming',
-  'World, Vehicles & Peds',
+  t('Shadows & Ray Tracing'),
+  t('Lighting & Global Illumination'),
+  t('Water & Reflections'),
+  t('LOD & Streaming'),
+  t('World, Vehicles & Peds'),
 ]
 
 export const runtimeHighlights: Record<string, string> = {
-  agility: 'Core D3D12',
-  sdl: 'Window & Input',
-  dlss: 'RTX Upscaling',
-  'dlss-rr': 'RTX Ray Reconstruction',
-  'dlss-int8': 'RTX 20/30 INT8 Acceleration',
-  fsr: 'Universal FSR',
-  streamline: 'DLSS Frame Gen + Reflex',
-  mfg: 'RTX 20/30/40 DLSS FG Unlocker',
+  agility: t('Core D3D12'),
+  sdl: t('Window & Input'),
+  dlss: t('RTX Upscaling'),
+  'dlss-rr': t('RTX Ray Reconstruction'),
+  'dlss-int8': t('RTX 20/30 INT8 Acceleration'),
+  fsr: t('Universal FSR'),
+  streamline: t('DLSS Frame Gen + Reflex'),
+  mfg: t('RTX 20/30/40 DLSS FG Unlocker'),
 }
 
 /* Crisp 1.5px stroke monochrome SVG icons (100% inline, CSP 'self' compliant) */
