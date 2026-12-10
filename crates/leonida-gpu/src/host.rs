@@ -9,10 +9,6 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Devices::Display::{
-    DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
-    DisplayConfigGetDeviceInfo,
-};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -25,7 +21,6 @@ use windows::core::{Interface, PCWSTR, w};
 
 use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
-use crate::pipeline::{WindowsIdentity, set_windows_identity};
 
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
@@ -1279,11 +1274,18 @@ fn sweep() {
     {
         return;
     }
-    crate::pipeline::save_lists_soon();
+    // (The lists beside the pipeline blobs are saved by the pipeline workers, after a making: not on this thread,
+    // which submits the title's work.)
     crate::shadow::let_go_idle();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+}
+
+/// [`sweep`] now, for a test of what it does (its once-a-second gate holds as in the game).
+#[cfg(test)]
+pub(crate) fn sweep_now() {
+    sweep();
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -2951,142 +2953,6 @@ fn tiers_are_written_as_their_version() {
     assert_eq!(tier_text(0), "0.0");
 }
 
-/// Native driver blob compatibility for the adapter selected by D3D12.
-pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3, pix: bool) -> Option<WindowsIdentity> {
-    // SAFETY: the live adapter fills a descriptor with value fields.
-    let desc = unsafe { adapter.GetDesc1() }.ok()?;
-    // The LUID addresses this adapter in the current boot. Windows returns a
-    // device interface path, which identifies the instance across boots.
-    let mut name = DISPLAYCONFIG_ADAPTER_NAME {
-        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
-            size: size_of::<DISPLAYCONFIG_ADAPTER_NAME>() as u32,
-            adapterId: desc.AdapterLuid,
-            id: 0,
-        },
-        ..Default::default()
-    };
-    // SAFETY: the header starts a writable packet of its declared size.
-    let status = unsafe { DisplayConfigGetDeviceInfo((&raw mut name).cast()) };
-    let display_path = (status == 0).then_some(name.adapterDevicePath.as_slice());
-    let (identity_name, used_description) = adapter_identity_name(&desc, display_path);
-    if used_description {
-        tracing::debug!(
-            status,
-            "host adapter: using DXGI description for native pipeline identity"
-        );
-    }
-    // SAFETY: DXGI accepts this IID to report the selected adapter's driver
-    // package version, shared by its D3D9, D3D11 and D3D12 UMDs since WDDM 2.3.
-    let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
-        .inspect_err(|error| tracing::debug!(%error, "host adapter: no driver package version"))
-        .ok()? as u64;
-    adapter_identity(&desc, &identity_name, driver, pix)
-}
-
-// A display-less adapter still has a stable DXGI description. Prefix it so
-// it cannot collide with a display path; the identity also hashes its PCI IDs.
-fn adapter_identity_name(
-    desc: &DXGI_ADAPTER_DESC1,
-    display_path: Option<&[u16]>,
-) -> (Vec<u16>, bool) {
-    if let Some(path) = display_path
-        && let Some(end) = path.iter().position(|&unit| unit == 0).filter(|&end| end != 0)
-    {
-        return (path[..=end].to_vec(), false);
-    }
-    let mut name: Vec<u16> = "desc:".encode_utf16().collect();
-    name.extend(
-        desc.Description
-            .iter()
-            .copied()
-            .take_while(|&unit| unit != 0),
-    );
-    name.push(0);
-    (name, true)
-}
-
-fn adapter_identity(desc: &DXGI_ADAPTER_DESC1, name: &[u16], driver: u64, pix: bool) -> Option<WindowsIdentity> {
-    if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32 != 0
-        || desc.VendorId == 0
-        || desc.DeviceId == 0
-        || driver == 0
-    {
-        return None;
-    }
-    let end = name.iter().position(|&unit| unit == 0).filter(|&end| end != 0)?;
-    let mut hash = blake3::Hasher::new();
-    for id in [desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision] {
-        hash.update(&id.to_le_bytes());
-    }
-    for &unit in &name[..end] {
-        let unit = u8::try_from(unit).map_or(unit, |ascii| u16::from(ascii.to_ascii_lowercase()));
-        hash.update(&unit.to_le_bytes());
-    }
-    Some(WindowsIdentity { adapter: *hash.finalize().as_bytes(), driver, pix })
-}
-
-#[cfg(test)]
-#[test]
-fn windows_pipeline_identity_uses_device_instance_across_luid_changes() {
-    let mut desc = DXGI_ADAPTER_DESC1 { VendorId: 1, DeviceId: 2, ..Default::default() };
-    let a = adapter_identity(&desc, &[65, 0], 1, false).unwrap();
-    desc.AdapterLuid.LowPart = 3;
-    desc.AdapterLuid.HighPart = 4;
-    let restarted = adapter_identity(&desc, &[65, 0], 1, false).unwrap();
-    let recased = adapter_identity(&desc, &[97, 0], 1, false).unwrap();
-    let other_adapter = adapter_identity(&desc, &[66, 0], 1, false).unwrap();
-    assert_eq!(a.adapter, restarted.adapter);
-    assert_eq!(a.adapter, recased.adapter);
-    assert_ne!(a.adapter, other_adapter.adapter);
-    assert!(adapter_identity(&desc, &[0], 1, false).is_none());
-    assert!(adapter_identity(&desc, &[65], 1, false).is_none());
-    assert!(adapter_identity(&desc, &[65, 0], 0, false).is_none());
-}
-
-#[cfg(test)]
-#[test]
-fn headless_adapters_are_named_by_their_description() {
-    let mut desc = DXGI_ADAPTER_DESC1 {
-        VendorId: 0x10de,
-        DeviceId: 0x1f0b,
-        ..Default::default()
-    };
-    desc.Description[..4].copy_from_slice(&[78, 86, 73, 0]);
-
-    let (fallback, used_description) = adapter_identity_name(&desc, None);
-    let expected: Vec<u16> = "desc:NVI".encode_utf16().chain([0]).collect();
-    assert!(used_description);
-    assert_eq!(fallback, expected);
-    let (empty_path, used_description) = adapter_identity_name(&desc, Some(&[0, 0]));
-    assert!(used_description);
-    assert_eq!(empty_path, fallback);
-    let (unterminated_path, used_description) = adapter_identity_name(&desc, Some(&[65]));
-    assert!(used_description);
-    assert_eq!(unterminated_path, fallback);
-    let path = [65, 0];
-    let (display_name, used_description) = adapter_identity_name(&desc, Some(&path));
-    assert!(!used_description);
-    assert_eq!(display_name, path);
-
-    let identity = adapter_identity(&desc, &fallback, 1, false).unwrap();
-    desc.AdapterLuid.LowPart = 3;
-    desc.AdapterLuid.HighPart = 4;
-    let (restarted_name, _) = adapter_identity_name(&desc, None);
-    let restarted = adapter_identity(&desc, &restarted_name, 1, false).unwrap();
-    assert_eq!(identity.adapter, restarted.adapter);
-
-    desc.Description[0] = 110;
-    let (recased_name, _) = adapter_identity_name(&desc, None);
-    let recased = adapter_identity(&desc, &recased_name, 1, false).unwrap();
-    assert_eq!(identity.adapter, recased.adapter);
-
-    let other = DXGI_ADAPTER_DESC1 { VendorId: 0x10de, DeviceId: 0x1f02, ..desc };
-    let (other_name, _) = adapter_identity_name(&other, None);
-    let other_identity = adapter_identity(&other, &other_name, 1, false).unwrap();
-    assert_ne!(identity.adapter, other_identity.adapter);
-}
-
 fn create() -> windows::core::Result<Host> {
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
@@ -3224,9 +3090,6 @@ fn create() -> windows::core::Result<Host> {
                 bits = leonida_shader::emit::host_float_bits(),
                 "NVIDIA float forms enabled (LEONIDA_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
             );
-        }
-        if native {
-            set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
         say_card(adapter.as_ref());
         tracing::info!("host device: D3D12 device made");
@@ -19709,8 +19572,9 @@ pub(crate) mod pix_test_support {
     }
 }
 
-/// Leonida: Mandy's `Host::driver` and `Host::adapter_vendor_id` (`host.rs`, as it was before the fork), which
-/// the book (`pipeline::known`) and the pipeline blobs (`pipeline::library`) read.
+/// Leonida: Mandy's `Host::driver`, `Host::adapter_vendor_id` and `Host::pipeline_identity` (`host.rs`, as it was
+/// before the fork), which the book (`pipeline::known`) and the pipeline blobs (`pipeline::blobs`,
+/// `pipeline::library`) read. (Her `Host::adapter_name` is not added: this base has its own, for the F3 panel.)
 impl Host {
     /// The driver's version, as the system counts it (0: not known).
     pub(crate) fn driver(&self) -> i64 {
@@ -19720,9 +19584,35 @@ impl Host {
     }
 
     /// PCI vendor ID of the adapter running the host device.
+    ///
+    /// Leonida (this base): read by Mandy's `library::allows_static_samplers`, whose callers (`places.rs`) are not
+    /// on this base.
+    #[allow(dead_code)]
     pub(crate) fn adapter_vendor_id(&self) -> Option<u32> {
         // SAFETY: a plain query on the adapter kept with this device.
         unsafe { self.adapter.as_ref()?.GetDesc1() }.ok().map(|desc| desc.VendorId)
+    }
+
+    /// Leonida: the card and driver the pipeline blobs are filed under (`pipeline::blobs`): the adapter's
+    /// description and its vendor, device, subsystem and revision ids, and the driver's version as the system
+    /// counts it ([`Host::driver`]). Not the LUID: it changes at every boot. `None` when the adapter or the
+    /// driver's version is not known.
+    pub(crate) fn pipeline_identity(&self) -> Option<crate::pipeline::BlobScope> {
+        // SAFETY: a plain query on the adapter kept with this device.
+        let desc = unsafe { self.adapter.as_ref()?.GetDesc1() }.ok()?;
+        let driver = self.driver();
+        if driver == 0 {
+            return None;
+        }
+        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        Some(crate::pipeline::BlobScope {
+            description: String::from_utf16_lossy(&desc.Description[..len]),
+            vendor: desc.VendorId,
+            device: desc.DeviceId,
+            subsystem: desc.SubSysId,
+            revision: desc.Revision,
+            driver: driver as u64,
+        })
     }
 }
 

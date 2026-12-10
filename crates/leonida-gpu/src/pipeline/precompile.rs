@@ -1,0 +1,105 @@
+//! Leonida (this base): what the first start and the precompile before the title (`apps/leonida/src/first_start.rs`,
+//! `warm.rs`) ask of this base beside Mandy's book (`super::known`). None of it is Mandy's: it serves the first
+//! start's additions kept on this base (its processes capped by the PC's memory, its marks trusted only while this
+//! device's blobs are on disk, its note per build and driver).
+
+use std::path::{Path, PathBuf};
+
+/// This device's blobs folder (after the device): the pipelines' folder and the card and driver Mandy's blobs file
+/// them under (`super::blobs::BlobScope::folder`); `None` without a pipelines folder or when the card or its driver's
+/// version is not known (the blobs are then kept in the process only).
+fn blobs_dir() -> Option<PathBuf> {
+    let host = crate::host::host()?;
+    Some(super::library::folder()?.join(host.pipeline_identity()?.folder()))
+}
+
+/// Whether this device keeps pipeline blobs in a folder (after the device): without one nothing the precompile makes
+/// is kept for a later start.
+pub fn blobs_folder() -> bool {
+    blobs_dir().is_some()
+}
+
+/// Whether this device's blobs folder holds blobs (after the device); `None` with no blobs folder at all
+/// ([`blobs_folder`]). The precompile's marks are trusted only then: a precompile interrupted before its store keeps
+/// them, the folder deleted does not.
+pub fn blobs_kept() -> Option<bool> {
+    blobs_dir().map(|dir| holds_blobs(&dir))
+}
+
+/// Whether `dir` holds a blob: Mandy's blobs are kept in folders of the name's first two hex digits
+/// (`super::blobs`); `names.txt` beside them is no blob.
+fn holds_blobs(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut entries| entries.any(|e| e.is_ok_and(|e| e.path().is_dir())))
+}
+
+/// The source files that name a pipeline's blob besides the translation (`library::name`'s parts): the root signature
+/// and the state's description (`host.rs`), the static samplers' places (`samplers.rs`), the name itself
+/// (`library.rs`).
+const NAMING_SOURCES: [&[u8]; 3] = [include_bytes!("host.rs"), include_bytes!("samplers.rs"), include_bytes!("library.rs")];
+
+/// Leonida (this base, not Mandy's; review A M2): a hash of the source that names the blobs besides the translation
+/// ([`NAMING_SOURCES`]), 12 hex digits. The first start's note follows it with the book's fingerprint: a build that
+/// names the blobs otherwise, its translation unchanged, makes the first start go over the list again before the
+/// title (Mandy's marks followed the translation and the driver alone).
+pub fn naming() -> &'static str {
+    static NAMING: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAMING.get_or_init(|| naming_of(NAMING_SOURCES.iter().copied()))
+}
+
+/// The hash [`naming`] gives the sources `parts`, line ends aside (a checkout with CRLF names the blobs as one with
+/// LF).
+fn naming_of<'a>(parts: impl Iterator<Item = &'a [u8]>) -> String {
+    let mut h = blake3::Hasher::new();
+    for part in parts {
+        let text: Vec<u8> = part.iter().copied().filter(|&b| b != b'\r').collect();
+        h.update(&(text.len() as u64).to_le_bytes());
+        h.update(&text);
+    }
+    h.finalize().to_hex()[..12].to_owned()
+}
+
+/// The most compiles this PC's memory lets run at once, as the game caps its own workers: the precompile caps its
+/// processes by it.
+pub fn compile_memory_cap() -> usize {
+    super::make::compile_memory_cap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A blobs folder holds blobs once one is written in its folder of two hex digits; the list of names alone, or
+    /// an empty or missing folder, is none.
+    #[test]
+    fn a_blobs_folder_holds_blobs_once_one_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = dir.path().join("blobs-10de-2204-0020001000163b52-0123456789ab");
+        assert!(!holds_blobs(&blobs), "no folder");
+        std::fs::create_dir_all(&blobs).unwrap();
+        assert!(!holds_blobs(&blobs), "an empty folder");
+        std::fs::write(blobs.join("names.txt"), b"0f1e 00 1\n").unwrap();
+        assert!(!holds_blobs(&blobs), "the list of names alone");
+        std::fs::create_dir_all(blobs.join("0f")).unwrap();
+        std::fs::write(blobs.join("0f").join("0f1e2d3c4b5a69788796a5b4c3d2e1f0.pso"), b"LEONPSO1").unwrap();
+        assert!(holds_blobs(&blobs));
+    }
+
+    /// The naming hash is the hash of the source files that name the blobs besides the translation, as they are on
+    /// disk: one byte more in one of them gives another, and so another first start's id; line ends do not count.
+    #[test]
+    fn the_naming_hash_follows_the_files_that_name_the_blobs() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("pipeline");
+        let files: Vec<Vec<u8>> =
+            ["host.rs", "samplers.rs", "library.rs"].iter().map(|f| std::fs::read(dir.join(f)).unwrap()).collect();
+        assert_eq!(naming(), naming_of(files.iter().map(Vec::as_slice)));
+        assert_eq!(naming().len(), 12);
+        let mut changed = files.clone();
+        changed[0].push(b' ');
+        assert_ne!(naming(), naming_of(changed.iter().map(Vec::as_slice)), "a file changed");
+        let crlf: Vec<Vec<u8>> = files
+            .iter()
+            .map(|f| f.iter().filter(|&&b| b != b'\r').flat_map(|&b| if b == b'\n' { vec![b'\r', b'\n'] } else { vec![b] }).collect())
+            .collect();
+        assert_eq!(naming(), naming_of(crlf.iter().map(Vec::as_slice)), "CRLF line ends");
+    }
+}

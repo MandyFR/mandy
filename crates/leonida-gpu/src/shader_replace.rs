@@ -188,6 +188,10 @@ static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 /// What identifies the replacements this run uses, for the pipelines' warm
 /// manifest (`pipeline::manifest`): whether they are switched off, whether
 /// and why the folder was not read, and what it holds ([`READ_IDENTITY`]).
+///
+/// Leonida (this base): its reader, beta's warm manifest, went with Mandy's blobs; left for the book's test that
+/// the precompile opens the replacements (`pipeline::known::use_translations`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn identity() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&[u8::from(switched_off())]);

@@ -619,7 +619,7 @@ pub(crate) fn compiling() -> u64 {
     static COUNT_AT: AtomicU64 = AtomicU64::new(0);
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::now_ms();
-    let count = blobs::COMPILED.load(Relaxed);
+    let count = library::COMPILED.load(Relaxed);
     if now.saturating_sub(AT_MS.load(Relaxed)) >= 2000 {
         LAST.store(count.saturating_sub(COUNT_AT.swap(count, Relaxed)), Relaxed);
         AT_MS.store(now, Relaxed);
@@ -634,7 +634,7 @@ pub(crate) fn compiling() -> u64 {
 /// translation and the driver's compile), and queued and not made yet.
 pub(crate) fn host_counts() -> [u64; 4] {
     use std::sync::atomic::Ordering::Relaxed;
-    [blobs::MADE.load(Relaxed), blobs::LOADED.load(Relaxed), make::making_now(), make::waiting()]
+    [library::MADE.load(Relaxed), library::LOADED.load(Relaxed), make::making_now(), make::waiting()]
 }
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
@@ -757,7 +757,6 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
     graphics: Option<Arc<host::GraphicsState>>,
-    mut record: created::Record,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
@@ -765,14 +764,12 @@ fn hand_out(
     let host = make::Pending::new(shaders.clone(), graphics);
     let builder = of_builder(&shaders);
     // The structure builder's are never made; every other is queued for
-    // the workers now, and listed for the next start.
+    // the workers now, and put in the book for the next start.
     let host = if builder || shaders.is_empty() {
         Arc::new(host)
     } else {
-        for s in &shaders {
-            record.shader(s);
-        }
-        created::note(host.key(), &record, &shaders);
+        // Leonida: Mandy's `hand_out` puts every creation in the book (`known::note`).
+        known::note(host.key(), &shaders, host.graphics.as_deref());
         make::created(host)
     };
     let quad = OnceLock::new();
@@ -801,7 +798,7 @@ pub(crate) extern "system" fn create_graphics(
     };
     let stages = GRAPHICS_STAGES.iter().zip(&desc.stages);
     let shaders = stages.filter_map(|(s, c)| copy(s, c)).collect();
-    hand_out(shaders, None, created::Record::new(false), iid, out)
+    hand_out(shaders, None, iid, out)
 }
 
 /// Device method.
@@ -815,13 +812,7 @@ pub(crate) extern "system" fn create_compute(
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    hand_out(
-        copy("compute", &desc.stage).into_iter().collect(),
-        None,
-        created::Record::new(false),
-        iid,
-        out,
-    )
+    hand_out(copy("compute", &desc.stage).into_iter().collect(), None, iid, out)
 }
 
 /// Device method 0x1f0: the plain compute description plus console
@@ -915,7 +906,6 @@ pub(crate) extern "system" fn create_stream(
     }
     let mut shaders = Vec::new();
     let mut graphics = host::GraphicsState::default();
-    let mut record = created::Record::new(true);
     let mut at = 0;
     while desc
         .size
@@ -951,13 +941,11 @@ pub(crate) extern "system" fn create_stream(
         }
         // SAFETY: the subobject's data bytes, `data_size`, were checked above.
         unsafe {
-            if graphics.read(kind, desc.stream.add(at)) {
-                record.subobject(kind, desc.stream.add(at), data_size);
-            }
+            graphics.read(kind, desc.stream.add(at));
         }
         at = end;
     }
-    hand_out(shaders, Some(Arc::new(graphics)), record, iid, out)
+    hand_out(shaders, Some(Arc::new(graphics)), iid, out)
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -978,29 +966,36 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
-pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
-pub mod book;
-mod created;
+pub(crate) use blobs::BlobScope;
 mod guard;
-pub use created::shipped;
 pub(crate) mod host;
+/// Leonida (this base): Mandy's book. Not reached here: `each_container`, `read_container` and `stage_name`
+/// (Mandy's `deserialized_graphics`, not ported), `recipes` and `recipe_batches` (her in-game prefetch and
+/// precompile, not ported; her tests use them).
+#[allow(dead_code)]
+pub mod known;
+/// Leonida (this base): Mandy's blob glue. Not reached here: `allows_static_samplers`, `Kept::load`, `Kept::store`,
+/// `cached`, `graphics_with` and `compute_with` (Mandy's `places.rs` and her own pipeline descriptions, not
+/// ported), `slow`, `early_keys` and `save_now` (her prefetch and menu), `lists_changed` (the tags' run, point 6).
+#[allow(dead_code)]
+mod library;
 mod make;
-mod manifest;
 /// Leonida (this base): beta's `known.rs` (the title's programs known not to translate), renamed: Mandy's
 /// `known.rs` (the book) takes its name.
 mod no_dxil;
+/// Leonida (this base): what the first start and the precompile ask of this base beside Mandy's book.
+pub mod precompile;
 pub(crate) mod samplers;
+/// Leonida (this base): Mandy's tags. Not reached here: the run's notes (`note_drawn`, `note_compiled`,
+/// `note_presented`, `Run`'s), which the tags' point 6 hooks in.
+#[allow(dead_code)]
+pub mod tags;
+mod vkd3d;
 
-/// Has the blobs' writer append to the lists of the title's creations
-/// (`blobs::save_soon`); called by the host's sweep.
-pub(crate) fn save_lists_soon() {
-    blobs::save_soon();
-}
-
-/// The pipelines' part of the report when the host device is removed
-/// (`blobs::removal_note`).
+/// The pipeline makings' part of the report when the host device is
+/// removed (`library::removal_note`).
 pub(crate) fn removal_note() -> String {
-    blobs::removal_note()
+    library::removal_note()
 }
 
 /// `dump` prints every thread's stack (`leonida_loader::dump_stacks`); the
@@ -1012,10 +1007,11 @@ pub fn stacks_at_stall(dump: fn()) {
 
 pub use make::configure_graphics_pipeline_residency;
 
-/// Keeps compiled host pipelines, and the list of the pipelines the title
-/// creates, in `dir` (a folder of the cache) across runs.
+/// Keeps compiled host pipelines (as blobs), and the list of title pipelines
+/// to start early, in `dir` (a folder of the cache) across runs. The old
+/// pipeline library's file there is removed the first time.
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
-    blobs::use_pipeline_cache(dir);
+    library::use_pipeline_cache(dir);
 }
 
 /// The title's watchdog heartbeat is at `at` (`leonida_loader::watchdog_heartbeat`):
@@ -1037,23 +1033,24 @@ pub fn render_phases_hooked() {
     make::render_phases_hooked();
 }
 
-/// Before the host device is made (`blobs::prepare_host`).
+/// Before the host device is made (`vkd3d::prepare_host`).
 pub(crate) fn prepare_host() {
-    blobs::prepare_host();
+    vkd3d::prepare_host();
 }
 
-/// At the end of a run: the pipelines' blobs still queued are written
-/// (`blobs::end`), and the title's creations the lists on disk lack
-/// (`created::save`).
+/// Saves the pipeline cache now (at the end of a run): waits for the blob
+/// writer and writes the lists if anything changed.
 pub fn save_pipeline_cache() {
-    blobs::end();
-    blobs::save_created();
+    library::save(true);
 }
 
-/// The diagnostics report's line of the pipeline blobs (`blobs::report`).
+/// The diagnostics report's line of the pipeline blobs.
+///
+/// Leonida (this base): Mandy's blobs have no report of their own; their summary (`blobs::summary`, the line a
+/// save says) in its place.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn blobs_report() {
-    blobs::report();
+    tracing::debug!("pipeline blobs since the start: {}", blobs::summary());
 }
 
 /// Pixel programs translated (or taken from the cache) whose killed lanes go on with their
