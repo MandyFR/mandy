@@ -2,3 +2,6 @@
 # Keep cache keys stable across Git checkout settings.
 crates/leonida-shader/src/**/*.rs text eol=lf
 crates/leonida-gpu/src/shader_cache.rs text eol=lf
+
+# The shipped pipeline list (`leonida shipped-pipelines`): bytes, never text.
+pipelines/*.bin binary
