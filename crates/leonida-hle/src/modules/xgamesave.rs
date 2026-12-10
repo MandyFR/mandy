@@ -805,13 +805,13 @@ fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
 fn a_save_after_a_torn_newest_version_is_read_back() {
     let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let root = std::env::temp_dir().join(format!("leonida-torn-next-{}-{unique}", std::process::id()));
-    let dir = container_dir(&root, "Player");
-    commit(&dir, 10, "Player", "", &[("a", Source::Data(b"ten"))]).unwrap();
-    commit(&dir, 11, "Player", "", &[("a", Source::Data(b"eleven"))]).unwrap();
+    let dir = container_dir(&root, "box-b");
+    commit(&dir, 10, "box-b", "", &[("a", Source::Data(b"ten"))]).unwrap();
+    commit(&dir, 11, "box-b", "", &[("a", Source::Data(b"eleven"))]).unwrap();
     std::fs::write(dir.join("v11").join(BLOB_COUNT), 2_u32.to_le_bytes()).unwrap();
-    let c = Container { dir: dir.clone(), name: "Player".into() };
+    let c = Container { dir: dir.clone(), name: "box-b".into() };
     assert_eq!(read(&c, None).unwrap()[0].1, b"ten");
-    let update = Update { dir: dir.clone(), name: "Player".into(), display: None,
+    let update = Update { dir: dir.clone(), name: "box-b".into(), display: None,
         changes: vec![("a".into(), Some(b"twelve".to_vec()))] };
     assert_eq!(update.submit(), S_OK);
     assert_eq!(read(&c, None).unwrap()[0].1, b"twelve");
@@ -828,15 +828,15 @@ fn a_save_after_a_torn_newest_version_is_read_back() {
 fn a_save_never_reuses_a_version_directory_that_is_already_there() {
     let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let root = std::env::temp_dir().join(format!("leonida-taken-{}-{unique}", std::process::id()));
-    let dir = container_dir(&root, "SARC0015");
-    commit(&dir, 1, "SARC0015", "", &[("a", Source::Data(b"first"))]).unwrap();
-    commit(&dir, 2, "SARC0015", "", &[("a", Source::Data(b"torn"))]).unwrap();
+    let dir = container_dir(&root, "box-c");
+    commit(&dir, 1, "box-c", "", &[("a", Source::Data(b"first"))]).unwrap();
+    commit(&dir, 2, "box-c", "", &[("a", Source::Data(b"torn"))]).unwrap();
     std::fs::write(dir.join("v2").join(BLOB_COUNT), 7_u32.to_le_bytes()).unwrap();
-    let result = commit(&dir, 2, "SARC0015", "", &[("a", Source::Data(b"next"))]);
+    let result = commit(&dir, 2, "box-c", "", &[("a", Source::Data(b"next"))]);
     let kept = std::fs::read(dir.join("v2").join("0"));
     let leftovers = std::fs::read_dir(&dir).unwrap().flatten()
         .filter(|e| e.file_name().to_string_lossy().ends_with(".new")).count();
-    let c = Container { dir: dir.clone(), name: "SARC0015".into() };
+    let c = Container { dir: dir.clone(), name: "box-c".into() };
     let read = read(&c, None);
     let _ = std::fs::remove_dir_all(&root);
     result.expect("the save is committed");
@@ -853,15 +853,15 @@ fn a_save_never_reuses_a_version_directory_that_is_already_there() {
 fn colliding_blob_names_in_one_update_do_not_meet_at_one_file() {
     let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let root = std::env::temp_dir().join(format!("leonida-collide-{}-{unique}", std::process::id()));
-    let dir = container_dir(&root, "SARC0015");
-    commit(&dir, 1, "SARC0015", "", &[("Data", Source::Data(b"old")), ("data", Source::Data(b"kept"))]).unwrap();
-    let update = Update { dir: dir.clone(), name: "SARC0015".into(), display: None, changes: vec![
+    let dir = container_dir(&root, "box-c");
+    commit(&dir, 1, "box-c", "", &[("Data", Source::Data(b"old")), ("data", Source::Data(b"kept"))]).unwrap();
+    let update = Update { dir: dir.clone(), name: "box-c".into(), display: None, changes: vec![
         ("Data".into(), Some(b"first".to_vec())),
         ("Data".into(), Some(b"last".to_vec())),
         ("DATA".into(), Some(b"upper".to_vec())),
     ] };
     let hr = update.submit();
-    let c = Container { dir: dir.clone(), name: "SARC0015".into() };
+    let c = Container { dir: dir.clone(), name: "box-c".into() };
     let read = read(&c, None);
     let _ = std::fs::remove_dir_all(&root);
     assert_eq!(hr, S_OK);
@@ -920,14 +920,14 @@ fn a_file_in_place_of_the_container_folder_is_named() {
 fn a_stuck_staging_leftover_does_not_block_saving() {
     let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let root = std::env::temp_dir().join(format!("leonida-stuck-{}-{unique}", std::process::id()));
-    let dir = container_dir(&root, "Player");
-    commit(&dir, 11, "Player", "", &[("a", Source::Data(b"eleven"))]).unwrap();
+    let dir = container_dir(&root, "box-b");
+    commit(&dir, 11, "box-b", "", &[("a", Source::Data(b"eleven"))]).unwrap();
     std::fs::write(dir.join("v12.new"), b"not a folder").unwrap();
-    let update = Update { dir: dir.clone(), name: "Player".into(), display: None,
+    let update = Update { dir: dir.clone(), name: "box-b".into(), display: None,
         changes: vec![("a".into(), Some(b"twelve".to_vec()))] };
     let first = update.submit();
     let second = update.submit();
-    let c = Container { dir: dir.clone(), name: "Player".into() };
+    let c = Container { dir: dir.clone(), name: "box-b".into() };
     let read = read(&c, None);
     let _ = std::fs::remove_dir_all(&root);
     assert_eq!((first, second), (S_OK, S_OK));
