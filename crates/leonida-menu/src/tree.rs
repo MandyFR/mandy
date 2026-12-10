@@ -19,8 +19,10 @@ const SETTINGS: usize = 9;
 const MENU: usize = 10;
 /// The vehicles found by name: its items are [`search`]'s answer for what is typed.
 pub const SEARCH: usize = MENU + 1;
+/// The title's own nine vehicle cheats, under the categories.
+const QUICK: usize = SEARCH + 1;
 /// The first of the vehicle pages (`crate::vehicles`): a category's, then its groups'.
-const VEHICLES: usize = SEARCH + 1;
+const VEHICLES: usize = QUICK + 1;
 
 /// The Lua mods' page, when the mods run (`crate::mods`): the first page
 /// after Leonida's own, and the mods' pages follow it.
@@ -210,10 +212,9 @@ pub fn pages() -> Vec<Page> {
             ),
         ],
     };
-    pages[SPAWN] = Page {
-        title: "Spawn vehicle",
+    let quick = Page {
+        title: "Quick picks",
         items: vec![
-            page("spawn.search", "Search by name", "Type part of a vehicle's name to find it.", SEARCH),
             action(
                 "spawn.sports",
                 "Sports car",
@@ -245,10 +246,15 @@ pub fn pages() -> Vec<Page> {
             action("spawn.plane", "Plane", "A small plane beside the player."),
         ],
     };
-    // Every vehicle by name, after the quick picks: the categories; a category of several groups
+    pages[SPAWN] = Page {
+        title: "Spawn vehicle",
+        items: vec![page("spawn.search", "Search by name", "Type part of a vehicle's name to find it.", SEARCH)],
+    };
+    // Every vehicle by name, after the search: the categories; a category of several groups
     // lists them, else its vehicles.
     pages.resize(MODS, Page { title: "", items: Vec::new() });
     pages[SEARCH] = Page { title: "Search by name", items: Vec::new() };
+    pages[QUICK] = quick;
     let list = |g: &crate::vehicles::Group| -> Vec<Item> {
         g.vehicles.iter().map(|v| action(v.id, v.label, g.help)).collect()
     };
@@ -273,6 +279,13 @@ pub fn pages() -> Vec<Page> {
         pages[at] = Page { title: c.title, items };
     }
     debug_assert_eq!(next, MODS);
+    // The title's nine cheats last, in their own page.
+    pages[SPAWN].items.push(page(
+        "spawn.quick",
+        "Quick picks (game cheats)",
+        "The title's own nine vehicle cheats, as before.",
+        QUICK,
+    ));
     pages[WEAPONS] = Page {
         title: "Weapons",
         items: vec![
