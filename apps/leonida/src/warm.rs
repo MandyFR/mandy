@@ -795,7 +795,7 @@ fn into_blobs(made: bool, bad: bool) -> bool {
 /// executable's name after it where that is not `leonida` (the driver's cache on disk is the name's;
 /// the launcher's Smooth Motion copy runs as `leonida_sm.exe`). `leonida.exe` keeps the bare
 /// fingerprint the precompile noted before names were.
-fn driver_mark(fingerprint: &str) -> String {
+pub(crate) fn driver_mark(fingerprint: &str) -> String {
     let name = std::env::current_exe()
         .ok()
         .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
@@ -923,10 +923,16 @@ fn store_as_blobs(
             ),
         }
     }
+    store_unkept(todo.len(), there.len(), well)
+}
+
+/// Leonida (this base): what [`store_as_blobs`] counts as not kept after its process, of the `of` pipelines it gave
+/// it (`kept` kept, `well`: it ended well), [`unkept`]. (In a function of its own for its test.)
+pub(crate) fn store_unkept(of: usize, kept: usize, well: bool) -> usize {
     // Leonida (this base): a manifest names what the store keeps only when it is on and the device has a blobs folder.
     unkept(
-        todo.len(),
-        there.len(),
+        of,
+        kept,
         well,
         known::manifest_switched_on() && known::blobs_folder(),
         done_all(),

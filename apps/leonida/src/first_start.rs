@@ -600,6 +600,30 @@ mod tests {
         assert_eq!(gave_up, "1 1");
     }
 
+    /// Leonida (this base): with the manifest switched off (`LEONIDA_WARM_MANIFEST=0`) the store names nothing it
+    /// keeps, by design: as `warm::store_as_blobs` counts after its process, a store that ended well leaves none
+    /// unkept, so the precompile fails no first start (each would be noted `failed`, and the list given up after two);
+    /// one that did not end well still leaves all of them. Set up as `warm::run` sets up its folder. No device: with
+    /// the manifest off the blobs folder is not asked.
+    #[test]
+    fn with_the_manifest_off_what_the_store_did_not_name_fails_no_precompile() {
+        let root = sides_root("manifest-off");
+        let said = side(
+            &root,
+            "store-count",
+            "unkept",
+            &[
+                ("LEONIDA_WARM_MANIFEST", "0"),
+                ("LEONIDA_WARM_DONE_ALL", "0"),
+            ],
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            said, "0 10",
+            "of 10 given, none kept: after a store that ended well, then one that did not"
+        );
+    }
+
     /// Leonida (this base): with no blobs folder (`LEONIDA_PIPELINE_BLOBS=0`, or no adapter or driver identity)
     /// nothing the first start makes is kept for a build, so this build's manifest is never on disk: the list is
     /// made once, as Mandy's (`done <list>`, the list's hash alone), and the next start asks nothing but the
@@ -615,6 +639,31 @@ mod tests {
             "identity+locked+folder,import+locked,make+locked|identity+locked+folder"
         );
         assert_eq!(note, "started L;done L");
+    }
+
+    /// Leonida (this base): a start whose note holds two failures for this list and build (`failed <id>` twice) gives
+    /// up, as `ensure` runs it: nothing asked but the identity (no import, no pipelines made, the manifest's look not
+    /// taken), nothing noted, and the "failed twice" line said, not the line of a start with nothing to make.
+    #[test]
+    fn a_start_after_two_failures_makes_nothing_and_says_so() {
+        let root = sides_root("gave-up");
+        let text = side_output(&root, "gave-up", "steps", &[]);
+        let _ = std::fs::remove_dir_all(&root);
+        let said = text
+            .lines()
+            .find_map(|l| l.strip_prefix("steps "))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert_eq!(
+            said.trim(),
+            "identity+locked+folder#failed L-B1;failed L-B1",
+            "{text}"
+        );
+        let gave_up = text
+            .lines()
+            .filter(|l| l.starts_with("The pipeline list's precompile failed twice on this PC"))
+            .count();
+        assert_eq!(gave_up, 1, "{text}");
+        assert!(!text.lines().any(|l| l.starts_with(NOTHING_DUE)), "{text}");
     }
 
     /// A first start's steps that note what they are asked, and how ([`ensure_with`]).
@@ -849,6 +898,69 @@ mod tests {
         assert_ne!(other_setting, in_game, "another LEONIDA_ setting changes the identity: the check can fail");
     }
 
+    /// Leonida (this base): with the blobs switched off (`LEONIDA_PIPELINE_BLOBS=0`) the device has no blobs folder,
+    /// as the first start's own step asks it ([`Real`]): the note's id is the list's hash alone, and the list is made
+    /// once (the next start finds it done, and asks nothing more).
+    #[test]
+    #[ignore = "needs a D3D12 device: cargo test -p leonida with_the_blobs_off_the_list_alone_is_made_once -- --ignored"]
+    fn with_the_blobs_off_the_list_alone_is_made_once() {
+        let root = sides_root("blobs-off");
+        let said = side(&root, "real", "note", &[("LEONIDA_PIPELINE_BLOBS", "0")]);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(said, "0#started L;done L", "no blobs folder, then the note");
+    }
+
+    /// Leonida (this base): a precompile (`leonida warm`, as the first start runs it) that left planned pipelines
+    /// unmade, or that its store did not keep, ends with an error that counts them: the first start then notes
+    /// `failed`. Two listed pipelines, the blobs off (the marks are trusted): none made before, and each process ends
+    /// before it begins one (it is this test program, which runs no test on `warm --these`; the retry switch on, so
+    /// none is blamed, and about 30 s of pauses): 2 unmade. Or both made before: only the store runs, and its process
+    /// ends badly: 2 unkept.
+    #[test]
+    #[ignore = "needs a D3D12 device: cargo test -p leonida a_precompile_counts_what_it_left_unmade_or_unkept -- --ignored"]
+    fn a_precompile_counts_what_it_left_unmade_or_unkept() {
+        let off = [
+            ("LEONIDA_PIPELINE_BLOBS", "0"),
+            ("LEONIDA_WARM_BY_CONTENT", "0"),
+            ("LEONIDA_WARM_ROUNDS", "1"),
+            ("LEONIDA_WARM_DONE_ALL", "0"),
+        ];
+        let retry = [&off[..], &[("LEONIDA_WARM_START_RETRY", "1")]].concat();
+        let (first, second) = (sides_root("warm-unmade"), sides_root("warm-unkept"));
+        let unmade = side(&first, "warm-run", "unmade", &retry);
+        let unkept = side(&second, "warm-run", "unkept", &off);
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&second);
+        assert_eq!(
+            unmade,
+            "2 planned pipelines were not made and 0 were not kept as blobs"
+        );
+        assert_eq!(
+            unkept,
+            "0 planned pipelines were not made and 2 were not kept as blobs"
+        );
+    }
+
+    /// The first start's own steps ([`Real`]: the identity, the blobs folder, the look at what was made, with a
+    /// device), with nothing imported and no pipeline made.
+    struct RealButNothingMade;
+
+    impl Steps for RealButNothingMade {
+        fn identity(&mut self, pipelines: &Path) -> anyhow::Result<String> {
+            Real.identity(pipelines)
+        }
+        fn blobs_folder(&mut self) -> bool {
+            Real.blobs_folder()
+        }
+        fn kept(&mut self, pipelines: &Path, identity: &str) -> bool {
+            Real.kept(pipelines, identity)
+        }
+        fn import(&mut self, _list: &Path, _pipelines: &Path, _game: &Path) {}
+        fn make(&mut self, _from: PathBuf) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
     /// The first start's steps up to its store process's set-up: the identity as [`Real`] has it (with a device), and
     /// in place of the pipelines made, the store process's set-up (`warm::store_these`'s).
     struct UpToTheStore {
@@ -928,6 +1040,89 @@ mod tests {
                 "-".to_owned()
             };
             println!("{what} {} {real}", u8::from(none));
+            return;
+        }
+        if mode == "store-count" {
+            // What the store did not keep as `warm::store_as_blobs` counts it, after the set-up `warm::run` makes for
+            // its folder (the blobs' folder follows it): of 10 given, none kept, after a store that ended well, then
+            // after one that did not.
+            crate::warm::store_set_up(&root.join("kept")).unwrap();
+            println!(
+                "{what} {} {}",
+                crate::warm::store_unkept(10, 0, true),
+                crate::warm::store_unkept(10, 0, false)
+            );
+            return;
+        }
+        if mode == "gave-up" {
+            // `ensure` with noted steps, the note holding two failures for this list and build.
+            let (game, list) = (root.join("title").join("title.exe"), root.join("list.bin"));
+            let hash = list_id(&list).unwrap();
+            let path = note_path(&game).unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("failed {hash}-B1\nfailed {hash}-B1\n")).unwrap();
+            let mut steps = Noted {
+                identity: "B1",
+                blobs: true,
+                asked: Vec::new(),
+            };
+            ensure_with(&game, &list, &mut steps);
+            let note = std::fs::read_to_string(&path).unwrap().replace(&hash, "L");
+            println!(
+                "{what} {}#{}",
+                steps.asked.join(","),
+                note.lines().collect::<Vec<_>>().join(";")
+            );
+            return;
+        }
+        if mode == "warm-run" {
+            // `leonida warm` as the first start runs it (`warm::run`, with a device) on two pipelines in the lists of
+            // the title given: none made before (`unmade`), or both marked made under this build's mark (`unkept`).
+            // How it ends.
+            use crate::shipped::tests::{container, game_with, list_naming};
+            let game = root.join("title").join("title.exe");
+            step_env(&game);
+            let dir = crate::warm::folder().unwrap();
+            let (one, two) = (
+                container(b"hand-made stand-in one"),
+                container(b"hand-made stand-in two"),
+            );
+            let files = game_with(&[&one], &two);
+            let list = root.join("listed.bin");
+            std::fs::write(&list, list_naming(&[&one, &two])).unwrap();
+            import_shipped(&list, &dir, &files.join("title.exe"));
+            let _ = std::fs::remove_dir_all(&files);
+            let keys = leonida_hle::known_pipelines::keys(&dir);
+            assert_eq!(keys.len(), 2, "the two pipelines listed");
+            if what == "unkept" {
+                crate::warm::store_set_up(&dir).unwrap();
+                let fingerprint = leonida_hle::known_pipelines::fingerprint();
+                let mark = crate::warm::driver_mark(&fingerprint);
+                let marks: String = keys.iter().map(|key| format!("{mark} {key}\n")).collect();
+                std::fs::write(dir.join("warm-done.txt"), marks).unwrap();
+            }
+            let ended = crate::warm::run(None, None, false, false, None, false, &[]);
+            println!(
+                "{what} {}",
+                ended.map_or_else(|e| format!("{e:#}"), |()| "ok".to_owned())
+            );
+            return;
+        }
+        if mode == "real" {
+            // `ensure` with the first start's own identity, blobs folder and look at what was made (with a device),
+            // nothing imported or made, twice: a first start, the next start. Whether the device has a blobs folder,
+            // then the note.
+            let (game, list) = (root.join("title").join("title.exe"), root.join("list.bin"));
+            for _ in 0..2 {
+                ensure_with(&game, &list, &mut RealButNothingMade);
+            }
+            let note = std::fs::read_to_string(note_path(&game).unwrap()).unwrap();
+            let note = note.replace(&list_id(&list).unwrap(), "L");
+            println!(
+                "{what} {}#{}",
+                u8::from(Real.blobs_folder()),
+                note.lines().collect::<Vec<_>>().join(";")
+            );
             return;
         }
         if mode == "steps" || mode == "no-blobs" {
