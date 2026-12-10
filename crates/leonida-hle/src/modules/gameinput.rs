@@ -30,6 +30,8 @@ mod taps;
 mod playstation;
 mod ps5_trigger;
 mod script;
+/// `LEONIDA_INPUT_RECORD` / `LEONIDA_INPUT_REPLAY`: the pads taped and played back.
+mod tape;
 mod sdl;
 mod stats;
 #[cfg(any(windows, test))]
@@ -1192,7 +1194,7 @@ fn host() -> Box<dyn Source> {
 static HUB: LazyLock<&'static Hub> = LazyLock::new(|| {
     // While the F1 settings menu is open the trainer (F4) reads neither keys nor pad, and keeps none from it.
     leonida_menu::knobs::provide_keyboard_elsewhere(crate::settings::menu_open);
-    Hub::start(script::wrap(host()))
+    Hub::start(tape::wrap(script::wrap(host())))
 });
 
 type This = *const Object;
