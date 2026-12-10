@@ -368,8 +368,7 @@ select:disabled {
   color: var(--fg-subtle);
 }
 
-.rail-pc > div,
-.rail-pc > button {
+.rail-pc > div {
   display: flex;
   justify-content: space-between;
   gap: 8px;
@@ -393,14 +392,6 @@ select:disabled {
   flex: none;
   color: var(--fg-subtle);
   font-family: var(--font-sans);
-}
-
-.rail-pc > button:hover {
-  color: var(--fg);
-}
-
-.rail-pc > button.warn span:last-child {
-  color: var(--warn);
 }
 
 /* page */

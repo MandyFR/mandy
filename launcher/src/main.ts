@@ -1308,21 +1308,16 @@ function updatePipelinesCard(): void {
   if (host) host.innerHTML = renderPipelinesInner()
 }
 
-/** The rail's "This PC" block: card, video memory, driver, console profile, runtimes. */
+/** The rail's "This PC" block: card, video memory, driver, console profile. */
 function renderRailPcInner(): string {
   const vram = hardware?.vramBytes != null ? `${Math.round(hardware.vramBytes / 2 ** 30)} ${t('GB')}` : '—'
-  const verifiedCount = packages.filter(p => p.status === 'Verified').length
-  const totalCount = packages.length
-  const rtText = !runtimesChecked || !totalCount ? '—' : `${verifiedCount} / ${totalCount}`
-  const rtWarn = runtimesChecked && totalCount > 0 && verifiedCount < totalCount
   const consoleLabel = config.launch.console === 'series-x' ? 'Series X' : 'Series S'
   return `
     <h3>${esc(t('This PC'))}</h3>
     <div title="${esc(hardware?.gpu ?? '')}"><span>${esc(t('Card'))}</span><span>${esc(hardware ? compactGpuName(hardware.gpu).replace(/\s+GPU$/i, '') : '—')}</span></div>
     <div><span>${esc(t('Video memory'))}</span><span>${esc(vram)}</span></div>
     <div><span>${esc(t('Driver'))}</span><span>${esc(hardware?.driver ?? '—')}</span></div>
-    <div><span>${esc(t('Profile'))}</span><span>${esc(consoleLabel)}</span></div>
-    <button type="button" data-tab="Runtimes" class="${rtWarn ? 'warn' : ''}"><span>${esc(t('Runtimes'))}</span><span>${esc(rtText)}</span></button>`
+    <div><span>${esc(t('Profile'))}</span><span>${esc(consoleLabel)}</span></div>`
 }
 
 function updateFactsBar(): void {

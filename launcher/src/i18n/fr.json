@@ -824,7 +824,6 @@
   "Profile": "Profil",
   "Quick settings save automatically and apply when the game starts.": "Les réglages rapides s'enregistrent tout seuls et s'appliquent au lancement du jeu",
   "Running": "En cours",
-  "Runtimes": "Runtimes",
   "The game is running. Quick settings apply at the next start.": "Le jeu tourne. Les réglages rapides s'appliquent au prochain lancement",
   "The number counts the modified settings; a dot marks them in the list.": "Le chiffre compte les réglages modifiés, un point les signale dans la liste",
   "The {n} pipelines are precompiled: the game starts without compiling shaders on the way.": "Les {n} pipelines sont précompilés, la partie démarre sans compiler de shaders en route",
