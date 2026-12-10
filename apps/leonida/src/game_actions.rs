@@ -1529,6 +1529,8 @@ impl Game {
         unsafe { effects::tracker_after_spawn(self, frame) };
         // SAFETY: forwarded from this function's contract.
         unsafe { placed::step(self, frame) };
+        // SAFETY: forwarded from this function's contract.
+        unsafe { effects::enter_spawned(self, frame) };
         if CLOCK_SYNC.load(Ordering::Relaxed) && self.sites.has(CLOCK_SITES) {
             let (hour, minute, second) = local_time();
             if self

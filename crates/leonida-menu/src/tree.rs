@@ -90,11 +90,11 @@ pub fn pages() -> Vec<Page> {
     pages[PLAYER] = Page {
         title: "Player",
         items: vec![
-            toggle("player.god", "God mode", "The player takes no damage."),
-            toggle(
-                "player.never_wanted",
-                "Never wanted",
-                "The police never come after the player.",
+            action("player.heal", "Heal and armour", "Full health and armour."),
+            action(
+                "player.clear_wanted",
+                "Clear wanted level",
+                "Lose the police at once.",
             ),
             Item::new(
                 "player.wanted",
@@ -109,16 +109,16 @@ pub fn pages() -> Vec<Page> {
                 },
             ),
             action(
-                "player.clear_wanted",
-                "Clear wanted level",
-                "Lose the police at once.",
-            ),
-            action(
                 "player.cash",
                 "Money: 20 000 $",
                 "Fills the cash you carry up to the game's cap (20 000 $).",
             ),
-            action("player.heal", "Heal and armour", "Full health and armour."),
+            toggle("player.god", "God mode", "The player takes no damage."),
+            toggle(
+                "player.never_wanted",
+                "Never wanted",
+                "The police never come after the player.",
+            ),
             toggle(
                 "player.stamina",
                 "Unlimited stamina",
@@ -155,24 +155,29 @@ pub fn pages() -> Vec<Page> {
             ),
             action("vehicle.repair", "Repair", "Fix the current vehicle."),
             action(
+                "vehicle.fix_tyres",
+                "Fix tyres",
+                "Mend the current vehicle's burst tyres.",
+            ),
+            action(
                 "vehicle.clean",
                 "Clean",
                 "Wash the current vehicle: dirt and marks (not worn paint).",
             ),
             action(
-                "vehicle.tracker",
-                "Remove tracker",
-                "Take the GPS tracker off the current vehicle (done by itself for a spawned one once you get in). Writes what it finds to the log.",
+                "vehicle.flip",
+                "Flip upright",
+                "Put the current vehicle back on its wheels.",
             ),
             action(
-                "vehicle.parts",
-                "Vehicle parts",
-                "Lists the items the current vehicle carries (its garage parts), as codes. Only reads.",
+                "vehicle.paint",
+                "Random paint",
+                "A new colour for the current vehicle.",
             ),
-            action(
-                "vehicle.fix_tyres",
-                "Fix tyres",
-                "Mend the current vehicle's burst tyres.",
+            toggle(
+                "vehicle.god",
+                "Indestructible",
+                "The current vehicle takes no damage.",
             ),
             toggle(
                 "vehicle.tyres",
@@ -184,16 +189,6 @@ pub fn pages() -> Vec<Page> {
                 "Unbreakable lights",
                 "The current vehicle's lights cannot break.",
             ),
-            action(
-                "vehicle.flip",
-                "Flip upright",
-                "Put the current vehicle back on its wheels.",
-            ),
-            toggle(
-                "vehicle.god",
-                "Indestructible",
-                "The current vehicle takes no damage.",
-            ),
             toggle("vehicle.boost", "Speed boost", "Faster acceleration."),
             toggle(
                 "vehicle.seatbelt",
@@ -201,14 +196,14 @@ pub fn pages() -> Vec<Page> {
                 "Never thrown through the windscreen.",
             ),
             action(
-                "vehicle.paint",
-                "Random paint",
-                "A new colour for the current vehicle.",
+                "vehicle.tracker",
+                "Remove tracker",
+                "Take the GPS tracker off the current vehicle (done by itself for a spawned one once you get in). Writes what it finds to the log.",
             ),
-            toggle(
-                "vehicle.spawn_inside",
-                "Spawn inside",
-                "Spawned vehicles are entered at once.",
+            action(
+                "vehicle.parts",
+                "Vehicle parts",
+                "Lists the items the current vehicle carries (its garage parts), as codes. Only reads.",
             ),
         ],
     };
@@ -248,7 +243,14 @@ pub fn pages() -> Vec<Page> {
     };
     pages[SPAWN] = Page {
         title: "Spawn vehicle",
-        items: vec![page("spawn.search", "Search by name", "Type part of a vehicle's name to find it.", SEARCH)],
+        items: vec![
+            toggle(
+                "vehicle.spawn_inside",
+                "Spawn inside",
+                "On: you are put at the wheel of each vehicle you spawn.",
+            ),
+            page("spawn.search", "Search by name", "Type part of a vehicle's name to find it.", SEARCH),
+        ],
     };
     // Every vehicle by name, after the search: the categories; a category of several groups
     // lists them, else its vehicles.

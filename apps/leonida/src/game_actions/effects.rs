@@ -64,6 +64,12 @@ const REMOVE_DECALS_FROM_VEHICLE: u64 = 0x28D1_EA2E_EAD3_4512;
 /// The tyres a vehicle can have, as the studio's earlier games number them (0 to 5, then the trailers' 45 and 47).
 const TYRES: [u64; 8] = [0, 1, 2, 3, 4, 5, 45, 47];
 const BOOST_POWER: f32 = 1.8;
+/// SET_PED_INTO_VEHICLE (Ped, Vehicle, int seat): -1 is the driver's seat in the studio's earlier games.
+const SET_PED_INTO_VEHICLE: u64 = 0x61E3_F9C2_08A4_F29D;
+/// Updates a spawned vehicle is waited for, to put the player in it ("Spawn inside").
+const ENTER_WAIT: u64 = 300;
+/// The update until which the player is put into the next spawned vehicle read ("Spawn inside"); 0: none.
+static ENTER_UNTIL: AtomicU64 = AtomicU64::new(0);
 const STAMINA: f32 = 100.0;
 
 /// How a toggle is kept up while on.
@@ -91,7 +97,7 @@ struct Action {
     run: unsafe fn(&Game) -> Result<String, String>,
 }
 
-static TOGGLES: [Toggle; 11] = [
+static TOGGLES: [Toggle; 12] = [
     Toggle {
         id: "player.invisible",
         natives: &[PLAYER_PED_ID, SET_ENTITY_VISIBLE],
@@ -179,6 +185,13 @@ static TOGGLES: [Toggle; 11] = [
         ],
         keep: Keep::Every(30),
         set: never_wanted,
+    },
+    // Done at the spawn ([`spawned`], [`enter_spawned`]): nothing to keep up.
+    Toggle {
+        id: "vehicle.spawn_inside",
+        natives: &[PLAYER_PED_ID, SET_PED_INTO_VEHICLE],
+        keep: Keep::Every(u64::MAX / 2),
+        set: nothing,
     },
 ];
 
@@ -286,6 +299,39 @@ pub(super) fn available(game: &Game, id: &str) -> Option<Result<(), String>> {
                 "Not in this executable: the title's natives for it were not found.".to_owned()
             })
     }))
+}
+
+/// A toggle whose work is done elsewhere.
+unsafe fn nothing(_: &Game, _: bool) -> Result<(), String> {
+    Ok(())
+}
+
+/// With "Spawn inside" on: puts the player into the vehicle the last spawn made, once the title has it read.
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+pub(super) unsafe fn enter_spawned(game: &Game, frame: u64) {
+    let until = ENTER_UNTIL.load(Ordering::Relaxed);
+    if until == 0 {
+        return;
+    }
+    if frame > until {
+        ENTER_UNTIL.store(0, Ordering::Relaxed);
+        log(&format!("update {frame}: spawn inside: the spawned vehicle was not read in time"));
+        return;
+    }
+    let car = {
+        let spawned = super::SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+        if spawned.pending > 0 { None } else { spawned.reference }
+    };
+    let Some([v0, v1]) = car else { return };
+    ENTER_UNTIL.store(0, Ordering::Relaxed);
+    // SAFETY: SET_PED_INTO_VEHICLE takes the ped, the vehicle and a seat (-1: the driver's).
+    let done = unsafe { game.on_player(SET_PED_INTO_VEHICLE, &[v0, v1, -1i64 as u64]) };
+    log(&format!(
+        "update {frame}: spawn inside: {}",
+        done.map_or_else(|why| why, |()| "the player set in the vehicle".into())
+    ));
 }
 
 /// A toggle's state as the menu last set it.
@@ -588,6 +634,9 @@ const TRACKER_EVERY: u64 = 15;
 /// # Safety
 /// On the title's thread, from the deferred call.
 pub(super) unsafe fn spawned(game: &Game, frame: u64) {
+    if value("vehicle.spawn_inside") == Some(true) {
+        ENTER_UNTIL.store(frame + ENTER_WAIT, Ordering::Relaxed);
+    }
     // The tracker natives' arguments are known on 1.0.2.1 only, as the explicit Remove tracker item's.
     if !known_build(game) {
         return;
