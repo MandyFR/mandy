@@ -763,8 +763,11 @@ impl Update {
             return io_error(&self.dir, &e);
         }
         // The old version is garbage now; a crash here leaves it for later.
-        if let Some(old) = &current {
-            let _ = std::fs::remove_dir_all(&old.dir);
+        if let Some(old) = &current
+            && let Err(e) = std::fs::remove_dir_all(&old.dir)
+        {
+            let e = at("remove old version", &old.dir)(e);
+            tracing::debug!(%e, "game save: old version left for a later save");
         }
         S_OK
     }
