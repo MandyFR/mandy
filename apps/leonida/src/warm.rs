@@ -405,7 +405,7 @@ pub fn run(
     let fingerprint = known::fingerprint();
     // Leonida (this base): the marks below are not trusted without blobs in this device's blobs folder (the folder
     // deleted): every pipeline is looked at again. A precompile interrupted before its store keeps them: the next
-    // makes only what is left, and marks only that.
+    // makes only what is left, and marks only that. With no blobs folder at all they are trusted, as Mandy's.
     let again = again_now(again, known::blobs_kept());
     keep_children_log(&dir);
     note_interrupted(false);
@@ -608,6 +608,9 @@ pub fn run(
         }
     }
     drop(blame);
+    // Leonida (this base): what the last round left unanswered (its workers stopped, its processes ended early).
+    let answered = answered.into_inner().unwrap_or_else(|e| e.into_inner());
+    let unmade = todo.iter().filter(|&&n| !answered.contains(&n)).count();
     let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
@@ -647,8 +650,9 @@ pub fn run(
         .collect();
     todo.sort_by_key(|&n| &keys[n]);
     todo.truncate(limit.unwrap_or(usize::MAX));
-    store_as_blobs(&dir, &fingerprint, &mark, &keys, &todo);
-    Ok(())
+    let unkept = store_as_blobs(&dir, &fingerprint, &mark, &keys, &todo);
+    // Leonida (this base): pipelines left unmade or not kept: the first start notes `failed` ([`ended`]).
+    ended(unmade, unkept)
 }
 
 /// The pipelines of `keys` this precompile makes: those not marked made (`done`, unless `again`), not in
@@ -673,10 +677,33 @@ fn planned(
     all
 }
 
+/// Leonida (this base): how a precompile that was not interrupted ends: with an error when pipelines it planned are
+/// left unmade (`unmade`: not answered, as when its workers stopped after processes that did not start, or processes
+/// ended before them) or the store did not keep them (`unkept`, [`unkept`]); the first start then notes `failed`, and
+/// the next start tries again, twice at most (Mandy's `due`). A pipeline that ended its process (`warm-bad.txt`) or
+/// has no host pipeline is answered: no other precompile would make it.
+pub(crate) fn ended(unmade: usize, unkept: usize) -> Result<()> {
+    if unmade == 0 && unkept == 0 {
+        return Ok(());
+    }
+    anyhow::bail!("{unmade} planned pipelines were not made and {unkept} were not kept as blobs")
+}
+
+/// Leonida (this base): of the `of` pipelines the store was given, how many it did not keep: none counted when no
+/// manifest names what it keeps (`manifest`: off, or no blobs folder, so it keeps nothing by design), all of them
+/// when it did not end well (`ended_well`).
+fn unkept(of: usize, kept: usize, ended_well: bool, manifest: bool) -> usize {
+    match (ended_well, manifest) {
+        (false, _) => of,
+        (true, true) => of.saturating_sub(kept),
+        (true, false) => 0,
+    }
+}
+
 /// Leonida (this base): whether every pipeline is looked at again: asked (`again`), or no blob is in this device's
-/// blobs folder (`kept`: the marks are not to be trusted then).
-fn again_now(again: bool, kept: bool) -> bool {
-    again || !kept
+/// blobs folder (`blobs`: `Some(false)`, the marks are not to be trusted then).
+fn again_now(again: bool, blobs: Option<bool>) -> bool {
+    again || blobs == Some(false)
 }
 
 /// Leonida (this base): the processes a precompile starts: `jobs`, else [`processes`] for this PC's logical
@@ -833,18 +860,24 @@ fn blob_store_on() -> bool {
 /// "being made" in the first world frames (runs d257, d285, d286, d287), compiled again at a few to
 /// thirty a second with frames of 2 to 10 s (the launcher waits 10 s a frame for a pipeline), and
 /// none of the driver's files was written in the four minutes of d287's compiling.
-fn store_as_blobs(dir: &Path, fingerprint: &str, mark: &str, keys: &[String], todo: &[usize]) {
+///
+/// (Leonida, this base: what it did not keep is returned, [`unkept`].)
+fn store_as_blobs(
+    dir: &Path,
+    fingerprint: &str,
+    mark: &str,
+    keys: &[String],
+    todo: &[usize],
+) -> usize {
     if !blob_store_on() || todo.is_empty() {
-        return;
+        return 0;
     }
     // A store that ended badly twice for this translation (a driver that fails on one of them) is not tried
     // again for it: every start would lose that time. One that was interrupted is no failure ([`failed_line`]).
     // (The file keeps the name earlier builds gave it.)
-    let failed_file = dir.join("library-failed.txt");
-    let failed = std::fs::read_to_string(&failed_file).unwrap_or_default();
-    if store_failures(&failed, fingerprint) >= 2 {
+    if store_gave_up(dir, fingerprint) {
         say!("the pipeline blobs are not kept for this translation (their store failed twice)");
-        return;
+        return 0;
     }
     say!("{} pipelines through the pipeline blobs (kept there, or passed over: kept already)", todo.len());
     let began = Instant::now();
@@ -854,7 +887,7 @@ fn store_as_blobs(dir: &Path, fingerprint: &str, mark: &str, keys: &[String], to
     let list: Vec<String> = todo.iter().map(usize::to_string).collect();
     if let Err(e) = std::fs::write(&listed, list.join(",")) {
         say!("the pipeline blobs were not kept (their list: {e}): the game makes those pipelines itself");
-        return;
+        return todo.len();
     }
     let (_, ended, _) = child(todo, Some(&listed), |n, _, kept| {
         if kept {
@@ -866,7 +899,8 @@ fn store_as_blobs(dir: &Path, fingerprint: &str, mark: &str, keys: &[String], to
         }
     });
     let _ = std::fs::remove_file(&listed);
-    if store_ended(dir, fingerprint, mark, keys, &there, ended.as_deref()) {
+    let well = store_ended(dir, fingerprint, mark, keys, &there, ended.as_deref());
+    if well {
         say!(
             "{} of {} kept as pipeline blobs, in {:.0} s",
             there.len(),
@@ -881,6 +915,13 @@ fn store_as_blobs(dir: &Path, fingerprint: &str, mark: &str, keys: &[String], to
             ),
         }
     }
+    // Leonida (this base): a manifest names what the store keeps only when it is on and the device has a blobs folder.
+    unkept(
+        todo.len(),
+        there.len(),
+        well,
+        known::manifest_switched_on() && known::blobs_folder(),
+    )
 }
 
 /// After the store process (`ended`: why it ended, if it ended badly): whether it ended well. Then the pipelines it
@@ -937,6 +978,21 @@ fn store_failures(text: &str, fingerprint: &str) -> usize {
         .filter_map(|line| line.split_once(' '))
         .filter(|(of, why)| *of == fingerprint && !why.trim().is_empty() && !known::interrupted(why))
         .count()
+}
+
+/// Leonida (this base): whether the store failed twice for the translation `fingerprint` (`library-failed.txt` in
+/// `dir`, [`store_failures`]): it is not run again for it.
+fn store_gave_up(dir: &Path, fingerprint: &str) -> bool {
+    let failed = std::fs::read_to_string(dir.join("library-failed.txt")).unwrap_or_default();
+    store_failures(&failed, fingerprint) >= 2
+}
+
+/// Leonida (this base): whether a precompile of this build leaves no warm manifest on disk by design: the manifest
+/// switched off (`LEONIDA_WARM_MANIFEST=0`), the store switched off (`LEONIDA_WARM_LIBRARY=0`), or the store given
+/// up for the translation `fingerprint` (failed twice, [`store_gave_up`], `library-failed.txt` in `dir`). The first
+/// start's `done` for this build then counts without the manifest on disk.
+pub(crate) fn no_manifest_to_keep(dir: &Path, fingerprint: &str) -> bool {
+    !known::manifest_switched_on() || !blob_store_on() || store_gave_up(dir, fingerprint)
 }
 
 /// Leonida (this base): [`failed_line`] for a store that ended with `why`; an interrupted one is told to the first
@@ -2203,14 +2259,56 @@ d x
     /// they are: only what is left is planned.
     #[test]
     fn the_marks_need_this_devices_blobs() {
-        assert!(!again_now(false, true));
-        assert!(again_now(false, false));
-        assert!(again_now(true, true));
+        assert!(!again_now(false, Some(true)));
+        assert!(again_now(false, Some(false)));
+        assert!(again_now(true, Some(true)));
         let keys: Vec<String> = ["a", "b", "c"].map(str::to_owned).into();
         let done: HashSet<&str> = ["a", "b"].into();
         let none = HashSet::new();
         assert_eq!(
-            planned(&keys, &done, &none, &none, again_now(false, true), false),
+            planned(
+                &keys,
+                &done,
+                &none,
+                &none,
+                again_now(false, Some(true)),
+                false
+            ),
+            vec![2]
+        );
+    }
+
+    /// Leonida (this base): a precompile that left pipelines unmade, or that the store did not keep, ends with an
+    /// error (the first start notes `failed`); one that made and kept them all ends well. The store's count: none
+    /// without a manifest to name what it keeps, all of them when it did not end well.
+    #[test]
+    fn a_precompile_that_left_pipelines_unmade_or_unkept_ends_with_an_error() {
+        assert!(ended(0, 0).is_ok());
+        assert!(ended(4, 0).is_err(), "workers stopped with pipelines left");
+        assert!(ended(0, 3).is_err(), "the store did not keep them all");
+        assert_eq!(unkept(10, 10, true, true), 0);
+        assert_eq!(unkept(10, 7, true, true), 3);
+        assert_eq!(
+            unkept(10, 0, true, false),
+            0,
+            "no manifest names what it keeps"
+        );
+        assert_eq!(unkept(10, 4, false, true), 10, "it did not end well");
+        assert_eq!(unkept(10, 0, false, false), 10, "it did not end well");
+    }
+
+    /// Leonida (this base): with no blobs folder at all (`LEONIDA_PIPELINE_BLOBS=0`, or no adapter or driver
+    /// identity) the marks are trusted, as Mandy's always were: nothing is ever kept there, so forcing every pipeline
+    /// again made each precompile compile the whole list.
+    #[test]
+    fn with_no_blobs_folder_the_marks_are_trusted() {
+        assert!(!again_now(false, None));
+        assert!(again_now(true, None));
+        let keys: Vec<String> = ["a", "b", "c"].map(str::to_owned).into();
+        let done: HashSet<&str> = ["a", "b"].into();
+        let none = HashSet::new();
+        assert_eq!(
+            planned(&keys, &done, &none, &none, again_now(false, None), false),
             vec![2]
         );
     }

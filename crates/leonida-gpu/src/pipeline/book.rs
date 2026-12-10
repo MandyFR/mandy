@@ -194,10 +194,24 @@ pub fn kept_for_this_build() -> bool {
 
 /// Leonida (this base): whether this PC's blobs folder for the device holds blobs (after the device): the marks of
 /// pipelines made before are trusted only then (a precompile interrupted before its store wrote this build's
-/// manifest keeps them; the folder deleted does not).
-pub fn blobs_kept() -> bool {
+/// manifest keeps them; the folder deleted does not). `None` with no blobs folder at all ([`blobs_folder`]).
+pub fn blobs_kept() -> Option<bool> {
     crate::host::host();
-    super::blobs::entries_dir().is_some_and(holds_blobs)
+    super::blobs::entries_dir().map(holds_blobs)
+}
+
+/// Leonida (this base): whether this device keeps pipeline blobs in a folder (after the device): not with
+/// `LEONIDA_PIPELINE_BLOBS=0`, nor when the adapter or driver identity is unavailable. Without one nothing the
+/// precompile makes is kept for a build: no blob, no warm manifest.
+pub fn blobs_folder() -> bool {
+    crate::host::host();
+    super::blobs::entries_dir().is_some()
+}
+
+/// Leonida (this base): whether the warm manifest is switched on (`LEONIDA_WARM_MANIFEST`, not `0`): without it
+/// the precompile's store names nothing and writes no manifest.
+pub fn manifest_switched_on() -> bool {
+    super::manifest::switched_on()
 }
 
 /// Whether `dir` holds a blob: blobs are kept in folders of two hex digits (`super::blobs`), the manifest beside

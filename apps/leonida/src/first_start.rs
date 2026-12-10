@@ -115,8 +115,12 @@ pub(crate) fn ensure(game: &Path) {
 pub(crate) trait Steps {
     /// After the precompile's set-up for `pipelines`: this build's identity, which the note's id follows.
     fn identity(&mut self, pipelines: &Path) -> anyhow::Result<String>;
-    /// Whether this build's warm manifest is on disk.
-    fn kept(&mut self) -> bool;
+    /// After the identity: whether this device keeps pipeline blobs in a folder (none with
+    /// `LEONIDA_PIPELINE_BLOBS=0`, or with no adapter or driver identity: then nothing made is kept for a build).
+    fn blobs_folder(&mut self) -> bool;
+    /// Whether what was made for this build (`identity`) in `pipelines` is kept: its warm manifest is on disk, or
+    /// none is to be kept ([`crate::warm::no_manifest_to_keep`]).
+    fn kept(&mut self, pipelines: &Path, identity: &str) -> bool;
     /// The shipped list (`list`) into the player's lists in `pipelines` ([`import_shipped`]).
     fn import(&mut self, list: &Path, pipelines: &Path, game: &Path);
     /// The shaders of `from` translated, then the pipelines made (`leonida warm`).
@@ -134,8 +138,14 @@ impl Steps for Real {
         Ok(leonida_hle::known_pipelines::fingerprint())
     }
 
-    fn kept(&mut self) -> bool {
-        leonida_hle::known_pipelines::kept_for_this_build()
+    fn blobs_folder(&mut self) -> bool {
+        leonida_hle::known_pipelines::blobs_folder()
+    }
+
+    fn kept(&mut self, pipelines: &Path, identity: &str) -> bool {
+        // (Asked first: no device needed for it.)
+        crate::warm::no_manifest_to_keep(pipelines, identity)
+            || leonida_hle::known_pipelines::kept_for_this_build()
     }
 
     fn import(&mut self, list: &Path, pipelines: &Path, game: &Path) {
@@ -163,8 +173,8 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
     let _held = folder_lock(&pipelines, true);
     // Leonida (this base): the list is made for this build and driver: the note's id also follows the identity of
     // this build's warm manifest.
-    let id = match steps.identity(&pipelines) {
-        Ok(identity) => format!("{list_hash}-{identity}"),
+    let identity = match steps.identity(&pipelines) {
+        Ok(identity) => identity,
         Err(e) => {
             say!(
                 "The pipeline list's precompile could not be set up ({e:#}); the game starts without it."
@@ -172,8 +182,16 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
             return;
         }
     };
+    // Leonida (this base): with no blobs folder nothing made is kept for a build (no blob, no manifest): the note's
+    // id is the list's alone, as Mandy's, and the list is made once.
+    let blobs = steps.blobs_folder();
+    let id = if blobs {
+        format!("{list_hash}-{identity}")
+    } else {
+        list_hash.clone()
+    };
     let text = std::fs::read_to_string(&path).unwrap_or_default();
-    match due_now(&text, &id, || steps.kept()) {
+    match due_now(&text, &id, || !blobs || steps.kept(&pipelines, &identity)) {
         Due::Done => return,
         Due::GaveUp => {
             say!("The pipeline list's precompile failed twice on this PC: the game starts without it (some pipelines are made while playing).");
@@ -456,10 +474,60 @@ mod tests {
         assert_eq!(note, "started L-B1;done L-B1;started L-B2;done L-B2");
     }
 
+    /// Leonida (this base): a list made for this build counts as kept, though no manifest of it is on disk, when none
+    /// is to be kept: the manifest switched off (`LEONIDA_WARM_MANIFEST=0`), the store switched off
+    /// (`LEONIDA_WARM_LIBRARY=0`), or the store given up for this build (failed twice, `library-failed.txt`). It ran
+    /// again at every start. One failure of the store, or none of these, keeps the manifest's look.
+    #[test]
+    fn with_no_manifest_to_keep_a_made_list_is_kept() {
+        let root = sides_root("kept");
+        let dir = root.join("kept");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fingerprint = "00000000000000aa";
+        let kept = |extra: &[(&str, &str)]| side(&root, "kept", "kept", extra);
+        let nothing_set = kept(&[]);
+        let manifest_off = kept(&[("LEONIDA_WARM_MANIFEST", "0")]);
+        let store_off = kept(&[("LEONIDA_WARM_LIBRARY", "0")]);
+        let failed = dir.join("library-failed.txt");
+        std::fs::write(&failed, format!("{fingerprint} exit code: 0xc0000005\n")).unwrap();
+        let failed_once = kept(&[]);
+        std::fs::write(
+            &failed,
+            format!("{fingerprint} exit code: 0xc0000005\n{fingerprint} exit code: 0xc0000005\n"),
+        )
+        .unwrap();
+        let gave_up = kept(&[]);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(nothing_set, "0 -");
+        assert_eq!(failed_once, "0 -");
+        assert_eq!(manifest_off, "1 1");
+        assert_eq!(store_off, "1 1");
+        assert_eq!(gave_up, "1 1");
+    }
+
+    /// Leonida (this base): with no blobs folder (`LEONIDA_PIPELINE_BLOBS=0`, or no adapter or driver identity)
+    /// nothing the first start makes is kept for a build, so this build's manifest is never on disk: the list is
+    /// made once, as Mandy's (`done <list>`, the list's hash alone), and the next start asks nothing but the
+    /// identity (not the manifest's look, which never holds there). It ran again at every start.
+    #[test]
+    fn with_no_blobs_folder_the_list_is_made_once() {
+        let root = sides_root("no-blobs");
+        let said = side(&root, "no-blobs", "steps", &[]);
+        let _ = std::fs::remove_dir_all(&root);
+        let (steps, note) = said.split_once('#').unwrap();
+        assert_eq!(
+            steps,
+            "identity+locked+folder,import+locked,make+locked|identity+locked+folder"
+        );
+        assert_eq!(note, "started L;done L");
+    }
+
     /// A first start's steps that note what they are asked, and how ([`ensure_with`]).
     struct Noted {
         /// What the identity is.
         identity: &'static str,
+        /// Whether the device keeps blobs in a folder; this build's manifest is on disk once asked only with one.
+        blobs: bool,
         /// The steps asked, each with `+locked` when the folder's lock was held, `+folder` when the precompile's
         /// folder was the one given.
         asked: Vec<String>,
@@ -483,9 +551,12 @@ mod tests {
             self.note("identity", pipelines, true);
             Ok(self.identity.to_owned())
         }
-        fn kept(&mut self) -> bool {
+        fn blobs_folder(&mut self) -> bool {
+            self.blobs
+        }
+        fn kept(&mut self, _pipelines: &Path, _identity: &str) -> bool {
             self.asked.push("kept".to_owned());
-            true
+            self.blobs
         }
         fn import(&mut self, _list: &Path, pipelines: &Path, _game: &Path) {
             self.note("import", pipelines, false);
@@ -534,6 +605,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Leonida (this base): a precompile that left pipelines unmade or not kept by the store is noted `failed`, not
+    /// `done`: the next start tries again, and after two such ends for this list and build the game starts without
+    /// it (Mandy's `due`, `TRIES = 2`). It was noted `done`, and that held for this build.
+    #[test]
+    fn a_precompile_that_left_pipelines_unmade_is_tried_again_twice() {
+        let _serial = crate::warm::tests::INTERRUPT_TESTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::warm::note_interrupted(false);
+        let dir =
+            std::env::temp_dir().join(format!("leonida-first-start-unmade-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(MARK);
+        let read = || std::fs::read_to_string(&path).unwrap_or_default();
+        note_end(&path, "a", crate::warm::ended(4, 0));
+        assert_eq!(
+            due(&read(), "a"),
+            Due::Make,
+            "workers stopped with 4 pipelines unmade"
+        );
+        note_end(&path, "a", crate::warm::ended(0, 3));
+        assert_eq!(
+            due(&read(), "a"),
+            Due::GaveUp,
+            "then 3 the store did not keep"
+        );
+        note_end(&path, "b", crate::warm::ended(0, 0));
+        assert_eq!(due(&read(), "b"), Due::Done);
+        assert_eq!(read(), "failed a\nfailed a\ndone b\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The game's and the precompile's store process in processes of their own, as the identity tests run them:
     /// `mode` is `game` or `step`, `what` `env` (the settings the identity takes in, no device) or `identity` (the
     /// manifest's identity each loads, with a device). Its line's value.
@@ -553,7 +657,9 @@ mod tests {
             .env_remove("LEONIDA_FIRST_START_TRIED")
             .env_remove("LEONIDA_WARM_AUTO_USED")
             .env_remove("LEONIDA_STOP_MARKER")
-            .env_remove("LEONIDA_PRECOMPILE_TITLE");
+            .env_remove("LEONIDA_PRECOMPILE_TITLE")
+            .env_remove("LEONIDA_WARM_MANIFEST")
+            .env_remove("LEONIDA_WARM_LIBRARY");
         for (key, value) in extra {
             command.env(key, value);
         }
@@ -654,7 +760,10 @@ mod tests {
             self.identity = Some(identity.clone());
             Ok(identity)
         }
-        fn kept(&mut self) -> bool {
+        fn blobs_folder(&mut self) -> bool {
+            !self.with_device || Real.blobs_folder()
+        }
+        fn kept(&mut self, _pipelines: &Path, _identity: &str) -> bool {
             false
         }
         fn import(&mut self, _list: &Path, _pipelines: &Path, _game: &Path) {}
@@ -680,13 +789,34 @@ mod tests {
         leonida_core::logging::init();
         let game_dir = PathBuf::from(std::env::var_os("LEONIDA_GAME_DIR").unwrap());
         let root = game_dir.parent().unwrap().to_path_buf();
-        if mode == "steps" {
-            // `ensure` with noted steps, three times: a first start, the next start, another build's.
+        if mode == "kept" {
+            // Whether this build's made list counts as kept with no manifest to keep, and then whether the first
+            // start's own step says so (only then: otherwise it asks the device).
+            let (dir, fingerprint) = (root.join("kept"), "00000000000000aa");
+            let none = crate::warm::no_manifest_to_keep(&dir, fingerprint);
+            let real = if none {
+                u8::from(Real.kept(&dir, fingerprint)).to_string()
+            } else {
+                "-".to_owned()
+            };
+            println!("{what} {} {real}", u8::from(none));
+            return;
+        }
+        if mode == "steps" || mode == "no-blobs" {
+            // `ensure` with noted steps, three times: a first start, the next start, another build's. With no blobs
+            // folder (`no-blobs`), twice: a first start, the next start.
             let (game, list) = (root.join("title").join("title.exe"), root.join("list.bin"));
+            let blobs = mode == "steps";
+            let identities: &[&'static str] = if blobs {
+                &["B1", "B1", "B2"]
+            } else {
+                &["B0", "B0"]
+            };
             let mut runs = Vec::new();
-            for identity in ["B1", "B1", "B2"] {
+            for &identity in identities {
                 let mut steps = Noted {
                     identity,
+                    blobs,
                     asked: Vec::new(),
                 };
                 ensure_with(&game, &list, &mut steps);

@@ -346,6 +346,12 @@ pub(super) fn on_disk_for(dir: &Path) -> bool {
         .is_ok_and(|()| &head[..MAGIC.len()] == MAGIC && head[MAGIC.len()..] == identity[..])
 }
 
+/// Leonida (this base): whether `LEONIDA_WARM_MANIFEST` leaves the manifest on (any mode but [`Mode::Off`]), read
+/// now: without it no manifest is written, by the game or by the precompile's store.
+pub(super) fn switched_on() -> bool {
+    parse_mode(std::env::var_os("LEONIDA_WARM_MANIFEST").as_deref()) != Mode::Off
+}
+
 /// The mode of a loaded manifest; [`Mode::Off`] without one.
 pub(crate) fn mode() -> Mode {
     MANIFEST.get().map_or(Mode::Off, |loaded| loaded.mode)
