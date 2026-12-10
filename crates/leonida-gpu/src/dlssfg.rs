@@ -1691,9 +1691,40 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
             render = format_args!("{}x{}", render[0], render[1]),
             "DLSS frame generation: the feature could not be made; the title's frames are presented as they are"
         );
+        // A refusal for any size or format would come back for every later
+        // picture: DLSS is given up for the run, so that FSR takes over where
+        // no generator is named (LEONIDA_FRAME_GENERATOR, the layer's menu),
+        // and with one named the menu says why there is none.
+        if refused_at_any_size(result) {
+            give_up(
+                Generator::Dlss,
+                format_args!("NGX would not make the feature ({})", result_text(result)),
+                || {
+                    to_try(
+                        Generator::Dlss,
+                        crate::dlss::model_folder().is_some(),
+                        dlssg_version,
+                    )
+                },
+            );
+        }
         return None;
     }
     Some(NgxFeature { handle: handle as usize, params: params as usize })
+}
+
+/// Whether FSR generating now is FSR taking over from DLSS: no generator was
+/// named (`asked` 0, see [`ASKED_GENERATOR`]) and DLSS was given up.
+fn takes_over_from_dlss(asked: u32, generator: Generator, dlss_gave_up: bool) -> bool {
+    asked == 0 && generator == Generator::Fsr && dlss_gave_up
+}
+
+/// Whether NGX's `result` for making the frame generation feature says this
+/// system cannot run it at any size or format (`FeatureNotSupported`,
+/// `FeatureNotFound`): then it is given up for the run, where other refusals
+/// are kept for the pictures they were for, as other ones may be made.
+fn refused_at_any_size(result: u32) -> bool {
+    matches!(result, 0xBAD0_0001 | 0xBAD0_0004)
 }
 
 /// What one of NGX's evaluations is told, besides its index.
@@ -1881,8 +1912,47 @@ fn to_try(
 #[cfg(test)]
 mod give_up_tests {
     use super::{
-        FAILURES_TO_GIVE_UP, Generator, failures_in_a_row, give_up_line, gives_up, to_try,
+        FAILURES_TO_GIVE_UP, Generator, failures_in_a_row, give_up_line, gives_up,
+        refused_at_any_size, result_text, takes_over_from_dlss, to_try,
     };
+
+    #[test]
+    fn fsr_takes_over_only_where_none_is_named_and_dlss_was_given_up() {
+        assert!(takes_over_from_dlss(0, Generator::Fsr, true));
+        // DLSS still there, or FSR named, or DLSS named: no take-over.
+        assert!(!takes_over_from_dlss(0, Generator::Fsr, false));
+        assert!(!takes_over_from_dlss(2, Generator::Fsr, true));
+        assert!(!takes_over_from_dlss(1, Generator::Dlss, true));
+        assert!(!takes_over_from_dlss(0, Generator::Dlss, true));
+    }
+
+    #[test]
+    fn dlss_is_given_up_only_where_ngx_refuses_the_feature_at_any_size() {
+        for (result, name) in [
+            (0xBAD0_0001, "FeatureNotSupported"),
+            (0xBAD0_0004, "FeatureNotFound"),
+        ] {
+            assert!(refused_at_any_size(result), "{name}");
+            assert!(
+                result_text(result).contains(&format!("({name}: ")),
+                "{name}"
+            );
+        }
+        // A success, and refusals of a picture's size, format or memory.
+        for result in [0x1, 0xBAD0_0000, 0xBAD0_0005, 0xBAD0_000D, 0xBAD0_000E] {
+            assert!(!refused_at_any_size(result), "{}", result_text(result));
+        }
+    }
+
+    #[test]
+    fn a_refusal_at_any_size_says_fsr_may_take_over_only_where_none_is_named() {
+        let why = "NGX would not make the feature (0xbad00001 (FeatureNotSupported: a reason))";
+        let auto = give_up_line(Generator::Dlss, why, false, None);
+        assert!(auto.starts_with("DLSS frame generation is off for the rest of the run: NGX would not make"));
+        assert!(auto.ends_with("the other generator takes over where it can"), "{auto}");
+        let named = give_up_line(Generator::Dlss, why, true, None);
+        assert!(named.ends_with("the title's frames are presented as they are"), "{named}");
+    }
 
     #[test]
     fn a_generator_is_given_up_at_the_eighth_failure_in_a_row() {
@@ -2041,6 +2111,17 @@ fn switch(
     }
     GENERATED_EACH.store(wanted, Relaxed);
     RUNNING.store(generator.index() as u32 + 1, Relaxed);
+    let dlss_gave_up = GAVE_UP[Generator::Dlss.index()].get();
+    if takes_over_from_dlss(ASKED_GENERATOR.load(Relaxed), generator, dlss_gave_up.is_some()) {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                "frame generation: FSR takes over from DLSS, given up for the run ({}); \
+                 LEONIDA_FRAME_GENERATOR=dlss keeps DLSS only",
+                dlss_gave_up.map_or("", String::as_str)
+            );
+        }
+    }
     tracing::info!(
         generated_each = wanted,
         "{} frame generation: on, {wanted} generated to each frame of the title ({}x)",
