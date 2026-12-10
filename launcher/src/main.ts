@@ -190,6 +190,9 @@ let shaderPipelineSum = 0
  * Utilities
  * ============================================================================ */
 
+/** Settings > Game: the Clear shader cache button waits for a second click (no dialog). */
+let clearCacheArmed = false
+
 function el<T extends HTMLElement = HTMLElement>(id: string): T | null {
   return document.getElementById(id) as T | null
 }
@@ -2279,6 +2282,17 @@ function drawSettingsTabContent(): void {
               <button type="button" class="btn sm" data-process="profile">${icons.spark}<span>${esc(t('Apply NV Profile'))}</span></button>
             </div>
           </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row">
+                <span class="setting-label">${esc(t('Clear shader cache'))}</span>
+              </div>
+              <p class="setting-desc">${esc(t('Deletes the shaders and pipelines made so far; your saves stay. The next PLAY prepares them again.'))}</p>
+            </div>
+            <div class="setting-control-cell">
+              <button type="button" class="btn sm" data-action="clear-cache">${esc(clearCacheArmed ? t('Click again to clear') : t('Clear'))}</button>
+            </div>
+          </div>
         </div>
       </div>`
     updateChrome()
@@ -3837,6 +3851,26 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       updateConsoleFilterCounts()
       appendConsoleLines([], true)
       setNotice()
+      break
+    case 'clear-cache':
+      // Two clicks, as no dialog is allowed: the first arms it for 5 s.
+      if (!clearCacheArmed) {
+        clearCacheArmed = true
+        refreshSettingsViewPreservingFocus()
+        window.setTimeout(() => {
+          clearCacheArmed = false
+          refreshSettingsViewPreservingFocus()
+        }, 5000)
+        break
+      }
+      clearCacheArmed = false
+      try {
+        const freed = await invoke<number>('clear_shader_cache', { config })
+        setNotice(t('Shader cache cleared ({size}).', { size: `${(freed / 1024 ** 3).toFixed(1)} Go` }))
+      } catch (error) {
+        setNotice(error, true)
+      }
+      refreshSettingsViewPreservingFocus()
       break
     case 'open-logs':
       await invoke<void>('open_logs')

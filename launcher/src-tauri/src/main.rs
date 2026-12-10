@@ -306,6 +306,54 @@ fn open_link(name: String) -> Reply<()> {
     })())
 }
 
+/// Mandy's "Clear shader cache": everything made so far in the cache folder (translated shaders, pipeline blobs,
+/// precompile marks) goes, the saves and settings stay. Refused while the game runs, and for a folder that is
+/// not a cache (the data folder, the game folder, a drive root, one holding the game's saves).
+#[tauri::command]
+fn clear_shader_cache(state: State<'_, Launcher>, config: config::Config) -> Reply<u64> {
+    let _guard = state.operations.lock().unwrap_or_else(|e| e.into_inner());
+    reply((|| {
+        anyhow::ensure!(!state.runner.busy(), "Close the game first: its cache is in use.");
+        let cache = &config.paths.cache_dir;
+        anyhow::ensure!(cache.is_absolute() && cache.parent().is_some(), "The cache folder is not set.");
+        let same = |other: &std::path::Path| {
+            !other.as_os_str().is_empty()
+                && (fs::canonicalize(other).ok() == fs::canonicalize(cache).ok() || other.starts_with(cache))
+        };
+        anyhow::ensure!(
+            !same(&config.paths.data_dir) && !same(&config.paths.game_dir) && !cache.join("7952987A").exists(),
+            "The cache folder holds the saves or the game: nothing was deleted."
+        );
+        if !cache.is_dir() {
+            return Ok(0);
+        }
+        let mut freed = 0u64;
+        for entry in fs::read_dir(cache)?.flatten() {
+            let path = entry.path();
+            freed += dir_size(&path);
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                fs::remove_dir_all(&path).with_context(|| format!("Deleting {}", path.display()))?;
+            } else {
+                fs::remove_file(&path).with_context(|| format!("Deleting {}", path.display()))?;
+            }
+        }
+        Ok(freed)
+    })())
+}
+
+fn dir_size(path: &std::path::Path) -> u64 {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| dir_size(&e.path()))
+            .sum(),
+        Ok(meta) => meta.len(),
+        Err(_) => 0,
+    }
+}
+
 #[tauri::command]
 fn open_logs(state: State<'_, Launcher>) -> Reply<()> {
     reply((|| {
@@ -361,6 +409,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
+            clear_shader_cache,
             hardware_info,
             launcher_stats,
             check_path,
