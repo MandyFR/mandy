@@ -34,6 +34,13 @@ The player's own choice always wins over detection:
 | `LEONIDA_MFG_UNLOCKER=0` (`false`, `off`, `no`, or menu Off) | A found unlocker is kept out. |
 | `LEONIDA_FG_BACKEND=ngx` / `streamline` (or the menu's backend) | That backend stands; no automatic pick. |
 
+Started from the launcher, its **MFG-Unlocker** option is the authority. The launcher sets it once per PC, on its
+first start with a card detected: on for an RTX 20/30, off for every other card; after that the player's own choice
+is kept. PLAY passes it to the game as `LEONIDA_MFG_UNLOCKER`: the unlocker's path when the option is on and the DLL
+is found (beside leonida.exe in `mfg\`, or the custom DLL chosen in the launcher), `0` when the option is off, so
+the game does not turn on an unlocker it finds by itself in `mfg\`. The launcher's frame generation questions
+(`fg-tools`, `recommend`) are asked with the same variable.
+
 With nothing set, by card family:
 
 | Card | MFG Unlocker found | OptiScaler with `FGInput=dlssg` (or `nukems`) |
