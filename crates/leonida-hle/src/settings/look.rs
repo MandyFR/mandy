@@ -238,7 +238,7 @@ fn t(key: &str) -> &str {
 fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     match *item {
         Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
-        Item::Style => Some((2, usize::from(menu::classic(s)))),
+        Item::Style => Some((menu::Style::ALL.len(), menu::style(s).index())),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
         Item::Heap => {
             let now = super::extra::asked().or(super::extra::heap().flatten());
@@ -260,11 +260,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
                 menu::change(s, o, menu::pick(to));
             }
         }
-        Item::Style => {
-            if (to == 1) != menu::classic(s) {
-                menu::switch_style(s);
-            }
-        }
+        Item::Style => menu::set_style(s, menu::Style::ALL[to]),
         Item::Text => menu::set_value(s, "text", (to != 0).then_some(TEXTS[to].0)),
         Item::Heap => {
             let mb = super::extra::HEAPS[to];
@@ -372,9 +368,10 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 }
             }
             Some(Item::Style) => {
-                if act & RESET == 0 || menu::classic(s) {
-                    menu::switch_style(s);
-                }
+                let now = menu::style(s).index();
+                let n = menu::Style::ALL.len();
+                let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
+                menu::set_style(s, menu::Style::ALL[to]);
             }
             Some(Item::Text) => {
                 let now = TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0);
@@ -490,22 +487,22 @@ pub(super) struct View {
     pub(super) notes: Vec<String>,
     pub(super) foot_note: Option<String>,
     pub(super) pad: bool,
-    ask_reset: bool,
+    pub(super) ask_reset: bool,
     see: u8,
     /// The text's own scale (letters and button prompts, not the layout).
     text: f32,
-    words: Words,
+    pub(super) words: Words,
 }
 
 /// The look's own words in the language shown.
 #[derive(Clone)]
-struct Words {
+pub(super) struct Words {
     options: String,
     buttons: [(String, char); 5],
-    reset_title: String,
-    reset_text: String,
-    yes: String,
-    no: String,
+    pub(super) reset_title: String,
+    pub(super) reset_text: String,
+    pub(super) yes: String,
+    pub(super) no: String,
 }
 
 fn upper(text: &str, chinese: bool) -> String {
@@ -556,7 +553,7 @@ pub(super) fn view(s: &State) -> View {
     let tab = s.menu.look.tab.min(tabs.len() - 1);
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row.get(tab).copied().unwrap_or(0).min(list.len().saturating_sub(1));
-    let style_words = [t("look.menu_style.new").to_owned(), t("look.menu_style.classic").to_owned()];
+    let style_words = menu::Style::ALL.map(|st| t(&format!("look.menu_style.{}", st.name())).to_owned());
     let console_words = [console_name(false).to_owned(), console_name(true).to_owned()];
     let mut lines = Vec::new();
     let mut picked = 0;
@@ -572,7 +569,7 @@ pub(super) fn view(s: &State) -> View {
             lines.push(match *item {
                 Item::Style => Line::Row {
                     label: t("look.menu_style.label").to_owned(),
-                    value: style_words[usize::from(menu::classic(s))].clone(),
+                    value: style_words[menu::style(s).index()].clone(),
                     values: style_words.to_vec(),
                     control: Control::Choice,
                     dim: false,
@@ -710,7 +707,7 @@ pub(super) fn view(s: &State) -> View {
         Some(Item::Style) => (
             t("look.menu_style.label").to_owned(),
             t("look.menu_style.about").to_owned(),
-            vec![(style_words[0].clone(), !menu::classic(s)), (style_words[1].clone(), menu::classic(s))],
+            style_words.iter().enumerate().map(|(i, w)| (w.clone(), i == menu::style(s).index())).collect(),
             Vec::new(),
         ),
         Some(Item::Export) => (
