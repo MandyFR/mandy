@@ -47,8 +47,10 @@ const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
-/// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 15] = [
+/// runtime knobs, logging, this switch itself, and the precompile's before
+/// the title (`leonida first-start`, `leonida warm`): set in its processes
+/// and not in the game's, or holding a launcher's process id.
+const RUNTIME_ONLY: [&str; 19] = [
     "LEONIDA_PRELOAD",
     "LEONIDA_KEEP_GRAPHICS_PIPELINES",
     "LEONIDA_KEEP_DRAWN_PIPELINES",
@@ -64,9 +66,13 @@ const RUNTIME_ONLY: [&str; 15] = [
     "LEONIDA_TRACY_FINE",
     "LEONIDA_TRACY_WAIT",
     "LEONIDA_WARM_MANIFEST",
+    "LEONIDA_STOP_MARKER",
+    "LEONIDA_FIRST_START_TRIED",
+    "LEONIDA_PIPELINE_LEARN",
+    "LEONIDA_PIPELINE_BOOK",
 ];
 /// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LEONIDA_PRELOAD_", "LEONIDA_LOG_"];
+const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LEONIDA_PRELOAD_", "LEONIDA_LOG_", "LEONIDA_WARM_"];
 
 /// `LEONIDA_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,6 +188,25 @@ pub(crate) fn load() {
     } else {
         tracing::debug!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
     }
+}
+
+/// The identity of this run's manifest for the blobs in `dir`, in hex
+/// ([`Parts`]): what the precompile's marks of pipelines made follow
+/// (`super::book::fingerprint`). `None` if the executable cannot be read.
+pub(super) fn identity_hex(dir: &Path) -> Option<String> {
+    identity_now(dir).map(|identity| blake3::Hash::from_bytes(identity).to_hex().to_string())
+}
+
+/// Whether the manifest of this run's identity for the blobs in `dir` is on
+/// disk (written by a run or a precompile of this build).
+pub(super) fn on_disk_for(dir: &Path) -> bool {
+    let Some(identity) = identity_now(dir) else {
+        return false;
+    };
+    let mut head = [0u8; HEADER];
+    std::fs::File::open(dir.join(FILE))
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))
+        .is_ok_and(|()| &head[..MAGIC.len()] == MAGIC && head[MAGIC.len()..] == identity[..])
 }
 
 /// The mode of a loaded manifest; [`Mode::Off`] without one.
@@ -652,6 +677,39 @@ mod tests {
         for knob in RUNTIME_ONLY {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
         }
+    }
+
+    /// The first start's and the precompile's switches (`leonida
+    /// first-start`, `leonida warm`) are set in their processes and not in
+    /// the game's (`LEONIDA_WARM_AUTO_USED=0`), or hold a launcher's process
+    /// id (the stop marker's path): a blob's name follows from none of them,
+    /// so the game reads the manifest the precompile wrote.
+    #[test]
+    fn the_precompiles_switches_change_no_blob_name() {
+        let switches = [
+            "LEONIDA_STOP_MARKER",
+            "LEONIDA_FIRST_START_TRIED",
+            "LEONIDA_PIPELINE_LEARN",
+            "LEONIDA_PIPELINE_BOOK",
+            "LEONIDA_WARM_AUTO_USED",
+            "LEONIDA_WARM_START_RETRY",
+            "LEONIDA_WARM_ROUNDS",
+            "LEONIDA_WARM_BY_CONTENT",
+            "LEONIDA_WARM_LIBRARY",
+        ];
+        for switch in switches {
+            assert!(!affects_blobs(OsStr::new(switch)), "{switch}");
+        }
+        let base = [(
+            OsString::from("LEONIDA_SHADER_REPLACE"),
+            OsString::from("1"),
+        )];
+        let with = base.iter().cloned().chain(
+            switches
+                .iter()
+                .map(|k| (OsString::from(k), OsString::from("C:/t/x 7.flag"))),
+        );
+        assert_eq!(blob_env(with), blob_env(base.into_iter()));
     }
 
     fn name(n: u8) -> [u8; 16] {
