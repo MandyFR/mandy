@@ -1113,6 +1113,12 @@ impl Written {
         crate::pieces::ours(at as usize, bytes, crate::pieces::Ours::BottomOfPipe);
         // Into the heap fed in the card's memory: likewise.
         crate::heapfeed::layer_wrote(at as usize, bytes);
+        // A qword may be a fence word a title thread waits on with
+        // WaitOnAddress (the fence-wait detour): wake it now, not at its
+        // fallback timeout.
+        if bytes == 8 {
+            crate::fence::wake_address(at.cast_const().cast());
+        }
     }
 }
 
@@ -1419,6 +1425,36 @@ static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A thread waiting on a qword with WaitOnAddress (as the fence-wait
+    /// detour does) returns when a list's bottom-of-pipe write lands there,
+    /// long before its timeout.
+    #[cfg(windows)]
+    #[test]
+    fn a_qword_write_wakes_its_address_waiters() {
+        use std::sync::atomic::AtomicU64;
+        use std::time::{Duration, Instant};
+        const TIMEOUT_MS: u32 = 5_000;
+        let word: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
+        let at = word.as_ptr() as usize;
+        let waiter = std::thread::spawn(move || {
+            let start = Instant::now();
+            let observed = 0u64;
+            while word.load(Ordering::Acquire) == observed && start.elapsed() < Duration::from_millis(u64::from(TIMEOUT_MS)) {
+                // SAFETY: a live aligned qword and a local of its size.
+                unsafe {
+                    crate::fence::wait_on_address(at as *const _, (&raw const observed).cast(), 8, TIMEOUT_MS);
+                }
+            }
+            start.elapsed()
+        });
+        // Let the waiter block first.
+        std::thread::sleep(Duration::from_millis(100));
+        Written::Value(7).write(at as *mut u8, 8);
+        let waited = waiter.join().expect("the waiter");
+        assert_eq!(word.load(Ordering::Acquire), 7);
+        assert!(waited < Duration::from_millis(2_000), "woken after {waited:?}, not at the write");
+    }
 
     const SRGB: u32 = 0; // DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
 
