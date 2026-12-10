@@ -1,4 +1,4 @@
-"""Summarize LARP_CARD_TIMES submission histograms over a UTC interval."""
+"""Summarize leonida_CARD_TIMES submission histograms over a UTC interval."""
 import argparse
 import json
 import re

@@ -1,4 +1,4 @@
-"""Summarize Larp windows. A median of window P95s is not a global percentile."""
+"""Summarize leonida windows. A median of window P95s is not a global percentile."""
 import argparse
 import csv
 from datetime import datetime, timezone

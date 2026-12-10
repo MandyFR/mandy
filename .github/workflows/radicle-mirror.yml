@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   mirror:
-    if: github.repository == 'larpcity/larp'
+    if: github.repository == 'Mandy/leonida'
     runs-on: ubuntu-latest
     # The Radicle key lives in the 'mirror' environment, which only main, amd-test,
     # linux-test, stock-original and v* tags may use: a workflow run from any other
@@ -112,12 +112,12 @@ jobs:
 
           if [ -d "$HOME/.radicle/storage/z2nvNqdyYH5xcH1zYiBKDdUS7C2cn" ]; then
             rad checkout "$RAD_RID" --no-confirm || true
-            cd larp
+            cd leonida
           else
             cloned=0
             for peer in "$KEDR_SEED" "$IRIS_SEED" "$ROSA_SEED" "$LIW_SEED" "$BRAVO_SEED"; do
               nid="${peer%%@*}"
-              if rad clone "$RAD_RID" larp --seed "$nid" --timeout 180sec; then
+              if rad clone "$RAD_RID" leonida --seed "$nid" --timeout 180sec; then
                 cloned=1
                 break
               fi
@@ -126,7 +126,7 @@ jobs:
               echo "::error::Failed to clone $RAD_RID from any configured seed."
               exit 1
             fi
-            cd larp
+            cd leonida
           fi
 
           git remote remove github 2>/dev/null || true

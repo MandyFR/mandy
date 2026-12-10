@@ -32,7 +32,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 
-SCHEMA_ID = "larp-measure-report@1"
+SCHEMA_ID = "leonida-measure-report@1"
 EXIT_PASS = 0
 EXIT_FAIL = 1
 EXIT_INCONCLUSIVE = 2
@@ -48,22 +48,22 @@ CRASH_MARKERS = (
     "unhandled exception",
     "title main thread panicked",
     "panicked",
-    # larp-hle's abort and terminate: the CRT's abort exits with 3, which is no crash code.
+    # leonida-hle's abort and terminate: the CRT's abort exits with 3, which is no crash code.
     "title: aborts",
     "title: calls terminate",
     "title: passed an invalid parameter",
-    # larp-hle's SIGABRT handler: the only line an abort inside a host DLL leaves, as stderr text.
+    # leonida-hle's SIGABRT handler: the only line an abort inside a host DLL leaves, as stderr text.
     "host abort (",
-    # larp ending the process itself, with no exit line: larp-hle's host_gpu_failed (TerminateProcess), and the
-    # `abort` (a fail-fast, no SIGABRT) of larp-loader's trapped unimplemented import and larp-hle's
+    # leonida ending the process itself, with no exit line: leonida-hle's host_gpu_failed (TerminateProcess), and the
+    # `abort` (a fail-fast, no SIGABRT) of leonida-loader's trapped unimplemented import and leonida-hle's
     # hook_return_lost. Each writes this line to stderr.
-    "larp: host gpu failure:",
-    "larp: unimplemented import ",
+    "leonida: host gpu failure:",
+    "leonida: unimplemented import ",
     "(its return address is lost); ending",
 )
 DEVICE_REMOVED_MARKERS = (
     "device removed",
-    # larp-gpu's other wordings, whose reason may carry none of the codes below (DXGI_ERROR_DEVICE_RESET,
+    # leonida-gpu's other wordings, whose reason may carry none of the codes below (DXGI_ERROR_DEVICE_RESET,
     # DXGI_ERROR_DRIVER_INTERNAL_ERROR): the removal context, and a removal found while views were made.
     "device removal:",
     "host device: removed",
@@ -75,7 +75,7 @@ DEVICE_REMOVED_MARKERS = (
     "-2005270522",
 )
 # NTSTATUS codes a process ends with when an exception kills it, as signed exit codes: the fatal exceptions
-# larp-loader's crash handler reports (crash.rs `FATAL`): access violation 0xC0000005, illegal instruction
+# leonida-loader's crash handler reports (crash.rs `FATAL`): access violation 0xC0000005, illegal instruction
 # 0xC000001D, privileged instruction 0xC0000096, integer divide by zero 0xC0000094, stack overflow 0xC00000FD,
 # breakpoint 0x80000003; and the fail-fast 0xC0000409 and heap corruption 0xC0000374.
 CRASH_EXIT_CODES = frozenset((
@@ -103,7 +103,7 @@ _KNOWN_LINES = (
     "console ",
 )
 _VERSION_KEYS = frozenset({
-    "driver", "windows_build", "presentmon_version", "game_version", "larp_version",
+    "driver", "windows_build", "presentmon_version", "game_version", "leonida_version",
 })
 
 
@@ -383,7 +383,7 @@ def parse_log_text(text: str) -> dict:
     crash = [marker for marker in CRASH_MARKERS if marker in lower]
     device = [marker for marker in DEVICE_REMOVED_MARKERS if marker in lower]
     exit_code = None
-    # larp logs the title's exit as a tracing field: "title: exits code=-1073741819 from=..." from the CRT's exit,
+    # leonida logs the title's exit as a tracing field: "title: exits code=-1073741819 from=..." from the CRT's exit,
     # "title: terminates the process code=3221225477 ..." from TerminateProcess (a u32 there). Colours between
     # the field's name, "=" and its value are taken out first. "title exited with N" is the older wording.
     plain = _ANSI_RE.sub("", lower)
@@ -553,12 +553,12 @@ def decide(
 
     if log_error:
         flags.append(log_error)
-        evidence.append("the larp log could not be read")
+        evidence.append("the leonida log could not be read")
         return "inconclusive", flags, evidence
 
     if not log_signals.get("recognized"):
         flags.append("unknown_log_format")
-        evidence.append("the log is empty or not in a recognized larp log format")
+        evidence.append("the log is empty or not in a recognized leonida log format")
         return "inconclusive", flags, evidence
 
     if presentmon_exit is not None and presentmon_exit != 0:
@@ -641,8 +641,8 @@ def build_report(
     csv_seconds: float | None = None,
 ) -> dict:
     tag = summary.get("tag") if isinstance(summary.get("tag"), str) else summary_path.name.replace(".summary.json", "")
-    larp_value = summary.get("larp")
-    larp_path = Path(larp_value) if isinstance(larp_value, str) and larp_value else None
+    leonida_value = summary.get("leonida")
+    leonida_path = Path(leonida_value) if isinstance(leonida_value, str) and leonida_value else None
     env_value = summary.get("env")
     env: dict = {}
     if isinstance(env_value, dict):
@@ -654,9 +654,9 @@ def build_report(
     env = _sanitize(env)
 
     identity = {
-        "larp_sha256": sha256_file(larp_path),
+        "leonida_sha256": sha256_file(leonida_path),
         # The capture is from Windows; PureWindowsPath names it the same on any OS the report is made on.
-        "larp_name": PureWindowsPath(larp_value).name if larp_path else None,
+        "leonida_name": PureWindowsPath(leonida_value).name if leonida_path else None,
         "game_sha256": sha256_file(game_path),
         "save_sha256": sha256_file(save_path),
         "settings_sha256": sha256_file(settings_path),
@@ -730,8 +730,8 @@ def _minimal_report(tag: str, status: str, flags: list[str], evidence: list[str]
         "status": status,
         "exit_code": EXIT_FOR_STATUS[status],
         "identity": {
-            "larp_sha256": None,
-            "larp_name": None,
+            "leonida_sha256": None,
+            "leonida_name": None,
             "game_sha256": None,
             "save_sha256": None,
             "settings_sha256": None,
@@ -792,7 +792,7 @@ def write_summary_md(path: Path, report: dict) -> None:
         return "n/a" if not digest else digest[:12]
 
     lines = [
-        "# larp measurement report",
+        "# leonida measurement report",
         "",
         f"- tag: {report.get('tag')}",
         f"- scene: {report.get('scene_id') or 'n/a'}",
@@ -800,7 +800,7 @@ def write_summary_md(path: Path, report: dict) -> None:
         f"- reason: {capture.get('reason') or 'n/a'}",
         f"- valid: {capture.get('valid')}",
         f"- duration: {capture.get('seconds')} s",
-        f"- larp: {identity.get('larp_name') or 'n/a'} ({short(identity.get('larp_sha256'))})",
+        f"- leonida: {identity.get('leonida_name') or 'n/a'} ({short(identity.get('leonida_sha256'))})",
         "",
         "## Metrics (observations, not gates)",
         "",
@@ -844,14 +844,14 @@ def _run(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="analyze.py",
         description=(
-            "Read one tools/measure run (summary, PresentMon CSV and larp log), "
+            "Read one tools/measure run (summary, PresentMon CSV and leonida log), "
             "check the evidence, and write a redacted report.json plus summary.md. "
             "Exits 0 pass, 1 fail, 2 inconclusive."
         ),
     )
     parser.add_argument("--summary", required=True, help="<tag>.summary.json from Measure-Scene.ps1")
     parser.add_argument("--csv", help="PresentMon CSV (default: <tag>.presentmon.csv beside the summary)")
-    parser.add_argument("--log", help="larp log (default: <tag>.log beside the summary)")
+    parser.add_argument("--log", help="leonida log (default: <tag>.log beside the summary)")
     parser.add_argument("--report", help="output report.json (default: <tag>.report.json)")
     parser.add_argument("--summary-md", help="output summary.md (default: <tag>.summary.md)")
     parser.add_argument("--scene-id", help="stable scene name for comparable reports")

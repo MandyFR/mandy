@@ -1,0 +1,49 @@
+[package]
+name = "leonida"
+description = "Command-line front end: inspect, census, convert, run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+leonida-core.workspace = true
+leonida-pe.workspace = true
+leonida-loader.workspace = true
+leonida-hle.workspace = true
+leonida-shader = { workspace = true, features = ["host"] }
+leonida-game.workspace = true
+# Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
+leonida-gpu.workspace = true
+mimalloc.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+iced-x86.workspace = true
+memchr.workspace = true
+clap.workspace = true
+walkdir.workspace = true
+leonida-tracy.workspace = true
+tracing.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }
+
+[features]
+# Debug-level logs and the debugging switches (frame capture, stack dumps,
+# the host debug layer, scripted keys). Off in a plain release build.
+diagnostics = [
+    "leonida-core/diagnostics",
+    "leonida-gpu/diagnostics",
+    "leonida-hle/diagnostics",
+    "leonida-loader/diagnostics",
+    "leonida-shader/diagnostics",
+]
+# A Tracy profiler client (`leonida-tracy`): zones, frame marks, plots and
+# thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
+# release and diag builds.
+tracy = ["leonida-tracy/tracy"]
+# NVIDIA's Aftermath on Windows (`leonida-gpu` `aftermath.rs`, `leonida_AFTERMATH`): built only
+# when asked for (`--features aftermath`).
+aftermath = ["leonida-hle/aftermath"]
+
+[lints]
+workspace = true

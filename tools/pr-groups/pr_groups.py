@@ -6,8 +6,8 @@ import subprocess
 import sys
 from collections import Counter, defaultdict
 
-REPO = "larpcity/larp"
-MARKER = "<!-- larp-related-prs -->"
+REPO = "Mandy/leonida"
+MARKER = "<!-- leonida-related-prs -->"
 HUB_LIMIT = 8
 BIG_PR_FILES = 40
 MIN_GRAPHQL_POINTS = 100
