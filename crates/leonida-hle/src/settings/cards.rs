@@ -13,12 +13,13 @@ use std::sync::{Arc, Mutex};
 use leonida_game::settings::When;
 use leonida_menu::i18n::Lang;
 use leonida_menu::settings::{
-    ButtonKind, Detail, Device, Entry, Mark, MenuView, ResetKeys, Setting, Tone,
+    ButtonKind, Detail, Device, Entry, Hit, Layout, Mark, MenuView, ResetKeys, Setting, Spot, Tone,
 };
 use leonida_menu::style::{Canvas, Rgba, Type, colour};
 
 use super::State;
 use super::look::{self, Item, Line};
+use super::menu::MouseAct;
 
 /// The mark of a row: whether its change takes effect at once, at the next
 /// start, or whether it only tells (fixed elsewhere, or an action).
@@ -198,7 +199,7 @@ pub(super) fn menu_view(s: &State) -> MenuView {
         // The menu's own words come from the host's catalog (`set_host`).
         lang: Lang::En,
         detail,
-        hover: None,
+        hover: s.menu.look.hover,
         first: None,
         summary: Vec::new(),
         pending: None,
@@ -304,6 +305,155 @@ fn compose(cards: &Canvas, at: (i32, i32), w: u32, h: u32, tint: Rgba) -> Vec<[u
     out
 }
 
+/// Where the last painting put the cards: their layout, its top left corner
+/// on the output, the output's size and how much the overlay squeezes the
+/// picture into it (to find what the mouse is over), and the tab and card
+/// picked then (a click on a layout no longer shown is let go: its entries
+/// would be another tab's).
+struct Laid {
+    layout: Layout,
+    at: (i32, i32),
+    out: (u32, u32),
+    squeeze: (f32, f32),
+    shown: (usize, Option<usize>),
+}
+
+static LAID: Mutex<Option<Laid>> = Mutex::new(None);
+
+/// The point of the cards under (`fx`, `fy`), fractions of the window's
+/// client area: the window stretches the output over it whole, and the
+/// overlay shows the picture squeezed in the output's middle (black bars on a
+/// window of another shape).
+fn on_cards(laid: &Laid, fx: f32, fy: f32) -> (f32, f32) {
+    let on_picture = |f: f32, out: u32, squeeze: f32| {
+        let out = out as f32;
+        let shown = (out * squeeze).round().max(1.0);
+        (f * out - (out - shown) / 2.0) * out / shown
+    };
+    (
+        on_picture(fx, laid.out.0, laid.squeeze.0) - laid.at.0 as f32,
+        on_picture(fy, laid.out.1, laid.squeeze.1) - laid.at.1 as f32,
+    )
+}
+
+/// The row of the tab shown whose card is entry `entry` of the view (its
+/// headings are entries too).
+fn row_of(v: &MenuView, entry: usize) -> Option<usize> {
+    matches!(v.entries.get(entry), Some(Entry::Setting(_))).then(|| {
+        v.entries[..entry]
+            .iter()
+            .filter(|e| matches!(e, Entry::Setting(_)))
+            .count()
+    })
+}
+
+/// The mouse over the cards, `hit` what it is on (none: elsewhere): whether
+/// the menu took it, and whether the menu changed (to be shown again).
+fn mouse_on(s: &mut State, act: MouseAct, hit: Option<Hit>, spot: Option<Spot>) -> (bool, bool) {
+    use super::menu::{BACK, CONFIRM, LEFT, RIGHT};
+    match act {
+        MouseAct::Move => {
+            let changed = s.menu.look.hover != spot;
+            s.menu.look.hover = spot;
+            (false, changed)
+        }
+        MouseAct::Wheel(n) => {
+            let moved = look::wheel(s, n.clamp(-5, 5));
+            // What the pointer lit is another card now: lit again at the next move.
+            if moved {
+                s.menu.look.hover = None;
+            }
+            (true, moved)
+        }
+        MouseAct::Click => {
+            // Asked whether to reset the tab: only yes and no answer.
+            if look::view(s).ask_reset {
+                let Some(Hit::Button(b)) = hit else {
+                    return (true, false);
+                };
+                look::act_on(s, if b == 0 { CONFIRM } else { BACK });
+                s.menu.look.hover = None;
+                return (true, true);
+            }
+            let tab = s.menu.look.tab;
+            let entry = match hit {
+                None | Some(Hit::Button(_)) => return (hit.is_some(), false),
+                Some(Hit::Tab(i)) => {
+                    look::select_tab(s, i);
+                    s.menu.look.hover = None;
+                    return (true, true);
+                }
+                Some(Hit::Entry(e) | Hit::Choice { entry: e, .. } | Hit::Step { entry: e, .. }) => {
+                    e
+                }
+            };
+            let Some(row) = row_of(&menu_view(s), entry) else {
+                return (true, false);
+            };
+            look::select(s, tab, row);
+            match hit {
+                Some(Hit::Choice { value, .. }) => {
+                    let item = look::rows(&look::tabs(s)[tab]).get(row).copied();
+                    if let Some(item) = item
+                        && look::values_of(s, &item).is_some_and(|(n, _)| value < n)
+                    {
+                        look::set_to(s, item, value);
+                    }
+                }
+                Some(Hit::Step { step, .. }) => {
+                    look::act_on(s, if step < 0 { LEFT } else { RIGHT })
+                }
+                _ => {}
+            }
+            (true, true)
+        }
+    }
+}
+
+/// What a point of the window is on in the cards last painted, and which
+/// tab and card they showed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Pointed {
+    hit: Option<Hit>,
+    spot: Option<Spot>,
+    shown: (usize, Option<usize>),
+}
+
+impl Pointed {
+    /// Off the cards, on the cards the menu still shows.
+    pub(super) fn off(&self, s: &State) -> bool {
+        self.hit.is_none() && self.shown == shown(s)
+    }
+}
+
+/// The tab and card the menu shows now.
+fn shown(s: &State) -> (usize, Option<usize>) {
+    let v = menu_view(s);
+    (v.page, v.selected)
+}
+
+/// What (`fx`, `fy`), fractions of the window, is on in the cards last
+/// painted; none before they were.
+pub(super) fn point(fx: f32, fy: f32) -> Option<Pointed> {
+    let laid = LAID.lock().unwrap_or_else(|e| e.into_inner());
+    let laid = laid.as_ref()?;
+    let (x, y) = on_cards(laid, fx, fy);
+    Some(Pointed {
+        hit: leonida_menu::settings::hit(&laid.layout, x, y),
+        spot: leonida_menu::settings::spot(&laid.layout, x, y),
+        shown: laid.shown,
+    })
+}
+
+/// The mouse's `act` at `at`: whether the menu took it, and whether it
+/// changed. A click on cards no longer shown is taken and does nothing.
+pub(super) fn apply(s: &mut State, act: MouseAct, at: &Pointed) -> (bool, bool) {
+    if act == MouseAct::Click && at.shown != shown(s) {
+        return (true, false);
+    }
+    mouse_on(s, act, at.hit, at.spot)
+}
+
 /// The crate's fonts, kept between paintings at one scale (an atlas is made
 /// once per face and size); made again when the scale changes, so that the
 /// atlases of sizes no longer shown do not stay.
@@ -324,8 +474,15 @@ fn paint(v: &MenuView, see: u8, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]
     for text in texts(v, leonida_core::i18n::lookup) {
         fonts.want(text);
     }
-    let (cards, _, _) = leonida_menu::settings::paint_scaled(v, scale, fonts);
+    let (cards, _, layout) = leonida_menu::settings::paint_scaled(v, scale, fonts);
     let at = leonida_menu::settings::origin(w, h, (cards.w as u32, cards.h as u32));
+    *LAID.lock().unwrap_or_else(|e| e.into_inner()) = Some(Laid {
+        layout,
+        at,
+        out: (w, h),
+        squeeze: leonida_gpu::overlay::painted_squeeze(w, h),
+        shown: (v.page, v.selected),
+    });
     Some((w, h, compose(&cards, at, w, h, tint(see))))
 }
 
@@ -719,5 +876,337 @@ mod tests {
             "red over a little blue: {:?}",
             out[2]
         );
+    }
+
+    /// The entry of the view that is the card of row `row` of the tab shown.
+    fn entry_of(v: &MenuView, row: usize) -> usize {
+        v.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| matches!(e, Entry::Setting(_)))
+            .nth(row)
+            .map(|(i, _)| i)
+            .expect("the row's card")
+    }
+
+    fn picked_row(s: &State) -> usize {
+        let v = menu_view(s);
+        row_of(&v, v.selected.expect("a card is picked")).expect("the picked entry is a card")
+    }
+
+    /// A tab and row whose value is chosen here among at least three.
+    fn chosen_row(s: &mut State) -> (usize, usize, Item) {
+        for tab in 0..look::tabs(s).len() {
+            for (row, item) in look::rows(&look::tabs(s)[tab]).into_iter().enumerate() {
+                if matches!(item, Item::Opt(_))
+                    && look::values_of(s, &item).is_some_and(|(n, _)| n >= 3)
+                {
+                    s.menu.look.tab = tab;
+                    return (tab, row, item);
+                }
+            }
+        }
+        panic!("no option with three values")
+    }
+
+    #[test]
+    fn row_of_counts_the_cards_and_not_the_headings() {
+        let s = state(None);
+        let v = menu_view(&s);
+        assert_eq!(row_of(&v, 0), None, "a heading has no row");
+        assert_eq!(row_of(&v, v.entries.len()), None, "past the end");
+        for row in 0..cards(&v).len() {
+            assert_eq!(row_of(&v, entry_of(&v, row)), Some(row));
+        }
+    }
+
+    #[test]
+    fn every_card_has_as_many_values_as_its_row() {
+        // A click on a choice gives its index among the card's values, set
+        // as the row counts them.
+        let mut s = state(Some("resolution"));
+        for tab in 0..look::tabs(&s).len() {
+            s.menu.look.tab = tab;
+            let v = menu_view(&s);
+            for (card, item) in cards(&v).into_iter().zip(look::rows(&look::tabs(&s)[tab])) {
+                if let Some((n, _)) = look::values_of(&s, &item) {
+                    assert_eq!(card.values.len(), n, "tab {tab}: {}", card.label);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_on_a_tab_brings_it_up_on_the_row_left_there() {
+        let mut s = state(None);
+        assert!(look::tabs(&s).len() > 1);
+        let v = menu_view(&s);
+        assert_eq!(
+            mouse_on(
+                &mut s,
+                MouseAct::Click,
+                Some(Hit::Entry(entry_of(&v, 2))),
+                None
+            ),
+            (true, true)
+        );
+        assert_eq!(
+            mouse_on(&mut s, MouseAct::Click, Some(Hit::Tab(1)), None),
+            (true, true)
+        );
+        assert_eq!(s.menu.look.tab, 1);
+        assert_eq!(picked_row(&s), 0);
+        mouse_on(&mut s, MouseAct::Click, Some(Hit::Tab(0)), None);
+        assert_eq!((s.menu.look.tab, picked_row(&s)), (0, 2));
+    }
+
+    #[test]
+    fn a_click_on_a_card_picks_its_row_and_leaves_its_value() {
+        let mut s = state(None);
+        let (tab, row, item) = chosen_row(&mut s);
+        let before = look::values_of(&s, &item);
+        let e = entry_of(&menu_view(&s), row);
+        assert_eq!(
+            mouse_on(&mut s, MouseAct::Click, Some(Hit::Entry(e)), None),
+            (true, true)
+        );
+        assert_eq!((s.menu.look.tab, picked_row(&s)), (tab, row));
+        assert_eq!(look::values_of(&s, &item), before);
+    }
+
+    #[test]
+    fn a_click_on_a_choice_sets_that_value() {
+        let mut s = state(None);
+        let (_, row, item) = chosen_row(&mut s);
+        let e = entry_of(&menu_view(&s), row);
+        let (n, _) = look::values_of(&s, &item).expect("values");
+        mouse_on(
+            &mut s,
+            MouseAct::Click,
+            Some(Hit::Choice { entry: e, value: 2 }),
+            None,
+        );
+        assert_eq!(look::values_of(&s, &item), Some((n, 2)));
+        assert_eq!(picked_row(&s), row);
+        // A value past the row's is left alone.
+        mouse_on(
+            &mut s,
+            MouseAct::Click,
+            Some(Hit::Choice { entry: e, value: n }),
+            None,
+        );
+        assert_eq!(look::values_of(&s, &item), Some((n, 2)));
+    }
+
+    #[test]
+    fn a_click_on_an_arrow_steps_the_value_its_way() {
+        let mut s = state(None);
+        let (_, row, item) = chosen_row(&mut s);
+        let e = entry_of(&menu_view(&s), row);
+        let (n, now) = look::values_of(&s, &item).expect("values");
+        mouse_on(
+            &mut s,
+            MouseAct::Click,
+            Some(Hit::Step { entry: e, step: 1 }),
+            None,
+        );
+        assert_eq!(look::values_of(&s, &item), Some((n, (now + 1) % n)));
+        mouse_on(
+            &mut s,
+            MouseAct::Click,
+            Some(Hit::Step { entry: e, step: -1 }),
+            None,
+        );
+        assert_eq!(look::values_of(&s, &item), Some((n, now)));
+    }
+
+    #[test]
+    fn the_wheel_moves_the_cursor_a_row_a_notch_and_stops_at_the_ends() {
+        let mut s = state(None);
+        let rows = look::rows(&look::tabs(&s)[0]).len();
+        assert!(rows > 3);
+        assert_eq!(picked_row(&s), 0);
+        assert_eq!(
+            mouse_on(&mut s, MouseAct::Wheel(1), None, None),
+            (true, false),
+            "the top"
+        );
+        assert_eq!(picked_row(&s), 0);
+        assert_eq!(
+            mouse_on(&mut s, MouseAct::Wheel(-2), None, None),
+            (true, true)
+        );
+        assert_eq!(picked_row(&s), 2);
+        assert_eq!(
+            mouse_on(&mut s, MouseAct::Wheel(1), None, None),
+            (true, true)
+        );
+        assert_eq!(picked_row(&s), 1);
+        assert_eq!(
+            mouse_on(&mut s, MouseAct::Wheel(0), None, None),
+            (true, false)
+        );
+        for _ in 0..rows {
+            mouse_on(&mut s, MouseAct::Wheel(-5), None, None);
+        }
+        assert_eq!(picked_row(&s), rows - 1, "the bottom, not round to the top");
+    }
+
+    #[test]
+    fn the_wheel_moves_through_a_list_being_chosen_from() {
+        let mut s = state(None);
+        let (tab, row, item) = chosen_row(&mut s);
+        look::select(&mut s, tab, row);
+        let (n, now) = look::values_of(&s, &item).expect("values");
+        look::act_on(&mut s, menu::CONFIRM);
+        assert_eq!(s.menu.look.choosing, Some(now), "Enter opened the list");
+        mouse_on(&mut s, MouseAct::Wheel(-1), None, None);
+        assert_eq!(s.menu.look.choosing, Some((now + 1).min(n - 1)));
+        assert_eq!(picked_row(&s), row, "the row stays");
+        mouse_on(&mut s, MouseAct::Wheel(5), None, None);
+        assert_eq!(s.menu.look.choosing, Some(0));
+        assert_eq!(
+            look::values_of(&s, &item),
+            Some((n, now)),
+            "not taken before Enter"
+        );
+    }
+
+    #[test]
+    fn a_wheel_turn_or_a_new_tab_puts_out_the_light() {
+        let mut s = state(None);
+        mouse_on(&mut s, MouseAct::Move, None, Some(Spot::Entry(1)));
+        mouse_on(&mut s, MouseAct::Wheel(-1), None, None);
+        assert_eq!(menu_view(&s).hover, None);
+        mouse_on(&mut s, MouseAct::Move, None, Some(Spot::Entry(1)));
+        mouse_on(&mut s, MouseAct::Click, Some(Hit::Tab(1)), None);
+        assert_eq!(menu_view(&s).hover, None);
+    }
+
+    #[test]
+    fn a_move_lights_what_it_is_over_and_lets_the_title_have_it() {
+        let mut s = state(None);
+        let spot = Some(Spot::Entry(1));
+        assert_eq!(mouse_on(&mut s, MouseAct::Move, None, spot), (false, true));
+        assert_eq!(menu_view(&s).hover, spot);
+        assert_eq!(
+            mouse_on(&mut s, MouseAct::Move, None, spot),
+            (false, false),
+            "not shown again"
+        );
+        assert_eq!(mouse_on(&mut s, MouseAct::Move, None, None), (false, true));
+        assert_eq!(menu_view(&s).hover, None);
+    }
+
+    #[test]
+    fn a_click_off_the_cards_is_the_titles() {
+        let mut s = state(None);
+        assert_eq!(
+            mouse_on(&mut s, MouseAct::Click, None, None),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn asked_to_reset_only_the_buttons_answer() {
+        let mut s = state(None);
+        let (_, _, item) = chosen_row(&mut s);
+        look::set_to(&mut s, item, 2);
+        look::act_on(&mut s, menu::RESET_ALL);
+        assert!(look::view(&s).ask_reset);
+        let v = menu_view(&s);
+        let on_card = Some(Hit::Entry(entry_of(&v, 1)));
+        assert_eq!(
+            mouse_on(&mut s, MouseAct::Click, on_card, None),
+            (true, false)
+        );
+        assert_eq!(
+            mouse_on(&mut s, MouseAct::Click, Some(Hit::Tab(1)), None),
+            (true, false)
+        );
+        assert_eq!(
+            mouse_on(&mut s, MouseAct::Wheel(-1), None, None),
+            (true, false)
+        );
+        assert!(look::view(&s).ask_reset);
+        assert_eq!(
+            mouse_on(&mut s, MouseAct::Click, Some(Hit::Button(1)), None),
+            (true, true)
+        );
+        assert!(!look::view(&s).ask_reset, "no: asked no more");
+        assert_eq!(look::values_of(&s, &item).map(|v| v.1), Some(2), "no: kept");
+        look::act_on(&mut s, menu::RESET_ALL);
+        assert_eq!(
+            mouse_on(&mut s, MouseAct::Click, Some(Hit::Button(0)), None),
+            (true, true)
+        );
+        assert!(!look::view(&s).ask_reset, "yes: asked no more");
+        assert_eq!(
+            look::values_of(&s, &item).map(|v| v.1),
+            Some(0),
+            "yes: back to the default"
+        );
+    }
+
+    #[test]
+    fn a_click_on_cards_no_longer_shown_is_let_go() {
+        let mut s = state(None);
+        let now = shown(&s);
+        let v = menu_view(&s);
+        let on = |shown| Pointed {
+            hit: Some(Hit::Entry(entry_of(&v, 2))),
+            spot: None,
+            shown,
+        };
+        let before = picked_row(&s);
+        let gone = on((now.0 + 1, now.1));
+        assert_eq!(
+            apply(&mut s, MouseAct::Click, &gone),
+            (true, false),
+            "taken, nothing done"
+        );
+        assert_eq!(picked_row(&s), before);
+        assert!(
+            !Pointed { hit: None, ..gone }.off(&s),
+            "a click off old cards is taken too"
+        );
+        assert!(
+            Pointed {
+                hit: None,
+                ..on(now)
+            }
+            .off(&s)
+        );
+        assert_eq!(apply(&mut s, MouseAct::Click, &on(now)), (true, true));
+        assert_eq!(picked_row(&s), 2);
+    }
+
+    #[test]
+    fn the_window_point_goes_back_through_the_overlays_squeeze() {
+        // A 1000 x 500 output on a wider window: the picture is shown half as
+        // wide in its middle, from 250 to 750.
+        let laid = Laid {
+            layout: Layout::default(),
+            at: (100, 50),
+            out: (1000, 500),
+            squeeze: (0.5, 1.0),
+            shown: (0, None),
+        };
+        assert_eq!(on_cards(&laid, 0.25, 0.0), (-100.0, -50.0));
+        assert_eq!(on_cards(&laid, 0.5, 0.5), (400.0, 200.0));
+        assert_eq!(on_cards(&laid, 0.75, 1.0), (900.0, 450.0));
+    }
+
+    #[test]
+    fn a_point_of_the_window_falls_on_the_cards_from_their_corner() {
+        let laid = Laid {
+            layout: Layout::default(),
+            at: (100, 50),
+            out: (1000, 500),
+            squeeze: (1.0, 1.0),
+            shown: (0, None),
+        };
+        assert_eq!(on_cards(&laid, 0.5, 0.5), (400.0, 200.0));
+        assert_eq!(on_cards(&laid, 0.0, 0.0), (-100.0, -50.0));
     }
 }

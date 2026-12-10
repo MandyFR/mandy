@@ -703,6 +703,14 @@ fn squeeze(picture: Picture, fx: f32, fy: f32) -> Picture {
     Picture { width: nw as u32, height: nh as u32, pixels, rgba }
 }
 
+/// How much narrower and lower than an output `width` x `height` a painted
+/// picture is shown, 1.0 each when the window has the output's shape: what a
+/// point of the window goes back through to fall on the picture.
+pub fn painted_squeeze(width: u32, height: u32) -> (f32, f32) {
+    let sq = squeeze_of(width, height);
+    (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0)
+}
+
 /// How much narrower (or lower) a panel is drawn on an output `width` x `height`, so that
 /// the window's stretch gives it back its shape, in 4096ths: `(4096, 4096)` when the
 /// window has the buffer's shape.

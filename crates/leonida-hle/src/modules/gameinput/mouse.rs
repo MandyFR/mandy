@@ -2572,6 +2572,39 @@ fn map_route(wheel_only: bool, message: u32) -> MapRoute {
     MapRoute { let_go: true, to_map }
 }
 
+/// Whole notches of a wheel turn of `delta` (120 a notch), at least one
+/// either way for a smaller turn; up positive.
+fn wheel_notches(delta: i16) -> i32 {
+    let d = i32::from(delta);
+    if d == 0 { 0 } else if d.abs() < 120 { d.signum() } else { d / 120 }
+}
+
+/// Where a mouse message's point falls in `hwnd`'s client area, as fractions
+/// of its width and height (0 to 1); `None` outside it or with no area. The
+/// wheel's point is on the screen, the others' on the client area.
+#[cfg(windows)]
+fn client_fraction(hwnd: windows_sys::Win32::Foundation::HWND, message: u32, lparam: isize) -> Option<(f32, f32)> {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, WM_MOUSEWHEEL};
+    let mut p = POINT { x: i32::from(lparam as u16 as i16), y: i32::from((lparam >> 16) as u16 as i16) };
+    let mut rc = RECT::default();
+    // SAFETY: plain queries on a window handle; a stale one fails and gives None.
+    unsafe {
+        if GetClientRect(hwnd, &mut rc) == 0 {
+            return None;
+        }
+        if message == WM_MOUSEWHEEL && ScreenToClient(hwnd, &mut p) == 0 {
+            return None;
+        }
+    }
+    let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+    if w <= 0 || h <= 0 || p.x < 0 || p.y < 0 || p.x >= w || p.y >= h {
+        return None;
+    }
+    Some((p.x as f32 / w as f32, p.y as f32 / h as f32))
+}
+
 #[cfg(windows)]
 fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
@@ -2595,6 +2628,23 @@ pub fn handle_window_message(
     } else {
         false
     };
+    // The settings menu's cards style takes the mouse while it is open (not
+    // while the title still holds it clipped: the point means nothing then,
+    // and the menu's release below comes first).
+    if matches!(message, wm::WM_MOUSEMOVE | wm::WM_LBUTTONDOWN | wm::WM_MOUSEWHEEL)
+        && crate::settings::is_open()
+        && !owns_capture(target)
+        && let Some((fx, fy)) = client_fraction(hwnd, message, lparam)
+    {
+        let act = match message {
+            wm::WM_MOUSEMOVE => crate::settings::MouseAct::Move,
+            wm::WM_LBUTTONDOWN => crate::settings::MouseAct::Click,
+            _ => crate::settings::MouseAct::Wheel(wheel_notches(((wparam >> 16) as u16) as i16)),
+        };
+        if crate::settings::menu_mouse(act, fx, fy) {
+            return true;
+        }
+    }
     if !mnk_enabled() {
         if owns_capture(target) {
             MAP_RELEASED.store(false, Ordering::Relaxed);
@@ -3467,6 +3517,16 @@ mod tests {
     use super::*;
 
     static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_wheel_turn_is_whole_notches_and_never_lost() {
+        assert_eq!(wheel_notches(0), 0);
+        assert_eq!(wheel_notches(120), 1);
+        assert_eq!(wheel_notches(-240), -2);
+        assert_eq!(wheel_notches(30), 1, "a fine wheel's step");
+        assert_eq!(wheel_notches(-1), -1);
+        assert_eq!(wheel_notches(250), 2);
+    }
 
     #[test]
     #[cfg(windows)]
