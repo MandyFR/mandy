@@ -1144,6 +1144,16 @@ enum Reader {
 /// diagnostics builds, the bytes of the runs that were not there (by
 /// 64 KiB block, `crate::texture::mapped_bytes`; 0 in other builds).
 fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, f: impl FnOnce(&[u8]) -> R) -> (R, u64) {
+    with_runs_checked(address, size, runs, reader, |bytes, _| f(bytes))
+}
+
+fn with_runs_checked<R>(
+    address: u64,
+    size: usize,
+    runs: &[(u64, u64)],
+    reader: Reader,
+    f: impl FnOnce(&[u8], bool) -> R,
+) -> (R, u64) {
     READ.with(|read| {
         let mut read = read.borrow_mut();
         if read.len() < size {
@@ -1152,11 +1162,16 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
         let bytes = &mut read[..size];
         #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
         let mut missing = 0;
+        let mut complete = !runs.is_empty();
         for &(at, len) in runs {
             let (at, len) = (at as usize, len as usize);
-            let Some(piece) = bytes.get_mut(at..at + len) else { continue };
+            let Some(piece) = bytes.get_mut(at..at + len) else {
+                complete = false;
+                continue;
+            };
             let from = address + at as u64;
             if !crate::host::read_title(from as *const u8, piece) {
+                complete = false;
                 add(UNREADABLE + reader as usize, 1);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -1168,7 +1183,7 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
                 crate::host::copy_mapped(piece.as_mut_ptr(), from as *const u8, len, false);
             }
         }
-        (f(bytes), missing)
+        (f(bytes, complete), missing)
     })
 }
 
@@ -2756,6 +2771,8 @@ pub(crate) struct ObjectUpload {
     /// in it.
     pub(crate) buffer: ID3D12Resource,
     pub(crate) copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+    #[cfg(feature = "diagnostics")]
+    pub(crate) full: bool,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for ObjectUpload {}
@@ -3324,7 +3341,7 @@ fn feed_made(
     let runs = union(jobs.iter().flat_map(|(.., runs)| runs.iter().copied()).collect());
     let mut hash = None;
     let mut fed = Vec::with_capacity(jobs.len());
-    let ((), _missing) = with_runs(address, size, &runs, Reader::Object, |tiled| {
+    let ((), _missing) = with_runs_checked(address, size, &runs, Reader::Object, |tiled, checked| {
         if check_on() {
             hash = Some(hash_runs(tiled, &runs));
         }
@@ -3352,11 +3369,22 @@ fn feed_made(
                     (sub, footprint)
                 })
                 .collect();
+            let _ = checked;
+            #[cfg(feature = "diagnostics")]
+            let full = checked && host.first_use_full_copy(f.subresources.iter().copied());
             add(counts.textures + kind, 1);
             add(counts.bytes + kind, f.total);
             // Queued before the host copy is said fed: a list that finds it
             // fed is submitted after this upload's drain.
-            with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies }));
+            with_queue(|q| {
+                q.objects.push(ObjectUpload {
+                    host: host.clone(),
+                    buffer,
+                    copies,
+                    #[cfg(feature = "diagnostics")]
+                    full,
+                })
+            });
             fed.push((resource, host));
         }
     });
@@ -3592,6 +3620,11 @@ fn fed_check(resource: crate::object::This) {
 /// back).
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
     with_queue(|q| std::mem::take(&mut q.objects))
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+pub(crate) fn queue_first_use_fixture(upload: ObjectUpload) {
+    with_queue(|q| q.objects.push(upload));
 }
 
 /// An upload a drain records.

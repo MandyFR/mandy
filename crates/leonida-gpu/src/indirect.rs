@@ -69,7 +69,7 @@ static const uint BUDGET = 1u << 27;
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 2;
+static const uint SPLIT = 4;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -436,8 +436,14 @@ fn validate_layout(
 }
 
 /// The parts [`bound_split`] makes of a dispatch, the most groups of each,
-/// and the bytes between them.
-pub(crate) const SPLIT: u32 = 2;
+/// and the bytes between them. Four parts hold the final gather at every
+/// render size the layer gives: 8 groups for each 16x16 tile are 153,920 at
+/// 2960x1664 and 259,200 at 3840x2160, and a record over what the parts
+/// hold runs its first 65,535 groups alone (the clamp), so the tiles after
+/// them keep what they showed before. The margin is thin: 3840x2160 is the
+/// most the layer renders at, and its 240x136 tiles (rows rounded up) are
+/// 261,120 groups, 1,020 under the 262,140 the parts hold.
+pub(crate) const SPLIT: u32 = 4;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
 
@@ -786,7 +792,7 @@ mod clamp_shader_tests {
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::{Interface, PCSTR, s};
 
-    use super::{IN_PARTS, SOURCE, make_for, record_clamp_at};
+    use super::{IN_PARTS, SOURCE, SPLIT, make_for, record_clamp_at};
 
     #[test]
     fn clamp_shader_compiles_and_uses_group_aggregated_atomics() {
@@ -794,6 +800,8 @@ mod clamp_shader_tests {
         assert!(SOURCE.contains("InterlockedAdd(budget[5], changed_count, was)"));
         assert!(!SOURCE.contains("InterlockedAdd(budget[6], 1u"));
         assert!(!SOURCE.contains("InterlockedAdd(budget[5], 1u"));
+        // The shader's parts are the host's: it writes SPLIT records, the host executes SPLIT.
+        assert!(SOURCE.contains(&format!("static const uint SPLIT = {SPLIT};")), "the shader's SPLIT is not indirect::SPLIT");
         assert!(SOURCE.contains("if (c > BUDGET - total_cost) {\n                total_cost = BUDGET + 1u;\n                break;\n            }"));
 
         let mut code: Option<ID3DBlob> = None;
@@ -909,15 +917,25 @@ mod clamp_shader_tests {
             *ov_budget_p.add(0) = (1u32 << 27) - 2_500;
         }
 
-        // 2. Test compute split (IN_PARTS) for 115,200 groups in x.
+        // 2. Test compute split (IN_PARTS) for 259,200 groups in x: the final gather at 3840x2160.
         let (split_src, split_src_p) = make_shared(256);
         let (split_dst, split_dst_p) = make_shared(256);
         let (split_budget, split_budget_p) = make_shared(256);
         // SAFETY: writing 3 dwords into 256-byte buffer.
         unsafe {
-            *split_src_p.add(0) = 115_200;
+            *split_src_p.add(0) = 259_200;
             *split_src_p.add(1) = 1;
             *split_src_p.add(2) = 1;
+        }
+        // 2b. One group more than the parts hold (262,141): the clamp.
+        let (over_src, over_src_p) = make_shared(256);
+        let (over_dst, over_dst_p) = make_shared(256);
+        let (over_budget, over_budget_p) = make_shared(256);
+        // SAFETY: writing 3 dwords into 256-byte buffer.
+        unsafe {
+            *over_src_p.add(0) = 262_141;
+            *over_src_p.add(1) = 1;
+            *over_src_p.add(2) = 1;
         }
 
         // 3. Test mesh indirect (rkind = 10) with 3 records: 2 valid (10, 50) + 1 invalid (0xFFFF_FFFF).
@@ -1003,6 +1021,16 @@ mod clamp_shader_tests {
             assert!(record_clamp_at(
                 &clamp,
                 &list,
+                (&over_dst, 0),
+                over_budget.GetGPUVirtualAddress(),
+                (&over_src, 0),
+                None,
+                (2, 12, 1),
+                IN_PARTS,
+            ));
+            assert!(record_clamp_at(
+                &clamp,
+                &list,
                 (&mesh_dst, 0),
                 mesh_budget.GetGPUVirtualAddress(),
                 (&mesh_src, 0),
@@ -1049,12 +1077,23 @@ mod clamp_shader_tests {
             assert_eq!(*ov_budget_p.add(5), 1, "only record 2 overflowed");
             assert_eq!(*ov_budget_p.add(6), 4, "all 4 records counted");
 
-            // Verify Case 2 (compute split: 65535 + 49665 = 115200).
+            // Verify Case 2 (compute split: 3 x 65535 + 62595 = 259200, four parts).
             assert_eq!((*split_dst_p.add(0), *split_dst_p.add(1), *split_dst_p.add(2)), (65_535, 1, 1));
-            assert_eq!((*split_dst_p.add(3), *split_dst_p.add(4), *split_dst_p.add(5)), (49_665, 1, 1));
-            assert_eq!(*split_budget_p.add(0), 115_200 * 64);
+            assert_eq!((*split_dst_p.add(3), *split_dst_p.add(4), *split_dst_p.add(5)), (65_535, 1, 1));
+            assert_eq!((*split_dst_p.add(6), *split_dst_p.add(7), *split_dst_p.add(8)), (65_535, 1, 1));
+            assert_eq!((*split_dst_p.add(9), *split_dst_p.add(10), *split_dst_p.add(11)), (62_595, 1, 1));
+            assert_eq!(*split_budget_p.add(0), 259_200 * 64);
             assert_eq!(*split_budget_p.add(5), 0);
             assert_eq!(*split_budget_p.add(6), 1);
+
+            // Verify Case 2b (over the parts: the first 65,535 groups alone, the others empty, counted as changed).
+            assert_eq!((*over_dst_p.add(0), *over_dst_p.add(1), *over_dst_p.add(2)), (65_535, 1, 1));
+            for part in 1..4 {
+                assert_eq!(*over_dst_p.add(part * 3), 0, "part {part} of a clamped record is empty");
+            }
+            assert_eq!(*over_budget_p.add(0), 65_535 * 64);
+            assert_eq!(*over_budget_p.add(5), 1, "the clamped record is counted as changed");
+            assert_eq!(*over_budget_p.add(6), 1);
 
             // Verify Case 3 (mesh: 10 + 50 valid, u32::MAX clamped to 0).
             assert_eq!((*mesh_dst_p.add(0), *mesh_dst_p.add(1), *mesh_dst_p.add(2)), (10, 1, 1));

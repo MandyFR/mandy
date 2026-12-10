@@ -48,7 +48,7 @@ fn mark_of(s: &State, item: Item) -> Mark {
         Item::Console if super::menu::console_fixed() => Mark::Info,
         Item::Style | Item::See | Item::Text => Mark::Live,
         Item::Heap | Item::Console | Item::KeyboardDriving => Mark::Restart,
-        Item::Export | Item::Import | Item::Restart => Mark::Info,
+        Item::Export | Item::Import | Item::Restart | Item::Recommend => Mark::Info,
     }
 }
 
@@ -95,6 +95,10 @@ fn status_of(notes: &[String], tone: Tone) -> Vec<(String, Tone)> {
 
 /// The menu as cards, for the tab and row the cursor is on.
 pub(super) fn menu_view(s: &State) -> MenuView {
+    // The recommended settings under review take the whole menu.
+    if let Some(r) = &s.menu.review {
+        return super::recommend::card_view(r, s.menu.look.pad);
+    }
     let tabs = look::tabs(s);
     let v = look::view(s);
     let tab = v.tab.min(tabs.len().saturating_sub(1));
@@ -305,7 +309,7 @@ fn compose(cards: &Canvas, at: (i32, i32), w: u32, h: u32, tint: Rgba) -> Vec<[u
     out
 }
 
-/// Where the last painting put the cards: their layout, its top left corner
+/// Where the last accepted present put the cards: their layout, its top left corner
 /// on the output, the output's size and how much the overlay squeezes the
 /// picture into it (to find what the mouse is over), and the tab and card
 /// picked then (a click on a layout no longer shown is let go: its entries
@@ -318,7 +322,69 @@ struct Laid {
     shown: (usize, Option<usize>),
 }
 
-static LAID: Mutex<Option<Laid>> = Mutex::new(None);
+/// A view epoch and its output revision. Preparing a paint does not authorize
+/// input. A scheduled painter captures the view epoch when it is installed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Stamp(u64, u64);
+
+#[derive(Default)]
+struct Maps {
+    view: Option<MenuView>,
+    geometry: Option<(u32, u32, u32, u32)>,
+    stamp: Stamp,
+    visible: Option<Arc<Laid>>,
+}
+
+impl Maps {
+    fn show(&mut self, view: &MenuView) -> u64 {
+        let mut key = view.clone();
+        key.hover = None;
+        if self.view.as_ref() != Some(&key) {
+            self.retire();
+            self.view = Some(key);
+        }
+        self.stamp.0
+    }
+
+    fn retire(&mut self) {
+        self.stamp.0 = self.stamp.0.wrapping_add(1);
+        self.view = None;
+        self.geometry = None;
+        self.visible = None;
+    }
+
+    fn paint(
+        &mut self, epoch: u64, out: (u32, u32), squeeze: (f32, f32),
+    ) -> Option<Stamp> {
+        if self.stamp.0 != epoch || self.view.is_none() {
+            return None;
+        }
+        let geometry = (out.0, out.1, squeeze.0.to_bits(), squeeze.1.to_bits());
+        if self.geometry != Some(geometry) {
+            self.stamp.1 = self.stamp.1.wrapping_add(1);
+            self.geometry = Some(geometry);
+            self.visible = None;
+        }
+        Some(self.stamp)
+    }
+
+    fn accept(&mut self, stamp: Stamp, map: &Arc<Laid>) {
+        if self.stamp == stamp {
+            self.visible = Some(Arc::clone(map));
+        }
+    }
+}
+
+static MAPS: std::sync::LazyLock<Mutex<Maps>> =
+    std::sync::LazyLock::new(|| Mutex::new(Maps::default()));
+
+fn maps() -> std::sync::MutexGuard<'static, Maps> {
+    MAPS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(super) fn retire() {
+    maps().retire();
+}
 
 /// The point of the cards under (`fx`, `fy`), fractions of the window's
 /// client area: the window stretches the output over it whole, and the
@@ -351,6 +417,14 @@ fn row_of(v: &MenuView, entry: usize) -> Option<usize> {
 /// the menu took it, and whether the menu changed (to be shown again).
 fn mouse_on(s: &mut State, act: MouseAct, hit: Option<Hit>, spot: Option<Spot>) -> (bool, bool) {
     use super::menu::{BACK, CONFIRM, LEFT, RIGHT};
+    if s.menu.review.is_some() {
+        let lit = act == MouseAct::Move && s.menu.look.hover != spot;
+        if lit {
+            s.menu.look.hover = spot;
+        }
+        let changed = super::recommend::mouse(s, act, hit);
+        return (act != MouseAct::Move, lit || changed);
+    }
     match act {
         MouseAct::Move => {
             let changed = s.menu.look.hover != spot;
@@ -417,12 +491,13 @@ pub(super) struct Pointed {
     hit: Option<Hit>,
     spot: Option<Spot>,
     shown: (usize, Option<usize>),
+    stamp: Stamp,
 }
 
 impl Pointed {
     /// Off the cards, on the cards the menu still shows.
     pub(super) fn off(&self, s: &State) -> bool {
-        self.hit.is_none() && self.shown == shown(s)
+        self.hit.is_none() && self.stamp == maps().stamp && self.shown == shown(s)
     }
 }
 
@@ -435,20 +510,21 @@ fn shown(s: &State) -> (usize, Option<usize>) {
 /// What (`fx`, `fy`), fractions of the window, is on in the cards last
 /// painted; none before they were.
 pub(super) fn point(fx: f32, fy: f32) -> Option<Pointed> {
-    let laid = LAID.lock().unwrap_or_else(|e| e.into_inner());
-    let laid = laid.as_ref()?;
+    let state = maps();
+    let laid = state.visible.as_ref()?;
     let (x, y) = on_cards(laid, fx, fy);
     Some(Pointed {
         hit: leonida_menu::settings::hit(&laid.layout, x, y),
         spot: leonida_menu::settings::spot(&laid.layout, x, y),
         shown: laid.shown,
+        stamp: state.stamp,
     })
 }
 
 /// The mouse's `act` at `at`: whether the menu took it, and whether it
 /// changed. A click on cards no longer shown is taken and does nothing.
 pub(super) fn apply(s: &mut State, act: MouseAct, at: &Pointed) -> (bool, bool) {
-    if act == MouseAct::Click && at.shown != shown(s) {
+    if at.stamp != maps().stamp || at.shown != shown(s) {
         return (true, false);
     }
     mouse_on(s, act, at.hit, at.spot)
@@ -461,7 +537,11 @@ static FONTS: Mutex<Option<(f32, Type)>> = Mutex::new(None);
 
 /// The menu painted for an output `w` by `h`: the cards at the crate's scale
 /// for it, in the middle, over the tint.
-fn paint(v: &MenuView, see: u8, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
+fn paint(
+    v: &MenuView, see: u8, epoch: u64, w: u32, h: u32,
+) -> Option<(u32, u32, Vec<[u8; 4]>, leonida_gpu::overlay::PresentAck)> {
+    let squeeze = leonida_gpu::overlay::painted_squeeze(w.max(1), h.max(1));
+    let stamp = maps().paint(epoch, (w, h), squeeze)?;
     if w < 64 || h < 36 {
         return None;
     }
@@ -476,14 +556,9 @@ fn paint(v: &MenuView, see: u8, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]
     }
     let (cards, _, layout) = leonida_menu::settings::paint_scaled(v, scale, fonts);
     let at = leonida_menu::settings::origin(w, h, (cards.w as u32, cards.h as u32));
-    *LAID.lock().unwrap_or_else(|e| e.into_inner()) = Some(Laid {
-        layout,
-        at,
-        out: (w, h),
-        squeeze: leonida_gpu::overlay::painted_squeeze(w, h),
-        shown: (v.page, v.selected),
-    });
-    Some((w, h, compose(&cards, at, w, h, tint(see))))
+    let laid = Arc::new(Laid { layout, at, out: (w, h), squeeze, shown: (v.page, v.selected) });
+    let accepted: leonida_gpu::overlay::PresentAck = Arc::new(move || maps().accept(stamp, &laid));
+    Some((w, h, compose(&cards, at, w, h, tint(see)), accepted))
 }
 
 /// Shows the menu as it stands as cards, from the next present on. False if
@@ -496,7 +571,8 @@ pub(super) fn show(s: &State) -> bool {
     leonida_menu::i18n::set_host(leonida_core::i18n::lookup);
     let v = menu_view(s);
     let see = super::menu::see(s);
-    leonida_gpu::overlay::show_painted(Arc::new(move |w, h| paint(&v, see, w, h)));
+    let epoch = maps().show(&v);
+    leonida_gpu::overlay::show_tracked(Arc::new(move |w, h| paint(&v, see, epoch, w, h)));
     true
 }
 
@@ -1157,6 +1233,7 @@ mod tests {
             hit: Some(Hit::Entry(entry_of(&v, 2))),
             spot: None,
             shown,
+            stamp: maps().stamp,
         };
         let before = picked_row(&s);
         let gone = on((now.0 + 1, now.1));
@@ -1179,6 +1256,35 @@ mod tests {
         );
         assert_eq!(apply(&mut s, MouseAct::Click, &on(now)), (true, true));
         assert_eq!(picked_row(&s), 2);
+    }
+
+    #[test]
+    fn publishing_a_stale_or_resized_paint_leaves_the_map_retired() {
+        let mut maps = Maps::default();
+        let mut view = MenuView::default();
+        let epoch = maps.show(&view);
+        let stamp = maps.paint(epoch, (640, 360), (1.0, 1.0)).unwrap();
+        let laid = Arc::new(Laid {
+            layout: Layout::default(), at: (0, 0), out: (640, 360), squeeze: (1.0, 1.0),
+            shown: (0, None),
+        });
+        assert!(maps.visible.is_none(), "painting alone must not publish the map");
+        maps.accept(stamp, &laid);
+        assert!(maps.visible.is_some());
+        view.hover = Some(Spot::Tab(0));
+        assert_eq!(maps.show(&view), epoch, "hover does not retire the same map");
+
+        let resized = maps.paint(epoch, (800, 600), (1.0, 1.0)).unwrap();
+        maps.accept(stamp, &laid);
+        assert!(maps.visible.is_none(), "the previous output cannot authorize input");
+        maps.accept(resized, &laid);
+        assert!(maps.visible.is_some());
+
+        view.page = 1;
+        assert_ne!(maps.show(&view), epoch);
+        assert!(maps.paint(epoch, (800, 600), (1.0, 1.0)).is_none());
+        maps.accept(resized, &laid);
+        assert!(maps.visible.is_none(), "an old callback cannot republish another tab");
     }
 
     #[test]

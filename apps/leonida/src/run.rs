@@ -1089,8 +1089,18 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "14" => Some("14"),
             _ => None,
         }),
-        ("mfg_unlocker", "LEONIDA_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
-        ("fg_backend", "LEONIDA_FG_BACKEND", |v| (v == "streamline").then_some("streamline")),
+        // Off is passed on too: it keeps an MFG Unlocker found in leonida's folders out (`fgtools`).
+        ("mfg_unlocker", "LEONIDA_MFG_UNLOCKER", |v| match v {
+            "1" => Some("1"),
+            "0" => Some("0"),
+            _ => None,
+        }),
+        // Leonida's own path chosen in the menu stands against the Streamline pick for OptiScaler.
+        ("fg_backend", "LEONIDA_FG_BACKEND", |v| match v {
+            "streamline" => Some("streamline"),
+            "ngx" => Some("ngx"),
+            _ => None,
+        }),
         ("advisor", "LEONIDA_NO_ADVISOR", |v| (v == "0").then_some("1")),
         ("stretch", "LEONIDA_STRETCH", |v| (v == "1").then_some("1")),
         ("display_mode", "LEONIDA_DISPLAY_MODE", |v| (v == "borderless").then_some("borderless")),

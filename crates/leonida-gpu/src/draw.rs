@@ -3195,9 +3195,14 @@ impl State {
     ) -> u32 {
         use leonida_shader::emit::{
             USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+            USER_ZERO,
         };
         // Set between the parts of a large dispatch (`group_base`).
         if kind == USER_GROUP_BASE {
+            return 0;
+        }
+        // Added to the row of every other user-data read (`USER_ZERO`).
+        if kind == USER_ZERO {
             return 0;
         }
         // The pixels of the quad the draw enables ([`State::quad_pipeline`]).
@@ -4447,8 +4452,14 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        // Begin first-use coverage before `bind` resolves the compute
+        // views; a failed bind still ends the command as dropped.
+        #[cfg(feature = "diagnostics")]
+        list.first_use_begin();
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            list.first_use_end(false);
             return;
         }
         let asked = [x, y, z];
@@ -4485,6 +4496,8 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
+        #[cfg(feature = "diagnostics")]
+        list.first_use_end(x != 0 && y != 0 && z != 0);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
@@ -6657,6 +6670,10 @@ impl State {
         if crate::hudless::wanted() {
             self.before_shown_target(list, vertices == 3 && instances == 1);
         }
+        // Begin first-use coverage before `prepare` resolves the bound
+        // views; a skipped draw still ends false below.
+        #[cfg(feature = "diagnostics")]
+        list.first_use_begin();
         let ready = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
@@ -6707,6 +6724,8 @@ impl State {
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
+        #[cfg(feature = "diagnostics")]
+        list.first_use_end(ran && vertices != 0 && instances != 0 && (!rects || vertices >= 3));
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -6971,6 +6990,10 @@ impl State {
         if crate::hudless::wanted() {
             self.before_shown_target(list, false);
         }
+        // Begin first-use coverage before `prepare` resolves the bound
+        // views; a lost indexed rectangle still ends false below.
+        #[cfg(feature = "diagnostics")]
+        list.first_use_begin();
         let ran = !lost && self.prepare(list, true);
         if ran {
             #[cfg(feature = "diagnostics")]
@@ -7007,6 +7030,8 @@ impl State {
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
+        #[cfg(feature = "diagnostics")]
+        list.first_use_end(ran && indices != 0 && instances != 0);
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -7702,6 +7727,10 @@ fn readable(
             }
             #[cfg(not(feature = "diagnostics"))]
             let _ = aliased;
+            #[cfg(feature = "diagnostics")]
+            let mut trace_first_use = false;
+            #[cfg(not(feature = "diagnostics"))]
+            let trace_first_use = false;
             if let Some(copy) = &side.copy {
                 // Read through a view in another format by a command that
                 // also writes it (`CS_ScreenProbes_PrefilterRadianceMips`):
@@ -7711,13 +7740,29 @@ fn readable(
                 if !written_here {
                     const SHADER_READ: u32 = 0x40 | 0x80;
                     list.uses(this, copy, SHADER_READ);
+                    #[cfg(feature = "diagnostics")]
+                    if staged.is_some()
+                        && !aliased
+                        && alias.is_none()
+                        && !side.cast
+                        && placed.is_none()
+                        && copy.rest().is_none()
+                        && copy.first_use_id != 0
+                    {
+                        list.first_use_candidate(copy.first_use_id);
+                        trace_first_use = true;
+                    }
                 }
                 // Read again in the list, the note stands until a texture
                 // of the list is written: but a view placed by the title,
                 // an alias's copy, and a depth texture (a draw between may
                 // write it) are asked at every use.
                 const DEPTH_STENCIL: u32 = 0x2;
-                if placed.is_none() && alias.is_none() && copy.flags() & DEPTH_STENCIL == 0 {
+                if !trace_first_use
+                    && placed.is_none()
+                    && alias.is_none()
+                    && copy.flags() & DEPTH_STENCIL == 0
+                {
                     steady = Some(Steady::Texture);
                 }
             }

@@ -271,8 +271,14 @@ pub(crate) fn share_pool() -> bool {
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
         Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
+        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| shares_under(f.budget))),
     })
+}
+
+/// Whether a card of `budget` bytes (the system's budget for the process)
+/// shares the alias pool's host copies: under [`SHARE_UNDER`].
+fn shares_under(budget: u64) -> bool {
+    budget < SHARE_UNDER
 }
 
 /// The budget under which the alias pool's host copies share memory
@@ -357,4 +363,22 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod share_tests {
+    use super::{SHARE_UNDER, shares_under};
+
+    #[test]
+    fn the_alias_pool_is_shared_under_a_budget_of_10_gib() {
+        assert_eq!(SHARE_UNDER, 10 << 30);
+        // Under 10 GiB, by a byte too; a budget of 10 GiB or more keeps a
+        // host copy each, as a card of 12 or 16 GB does.
+        assert!(shares_under(6 << 30));
+        assert!(shares_under(8 << 30));
+        assert!(shares_under((10 << 30) - 1));
+        assert!(!shares_under(10 << 30));
+        assert!(!shares_under(12 << 30));
+        assert!(!shares_under(16 << 30));
+    }
 }
