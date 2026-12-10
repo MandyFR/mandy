@@ -517,6 +517,38 @@ mod tests {
         );
     }
 
+    /// Leonida (this base): a start that makes the list says the first start's line when the list was never made
+    /// here, and the line for a list made again when it was made for another build (the third of three starts):
+    /// beta's launcher shows both under PLAY.
+    #[test]
+    fn a_start_says_whether_the_list_was_made_here_before() {
+        let root = sides_root("lines");
+        let text = side_output(&root, "steps", "steps", &[]);
+        let _ = std::fs::remove_dir_all(&root);
+        let said: Vec<&str> = text
+            .lines()
+            .filter(|l| {
+                l.starts_with("First start with this pipeline list") || l.starts_with(MADE_AGAIN)
+            })
+            .collect();
+        assert_eq!(said.len(), 2, "{text}");
+        assert!(
+            said[0].starts_with("First start with this pipeline list"),
+            "{text}"
+        );
+        assert_eq!(said[1], MADE_AGAIN);
+    }
+
+    /// Leonida (this base): the store process makes the pipelines it is given on as many threads as the precompile
+    /// has processes, within the PC's memory ([`crate::warm::default_jobs`]), as its set-up returns them.
+    #[test]
+    fn the_store_takes_as_many_threads_as_the_precompile_has_processes() {
+        let root = sides_root("store-threads");
+        let said = side(&root, "store-threads", "threads", &[]);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(said, crate::warm::default_jobs(None).to_string());
+    }
+
     /// Leonida (this base): only `run`'s own `--first-start-tried` keeps it from starting the first start before the
     /// title: a `LEONIDA_FIRST_START_TRIED` left in the environment (a `.bat` launcher inherits the player's) skipped
     /// it at every start.
@@ -818,6 +850,9 @@ mod tests {
     struct UpToTheStore {
         identity: Option<String>,
         with_device: bool,
+        /// With the device: whether the first start's own step ([`Real`]) counted the list kept before the store
+        /// (this build's manifest not on disk yet).
+        kept_before: Option<bool>,
     }
 
     impl Steps for UpToTheStore {
@@ -828,6 +863,7 @@ mod tests {
             }
             let identity = Real.identity(pipelines)?;
             self.identity = Some(identity.clone());
+            self.kept_before = Some(Real.kept(pipelines, &identity));
             Ok(identity)
         }
         fn blobs_folder(&mut self) -> bool {
@@ -869,6 +905,12 @@ mod tests {
             before_title_with(game, true, || Some(list.clone()));
             let with = crate::warm::tests::started_in_job().len();
             println!("{what} {without} {with}");
+            return;
+        }
+        if mode == "store-threads" {
+            // The store process's set-up as `warm --these --store` runs it: its threads.
+            let threads = crate::warm::store_process_set_up(&root.join("kept")).unwrap();
+            println!("{what} {threads}");
             return;
         }
         if mode == "kept" {
@@ -928,8 +970,17 @@ mod tests {
                 let mut steps = UpToTheStore {
                     identity: None,
                     with_device: what == "identity",
+                    kept_before: None,
                 };
                 ensure_with(&game, &root.join("list.bin"), &mut steps);
+                if steps.with_device {
+                    // Done counts only while this build's manifest is on disk: none is yet.
+                    assert_eq!(
+                        steps.kept_before,
+                        Some(false),
+                        "a list made with no manifest on disk counted kept"
+                    );
+                }
                 if let Some(identity) = steps.identity {
                     // The note's id follows the identity the store loads.
                     let loaded =

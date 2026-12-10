@@ -712,7 +712,7 @@ fn again_now(again: bool, blobs: Option<bool>) -> bool {
 
 /// Leonida (this base): the processes a precompile starts: `jobs`, else [`processes`] for this PC's logical
 /// processors within the game's memory cap; one at least.
-fn default_jobs(jobs: Option<usize>) -> usize {
+pub(crate) fn default_jobs(jobs: Option<usize>) -> usize {
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     jobs.unwrap_or_else(|| processes(cores, known::compile_memory_cap()))
         .max(1)
@@ -1092,12 +1092,23 @@ fn child(
     store: Option<&Path>,
     each: impl FnMut(usize, f64, bool),
 ) -> (usize, Option<String>, Option<usize>) {
+    child_of(std::env::current_exe(), these, store, each)
+}
+
+/// [`child`] with the process started from `exe` (Leonida, this base: in a function of its own, so that a test can
+/// give it one that does not start).
+fn child_of(
+    exe: io::Result<PathBuf>,
+    these: &[usize],
+    store: Option<&Path>,
+    each: impl FnMut(usize, f64, bool),
+) -> (usize, Option<String>, Option<usize>) {
     // (The store's list is in a file: thousands of numbers do not fit a command line.)
     let list = match store {
         Some(file) => format!("@{}", file.display()),
         None => these.iter().map(usize::to_string).collect::<Vec<_>>().join(","),
     };
-    let spawned = std::env::current_exe().and_then(|exe| {
+    let spawned = exe.and_then(|exe| {
         use std::os::windows::process::CommandExt;
         const IDLE_PRIORITY_CLASS: u32 = 0x40;
         let mut command = Command::new(exe);
@@ -2568,6 +2579,19 @@ d x
         let failed = not_started(io::Error::other("no such file"));
         assert_eq!(failed.0, 0);
         assert!(failed.1.is_some_and(|why| why.contains("no such file")));
+    }
+
+    /// Leonida (this base): a process [`child`] cannot start made nothing and says why: its pipelines are not counted
+    /// made (Mandy counted them all made, ended well), and no pipeline is named.
+    #[test]
+    fn a_process_child_cannot_start_made_nothing() {
+        let exe = std::env::temp_dir()
+            .join("leonida-warm-no-such-exe")
+            .join("leonida.exe");
+        let mut told = 0;
+        let (made, ended, at) = child_of(Ok(exe), &[3, 4, 5], None, |_, _, _| told += 1);
+        assert_eq!((made, at, told), (0, None, 0));
+        assert!(ended.is_some_and(|why| why.starts_with(NOT_STARTED)));
     }
 
     /// Leonida (this base): the store reads every pipeline it is given and waits for the blobs' writer before its

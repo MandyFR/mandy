@@ -197,7 +197,13 @@ pub fn kept_for_this_build() -> bool {
 /// manifest keeps them; the folder deleted does not). `None` with no blobs folder at all ([`blobs_folder`]).
 pub fn blobs_kept() -> Option<bool> {
     crate::host::host();
-    super::blobs::entries_dir().map(holds_blobs)
+    blobs_kept_in(super::blobs::entries_dir())
+}
+
+/// [`blobs_kept`] for the blobs folder `dir` (none: no blobs folder). (Leonida, this base: in a function of its own
+/// for its test.)
+fn blobs_kept_in(dir: Option<&Path>) -> Option<bool> {
+    dir.map(holds_blobs)
 }
 
 /// Leonida (this base): whether this device keeps pipeline blobs in a folder (after the device): not with
@@ -534,6 +540,25 @@ mod tests {
         )
         .unwrap();
         assert!(holds_blobs(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Leonida (this base): the marks are trusted ([`blobs_kept`]) by the blobs in this device's folder alone: a
+    /// precompile interrupted before its store wrote this build's manifest keeps them; no folder at all says none.
+    #[test]
+    fn the_marks_follow_the_blobs_not_the_manifest() {
+        let dir = std::env::temp_dir().join(format!("leonida-book-kept-in-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(blobs_kept_in(Some(&dir)), Some(false), "an empty folder");
+        std::fs::create_dir_all(dir.join("ab")).unwrap();
+        std::fs::write(
+            dir.join("ab").join("cdef0123456789abcdef0123456789"),
+            b"VICBLOB1",
+        )
+        .unwrap();
+        assert_eq!(blobs_kept_in(Some(&dir)), Some(true), "blobs, no manifest");
+        assert_eq!(blobs_kept_in(None), None, "no blobs folder");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

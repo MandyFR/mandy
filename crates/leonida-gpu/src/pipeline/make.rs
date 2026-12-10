@@ -2576,6 +2576,25 @@ mod tests {
         assert_eq!(WAITING.load(Ordering::Relaxed), waiting);
     }
 
+    /// Leonida (Mandy's `early_start`): a compute pipeline no earlier run dispatched with is not queued by its
+    /// creation either (one dispatched with is, `drawn_before`). (Without the first creation's threads.)
+    #[test]
+    fn a_created_compute_pipeline_no_run_dispatched_with_is_not_queued() {
+        let shader = Arc::new(Shader {
+            stage: "compute",
+            hash: "created-never-dispatched-0001".to_owned(),
+            container: Default::default(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+        });
+        let waiting = WAITING.load(Ordering::Relaxed);
+        let p = on_creation(Pending::new(vec![shader], None));
+        assert!(p.computes());
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert!(p.made.get().is_none());
+        assert_eq!(WAITING.load(Ordering::Relaxed), waiting);
+    }
+
     #[test]
     fn drawn_pipeline_residency_defaults_on_with_opt_out_and_commit_guard() {
         assert!(parse_keep_drawn_pipelines(None));

@@ -111,6 +111,41 @@ mod tests {
         assert!(read_bad(None).is_empty());
     }
 
+    /// Leonida (this base): the game reads `warm-bad.txt` from its own pipelines folder (`super::blobs::dir`) the
+    /// first time it asks ([`bad_reason`]), so a listed pipeline is kept out of the run. In a process of its own: the
+    /// list and the folder are read once a run.
+    #[test]
+    fn the_game_keeps_out_what_warm_bad_in_its_folder_lists() {
+        const CHILD: &str = "GUARD_TEST_PIPELINES_DIR";
+        let key = "0123456789abcdef0123456789abcdef";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            super::super::blobs::use_pipeline_cache(std::path::PathBuf::from(dir));
+            println!(
+                "bad {}",
+                bad_reason(key).unwrap_or_else(|| "none".to_owned())
+            );
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("leonida-guard-game-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(BAD_FILE), format!("{key} exit code: 0xc0000005\n")).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args([
+                "--exact",
+                "pipeline::guard::tests::the_game_keeps_out_what_warm_bad_in_its_folder_lists",
+                "--nocapture",
+            ])
+            .env(CHILD, &dir)
+            .env_remove("LEONIDA_WARM_BAD_FP")
+            .output()
+            .expect("the test binary started again");
+        let _ = std::fs::remove_dir_all(&dir);
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{said}");
+        assert!(said.contains("bad exit code: 0xc0000005"), "{said}");
+    }
+
     /// Under `LEONIDA_WARM_BAD_FP=1` a line of another fingerprint no longer keeps its pipeline out
     /// of the run; one of this fingerprint, or without one, does.
     #[test]
