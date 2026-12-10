@@ -8,15 +8,26 @@
 #     powershell -File tools\autopilot-bench\Run-AutopilotAbba.ps1 -LeonidaA <a\leonida.exe> -LeonidaB <b\leonida.exe>
 #
 # -A/-B: `NAME=value;NAME=value`, set for that arm's runs only (a name of the other arm's is cleared). -Warmup runs
-# of A come first and are left out (the pipeline cache warms). Every other setting comes from bench.ini (-Ini) and
-# the LEONIDA_* variables set before. Writes abba.txt in the session folder (-Out, default bench-out\abba-<stamp>);
-# `-Reread <session folder>` writes it again from runs already made; -DryRun prints the runs' order and starts none.
+# of each arm come first, A then B, and are left out (each arm's pipeline cache warms: two builds do not share
+# theirs). Every other setting comes from bench.ini (-Ini) and the LEONIDA_* variables set before. Writes abba.txt in
+# the session folder (-Out, default bench-out\abba-<stamp>); `-Reread <session folder>` writes it again from runs
+# already made; -DryRun prints the runs' order and starts none.
+#
+# Each measured run is checked from its report: it has measures (the laps driven to the end), its arm's -A/-B
+# settings show in its settings line (a value the line hides, a path, counts as shown), and its build is the one the
+# arm's first run had. A run that fails a check is left out with its pair, and abba.txt says which and why.
+# Exit code 0 with a comparison ("not told from noise" is one), 1 without a whole pair.
+#
+# As Mandy's: the A B B A order after warm-ups, the paired difference with its Student interval, runs that fail a
+# check left out, a warm-up that fails stopping everything. Not here: her gate runs (`game-gate.ps1`) and
+# `d3d12_ab_compare.py`, which this base has not (the bench and its report.txt take their place); a failed run's slot
+# is not run again (-Retry); the memory stops of her gate.
 param(
     [string]$A = '',
     [string]$B = '',
     [string]$LeonidaA = '',
     [string]$LeonidaB = '',
-    [int]$Pairs = 2,
+    [int]$Pairs = 3,
     [int]$Warmup = 1,
     [string]$Ini = (Join-Path $PSScriptRoot 'bench.ini'),
     [string]$Out = '',
@@ -60,21 +71,36 @@ function Median($a) { $s = @($a | Sort-Object); if ($s.Count % 2) { $s[($s.Count
 function Table($session) {
     $runs = Get-Content (Join-Path $session 'runs.txt') | Where-Object { $_ -match '^\d+ [AB] (measured|warmup) ' } | ForEach-Object {
         $f = $_ -split ' ', 4
-        [pscustomobject]@{ N = [int]$f[0]; Arm = $f[1]; Kind = $f[2]; M = (Measures $f[3]) }
+        [pscustomobject]@{ N = [int]$f[0]; Arm = $f[1]; Kind = $f[2]; Report = $f[3]; M = (Measures $f[3]); Why = '' }
     }
-    $lines = @("# ABBA on the autopilot benchmark, $session", "# A: $((Get-Content (Join-Path $session 'arms.txt'))[0])", "# B: $((Get-Content (Join-Path $session 'arms.txt'))[1])", '')
+    $armText = Get-Content (Join-Path $session 'arms.txt')
+    $lines = @("# ABBA on the autopilot benchmark, $session", "# A: $($armText[0])", "# B: $($armText[1])", '')
     $measured = @($runs | Where-Object { $_.Kind -eq 'measured' })
-    $missing = @($measured | Where-Object { -not $_.M })
-    if ($missing.Count) { $lines += "runs without a report, left out with their pair: $(($missing | ForEach-Object { $_.N }) -join ', ')" }
+    # The checks: measures, the arm's settings in the settings line, the arm's build.
+    $builds = @{}
+    foreach ($r in $measured) {
+        if (-not $r.M) { $r.Why = 'no measures (the laps not driven to the end)'; continue }
+        $head = @(Get-Content $r.Report -TotalCount 2)
+        $build = if ($head[0] -match ', leonida (.*)$') { $Matches[1] } else { '' }
+        $shown = if ($head.Count -gt 1) { " $($head[1] -replace '^# settings: ', '') " } else { ' ' }
+        $want = Settings ((Get-Content (Join-Path $session 'arms.txt'))[[int]($r.Arm -eq 'B') + 2])
+        $absent = @($want.GetEnumerator() | Where-Object { $_.Value -notmatch '[\\/]' -and $shown -notlike "* $($_.Key)=$($_.Value) *" })
+        if ($absent.Count) { $r.Why = "its arm's setting not in its settings line: $(($absent | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')"; continue }
+        if (-not $builds.Contains($r.Arm)) { $builds[$r.Arm] = $build }
+        elseif ($builds[$r.Arm] -ne $build) { $r.Why = "another build than its arm's first run: $build"; continue }
+    }
+    foreach ($arm in 'A', 'B') { if ($builds.Contains($arm)) { $lines += "build $arm`: $($builds[$arm])" } }
+    foreach ($r in $measured | Where-Object { $_.Why }) { $lines += "run $($r.N) ($($r.Arm)) left out with its pair: $($r.Why)" }
     # A pair is A B B A in a row: B - A from the means of its two of each.
     $pairs = @()
     for ($i = 0; $i + 3 -lt $measured.Count; $i += 4) {
         $four = $measured[$i..($i + 3)]
-        if (($four | Where-Object { -not $_.M }).Count) { continue }
+        if (($four | Where-Object { $_.Why }).Count) { continue }
         $pairs += , $four
     }
     $lines += "pairs: $($pairs.Count) (A B B A each), runs measured: $($measured.Count), warm-up runs left out: $(@($runs | Where-Object { $_.Kind -eq 'warmup' }).Count)"
     if (-not $pairs.Count) { return $lines + 'no whole pair: nothing to compare' }
+    $script:compared = $true
     $names = $pairs[0][0].M.Keys
     foreach ($name in $names) {
         $a = @($pairs | ForEach-Object { $_ | Where-Object { $_.Arm -eq 'A' } | ForEach-Object { $_.M[$name] } })
@@ -98,17 +124,18 @@ function Table($session) {
     $lines
 }
 
+$script:compared = $false
 if ($Reread) {
     $table = Table $Reread
     $table | Set-Content (Join-Path $Reread 'abba.txt') -Encoding utf8
     $table
-    return
+    exit $(if ($script:compared) { 0 } else { 1 })
 }
 if ($Pairs -lt 1) { throw '-Pairs must be 1 or more' }
 $arms = @{ A = (Settings $A); B = (Settings $B) }
 $exes = @{ A = $LeonidaA; B = $LeonidaB }
 foreach ($arm in 'A', 'B') { if ($exes[$arm] -and -not (Test-Path $exes[$arm])) { throw "no leonida.exe at $($exes[$arm]) (arm $arm)" } }
-$order = @(@('A') * $Warmup | ForEach-Object { , @($_, 'warmup') }) + @(1..$Pairs | ForEach-Object { 'A', 'B', 'B', 'A' } | ForEach-Object { , @($_, 'measured') })
+$order = @(@('A') * $Warmup + @('B') * $Warmup | ForEach-Object { , @($_, 'warmup') }) + @(1..$Pairs | ForEach-Object { 'A', 'B', 'B', 'A' } | ForEach-Object { , @($_, 'measured') })
 if ($DryRun) {
     $i = 0
     $order | ForEach-Object { $i++; "run ${i}: arm $($_[0]) ($($_[1]))" }
@@ -120,6 +147,8 @@ New-Item -ItemType Directory -Force $session | Out-Null
 @(
     "$(($arms.A.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ') $(if ($LeonidaA) { "exe $LeonidaA" })".Trim()
     "$(($arms.B.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ') $(if ($LeonidaB) { "exe $LeonidaB" })".Trim()
+    $A
+    $B
 ) | Set-Content (Join-Path $session 'arms.txt') -Encoding utf8
 $names = @($arms.A.Keys) + @($arms.B.Keys) | Sort-Object -Unique
 $before = @{}; foreach ($n in $names + 'LEONIDA_BENCH_LEONIDA', 'LEONIDA_BENCH_OUT') { $before[$n] = [Environment]::GetEnvironmentVariable($n) }
@@ -149,3 +178,4 @@ $table = Table $session
 $table | Set-Content (Join-Path $session 'abba.txt') -Encoding utf8
 $table
 "abba: $(Join-Path $session 'abba.txt')"
+exit $(if ($script:compared) { 0 } else { 1 })
