@@ -97,10 +97,11 @@ impl Cache {
             }
         };
         // Not synced before the rename: a crash can leave an entry renamed
-        // with its bytes missing, and that costs one conversion (an empty
-        // entry is not a hit; a damaged one is rejected by the shader
-        // cache's decoder, removed and translated again), where a sync
-        // would cost a disk flush for every shader translated.
+        // with its bytes missing, truncated or empty, and that costs one
+        // conversion (an empty entry is not a hit; a truncated one is
+        // rejected by the shader cache's decoder, removed and translated
+        // again), where a sync would cost a disk flush for every shader
+        // translated.
         let written = file.write_all(&output);
         drop(file);
         let published = written.and_then(|()| std::fs::rename(&tmp, &path));
