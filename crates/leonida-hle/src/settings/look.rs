@@ -57,6 +57,9 @@ pub(super) enum Item {
     Export,
     /// Reads such a file, chosen in a dialog, and applies it.
     Import,
+    /// The recommended settings for this PC, reviewed before anything
+    /// changes (`super::recommend`).
+    Recommend,
     /// Starts the game again (two presses).
     Restart,
     /// Keyboard driving (takes effect after a restart).
@@ -83,7 +86,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*restart"]),
+            ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*recommend", "*restart"]),
         ],
     ),
     (
@@ -180,6 +183,9 @@ pub(super) fn tabs(s: &State) -> Vec<Tab> {
                             }
                             if k == "*import" {
                                 return Some(Item::Import);
+                            }
+                            if k == "*recommend" {
+                                return Some(Item::Recommend);
                             }
                             if k == "*keyboard_driving" {
                                 return Some(Item::KeyboardDriving);
@@ -278,7 +284,7 @@ pub(super) fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
-        Item::Restart | Item::Export | Item::Import => {}
+        Item::Restart | Item::Export | Item::Import | Item::Recommend => {}
     }
 }
 
@@ -404,6 +410,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(Item::Import) => {
                 if act & CONFIRM != 0 {
                     s.menu.note = Some(super::share::start_import(s));
+                }
+            }
+            Some(Item::Recommend) => {
+                if act & CONFIRM != 0 {
+                    super::recommend::open(s);
                 }
             }
             Some(Item::Restart) => {
@@ -638,6 +649,14 @@ pub(super) fn view(s: &State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::Recommend => Line::Row {
+                    label: t("recommend.row.label").to_owned(),
+                    value: t("recommend.row.value").to_owned(),
+                    values: vec![t("recommend.row.value").to_owned()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
                 Item::Restart => Line::Row {
                     label: t("look.restart.label").to_owned(),
                     value: t("look.restart.value").to_owned(),
@@ -768,6 +787,12 @@ pub(super) fn view(s: &State) -> View {
             t("look.share.import.about").to_owned(),
             Vec::new(),
             vec![t("look.share.effect").to_owned()],
+        ),
+        Some(Item::Recommend) => (
+            t("recommend.row.label").to_owned(),
+            t("recommend.row.about").to_owned(),
+            Vec::new(),
+            vec![t("recommend.row.effect").to_owned()],
         ),
         Some(Item::Restart) => (
             t("look.restart.label").to_owned(),
