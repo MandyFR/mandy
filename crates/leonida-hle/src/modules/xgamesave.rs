@@ -15,10 +15,14 @@
 //! characters the host forbids, reserved device names and length never
 //! reach a file name. Beside it, `blobs` holds the number of blob names
 //! (u32 LE): a manifest that lost its tail can still parse, with fewer
-//! names, and the count tells it from a whole one. Versions written before
-//! the count have no `blobs` file and are read as before. A container's
-//! folder is its name made safe (and shortened) plus a hash of the exact
-//! name, so names differing only in case get different folders. Offline there is no cloud copy, so nothing
+//! names, and the count tells it from a whole one; `hash` holds a hash of
+//! the manifest's bytes, for one that kept its length but not its end
+//! (overwritten with zeros). Both follow the reference build's v1.3.1 fix.
+//! Versions written before them have no such files and are read as
+//! before; the manifest's own bytes did not change, so builds without them
+//! still read new saves. A container's folder is its name made safe (and
+//! shortened) plus a hash of the exact name, so names differing only in
+//! case get different folders. Offline there is no cloud copy, so nothing
 //! ever needs a sync.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -71,6 +75,10 @@ const MANIFEST: &str = "manifest";
 /// The number of blob names in the version's manifest (u32 LE). Not a
 /// number, so no blob file can have this name.
 const BLOB_COUNT: &str = "blobs";
+/// The [`fnv1a`] of the version's manifest bytes (u64 LE), for a manifest
+/// that kept its length but not its bytes (an end overwritten with zeros
+/// parses with the same count). Not a number either.
+const MANIFEST_HASH: &str = "hash";
 /// Readable part of a container's folder name, at most.
 const READABLE: usize = 100;
 
@@ -110,12 +118,17 @@ fn decode(file: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// The container's folder: its name made safe, cut short, then `~` and a
-/// hash of the exact name (64-bit FNV-1a, stable across builds).
-fn container_dir(root: &Path, name: &str) -> PathBuf {
-    let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+/// 64-bit FNV-1a, stable across builds.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
-    });
+    })
+}
+
+/// The container's folder: its name made safe, cut short, then `~` and a
+/// hash of the exact name ([`fnv1a`]).
+fn container_dir(root: &Path, name: &str) -> PathBuf {
+    let hash = fnv1a(name.as_bytes());
     let mut readable = file_name(name);
     readable.truncate(READABLE); // ASCII only
     root.join(format!("{readable}~{hash:016x}"))
@@ -192,6 +205,29 @@ fn version_number(name: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+/// Torn versions already reported at warn level: `current` runs several
+/// times per save operation and would repeat it each time.
+static TORN_REPORTED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Whether `version` is reported torn for the first time.
+fn first_torn_report(version: &Path) -> bool {
+    let mut seen = TORN_REPORTED.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.iter().any(|p| p == version) {
+        return false;
+    }
+    seen.push(version.to_owned());
+    true
+}
+
+/// Logs a skipped torn version: once per path at warn, then at debug.
+fn torn(version: &Path, why: &str) {
+    if first_torn_report(version) {
+        tracing::warn!(version = %version.display(), why, "game save: torn version skipped");
+    } else {
+        tracing::debug!(version = %version.display(), why, "game save: torn version skipped");
+    }
+}
+
 /// VIctory's recovery rule: establish a readable version before pruning
 /// any older one. A broken newer directory keeps its number, not its priority.
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
@@ -225,7 +261,19 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         match std::fs::read(path.join(BLOB_COUNT)) {
             Ok(count) if count == (blobs.len() as u32).to_le_bytes() => {}
             Ok(_) => {
-                tracing::warn!(version = %path.display(), "game save: torn version skipped (blob count does not match its manifest)");
+                torn(&path, "blob count does not match its manifest");
+                continue;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        // A manifest whose end was overwritten (zeros) keeps its length and
+        // often its count; its hash, written before it, tells. None: a
+        // version written before the hash.
+        match std::fs::read(path.join(MANIFEST_HASH)) {
+            Ok(hash) if hash == fnv1a(&manifest).to_le_bytes() => {}
+            Ok(_) => {
+                torn(&path, "manifest hash does not match its bytes");
                 continue;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -297,8 +345,10 @@ fn commit(
         }
     }
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
+    let manifest = manifest(name, display, &names);
     write(staged.join(BLOB_COUNT), &(names.len() as u32).to_le_bytes())?;
-    write(staged.join(MANIFEST), &manifest(name, display, &names))?;
+    write(staged.join(MANIFEST_HASH), &fnv1a(&manifest).to_le_bytes())?;
+    write(staged.join(MANIFEST), &manifest)?;
     std::fs::rename(&staged, dir.join(format!("v{number}")))?;
     Ok(())
 }
@@ -591,6 +641,79 @@ fn a_newer_version_with_a_torn_manifest_does_not_displace_the_last_complete_save
     }
     let _ = std::fs::remove_dir_all(&base);
     assert_eq!(displaced, [0_usize; 0], "cuts of {} bytes that displaced v1", full.len());
+}
+
+/// A newer version whose manifest kept its length but had its end
+/// overwritten with zeros (the file's size was written, its last blocks
+/// were not) does not displace the last complete save either. Zeroed bytes
+/// often still parse with the same number of names, so the count alone
+/// lets them through and v1 was pruned, its blobs unreachable.
+#[cfg(test)]
+#[test]
+fn a_newer_version_whose_manifest_end_was_zeroed_does_not_displace_the_last_complete_save() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let base = std::env::temp_dir().join(format!("leonida-zeroed-{}-{unique}", std::process::id()));
+    let full = manifest("slot", "Slot", &["a", "bb", "ccc"]);
+    let mut displaced = Vec::new();
+    for zeroed in 1..=full.len() {
+        let root = base.join(zeroed.to_string());
+        let dir = container_dir(&root, "slot");
+        let old = [("a", Source::Data(b"old a")), ("bb", Source::Data(b"old b")), ("ccc", Source::Data(b"old c"))];
+        commit(&dir, 1, "slot", "Slot", &old).unwrap();
+        let new = [("a", Source::Data(b"new a")), ("bb", Source::Data(b"new b")), ("ccc", Source::Data(b"new c"))];
+        commit(&dir, 2, "slot", "Slot", &new).unwrap();
+        let mut bytes = full.clone();
+        bytes[full.len() - zeroed..].fill(0);
+        std::fs::write(dir.join("v2").join(MANIFEST), &bytes).unwrap();
+        let c = Container { dir: dir.clone(), name: "slot".into() };
+        let read = read(&c, None);
+        let whole = read.as_ref().is_ok_and(|b| {
+            let names: Vec<&str> = b.iter().map(|(n, _)| n.as_str()).collect();
+            names == ["a", "bb", "ccc"] && b[0].1 == b"old a"
+        });
+        if !dir.join("v1").is_dir() || !whole {
+            displaced.push(zeroed);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(displaced, [0_usize; 0], "zeroed tails (of {} bytes) that displaced v1", full.len());
+}
+
+/// A version written with the count but before the hash (no `hash` file)
+/// still loads; a hash that does not match, or was itself cut short, is
+/// skipped. A torn version is reported at warn level once per path.
+#[cfg(test)]
+#[test]
+fn the_manifest_hash_keeps_saves_without_it_readable() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("leonida-hash-{}-{unique}", std::process::id()));
+    let first = |dir: &Path| {
+        let c = Container { dir: dir.to_owned(), name: "s".into() };
+        let blobs = read(&c, None).unwrap();
+        (blobs[0].0.clone(), String::from_utf8(blobs[0].1.clone()).unwrap())
+    };
+
+    let dir = container_dir(&root.join("old"), "s");
+    commit(&dir, 1, "s", "", &[("a", Source::Data(b"kept"))]).unwrap();
+    let written = std::fs::read(dir.join("v1").join(MANIFEST)).unwrap();
+    assert_eq!(std::fs::read(dir.join("v1").join(MANIFEST_HASH)).unwrap(), fnv1a(&written).to_le_bytes());
+    std::fs::remove_file(dir.join("v1").join(MANIFEST_HASH)).unwrap();
+    assert_eq!(first(&dir), ("a".to_owned(), "kept".to_owned()));
+
+    for hash in [&1_u64.to_le_bytes()[..], &[1, 2, 3][..], &[][..]] {
+        let dir = container_dir(&root.join(hash.len().to_string()), "s");
+        commit(&dir, 1, "s", "", &[("a", Source::Data(b"good"))]).unwrap();
+        commit(&dir, 2, "s", "", &[("a", Source::Data(b"newer"))]).unwrap();
+        std::fs::write(dir.join("v2").join(MANIFEST_HASH), hash).unwrap();
+        assert_eq!(first(&dir), ("a".to_owned(), "good".to_owned()), "hash {hash:?}");
+        assert!(dir.join("v1").is_dir());
+    }
+    std::fs::remove_dir_all(root).unwrap();
+
+    let version = Path::new("leonida-torn-report-test").join(unique.to_string());
+    assert!(first_torn_report(&version));
+    assert!(!first_torn_report(&version));
+    assert!(first_torn_report(&version.join("other")));
 }
 
 /// The count sits beside the manifest, which keeps its bytes, so a build
