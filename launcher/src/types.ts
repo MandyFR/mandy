@@ -49,6 +49,8 @@ export interface Config {
   paths: Paths
   launch: LaunchOptions
   theme: Theme
+  /** The launcher's language (en, fr, es, pt, de), "" to follow Windows'. */
+  language: string
 }
 
 export interface Definition {

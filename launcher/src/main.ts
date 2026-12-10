@@ -3,7 +3,7 @@ import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open } from '@tauri-apps/plugin-dialog'
-import { lang, t } from './i18n'
+import { LANGUAGES, LOCALES, lang, pickLanguage, rememberLanguage, systemLanguage, t } from './i18n'
 import heroScene from './assets/hero-scene.svg?raw'
 import logoUrl from './assets/logo.png'
 import {
@@ -1169,7 +1169,7 @@ function formatAgo(unix: number): string {
 }
 
 function formatCount(n: number): string {
-  return n.toLocaleString(lang === 'fr' ? 'fr-FR' : 'en-US')
+  return n.toLocaleString(LOCALES[lang])
 }
 
 /** The last three parts of a path (Documents\GTA\GTA6), the whole path in the tooltip. */
@@ -1895,6 +1895,36 @@ function commitCapturedKey(token: string): void {
   void persistBindings(t('Keybind saved'))
 }
 
+/** The launcher's Language (config.language, "" = Auto: Windows'). The window shows a new one once it reloads. */
+function renderLanguageRow(): string {
+  const current = config.language ?? ''
+  const auto = LANGUAGES.find(([code]) => code === systemLanguage())?.[1] ?? 'English'
+  const choices: [string, string][] = [['', t('Auto ({language})', { language: auto })], ...LANGUAGES]
+  const pending = pickLanguage(current) !== lang
+  const busy = !!process?.active
+  const reload = pending
+    ? `<button type="button" class="btn sm primary" data-action="reload-language"${busy ? ` disabled title="${esc(t('Available once the game or the shader preparation has stopped.'))}"` : ''}>${esc(t('Reload now'))}</button>`
+    : ''
+  return `
+    <div class="setting-row" data-row-key="language">
+      <div class="setting-info">
+        <div class="setting-label-row">
+          <label class="setting-label" for="launcher-language">${esc(t('Language'))}</label>
+        </div>
+        <p class="setting-desc">${esc(pending ? t('Saved: the window shows the new language once it reloads (Reload now, or the next start of the launcher).') : t("The launcher's language. Auto follows Windows. The game's menu and overlay follow it too, unless a language is chosen in the game's own F1 menu."))}</p>
+      </div>
+      <div class="setting-control-cell wide">
+        ${reload}
+        <div class="select-wrap">
+          <select id="launcher-language" class="select-native" data-language="1">
+            ${choices.map(([v, l]) => `<option value="${esc(v)}"${current === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}
+          </select>
+          <span class="select-chevron">${icons.chevron}</span>
+        </div>
+      </div>
+    </div>`
+}
+
 function renderAppearanceSection(): string {
   const active = detectActivePreset(config.theme)
   const custom = hasCustomTokenOverrides(config.theme)
@@ -2264,6 +2294,7 @@ function drawSettingsTabContent(): void {
   if (settingsTab === 'game') {
     host.innerHTML = `
       <div class="flat-rows">
+        ${renderLanguageRow()}
         ${gameTabLaunchFields.map(renderFieldByKey).join('')}
       </div>
       ${renderAppearanceSection()}
@@ -3310,6 +3341,15 @@ async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
  * Settings Mutation & Presets
  * ============================================================================ */
 
+/** Saves the launcher's Language; the window shows it after a reload (the texts are read when the page loads). */
+function setLanguage(value: string): void {
+  config.language = LANGUAGES.some(([code]) => code === value) ? value : ''
+  rememberLanguage(config.language)
+  const name = LANGUAGES.find(([code]) => code === config.language)?.[1] ?? t('Auto')
+  void saveConfig(`${t('Language')}: ${name}`).catch(() => undefined)
+  refreshSettingsViewPreservingFocus()
+}
+
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
   Object.assign(config.launch, { [key]: value })
   const field = launchFields.find(f => f.key === key)
@@ -3846,6 +3886,13 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       }
       break
     }
+    case 'reload-language':
+      // The texts are read when the page loads: reload it once the config is written. Not while a game or the
+      // shader preparation runs: the window would lose its log and the process's state.
+      if (process?.active) break
+      await saveConfig().catch(() => undefined)
+      window.location.reload()
+      break
     case 'clear-logs':
       logLines = []
       updateConsoleFilterCounts()
@@ -4187,6 +4234,8 @@ function wireEvents(): void {
     const target = event.target as HTMLInputElement | HTMLSelectElement
     if (target.dataset.path) {
       void changePath(target.dataset.path as keyof Paths | 'mfgUnlocker', target.value.trim())
+    } else if (target.dataset.language) {
+      setLanguage(target.value)
     } else if (target.dataset.setting) {
       saveTitleSetting(target.dataset.setting, target.value)
       refreshSettingsViewPreservingFocus()
@@ -4600,6 +4649,26 @@ async function main(): Promise<void> {
   mountShell()
   boot = await invoke<Bootstrap>('bootstrap')
   config = boot.config
+  config.language ??= ''
+  // The texts were picked from the window's copy of the Language setting: keep it current, and reload once when the
+  // config names another language (the config was edited, or the window lost its copy).
+  if (rememberLanguage(config.language)) {
+    try {
+      if (sessionStorage.getItem('mandy.languageReloaded') !== '1') {
+        sessionStorage.setItem('mandy.languageReloaded', '1')
+        window.location.reload()
+        return
+      }
+    } catch {
+      // No session storage: stay in the language shown rather than risk reloading again and again.
+    }
+  } else {
+    try {
+      sessionStorage.removeItem('mandy.languageReloaded')
+    } catch {
+      // Nothing to forget.
+    }
+  }
   definitions = new Map(boot.definitions.map(def => [def.key, def]))
 
   await Promise.all([
@@ -4607,6 +4676,10 @@ async function main(): Promise<void> {
       const wasActive = !!process?.active
       process = payload
       if (process.active && !wasActive) resetLiveMetrics(process.kind)
+      // The Language row's Reload now waits for the process to stop.
+      if (process.active !== wasActive && tab === 'Settings' && settingsTab === 'game') {
+        refreshSettingsViewPreservingFocus()
+      }
       if (!process.active) {
         stopping = false
         telemetry.startedAt = null

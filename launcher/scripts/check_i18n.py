@@ -1,12 +1,12 @@
-"""Checks the launcher's French table (src/i18n/fr.json) against the texts the interface shows.
+"""Checks the launcher's language tables (src/i18n/<code>.json: fr, es, pt, de) against the texts the interface shows.
 
 Every text passed to t('...') in src/*.ts, and every text from the Rust side that the interface translates when it
 shows it (the settings' labels, descriptions and choices, the runtimes' details, the PC checks' titles, fixes,
-fixed details and Measured / Expected templates), must have an entry. Prints the missing ones, the entries nothing
-uses any more, the entries kept in English on purpose (same text) and the ones whose {placeholders} differ. Exits 1
-when an entry is missing or a placeholder differs.
+fixed details and Measured / Expected templates), must have an entry in every table. Prints, per table, the missing
+ones, the entries nothing uses any more, the ones whose {placeholders} differ and, with --same, the entries kept in
+English on purpose (same text). Exits 1 when any table has an entry missing or a placeholder that differs.
 
-    python -I launcher/scripts/check_i18n.py
+    python -I launcher/scripts/check_i18n.py [--same]
 """
 
 import json
@@ -122,31 +122,40 @@ def placeholders(text):
     return sorted(re.findall(r"\{(\w+)\}", text))
 
 
-def main():
-    sys.stdout.reconfigure(encoding="utf-8")
-    table_path = os.path.join(LAUNCHER, "src", "i18n", "fr.json")
-    table = json.loads(read(table_path))
-    used = ts_keys()
-    for key, where in rust_keys().items():
-        used.setdefault(key, where)
+# The tables, in the order of the launcher's Language choice (src/i18n.ts, LANGUAGES); English is the source text.
+LANGUAGES = ("fr", "es", "pt", "de")
 
+
+def check(code, used):
+    """Prints one table's report; True when nothing is missing and no placeholder differs."""
+    name = code + ".json"
+    table = json.loads(read(os.path.join(LAUNCHER, "src", "i18n", name)))
     missing = sorted(k for k in used if k not in table)
     unused = sorted(k for k in table if k not in used)
     same = sorted(k for k in used if table.get(k) == k)
     bad = sorted(k for k in used if k in table and placeholders(k) != placeholders(table[k]))
 
     for key in missing:
-        print(f"MISSING  {used[key]}: {key!r}")
+        print(f"{code} MISSING  {used[key]}: {key!r}")
     for key in bad:
-        print(f"PLACEHOLDERS  {key!r} -> {table[key]!r}")
+        print(f"{code} PLACEHOLDERS  {key!r} -> {table[key]!r}")
     for key in unused:
-        print(f"UNUSED   {key!r}")
-    print(f"\n{len(used)} texts, {len(used) - len(missing)} in fr.json, {len(missing)} missing, "
-          f"{len(same)} kept as in English, {len(unused)} unused entries, {len(bad)} placeholder mismatches")
+        print(f"{code} UNUSED   {key!r}")
     if "--same" in sys.argv:
         for key in same:
-            print(f"SAME     {key!r}")
-    return 1 if missing or bad else 0
+            print(f"{code} SAME     {key!r}")
+    print(f"{name}: {len(used)} texts, {len(used) - len(missing)} in {name}, {len(missing)} missing, "
+          f"{len(same)} kept as in English, {len(unused)} unused entries, {len(bad)} placeholder mismatches")
+    return not (missing or bad)
+
+
+def main():
+    sys.stdout.reconfigure(encoding="utf-8")
+    used = ts_keys()
+    for key, where in rust_keys().items():
+        used.setdefault(key, where)
+    ok = [check(code, used) for code in LANGUAGES]
+    return 0 if all(ok) else 1
 
 
 if __name__ == "__main__":
