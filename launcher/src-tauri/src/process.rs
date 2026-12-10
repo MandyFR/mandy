@@ -878,10 +878,10 @@ impl Runner {
                 ensure_nvprofile(&config.paths.leonida_exe, root, output);
             }
             Kind::Shaders => {
-                first
-                    .arg("prepare-shaders")
-                    .arg(&config.paths.game_dir)
-                    .arg("--pipelines");
+                // The real precompile: the game's shaders translated and every pipeline of the shipped list made,
+                // as PLAY does before the title (`run` calls the same step). An older build without it falls back
+                // below.
+                first.arg("first-start").arg(config.paths.game_dir.join(GAME_EXE));
             }
             Kind::Profile => {
                 first.args([NV_PROFILE, "--check"]);
@@ -977,7 +977,7 @@ impl Runner {
                 {
                     fault.push(line.text.trim().trim_start_matches("leonida: ").to_owned());
                 }
-                unknown_prepare |= lower.contains("prepare-shaders")
+                unknown_prepare |= (lower.contains("first-start") || lower.contains("prepare-shaders"))
                     && (lower.contains("unrecognized subcommand")
                         || lower.contains("unknown command")
                         || lower.contains("unexpected argument")
