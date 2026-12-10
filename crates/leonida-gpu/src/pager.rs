@@ -1184,10 +1184,10 @@ fn starved_line(r: Refused, since: Option<std::time::Duration>, budget: u64) -> 
         |d| format!("in the last {} s", d.as_secs()),
     );
     format!(
-        "streamed memory: the title's budget of {} MB was asked for at launch, and {} streamed loads were \r
-         refused for it {since}; the title asks for them again, so streamed models and textures stay \r
-         lower-detail or missing, and a scripted streaming wait can end the run (0x80000003 at +0x2279daa). \r
-         If the card has the memory, raise the streaming budget (stream_budget in options.ini or the \r
+        "streamed memory: the title's budget of {} MB was asked for at launch, and {} streamed loads were \
+         refused for it {since}; the title asks for them again, so streamed models and textures stay \
+         lower-detail or missing, and a scripted streaming wait can end the run (0x80000003 at +0x2279daa). \
+         If the card has the memory, raise the streaming budget (stream_budget in options.ini or the \
          settings menu, or --stream-budget) or leave it at default",
         budget >> 20,
         r.budget,
@@ -1460,6 +1460,21 @@ mod tests {
         assert!(line.contains("+0x2279daa"), "{line}");
         let first = starved_line(storm, None, 2600 << 20);
         assert!(first.contains("since the start"), "{first}");
+    }
+
+    #[test]
+    fn the_starved_warning_is_one_line() {
+        // One log line: no carriage return or line feed inside, and the
+        // source's line continuations leave no run of indentation behind.
+        let storm = refused(28_034_417, 4_842_576_000_000, 0, 0);
+        for line in [
+            starved_line(storm, Some(Duration::from_secs(60)), 2600 << 20),
+            starved_line(storm, None, 2600 << 20),
+        ] {
+            assert!(!line.contains('\r'), "{line:?}");
+            assert!(!line.contains('\n'), "{line:?}");
+            assert!(!line.contains("  "), "{line:?}");
+        }
     }
 
     #[test]
