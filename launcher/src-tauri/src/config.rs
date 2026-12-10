@@ -103,12 +103,18 @@ impl Default for Theme {
     }
 }
 
+/// The languages the launcher's window is translated into (launcher/src/i18n/<code>.json; English is the source
+/// text). The game takes each of them as LEONIDA_LANGUAGE too (pt as its pt-BR).
+pub const LANGUAGES: &[&str] = &["en", "fr", "es", "pt", "de"];
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Config {
     pub paths: Paths,
     pub launch: LaunchOptions,
     pub theme: Theme,
+    /// The window's language: one of LANGUAGES, or "" to follow Windows' (the default).
+    pub language: String,
 }
 
 impl Config {
@@ -174,6 +180,11 @@ impl Config {
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));
                 let mut changed = migrate_core_exe(&mut config.paths, beside.as_deref());
+                // A language this launcher does not have (an edited file, a newer launcher's): follow Windows.
+                if !config.language.is_empty() && !LANGUAGES.contains(&config.language.as_str()) {
+                    config.language.clear();
+                    changed = true;
+                }
                 // A saved config without the game's folder: look for it once more (a copy added since).
                 if config.paths.game_dir.as_os_str().is_empty()
                     && let Some(dir) = find_game_dir()
@@ -261,6 +272,10 @@ impl Config {
                 .dstorage_cache_gb
                 .is_none_or(|amount| amount <= (u64::MAX >> 30)),
             "DirectStorage cache cap is too large"
+        );
+        ensure!(
+            self.language.is_empty() || LANGUAGES.contains(&self.language.as_str()),
+            "Unknown language"
         );
         ensure!(
             matches!(
@@ -439,6 +454,29 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn language_is_kept_validated_and_an_unknown_one_follows_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::initial(dir.path());
+        assert_eq!(config.language, "");
+        for code in LANGUAGES {
+            config.language = (*code).into();
+            config.save(dir.path()).unwrap();
+            assert_eq!(Config::load(dir.path()).unwrap().language, *code);
+        }
+        config.language = "xx".into();
+        assert_eq!(
+            config.validate().unwrap_err().to_string(),
+            "Unknown language"
+        );
+        let path = dir.path().join("launcher-config.json");
+        let text = fs::read_to_string(&path)
+            .unwrap()
+            .replace("\"language\": \"de\"", "\"language\": \"xx\"");
+        fs::write(&path, text).unwrap();
+        assert_eq!(Config::load(dir.path()).unwrap().language, "");
+    }
 
     #[test]
     fn config_round_trips_paths_launch_and_palette() {

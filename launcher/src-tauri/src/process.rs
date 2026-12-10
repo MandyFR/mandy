@@ -253,6 +253,20 @@ fn overlay_theme_env(theme: &config::Theme) -> String {
     parts.join(";")
 }
 
+/// The launcher's language for the game's menu and overlay (LEONIDA_LANGUAGE, as Mandy passed it): only a language
+/// chosen in the launcher (Auto lets the game read Windows' itself), and only while the game's own Language
+/// (settings.ini, the F1 menu) is at its default, so a choice made in the game wins. Each launcher language is one of
+/// the game's locales (pt is its pt-BR's alias).
+fn game_language(config: &Config, data_dir: &Path) -> Option<&'static str> {
+    let language = config::LANGUAGES
+        .iter()
+        .copied()
+        .find(|code| *code == config.language)?;
+    let chosen_in_game =
+        settings::load(data_dir).is_ok_and(|values| values.contains_key("language"));
+    (!chosen_in_game).then_some(language)
+}
+
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
     let paths = &config.paths;
     let mut child = command(&paths.leonida_exe);
@@ -311,6 +325,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
 
     config::validate_path("bindings", &paths.bindings)?;
     let data = config::data_dir(&paths.data_dir)?;
+    let language = game_language(config, &data);
     child.env("LEONIDA_DATA_DIR", data);
     let dlss_dir = resolve_runtime_dir(root, &paths.game_dir, "dlss", "nvngx_dlss.dll")
         .unwrap_or_else(|| root.join("dlss"));
@@ -407,6 +422,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if let Some(cap) = launch.dstorage_cache_gb {
         child.env("LEONIDA_DSTORAGE_CACHE_GB", cap.to_string());
+    }
+    if let Some(language) = language {
+        child.env("LEONIDA_LANGUAGE", language);
     }
     // The advanced options last, so a variable typed there wins over the launcher's own (as in Mandy).
     for (name, value) in parse_advanced(&launch.advanced).0 {
@@ -1205,6 +1223,47 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         );
         assert_eq!(progress("PROGRESS 0/0"), None);
         assert_eq!(progress("containers   10 (1 duplicates skipped)"), None);
+    }
+
+    #[test]
+    fn play_passes_the_launcher_language_unless_the_game_has_its_own() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        let data = temp.path().join("data");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                leonida_exe: root.join("leonida.exe"),
+                data_dir: data.clone(),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let language = |config: &Config| {
+            let child = prepare_command(config, &root, Kind::Play).unwrap();
+            child
+                .get_envs()
+                .find(|(key, _)| key.to_str() == Some("LEONIDA_LANGUAGE"))
+                .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+        };
+
+        assert_eq!(
+            language(&config),
+            None,
+            "Auto: the game reads Windows' language itself"
+        );
+        config.language = "pt".into();
+        assert_eq!(language(&config).as_deref(), Some("pt"));
+        let ini = settings::path(&data);
+        fs::create_dir_all(ini.parent().unwrap()).unwrap();
+        fs::write(&ini, "language=fr\r\n").unwrap();
+        assert_eq!(language(&config), None, "the game's own Language wins");
+        fs::write(&ini, "language=default\r\n").unwrap();
+        assert_eq!(language(&config).as_deref(), Some("pt"));
     }
 
     #[test]
