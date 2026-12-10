@@ -19,3 +19,16 @@ the laps and ends the title. `bench-out\<date>\report.txt` then has:
 
 Compare runs on the same save, settings and laps. Keep the first run after a build or a cache wipe apart: it
 creates the pipelines.
+
+## Two settings or two builds: ABBA
+
+`Run-AutopilotAbba.ps1` runs the benchmark in the order A B B A, `-Pairs` times (after `-Warmup` runs of A
+that are left out, the pipeline cache warming), then writes `abba.txt`: each arm's median per measure and the
+paired difference B - A, with its 95 % interval and whether it is a real gap or not told from noise (two
+pairs at least).
+
+    powershell -File tools\autopilot-bench\Run-AutopilotAbba.ps1 -A "LEONIDA_X=0" -B "LEONIDA_X=1" -Pairs 3
+    powershell -File tools\autopilot-bench\Run-AutopilotAbba.ps1 -LeonidaA <a\leonida.exe> -LeonidaB <b\leonida.exe>
+
+`-A`/`-B` are `NAME=value;...` for that arm's runs only; bench.ini and the LEONIDA_* variables set before give
+the rest. `-DryRun` prints the order, `-Reread <session folder>` writes the table again from runs already made.

@@ -1,0 +1,151 @@
+# An ABBA comparison on the autopilot benchmark (README.md): runs of Run-AutopilotBench.ps1 in the order
+# A B B A, -Pairs times, then one table: each arm's median per measure and the paired difference B - A with its
+# 95 % interval, said to be a real gap or not told from noise. Mandy's `scripts/game-abba.ps1`, on this base's bench.
+#
+#   One exe, two settings:
+#     powershell -File tools\autopilot-bench\Run-AutopilotAbba.ps1 -A 'LEONIDA_X=0' -B 'LEONIDA_X=1'
+#   Two builds (the same settings, or each its own):
+#     powershell -File tools\autopilot-bench\Run-AutopilotAbba.ps1 -LeonidaA <a\leonida.exe> -LeonidaB <b\leonida.exe>
+#
+# -A/-B: `NAME=value;NAME=value`, set for that arm's runs only (a name of the other arm's is cleared). -Warmup runs
+# of A come first and are left out (the pipeline cache warms). Every other setting comes from bench.ini (-Ini) and
+# the LEONIDA_* variables set before. Writes abba.txt in the session folder (-Out, default bench-out\abba-<stamp>);
+# `-Reread <session folder>` writes it again from runs already made; -DryRun prints the runs' order and starts none.
+param(
+    [string]$A = '',
+    [string]$B = '',
+    [string]$LeonidaA = '',
+    [string]$LeonidaB = '',
+    [int]$Pairs = 2,
+    [int]$Warmup = 1,
+    [string]$Ini = (Join-Path $PSScriptRoot 'bench.ini'),
+    [string]$Out = '',
+    [string]$Reread = '',
+    [switch]$DryRun
+)
+$ErrorActionPreference = 'Stop'
+
+function Settings($text) {
+    $map = [ordered]@{}
+    foreach ($part in ($text -split ';')) {
+        if ($part.Trim() -match '^(LEONIDA_[A-Z0-9_]+)=(.*)$') { $map[$Matches[1]] = $Matches[2] }
+        elseif ($part.Trim()) { throw "not a LEONIDA_NAME=value setting: $part" }
+    }
+    $map
+}
+
+# A run's measures from its report.txt; $null when it has none (the laps not driven to the end).
+function Measures($report) {
+    $text = Get-Content $report -ErrorAction SilentlyContinue
+    $m = [ordered]@{}
+    foreach ($l in $text) {
+        if ($l -match '^windows \d+, fps avg ([\d.,]+), fps 10th percentile ([\d.,]+), preparing median ([\d.,]+) ms') {
+            $m['fps avg'] = [double]($Matches[1] -replace ',', '')
+            $m['fps 10th percentile'] = [double]($Matches[2] -replace ',', '')
+            $m['preparing ms'] = [double]($Matches[3] -replace ',', '')
+        }
+        if ($l -match '^present times: 95th percentile median ([\d.,]+) ms, 99th median ([\d.,]+) ms') {
+            $m['present 95th ms'] = [double]($Matches[1] -replace ',', '')
+            $m['present 99th ms'] = [double]($Matches[2] -replace ',', '')
+        }
+        if ($l -match '^errors (\d+), device lost (\d+)') { $m['errors'] = [int]$Matches[1] + [int]$Matches[2] }
+    }
+    if ($m.Contains('fps avg')) { $m } else { $null }
+}
+
+# Two-sided 95 % Student t by degrees of freedom 1..10, then 1.96.
+$T95 = @(12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228)
+function Median($a) { $s = @($a | Sort-Object); if ($s.Count % 2) { $s[($s.Count - 1) / 2] } else { ($s[$s.Count / 2 - 1] + $s[$s.Count / 2]) / 2 } }
+
+function Table($session) {
+    $runs = Get-Content (Join-Path $session 'runs.txt') | Where-Object { $_ -match '^\d+ [AB] (measured|warmup) ' } | ForEach-Object {
+        $f = $_ -split ' ', 4
+        [pscustomobject]@{ N = [int]$f[0]; Arm = $f[1]; Kind = $f[2]; M = (Measures $f[3]) }
+    }
+    $lines = @("# ABBA on the autopilot benchmark, $session", "# A: $((Get-Content (Join-Path $session 'arms.txt'))[0])", "# B: $((Get-Content (Join-Path $session 'arms.txt'))[1])", '')
+    $measured = @($runs | Where-Object { $_.Kind -eq 'measured' })
+    $missing = @($measured | Where-Object { -not $_.M })
+    if ($missing.Count) { $lines += "runs without a report, left out with their pair: $(($missing | ForEach-Object { $_.N }) -join ', ')" }
+    # A pair is A B B A in a row: B - A from the means of its two of each.
+    $pairs = @()
+    for ($i = 0; $i + 3 -lt $measured.Count; $i += 4) {
+        $four = $measured[$i..($i + 3)]
+        if (($four | Where-Object { -not $_.M }).Count) { continue }
+        $pairs += , $four
+    }
+    $lines += "pairs: $($pairs.Count) (A B B A each), runs measured: $($measured.Count), warm-up runs left out: $(@($runs | Where-Object { $_.Kind -eq 'warmup' }).Count)"
+    if (-not $pairs.Count) { return $lines + 'no whole pair: nothing to compare' }
+    $names = $pairs[0][0].M.Keys
+    foreach ($name in $names) {
+        $a = @($pairs | ForEach-Object { $_ | Where-Object { $_.Arm -eq 'A' } | ForEach-Object { $_.M[$name] } })
+        $b = @($pairs | ForEach-Object { $_ | Where-Object { $_.Arm -eq 'B' } | ForEach-Object { $_.M[$name] } })
+        $diffs = @($pairs | ForEach-Object {
+            $p = $_
+            (($p | Where-Object { $_.Arm -eq 'B' } | ForEach-Object { $_.M[$name] } | Measure-Object -Average).Average) -
+            (($p | Where-Object { $_.Arm -eq 'A' } | ForEach-Object { $_.M[$name] } | Measure-Object -Average).Average)
+        })
+        $mean = ($diffs | Measure-Object -Average).Average
+        $text = '{0}: median A {1:N2} B {2:N2}; B-A {3:+0.00;-0.00;0.00}' -f $name, (Median $a), (Median $b), $mean
+        if ($diffs.Count -ge 2) {
+            $sd = [math]::Sqrt((($diffs | ForEach-Object { ($_ - $mean) * ($_ - $mean) } | Measure-Object -Sum).Sum) / ($diffs.Count - 1))
+            $t = if ($diffs.Count - 1 -le $T95.Count) { $T95[$diffs.Count - 2] } else { 1.96 }
+            $half = $t * $sd / [math]::Sqrt($diffs.Count)
+            $verdict = if ([math]::Abs($mean) -gt $half) { 'OUTSIDE the 95 % interval: a real gap' } else { 'INSIDE the 95 % interval: not told from noise' }
+            $text += ' +-{0:N2} (95 %, {1} pairs) {2}' -f $half, $diffs.Count, $verdict
+        } else { $text += ' (one pair: no interval)' }
+        $lines += $text
+    }
+    $lines
+}
+
+if ($Reread) {
+    $table = Table $Reread
+    $table | Set-Content (Join-Path $Reread 'abba.txt') -Encoding utf8
+    $table
+    return
+}
+if ($Pairs -lt 1) { throw '-Pairs must be 1 or more' }
+$arms = @{ A = (Settings $A); B = (Settings $B) }
+$exes = @{ A = $LeonidaA; B = $LeonidaB }
+foreach ($arm in 'A', 'B') { if ($exes[$arm] -and -not (Test-Path $exes[$arm])) { throw "no leonida.exe at $($exes[$arm]) (arm $arm)" } }
+$order = @(@('A') * $Warmup | ForEach-Object { , @($_, 'warmup') }) + @(1..$Pairs | ForEach-Object { 'A', 'B', 'B', 'A' } | ForEach-Object { , @($_, 'measured') })
+if ($DryRun) {
+    $i = 0
+    $order | ForEach-Object { $i++; "run ${i}: arm $($_[0]) ($($_[1]))" }
+    return
+}
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$session = if ($Out) { $Out } else { Join-Path $PSScriptRoot "bench-out\abba-$stamp" }
+New-Item -ItemType Directory -Force $session | Out-Null
+@(
+    "$(($arms.A.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ') $(if ($LeonidaA) { "exe $LeonidaA" })".Trim()
+    "$(($arms.B.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ') $(if ($LeonidaB) { "exe $LeonidaB" })".Trim()
+) | Set-Content (Join-Path $session 'arms.txt') -Encoding utf8
+$names = @($arms.A.Keys) + @($arms.B.Keys) | Sort-Object -Unique
+$before = @{}; foreach ($n in $names + 'LEONIDA_BENCH_LEONIDA', 'LEONIDA_BENCH_OUT') { $before[$n] = [Environment]::GetEnvironmentVariable($n) }
+
+$runs = Join-Path $session 'runs.txt'
+'# n arm kind report' | Set-Content $runs -Encoding utf8
+$n = 0
+try {
+    foreach ($step in $order) {
+        $n++
+        $arm, $kind = $step
+        foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name, $(if ($arms[$arm].Contains($name)) { $arms[$arm][$name] } else { $before[$name] })) }
+        [Environment]::SetEnvironmentVariable('LEONIDA_BENCH_LEONIDA', $(if ($exes[$arm]) { $exes[$arm] } else { $before['LEONIDA_BENCH_LEONIDA'] }))
+        $env:LEONIDA_BENCH_OUT = Join-Path $session ('{0:D2}-{1}' -f $n, $arm)
+        "run $n of $($order.Count): arm $arm ($kind)"
+        $said = & (Join-Path $PSScriptRoot 'Run-AutopilotBench.ps1') -Ini $Ini
+        $report = $said | Where-Object { $_ -match '^report: (.*)$' } | Select-Object -Last 1 | ForEach-Object { $_ -replace '^report: ', '' }
+        if (-not $report) { $report = '(none)' }
+        "$n $arm $kind $report" | Add-Content $runs -Encoding utf8
+        # A warm-up run with no report fails the same way the measured ones would: stop at once.
+        if ($kind -eq 'warmup' -and -not (Measures $report)) { throw "the warm-up run $n wrote no measures: $report" }
+    }
+} finally {
+    foreach ($name in $before.Keys) { [Environment]::SetEnvironmentVariable($name, $before[$name]) }
+}
+$table = Table $session
+$table | Set-Content (Join-Path $session 'abba.txt') -Encoding utf8
+$table
+"abba: $(Join-Path $session 'abba.txt')"
