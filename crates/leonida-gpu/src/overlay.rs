@@ -1,6 +1,6 @@
-//! Panels of text the layer draws over the frame it presents: the settings
-//! menu (`leonida_hle::settings`) in the middle, the performance panel
-//! ([`perf`]) in the top left corner, and the pipelines' progress
+//! Panels the layer draws over the frame it presents: the settings menu
+//! (`leonida_hle::settings`) in the middle, what F3 shows ([`perf`]: the fps
+//! pill or the full panel) in the top left corner, and the pipelines' progress
 //! (`crate::pipeline`) in the middle of the top, each shown and hidden on
 //! its own.
 //! Drawn on the host side, at the output size, after the title's frame is
@@ -16,9 +16,10 @@
 
 mod facts;
 mod font;
+pub(crate) mod frametime;
+pub(crate) mod panel;
 pub mod perf;
 pub(crate) mod pill;
-pub mod panels;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -37,8 +38,6 @@ pub enum Tone {
     Now,
     /// "Takes effect at the next start".
     Later,
-    /// A colour of its own (the performance panel's memory pools).
-    Rgb([u8; 3]),
 }
 
 /// What a row is, which sets its height and its background.
@@ -51,14 +50,6 @@ pub enum Band {
     Selected,
     /// A thin row with a line across.
     Rule,
-    /// A bar graph across the row, oldest bar first, the newest against
-    /// the right margin: each bar's height (255 the row's) and colour.
-    /// Its spans are not drawn.
-    Bars(Vec<(u8, Tone)>),
-    /// A row of two lines' height whose first span is drawn at twice the
-    /// size (each of its characters takes two columns); the other spans
-    /// stand on its baseline.
-    Head,
     /// A thin bar across the row, `thick` pixels high before scaling, a
     /// pixel below the row's top: a dim track, the parts laid on it from
     /// the left (each's length in 65,535ths of the track, and its colour),
@@ -102,16 +93,13 @@ impl Panel {
     /// The panels lay their values against a width their English labels fit
     /// in; translated labels run longer ("não nomeada por nenhum pool" is 27
     /// columns of a 30-column panel), and a fixed width drew them under their
-    /// values. A head row's first span takes two columns a character.
+    /// values.
     pub fn fit(mut self, least: u16) -> Self {
         let edge = self.columns;
-        let width = |row: &Row, i: usize| {
-            let big = if row.band == Band::Head && i == 0 { 2 } else { 1 };
-            leonida_core::i18n::display_width(&row.spans[i].text) as u16 * big
-        };
+        let width = |row: &Row, i: usize| leonida_core::i18n::display_width(&row.spans[i].text) as u16;
         let mut wanted = edge.max(least);
         for row in &self.rows {
-            if matches!(row.band, Band::Bars(_) | Band::Meter { .. } | Band::Rule) {
+            if matches!(row.band, Band::Meter { .. } | Band::Rule) {
                 continue;
             }
             let mut spans: Vec<(u16, u16)> =
@@ -145,7 +133,7 @@ impl Panel {
 
 /// A place a panel is drawn at, each with a panel of its own: the middle
 /// of the output (the menu's, [`show`]), its top left corner
-/// ([`show_in_corner`]) and the middle of its top ([`show_at_top`]).
+/// ([`show_painted_in_corner`]) and the middle of its top ([`show_at_top`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Middle = 0,
@@ -223,12 +211,6 @@ pub(crate) fn show_painted_in_corner(painter: Painter) {
     put_content(Place::Corner, Content::Painted(painter));
 }
 
-/// Shows `panel` in the top left corner from the next present on, in place
-/// of the one shown there.
-pub(crate) fn show_in_corner(panel: Panel) {
-    put(Place::Corner, panel);
-}
-
 /// Shows no panel in the corner from the next present on.
 pub(crate) fn hide_corner() {
     take_away(Place::Corner);
@@ -243,6 +225,21 @@ pub(crate) fn show_at_top(panel: Panel) {
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+}
+
+/// The distance from the output's edges of what F3 shows in the corner, on an
+/// output `height` lines high: the pill's or the panel's own.
+fn corner_margin(height: u32) -> u32 {
+    match perf::size() {
+        perf::Size::Medium => panel::margin(height),
+        _ => pill::margin(height),
+    }
+}
+
+/// Where a box `(w, h)` goes in an output `(width, height)`: in the upper
+/// left corner, `margin` from its edges (at the edge where it does not fit).
+fn corner_at((w, h): (u32, u32), (width, height): (u32, u32), margin: u32) -> (u32, u32) {
+    (margin.min(width.saturating_sub(w)), margin.min(height.saturating_sub(h)))
 }
 
 /// Whether a panel is to be drawn.
@@ -307,7 +304,6 @@ fn tone(tone: Tone) -> [u8; 3] {
         Tone::Fixed => [228, 182, 100],
         Tone::Now => [132, 204, 148],
         Tone::Later => [212, 170, 112],
-        Tone::Rgb(colour) => colour,
     }
 }
 
@@ -315,7 +311,6 @@ fn row_height(band: &Band, look: &Look) -> u32 {
     match band {
         Band::Title => TITLE_H,
         Band::Rule => RULE_H,
-        Band::Bars(_) | Band::Head => 2 * look.row,
         Band::Meter { thick, .. } => u32::from(*thick) + 3,
         Band::Plain | Band::Selected => look.row,
     }
@@ -382,9 +377,9 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         fill(width - one, 0, width, height, BORDER);
     }
     let mut y = top(panel, &look);
-    // Text, drawn once the bands are down: column, top before scaling, the
-    // glyphs' size (1, or 2 for a head row's first span), text, colour.
-    let mut texts: Vec<(u32, u32, u32, &str, [u8; 3])> = Vec::new();
+    // Text, drawn once the bands are down: column, top before scaling,
+    // text, colour.
+    let mut texts: Vec<(u32, u32, &str, [u8; 3])> = Vec::new();
     for row in &panel.rows {
         let rh = row_height(&row.band, &look);
         let (y0, y1) = (px(y), px(y + rh));
@@ -394,22 +389,6 @@ fn raster(panel: &Panel, look: Look) -> Picture {
             Band::Rule => {
                 let line = px(y + rh / 2);
                 fill(px(look.margin), line, width - px(look.margin), line + one, RULE);
-            }
-            Band::Bars(bars) => {
-                // A baseline, and the bars standing on it in slots of three
-                // (two of bar, one of gap) before scaling.
-                let (left, right) = (look.margin, w - look.margin);
-                let base = y + rh - 1;
-                fill(px(left), px(base), px(right), y1, RULE);
-                let shown = bars.len().min(((right - left) / 3) as usize);
-                let mut x = right - shown as u32 * 3;
-                for &(tall, tone_of) in &bars[bars.len() - shown..] {
-                    let bar = (u32::from(tall) * (rh - 2) / 255).max(u32::from(tall > 0));
-                    fill(px(x), px(base - bar), px(x + 2), px(base), tone(tone_of));
-                    x += 3;
-                }
-                y += rh;
-                continue;
             }
             Band::Meter { parts, mark, thick } => {
                 let (left, right) = (px(look.margin), px(w - look.margin));
@@ -430,28 +409,20 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 y += rh;
                 continue;
             }
-            Band::Plain | Band::Head => {}
+            Band::Plain => {}
         }
-        // Glyphs sit in the middle of their row. In a head row the first
-        // span's are twice the size and the others stand on its baseline (a
-        // glyph's is 14 of its 18 rows down).
-        let head = row.band == Band::Head;
-        let first = y + rh.saturating_sub(GLYPH_H * if head { 2 } else { 1 }) / 2;
-        for (n, span) in row.spans.iter().enumerate() {
-            let (big, at) = match (head, n) {
-                (true, 0) => (2, first),
-                (true, _) => (1, first + 14),
-                (false, _) => (1, first),
-            };
-            texts.push((u32::from(span.column), at, big, span.text.as_str(), tone(span.tone)));
+        // Glyphs sit in the middle of their row.
+        let first = y + rh.saturating_sub(GLYPH_H) / 2;
+        for span in &row.spans {
+            texts.push((u32::from(span.column), first, span.text.as_str(), tone(span.tone)));
         }
         y += rh;
     }
     let is_zh_tw = leonida_core::i18n::language() == "zh-TW";
-    for (column, top, big, text, colour) in texts {
+    for (column, top, text, colour) in texts {
         let mut col = column;
         for c in text.chars() {
-            let cw = leonida_core::i18n::char_width(c) as u32 * big;
+            let cw = leonida_core::i18n::char_width(c) as u32;
             if col + cw > u32::from(panel.columns) {
                 break;
             }
@@ -461,12 +432,12 @@ fn raster(panel: &Panel, look: Look) -> Picture {
             }
             if c.is_ascii() {
                 let glyph = font::glyph(c);
-                let left = look.margin + col * CELL_W + big;
+                let left = look.margin + col * CELL_W + 1;
                 // The picture's pixels for one of the glyph's.
-                let k = look.scale * big as f32;
+                let k = look.scale;
                 let (x0, y0) = (px(left), px(top));
-                let x1 = px(left + glyph[0].len() as u32 * big).min(width);
-                let y1 = px(top + GLYPH_H * big).min(height);
+                let x1 = px(left + glyph[0].len() as u32).min(width);
+                let y1 = px(top + GLYPH_H).min(height);
                 for y in y0..y1 {
                     let (v0, v1) = ((y - y0) as f32 / k, (y + 1 - y0) as f32 / k);
                     for x in x0..x1 {
@@ -494,7 +465,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 let left = look.margin + col * CELL_W;
                 let (x0, y0) = (px(left), px(top));
                 let cell_w_px = px(cw * CELL_W).max(1);
-                let cell_h_px = px(GLYPH_H * big).max(1);
+                let cell_h_px = px(GLYPH_H).max(1);
                 if let Some(mask) = font::rasterize_unicode(c, cell_w_px, cell_h_px, is_zh_tw) {
                     let x1 = (x0 + cell_w_px).min(width);
                     let y1 = (y0 + cell_h_px).min(height);
@@ -921,7 +892,7 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of};
+    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, corner_at, corner_margin, encode, picture, raster, scale, size, squeeze, squeeze_of};
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -1078,7 +1049,7 @@ mod copy {
         }
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
+            Place::Corner => corner_at((f.Width, f.Height), (width, height), inset),
             Place::Top => ((width - f.Width) / 2, inset),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -1117,7 +1088,7 @@ mod copy {
             return None;
         }
         let at = match place {
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), super::pill::margin(height)),
+            Place::Corner => corner_at((f.Width, f.Height), (width, height), corner_margin(height)),
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
@@ -1170,24 +1141,17 @@ mod tests {
     }
 
     #[test]
+    fn f3s_picture_stands_in_the_upper_left_corner_at_its_margin() {
+        assert_eq!(super::corner_at((300, 100), (1920, 1080), 28), (28, 28));
+        // At the edge where it does not fit with the margin.
+        assert_eq!(super::corner_at((1900, 1070), (1920, 1080), 28), (20, 10));
+        assert_eq!(super::corner_at((2000, 1200), (1920, 1080), 28), (0, 0));
+    }
+
+    #[test]
     fn the_width_does_not_fall_under_the_least_asked() {
         let panel = Panel { columns: 30, rows: vec![row(&[(0, "RAM"), (24, "6.3 GB")])] }.fit(33);
         assert_eq!(panel.columns, 33);
         assert_eq!(columns(&panel.rows[0]), [0, 27]);
-    }
-
-    #[test]
-    fn a_head_rows_large_figure_counts_twice() {
-        let head = Row {
-            band: Band::Head,
-            spans: vec![
-                Span { column: 0, text: "144".into(), tone: Tone::Heading },
-                Span { column: 7, text: "(288)".into(), tone: Tone::Text },
-                Span { column: 13, text: "fps".into(), tone: Tone::Dim },
-                Span { column: 23, text: "6.9 ms".into(), tone: Tone::Value },
-            ],
-        };
-        let panel = Panel { columns: 29, rows: vec![head] }.fit(0);
-        assert_eq!(panel.columns, 29);
     }
 }

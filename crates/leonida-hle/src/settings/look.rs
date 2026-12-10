@@ -99,11 +99,6 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.hud",
         &[
             ("look.section.indicators", &["+advisor"]),
-            (
-                "look.section.panels",
-                &["+panel_shown", "+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color"],
-            ),
-            ("look.section.panel_small", &["+panel_small_detail"]),
         ],
     ),
     (
@@ -321,7 +316,9 @@ pub(super) fn wheel(s: &mut State, notches: i32) -> bool {
         return false;
     }
     let at = s.menu.look.row[tab].min(list.len() - 1);
-    let step = |from: usize, len: usize| (from as i64 - i64::from(notches)).clamp(0, len as i64 - 1) as usize;
+    let step = |from: usize, len: usize| {
+        (from as i64 - i64::from(notches)).clamp(0, len as i64 - 1) as usize
+    };
     let moved = if let Some(k) = s.menu.look.choosing {
         let len = values_of(s, &list[at]).map_or(1, |(len, _)| len);
         s.menu.look.choosing = Some(step(k, len));
@@ -594,7 +591,6 @@ fn console_name(series_s: bool) -> &'static str {
 /// rather than at the next start.
 pub(super) fn start_is_live(key: &str) -> bool {
     matches!(key, "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain")
-        || key.starts_with("panel_")
         || (key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
 }
 

@@ -1437,6 +1437,32 @@ fn perf_quality(ratio: f32) -> i32 {
     }
 }
 
+/// The last feature made: its render and output sizes, its perf-quality
+/// value ([`perf_quality`]) and its preset, for the F3 panel
+/// (`crate::overlay::panel`); `None` before the first.
+static FEATURE: std::sync::Mutex<Option<Made>> = std::sync::Mutex::new(None);
+
+/// A feature as it was made: what [`FEATURE`] keeps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Made {
+    pub(crate) render: [u32; 2],
+    pub(crate) output: [u32; 2],
+    /// [`perf_quality`]'s value: 5 DLAA, 2 quality, 1 balanced, 0 performance, 3 ultra performance.
+    pub(crate) quality: i32,
+    /// The preset's letter (`M`), or its number past the letters.
+    pub(crate) preset: String,
+}
+
+fn note_feature(render: [u32; 2], output: [u32; 2], quality: i32, preset: u32) {
+    *FEATURE.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(Made { render, output, quality, preset: preset_name(preset) });
+}
+
+/// The last feature made, once one was.
+pub(crate) fn last_feature() -> Option<Made> {
+    FEATURE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// Makes a feature on `list` for a render size up to `render` and an output
 /// of `output`.
 fn make_feature(
@@ -1512,6 +1538,7 @@ fn make_feature(
         return None;
     }
     CREATED.fetch_add(1, Relaxed);
+    note_feature(render, output, quality, ngx.preset);
     tracing::info!(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),

@@ -1015,7 +1015,10 @@ fn upsert_ini_key(text: &str, key: &str, aliases: &[&str], value: &str) -> Strin
     }
     if !replaced {
         if out_lines.is_empty() {
-            out_lines.push("# Mouse & Keyboard controls for leonida (editable live via F1 -> Controls)".to_owned());
+            out_lines.push(
+                "# Mouse & Keyboard controls for leonida (editable live via F1 -> Controls)"
+                    .to_owned(),
+            );
         }
         out_lines.push(format!("{key} = {value}"));
     }
@@ -2576,18 +2579,31 @@ fn map_route(wheel_only: bool, message: u32) -> MapRoute {
 /// either way for a smaller turn; up positive.
 fn wheel_notches(delta: i16) -> i32 {
     let d = i32::from(delta);
-    if d == 0 { 0 } else if d.abs() < 120 { d.signum() } else { d / 120 }
+    if d == 0 {
+        0
+    } else if d.abs() < 120 {
+        d.signum()
+    } else {
+        d / 120
+    }
 }
 
 /// Where a mouse message's point falls in `hwnd`'s client area, as fractions
 /// of its width and height (0 to 1); `None` outside it or with no area. The
 /// wheel's point is on the screen, the others' on the client area.
 #[cfg(windows)]
-fn client_fraction(hwnd: windows_sys::Win32::Foundation::HWND, message: u32, lparam: isize) -> Option<(f32, f32)> {
+fn client_fraction(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    message: u32,
+    lparam: isize,
+) -> Option<(f32, f32)> {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, WM_MOUSEWHEEL};
-    let mut p = POINT { x: i32::from(lparam as u16 as i16), y: i32::from((lparam >> 16) as u16 as i16) };
+    let mut p = POINT {
+        x: i32::from(lparam as u16 as i16),
+        y: i32::from((lparam >> 16) as u16 as i16),
+    };
     let mut rc = RECT::default();
     // SAFETY: plain queries on a window handle; a stale one fails and gives None.
     unsafe {
@@ -2631,8 +2647,10 @@ pub fn handle_window_message(
     // The settings menu's cards style takes the mouse while it is open (not
     // while the title still holds it clipped: the point means nothing then,
     // and the menu's release below comes first).
-    if matches!(message, wm::WM_MOUSEMOVE | wm::WM_LBUTTONDOWN | wm::WM_MOUSEWHEEL)
-        && crate::settings::is_open()
+    if matches!(
+        message,
+        wm::WM_MOUSEMOVE | wm::WM_LBUTTONDOWN | wm::WM_MOUSEWHEEL
+    ) && crate::settings::is_open()
         && !owns_capture(target)
         && let Some((fx, fy)) = client_fraction(hwnd, message, lparam)
     {
@@ -2877,7 +2895,8 @@ pub fn handle_window_message(
             // F6 toggles cursor capture, F8 cycles vehicle camera auto-center when hooked,
             // and '[' / ']' adjust look sensitivity live.
             let is_repeat = (lparam & (1 << 30)) != 0;
-            if wparam == 0x70 /* VK_F1 */ || wparam == 0x79 /* VK_F10 */ {
+            // VK_F1, VK_F10.
+            if wparam == 0x70 || wparam == 0x79 {
                 if owns_capture(target) && !menu_open {
                     set_capture(hwnd, false);
                     MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);

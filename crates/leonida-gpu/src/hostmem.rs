@@ -1,6 +1,6 @@
 //! The memory the layer takes on the host device, by pool: what each pool
-//! holds now, in every build, for a log line ([`second`]) and the
-//! performance panel (`crate::overlay::perf`).
+//! holds now, in every build, for a log line ([`second`]) and the card
+//! memory's line (`crate::cardmem`).
 //!
 //! A pool is a purpose, as one tuning memory names it ([`Pool`]); the
 //! maker of a resource names the pool, as a parameter of the function that
@@ -41,7 +41,7 @@
 //! has to know of the account. A piece of `crate::heaps` is taken out by
 //! that module's own private data, so a piece costs two atomic adds and
 //! nothing else. The counts are atomics, read without a lock of the
-//! layer's by the panel four times a second ([`now`]).
+//! layer's ([`now`]).
 
 use std::ffi::c_void;
 use std::sync::OnceLock;

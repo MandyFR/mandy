@@ -588,17 +588,59 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
 #[test]
 fn the_menu_opens_on_f1_its_old_f10_and_rb_with_right_alone() {
     use crate::settings as menu;
-    let key = |vk| KeyState { scan_code: 0, code_point: 0, virtual_key: vk, dead_key: false };
-    let pad = |buttons| [Some(PadState { buttons, ..Default::default() }), None, None, None];
-    assert_eq!(menu_poll_state(&[None; PADS], &[key(0x70)]).0, menu::TOGGLE, "F1");
-    assert_eq!(menu_poll_state(&[None; PADS], &[key(0x79)]).0, menu::TOGGLE, "F10");
-    assert_eq!(menu_poll_state(&[None; PADS], &[key(0x72)]).0, 0, "F3 is the panel's");
-    assert_eq!(menu_poll_state(&[None; PADS], &[key(0x78)]).0, 0, "F9 is nobody's");
+    let key = |vk| KeyState {
+        scan_code: 0,
+        code_point: 0,
+        virtual_key: vk,
+        dead_key: false,
+    };
+    let pad = |buttons| {
+        [
+            Some(PadState {
+                buttons,
+                ..Default::default()
+            }),
+            None,
+            None,
+            None,
+        ]
+    };
+    assert_eq!(
+        menu_poll_state(&[None; PADS], &[key(0x70)]).0,
+        menu::TOGGLE,
+        "F1"
+    );
+    assert_eq!(
+        menu_poll_state(&[None; PADS], &[key(0x79)]).0,
+        menu::TOGGLE,
+        "F10"
+    );
+    assert_eq!(
+        menu_poll_state(&[None; PADS], &[key(0x72)]).0,
+        0,
+        "F3 is the panel's"
+    );
+    assert_eq!(
+        menu_poll_state(&[None; PADS], &[key(0x78)]).0,
+        0,
+        "F9 is nobody's"
+    );
     let (held, buttons, _) = menu_poll_state(&pad(RIGHT_SHOULDER | RIGHT), &[]);
-    assert_eq!((held, buttons), (menu::TOGGLE, RIGHT_SHOULDER | RIGHT), "neither the next tab nor Right");
-    assert_eq!(menu_poll_state(&pad(RIGHT_SHOULDER), &[]).0, menu::NEXT_PAGE);
+    assert_eq!(
+        (held, buttons),
+        (menu::TOGGLE, RIGHT_SHOULDER | RIGHT),
+        "neither the next tab nor Right"
+    );
+    assert_eq!(
+        menu_poll_state(&pad(RIGHT_SHOULDER), &[]).0,
+        menu::NEXT_PAGE
+    );
     assert_eq!(menu_poll_state(&pad(RIGHT), &[]).0, menu::RIGHT);
-    assert_eq!(menu_poll_state(&pad(VIEW | MENU), &[]).0, menu::TOGGLE, "the old chord stays");
+    assert_eq!(
+        menu_poll_state(&pad(VIEW | MENU), &[]).0,
+        menu::TOGGLE,
+        "the old chord stays"
+    );
 }
 
 #[cfg(test)]

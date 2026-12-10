@@ -220,6 +220,12 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
+/// Whether host ray tracing runs: the title's structures are made on the
+/// card (for the F3 panel, `crate::overlay::panel`).
+pub(crate) fn running() -> bool {
+    made().is_some()
+}
+
 fn make_ready() -> Option<Ready> {
     let _zone = leonida_tracy::zone!("ray tracing: set-up");
     let host = host()?;

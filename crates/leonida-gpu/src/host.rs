@@ -1958,7 +1958,7 @@ static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
 /// frame-rate line.
-static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
+pub(crate) static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
 /// The card's clock, for the frame line of every run, in microseconds since
@@ -1975,7 +1975,7 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// per queue waits for the newest signal on it and notes the moment the
 /// card reached it with nothing newer sent; the next send to that queue
 /// ends that queue's idle stretch.
-static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+pub(crate) static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
@@ -1994,7 +1994,7 @@ fn working(on: bool) -> bool {
 }
 
 /// [`WORKING`] as of now: microseconds worked so far.
-fn worked() -> u64 {
+pub(crate) fn worked() -> u64 {
     let since = WORKING[1].load(Ordering::Relaxed);
     let now = if since != 0 { (now_us() + 1).saturating_sub(since) } else { 0 };
     WORKING[0].load(Ordering::Relaxed) + now
@@ -2312,15 +2312,15 @@ pub(crate) static ALIVE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync:
 /// makes at its start).
 pub(crate) static LISTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// The process's private bytes: its committed private memory
-/// (`PagefileUsage` of the short form of the counters), one counter read
-/// with no walk of the working set. Around the making of lists, and the
-/// performance panel's Commit row, made on the frame's path: there
-/// [`private_resident`] cost a walk of every page of the working set (the
-/// system counts `PrivateWorkingSetSize` so), several ms at 30 GB and more,
-/// a late present then an early one each time the panel was made (every
-/// 250 ms).
-pub(crate) fn private_bytes() -> u64 {
+/// The process's memory in bytes: in physical memory (its working set), and
+/// its private bytes, its committed private memory (`PagefileUsage` of the
+/// short form of the counters); one read with no walk of the working set.
+/// Around the making of lists, and F3's panel (`crate::overlay::panel`),
+/// gathered on the frame's path: there [`private_resident`] cost a walk of
+/// every page of the working set (the system counts `PrivateWorkingSetSize`
+/// so), several ms at 30 GB and more, a late present then an early one each
+/// time the panel was made.
+pub(crate) fn process_memory() -> (u64, u64) {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS {
@@ -2329,12 +2329,12 @@ pub(crate) fn private_bytes() -> u64 {
     };
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    c.PagefileUsage as u64
+    (c.WorkingSetSize as u64, c.PagefileUsage as u64)
 }
 
 /// The process's private memory that is in the PC's physical memory (the
 /// memory lines of the log; a walk of the working set, so off the frame's
-/// path: [`private_bytes`]). The private bytes are not that on
+/// path: [`process_memory`]). The private bytes are not that on
 /// Windows: they count every page committed, touched or not, and whatever
 /// else the system charges to the process's commit. Windows reports the
 /// private working set in the longer form of the counters
@@ -7902,13 +7902,13 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
-        let before = private_bytes();
+        let before = process_memory().1;
         let list = self.make_list(open);
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         // (May shrink while a list is made, on another thread's account:
         // added as it is, the sum is what counts.)
         #[cfg(feature = "diagnostics")]
-        LISTS[2].fetch_add(private_bytes().wrapping_sub(before), Ordering::Relaxed);
+        LISTS[2].fetch_add(process_memory().1.wrapping_sub(before), Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         {
             use crate::copystat::{C, add};
@@ -14826,6 +14826,17 @@ struct Meter {
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
+    /// The frame times' distribution and what stalls frames, logged with the
+    /// line every five seconds (`crate::overlay::frametime`; F3's panel shows
+    /// the last).
+    stalls: crate::overlay::frametime::Meter,
+}
+
+/// Host pipelines made so far: compiled by the driver and loaded from the
+/// library.
+fn pipelines_made() -> u64 {
+    let [made, loaded, ..] = crate::pipeline::host_counts();
+    made + loaded
 }
 
 impl Meter {
@@ -14842,6 +14853,7 @@ impl Meter {
             intervals: Vec::new(),
             caption: None,
             plots: Plots::new(),
+            stalls: crate::overlay::frametime::Meter::new(pipelines_made()),
         }
     }
 
@@ -14896,10 +14908,13 @@ impl Meter {
         self.frames += 1;
         self.line_frames += 1;
         self.plots.frame();
-        crate::overlay::perf::frame();
-        crate::cardzones::frame();
+        self.stalls.presented(now);
         let elapsed = now.saturating_duration_since(self.since);
-        if elapsed < std::time::Duration::from_secs(1) {
+        let line = elapsed >= std::time::Duration::from_secs(1);
+        // (Before the line below takes the counters F3's panel reads back to 0.)
+        crate::overlay::perf::frame(line);
+        crate::cardzones::frame();
+        if !line {
             return;
         }
         let drawn = crate::draw::drawn();
@@ -15011,7 +15026,6 @@ impl Meter {
             [cpu, gpu, copy_ms, copy_mb, back_ms, back_mb, draws, dropped, indirect],
             busy,
         );
-        crate::overlay::perf::second(busy, copy_mb);
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
@@ -15079,6 +15093,7 @@ impl Meter {
             // line, not the last second's `frames`.
             let line_frames = std::mem::take(&mut self.line_frames) as f64;
             self.intervals_line();
+            self.stalls.line(crate::pipeline::making(), pipelines_made());
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]
@@ -17733,7 +17748,6 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
 /// said once for each result, since a swap chain that shows nothing says
 /// why only there.
 pub(crate) fn presented(result: windows::core::HRESULT) {
-    crate::overlay::perf::presented();
     if result.0 == 0 {
         return;
     }
@@ -17783,6 +17797,16 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
 }
 
 impl Host {
+    /// The card's name and its own memory in bytes, as DXGI describes the
+    /// adapter (for the F3 panel, `crate::overlay::panel`).
+    pub(crate) fn adapter_name(&self) -> Option<(String, u64)> {
+        // SAFETY: a plain descriptor query on a live adapter.
+        let desc = unsafe { self.adapter.as_ref()?.GetDesc1() }.ok()?;
+        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..len]).trim().to_owned();
+        (!name.is_empty()).then_some((name, desc.DedicatedVideoMemory as u64))
+    }
+
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
     /// PC's memory shared with the card (where the system moves what does
