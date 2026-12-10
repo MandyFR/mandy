@@ -213,8 +213,6 @@
         "menu.when.now": "now",
         "menu.when.reset": "now, resets",
         "menu.when.start": "next start",
-        "overlay.compiling_pipelines": "Compiling pipelines",
-        "overlay.loading_pipelines": "Loading cached pipelines",
         "pool.alias_pool": "alias pool, shared",
         "pool.bind": "bind scratch, tables",
         "pool.copies": "title memory copies",

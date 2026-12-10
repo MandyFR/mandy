@@ -133,7 +133,7 @@ impl Panel {
 
 /// A place a panel is drawn at, each with a panel of its own: the middle
 /// of the output (the menu's, [`show`]), its top left corner
-/// ([`show_painted_in_corner`]) and the middle of its top ([`show_at_top`]).
+/// ([`show_painted_in_corner`]) and the middle of its top (none shows there now).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Middle = 0,
@@ -214,17 +214,6 @@ pub(crate) fn show_painted_in_corner(painter: Painter) {
 /// Shows no panel in the corner from the next present on.
 pub(crate) fn hide_corner() {
     take_away(Place::Corner);
-}
-
-/// Shows `panel` in the middle of the top from the next present on, in
-/// place of the one shown there.
-pub(crate) fn show_at_top(panel: Panel) {
-    put(Place::Top, panel);
-}
-
-/// Shows no panel at the top from the next present on.
-pub(crate) fn hide_top() {
-    take_away(Place::Top);
 }
 
 /// The distance from the output's edges of what F3 shows in the corner, on an

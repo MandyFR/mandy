@@ -213,8 +213,6 @@
         "menu.when.now": "hemen",
         "menu.when.reset": "hemen(sıfırla)",
         "menu.when.start": "sonraki açılış",
-        "overlay.compiling_pipelines": "Ardışık düzenler derleniyor",
-        "overlay.loading_pipelines": "Önbellekteki ardışık düzenler yükleniyor",
         "pool.alias_pool": "takma ad havuzu",
         "pool.bind": "bağlama tabloları",
         "pool.copies": "bellek kopyaları",

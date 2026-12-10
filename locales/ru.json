@@ -210,8 +210,6 @@
     "menu.when.now": "сразу",
     "menu.when.reset": "сразу, сброс",
     "menu.when.start": "перезапуск",
-    "overlay.compiling_pipelines": "Компиляция шейдеров",
-    "overlay.loading_pipelines": "Загрузка кэша шейдеров",
     "pool.alias_pool": "алиас-пул, общий",
     "pool.bind": "таблицы биндинга",
     "pool.copies": "копии памяти игры",

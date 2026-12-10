@@ -214,8 +214,6 @@
         "menu.when.now": "ahora",
         "menu.when.reset": "ahora, reinicia",
         "menu.when.start": "próximo inicio",
-        "overlay.compiling_pipelines": "Compilando pipelines",
-        "overlay.loading_pipelines": "Cargando caché de pipelines",
         "pool.alias_pool": "grupo de alias, compartido",
         "pool.bind": "borrador de enlaces, tablas",
         "pool.copies": "copias de memoria del juego",

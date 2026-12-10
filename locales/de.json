@@ -216,8 +216,6 @@
         "menu.when.now": "sofort",
         "menu.when.reset": "sofort(Reset)",
         "menu.when.start": "nächster Start",
-        "overlay.compiling_pipelines": "Kompiliere Pipelines",
-        "overlay.loading_pipelines": "Lade Pipeline-Cache",
         "pool.alias_pool": "Alias-Pool",
         "pool.bind": "Bind-Tabellen",
         "pool.copies": "Titel-Kopien",
