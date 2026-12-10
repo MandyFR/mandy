@@ -519,3 +519,12 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
+
+/// A making of 20 ms or more is a compile; one from the driver's cache, far shorter, is not.
+#[test]
+fn a_making_of_20_ms_or_more_is_a_compile() {
+    assert!(!was_compiled(Duration::ZERO));
+    assert!(!was_compiled(Duration::from_micros(19_999)));
+    assert!(was_compiled(Duration::from_millis(20)));
+    assert!(was_compiled(Duration::from_secs(2)));
+}

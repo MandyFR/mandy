@@ -357,6 +357,23 @@ pub(crate) fn prepare_host() {
 /// Host pipelines made, and created from their blobs, since the start.
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
+/// Of [`MADE`], those whose making took [`COMPILE`] or more: compiled by the
+/// driver, not found in its cache. What the F3 pill calls compiling (one the
+/// driver's cache has is made in well under a millisecond).
+pub(crate) static COMPILED: AtomicU64 = AtomicU64::new(0);
+const COMPILE: Duration = Duration::from_millis(20);
+
+/// A making that took `took` is counted in [`COMPILED`] when it was a compile.
+fn note_compiled(took: Duration) {
+    if was_compiled(took) {
+        COMPILED.fetch_add(1, Relaxed);
+    }
+}
+
+/// Whether a making that took `took` was a compile.
+fn was_compiled(took: Duration) -> bool {
+    took >= COMPILE
+}
 
 /// The pipeline creations running now: thread, what (load, make), the
 /// pipeline, and since when (`crate::host::now_us`).
@@ -760,6 +777,7 @@ fn pipeline_in<T>(
     COUNTS.without[kind].add(driver);
     note_in_play(false, driver);
     MADE.fetch_add(1, Relaxed);
+    note_compiled(driver);
     crate::host::trail(|| {
         format!(
             "pipeline blobs: made {} in {:.1} ms ({found})",

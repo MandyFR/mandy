@@ -925,6 +925,17 @@ fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
     }
 }
 
+/// Whether the preset asked is one of DLSS 4.5's models (L, M; M when unset
+/// or refused, as [`preset`] takes it): for the F3 pill's badge, read without
+/// [`preset`]'s warning.
+pub(crate) fn newer_model() -> bool {
+    newer_model_of(std::env::var("LEONIDA_DLSS_PRESET").ok().as_deref())
+}
+
+fn newer_model_of(value: Option<&str>) -> bool {
+    matches!(parse_preset(value).unwrap_or(PRESET_M), 12 | 13)
+}
+
 fn preset_name(preset: u32) -> String {
     match preset {
         1..=15 => char::from(b'A' + (preset - 1) as u8).to_string(),
@@ -1806,7 +1817,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter, parse_preset};
+    use super::{History, newer_model_of, parse_negate_jitter, parse_preset};
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -1884,6 +1895,17 @@ mod tests {
         assert_eq!(parse_preset(Some("99")), Err("99"));
         assert_eq!(parse_preset(Some("-1")), Err("-1"));
         assert_eq!(parse_preset(Some("1.5")), Err("1.5"));
+    }
+
+    #[test]
+    fn the_pill_names_dlss_4_5_for_its_models_l_and_m_only() {
+        assert!(newer_model_of(None));
+        for value in ["", "M", " l ", "12", "13", "Z"] {
+            assert!(newer_model_of(Some(value)), "{value:?}");
+        }
+        for value in [Some("K"), Some("J"), Some("0"), Some("11"), Some("O")] {
+            assert!(!newer_model_of(value), "{value:?}");
+        }
     }
 }
 
