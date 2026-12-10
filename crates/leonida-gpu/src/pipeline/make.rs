@@ -1885,7 +1885,12 @@ static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 
 /// Held by a worker for its life: when it leaves (a panic out of a
 /// pipeline's making), the shaders it was compiling are let go
-/// ([`Queue::done`]), or the pipelines waiting on them would wait forever.
+/// ([`Queue::done`]). Without it they would stay marked as compiling, and
+/// the graphics lane would pass over the pipelines that use them for as
+/// long as another queued pipeline within [`GRAPHICS_SCAN`] of the front
+/// is free: a delay until that runs out (and none for one a draw asks
+/// for, made first all the same), not a wait forever. A source test
+/// (`every_worker_holds_a_leaving_guard`) keeps it in the worker.
 struct Leaving<'a> {
     queue: &'a Mutex<Queue>,
     worker: usize,
@@ -2680,6 +2685,22 @@ mod tests {
         let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
         assert!(queue.compiling.is_empty(), "no shader left compiling by a worker gone");
         assert_eq!(took(&mut queue, 0), "m1+pb");
+    }
+
+    /// The worker body declares its [`Leaving`] guard before its loop: a
+    /// worker without one that panics leaves its shaders marked compiling,
+    /// and the pipelines that use them are passed over.
+    #[test]
+    fn every_worker_holds_a_leaving_guard() {
+        let source = include_str!("make.rs");
+        let start = source.find("\nfn workers() -> bool {").expect("fn workers");
+        let end = start + 1 + source[start + 1..].find("\n}").expect("its end");
+        let body = &source[start..end];
+        let spawn = body.find(".spawn(move ||").expect("the worker thread");
+        let worker = &body[spawn..];
+        let guard = worker.find("let _leaving = Leaving {").expect("the worker body declares a Leaving guard");
+        let first_loop = worker.find("loop {").expect("the worker's loop");
+        assert!(guard < first_loop, "the guard is declared before the worker's loop");
     }
 
     #[test]
