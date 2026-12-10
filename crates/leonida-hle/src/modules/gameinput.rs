@@ -1036,11 +1036,9 @@ impl Hub {
             // `LEONIDA_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
             let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
             let held_by_trainer = menu_share::exchange(all_buttons);
-            if held_by_trainer != 0 {
-                for pad in pads.iter_mut().flatten() {
-                    pad.buttons &= !held_by_trainer;
-                }
-            }
+            // And the buttons Leonida's trainer menu (F4) reads while it is open, whatever reads the pads
+            // (XInput, SDL3 or a script).
+            hold_buttons(&mut pads, held_by_trainer | host::our_buttons(leonida_menu::withheld_pad()));
             let typed = Instant::now();
             let keys = source.keys();
             stats::poll_host(wait, typed.elapsed());
@@ -1191,7 +1189,11 @@ fn host() -> Box<dyn Source> {
     }
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
+static HUB: LazyLock<&'static Hub> = LazyLock::new(|| {
+    // While the F1 settings menu is open the trainer (F4) reads neither keys nor pad, and keeps none from it.
+    leonida_menu::knobs::provide_keyboard_elsewhere(crate::settings::menu_open);
+    Hub::start(script::wrap(host()))
+});
 
 type This = *const Object;
 type Out = *mut *const c_void;
@@ -1773,6 +1775,33 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
+/// `held` kept from every pad the title reads.
+fn hold_buttons(pads: &mut [Option<PadState>; PADS], held: u32) {
+    if held != 0 {
+        for pad in pads.iter_mut().flatten() {
+            pad.buttons &= !held;
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_buttons_the_trainer_reads_are_kept_from_every_pad() {
+    use leonida_menu::input::PAD_MENU;
+    let all = PadState { buttons: host::our_buttons(u16::MAX), ..PadState::default() };
+    let mut pads: [Option<PadState>; PADS] = std::array::from_fn(|slot| (slot != 1).then_some(all));
+    hold_buttons(&mut pads, host::our_buttons(PAD_MENU));
+    let menu = host::our_buttons(PAD_MENU);
+    assert_eq!(menu.count_ones(), 6, "the d-pad, A and B");
+    for pad in pads.iter().flatten() {
+        assert_eq!(pad.buttons & menu, 0, "none of the menu's buttons");
+        assert_eq!(pad.buttons, all.buttons & !menu, "every other button");
+    }
+    assert!(pads[1].is_none());
+    // XInput's bits and ours map both ways.
+    assert_eq!(host::xinput_buttons(host::our_buttons(PAD_MENU)), PAD_MENU);
+}
+
 /// Host input: XInput pads, the keyboard while our process has focus.
 mod host {
     use std::time::{Duration, Instant};
@@ -1851,6 +1880,11 @@ mod host {
             right_x: stick(pad.sThumbRX),
             right_y: stick(pad.sThumbRY),
         }
+    }
+
+    /// XInput's button bits as ours.
+    pub(super) fn our_buttons(buttons: u16) -> u32 {
+        BUTTONS.iter().filter(|(host, _)| buttons & host != 0).fold(0, |all, (_, bit)| all | bit)
     }
 
     /// Our button bits as XInput's.
@@ -1973,6 +2007,8 @@ mod host {
             // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
             (0x08..=0xFE_u8)
                 .filter(|vk| !(0x10..=0x12).contains(vk))
+                // The keys the trainer menu (F4) reads, while it is open.
+                .filter(|&vk| !leonida_menu::withheld_key(vk))
                 // SAFETY: plain queries.
                 .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                 .collect()

@@ -50,12 +50,19 @@ pub fn is_open() -> bool {
 
 /// Whether the title must not see virtual key `vk` now.
 pub fn withheld_key(vk: u8) -> bool {
+    // The F1 settings menu open: the keys are its own.
+    if knobs::keyboard_elsewhere() {
+        return false;
+    }
     let mask = WITHHELD_KEYS.load(Ordering::Relaxed);
     mask != 0 && crate::input::withheld(mask, vk)
 }
 
 /// The XInput buttons the title must not see now.
 pub fn withheld_pad() -> u16 {
+    if knobs::keyboard_elsewhere() {
+        return 0;
+    }
     WITHHELD_PAD.load(Ordering::Relaxed) | SETTINGS_PAD.load(Ordering::Relaxed)
 }
 
@@ -231,21 +238,29 @@ fn run() {
     let mut withheld = Withheld::default();
     let mut pads = crate::poll::Pads::default();
     let mut version = 0u64;
+    let mut pad_kept = 0u16;
+    let mut settle = Settle::default();
     loop {
         let now = Instant::now();
-        // The keyboard is read with one of our windows in front, and not
-        // while something else of ours has it (the F1 settings menu).
-        let focused = crate::poll::focused() && !knobs::keyboard_elsewhere();
+        // The keyboard is read with one of our windows in front. While
+        // something else of ours has the input (the F1 settings menu), the
+        // presses are still followed but none is acted on, nor any until
+        // all are let go of after it closed ([`Settle`]).
+        let away = knobs::keyboard_elsewhere();
+        let focused = crate::poll::focused() && !away;
         let pad = pads.buttons();
-        let held = if focused {
+        let held = if crate::poll::focused() {
             Held::of_keys(crate::poll::held_keys())
         } else {
             Held::default()
         };
         let held = held.union(Held::of_pad(pad));
         let mut changed = false;
+        let acts = settle.acts(away, held);
         for input in keys.step(held, now) {
-            changed |= app.handle(input);
+            if acts {
+                changed |= app.handle(input);
+            }
         }
         changed |= app.refresh_mods();
         let open = app.menu.is_open();
@@ -256,10 +271,10 @@ fn run() {
         }
         let mask = withheld.update(open, |vk| focused && crate::poll::down(vk));
         WITHHELD_KEYS.store(mask, Ordering::Relaxed);
-        WITHHELD_PAD.store(
-            if open { crate::input::PAD_MENU } else { 0 },
-            Ordering::Relaxed,
-        );
+        // Closed: a button still held from the menu stays kept from the
+        // title until let go, or the title would see it as a new press.
+        pad_kept = kept_pad(open, pad_kept, pad);
+        WITHHELD_PAD.store(pad_kept, Ordering::Relaxed);
         if open {
             // Things change behind the menu too (F3, a screenshot saved):
             // looked at twice a second.
@@ -289,9 +304,97 @@ fn run() {
     }
 }
 
+/// Whether the trainer acts on what is pressed: not while the F1 settings
+/// menu has the input, and after it closed not until every key and button
+/// is let go of. The press that closed F1 (B, Backspace, RB with Right) is
+/// read on its own thread and may reach this one's next sample with F1
+/// already gone; held on, it would also repeat here.
+#[derive(Default)]
+struct Settle {
+    settling: bool,
+}
+
+impl Settle {
+    fn acts(&mut self, away: bool, held: Held) -> bool {
+        if away {
+            self.settling = true;
+            return false;
+        }
+        if self.settling && held != Held::default() {
+            return false;
+        }
+        self.settling = false;
+        true
+    }
+}
+
+/// The pad buttons kept from the title: the menu's while it is open, then
+/// those still held from it until let go.
+fn kept_pad(open: bool, kept: u16, held: u16) -> u16 {
+    if open {
+        crate::input::PAD_MENU
+    } else {
+        kept & held
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nothing_is_acted_on_while_f1_has_the_input_nor_until_all_is_let_go() {
+        let mut settle = Settle::default();
+        let back = Held::of_pad(crate::input::PAD_B);
+        assert!(settle.acts(false, back), "no F1: the trainer acts");
+        assert!(!settle.acts(true, Held::default()), "F1 open");
+        // F1 closed on B, still held when this thread looks: not a press here.
+        assert!(!settle.acts(false, back));
+        assert!(!settle.acts(false, back), "held on: no repeat either");
+        assert!(
+            settle.acts(false, Held::default()),
+            "let go: the trainer acts again"
+        );
+        assert!(settle.acts(false, back), "a new press counts");
+    }
+
+    #[test]
+    fn a_button_held_from_the_menu_is_kept_from_the_title_until_let_go() {
+        use crate::input::PAD_MENU;
+        let a = PAD_MENU & PAD_MENU.wrapping_neg(); // the lowest of the menu's buttons
+        let kept = kept_pad(true, 0, a);
+        assert_eq!(kept, PAD_MENU, "open: all the menu's buttons");
+        let kept = kept_pad(false, kept, a);
+        assert_eq!(kept, a, "closed, still held: kept");
+        assert_eq!(
+            kept_pad(false, kept, a | 0x8000),
+            a,
+            "a button pressed after closing reaches the title"
+        );
+        assert_eq!(kept_pad(false, kept, 0), 0, "let go: no longer kept");
+    }
+
+    #[test]
+    fn the_keys_and_buttons_the_open_menu_reads_are_kept_from_the_title() {
+        let _one = knobs::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Every key the menu reads, withheld as an open menu withholds them.
+        WITHHELD_KEYS.store(u16::MAX, Ordering::Relaxed);
+        WITHHELD_PAD.store(crate::input::PAD_MENU, Ordering::Relaxed);
+        let up = 0x26;
+        assert!(withheld_key(up), "the arrows go to the menu");
+        assert!(
+            !withheld_key(b'W'),
+            "a key the menu does not read goes to the title"
+        );
+        assert_eq!(
+            withheld_pad() & crate::input::PAD_MENU,
+            crate::input::PAD_MENU
+        );
+        WITHHELD_KEYS.store(0, Ordering::Relaxed);
+        WITHHELD_PAD.store(0, Ordering::Relaxed);
+        assert!(!withheld_key(up), "closed: nothing is kept");
+        assert_eq!(withheld_pad() & crate::input::PAD_MENU, 0);
+    }
 
     #[test]
     fn a_preview_is_painted_and_repaints_only_on_change() {
@@ -301,7 +404,7 @@ mod tests {
         assert!(app.repaint(1.0).is_none());
         app.handle(Input::Down);
         let l = app.repaint(1.0).unwrap();
-        assert_eq!((l.highlight, l.rows), (1, 9));
+        assert_eq!((l.highlight, l.rows), (1, 8));
         assert!(app.repaint(1.5).is_some(), "a new scale paints again");
     }
 

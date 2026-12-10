@@ -20,6 +20,7 @@ pub(crate) mod frametime;
 pub(crate) mod panel;
 pub mod perf;
 pub(crate) mod pill;
+pub(crate) mod trainer;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -138,9 +139,11 @@ impl Panel {
 enum Place {
     Middle = 0,
     Corner = 1,
+    /// The trainer menu (F4), against the right side ([`trainer`]).
+    Right = 2,
 }
 
-const PLACES: [Place; 2] = [Place::Middle, Place::Corner];
+const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Right];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -161,7 +164,7 @@ enum Content {
     Painted(Painter),
 }
 
-static SLOTS: [Slot; 2] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 2];
+static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -213,6 +216,17 @@ pub(crate) fn show_painted_in_corner(painter: Painter) {
 /// Shows no panel in the corner from the next present on.
 pub(crate) fn hide_corner() {
     take_away(Place::Corner);
+}
+
+/// Shows against the right side, from the next present on, the picture
+/// `painter` paints (the trainer menu's).
+pub(crate) fn show_painted_at_right(painter: Painter) {
+    put_content(Place::Right, Content::Painted(painter));
+}
+
+/// Shows nothing against the right side from the next present on.
+pub(crate) fn hide_right() {
+    take_away(Place::Right);
 }
 
 /// The distance from the output's edges of what F3 shows in the corner, on an
@@ -974,7 +988,7 @@ mod copy {
                     (s > 0).then_some(())?;
                     (raster(panel, Look::menu(s)), 0)
                 }
-                Place::Corner => {
+                Place::Corner | Place::Right => {
                     let look = Look::corner(corner_scale(height));
                     let (w, h) = size(panel, &look);
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
@@ -1038,6 +1052,7 @@ mod copy {
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => corner_at((f.Width, f.Height), (width, height), inset),
+            Place::Right => super::trainer::place(super::trainer::scale(height), (f.Width, f.Height), (width, height)),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1076,6 +1091,7 @@ mod copy {
         }
         let at = match place {
             Place::Corner => corner_at((f.Width, f.Height), (width, height), corner_margin(height)),
+            Place::Right => super::trainer::place(super::trainer::scale(height), (f.Width, f.Height), (width, height)),
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
