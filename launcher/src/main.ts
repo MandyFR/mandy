@@ -1247,7 +1247,7 @@ function updatePlayHero(): void {
   const prep = el<HTMLButtonElement>('hero-setup-btn')
   if (prep) {
     const n = setupProblems().length
-    prep.textContent = n ? t('Prepare the PC · {n} points', { n }) : t('PC Setup')
+    prep.textContent = n === 1 ? t('Prepare the PC · 1 point') : n ? t('Prepare the PC · {n} points', { n }) : t('PC Setup')
   }
 }
 
@@ -4720,6 +4720,50 @@ async function autoUiZoom(): Promise<number> {
   }
 }
 
+/** The smallest a page is drawn to fit the window; below it the page scrolls rather than become unreadable. */
+const CANVAS_FIT_MIN = 0.6
+let canvasFitQueued = false
+
+/** Fits the open page in the window, once per frame at most. */
+function scheduleCanvasFit(): void {
+  if (canvasFitQueued) return
+  canvasFitQueued = true
+  requestAnimationFrame(() => {
+    canvasFitQueued = false
+    fitCanvas()
+  })
+}
+
+/**
+ * The whole page shows without scrolling, on every screen: a page taller (or wider) than the window is drawn
+ * smaller until it fits, down to [`CANVAS_FIT_MIN`]. The console keeps its own scrolling output.
+ */
+function fitCanvas(): void {
+  const canvas = el('canvas')
+  const inner = canvas?.querySelector<HTMLElement>('.canvas-inner')
+  if (!canvas || !inner) return
+  if (tab === 'Console') {
+    inner.style.zoom = ''
+    canvas.classList.remove('is-fitted')
+    return
+  }
+  inner.style.zoom = '1'
+  const fit = Math.min(1, canvas.clientHeight / canvas.scrollHeight, canvas.clientWidth / canvas.scrollWidth)
+  const zoom = Math.max(CANVAS_FIT_MIN, Math.floor(fit * 1000) / 1000)
+  inner.style.zoom = zoom < 1 ? String(zoom) : ''
+  canvas.classList.toggle('is-fitted', fit >= CANVAS_FIT_MIN)
+}
+
+/** Fits the page again when its content or the window's size changes. */
+function watchCanvasFit(): void {
+  const canvas = el('canvas')
+  const inner = canvas?.querySelector<HTMLElement>('.canvas-inner')
+  if (!canvas || !inner) return
+  new MutationObserver(scheduleCanvasFit).observe(inner, { childList: true, subtree: true, characterData: true })
+  new ResizeObserver(scheduleCanvasFit).observe(canvas)
+  scheduleCanvasFit()
+}
+
 async function applyUiScale(): Promise<void> {
   const pref = readUiScale()
   const zoom = pref === 'auto' ? await autoUiZoom() : Number(pref)
@@ -4947,7 +4991,9 @@ async function main(): Promise<void> {
   window.addEventListener('resize', () => {
     void syncWindowMaxState()
     void applyUiScale()
+    scheduleCanvasFit()
   })
+  watchCanvasFit()
 
   if (boot.notice) {
     setNotice(boot.notice + '\n' + boot.configPath, true)
@@ -4979,6 +5025,9 @@ async function main(): Promise<void> {
     .then(result => {
       hardware = result
       applyMfgDefault()
+      // The rail's "This PC" block shows on every tab, not only Play.
+      const rail = el('rail-pc')
+      if (rail) rail.innerHTML = renderRailPcInner()
       if (tab === 'Play') {
         updateFactsBar()
         updateQuickGraphics()

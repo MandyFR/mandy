@@ -248,7 +248,7 @@ enum Pagefile {
     None,
     /// System managed (on some drive, or on all of them).
     Managed,
-    /// Fixed sizes: the largest maximum in MB.
+    /// Fixed sizes: the maxima of all the files, added up, in MB.
     Custom(u64),
 }
 
@@ -257,23 +257,37 @@ fn parse_pagefile(data: &str) -> Pagefile {
     if entries.is_empty() {
         return Pagefile::None;
     }
-    let mut largest = 0;
+    let mut total = 0;
     for entry in entries {
         let parts: Vec<&str> = entry.split_whitespace().collect();
         let sizes: Vec<u64> = parts.iter().skip(1).filter_map(|p| p.parse().ok()).collect();
         if entry.starts_with('?') || sizes.is_empty() || sizes.iter().all(|&s| s == 0) {
             return Pagefile::Managed;
         }
-        largest = largest.max(*sizes.last().unwrap_or(&0));
+        total += *sizes.last().unwrap_or(&0);
     }
-    Pagefile::Custom(largest)
+    Pagefile::Custom(total)
+}
+
+/// RAM and page file together, in GB, that a run needs: a running game commits about 48 GB in all on a
+/// measured test PC (31 GB of RAM, the rest in its page file), and past Windows' commit limit allocations
+/// fail and the title stops. The precompile itself commits far less (about 6 GB with 16 processes).
+const COMMIT_NEEDED_GB: u64 = 52;
+/// The least page file asked for even with a lot of RAM: Windows and drivers expect one.
+const PAGEFILE_FLOOR_MB: u64 = 4096;
+
+/// The page file's maximum, in MB, that a custom setting needs with `ram_gb` of RAM: what RAM lacks of
+/// [`COMMIT_NEEDED_GB`], and at least [`PAGEFILE_FLOOR_MB`].
+fn pagefile_wanted_mb(ram_gb: f64) -> u64 {
+    let ram_mb = (ram_gb.max(0.0) * 1024.0) as u64;
+    (COMMIT_NEEDED_GB * 1024).saturating_sub(ram_mb).max(PAGEFILE_FLOOR_MB)
 }
 
 fn check_pagefile(facts: &Facts) -> Check {
     let title = "Windows pagefile";
     let state = reg_value(MEMORY_KEY, "PagingFiles").map(|d| parse_pagefile(&d));
-    let wanted_mb = ((facts.ram_gb.max(16.0)) * 1024.0) as u64;
-    let expected = fact("System managed or {gb} GB", [("gb", (wanted_mb.max(16384) / 1024).to_string())]);
+    let wanted_mb = pagefile_wanted_mb(facts.ram_gb);
+    let expected = fact("System managed or {gb} GB", [("gb", wanted_mb.div_ceil(1024).to_string())]);
     let measured = match &state {
         Some(Pagefile::Managed) => Some(fact("System managed", [])),
         Some(Pagefile::Custom(mb)) => Some(fact("Up to {gb} GB", [("gb", (mb / 1024).to_string())])),
@@ -282,7 +296,7 @@ fn check_pagefile(facts: &Facts) -> Check {
     };
     let check = match state {
         Some(Pagefile::Managed) => Check::new("pagefile", title, Status::Ok, "System managed: Windows grows it when the game needs more memory."),
-        Some(Pagefile::Custom(mb)) if mb >= wanted_mb.max(16384) => {
+        Some(Pagefile::Custom(mb)) if mb >= wanted_mb => {
             Check::new("pagefile", title, Status::Ok, format!("Custom, up to {} GB.", mb / 1024))
         }
         Some(Pagefile::Custom(mb)) => Check::new(
@@ -587,6 +601,11 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     checks.extend(check_preset(&facts, console, texture));
     checks.push(check_pagefile(&facts));
     checks.extend(check_nvprofile(&facts, exe, root));
+    // As Mandy did: on a PC with more than one GPU the High performance one is set for leonida.exe at once (the
+    // per-user preference, no administrator), not left as a point to fix by hand.
+    if facts.adapters >= 2 {
+        ensure_gpu_preference(exe);
+    }
     checks.extend(check_gpu_preference(&facts, exe));
     checks.extend(check_hags(&facts));
     checks.push(check_game_files(&config.paths.game_dir, &config.launch.advanced));
@@ -781,8 +800,14 @@ mod tests {
         assert_eq!(parse_pagefile(r"?:\pagefile.sys"), Pagefile::Managed);
         assert_eq!(parse_pagefile(r"C:\pagefile.sys 0 0"), Pagefile::Managed);
         assert_eq!(parse_pagefile(r"C:\pagefile.sys 16 4096"), Pagefile::Custom(4096));
-        assert_eq!(parse_pagefile(r"C:\pagefile.sys 1024 2048\0D:\pagefile.sys 8192 32768"), Pagefile::Custom(32768));
+        // Several files: their maxima add up.
+        assert_eq!(parse_pagefile(r"C:\pagefile.sys 1024 2048\0D:\pagefile.sys 8192 32768"), Pagefile::Custom(34816));
         assert_eq!(parse_pagefile(""), Pagefile::None);
+        // RAM and page file together reach 52 GB, with at least 4 GB of page file.
+        assert_eq!(pagefile_wanted_mb(16.0), 36 * 1024);
+        assert_eq!(pagefile_wanted_mb(32.0), 20 * 1024);
+        assert_eq!(pagefile_wanted_mb(39.0), 13 * 1024);
+        assert_eq!(pagefile_wanted_mb(64.0), 4096);
     }
 
     #[test]

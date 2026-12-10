@@ -558,6 +558,12 @@ dd {
   scrollbar-gutter: stable;
 }
 
+/* The page fits the window (fitCanvas in main.ts): no scrollbar and no gutter kept for one. */
+.canvas.is-fitted {
+  overflow-y: hidden;
+  scrollbar-gutter: auto;
+}
+
 .canvas.is-console {
   overflow: hidden;
   display: flex;

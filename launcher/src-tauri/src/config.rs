@@ -163,7 +163,7 @@ impl Config {
                 leonida_exe,
                 data_dir,
                 bindings,
-                cache_dir: from_env("LEONIDA_CACHE_DIR").unwrap_or_else(|| base.join("cache")),
+                cache_dir: from_env("LEONIDA_CACHE_DIR").unwrap_or_else(|| default_cache_dir(beside, base)),
                 shader_replace: from_env("LEONIDA_SHADER_REPLACE").unwrap_or_default(),
             },
             ..Self::default()
@@ -345,6 +345,19 @@ fn default_data_dir(beside: Option<&Path>, game_dir: &Path, base: &Path) -> Path
     base.join("data")
 }
 
+/// Where the pipelines and shaders live when nothing says: the package's `cache\` (beside the `data\` that holds the
+/// game's id, the parent of `bin\`), the folder the package's `.bat` files use, so the launcher and a start without
+/// it share one warm cache; else the launcher's config folder.
+fn default_cache_dir(beside: Option<&Path>, base: &Path) -> PathBuf {
+    beside
+        .into_iter()
+        .flat_map(|dir| [dir.parent().map(Path::to_path_buf), Some(dir.to_path_buf())])
+        .flatten()
+        .find(|root| root.is_absolute() && root.join("data").join(TITLE_ID).is_dir())
+        .map(|root| root.join("cache"))
+        .unwrap_or_else(|| base.join("cache"))
+}
+
 pub fn data_dir(path: &Path) -> Result<PathBuf> {
     let dir = writable_dir(path)?;
     writable_dir(&dir.join("7952987A"))?;
@@ -409,6 +422,19 @@ pub fn migrate_core_exe(paths: &mut Paths, _beside: Option<&Path>) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn cache_folder_is_the_packages_one_the_bat_files_use() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("pkg").join("bin");
+        let base = root.path().join("base");
+        std::fs::create_dir_all(&bin).unwrap();
+        // No package data yet: the launcher's own.
+        assert_eq!(super::default_cache_dir(Some(&bin), &base), base.join("cache"));
+        std::fs::create_dir_all(root.path().join("pkg").join("data").join("7952987A")).unwrap();
+        assert_eq!(super::default_cache_dir(Some(&bin), &base), root.path().join("pkg").join("cache"));
+        assert_eq!(super::default_cache_dir(None, &base), base.join("cache"));
+    }
 
     #[test]
     fn data_folder_is_the_packages_never_the_game_dumps_own() {
