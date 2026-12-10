@@ -694,10 +694,12 @@ pub(crate) fn ended(unmade: usize, unkept: usize) -> Result<()> {
 }
 
 /// Leonida (this base): of the `of` pipelines the store was given, how many it did not keep: none counted when no
-/// manifest names what it keeps (`manifest`: off, or no blobs folder, so it keeps nothing by design), all of them
-/// when it did not end well (`ended_well`).
-fn unkept(of: usize, kept: usize, ended_well: bool, manifest: bool) -> usize {
-    match (ended_well, manifest) {
+/// manifest names what it keeps (`manifest`: off, or no blobs folder, so it keeps nothing by design), nor with
+/// `LEONIDA_WARM_DONE_ALL=1` (`done_all`: pipelines with no host pipeline are marked made then, as Mandy's switch
+/// does, and the store, which keeps only a host pipeline's blob, cannot keep them; its report does not tell them from
+/// one it did not keep); all of them when it did not end well (`ended_well`).
+fn unkept(of: usize, kept: usize, ended_well: bool, manifest: bool, done_all: bool) -> usize {
+    match (ended_well, manifest && !done_all) {
         (false, _) => of,
         (true, true) => of.saturating_sub(kept),
         (true, false) => 0,
@@ -925,6 +927,7 @@ fn store_as_blobs(
         there.len(),
         well,
         known::manifest_switched_on() && known::blobs_folder(),
+        done_all(),
     )
 }
 
@@ -2301,15 +2304,43 @@ d x
         assert!(ended(0, 0).is_ok());
         assert!(ended(4, 0).is_err(), "workers stopped with pipelines left");
         assert!(ended(0, 3).is_err(), "the store did not keep them all");
-        assert_eq!(unkept(10, 10, true, true), 0);
-        assert_eq!(unkept(10, 7, true, true), 3);
+        assert_eq!(unkept(10, 10, true, true, false), 0);
+        assert_eq!(unkept(10, 7, true, true, false), 3);
         assert_eq!(
-            unkept(10, 0, true, false),
+            unkept(10, 0, true, false, false),
             0,
             "no manifest names what it keeps"
         );
-        assert_eq!(unkept(10, 4, false, true), 10, "it did not end well");
-        assert_eq!(unkept(10, 0, false, false), 10, "it did not end well");
+        assert_eq!(unkept(10, 4, false, true, false), 10, "it did not end well");
+        assert_eq!(
+            unkept(10, 0, false, false, false),
+            10,
+            "it did not end well"
+        );
+    }
+
+    /// Leonida (this base, review A4 m1): with `LEONIDA_WARM_DONE_ALL=1` a pipeline with no host pipeline is marked
+    /// made, as Mandy's switch does, and goes to the store, which keeps only a host pipeline's blob: what the store
+    /// did not keep then fails no precompile (every first start was noted `failed`, and gave up after two). A store
+    /// that did not end well still counts all of them, and so do pipelines left unmade.
+    #[test]
+    fn with_done_all_what_the_store_did_not_keep_fails_no_precompile() {
+        assert_eq!(
+            unkept(10, 7, true, true, true),
+            0,
+            "pipelines with no host pipeline, marked made by the switch"
+        );
+        assert!(ended(0, unkept(10, 7, true, true, true)).is_ok());
+        assert_eq!(unkept(10, 7, false, true, true), 10, "it did not end well");
+        assert!(
+            ended(2, unkept(10, 10, true, true, true)).is_err(),
+            "pipelines left unmade"
+        );
+        assert_eq!(
+            unkept(10, 7, true, true, false),
+            3,
+            "without the switch, as before"
+        );
     }
 
     /// Leonida (this base): with no blobs folder at all (`LEONIDA_PIPELINE_BLOBS=0`, or no adapter or driver
