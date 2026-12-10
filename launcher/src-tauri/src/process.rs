@@ -986,8 +986,10 @@ mod tests {
         fs::create_dir_all(mfg.parent().unwrap()).unwrap();
         fs::write(&mfg, b"dll").unwrap();
 
+        // Off by default (only an RTX 20/30 turns it on, in the launcher's first start): on for this test.
         let mut launch = config::LaunchOptions::default();
-        assert!(launch.use_mfg_unlocker);
+        assert!(!launch.use_mfg_unlocker);
+        launch.use_mfg_unlocker = true;
         assert_eq!(
             resolve_mfg_unlocker(&root, &game, &launch, false).unwrap(),
             None

@@ -963,7 +963,8 @@ function renderFirstRunSetup(): string {
 }
 
 function renderMfgBannerOnPlay(): string {
-  if (!isNvidiaGpu()) return ''
+  // Only an RTX 20/30 has a use for MFG-Unlocker (isRtx20or30): every other card sees no banner for it.
+  if (!isNvidiaGpu() || !isRtx20or30()) return ''
   const stack = dlssFgStackState()
   const fgVal = settingValue('frame_generation')
   const fgActive = fgVal !== 'default' && fgVal !== 'off'
