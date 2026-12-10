@@ -41,7 +41,8 @@ fn wanted(value: Option<&std::ffi::OsStr>) -> bool {
 /// Bytes of a thunk page one thunk, its constant and its unwind data take.
 const SLOT: usize = 128;
 
-/// Sites remembered (patched or refused); past this, sites stay emulated.
+/// Sites remembered (patched or refused); past this, sites stay emulated
+/// and [`patch`] returns at once.
 const SITES: usize = 64;
 
 /// The prolog: `lea rsp, [rsp - 16]`, which moves the stack pointer
@@ -187,7 +188,7 @@ pub(super) use host::{configure, patch, resumes};
 #[cfg(windows)]
 mod host {
     use super::{Layout, SITES, SLOT, SWITCH, layout, site_bytes, span};
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         FlushInstructionCache, IMAGE_RUNTIME_FUNCTION_ENTRY, IMAGE_RUNTIME_FUNCTION_ENTRY_0,
         RtlAddFunctionTable,
@@ -201,8 +202,15 @@ mod host {
     /// Whether sites are patched (read once, before the title runs).
     static ON: AtomicBool = AtomicBool::new(false);
     /// Sites tried: the address shifted left by one, the low bit set when
-    /// its bytes are (being) replaced by the call; 0 when free.
+    /// its bytes are (being) replaced by the call; 0 when free. A site takes
+    /// its entry before anything is placed for it, so each site is tried
+    /// once.
     static TRIED: [AtomicU64; SITES] = [const { AtomicU64::new(0) }; SITES];
+    /// Set when [`TRIED`] has no free entry: every site not in it stays
+    /// emulated, and [`patch`] returns at once.
+    static FULL: AtomicBool = AtomicBool::new(false);
+    /// Sites whose bytes became a call.
+    static PATCHED: AtomicU32 = AtomicU32::new(0);
     /// The thunk page in use, and the bytes of it taken (only the thread
     /// holding `REPLACING` touches them).
     static PAGE: AtomicU64 = AtomicU64::new(0);
@@ -223,11 +231,19 @@ mod host {
             .map(|v| v & 1 == 1)
     }
 
-    fn remember(at: u64, patched: bool) -> bool {
-        let value = at << 1 | u64::from(patched);
+    /// Takes a free entry of [`TRIED`] for `at`, not patched yet; false
+    /// when none is free.
+    fn reserve(at: u64) -> bool {
         TRIED
             .iter()
-            .any(|s| s.compare_exchange(0, value, Relaxed, Relaxed).is_ok())
+            .any(|s| s.compare_exchange(0, at << 1, Relaxed, Relaxed).is_ok())
+    }
+
+    /// Marks `at`'s entry patched, before its bytes change.
+    fn mark_patched(at: u64) -> bool {
+        TRIED
+            .iter()
+            .any(|s| s.compare_exchange(at << 1, at << 1 | 1, Relaxed, Relaxed).is_ok())
     }
 
     fn forget_patch(at: u64) {
@@ -257,32 +273,44 @@ mod host {
         len: u8,
         index: u8,
     ) {
-        if !ON.load(Relaxed) || tried(at).is_some() {
+        if !ON.load(Relaxed) || FULL.load(Relaxed) || tried(at).is_some() {
             return;
         }
         if super::super::REPLACING.swap(true, std::sync::atomic::Ordering::Acquire) {
             return;
         }
         if tried(at).is_none() {
-            // SAFETY: forwarded from the caller; this thread holds `REPLACING`.
-            match unsafe { replace(at, next, dst, src, len, index) } {
-                Ok(()) => tracing::debug!(
-                    at = format_args!("{at:#x}"),
-                    "console instruction: insertq calls a native thunk"
-                ),
-                Err(why) => {
-                    remember(at, false);
-                    tracing::debug!(
+            if !reserve(at) {
+                // Once: the table is full, every further site stays emulated.
+                if !FULL.swap(true, Relaxed) {
+                    tracing::info!(
+                        patched = PATCHED.load(Relaxed),
+                        sites = SITES,
+                        "perf: insertq sites patched to native thunks; the table is full, further sites stay emulated"
+                    );
+                }
+            } else {
+                // SAFETY: forwarded from the caller; this thread holds `REPLACING`.
+                match unsafe { replace(at, next, dst, src, len, index) } {
+                    Ok(()) => {
+                        PATCHED.fetch_add(1, Relaxed);
+                        tracing::debug!(
+                            at = format_args!("{at:#x}"),
+                            "console instruction: insertq calls a native thunk"
+                        );
+                    }
+                    Err(why) => tracing::debug!(
                         at = format_args!("{at:#x}"),
                         "console instruction: insertq left to emulation: {why}"
-                    );
+                    ),
                 }
             }
         }
         super::super::REPLACING.store(false, std::sync::atomic::Ordering::Release);
     }
 
-    /// [`patch`]'s work, `REPLACING` held.
+    /// [`patch`]'s work, `REPLACING` held and `at`'s entry of [`TRIED`]
+    /// taken (left unpatched when this fails).
     unsafe fn replace(
         at: u64,
         next: u64,
@@ -308,10 +336,10 @@ mod host {
         let mut old = [0u8; 8];
         // SAFETY: the instruction's bytes, which the processor fetched.
         unsafe { std::ptr::copy_nonoverlapping(at as *const u8, old.as_mut_ptr(), n) };
-        // Remembered before the bytes change, so that a thread reading them
-        // after resumes ([`resumes`]).
-        if !remember(at, true) {
-            return Err("no slot left to remember it");
+        // Marked before the bytes change, so that a thread that faulted on
+        // the old bytes and reads the new ones resumes ([`resumes`]).
+        if !mark_patched(at) {
+            return Err("its entry was lost");
         }
         // SAFETY: `start..start + width` holds the site, in an image's code.
         let written =
@@ -474,6 +502,39 @@ mod host {
         impl Drop for Replacing {
             fn drop(&mut self) {
                 REPLACING.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+
+        /// Never called: image code whose address a test passes as a site.
+        #[inline(never)]
+        fn not_a_site(x: u64) -> u64 {
+            std::hint::black_box(x).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17)
+        }
+
+        /// With every entry of `TRIED` taken by other sites, a new site
+        /// places nothing (no slot, no function table, no protection
+        /// change), at its first execution or any later one.
+        #[test]
+        fn a_full_table_places_nothing() {
+            use super::{FULL, ON, TRIED, patch};
+            let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+            let at = not_a_site as *const () as usize as u64;
+            let at = (at + 15) & !15;
+            for (i, s) in TRIED.iter().enumerate() {
+                s.store((0x10_0000 + i as u64 * 16) << 1, Relaxed);
+            }
+            let (page, used) = (PAGE.load(Relaxed), USED.load(Relaxed));
+            ON.store(true, Relaxed);
+            for _ in 0..3 {
+                // SAFETY: never reaches the site's bytes: the table is full.
+                unsafe { patch(at, at + 7, 1, 2, 8, 0) };
+                assert_eq!((PAGE.load(Relaxed), USED.load(Relaxed)), (page, used), "nothing placed");
+            }
+            assert!(FULL.load(Relaxed), "the table is noted full");
+            ON.store(false, Relaxed);
+            FULL.store(false, Relaxed);
+            for s in &TRIED {
+                s.store(0, Relaxed);
             }
         }
 
