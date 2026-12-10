@@ -558,9 +558,18 @@ fn is_log_text(path: &Path) -> bool {
 
 /// The text files the layer keeps beside its compiled pipelines, which a
 /// report on pipelines compiled again or drawn wrong needs and which are in
-/// no logs folder: the static samplers' order (Wine) and the pipelines
-/// lists.
-const PIPELINE_NOTES: [&str; 3] = ["static-samplers.txt", "quad-pipelines.txt", "drawn-pipelines.txt"];
+/// no logs folder: Mandy's lists (the early list, the slow list), the
+/// precompile's bad list, the first start's note, the recipes not found,
+/// the store's failures and the tags.
+const PIPELINE_NOTES: [&str; 7] = [
+    "early-pipelines.txt",
+    "slow-pipelines.txt",
+    "warm-bad.txt",
+    "recipes-done.txt",
+    "recipes-missing.txt",
+    "library-failed.txt",
+    "pipeline-tags.txt",
+];
 /// The largest of them taken: they are lists of names, a few hundred KB.
 const PIPELINE_NOTE_MAX: u64 = 8 << 20;
 
@@ -1100,9 +1109,9 @@ mod contents_tests {
         assert_eq!(pipeline_dirs(None, None, root), [root.join("cache").join("pipelines")]);
     }
 
-    /// `static-samplers.txt` and the pipelines lists are taken from the
-    /// first folder that has each, redacted like every text; the compiled
-    /// pipelines beside them are not.
+    /// The pipelines' text lists (Mandy's: the early list, the slow list, the precompile's bad list, the first
+    /// start's note, the recipes not found, the store's failures, the tags) are taken from the first folder that has
+    /// each, redacted like every text; the book, the compiled pipelines and beta's old lists beside them are not.
     #[test]
     fn the_notes_beside_the_pipelines_are_taken_and_nothing_else_there() {
         let root = scratch("notes");
@@ -1110,20 +1119,32 @@ mod contents_tests {
         for dir in [&first, &second] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        std::fs::write(second.join("static-samplers.txt"), "second").unwrap();
-        std::fs::write(first.join("quad-pipelines.txt"), r"C:\Users\Example Name\x").unwrap();
-        std::fs::write(second.join("quad-pipelines.txt"), "not this one").unwrap();
-        std::fs::write(first.join("created-pipelines.bin"), [0u8; 8]).unwrap();
+        std::fs::write(second.join("early-pipelines.txt"), "second").unwrap();
+        std::fs::write(first.join("warm-bad.txt"), r"C:\Users\Example Name\x").unwrap();
+        std::fs::write(second.join("warm-bad.txt"), "not this one").unwrap();
+        std::fs::write(first.join("known-pipelines.bin"), [0u8; 8]).unwrap();
+        std::fs::write(first.join("drawn-pipelines.txt"), "beta's").unwrap();
         let mut entries = Vec::new();
         add_pipeline_notes(&mut entries, &[first, second, root.join("missing")]);
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(
             entries,
             [
-                ("cache/pipelines/static-samplers.txt".to_owned(), b"second".to_vec()),
-                ("cache/pipelines/quad-pipelines.txt".to_owned(), br"C:\Users\<user>\x".to_vec()),
+                ("cache/pipelines/early-pipelines.txt".to_owned(), b"second".to_vec()),
+                ("cache/pipelines/warm-bad.txt".to_owned(), br"C:\Users\<user>\x".to_vec()),
             ]
         );
-        assert!(PIPELINE_NOTES.contains(&"static-samplers.txt"));
+        assert_eq!(
+            PIPELINE_NOTES.as_slice(),
+            [
+                "early-pipelines.txt",
+                "slow-pipelines.txt",
+                "warm-bad.txt",
+                "recipes-done.txt",
+                "recipes-missing.txt",
+                "library-failed.txt",
+                "pipeline-tags.txt",
+            ]
+        );
     }
 }
