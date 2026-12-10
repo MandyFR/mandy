@@ -866,6 +866,103 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
 }
 
 #[cfg(test)]
+mod graphics_queue_calls_tests {
+    /// Byte ranges of `source` inside the parentheses of each call of
+    /// `name(`.
+    fn call_spans(source: &str, name: &str) -> Vec<(usize, usize)> {
+        let mut spans = Vec::new();
+        let mut from = 0;
+        while let Some(at) = source[from..].find(name).map(|i| from + i) {
+            let open = at + name.len() - 1;
+            let mut depth = 0usize;
+            let mut end = source.len();
+            for (i, c) in source[open..].char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = open + i;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            spans.push((open, end));
+            from = open + 1;
+        }
+        spans
+    }
+
+    /// The body of `fn name`, from its name to the closing brace at its
+    /// indentation.
+    fn fn_span(source: &str, name: &str) -> (usize, usize) {
+        let at = source.find(&format!("fn {name}(")).expect("the function");
+        let line_start = source[..at].rfind('\n').map_or(0, |i| i + 1);
+        let indent = &source[line_start..at];
+        let indent = &indent[..indent.len() - indent.trim_start().len()];
+        let close = format!("\n{indent}}}");
+        let end = at + source[at..].find(&close).expect("its end");
+        (at, end)
+    }
+
+    /// Every call that sends to, signals, waits on or maps tiles on the
+    /// graphics queue goes through `Host::with_queue` (which holds the
+    /// graphics queue's lock), and every Present through
+    /// `Host::present_swap_chain`, in host.rs and dlssfg.rs: a new call
+    /// outside them would race frame generation's Present in the driver.
+    /// The only calls allowed outside are on queues that are not the
+    /// graphics one (the copy queue, the compute queue by name).
+    #[test]
+    fn graphics_queue_calls_hold_its_lock() {
+        let host = include_str!("host.rs");
+        let sources = [("host.rs", host), ("dlssfg.rs", include_str!("dlssfg.rs"))];
+        let methods = ["ExecuteCommandLists", "Signal", "Wait", "UpdateTileMappings"];
+        let not_graphics = ["self.copy_queue", "self.queues[crate::queues::COMPUTE]"];
+        let present = fn_span(host, "present_swap_chain");
+        let mut outside = Vec::new();
+        for (file, source) in sources {
+            let locked = call_spans(source, "with_queue(");
+            let line_of = |at: usize| source[..at].matches('\n').count() + 1;
+            let is_comment = |at: usize| {
+                let start = source[..at].rfind('\n').map_or(0, |i| i + 1);
+                source[start..at].trim_start().starts_with("//")
+            };
+            for method in methods {
+                let call = format!(".{method}(");
+                for (at, _) in source.match_indices(&call) {
+                    if is_comment(at) {
+                        continue;
+                    }
+                    let receiver_start = source[..at]
+                        .rfind(|c: char| c.is_whitespace() || c == '(' || c == '{' || c == ';' || c == '|')
+                        .map_or(0, |i| i + 1);
+                    let receiver = &source[receiver_start..at];
+                    let in_lock = locked.iter().any(|&(a, b)| a < at && at < b);
+                    if !in_lock && !not_graphics.contains(&receiver) {
+                        outside.push(format!("{file}:{} {receiver}{call}", line_of(at)));
+                    }
+                }
+            }
+            // Built here, so that this test's own text holds no call.
+            for call in ["Present", "Present1"].map(|m| format!(".{m}(")) {
+                for (at, _) in source.match_indices(&call) {
+                    let inside = file == "host.rs" && present.0 < at && at < present.1;
+                    if !is_comment(at) && !inside {
+                        outside.push(format!("{file}:{} {call}", line_of(at)));
+                    }
+                }
+            }
+        }
+        assert!(outside.is_empty(), "graphics queue calls outside its lock: {outside:#?}");
+        // The scan finds what it looks for.
+        assert!(call_spans(host, "with_queue(").len() >= 10);
+        assert!(host[present.0..present.1].contains(&format!(".{}(", "Present")));
+    }
+}
+
+#[cfg(test)]
 mod oversized_generation_tests {
     use super::{downscaled, oversized_generation_warning};
 
