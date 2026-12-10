@@ -1804,7 +1804,8 @@ fn script_exit(seconds: f32) {
         .name("leonida-script-exit".into())
         .spawn(move || {
             std::thread::sleep(wait);
-            std::process::exit(0);
+            // As the window's close: the title suspends, the compiled pipelines are kept.
+            leonida_hle::modules::lifecycle::end_run("a script ended the run");
         });
 }
 

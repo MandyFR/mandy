@@ -401,6 +401,14 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     });
 }
 
+/// Ends the run as the window's close does (`why` goes to the log): the
+/// title suspends, then the pads are released and the compiled pipelines
+/// kept for the next run before the process ends. For a script's
+/// `leonida.exit`.
+pub fn end_run(why: &'static str) {
+    end_title(why, Box::new(|| {}));
+}
+
 /// Set in the environment of a relaunched `leonida`: an inherited handle
 /// of the process it replaces.
 const RELAUNCHED_FROM: &str = "LEONIDA_RELAUNCHED_FROM";
