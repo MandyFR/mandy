@@ -325,13 +325,12 @@ fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<Check> {
     if facts.vendor != 0x10de || !exe.is_file() {
         return None;
     }
-    let title = "NVIDIA shader cache profile";
-    let code = command(exe).current_dir(root).arg("nvprofile").status().ok()?.code();
-    Some(match code {
-        Some(0) => Check::new("nvprofile", title, Status::Ok, "The driver's shader heap is raised for leonida.exe (fewer 0x887A0005 device resets)."),
-        Some(2) => Check::new("nvprofile", title, Status::Warn, "The driver's shader heap is at its default 512 MB: 8 GB cards can hit 0x887A0005 device resets.")
-            .fix("Apply NVIDIA profile", true, false),
-        _ => Check::new("nvprofile", title, Status::Info, "Could not be checked."),
+    let title = "NVIDIA shader heap";
+    Some(match crate::process::nv_heap_check(exe, root) {
+        Some(0) => Check::new("nvprofile", title, Status::Ok, "Raised for leonida.exe (no 0x887A0005 device resets from a full heap)."),
+        Some(1) => Check::new("nvprofile", title, Status::Bad, "At the driver's 512 MiB: the game fills it and the device is lost (0x887A0005). PLAY asks to raise it.")
+            .fix("Raise it", true, false),
+        _ => return None,
     })
 }
 
@@ -521,10 +520,15 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
             Ok("Hardware-accelerated GPU scheduling turned on. Restart Windows to apply it.".into())
         }
         "nvprofile" => {
-            if crate::process::run_nvprofile_elevated(exe, root) {
-                Ok("NVIDIA shader cache profile applied.".into())
+            // Asked on purpose: a prompt declined at PLAY is asked again from here on.
+            if let Some(mark) = crate::process::nv_mark("nv-heap-declined.txt") {
+                let _ = fs::remove_file(mark);
+            }
+            let mb = crate::process::nv_heap_mb();
+            if crate::process::run_nvprofile_elevated(exe, root, mb) == Some(0) {
+                Ok(format!("NVIDIA's shader heap is {mb} MiB for this game."))
             } else {
-                bail!("The NVIDIA profile was not applied (administrator approval canceled or failed).")
+                bail!("NVIDIA's shader heap was not raised (administrator approval declined or failed).")
             }
         }
         "gpupref" => {

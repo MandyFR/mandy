@@ -78,44 +78,88 @@ fn ps_single_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
+/// leonida.exe's command for NVIDIA's shader heap (Mandy's `nv-profile`): `--check` answers 0 when the heap is
+/// raised for the game, 1 when it is the driver's 512 MiB, 2 without an NVIDIA driver (or on a leonida.exe that
+/// does not know the command); `--mb N` writes Mandy's own driver profile, as administrator.
+const NV_PROFILE: &str = "nv-profile";
+
+/// Mandy's sizes: 1 GiB on cards of 8 GB or less (it comes out of the textures' memory), 2 GiB above.
+pub(crate) fn nv_heap_mb_for(vram_bytes: Option<usize>) -> u32 {
+    match vram_bytes {
+        Some(bytes) if bytes as u64 > 8 << 30 => 2048,
+        _ => 1024,
+    }
+}
+
+pub(crate) fn nv_heap_mb() -> u32 {
+    nv_heap_mb_for(crate::hardware::detect().vram())
+}
+
+/// `%LOCALAPPDATA%\Leonida\<name>`: Mandy's marks (nv-heap-declined.txt: the prompt was declined, not asked again
+/// until it is deleted; nv-profile-set.txt: the size written).
+pub(crate) fn nv_mark(name: &str) -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|local| PathBuf::from(local).join("Leonida").join(name))
+}
+
+/// `leonida.exe nv-profile --check`'s exit code.
+pub(crate) fn nv_heap_check(exe: &Path, root: &Path) -> Option<i32> {
+    command(exe).current_dir(root).args([NV_PROFILE, "--check"]).stdout(Stdio::null()).stderr(Stdio::null()).status().ok()?.code()
+}
+
+/// `leonida.exe nv-profile --mb <mb>` as administrator: its exit code, or None when Windows' prompt was declined.
 #[cfg(windows)]
-pub(crate) fn run_nvprofile_elevated(exe: &Path, root: &Path) -> bool {
+pub(crate) fn run_nvprofile_elevated(exe: &Path, root: &Path, mb: u32) -> Option<i32> {
     let script = format!(
-        "$p = Start-Process -FilePath {} -ArgumentList 'nvprofile' -WorkingDirectory {} -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
+        "try {{ $p = Start-Process -FilePath {} -ArgumentList '{NV_PROFILE}','--mb','{mb}' -WorkingDirectory {} -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop; exit $p.ExitCode }} catch {{ exit 1223 }}",
         ps_single_quote(&exe.to_string_lossy()),
         ps_single_quote(&root.to_string_lossy()),
     );
-    command("powershell.exe")
+    let code = command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
         .status()
-        .is_ok_and(|s| s.success() || s.code() == Some(3))
+        .ok()?
+        .code()?;
+    (code != 1223).then_some(code)
 }
 
 #[cfg(not(windows))]
-pub(crate) fn run_nvprofile_elevated(_exe: &Path, _root: &Path) -> bool {
-    false
+pub(crate) fn run_nvprofile_elevated(_exe: &Path, _root: &Path, _mb: u32) -> Option<i32> {
+    None
 }
 
-/// Silently ensures the NVIDIA driver shader-heap profile is registered for
-/// `leonida.exe` before launching Play; prompts UAC once only when exit code 2
-/// indicates the profile needs administrator privileges to be created/updated.
+/// Before PLAY, as Mandy's play script did: on an NVIDIA card whose heap is not raised yet, Windows' administrator
+/// prompt asks to raise it (1 GiB, 2 GiB above 8 GB). The game starts whatever the answer; a declined prompt is not
+/// asked again until nv-heap-declined.txt is deleted (Prepare the PC's button asks again). LEONIDA_NV_PROFILE=0:
+/// never asked.
 fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
-    let is_nvidia = crate::hardware::detect()
-        .gpu
-        .is_some_and(|gpu| gpu.to_ascii_lowercase().contains("nvidia"));
-    if !is_nvidia || !exe.is_file() {
+    if std::env::var("LEONIDA_NV_PROFILE").is_ok_and(|v| v == "0") || !exe.is_file() {
         return;
     }
-    let Ok(status) = command(exe).current_dir(root).arg("nvprofile").status() else {
+    if nv_mark("nv-heap-declined.txt").is_some_and(|mark| mark.is_file()) {
         return;
-    };
-    if status.code() == Some(2) {
-        output.message("Applying NVIDIA driver shader profile (UAC prompt)…");
-        output.note("NVIDIA driver shader heap profile needs one-time administrator approval.");
-        if run_nvprofile_elevated(exe, root) {
-            output.note("NVIDIA driver shader heap profile applied.");
-        } else {
-            output.note("Skipped NVIDIA driver shader heap profile (elevation canceled or failed); continuing launch.");
+    }
+    if nv_heap_check(exe, root) != Some(1) {
+        return;
+    }
+    let mb = nv_heap_mb();
+    output.message(format!("Raising NVIDIA's shader heap to {mb} MiB (Windows asks)…"));
+    output.note(format!("NVIDIA's shader heap is 512 MiB, and the game fills it (device lost, 0x887A0005). Windows asks to raise it to {mb} MiB."));
+    match run_nvprofile_elevated(exe, root, mb) {
+        Some(0) => {
+            if let Some(mark) = nv_mark("nv-profile-set.txt") {
+                let _ = mark.parent().map(fs::create_dir_all);
+                let _ = fs::write(&mark, format!("{mb}"));
+            }
+            output.note(format!("NVIDIA's shader heap is {mb} MiB for this game from now on."));
+        }
+        declined => {
+            if declined.is_none()
+                && let Some(mark) = nv_mark("nv-heap-declined.txt")
+            {
+                let _ = mark.parent().map(fs::create_dir_all);
+                let _ = fs::write(&mark, "declined");
+            }
+            output.note("Not raised (declined or refused): a lost device (0x887A0005) is to be expected, above all with ray tracing. Prepare the PC asks again.");
         }
     }
 }
@@ -612,18 +656,18 @@ impl Runner {
                     .arg("--pipelines");
             }
             Kind::Profile => {
-                first.arg("nvprofile");
+                first.args([NV_PROFILE, "--check"]);
             }
         };
         let report = self.execute(first, output)?;
         if kind == Kind::Profile
-            && report.exit.code() == Some(2)
+            && report.exit.code() == Some(1)
             && !self.active.lock().unwrap().cancelled
         {
-            output.message("Applying NVIDIA shader profile (UAC prompt)…");
-            if run_nvprofile_elevated(&config.paths.leonida_exe, root) {
+            output.message("Raising NVIDIA's shader heap (Windows asks)…");
+            if run_nvprofile_elevated(&config.paths.leonida_exe, root, nv_heap_mb()) == Some(0) {
                 let mut recheck = prepare_command(config, root, kind)?;
-                recheck.arg("nvprofile");
+                recheck.args([NV_PROFILE, "--check"]);
                 return self.execute(recheck, output);
             }
         }
@@ -947,7 +991,15 @@ mod tests {
     }
 
     #[test]
-    fn precompile_progress_reads_mandys_lines() {
+    fn nv_heap_size_is_mandys() {
+        assert_eq!(nv_heap_mb_for(Some(8 << 30)), 1024);
+        assert_eq!(nv_heap_mb_for(Some((8 << 30) - 1)), 1024);
+        assert_eq!(nv_heap_mb_for(Some((12usize) << 30)), 2048);
+        assert_eq!(nv_heap_mb_for(None), 1024);
+    }
+
+    #[test]
+        fn precompile_progress_reads_mandys_lines() {
         assert_eq!(
             precompile_progress("@progress pipelines 120 93505 340"),
             Some(("pipelines", 120, 93505, 340))
