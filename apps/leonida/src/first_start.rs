@@ -617,6 +617,31 @@ mod tests {
         assert_eq!(note, "started L;done L");
     }
 
+    /// Leonida (this base): a start whose note holds two failures for this list and build (`failed <id>` twice) gives
+    /// up, as `ensure` runs it: nothing asked but the identity (no import, no pipelines made, the manifest's look not
+    /// taken), nothing noted, and the "failed twice" line said, not the line of a start with nothing to make.
+    #[test]
+    fn a_start_after_two_failures_makes_nothing_and_says_so() {
+        let root = sides_root("gave-up");
+        let text = side_output(&root, "gave-up", "steps", &[]);
+        let _ = std::fs::remove_dir_all(&root);
+        let said = text
+            .lines()
+            .find_map(|l| l.strip_prefix("steps "))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert_eq!(
+            said.trim(),
+            "identity+locked+folder#failed L-B1;failed L-B1",
+            "{text}"
+        );
+        let gave_up = text
+            .lines()
+            .filter(|l| l.starts_with("The pipeline list's precompile failed twice on this PC"))
+            .count();
+        assert_eq!(gave_up, 1, "{text}");
+        assert!(!text.lines().any(|l| l.starts_with(NOTHING_DUE)), "{text}");
+    }
+
     /// A first start's steps that note what they are asked, and how ([`ensure_with`]).
     struct Noted {
         /// What the identity is.
@@ -928,6 +953,27 @@ mod tests {
                 "-".to_owned()
             };
             println!("{what} {} {real}", u8::from(none));
+            return;
+        }
+        if mode == "gave-up" {
+            // `ensure` with noted steps, the note holding two failures for this list and build.
+            let (game, list) = (root.join("title").join("title.exe"), root.join("list.bin"));
+            let hash = list_id(&list).unwrap();
+            let path = note_path(&game).unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("failed {hash}-B1\nfailed {hash}-B1\n")).unwrap();
+            let mut steps = Noted {
+                identity: "B1",
+                blobs: true,
+                asked: Vec::new(),
+            };
+            ensure_with(&game, &list, &mut steps);
+            let note = std::fs::read_to_string(&path).unwrap().replace(&hash, "L");
+            println!(
+                "{what} {}#{}",
+                steps.asked.join(","),
+                note.lines().collect::<Vec<_>>().join(";")
+            );
             return;
         }
         if mode == "steps" || mode == "no-blobs" {
