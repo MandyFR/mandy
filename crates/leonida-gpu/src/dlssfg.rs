@@ -2068,7 +2068,7 @@ mod give_up_tests {
         slots[Generator::Fsr.index()].set("gone".into()).unwrap();
         // MVFG and DittoSR generate, but are only ever named.
         assert_eq!(pick(0, 2, can(&slots), generates(&slots)), (Generator::Dlss, 0));
-        // FSR that can (offered) but generates none is not taken either.
+        // FSR that can (offered) but generates none is chosen with 0 frames: no generation.
         let fsr_only = |g| g == Generator::Fsr;
         assert_eq!(pick(0, 2, fsr_only, |_| None), (Generator::Fsr, 0));
     }
