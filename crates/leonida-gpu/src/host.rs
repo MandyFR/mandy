@@ -19709,6 +19709,23 @@ pub(crate) mod pix_test_support {
     }
 }
 
+/// Leonida: Mandy's `Host::driver` and `Host::adapter_vendor_id` (`host.rs`, as it was before the fork), which
+/// the book (`pipeline::known`) and the pipeline blobs (`pipeline::library`) read.
+impl Host {
+    /// The driver's version, as the system counts it (0: not known).
+    pub(crate) fn driver(&self) -> i64 {
+        let adapter = self.adapter.as_ref();
+        // SAFETY: a plain query.
+        adapter.map_or(0, |a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0))
+    }
+
+    /// PCI vendor ID of the adapter running the host device.
+    pub(crate) fn adapter_vendor_id(&self) -> Option<u32> {
+        // SAFETY: a plain query on the adapter kept with this device.
+        unsafe { self.adapter.as_ref()?.GetDesc1() }.ok().map(|desc| desc.VendorId)
+    }
+}
+
 #[cfg(test)]
 mod nvidia_driver_version_tests {
     use super::Host;

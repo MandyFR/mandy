@@ -41,6 +41,7 @@ cc = "1"
 
 [dev-dependencies]
 leonida-shader = { workspace = true, features = ["host"] }
+tempfile.workspace = true
 
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).

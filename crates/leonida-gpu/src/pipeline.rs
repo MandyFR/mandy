@@ -216,14 +216,14 @@ impl Shader {
                         "shader: translated"
                     ),
                     // One of the title's known ones (#81): counted, and said in one line for all.
-                    Err(e) if known::harmless(self.stage, &self.hash, e) => {
+                    Err(e) if no_dxil::harmless(self.stage, &self.hash, e) => {
                         tracing::debug!(
                             stage = self.stage,
                             hash = %self.hash,
                             error = %e,
                             "shader: does not translate, its pipelines' draws are dropped (known, harmless, see #81)"
                         );
-                        known::met();
+                        no_dxil::met();
                     }
                     Err(e) => tracing::warn!(
                         stage = self.stage,
@@ -984,9 +984,11 @@ mod created;
 mod guard;
 pub use created::shipped;
 pub(crate) mod host;
-mod known;
 mod make;
 mod manifest;
+/// Leonida (this base): beta's `known.rs` (the title's programs known not to translate), renamed: Mandy's
+/// `known.rs` (the book) takes its name.
+mod no_dxil;
 pub(crate) mod samplers;
 
 /// Has the blobs' writer append to the lists of the title's creations
