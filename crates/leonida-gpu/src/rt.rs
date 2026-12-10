@@ -2978,6 +2978,44 @@ fn next_indexed<'a, T>(items: &'a [(usize, T)], cursor: &mut usize, index: usize
 }
 
 #[cfg(test)]
+mod record_jobs_marks_tests {
+    /// `record_jobs` marks its list as writing ray-tracing data before
+    /// anything it records and before any return past the empty-jobs test:
+    /// a list that only decoded indices or copied positions (no scratch, no
+    /// build) is ordered against other queues' ray-tracing reads too.
+    #[test]
+    fn record_jobs_marks_the_rt_write_before_any_later_return() {
+        let source = include_str!("rt.rs");
+        let start = source.find("\nfn record_jobs(").expect("record_jobs");
+        let body = &source[start..];
+        let body = &body[..body[1..].find("\nfn ").map_or(body.len(), |e| e + 1)];
+        let empty = body.find("if jobs.is_empty() {").expect("the empty-jobs test");
+        let after = empty + body[empty..].find('}').expect("its block") + 1;
+        let mark = body.find("l.note_rt_write();").expect("the mark");
+        assert_eq!(body.matches("l.note_rt_write();").count(), 1, "marked once");
+        // The first `return` in code, not in a comment.
+        let mut at = after;
+        let mut first_return = None;
+        for line in body[after..].split_inclusive('\n') {
+            if !line.trim_start().starts_with("//")
+                && let Some(r) = line.find("return")
+            {
+                first_return = Some(at + r);
+                break;
+            }
+            at += line.len();
+        }
+        assert!(mark > after, "marked after the empty-jobs test");
+        assert!(
+            first_return.is_none_or(|r| mark < r),
+            "marked before the first return past the empty-jobs test"
+        );
+        let first_record = body[after..].find("l.list.").map(|r| after + r);
+        assert!(first_record.is_none_or(|r| mark < r), "marked before anything is recorded");
+    }
+}
+
+#[cfg(test)]
 mod indexed_table_tests {
     use super::next_indexed;
 
@@ -3047,6 +3085,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if jobs.is_empty() {
         return false;
     }
+    // Noted before anything is recorded: the decodes and the position
+    // copies below write ray-tracing inputs, and the early returns after
+    // them (no scratch, no build) must leave the list marked too.
+    l.note_rt_write();
     // Decoded indices ([`decoded_indices`]) and positions (12 bytes a vertex): one buffer for
     // the call.
     let decoded: u64 = jobs
@@ -3477,7 +3519,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // SAFETY: an open list; the post-build buffer is new, in the common state.
     unsafe { l4.ResourceBarrier(&before) };
-    l.note_rt_write();
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
