@@ -57,6 +57,13 @@ pub(crate) fn opt_release_held() -> bool {
     )
 }
 
+/// Whether to install the detour of the title's spinning fence wait on
+/// supported builds (`LEONIDA_OPT_FENCE_WAIT`).
+pub fn opt_fence_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LEONIDA_OPT_FENCE_WAIT", "title fence wait on WaitOnAddress")
+}
+
 /// Whether a reset of a recycled title list skips the draw state's second
 /// clear when nothing touched the state since it was recycled.
 #[inline]
