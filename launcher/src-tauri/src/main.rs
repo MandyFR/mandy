@@ -8,6 +8,7 @@ mod process;
 mod runtimes;
 mod settings;
 mod updater;
+mod vcredist;
 
 use std::{
     fs,
