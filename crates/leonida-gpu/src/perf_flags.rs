@@ -57,6 +57,37 @@ pub(crate) fn opt_release_held() -> bool {
     )
 }
 
+/// Whether a mip drain retires its upload buffers once each in one batch and
+/// gathers the slots its handles show under one registry lock.
+#[inline]
+pub(crate) fn opt_mips_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LEONIDA_OPT_MIPS_BATCH", "deduplicated mip upload retirement and batched slot lookup")
+}
+
+/// Whether the pass over the buffer views shaders pick by index keeps its
+/// slots and its per-copy spans from pass to pass, skipping unchanged slots.
+#[inline]
+pub(crate) fn opt_heap_spans() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LEONIDA_OPT_HEAP_SPANS", "cached heap buffer view spans")
+}
+
+/// Whether to install the detour of the title's spinning fence wait on
+/// supported builds (`LEONIDA_OPT_FENCE_WAIT`).
+pub fn opt_fence_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LEONIDA_OPT_FENCE_WAIT", "title fence wait on WaitOnAddress")
+}
+
+/// Whether a reset of a recycled title list skips the draw state's second
+/// clear when nothing touched the state since it was recycled.
+#[inline]
+pub(crate) fn opt_recycled_clean() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LEONIDA_OPT_RECYCLED_CLEAN", "skip the second clear of an untouched recycled draw state")
+}
+
 #[inline]
 pub(crate) fn opt_skip_untouched_lists() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

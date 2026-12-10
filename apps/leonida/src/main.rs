@@ -7,6 +7,7 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod fgtools;
 #[cfg(windows)]
 mod first_start;
 mod game_actions;
@@ -25,6 +26,7 @@ mod player;
 mod pieces;
 #[cfg(windows)]
 mod recipes;
+mod recommend;
 mod run;
 mod shader;
 mod subrender;
@@ -257,8 +259,29 @@ enum Command {
     /// Show the paths the environment gives (`LEONIDA_GAME_DIR`,
     /// `LEONIDA_CACHE_DIR`, `LEONIDA_DATA_DIR`) and check them.
     Config,
+    /// Show the settings that work best on this PC (graphics card and its memory, system memory, processor,
+    /// display) beside what is set now, as JSON, each with its reason. Starts no game and changes nothing unless
+    /// `--apply` is given.
+    Recommend {
+        /// The game's executable or folder (default: `LEONIDA_GAME_DIR`, else the one title of the data folder).
+        exe: Option<PathBuf>,
+        /// Write the recommended lines to `settings.ini` and the menu's file beside it.
+        #[arg(long, conflicts_with = "decline")]
+        apply: bool,
+        /// Only note that the player declined (the menu's file's `recommend_prompt = never`).
+        #[arg(long)]
+        decline: bool,
+    },
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
+    /// The frame generation tools a player installed next to this exe (MFG Unlocker, OptiScaler), found by
+    /// their version resource, and what a start with the same environment would do about them
+    /// (docs/frame-generation.md). Reads only.
+    FgTools {
+        /// One line of JSON instead of text (what the launcher reads).
+        #[arg(long)]
+        json: bool,
+    },
     /// NVIDIA's shader heap for the game, through a driver profile of Mandy's own ("Mandy (shader
     /// heap)"): 1 or 2 GiB instead of the driver's 512 MiB, against device losses (0x887A0005) with ray
     /// tracing. Without an option: what applies now (reads only). Writing needs an administrator prompt.
@@ -430,7 +453,15 @@ fn main() -> Result<()> {
         // On this base: the pipelines folder is the one `run` takes for this executable (`first_start::ensure`).
         Command::FirstStart { game } => first_start::run(&game),
         Command::Config => show_config(),
+        Command::Recommend { exe, apply, decline } => {
+            #[cfg(windows)]
+            let heap = nvprofile::query_heap_mb(&nvprofile::own_name());
+            #[cfg(not(windows))]
+            let heap = None;
+            recommend::run(exe.as_deref(), apply, decline, heap)
+        }
         Command::ZipLogs => ziplogs::run(),
+        Command::FgTools { json } => mods::fg_tools_report(json),
         #[cfg(windows)]
         Command::NvProfile {
             mb,

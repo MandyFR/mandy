@@ -49,22 +49,47 @@ pub fn mfg_loaded() -> bool {
     leonida_hle::mfg::external_loaded()
 }
 
-/// Whether MFG Unlocker is asked for: `LEONIDA_MFG_UNLOCKER=1`/`true`/`on` (the
-/// environment's, or the settings menu's start option) or
-/// `LEONIDA_MFG_UNLOCKER_DLL`.
+/// Whether the player asked for MFG Unlocker: `LEONIDA_MFG_UNLOCKER=1`/`true`/`on`
+/// (the environment's, or the settings menu's start option), a DLL path as its
+/// value (the launcher's way), or `LEONIDA_MFG_UNLOCKER_DLL`.
+fn mfg_asked_by_player() -> bool {
+    leonida_hle::mfg::named_dll().is_some() || leonida_hle::mfg::enabled()
+}
+
+/// Whether MFG Unlocker is to be loaded: asked for by the player, or found in
+/// leonida's own folders on an RTX 20/30 card ([`mfg_choice`]).
 fn mfg_asked() -> bool {
-    std::env::var_os("LEONIDA_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()) || leonida_hle::mfg::enabled()
+    mfg_choice().wanted()
+}
+
+/// What is done with MFG Unlocker at this start (`fgtools::unlocker_choice`):
+/// the player's word first (`LEONIDA_MFG_UNLOCKER=0` keeps a found unlocker
+/// out), then an unlocker found in `bin\mfg`, `mfg` or as `winmm.dll` next to
+/// `leonida.exe` (known by its version resource) is used on RTX 20/30 only.
+fn mfg_choice() -> crate::fgtools::UnlockerChoice {
+    static CHOICE: OnceLock<crate::fgtools::UnlockerChoice> = OnceLock::new();
+    *CHOICE.get_or_init(|| {
+        let asked = mfg_asked_by_player();
+        let off = leonida_hle::mfg::explicitly_off();
+        let found = crate::fgtools::found().unlocker.is_some();
+        // The card is only looked up when the answer depends on it.
+        let arch = if found && !asked && !off { leonida_hle::mfg::arch() } else { leonida_hle::mfg::Arch::Other };
+        crate::fgtools::unlocker_choice(found, off, asked, arch)
+    })
 }
 
 /// Where an external MFG Unlocker DLL (`winmm.dll` or `MFGUnlocker.dll`) is
-/// looked for, in order: `LEONIDA_MFG_UNLOCKER_DLL` alone when set, else the
-/// `mfg` folders, falling back to a `winmm.dll` proxy beside `leonida.exe`.
+/// looked for, in order: the DLL the player named alone when there is one, the
+/// unlocker found by detection alone when it is used that way, else the `mfg`
+/// folders, falling back to a `winmm.dll` proxy beside `leonida.exe`.
 fn mfg_candidates() -> Vec<PathBuf> {
-    if let Some(explicit) = std::env::var_os("LEONIDA_MFG_UNLOCKER_DLL")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-    {
+    if let Some(explicit) = leonida_hle::mfg::named_dll() {
         return vec![explicit];
+    }
+    if mfg_choice() == crate::fgtools::UnlockerChoice::Auto
+        && let Some(found) = &crate::fgtools::found().unlocker
+    {
+        return vec![found.dll.clone()];
     }
     let mut dirs = Vec::new();
     let mut bin_winmm = None;
@@ -185,7 +210,16 @@ pub fn load_mfg() {
     if !mfg_asked() {
         return;
     }
-    let explicit_dll = std::env::var_os("LEONIDA_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty());
+    let explicit_dll = leonida_hle::mfg::named_dll().is_some();
+    if mfg_choice() == crate::fgtools::UnlockerChoice::Auto
+        && let Some(found) = &crate::fgtools::found().unlocker
+    {
+        tracing::info!(
+            path = %found.dll.display(),
+            version = found.version.as_deref().unwrap_or("?"),
+            "MFG Unlocker found in leonida's folder on an RTX 20/30 card: used as with LEONIDA_MFG_UNLOCKER=1 (LEONIDA_MFG_UNLOCKER=0 keeps it out)"
+        );
+    }
     let searched = mfg_candidates();
     let dll = searched.iter().find(|p| p.is_file()).cloned();
     let beside_proxy = (!explicit_dll).then(|| WINMM_PROXY.get().cloned()).flatten();
@@ -218,6 +252,7 @@ pub fn load_mfg() {
             && let Ok(dir) = &streamline
         {
             leonida_hle::slfg::prefer();
+            SL_FOR_UNLOCKER.store(true, std::sync::atomic::Ordering::Release);
             tracing::info!(
                 streamline = %dir.display(),
                 "frame generation: Streamline backend picked for MFG Unlocker (LEONIDA_FG_BACKEND is not set)"
@@ -246,6 +281,7 @@ pub fn load_mfg() {
                 && let Ok(dir) = &streamline
             {
                 leonida_hle::slfg::prefer();
+                SL_FOR_UNLOCKER.store(true, std::sync::atomic::Ordering::Release);
                 tracing::info!(
                     streamline = %dir.display(),
                     "frame generation: Streamline backend picked for MFG Unlocker (LEONIDA_FG_BACKEND is not set)"
@@ -260,6 +296,123 @@ pub fn load_mfg() {
             eprintln!("MFG Unlocker did not load (Windows error {code}): running without it.");
         }
     }
+}
+
+/// [`load_mfg`] picked the Streamline backend for MFG Unlocker.
+static SL_FOR_UNLOCKER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `LEONIDA_FG_BACKEND` when it names a backend (the environment's, or the
+/// settings menu's start option).
+fn named_backend() -> Option<String> {
+    std::env::var("LEONIDA_FG_BACKEND").ok().filter(|v| !v.trim().is_empty())
+}
+
+/// Where the frame generation backend of this start comes from.
+fn backend_choice(named: bool, for_optiscaler: bool, for_unlocker: bool) -> crate::fgtools::BackendChoice {
+    use crate::fgtools::BackendChoice;
+    if named {
+        BackendChoice::Named
+    } else if for_optiscaler {
+        BackendChoice::ForOptiScaler
+    } else if for_unlocker {
+        BackendChoice::ForUnlocker
+    } else {
+        BackendChoice::Default
+    }
+}
+
+/// OptiScaler next to `leonida.exe`, and the unlocker on a card where it does
+/// not start by itself: what `fgtools::plan` says is logged, the Streamline
+/// backend picked where OptiScaler stands in for DLSS-G, the menu's frame
+/// generation status given OptiScaler's sentence, and one line says what was
+/// found and what was chosen. Call after [`load_mfg`], before the host device
+/// is made.
+fn note_fg_tools() {
+    let found = crate::fgtools::found();
+    let unlocker = leonida_hle::mfg::external_loaded();
+    let choice = mfg_choice();
+    let backend = named_backend();
+    let mut plan = crate::fgtools::Plan::default();
+    if found.optiscaler.is_some() || unlocker {
+        if let Some(opti) = &found.optiscaler {
+            tracing::info!(
+                path = %opti.dll.display(),
+                version = opti.version.as_deref().unwrap_or("?"),
+                ini = opti.ini.is_some(),
+                "OptiScaler found next to leonida.exe (not part of leonida; docs/frame-generation.md)"
+            );
+        }
+        let streamline = leonida_hle::slfg::find_runtime();
+        plan = crate::fgtools::plan(
+            found.optiscaler.as_ref().map(|o| o.ini.as_ref()),
+            crate::fgtools::Run {
+                unlocker,
+                arch: leonida_hle::mfg::arch(),
+                backend: backend.as_deref(),
+                streamline: streamline.as_ref().map(|_| ()),
+            },
+        );
+        for (level, line) in &plan.lines {
+            match level {
+                crate::fgtools::Level::Info => tracing::info!("{line}"),
+                crate::fgtools::Level::Warn => tracing::warn!("{line}"),
+            }
+        }
+        if plan.streamline {
+            leonida_hle::slfg::prefer();
+        }
+        if let Some(note) = plan.note.clone() {
+            leonida_hle::mfg::set_optiscaler(note);
+        }
+    }
+    if found.unlocker.is_none() && found.optiscaler.is_none() && !unlocker {
+        // A stock folder: nothing found, nothing changed, nothing to say.
+        return;
+    }
+    let arch = leonida_hle::mfg::arch();
+    let backend_from = backend_choice(
+        backend.is_some(),
+        plan.streamline,
+        SL_FOR_UNLOCKER.load(std::sync::atomic::Ordering::Acquire),
+    );
+    let line = crate::fgtools::summary(found, arch, choice, backend_from, backend.as_deref());
+    tracing::info!("{line}");
+    println!("mods           {line}");
+}
+
+/// `leonida fg-tools [--json]`: what a start with this environment would find
+/// and choose, without loading anything (the launcher reads the JSON).
+pub fn fg_tools_report(json: bool) -> anyhow::Result<()> {
+    let found = crate::fgtools::found();
+    let choice = mfg_choice();
+    let arch = leonida_hle::mfg::arch();
+    let backend = named_backend();
+    let streamline = leonida_hle::slfg::find_runtime();
+    let explicit_dll = leonida_hle::mfg::named_dll().is_some();
+    let has_dll = choice.wanted() && mfg_candidates().iter().any(|p| p.is_file());
+    // The external unlocker is loaded where the built-in one does not stand in (RTX 40/50 without a DLL).
+    let external = has_dll && !should_use_builtin_unlocker(has_dll, explicit_dll, arch);
+    let plan = crate::fgtools::plan(
+        found.optiscaler.as_ref().map(|o| o.ini.as_ref()),
+        crate::fgtools::Run {
+            unlocker: external,
+            arch,
+            backend: backend.as_deref(),
+            streamline: streamline.as_ref().map(|_| ()),
+        },
+    );
+    let for_unlocker = fg_choice(external, backend.is_some(), streamline.is_ok(), has_dll).streamline;
+    let backend_from = backend_choice(backend.is_some(), plan.streamline, for_unlocker);
+    if json {
+        println!("{}", crate::fgtools::report_json(found, arch, choice, backend_from, backend.as_deref(), &plan));
+    } else {
+        println!("{}", crate::fgtools::summary(found, arch, choice, backend_from, backend.as_deref()));
+        for (level, line) in &plan.lines {
+            let tag = if *level == crate::fgtools::Level::Warn { "warning" } else { "note" };
+            println!("  {tag}: {line}");
+        }
+    }
+    Ok(())
 }
 
 /// External MFG Unlocker detours NGX; on Ampere/Turing that often breaks leonida's
@@ -424,6 +577,7 @@ pub fn load_mods() {
 /// module's real name back, when they are loaded.
 pub fn load_all(host: crate::host_name::Guard) {
     load_mfg();
+    note_fg_tools();
     load_winmm(host.shown_as());
     load_mods();
     drop(host);
@@ -495,9 +649,18 @@ fn load_winmm(host_name: Option<&str>) {
     tracing::info!(path = %path, kind, when, host = %host, "winmm.dll");
     println!("mods           winmm.dll: {path} ({kind}, {when}); program {host} while it loaded");
     if !is_system && !mfg_asked() {
-        tracing::info!(
-            "if this winmm.dll is MFG Unlocker, enable F1 -> Start -> MFG Unlocker (or LEONIDA_MFG_UNLOCKER=1) and place Streamline DLLs in bin\\streamline\\"
-        );
+        let is_unlocker = crate::fgtools::identify(Path::new(&path))
+            .is_some_and(|i| i.tool == crate::fgtools::Tool::MfgUnlocker);
+        if is_unlocker {
+            tracing::warn!(
+                choice = mfg_choice().word(),
+                "this winmm.dll is MFG Unlocker: Windows loads it under that name even though it is not used for frame generation here; move it to the mfg folder to keep it out of the process"
+            );
+        } else {
+            tracing::info!(
+                "if this winmm.dll is MFG Unlocker, enable F1 -> Start -> MFG Unlocker (or LEONIDA_MFG_UNLOCKER=1) and place Streamline DLLs in bin\\streamline\\"
+            );
+        }
     }
     if is_system && beside.is_some() {
         tracing::warn!("a winmm.dll beside leonida.exe exists, but Windows' own is the one loaded");
@@ -757,6 +920,19 @@ mod fg_choice_tests {
         assert_eq!(lines.len(), 4, "{text}");
         assert!(lines[0].contains("winmm.dll") && lines[2].contains("Streamline's sl.interposer.dll"), "{text}");
         assert!(!lines[0].starts_with(' ') && lines[1..].iter().all(|l| l.starts_with("  ")), "{text}");
+    }
+
+    #[test]
+    fn a_named_backend_is_said_before_any_pick() {
+        use crate::fgtools::BackendChoice;
+        for opti in [false, true] {
+            for unlocker in [false, true] {
+                assert_eq!(backend_choice(true, opti, unlocker), BackendChoice::Named, "{opti} {unlocker}");
+            }
+        }
+        assert_eq!(backend_choice(false, true, true), BackendChoice::ForOptiScaler);
+        assert_eq!(backend_choice(false, false, true), BackendChoice::ForUnlocker);
+        assert_eq!(backend_choice(false, false, false), BackendChoice::Default);
     }
 
     #[test]

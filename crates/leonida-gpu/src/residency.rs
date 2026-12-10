@@ -172,22 +172,22 @@ pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, pri
 }
 
 /// Sets the WDDM residency priority of an `ID3D12Heap` (covering all resources
-/// placed inside it).
-pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Priority) {
+/// placed inside it). Whether the priority was set (`false` with priorities
+/// off, unsupported, or the call failed).
+pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Priority) -> bool {
     if !enabled() || !SUPPORTED.load(Ordering::Relaxed) {
-        return;
+        return false;
     }
-    if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
-        set_pageable(device, &pageable, priority);
-    }
+    heap.cast::<ID3D12Pageable>().is_ok_and(|pageable| set_pageable(device, &pageable, priority))
 }
 
-fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) {
+/// Whether the priority was set.
+fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) -> bool {
     let Ok(device1) = device.cast::<ID3D12Device1>() else {
         if SUPPORTED.swap(false, Ordering::Relaxed) {
             tracing::info!("residency: ID3D12Device1 unavailable; leaving default residency priorities");
         }
-        return;
+        return false;
     };
     let objects = [Some(pageable.clone())];
     let priorities = [priority.raw()];
@@ -196,11 +196,13 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
     match result {
         Ok(()) => {
             COUNTS[priority.bucket()].fetch_add(1, Ordering::Relaxed);
+            true
         }
         Err(e) if e.code() == E_NOTIMPL || e.code() == E_NOINTERFACE => {
             if SUPPORTED.swap(false, Ordering::Relaxed) {
                 tracing::info!(error = %e, "residency: SetResidencyPriority unsupported; leaving default priorities");
             }
+            false
         }
         Err(e) => {
             COUNTS[3].fetch_add(1, Ordering::Relaxed);
@@ -208,6 +210,7 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
             if !SAID.swap(true, Ordering::Relaxed) {
                 tracing::debug!(error = %e, ?priority, "residency: SetResidencyPriority failed (said once)");
             }
+            false
         }
     }
 }

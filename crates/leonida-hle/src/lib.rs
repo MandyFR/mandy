@@ -63,6 +63,7 @@ pub use leonida_gpu::console;
 pub use leonida_gpu::copyback;
 pub use leonida_gpu::descriptor::translate_as_host;
 pub use leonida_gpu::reflex;
+pub use leonida_gpu::{fence::wait_on_address, opt_fence_wait};
 pub use modules::xmem::alias_pool_pages;
 pub use leonida_gpu::title_wc_heap;
 pub use leonida_gpu::wcdemand;
