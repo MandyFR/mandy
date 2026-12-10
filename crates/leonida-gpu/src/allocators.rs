@@ -36,38 +36,81 @@ pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
 const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
 
-/// One thread's reset-and-free allocators, by kind (LIFO for hot reuse).
+/// One thread's reset-and-free allocators, by kind (LIFO for hot reuse),
+/// counted in `free_count` while they are in it.
 struct Home<T> {
     by_kind: Mutex<[Vec<T>; 2]>,
+    free_count: &'static AtomicUsize,
 }
 
 impl<T> Home<T> {
-    const fn new() -> Self {
-        Self { by_kind: Mutex::new([Vec::new(), Vec::new()]) }
+    const fn new(free_count: &'static AtomicUsize) -> Self {
+        Self { by_kind: Mutex::new([Vec::new(), Vec::new()]), free_count }
     }
 
-    fn push(&self, kind: usize, item: T, free_count: &AtomicUsize) {
+    fn push(&self, kind: usize, item: T) {
         self.by_kind.lock().unwrap_or_else(|e| e.into_inner())[kind].push(item);
-        free_count.fetch_add(1, Relaxed);
+        self.free_count.fetch_add(1, Relaxed);
     }
 
-    fn pop(&self, kind: usize, free_count: &AtomicUsize) -> Option<T> {
+    fn pop(&self, kind: usize) -> Option<T> {
         let item = self.by_kind.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
         if item.is_some() {
-            free_count.fetch_sub(1, Relaxed);
+            self.free_count.fetch_sub(1, Relaxed);
         }
         item
     }
 
-    fn drain_all(&self, free_count: &AtomicUsize) -> Vec<T> {
+    fn drain_all(&self) -> Vec<T> {
         let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
         let mut drained = Vec::with_capacity(by_kind[DIRECT].len() + by_kind[COPY].len());
         for q in &mut *by_kind {
-            free_count.fetch_sub(q.len(), Relaxed);
+            self.free_count.fetch_sub(q.len(), Relaxed);
             drained.append(q);
         }
         drained
     }
+}
+
+/// A pool dropped with allocators in it no longer holds them: they leave
+/// the count. (A `free` on another thread can push into a thread's pool
+/// after that thread drained it on exit, holding the last reference.)
+impl<T> Drop for Home<T> {
+    fn drop(&mut self) {
+        let by_kind = self.by_kind.get_mut().unwrap_or_else(|e| e.into_inner());
+        self.free_count.fetch_sub(by_kind.iter().map(Vec::len).sum(), Relaxed);
+    }
+}
+
+/// The pool a reset allocator goes back to.
+enum Pool<T: 'static> {
+    /// The pool of the thread that made it.
+    Thread(Arc<Home<T>>),
+    /// The pool every thread shares (`LEONIDA_OPT_ALLOCATOR_AFFINITY=0`).
+    Shared(&'static Home<T>),
+}
+
+impl<T: 'static> std::ops::Deref for Pool<T> {
+    type Target = Home<T>;
+    fn deref(&self) -> &Home<T> {
+        match self {
+            Pool::Thread(home) => home,
+            Pool::Shared(home) => home,
+        }
+    }
+}
+
+/// Where an allocator made with `home` goes when it is reset: that
+/// thread's pool while the thread lives, none (it is dropped) once it has
+/// ended, `shared` with the switch off.
+fn free_pool<T: 'static>(affine: bool, home: &Weak<Home<T>>, shared: &'static Home<T>) -> Option<Pool<T>> {
+    if affine { home.upgrade().map(Pool::Thread) } else { Some(Pool::Shared(shared)) }
+}
+
+/// Where a thread with the pool `home` (none for a thread that is ending)
+/// takes a reset allocator from: its own pool, `shared` with the switch off.
+fn take_pool<'a, T>(affine: bool, home: Option<&'a Arc<Home<T>>>, shared: &'a Home<T>) -> Option<&'a Home<T>> {
+    if affine { home.map(|h| &**h) } else { Some(shared) }
 }
 
 /// Reset allocators currently held across all threads' [`Home`] pools.
@@ -75,7 +118,7 @@ static FREE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// The one pool every thread shares with `LEONIDA_OPT_ALLOCATOR_AFFINITY=0`,
 /// as before allocators were kept by thread.
-static SHARED: Home<Arc<Pooled>> = Home::new();
+static SHARED: Home<Arc<Pooled>> = Home::new(&FREE_COUNT);
 
 /// One allocator and what it is used for.
 struct Pooled {
@@ -151,14 +194,8 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 /// owning thread's [`Home`] pool, or drops it if that thread has ended.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {
-    let affine = crate::perf_flags::opt_allocator_affinity();
-    let home = if affine {
-        let Some(home) = pooled.home.upgrade() else {
-            return;
-        };
-        Some(home)
-    } else {
-        None
+    let Some(pool) = free_pool(crate::perf_flags::opt_allocator_affinity(), &pooled.home, &SHARED) else {
+        return;
     };
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
@@ -166,11 +203,7 @@ fn free(pooled: Arc<Pooled>) {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
-    let kind = pooled.kind;
-    match &home {
-        Some(home) => home.push(kind, pooled, &FREE_COUNT),
-        None => SHARED.push(kind, pooled, &FREE_COUNT),
-    }
+    pool.push(pooled.kind, pooled);
 }
 
 /// A thread's allocators for the frame, by kind, and its affine free pool.
@@ -191,7 +224,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-    use super::{COPY, DIRECT, Home, drain_preserving_capacity};
+    use super::{COPY, DIRECT, Home, Pool, drain_preserving_capacity, free_pool, take_pool};
 
     #[test]
     fn draining_allocators_keeps_the_per_kind_vector_allocation() {
@@ -211,52 +244,112 @@ mod tests {
 
     #[test]
     fn home_keeps_allocators_affine_per_thread_and_tracks_free_count() {
-        let free_count = AtomicUsize::new(0);
-        let heavy = Arc::new(Home::new());
-        let light = Arc::new(Home::new());
+        static FREE: AtomicUsize = AtomicUsize::new(0);
+        let heavy = Arc::new(Home::new(&FREE));
+        let light = Arc::new(Home::new(&FREE));
 
-        heavy.push(DIRECT, "heavy-1", &free_count);
-        heavy.push(DIRECT, "heavy-2", &free_count);
-        light.push(DIRECT, "light-1", &free_count);
-        light.push(COPY, "light-copy", &free_count);
-        assert_eq!(free_count.load(Relaxed), 4);
+        heavy.push(DIRECT, "heavy-1");
+        heavy.push(DIRECT, "heavy-2");
+        light.push(DIRECT, "light-1");
+        light.push(COPY, "light-copy");
+        assert_eq!(FREE.load(Relaxed), 4);
 
-        assert_eq!(light.pop(DIRECT, &free_count), Some("light-1"));
-        assert_eq!(light.pop(DIRECT, &free_count), None);
-        assert_eq!(heavy.pop(DIRECT, &free_count), Some("heavy-2"));
-        assert_eq!(heavy.pop(DIRECT, &free_count), Some("heavy-1"));
-        assert_eq!(light.pop(COPY, &free_count), Some("light-copy"));
-        assert_eq!(free_count.load(Relaxed), 0);
+        assert_eq!(light.pop(DIRECT), Some("light-1"));
+        assert_eq!(light.pop(DIRECT), None);
+        assert_eq!(heavy.pop(DIRECT), Some("heavy-2"));
+        assert_eq!(heavy.pop(DIRECT), Some("heavy-1"));
+        assert_eq!(light.pop(COPY), Some("light-copy"));
+        assert_eq!(FREE.load(Relaxed), 0);
     }
 
     #[test]
     fn a_shared_pool_hands_any_thread_what_another_returned() {
         // LEONIDA_OPT_ALLOCATOR_AFFINITY=0: one pool for every thread, as
         // before; a const pool like `SHARED`.
-        static POOL: Home<&str> = Home::new();
         static FREE: AtomicUsize = AtomicUsize::new(0);
-        std::thread::spawn(|| POOL.push(DIRECT, "from-heavy", &FREE)).join().unwrap();
+        static POOL: Home<&str> = Home::new(&FREE);
+        std::thread::spawn(|| POOL.push(DIRECT, "from-heavy")).join().unwrap();
         assert_eq!(FREE.load(Relaxed), 1);
-        assert_eq!(POOL.pop(DIRECT, &FREE), Some("from-heavy"));
+        assert_eq!(POOL.pop(DIRECT), Some("from-heavy"));
         assert_eq!(FREE.load(Relaxed), 0);
     }
 
     #[test]
     fn dropping_home_drains_buffered_items_and_invalidates_weak_return() {
-        let free_count = AtomicUsize::new(0);
-        let home = Arc::new(Home::new());
+        static FREE: AtomicUsize = AtomicUsize::new(0);
+        let home = Arc::new(Home::new(&FREE));
         let weak = Arc::downgrade(&home);
 
-        home.push(DIRECT, 10u32, &free_count);
-        home.push(COPY, 20u32, &free_count);
-        assert_eq!(free_count.load(Relaxed), 2);
+        home.push(DIRECT, 10u32);
+        home.push(COPY, 20u32);
+        assert_eq!(FREE.load(Relaxed), 2);
 
-        let drained = home.drain_all(&free_count);
+        let drained = home.drain_all();
         assert_eq!(drained, [10, 20]);
-        assert_eq!(free_count.load(Relaxed), 0);
+        assert_eq!(FREE.load(Relaxed), 0);
 
         drop(home);
         assert!(weak.upgrade().is_none());
+    }
+
+    /// A pool dropped with allocators still in it (a `free` from another
+    /// thread pushed one after the owner drained its pool on exit) takes
+    /// them out of the count: it does not drift up.
+    #[test]
+    fn a_pool_dropped_with_allocators_in_it_leaves_the_count_right() {
+        static FREE: AtomicUsize = AtomicUsize::new(0);
+        let owner = Arc::new(Home::new(&FREE));
+        let weak = Arc::downgrade(&owner);
+        // Another thread's `free` holds the pool while the owner ends.
+        let late = weak.upgrade().expect("the owner is alive");
+        drop(owner.drain_all());
+        drop(owner);
+        late.push(DIRECT, 1u32);
+        late.push(COPY, 2u32);
+        assert_eq!(FREE.load(Relaxed), 2);
+        drop(late);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(FREE.load(Relaxed), 0, "allocators dropped with their pool are not free");
+    }
+
+    /// Where a reset allocator goes: its thread's pool while that thread
+    /// lives; nowhere (dropped) once it ended; the shared pool with the
+    /// switch at 0, whatever its thread. And where one is taken from: the
+    /// thread's own pool, or the shared one with the switch at 0.
+    #[test]
+    fn free_and_take_go_to_the_right_pool() {
+        static FREE: AtomicUsize = AtomicUsize::new(0);
+        static SHARED: Home<u32> = Home::new(&FREE);
+        let home = Arc::new(Home::new(&FREE));
+        let weak = Arc::downgrade(&home);
+
+        // Home alive: to it, and taken back from it.
+        match free_pool(true, &weak, &SHARED) {
+            Some(Pool::Thread(pool)) => {
+                assert!(Arc::ptr_eq(&pool, &home));
+                pool.push(DIRECT, 7);
+            }
+            _ => panic!("an allocator of a live thread goes to its pool"),
+        }
+        let from = take_pool(true, Some(&home), &SHARED).expect("its own pool");
+        assert!(std::ptr::eq(from, &*home));
+        assert_eq!(from.pop(DIRECT), Some(7));
+        // A thread that is ending (no pool) takes none: it makes one.
+        assert!(take_pool(true, None, &SHARED).is_none());
+
+        // Switch at 0: the shared pool, both ways, even for a live thread.
+        match free_pool(false, &weak, &SHARED) {
+            Some(Pool::Shared(pool)) => pool.push(COPY, 8),
+            _ => panic!("with the switch at 0 every allocator goes to the shared pool"),
+        }
+        assert!(std::ptr::eq(take_pool(false, Some(&home), &SHARED).unwrap(), &SHARED));
+        assert!(std::ptr::eq(take_pool(false, None, &SHARED).unwrap(), &SHARED));
+        assert_eq!(SHARED.pop(COPY), Some(8));
+
+        // Home dead: dropped.
+        drop(home);
+        assert!(free_pool(true, &weak, &SHARED).is_none());
+        assert_eq!(FREE.load(Relaxed), 0);
     }
 }
 
@@ -281,7 +374,7 @@ impl Drop for Taken {
     fn drop(&mut self) {
         self.let_go();
         if let Some(home) = self.home.take() {
-            drop(home.drain_all(&FREE_COUNT));
+            drop(home.drain_all());
         }
     }
 }
@@ -311,7 +404,7 @@ fn open_with<T>(
             match found {
                 Some(p) => Ok(p),
                 None => {
-                    let home = taken.home.get_or_insert_with(|| Arc::new(Home::new())).clone();
+                    let home = taken.home.get_or_insert_with(|| Arc::new(Home::new(&FREE_COUNT))).clone();
                     let p = take(kind, true, Some(&home))?;
                     claim(&p, frame);
                     taken.by_kind[kind].push(p.clone());
@@ -350,11 +443,7 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
 /// shared one with the switch off) or made, taken by a thread (`taken`) or
 /// by one list alone.
 fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> windows::core::Result<Arc<Pooled>> {
-    let kept = if crate::perf_flags::opt_allocator_affinity() {
-        home.and_then(|h| h.pop(kind, &FREE_COUNT))
-    } else {
-        SHARED.pop(kind, &FREE_COUNT)
-    };
+    let kept = take_pool(crate::perf_flags::opt_allocator_affinity(), home, &SHARED).and_then(|pool| pool.pop(kind));
     let pooled = match kept {
         Some(p) => p,
         None => {
