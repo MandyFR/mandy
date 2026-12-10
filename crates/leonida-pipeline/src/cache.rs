@@ -65,8 +65,9 @@ impl Cache {
         }
         // A zero-length entry can only be torn: converter output is renamed
         // into place after a full write, and is never empty. Drop it so the
-        // rename below publishes fresh output instead of the empty file
-        // serving as a hit forever.
+        // rename below publishes fresh output. (Served as a hit, an empty
+        // entry was rejected by the shader cache's decoder, removed and
+        // translated again: one more translation, not a broken shader.)
         if is_empty_file(&path) {
             let _ = std::fs::remove_file(&path);
         }
@@ -95,9 +96,12 @@ impl Cache {
                 Err(e) => return Err(e.into()),
             }
         };
-        // Sync before publishing so a crash cannot leave a renamed entry
-        // whose contents never reached disk.
-        let written = file.write_all(&output).and_then(|()| file.sync_all());
+        // Not synced before the rename: a crash can leave an entry renamed
+        // with its bytes missing, and that costs one conversion (an empty
+        // entry is not a hit; a damaged one is rejected by the shader
+        // cache's decoder, removed and translated again), where a sync
+        // would cost a disk flush for every shader translated.
+        let written = file.write_all(&output);
         drop(file);
         let published = written.and_then(|()| std::fs::rename(&tmp, &path));
         if published.is_err() {
