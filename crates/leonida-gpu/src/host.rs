@@ -14573,7 +14573,7 @@ fn downscaled(output: (u32, u32), client: (u32, u32)) -> Option<(f64, f64, f64)>
 fn oversized_generation_warning(output: (u32, u32), client: (u32, u32)) -> Option<String> {
     let (kw, kh, surplus) = downscaled(output, client)?;
     Some(format!(
-        "frame generation is making {}x{} frames shown in a {}x{} window, which scales them down (to {:.0}% of their width and {:.0}% of their height): {:.0}% of each generated frame's pixels are made beyond what the window shows, and generating them can lower the frame rate instead of raising it. Set the output to the window's size: LEONIDA_RESOLUTION={}x{} or the F10 Resolution row (#2445)",
+        "frame generation is making {}x{} frames shown in a {}x{} window, which scales them down (to {:.0}% of their width and {:.0}% of their height): {:.0}% of each generated frame's pixels are made beyond what the window shows, and generating them can lower the frame rate instead of raising it. Set the output to the window's size: LEONIDA_RESOLUTION={}x{} or the F1 Resolution row (#2445)",
         output.0,
         output.1,
         client.0,

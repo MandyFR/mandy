@@ -1,4 +1,5 @@
-//! The settings menu over the game: toggled with F10, driven by a pad's
+//! The settings menu over the game: toggled with F1 (or F10, or RB with the
+//! d-pad's Right on a pad), driven by a pad's
 //! d-pad or left stick, A and B and the shoulders, or by the keyboard's
 //! arrows, Enter, Escape, Tab and the page keys (`crate::modules::gameinput`
 //! gives the buttons held at each of its polls). While it is open, and
@@ -155,7 +156,8 @@ pub(super) struct Menu {
     edit: Option<usize>,
     /// While waiting for the user to press a key to rebind.
     rebind: Option<Rebind>,
-    /// Ignore navigation keys until the bound key is released after a rebind finishes.
+    /// Ignore navigation keys until the bound key is released after a rebind finishes,
+    /// or until what opened the menu is let go.
     rebind_swallow: Option<Swallow>,
     /// After the import's file dialog closed: `(started, until)` — the menu and
     /// title get no input until every key has been up for `DIALOG_RELEASE`,
@@ -335,6 +337,10 @@ pub fn mouse(act: MouseAct, fx: f32, fy: f32) -> bool {
         }
     }
 }
+
+/// The keys that open and close the menu: F1, and F10 (its old key). Not
+/// taken for a binding.
+const MENU_KEYS: [u8; 2] = [0x70, 0x79];
 
 /// The most clicks and wheel turns kept between two polls.
 const MOUSE_QUEUED_MAX: usize = 8;
@@ -522,9 +528,9 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
                 raw_vks
                     .iter()
                     .copied()
-                    .find(|&vk| vk != 0x79 && !is_modifier(vk))
+                    .find(|&vk| !MENU_KEYS.contains(&vk) && !is_modifier(vk))
             })
-            .or_else(|| raw_vks.iter().copied().find(|&vk| vk != 0x79));
+            .or_else(|| raw_vks.iter().copied().find(|&vk| !MENU_KEYS.contains(&vk)));
         if let Some(vk) = key_vk {
             s.menu.rebind = None;
             mouse::set_capturing_rebind(false);
@@ -605,6 +611,17 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             s.menu.open = true;
             super::set_menu_open(true);
             s.menu.swallow = None;
+            // The pad's chord and the menu's key that opened it act only
+            // once let go: RB with Right let go one before the other is
+            // then neither the next tab nor a change of the row. (Other
+            // buttons held then, A for a sprint, do not hold the menu up.)
+            let keys: Vec<u8> = raw_vks
+                .iter()
+                .copied()
+                .filter(|vk| MENU_KEYS.contains(vk))
+                .collect();
+            let chord = pad_buttons & crate::modules::gameinput::MENU_CHORD_BUTTONS;
+            s.menu.rebind_swallow = Some(Swallow::start(TOGGLE, chord, &keys, now));
             s.menu.look.hover = None;
             s.menu.mouse.clear();
             show(s);
@@ -1330,7 +1347,7 @@ fn show_controls(s: &State) {
     } else if s.menu.edit.is_some() {
         "Left/Right choose   A/Enter set   B/Esc cancel"
     } else {
-        "Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F10 hide"
+        "Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F1 hide"
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
     overlay::show(Panel {
@@ -1616,6 +1633,9 @@ mod swallow_tests {
 mod dialog_cap_tests {
     use super::*;
 
+    /// The tests here install the one state: one at a time.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn install(menu: Menu) {
         *super::super::state() = Some(super::super::State {
             path: std::path::PathBuf::new(),
@@ -1639,6 +1659,7 @@ mod dialog_cap_tests {
     /// a new press.
     #[test]
     fn a_key_still_held_when_the_dialog_wait_hits_its_cap_does_not_fire() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         for (action, vks) in [(TOGGLE, &[0x79u8][..]), (CONFIRM, &[0x0Du8][..])] {
             let mut menu = Menu::default();
             let now = Instant::now();
@@ -1654,5 +1675,44 @@ mod dialog_cap_tests {
             assert!(!s.menu.open, "a held key opened the menu: {action:#x}");
             assert!(s.menu.dialog_release.is_none());
         }
+    }
+
+    /// Opened with RB and the d-pad's Right (a pad's chord), Right let go
+    /// first: RB still down is not the next tab, until both are let go.
+    #[test]
+    fn what_opened_the_menu_acts_only_once_let_go() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        const RB_RIGHT: u32 = 0x800 | 0x200;
+        install(Menu::default());
+        input_with_state(TOGGLE, RB_RIGHT, &[]);
+        input_with_state(NEXT_PAGE, 0x800, &[]);
+        input_with_state(NEXT_PAGE, 0x800, &[]);
+        let s = take_state();
+        assert!(s.menu.open, "opened");
+        assert_eq!(s.menu.page, 0, "RB let go last turned no page");
+        assert!(s.menu.rebind_swallow.is_some(), "RB still down");
+        // Both let go, then RB again: the next tab.
+        install(s.menu);
+        input_with_state(0, 0, &[]);
+        input_with_state(NEXT_PAGE, 0x800, &[]);
+        let s = take_state();
+        assert!(s.menu.rebind_swallow.is_none());
+        assert_eq!(s.menu.page, 1, "a fresh RB turns the page");
+        // F1 that opened it: Enter pressed while F1 is still down waits too.
+        install(Menu::default());
+        input_with_state(TOGGLE, 0, &[0x70]);
+        input_with_state(TOGGLE | CONFIRM, 0, &[0x70, 0x0D]);
+        let s = take_state();
+        assert!(s.menu.open && s.menu.rebind_swallow.is_some());
+        // A held for a sprint while the chord opens it: once the chord is
+        // let go, the menu answers though A is still down.
+        install(Menu::default());
+        input_with_state(TOGGLE | CONFIRM, RB_RIGHT | 0x4, &[]);
+        input_with_state(CONFIRM, 0x4, &[]);
+        let s = take_state();
+        assert!(
+            s.menu.open && s.menu.rebind_swallow.is_none(),
+            "A does not hold it up"
+        );
     }
 }

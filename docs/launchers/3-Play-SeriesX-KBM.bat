@@ -53,7 +53,7 @@ echo Game:     %LEONIDA_GAME_DIR%
 echo Mode:     Keyboard + Mouse (PC key prompts, direct 1:1 mouse, keyboard driving)
 echo Data:     %LEONIDA_DATA_DIR%
 echo Cache:    %LEONIDA_CACHE_DIR%
-echo In-game:  F10 = Settings, F9 = Overlay, F7 = 1st-Person, Alt+Enter = Fullscreen
+echo In-game:  F1 = Settings, F3 = Overlay, F7 = 1st-Person, Alt+Enter = Fullscreen
 echo.
 
 pushd "%LEONIDA_ROOT%"

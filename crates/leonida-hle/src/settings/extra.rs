@@ -287,7 +287,7 @@ pub(super) fn current(s: &State, i: usize) -> usize {
     }
     let o = &STARTS[i];
     if o.key == "panel_shown" {
-        // (What shows now: F9 changes it too.)
+        // (What shows now: F3 changes it too.)
         return leonida_gpu::overlay::perf::size() as usize;
     }
     let kept = match o.store {

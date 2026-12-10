@@ -22,11 +22,11 @@ Copy the `.bat` files from this folder into the root of your `Leonida\` folder, 
 
 ## Optional: External MFG Unlocker (RTX 20/30)
 
-RTX 40 (Ada) and RTX 50 (Blackwell) GPUs use `leonida`'s built-in MFG unlocker (`LEONIDA_MFG_UNLOCKER=1` or `F10` -> **MFG Unlocker**) without any external DLL.
+RTX 40 (Ada) and RTX 50 (Blackwell) GPUs use `leonida`'s built-in MFG unlocker (`LEONIDA_MFG_UNLOCKER=1` or `F1` -> **MFG Unlocker**) without any external DLL.
 
 If you use a third-party `MFGUnlocker.dll` or `winmm.dll` (for example on RTX 20/30 alongside NVIDIA Streamline DLLs in `bin\streamline\`):
 
-1. **Auto-discovery (recommended):** Place `MFGUnlocker.dll` or `winmm.dll` in `Leonida\mfg\`, `Leonida\bin\mfg\`, or `%LOCALAPPDATA%\leonida\mfg-unlocker\`, and enable `LEONIDA_MFG_UNLOCKER=1` (or `F10` -> **MFG Unlocker**).
+1. **Auto-discovery (recommended):** Place `MFGUnlocker.dll` or `winmm.dll` in `Leonida\mfg\`, `Leonida\bin\mfg\`, or `%LOCALAPPDATA%\leonida\mfg-unlocker\`, and enable `LEONIDA_MFG_UNLOCKER=1` (or `F1` -> **MFG Unlocker**).
 2. **Custom folder via `LEONIDA_MFG_UNLOCKER_DLL`:** If you place the DLL at `Leonida\bin\mfg-unlocker\MFGUnlocker.dll`, use a launcher-relative path rather than a hardcoded drive letter:
    - In `bin\launch.ps1`:
      ```powershell

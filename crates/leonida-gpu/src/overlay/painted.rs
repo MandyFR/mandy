@@ -47,7 +47,7 @@ static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
 pub(super) fn frame(presents: u64) {
     let mut held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
     // The size is read again under the lock that hiding the panel takes: a present that read it
-    // before F9 turned the panel off must not make a record (and a thread) anew.
+    // before F3 turned the panel off must not make a record (and a thread) anew.
     if super::perf::size() != super::perf::Size::Small {
         return;
     }
@@ -82,7 +82,7 @@ pub(super) fn frame(presents: u64) {
     let _ = r.to_paint.send(snapshot);
 }
 
-/// F9 or the menu changed the panel's size to `size`: the record goes with the panel.
+/// F3 or the menu changed the panel's size to `size`: the record goes with the panel.
 pub(super) fn sized(size: super::perf::Size) {
     // Under the record's lock, with the painting thread's showing the picture: what it paints for
     // the size left is not shown after this.
