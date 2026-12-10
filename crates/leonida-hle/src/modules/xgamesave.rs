@@ -426,6 +426,20 @@ fn commit(
     display: &str,
     blobs: &[(&str, Source<'_>)],
 ) -> std::io::Result<()> {
+    commit_with(dir, number, name, display, blobs, |from, to| std::fs::rename(from, to))
+}
+
+/// [`commit`], with the rename that commits the staged version given, so a
+/// test can put something in the target's way between the scan and the
+/// rename.
+fn commit_with(
+    dir: &Path,
+    number: u64,
+    name: &str,
+    display: &str,
+    blobs: &[(&str, Source<'_>)],
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let version = |n: u64| dir.join(format!("v{n}"));
     let staging = |n: u64| dir.join(format!("v{n}.new"));
     let first = number;
@@ -460,17 +474,23 @@ fn commit(
         Err(e) => Err(e),
         Ok(()) => loop {
             let target = version(number);
-            match std::fs::rename(&staged, &target) {
+            let e = match rename(&staged, &target) {
                 Ok(()) => break Ok(()),
-                // Only an error that says the name is taken moves on; the
-                // last one is the error returned if no number is left.
-                Err(e) if name_taken(&e) && number < last => {
-                    reason = at("commit", &target)(e).to_string();
-                    number += 1;
-                }
-                Err(e) if name_taken(&e) => break Err(none_free(Some(at("commit", &target)(e)))),
-                Err(e) => break Err(at("commit", &target)(e)),
+                Err(e) => at("commit", &target)(e),
+            };
+            // An error that says the name is taken moves on, and so does any
+            // other while the target is in the way: an entry pending
+            // deletion is refused (access denied, not a folder) rather than
+            // reported as there. Any other error fails the save. The last
+            // one is the error returned if no number is left.
+            if !name_taken(&e) && free_version(&target).is_ok() {
+                break Err(e);
             }
+            if number == last {
+                break Err(none_free(Some(e)));
+            }
+            reason = e.to_string();
+            number += 1;
         },
     };
     if result.is_err() {
@@ -843,6 +863,78 @@ fn a_save_never_reuses_a_version_directory_that_is_already_there() {
     assert_eq!(read.unwrap()[0].1, b"next");
     assert_eq!(kept.unwrap(), b"torn", "the directory already there is left as it was");
     assert_eq!(leftovers, 0);
+}
+
+/// A commit whose rename meets a target that appeared after the scan, with
+/// the error `refusal` gives: the save lands on the next number and the
+/// entry in the way is left as it was. Returns the result, whether the save
+/// landed on v2 and reads back, whether v1 is kept, and the `.new` entries
+/// left.
+#[cfg(test)]
+fn commit_past_a_late_target(
+    tag: &str,
+    refusal: std::io::ErrorKind,
+    put_in_the_way: bool,
+) -> (std::io::Result<()>, bool, bool, usize) {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("leonida-late-{tag}-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "box-a");
+    let mut first = true;
+    let result = commit_with(&dir, 1, "box-a", "", &[("a", Source::Data(b"data"))], |from, to| {
+        if !std::mem::take(&mut first) {
+            return std::fs::rename(from, to);
+        }
+        if put_in_the_way {
+            std::fs::create_dir(to)?;
+            std::fs::write(to.join("0"), b"in the way")?;
+        }
+        Err(std::io::Error::new(refusal, "refused by the test"))
+    });
+    let landed = std::fs::read(dir.join("v2").join("0")).is_ok_and(|d| d == b"data");
+    let kept = std::fs::read(dir.join("v1").join("0")).is_ok_and(|d| d == b"in the way");
+    let left = std::fs::read_dir(&dir).map(|d| d.flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".new")).count()).unwrap_or(0);
+    let _ = std::fs::remove_dir_all(&root);
+    (result, landed, kept, left)
+}
+
+/// A target another save committed between the scan and the rename
+/// ("already exists") is stepped over.
+#[cfg(test)]
+#[test]
+fn a_target_taken_after_the_scan_is_stepped_over() {
+    let (result, landed, kept, left) = commit_past_a_late_target("taken", std::io::ErrorKind::AlreadyExists, true);
+    result.expect("the save goes to the next number");
+    assert!(landed, "the save is v2");
+    assert!(kept, "the entry in the way is left as it was");
+    assert_eq!(left, 0);
+}
+
+/// A rename refused for another reason while the target is in the way (an
+/// entry pending deletion is refused, access denied, not reported as there)
+/// is stepped over too: it failed the save, where the scan skipped the
+/// number.
+#[cfg(test)]
+#[test]
+fn a_target_in_the_way_refused_otherwise_is_stepped_over() {
+    let (result, landed, kept, left) = commit_past_a_late_target("refused", std::io::ErrorKind::PermissionDenied, true);
+    result.expect("the save goes to the next number");
+    assert!(landed, "the save is v2");
+    assert!(kept, "the entry in the way is left as it was");
+    assert_eq!(left, 0);
+}
+
+/// A rename refused while the target is free is a real error: the save
+/// fails with it and leaves nothing staged, no number is skipped.
+#[cfg(test)]
+#[test]
+fn a_rename_refused_onto_a_free_target_fails_the_save() {
+    let (result, landed, _, left) = commit_past_a_late_target("free", std::io::ErrorKind::PermissionDenied, false);
+    let e = result.expect_err("the rename was refused");
+    assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+    assert!(e.to_string().starts_with("commit "), "{e}");
+    assert!(!landed);
+    assert_eq!(left, 0);
 }
 
 /// Blob files are named by their index in the version, never by the blob's
