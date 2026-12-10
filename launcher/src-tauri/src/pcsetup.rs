@@ -368,7 +368,7 @@ fn check_hags(facts: &Facts) -> Option<Check> {
 
 /// HwSchMode 1 is HAGS turned off on purpose; no value at all is Windows' own default, under which DLSS Frame
 /// Generation has run (RTX 4070 laptop, 2x, 9 Dec 2026): only an explicit 1 is worth a warning.
-fn hags_check(title: &str, mode: Option<u32>) -> Check {
+fn hags_check(title: &'static str, mode: Option<u32>) -> Check {
     match mode {
         Some(1) => Check::new("hags", title, Status::Warn, "Turned off: DLSS Frame Generation may not start.").fix("Turn on", true, true),
         Some(2) => Check::new("hags", title, Status::Ok, "On."),
