@@ -380,6 +380,10 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
                 eprintln!("could not write {}: {error}", ini.display());
             }
         }
+    } else if !launch.use_mfg_unlocker {
+        // The player's "off" is said to the game: it finds an unlocker in `mfg\` by itself and would turn it on
+        // for an RTX 20/30 otherwise. (Left unset when it is on but not found: the game reports that.)
+        child.env("LEONIDA_MFG_UNLOCKER", "0");
     }
     if launch.resolution != DEFAULT {
         let resolution = SETTINGS.iter().find(|def| def.key == "resolution").unwrap();
