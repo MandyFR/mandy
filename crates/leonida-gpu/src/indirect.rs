@@ -927,6 +927,16 @@ mod clamp_shader_tests {
             *split_src_p.add(1) = 1;
             *split_src_p.add(2) = 1;
         }
+        // 2b. One group more than the parts hold (262,141): the clamp.
+        let (over_src, over_src_p) = make_shared(256);
+        let (over_dst, over_dst_p) = make_shared(256);
+        let (over_budget, over_budget_p) = make_shared(256);
+        // SAFETY: writing 3 dwords into 256-byte buffer.
+        unsafe {
+            *over_src_p.add(0) = 262_141;
+            *over_src_p.add(1) = 1;
+            *over_src_p.add(2) = 1;
+        }
 
         // 3. Test mesh indirect (rkind = 10) with 3 records: 2 valid (10, 50) + 1 invalid (0xFFFF_FFFF).
         let (mesh_src, mesh_src_p) = make_shared(256);
@@ -1011,6 +1021,16 @@ mod clamp_shader_tests {
             assert!(record_clamp_at(
                 &clamp,
                 &list,
+                (&over_dst, 0),
+                over_budget.GetGPUVirtualAddress(),
+                (&over_src, 0),
+                None,
+                (2, 12, 1),
+                IN_PARTS,
+            ));
+            assert!(record_clamp_at(
+                &clamp,
+                &list,
                 (&mesh_dst, 0),
                 mesh_budget.GetGPUVirtualAddress(),
                 (&mesh_src, 0),
@@ -1065,6 +1085,15 @@ mod clamp_shader_tests {
             assert_eq!(*split_budget_p.add(0), 259_200 * 64);
             assert_eq!(*split_budget_p.add(5), 0);
             assert_eq!(*split_budget_p.add(6), 1);
+
+            // Verify Case 2b (over the parts: the first 65,535 groups alone, the others empty, counted as changed).
+            assert_eq!((*over_dst_p.add(0), *over_dst_p.add(1), *over_dst_p.add(2)), (65_535, 1, 1));
+            for part in 1..4 {
+                assert_eq!(*over_dst_p.add(part * 3), 0, "part {part} of a clamped record is empty");
+            }
+            assert_eq!(*over_budget_p.add(0), 65_535 * 64);
+            assert_eq!(*over_budget_p.add(5), 1, "the clamped record is counted as changed");
+            assert_eq!(*over_budget_p.add(6), 1);
 
             // Verify Case 3 (mesh: 10 + 50 valid, u32::MAX clamped to 0).
             assert_eq!((*mesh_dst_p.add(0), *mesh_dst_p.add(1), *mesh_dst_p.add(2)), (10, 1, 1));
