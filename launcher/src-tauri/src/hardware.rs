@@ -2,18 +2,18 @@ use serde::Serialize;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-impl Hardware {
-    /// The card's own memory in bytes, when the adapter said.
-    pub fn vram(&self) -> Option<usize> {
-        self.vram_bytes
-    }
-}
-
 pub struct Hardware {
     pub gpu: Option<String>,
     vram_bytes: Option<usize>,
     logical_cores: usize,
     os: String,
+}
+
+impl Hardware {
+    /// The card's own memory in bytes, when the adapter said.
+    pub fn vram(&self) -> Option<usize> {
+        self.vram_bytes
+    }
 }
 
 #[cfg(windows)]
