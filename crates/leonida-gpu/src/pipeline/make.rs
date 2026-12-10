@@ -1801,7 +1801,7 @@ impl Queue {
         }
     }
 
-    /// Worker `worker` made what it popped last (or leaves).
+    /// Worker `worker` made what it popped last, or left ([`Leaving`]).
     fn done(&mut self, worker: usize) {
         self.compiling.retain(|&(w, _)| w != worker);
     }
@@ -1882,6 +1882,20 @@ impl Queue {
     }
 }
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
+
+/// Held by a worker for its life: when it leaves (a panic out of a
+/// pipeline's making), the shaders it was compiling are let go
+/// ([`Queue::done`]), or the pipelines waiting on them would wait forever.
+struct Leaving<'a> {
+    queue: &'a Mutex<Queue>,
+    worker: usize,
+}
+
+impl Drop for Leaving<'_> {
+    fn drop(&mut self) {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).done(self.worker);
+    }
+}
 static AVAILABLE: Condvar = Condvar::new();
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
@@ -2032,6 +2046,7 @@ fn workers() -> bool {
                 builder = builder.stack_size(stack);
             }
             let spawned = builder.spawn(move || {
+                    let _leaving = Leaving { queue: &QUEUE, worker: i };
                     register_worker(i);
                     // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a
                     // worker past them has its own, which no waiter raises by.
@@ -2639,6 +2654,32 @@ mod tests {
     fn took(queue: &mut Queue, worker: usize) -> String {
         let p = queue.pop(worker).expect("a pipeline queued");
         p.shaders.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>().join("+")
+    }
+
+    /// A worker that panics while making a pipeline lets its shaders go:
+    /// the queue's `compiling` is emptied of them, and another worker takes
+    /// the pipelines that waited on them.
+    #[test]
+    fn a_worker_that_leaves_lets_its_shaders_go() {
+        let m1 = shader("mesh", "m1");
+        let [pa, pb] = ["pa", "pb"].map(|n| shader("pixel", n));
+        let of = |p: &Arc<Shader>| Arc::new(Pending::new(vec![m1.clone(), p.clone()], None));
+        let queue: &'static Mutex<Queue> = Box::leak(Box::new(Mutex::new(Queue::new())));
+        let (a, b) = (of(&pa), of(&pb));
+        for p in [&a, &b] {
+            queue.lock().unwrap().push(p, QUEUED);
+        }
+        let left = std::thread::spawn(move || {
+            let _leaving = Leaving { queue, worker: 3 };
+            let p = queue.lock().unwrap().pop(3).expect("a pipeline");
+            assert_eq!(p.shaders[1].hash, "pa");
+            panic!("a pipeline's making panicked");
+        })
+        .join();
+        assert!(left.is_err(), "the worker panicked");
+        let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(queue.compiling.is_empty(), "no shader left compiling by a worker gone");
+        assert_eq!(took(&mut queue, 0), "m1+pb");
     }
 
     #[test]
