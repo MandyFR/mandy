@@ -1,5 +1,7 @@
-//! Host pipelines are made by workers: every one the title creates is
-//! queued at once, beside the title, which keeps its input. The pipelines
+//! Host pipelines are made by workers, beside the title, which keeps its
+//! input: one an earlier run drew or dispatched with when the title creates
+//! it, every other at its first draw or dispatch ([`starts_at_creation`],
+//! [`ready`]). The pipelines
 //! the title ever created (`super::created`) are made before it, by the
 //! first start (`leonida first-start`): the game finds their blobs (and
 //! passes them over through the warm manifest), and compiles only one the
@@ -1336,6 +1338,12 @@ fn queue_skips_warmed(warmed: bool, world: bool) -> bool {
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
     static FIRST: std::sync::Once = std::sync::Once::new();
     FIRST.call_once(first_creation);
+    on_creation(p)
+}
+
+/// Leonida (this base): [`created`] after its first call's set-up ([`first_creation`]: the manifest's and the
+/// progress' threads), which its test does without.
+fn on_creation(p: Pending) -> Arc<Pending> {
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
     // The world's load (after the first batch was made, before the render phases):
@@ -2551,7 +2559,7 @@ mod tests {
     }
 
     /// Leonida (Mandy's `early_start`): a pipeline no earlier run drew with is not queued by its creation: nothing
-    /// is made in the background for being created.
+    /// is made in the background for being created. (Without the first creation's threads, [`on_creation`].)
     #[test]
     fn a_created_pipeline_no_run_used_is_not_queued() {
         let shader = Arc::new(Shader {
@@ -2562,7 +2570,7 @@ mod tests {
             quad: OnceLock::new(),
         });
         let waiting = WAITING.load(Ordering::Relaxed);
-        let p = created(Pending::new(vec![shader], None));
+        let p = on_creation(Pending::new(vec![shader], None));
         assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
         assert!(p.made.get().is_none());
         assert_eq!(WAITING.load(Ordering::Relaxed), waiting);
