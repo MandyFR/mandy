@@ -600,6 +600,30 @@ mod tests {
         assert_eq!(gave_up, "1 1");
     }
 
+    /// Leonida (this base): with the manifest switched off (`LEONIDA_WARM_MANIFEST=0`) the store names nothing it
+    /// keeps, by design: as `warm::store_as_blobs` counts after its process, a store that ended well leaves none
+    /// unkept, so the precompile fails no first start (each would be noted `failed`, and the list given up after two);
+    /// one that did not end well still leaves all of them. Set up as `warm::run` sets up its folder. No device: with
+    /// the manifest off the blobs folder is not asked.
+    #[test]
+    fn with_the_manifest_off_what_the_store_did_not_name_fails_no_precompile() {
+        let root = sides_root("manifest-off");
+        let said = side(
+            &root,
+            "store-count",
+            "unkept",
+            &[
+                ("LEONIDA_WARM_MANIFEST", "0"),
+                ("LEONIDA_WARM_DONE_ALL", "0"),
+            ],
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            said, "0 10",
+            "of 10 given, none kept: after a store that ended well, then one that did not"
+        );
+    }
+
     /// Leonida (this base): with no blobs folder (`LEONIDA_PIPELINE_BLOBS=0`, or no adapter or driver identity)
     /// nothing the first start makes is kept for a build, so this build's manifest is never on disk: the list is
     /// made once, as Mandy's (`done <list>`, the list's hash alone), and the next start asks nothing but the
@@ -953,6 +977,18 @@ mod tests {
                 "-".to_owned()
             };
             println!("{what} {} {real}", u8::from(none));
+            return;
+        }
+        if mode == "store-count" {
+            // What the store did not keep as `warm::store_as_blobs` counts it, after the set-up `warm::run` makes for
+            // its folder (the blobs' folder follows it): of 10 given, none kept, after a store that ended well, then
+            // after one that did not.
+            crate::warm::store_set_up(&root.join("kept")).unwrap();
+            println!(
+                "{what} {} {}",
+                crate::warm::store_unkept(10, 0, true),
+                crate::warm::store_unkept(10, 0, false)
+            );
             return;
         }
         if mode == "gave-up" {
