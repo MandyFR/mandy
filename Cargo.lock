@@ -206,6 +206,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
+name = "lazy_static"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
+
+[[package]]
 name = "leonida"
 version = "0.1.0"
 dependencies = [
@@ -309,6 +315,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "leonida-menu"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
 name = "leonida-pe"
 version = "0.1.0"
 dependencies = [
@@ -347,12 +361,6 @@ dependencies = [
  "tracy-client-sys",
  "windows-sys",
 ]
-
-[[package]]
-name = "lazy_static"
-version = "1.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "libc"

@@ -21,6 +21,7 @@ leonida-formats = { path = "crates/leonida-formats" }
 leonida-pipeline = { path = "crates/leonida-pipeline" }
 leonida-game = { path = "crates/leonida-game" }
 leonida-tracy = { path = "crates/leonida-tracy" }
+leonida-menu = { path = "crates/leonida-menu" }
 
 # External crates
 anyhow = "1.0.104"
