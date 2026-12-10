@@ -45,6 +45,8 @@ struct Status {
     done: Option<u64>,
     total: Option<u64>,
     failed: bool,
+    /// PLAY in diagnostic mode (device-removed data on; the logs folder opens at the end).
+    diagnostic: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -661,17 +663,32 @@ impl Runner {
         config: Config,
         kind: Kind,
         changes: Values,
+        diagnostic: bool,
     ) -> Result<()> {
         let mut active = self.active.lock().unwrap();
         ensure!(active.kind.is_none(), "An operation is already running");
         config.validate()?;
         let root = runtime_dir(&config.paths.leonida_exe)?;
-        let first = prepare_command(&config, &root, kind)?;
+        let mut first = prepare_command(&config, &root, kind)?;
+        let diagnostic = diagnostic && kind == Kind::Play;
+        // PLAY checks the game folder against the manifest's sizes first (Mandy's LAUNCHER-FILE-CHECK): a folder that
+        // lacks a file starts, then stops at the title's own breakpoint while loading, with nothing to say why.
+        let files_note = if kind == Kind::Play {
+            Some(crate::diagnostics::play_gate(&config.paths.game_dir, &config.launch.advanced)?)
+        } else {
+            None
+        };
+        if diagnostic {
+            // Mandy's "Run in diagnostic mode": the whole crash tracing (device-removed data: on a device removal
+            // the log names the command each list stopped at and the faulting address), over the advanced options.
+            first.env("LEONIDA_D3D12_DRED", "1");
+        }
         if kind == Kind::Play {
             settings::save(&config.paths.data_dir, &changes)?;
         }
         let logs = base.join("logs");
         fs::create_dir_all(&logs)?;
+        let output_logs = logs.clone();
         let log = OpenOptions::new()
             .create(true)
             .append(true)
@@ -686,6 +703,7 @@ impl Runner {
                 done: None,
                 total: None,
                 failed: false,
+                diagnostic,
             },
             stats: (kind == Kind::Play).then(|| (base.to_owned(), stats::load(base), stats::Run::default())),
         };
@@ -704,6 +722,12 @@ impl Runner {
                 kind.label(),
                 config.paths.leonida_exe.display()
             ));
+            if let Some(note) = files_note {
+                output.note(note);
+            }
+            if diagnostic {
+                output.note("Diagnostic mode: device-removed data on (LEONIDA_D3D12_DRED=1) for this start only; the logs folder opens when the game ends.");
+            }
             let result = runner.run(first, &config, &root, &mut output);
             let mut active = runner.active.lock().unwrap();
             output.status.active = false;
@@ -740,6 +764,13 @@ impl Runner {
             output.record_time(false);
             output.message(message);
             *active = Active::default();
+            drop(active);
+            if diagnostic {
+                let logs = output_logs.clone();
+                if let Err(error) = crate::diagnostics::reveal(&logs) {
+                    eprintln!("could not open {}: {error:#}", logs.display());
+                }
+            }
         });
         Ok(())
     }

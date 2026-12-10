@@ -53,6 +53,8 @@ import type {
   Bootstrap,
   Config,
   Definition,
+  GameFilesCheck,
+  GameFilesProgress,
   Hardware,
   LauncherStats,
   LaunchOptions,
@@ -67,6 +69,7 @@ import type {
   ProcessStatus,
   PromptStyle,
   RuntimeProgress,
+  SavedLogs,
   SaveSource,
   SetupCheck,
   SetupFact,
@@ -192,6 +195,15 @@ let shaderPipelineSum = 0
 
 /** Settings > Game: the Clear shader cache button waits for a second click (no dialog). */
 let clearCacheArmed = false
+/** Run in diagnostic mode was asked: the next PLAY (started at once) has device-removed data on. One run only. */
+let diagnosticArmed = false
+/** Copy my info / Save logs at work. */
+let diagBusy: 'info' | 'logs' | null = null
+let diagResult: { text: string; error: boolean } | null = null
+let fileCheckRunning = false
+let fileCheckProgress: GameFilesProgress | null = null
+let fileCheckResult: GameFilesCheck | null = null
+let fileCheckError: string | null = null
 
 function el<T extends HTMLElement = HTMLElement>(id: string): T | null {
   return document.getElementById(id) as T | null
@@ -674,6 +686,9 @@ function updateChrome(): void {
 
   const consoleDot = el('nav-dot-console')
   if (consoleDot) consoleDot.hidden = !process?.active
+
+  const diagMark = el('rail-diag')
+  if (diagMark) diagMark.hidden = !diagnosticOn()
 
   const statusDot = el('rail-status-dot')
   const statusText = el('rail-status-text')
@@ -2963,6 +2978,7 @@ function renderPane(): void {
       break
     case 'Setup':
       pane.innerHTML = renderSetup()
+      updateFileCheckProgress()
       break
     case 'Settings':
       pane.innerHTML = renderSettings()
@@ -3119,9 +3135,10 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
   if (typeof chosen === 'string') await changePath(key, chosen)
 }
 
-async function launchProcess(kind: ProcessKind): Promise<void> {
+async function launchProcess(kind: ProcessKind, diagnostic = false): Promise<void> {
   if (isBusyProcess() || runtimeBusy) return
   if (kind === 'play' && !ready) return
+  diagnosticArmed = diagnostic && kind === 'play'
   starting = true
   resetLiveMetrics(kind)
   updateChrome()
@@ -3130,13 +3147,16 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
   try {
     await flushSettingWrites()
     await Promise.all([configQueue, settingsQueue])
-    await invoke<void>('start_process', { config, kind, changes: {} })
+    await invoke<void>('start_process', { config, kind, changes: {}, diagnostic: diagnosticArmed })
   } catch (error) {
     telemetry.startedAt = null
     setNotice(error, true)
   } finally {
+    // One run only: from here the marker follows the running start (process.diagnostic).
+    diagnosticArmed = false
     starting = false
     updateChrome()
+    if (tab === 'Setup') renderPane()
   }
 }
 
@@ -3681,6 +3701,139 @@ function renderSaves(): string {
     <section class="card" aria-label="${esc(t('Mandy saves'))}">${rows}</section>`
 }
 
+/** Diagnostic mode is on: asked for the start being made, or the running game was started with it. */
+function diagnosticOn(): boolean {
+  return diagnosticArmed || !!(process?.active && process.diagnostic)
+}
+
+function fileProblemText(kind: string, found: number | null, expected: number): string {
+  if (kind === 'missing') return t('missing')
+  if (kind === 'size') return t('{found} bytes, {expected} expected', { found: found ?? 0, expected })
+  if (kind === 'changed') return t('different content')
+  return t('unreadable')
+}
+
+function fileCheckSummary(result: GameFilesCheck): string {
+  if (result.state === 'ok') return t('All {n} files match the package.', { n: result.total })
+  if (result.state === 'bad') return t('{n} of {total} files differ from the package.', { n: result.problems.length, total: result.total })
+  if (result.state === 'cancelled') return t('The check was cancelled.')
+  return t('Choose the game folder in Settings → Game & Paths first.')
+}
+
+function updateFileCheckProgress(): void {
+  const progress = fileCheckProgress
+  const label = el('gamefiles-label')
+  const pct = el('gamefiles-pct')
+  const fill = el('gamefiles-fill')
+  if (!progress || !label || !pct || !fill) return
+  const share = progress.totalBytes > 0 ? Math.min(100, (progress.doneBytes / progress.totalBytes) * 100) : 0
+  label.textContent = t('{done} / {total} files · {read} of {size} · {file}', {
+    done: progress.doneFiles,
+    total: progress.totalFiles,
+    read: formatBytes(progress.doneBytes),
+    size: formatBytes(progress.totalBytes),
+    file: progress.file,
+  })
+  pct.textContent = `${Math.floor(share)}%`
+  fill.style.width = `${share}%`
+}
+
+/** Prepare the PC's full check of the game's files (SHA-256 of every file against the package's manifest). */
+function renderGameFiles(): string {
+  const result = fileCheckResult
+  const problems = result?.problems ?? []
+  const list = problems.length
+    ? `<div class="gamefiles-list">${problems
+        .map(p => `<div><span class="mono">${esc(p.name)}</span><span>${esc(fileProblemText(p.kind, p.found, p.expected))}</span></div>`)
+        .join('')}</div>`
+    : ''
+  const resultLine = fileCheckError
+    ? `<p class="runtime-files-note gamefiles-bad">${esc(fileCheckError)}</p>`
+    : result
+      ? `<p class="runtime-files-note${result.state === 'bad' ? ' gamefiles-bad' : ''}"><span class="dot ${result.state === 'ok' ? 'ok' : result.state === 'bad' ? 'danger' : 'warn'}"></span>${esc(fileCheckSummary(result))}${
+          result.state === 'ok' || result.state === 'bad'
+            ? ` <span class="muted">${esc(t('{size} read in {time}', { size: formatBytes(result.bytes), time: formatSecs(Math.round(result.seconds)) }))}</span>`
+            : ''
+        }</p>${result.state === 'bad' ? `<p class="runtime-files-note">${esc(t('Copy the whole game again from your own Xbox, then check again.'))}</p>` : ''}`
+      : ''
+  return `
+    <section class="runtimes-header-bar">
+      <div class="runtimes-summary">
+        <div class="runtimes-summary-top">
+          <span class="card-title">${esc(t('Game files'))}</span>
+        </div>
+        <div class="runtimes-dir"><span class="runtimes-dir-text">${esc(
+          t('PLAY checks every file is there with its size. The full check reads each file (about 210 GB) and compares its SHA-256 with the package: several minutes to an hour.'),
+        )}</span></div>
+      </div>
+      <div class="runtimes-top-actions">
+        ${
+          fileCheckRunning
+            ? `<button type="button" class="btn sm" data-action="gamefiles-cancel">${icons.close}<span>${esc(t('Cancel'))}</span></button>`
+            : `<button type="button" class="btn sm" data-action="gamefiles-check"${!config.paths.gameDir || process?.active ? ' disabled' : ''}>${icons.shieldCheck}<span>${esc(t('Check the game files'))}</span></button>`
+        }
+      </div>
+    </section>
+    ${
+      fileCheckRunning || result || fileCheckError
+        ? `<section class="card gamefiles-card" aria-label="${esc(t('Game files'))}">
+            ${
+              fileCheckRunning
+                ? `<div class="runtime-progress-slot">
+                    <div class="runtime-progress-meta"><span id="gamefiles-label">${esc(t('Starting…'))}</span><span id="gamefiles-pct"></span></div>
+                    <div class="progress-track"><div class="progress-fill" id="gamefiles-fill"></div></div>
+                  </div>`
+                : ''
+            }
+            ${resultLine}
+            ${list}
+          </section>`
+        : ''
+    }`
+}
+
+/** Mandy's help tools: Copy my info, Save logs for a bug report, Run in diagnostic mode. */
+function renderHelpTools(): string {
+  const playBlocked = isBusyProcess() || runtimeBusy || updateInstalling || !ready || fileCheckRunning
+  return `
+    <section class="runtimes-header-bar">
+      <div class="runtimes-summary">
+        <div class="runtimes-summary-top">
+          <span class="card-title">${esc(t('Asking for help'))}</span>
+          ${diagnosticOn() ? `<span class="readiness-pill diag-pill"><span class="dot danger"></span><span>${esc(t('Diagnostic mode'))}</span></span>` : ''}
+        </div>
+        <div class="runtimes-dir"><span class="runtimes-dir-text">${esc(
+          t('Copy my info gives what helpers ask first (PC, driver, options, game files) without your folder names. The logs zip is for a bug report. Diagnostic mode starts the game once with the whole crash tracing (slower), then opens the logs folder.'),
+        )}</span></div>
+        ${diagResult ? `<p class="runtime-files-note${diagResult.error ? ' gamefiles-bad' : ''}">${esc(diagResult.text)}</p>` : ''}
+      </div>
+      <div class="runtimes-top-actions">
+        <button type="button" class="btn sm" data-action="diag-copy-info"${diagBusy ? ' disabled' : ''}>${icons.copy}<span>${esc(diagBusy === 'info' ? t('Copying…') : t('Copy my info'))}</span></button>
+        <button type="button" class="btn sm" data-action="diag-save-logs"${diagBusy || !config.paths.leonidaExe ? ' disabled' : ''}>${icons.download}<span>${esc(diagBusy === 'logs' ? t('Saving…') : t('Save logs for a bug report'))}</span></button>
+        <button type="button" class="btn sm" data-action="diag-play"${playBlocked ? ' disabled' : ''} title="${esc(t('Starts the game now, with the whole crash tracing, for this start only.'))}">${icons.play}<span>${esc(t('Run in diagnostic mode'))}</span></button>
+      </div>
+    </section>`
+}
+
+async function runFullFileCheck(): Promise<void> {
+  if (fileCheckRunning) return
+  fileCheckRunning = true
+  fileCheckProgress = null
+  fileCheckResult = null
+  fileCheckError = null
+  if (tab === 'Setup') renderPane()
+  try {
+    fileCheckResult = await invoke<GameFilesCheck>('check_game_files', { config })
+  } catch (error) {
+    fileCheckError = String(error)
+  } finally {
+    fileCheckRunning = false
+    fileCheckProgress = null
+    if (tab === 'Setup') renderPane()
+    updateChrome()
+  }
+}
+
 function renderSetup(): string {
   const list = setupChecks.length
     ? setupChecks.map(renderSetupRow).join('')
@@ -3692,6 +3845,8 @@ function renderSetup(): string {
         ${list}
       </section>
       ${renderSetupLog()}
+      ${renderGameFiles()}
+      ${renderHelpTools()}
       ${renderSaves()}
     </div>`
 }
@@ -3892,6 +4047,48 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     }
     case 'setup-apply-all':
       await applyAllSetupFixes()
+      break
+    case 'gamefiles-check':
+      await runFullFileCheck()
+      break
+    case 'gamefiles-cancel':
+      await invoke<void>('cancel_game_files_check')
+      break
+    case 'diag-copy-info':
+      diagBusy = 'info'
+      renderPane()
+      try {
+        const text = await invoke<string>('copy_info', { config, diagnostic: diagnosticOn() })
+        await navigator.clipboard.writeText(text)
+        diagResult = { text: t('Your info is on the clipboard: paste it in your help request.'), error: false }
+      } catch (error) {
+        diagResult = { text: String(error), error: true }
+      } finally {
+        diagBusy = null
+        renderPane()
+      }
+      break
+    case 'diag-save-logs':
+      diagBusy = 'logs'
+      renderPane()
+      try {
+        await flushSettingWrites()
+        const saved = await invoke<SavedLogs>('save_logs', { config, diagnostic: diagnosticOn() })
+        diagResult = {
+          text: saved.warning
+            ? t('leonida.exe made no zip ({why}): this one holds the launcher log only. Check it before sharing: {file}', { why: saved.warning, file: baseName(saved.path) })
+            : t('Logs saved, Explorer shows the zip. Check it before sharing: {file}', { file: baseName(saved.path) }),
+          error: !!saved.warning,
+        }
+      } catch (error) {
+        diagResult = { text: String(error), error: true }
+      } finally {
+        diagBusy = null
+        renderPane()
+      }
+      break
+    case 'diag-play':
+      await launchProcess('play', true)
       break
     case 'saves-browse': {
       const chosen = await open({ title: t('Select your Mandy folder'), directory: true, multiple: false })
@@ -4541,6 +4738,9 @@ function mountShell(): void {
             ).join('')}
           </nav>
           <div class="rail-footer">
+            <button type="button" class="rail-diag" id="rail-diag" data-action="rail-status" title="${esc(t('Diagnostic mode: this start records the whole crash tracing; the logs folder opens when the game ends.'))}" hidden>
+              <span class="dot danger"></span><span>${esc(t('Diagnostic mode'))}</span>
+            </button>
             <button type="button" class="rail-status" data-action="rail-status" title="${esc(t('Show details'))}">
               <span class="dot" id="rail-status-dot"></span>
               <span class="rail-status-text" id="rail-status-text" aria-live="polite">${esc(t('Initializing…'))}</span>
@@ -4613,6 +4813,8 @@ async function main(): Promise<void> {
         setNotice(process.message, process.failed)
         if (process.kind === 'play') void refreshSettings()
       }
+      // Prepare the PC's buttons (check files, diagnostic start) follow whether something runs.
+      if (tab === 'Setup' && wasActive !== process.active) renderPane()
       updateChrome()
     }),
     listen<LogLine[]>('process-log', ({ payload }) => {
@@ -4644,6 +4846,10 @@ async function main(): Promise<void> {
       runtimeProgress = payload
       updateTopbarLiveChip()
       if (tab === 'Runtimes') drawRuntimeProgress()
+    }),
+    listen<GameFilesProgress>('gamefiles-progress', ({ payload }) => {
+      fileCheckProgress = payload
+      updateFileCheckProgress()
     }),
     listen<UpdateProgress>('update-progress', ({ payload }) => {
       updateProgress = payload

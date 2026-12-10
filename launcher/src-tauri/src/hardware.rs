@@ -27,6 +27,16 @@ impl Hardware {
     pub fn vram(&self) -> Option<usize> {
         self.vram_bytes
     }
+
+    /// Windows' name and version, as the rail shows it.
+    pub fn os(&self) -> &str {
+        &self.os
+    }
+
+    /// The display driver's version, when it could be read.
+    pub fn driver(&self) -> Option<&str> {
+        self.driver.as_deref()
+    }
 }
 
 #[cfg(windows)]
