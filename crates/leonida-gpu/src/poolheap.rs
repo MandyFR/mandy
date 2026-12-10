@@ -406,10 +406,13 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         };
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
         // The pool's members are the title's render targets and depth
-        // buffers; with a host copy each they are committed and tagged by
-        // `crate::resource` (`residency::for_texture_flags`), placed here
-        // they take their heap's priority, which is theirs (high) unless
-        // turned off (`residency::alias_pool`, LEONIDA_RESIDENCY_ALIAS_POOL=0).
+        // buffers, the other textures its passes write and its pass-lived
+        // buffers. With a host copy each, the committed ones are tagged by
+        // `crate::resource` (`residency::for_texture_flags`: targets and
+        // depth high, written textures elevated). Placed here they all take
+        // their heap's priority, the targets' (high), unless turned off
+        // (`residency::alias_pool`, LEONIDA_RESIDENCY_ALIAS_POOL=0): the heap
+        // is the hot memory of every pass, whatever it holds.
         if let Some(priority) = pool_heap_priority(crate::residency::alias_pool()) {
             crate::residency::set_heap(&host.device, &heap, priority);
         }
