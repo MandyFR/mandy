@@ -7,7 +7,11 @@
 //! pipelines are made from the player's files on the player's card.
 //!
 //! The list is looked for beside the executable (a package's `bin\`), then
-//! in the source tree's `pipelines\` ([`locate`]).
+//! in the source tree's `pipelines\` ([`locate`]). An import is made
+//! against the game's files as [`game_identity`] names them: a finished
+//! import is not planned again while they, the list and the lists it wrote
+//! stay as they were, and a record left out for a missing container is
+//! looked for again once they change (a repaired or updated game).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -47,9 +51,9 @@ pub(crate) enum Action {
 pub(crate) struct Where {
     /// The game's folder or its executable. Default: `LEONIDA_GAME_DIR`.
     game: Option<PathBuf>,
-    /// The pipelines folder (the lists beside the blobs). Default:
-    /// `LEONIDA_PIPELINE_CACHE_DIR`, else the cache's `pipelines` (a
-    /// `pipeline_cache_dir` in the settings file is not read here: name it).
+    /// The pipelines folder (the lists beside the blobs). Default: the one
+    /// `run` takes (`LEONIDA_PIPELINE_CACHE_DIR`, else `pipeline_cache_dir`
+    /// in the title's settings file, else the cache's `pipelines`).
     #[arg(long)]
     pipelines: Option<PathBuf>,
     /// The shipped list. Default: beside the executable, else the source tree's.
@@ -65,10 +69,9 @@ impl Where {
             Some(game) => game,
             None => cfg.game_dir.clone().context("no game folder given and LEONIDA_GAME_DIR is not set")?,
         };
-        let env = std::env::var_os("LEONIDA_PIPELINE_CACHE_DIR");
-        let pipelines = match (self.pipelines, leonida_core::config::pipelines_override(env.as_deref(), None)) {
-            (Some(dir), _) | (None, Some((dir, _))) => dir,
-            (None, None) => cfg.cache_subdir("pipelines")?,
+        let pipelines = match self.pipelines {
+            Some(dir) => dir,
+            None => crate::run::pipelines_dir(&cfg, &settings_path(&cfg.data_dir, &game))?,
         };
         Ok((self.list, pipelines, game))
     }
@@ -101,19 +104,24 @@ pub(crate) fn import(pipelines: &Path, game: &Path) -> Result<Option<Imported>> 
 /// [`import`] of the list at `list`.
 pub(crate) fn import_from(list: &Path, pipelines: &Path, game: &Path) -> Result<Imported> {
     leonida_core::ensure_outside_repo(pipelines)?;
-    let import = plan(list, pipelines)?;
+    let shipped = std::fs::read(list).with_context(|| format!("reading {}", list.display()))?;
+    let identity = game_identity(game);
     let what = || format!("adding the shipped list to the lists in {}", pipelines.display());
+    if Import::up_to_date(pipelines, &shipped, &identity).with_context(what)? {
+        return Ok(Imported { up_to_date: true, ..Imported::default() });
+    }
+    let import = plan(list, shipped, pipelines, &identity)?;
     if import.still_needed() == 0 {
         return import.finish().with_context(what);
     }
-    let files = game_files(game)?;
+    let files = game_files(game, MAX_FILE)?;
     let import = Mutex::new(import);
     let failed = Mutex::new(None);
     each_container(&files, &|bytes| {
         let short = shipped::short_of(bytes);
         let mut import = lock(&import);
         if import.needs(short)
-            && let Err(e) = import.take(bytes)
+            && let Err(e) = import.take_hashed(short, bytes)
         {
             *lock(&failed) = Some(e);
             return false;
@@ -126,12 +134,14 @@ pub(crate) fn import_from(list: &Path, pipelines: &Path, game: &Path) -> Result<
     import.into_inner().unwrap_or_else(|e| e.into_inner()).finish().with_context(what)
 }
 
-/// What [`import_from`] would do; writes nothing.
+/// What an import would do (planned even where it is up to date); writes
+/// nothing.
 pub(crate) fn check_from(list: &Path, pipelines: &Path, game: &Path) -> Result<Imported> {
-    let import = plan(list, pipelines)?;
+    let shipped = std::fs::read(list).with_context(|| format!("reading {}", list.display()))?;
+    let import = plan(list, shipped, pipelines, &game_identity(game))?;
     let found = Mutex::new(HashSet::new());
     if import.still_needed() > 0 {
-        let files = game_files(game)?;
+        let files = game_files(game, MAX_FILE)?;
         each_container(&files, &|bytes| {
             let short = shipped::short_of(bytes);
             let mut found = lock(&found);
@@ -144,48 +154,96 @@ pub(crate) fn check_from(list: &Path, pipelines: &Path, game: &Path) -> Result<I
     Ok(import.dry(&found.into_inner().unwrap_or_else(|e| e.into_inner())))
 }
 
-fn plan(list: &Path, pipelines: &Path) -> Result<Import> {
-    let shipped = std::fs::read(list).with_context(|| format!("reading {}", list.display()))?;
-    Import::plan(pipelines, shipped)
+fn plan(list: &Path, shipped: Vec<u8>, pipelines: &Path, identity: &str) -> Result<Import> {
+    Import::plan(pipelines, shipped, identity)
         .with_context(|| format!("reading {} and the lists in {}", list.display(), pipelines.display()))
 }
 
-/// The files the containers are looked for in: the title's shader archive,
-/// then its executables. Without the archive, an error: a wrong folder
-/// would otherwise note every record as missing.
-fn game_files(game: &Path) -> Result<Vec<PathBuf>> {
-    let folder = if game.is_file() { game.parent().unwrap_or(Path::new(".")) } else { game };
-    let archive = folder.join(ARCHIVE);
-    anyhow::ensure!(
-        archive.is_file(),
-        "no {ARCHIVE} in {}: the containers of the shipped pipelines are looked for in the game's folder",
-        folder.display()
-    );
+/// The folder of the game given as its folder or as one of its files.
+fn game_folder(game: &Path) -> &Path {
+    if game.is_file() { game.parent().unwrap_or(Path::new(".")) } else { game }
+}
+
+/// The game's archive (whether or not it is there), then its executables.
+fn game_listing(folder: &Path) -> Vec<PathBuf> {
     let mut programs: Vec<PathBuf> = std::fs::read_dir(folder)
-        .with_context(|| format!("listing {}", folder.display()))?
+        .into_iter()
+        .flatten()
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| path.is_file() && path.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")))
         .collect();
     programs.sort();
-    Ok(std::iter::once(archive).chain(programs).collect())
+    std::iter::once(folder.join(ARCHIVE)).chain(programs).collect()
 }
 
-/// Hands each container of `files` to `offer`, on every core, until it
-/// answers that none is wanted any more.
+/// The game's files as an import is made against them: the archive and the
+/// executables by name, length and time written, hashed. A repaired or
+/// updated game gives another.
+fn game_identity(game: &Path) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for path in game_listing(game_folder(game)) {
+        hasher.update(path.file_name().unwrap_or_default().as_encoded_bytes());
+        match std::fs::metadata(&path) {
+            Ok(meta) => {
+                let time = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+                hasher.update(&meta.len().to_le_bytes());
+                hasher.update(&time.map_or(0, |t| t.as_nanos()).to_le_bytes());
+            }
+            Err(_) => {
+                hasher.update(b" missing");
+            }
+        }
+    }
+    hasher.finalize().to_hex()[..32].to_owned()
+}
+
+/// The title's settings file, where `run` reads it: the data folder's
+/// folder of the title's id, from the game's `MicrosoftGame.config`.
+fn settings_path(data: &Path, game: &Path) -> PathBuf {
+    let manifest = std::fs::read_to_string(game_folder(game).join("MicrosoftGame.config")).unwrap_or_default();
+    let title = leonida_hle::runtime::Title::from_manifest(&manifest);
+    data.join(format!("{:08X}", title.id)).join("settings.ini")
+}
+
+/// The files the containers are looked for in: the title's shader archive,
+/// then its executables. Without the archive, an error: a wrong folder
+/// would otherwise note every record as missing.
+fn game_files(game: &Path, max: u64) -> Result<Vec<PathBuf>> {
+    let folder = game_folder(game);
+    let files = game_listing(folder);
+    anyhow::ensure!(
+        files[0].is_file(),
+        "no {ARCHIVE} in {}: the containers of the shipped pipelines are looked for in the game's folder",
+        folder.display()
+    );
+    for file in &files {
+        let len = std::fs::metadata(file).with_context(|| format!("reading {}", file.display()))?.len();
+        anyhow::ensure!(
+            len <= max,
+            "{} is {len} bytes, more than the {max} read whole here: nothing is noted",
+            file.display()
+        );
+    }
+    Ok(files)
+}
+
+/// Hands each container of `files` ([`game_files`], read whole) to
+/// `offer`, on every core, until it answers that none is wanted any more.
+/// A file that cannot be read is an error, and so is a first file (the
+/// game's archive) that gives no container (another layout, a damaged
+/// copy): it stops before the files after it, so that nothing is taken or
+/// noted as missing for it.
 fn each_container(files: &[PathBuf], offer: &(dyn Fn(&[u8]) -> bool + Sync)) -> Result<()> {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let stop = AtomicBool::new(false);
-    for path in files {
+    for (index, path) in files.iter().enumerate() {
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        if std::fs::metadata(path).map_or(0, |m| m.len()) > MAX_FILE {
-            continue;
-        }
         let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
         let jobs = sources(&data);
-        let next = AtomicUsize::new(0);
+        let (next, given) = (AtomicUsize::new(0), AtomicUsize::new(0));
         std::thread::scope(|s| {
             for _ in 0..threads.min(jobs.len()) {
                 s.spawn(|| {
@@ -193,15 +251,20 @@ fn each_container(files: &[PathBuf], offer: &(dyn Fn(&[u8]) -> bool + Sync)) -> 
                         if stop.load(Ordering::Relaxed) {
                             return;
                         }
-                        if let Some(bytes) = job.bytes()
-                            && !offer(&bytes)
-                        {
+                        let Some(bytes) = job.bytes() else { continue };
+                        given.fetch_add(1, Ordering::Relaxed);
+                        if !offer(&bytes) {
                             stop.store(true, Ordering::Relaxed);
                         }
                     }
                 });
             }
         });
+        anyhow::ensure!(
+            index > 0 || given.into_inner() > 0,
+            "no container found in {}: the game's files do not read as expected; nothing is noted",
+            path.display()
+        );
     }
     Ok(())
 }
@@ -384,13 +447,60 @@ mod tests {
         assert_eq!(check_from(&list, &pipelines, &game).unwrap(), expected);
         assert!(!pipelines.exists(), "a check writes nothing");
         assert_eq!(import_from(&list, &pipelines, &game).unwrap(), expected);
-        assert_eq!(stored(&pipelines.join("created-shaders.bin")), HashSet::from([in_archive, in_exe]));
+        assert_eq!(stored(&pipelines.join("created-shaders.bin")), HashSet::from([in_archive.clone(), in_exe.clone()]));
+        // Nothing changed: nothing is read again.
         assert_eq!(
             import_from(&list, &pipelines, &game.join("title.exe")).unwrap(),
-            Imported { shipped: 3, known: 2, missing_before: 1, ..Imported::default() }
+            Imported { up_to_date: true, ..Imported::default() }
         );
+        // The game repaired (its archive now holds the third container): the
+        // record left out is looked for again and goes in.
+        let repaired = game_with(&[&unneeded, &in_archive, &nowhere], &in_exe);
+        for file in ["shaders.rpf", "title.exe"] {
+            std::fs::copy(repaired.join(file), game.join(file)).unwrap();
+        }
+        assert_eq!(
+            import_from(&list, &pipelines, &game).unwrap(),
+            Imported { shipped: 3, known: 2, wanted: 1, needed: 1, containers: 1, added: 1, ..Imported::default() }
+        );
+        assert!(stored(&pipelines.join("created-shaders.bin")).contains(&nowhere));
+        let _ = std::fs::remove_dir_all(&game);
+        let _ = std::fs::remove_dir_all(&repaired);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// An archive the walk finds no container in (another layout, a damaged
+    /// copy), or a game file over the size read whole: an error, and nothing
+    /// is noted or written, so a later import looks again.
+    #[test]
+    fn a_game_whose_files_do_not_read_as_expected_is_an_error_and_nothing_is_noted() {
+        let needed = container(b"hand-made stand-in kept in the executable only");
+        let game = game_with(&[], &needed);
+        let work = temp_dir("work-unread");
+        let list = work.join(FILE_NAME);
+        std::fs::write(&list, list_naming(&[&needed])).unwrap();
+        let pipelines = work.join("pipelines");
+        let refused = import_from(&list, &pipelines, &game).unwrap_err();
+        assert!(format!("{refused:#}").contains("no container"), "{refused:#}");
+        assert!(!pipelines.exists(), "nothing written or noted");
+        let too_big = game_files(&game, 8).unwrap_err();
+        assert!(format!("{too_big:#}").contains("shaders.rpf"), "{too_big:#}");
+        assert_eq!(game_files(&game, MAX_FILE).unwrap(), [game.join("shaders.rpf"), game.join("title.exe")]);
         let _ = std::fs::remove_dir_all(&game);
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// The title's settings file, where `run` finds it: the data folder's
+    /// folder of the title's id, read from the game's manifest.
+    #[test]
+    fn the_settings_file_is_the_one_run_reads() {
+        let game = temp_dir("manifest");
+        std::fs::write(game.join("MicrosoftGame.config"), "<Game><TitleId>1A2B3C4D</TitleId></Game>").unwrap();
+        std::fs::write(game.join("title.exe"), b"MZ").unwrap();
+        let data = Path::new("D:\\data");
+        assert_eq!(settings_path(data, &game), data.join("1A2B3C4D").join("settings.ini"));
+        assert_eq!(settings_path(data, &game.join("title.exe")), data.join("1A2B3C4D").join("settings.ini"));
+        let _ = std::fs::remove_dir_all(&game);
     }
 
     /// Without the game's shader archive nothing is looked for and nothing
@@ -450,15 +560,22 @@ mod tests {
     }
 
     /// The pipelines folder takes containers of the game: never one inside
-    /// the source tree.
+    /// the source tree, even where the import would otherwise succeed.
     #[test]
     fn a_pipelines_folder_inside_the_source_tree_is_refused() {
+        let needed = container(b"hand-made stand-in for the guard");
+        let game = game_with(&[&needed], b"");
         let work = temp_dir("work-in-tree");
         let list = work.join(FILE_NAME);
-        std::fs::write(&list, list_naming(&[&container(b"hand-made stand-in")])).unwrap();
+        std::fs::write(&list, list_naming(&[&needed])).unwrap();
         let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("target-shipped-test");
-        assert!(import_from(&list, &inside, &work).is_err());
-        assert!(!inside.exists());
+        let refused = import_from(&list, &inside, &game);
+        let created = inside.exists();
+        let _ = std::fs::remove_dir_all(&inside);
+        let refused = refused.unwrap_err();
+        assert!(format!("{refused:#}").contains("source tree"), "{refused:#}");
+        assert!(!created);
+        let _ = std::fs::remove_dir_all(&game);
         let _ = std::fs::remove_dir_all(&work);
     }
 }
