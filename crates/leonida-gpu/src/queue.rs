@@ -1288,6 +1288,9 @@ extern "system" fn present(
     if let Some(hook) = ON_PRESENT.get() {
         hook();
     }
+    // `LEONIDA_AB`: the phase's frame, and the next phase's switches at its start.
+    #[cfg(feature = "diagnostics")]
+    crate::ab::presented(|_, _, _| {});
     // The profiler's frame: from present to present.
     leonida_tracy::frame_mark();
     S_OK
