@@ -1232,24 +1232,26 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
 static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
 
 /// In place of `frame_render_phases_create()`: the function, which ends
-/// with the title's own wait for all its pipeline jobs, then the layer's
-/// wait for the host pipelines of what it created
-/// (`leonida_gpu::pipeline`, `make::wait_until_all_made`).
+/// with the title's own wait for all its pipeline jobs, then the layer is
+/// told the render phases are built (`leonida_gpu::pipeline`,
+/// `make::render_phases_built`; nothing waits there).
 extern "system" fn phases_created() -> u64 {
     // SAFETY: the function as it was; it takes no argument.
     let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
     let result = original();
-    leonida_hle::modules::d3d12x::wait_until_all_made();
+    leonida_hle::modules::d3d12x::render_phases_built();
     result
 }
 
 /// Detours the routine that builds the title's render phases in the image
-/// at `base`, if it is a build we have it for: the title then waits there
-/// for the host pipelines too, and its world does not start before they
-/// are made. Call before the title runs.
+/// at `base`, if it is a build we have it for: the layer then knows when
+/// the title's world is loaded (`LEONIDA_KEEP_WORLD_LOAD`,
+/// `LEONIDA_QUAD_PREWARM`). Call before the title runs.
 pub fn render_phases_create(blake3_hex: &str, base: usize) {
-    const WITHOUT: &str = "a first run's world starts while its pipelines are still being made";
-    let Some(f) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases_create) else {
+    const WITHOUT: &str =
+        "the end of the world's load is not known (LEONIDA_KEEP_WORLD_LOAD, LEONIDA_QUAD_PREWARM)";
+    let Some(f) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases_create)
+    else {
         tracing::warn!("hook: none for this build (frame_render_phases_create): {WITHOUT}");
         return;
     };
@@ -1258,7 +1260,10 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
     match unsafe { leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, phases_created as *const () as usize, &PHASES_CREATE) } {
         Ok(()) => {
             leonida_hle::modules::d3d12x::render_phases_hooked();
-            tracing::debug!("hook: frame_render_phases_create at title+{:#x} (held until every pipeline is made)", f.rva)
+            tracing::debug!(
+                "hook: frame_render_phases_create at title+{:#x} (render phases built)",
+                f.rva
+            )
         }
         Err(e) => tracing::warn!("hook: frame_render_phases_create at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
     }

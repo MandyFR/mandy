@@ -981,6 +981,7 @@ mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 pub mod book;
 mod created;
+mod guard;
 pub use created::shipped;
 pub(crate) mod host;
 mod known;
@@ -1022,12 +1023,12 @@ pub fn feed_watchdog_at(at: usize) {
 }
 
 /// Holds the calling title thread until every queued pipeline is made
-/// (`make::wait_until_all_made`).
-pub fn wait_until_all_made() {
-    make::wait_until_all_made();
+/// (`make::render_phases_built`).
+pub fn render_phases_built() {
+    make::render_phases_built();
 }
 
-/// The detour that calls [`wait_until_all_made`] is placed
+/// The detour that calls [`render_phases_built`] is placed
 /// (`make::render_phases_hooked`).
 pub fn render_phases_hooked() {
     make::render_phases_hooked();

@@ -43,7 +43,7 @@ use std::ffi::{CStr, CString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -237,9 +237,6 @@ struct Disk {
     quads: HashSet<String>,
     drawn: HashSet<String>,
     drawn_whole: u64,
-    /// Seeded ([`Disk::seeded`]) and not yet checked against the files by
-    /// a save ([`Disk::still_seeded`]): the content fingerprints as the seed read them.
-    seed: Option<SeedFingerprints>,
 }
 
 static DISK: Mutex<Option<Disk>> = Mutex::new(None);
@@ -297,20 +294,6 @@ impl FileFingerprint {
     }
 }
 
-/// Content fingerprints of the list and shader store as the listed thread
-/// read them ([`read_listed`]).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct SeedFingerprints {
-    list: FileFingerprint,
-    shaders: FileFingerprint,
-}
-
-impl Default for SeedFingerprints {
-    fn default() -> Self {
-        Self { list: FileFingerprint::Missing, shaders: FileFingerprint::Missing }
-    }
-}
-
 /// The file's bytes and its content fingerprint from one open file: empty and
 /// [`FileFingerprint::Missing`] for a missing file, any other error returned.
 fn read_fingerprinted(path: &Path) -> io::Result<(Vec<u8>, FileFingerprint)> {
@@ -346,20 +329,7 @@ impl Disk {
             // Index drawn keys on their first save, independently of the shader catalog.
             drawn: HashSet::new(),
             drawn_whole: 0,
-            seed: None,
         })
-    }
-
-    /// Whether the list and the shader store still hold the exact bytes a seed
-    /// read ([`Disk::seeded`]) and end at their last whole record (no torn
-    /// record follows). Replaced or rewritten since (even with equal length
-    /// and unchanged timestamp), appended to by another leonida instance sharing
-    /// the cache folder, or unreadable: changed. True for an index not seeded,
-    /// or checked already.
-    fn still_seeded(&self, dir: &Path) -> bool {
-        let Some(seed) = self.seed else { return true };
-        seed.list.matches_at(&dir.join(FILE), self.whole)
-            && seed.shaders.matches_at(&dir.join(SHADERS_FILE), self.shaders_whole)
     }
 
     fn append_drawn(&mut self, path: &Path, pending: &mut Vec<String>) -> io::Result<()> {
@@ -392,68 +362,6 @@ impl Disk {
         Ok(())
     }
 
-    /// The files as [`Disk::read`] would know them, from what the listed
-    /// thread read of them already (`make::listed`): the list's keys and
-    /// boundary, the stored containers' hashes and boundary. The quad mask
-    /// file is read here; an error other than a missing file is returned, so
-    /// that the first save reads everything itself.
-    ///
-    /// The boundaries are those of the files when the listed thread read
-    /// them at the start, not when the first save runs. A save writes at its
-    /// boundary (`open_at`, `set_len`) and leaves out what the index holds,
-    /// so the first save checks the files against what the listed thread
-    /// read ([`Disk::still_seeded`]) and reads them again if either changed:
-    /// records another leonida instance sharing the cache folder appended since
-    /// the start are kept, and a file replaced since is indexed anew, as
-    /// without a seed. Two instances writing one cache folder at once can
-    /// still lose each other's appends after that, as they could before
-    /// seeding.
-    fn seeded(dir: &Path, read: ListedRead) -> io::Result<Self> {
-        let ListedRead { keys, whole, shaders, shaders_whole, fingerprints, without_shader: _ } = read;
-        Ok(Self {
-            keys,
-            whole,
-            shaders,
-            shaders_whole,
-            quads: try_read_key_file(dir, QUADS_FILE)?,
-            // As in `Disk::read`: the first save indexes the drawn keys,
-            // and repairs a torn drawn file then (#1313).
-            drawn: HashSet::new(),
-            drawn_whole: 0,
-            seed: Some(fingerprints),
-        })
-    }
-}
-
-/// Hands the first save what the listed thread read of the files
-/// (`make::listed`), so that the blobs' writer does not read and key them
-/// again. Only into an empty index: one a save read already is newer, and
-/// one being read (the lock taken) is left to that reading. Without a cache
-/// folder, or if a key file does not read, nothing is seeded and the first
-/// save reads the files as before. Seeding takes the files' boundaries at
-/// the start rather than at the first save ([`Disk::seeded`] on what that
-/// means, and how the first save checks them).
-pub(crate) fn seed(read: ListedRead) -> bool {
-    let Some(dir) = super::blobs::dir() else { return false };
-    seed_into(&DISK, dir, read)
-}
-
-fn seed_into(disk: &Mutex<Option<Disk>>, dir: &Path, read: ListedRead) -> bool {
-    let mut guard = match disk.try_lock() {
-        Ok(guard) => guard,
-        Err(TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(TryLockError::WouldBlock) => return false,
-    };
-    if guard.is_some() {
-        return false;
-    }
-    match Disk::seeded(dir, read) {
-        Ok(seeded) => {
-            *guard = Some(seeded);
-            true
-        }
-        Err(_) => false,
-    }
 }
 
 fn open_at(path: &Path, whole: u64) -> io::Result<File> {
@@ -546,16 +454,6 @@ fn save_to(
             noted.fresh_drawn.extend(new_drawn);
         }
     };
-    // A seed's boundaries and hashes are the files' at the start: read the
-    // files instead if they changed since, rather than cut what another
-    // instance appended off at them, or leave out what a replaced file no
-    // longer holds ([`Disk::seeded`]).
-    if disk.as_ref().is_some_and(|seeded| !seeded.still_seeded(dir)) {
-        *disk = None;
-    }
-    if let Some(seeded) = disk.as_mut() {
-        seeded.seed = None;
-    }
     let disk = match disk {
         Some(disk) => disk,
         slot => match Disk::read(dir) {
@@ -699,13 +597,6 @@ fn read_or_empty(path: &Path) -> io::Result<Vec<u8>> {
     }
 }
 
-/// The stored containers: empty without a file; an error other than a
-/// missing file is returned.
-#[cfg(test)]
-fn container_bytes_in(dir: &Path) -> io::Result<Vec<u8>> {
-    read_or_empty(&dir.join(SHADERS_FILE))
-}
-
 /// The list of saved creations: empty without a file; an error other than a
 /// missing file is returned.
 fn list_bytes_in(dir: &Path) -> io::Result<Vec<u8>> {
@@ -730,10 +621,13 @@ fn hex_u64(v: u64) -> [u8; 16] {
     out
 }
 
-/// The listed thread owns this index. Many recipes name the same shader: a
-/// repeat should neither hash its bytes again nor contend with live creations.
+/// The whole list's reading's index ([`read_listed`], for the tests). Many
+/// recipes name the same shader: a repeat should neither hash its bytes again
+/// nor contend with live creations.
+#[cfg(test)]
 pub(crate) struct ListedShaders<'a>(HashMap<u64, (blake3::Hash, &'a [u8], Option<Arc<Shader>>)>);
 
+#[cfg(test)]
 impl<'a> ListedShaders<'a> {
     /// The index, and the file's length up to its last whole record: the
     /// same keys and boundary as `shader_index` reads.
@@ -817,12 +711,6 @@ impl ShaderList {
             self.overflow.as_slice()
         }
     }
-}
-
-/// The keys of the pipelines a draw of some run asked a quad mask variant
-/// of.
-pub(crate) fn quads() -> HashSet<String> {
-    super::blobs::dir().map_or_else(HashSet::new, |dir| read_key_file(dir, QUADS_FILE))
 }
 
 /// [`quads`] of the list in `dir`.
@@ -1050,31 +938,27 @@ pub(crate) fn visit_listed<'a>(bytes: &'a [u8], mut visit: impl FnMut(Listed<'a>
     whole as u64
 }
 
-/// What [`read_listed`] read of the files: the first save's index, keyed as
-/// [`Disk::read`] keys it ([`seed`]), and the records naming a shader the store lacks.
-pub(crate) struct ListedRead {
-    keys: HashSet<String>,
-    whole: u64,
-    shaders: HashSet<String>,
-    shaders_whole: u64,
-    /// Content fingerprints of the files as read, for the first save to verify ([`Disk::still_seeded`]).
-    fingerprints: SeedFingerprints,
-    pub(crate) without_shader: u64,
-}
-
-/// Reads the stored containers and the list in `dir`, hands each record whose
-/// shaders all resolve to `hand` as a `Pending`, and keys every record for the
-/// first save. An error other than a missing file is returned.
+/// Reads the stored containers and the list in `dir`, and hands each record
+/// whose shaders all resolve to `hand` as a `Pending`, in file order. (The
+/// whole list's reading, as the game's start did it before the first start
+/// made the list before the title: kept for the tests, as the reference
+/// [`read_listed_these`] and [`listed_keys`] agree with.) An error other than
+/// a missing file is returned.
+#[cfg(test)]
 pub(crate) fn read_listed(
     dir: &Path,
     mut hand: impl FnMut(super::make::Pending) -> Arc<super::make::Pending>,
 ) -> io::Result<ListedRead> {
-    let (bytes, shaders_fingerprint) = read_fingerprinted(&dir.join(SHADERS_FILE))?;
-    let (mut stored, shaders_whole) = ListedShaders::new(&bytes);
-    let (list, list_fingerprint) = read_fingerprinted(&dir.join(FILE))?;
+    let read = |path: &Path| match std::fs::read(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        read => read,
+    };
+    let bytes = read(&dir.join(SHADERS_FILE))?;
+    let (mut stored, _) = ListedShaders::new(&bytes);
+    let list = read(&dir.join(FILE))?;
     let mut states = GraphicsStates::default();
     let (mut keys, mut without_shader) = (HashSet::new(), 0);
-    let whole = visit_listed(&list, |listed| {
+    visit_listed(&list, |listed| {
         let shaders: Option<Vec<Arc<Shader>>> =
             listed.shaders().iter().map(|&(stage, hash)| stored.resolve(stage, hash)).collect();
         let (graphics, described) = listed.graphics_cached(&mut states);
@@ -1088,8 +972,18 @@ pub(crate) fn read_listed(
         let p = hand(super::make::Pending::new_described(shaders, graphics, described));
         keys.insert(if same { p.key().to_owned() } else { listed.key_with(described) });
     });
-    let fingerprints = SeedFingerprints { list: list_fingerprint, shaders: shaders_fingerprint };
-    Ok(ListedRead { keys, whole, shaders: stored.hashes(), shaders_whole, fingerprints, without_shader })
+    Ok(ListedRead {
+        keys,
+        without_shader,
+    })
+}
+
+/// What [`read_listed`] read: every record's key, and the records naming a
+/// shader the store lacks.
+#[cfg(test)]
+pub(crate) struct ListedRead {
+    pub(crate) keys: HashSet<String>,
+    pub(crate) without_shader: u64,
 }
 
 /// The records the list in `dir` holds whole, as [`visit_listed`] reads
@@ -1718,238 +1612,6 @@ mod seed_tests {
         file
     }
 
-    /// What `make::listed` reads and hands to [`seed`], into `disk`, through
-    /// the same [`read_listed`].
-    fn seed_like_listed(dir: &Path, disk: &Mutex<Option<Disk>>) -> io::Result<bool> {
-        Ok(seed_into(disk, dir, read_listed(dir, Arc::new)?))
-    }
-
-    fn write_catalog(dir: &Path, key_files: bool) {
-        let (c1, c2) = (b"first stored container".as_slice(), b"second stored container".as_slice());
-        let (h1, h2) = (stored_short(c1), stored_short(c2));
-        let unstored = stored_short(b"never stored");
-        let a = body(&[(1, h1)], false);
-        let b = body(&[(0, h2), (1, h1)], true);
-        // A record naming a shader the store lacks: still listed (its key
-        // counts), though the listed thread cannot queue it.
-        let c = body(&[(0, unstored)], false);
-        // `h1` again, now under stage 0 after `a` resolved it under stage 1:
-        // the resolved shader keeps stage 1, so the record keeps its own key.
-        let d = body(&[(0, h1)], false);
-        let list = file_of(TAG, &[&a, &b, &c, &d], Some((64, &[1, 2, 3])));
-        std::fs::write(dir.join(FILE), list).unwrap();
-        let shaders = file_of(SHADERS_TAG, &[c1, c2], Some((100, &[9, 9, 9])));
-        std::fs::write(dir.join(SHADERS_FILE), shaders).unwrap();
-        if key_files {
-            std::fs::write(dir.join(QUADS_FILE), "q1\n\nq2\n").unwrap();
-            std::fs::write(dir.join(DRAWN_FILE), "d1\n").unwrap();
-        }
-    }
-
-    #[test]
-    fn a_seeded_index_equals_the_one_a_save_reads() {
-        let cases: [(&str, fn(&Path)); 4] = [
-            ("full", |dir| write_catalog(dir, true)),
-            ("no-key-files", |dir| write_catalog(dir, false)),
-            ("wrong-tags", |dir| {
-                std::fs::write(dir.join(FILE), b"NOTATAG1\x02\x00\x00\x00\x00\x00").unwrap();
-                std::fs::write(dir.join(SHADERS_FILE), b"NOTATAG1\x01\x00\x00\x00\x07").unwrap();
-                std::fs::write(dir.join(QUADS_FILE), "q\n").unwrap();
-            }),
-            ("empty", |_| {}),
-        ];
-        for (name, setup) in cases {
-            let dir = temp_dir(name);
-            setup(&dir);
-            let disk = Mutex::new(None);
-            assert!(seed_like_listed(&dir, &disk).unwrap(), "{name}: seeded");
-            let seeded = disk.into_inner().unwrap().unwrap();
-            // Left for the first save to check against the files, which
-            // are as the seed read them.
-            let fingerprints = seeded.seed.unwrap_or_else(|| panic!("{name}: not left to check"));
-            let expect_missing = name == "empty";
-            assert_eq!(fingerprints.list == FileFingerprint::Missing, expect_missing, "{name}: {fingerprints:?}");
-            assert_eq!(fingerprints.shaders == FileFingerprint::Missing, expect_missing, "{name}: {fingerprints:?}");
-            // Trusted only where no torn record or unknown tag follows the
-            // last whole record: elsewhere the first save reads and repairs.
-            assert_eq!(seeded.still_seeded(&dir), name == "empty", "{name}");
-            // Every other field as a save reads it.
-            let seeded = Disk { seed: None, ..seeded };
-            let read = Disk::read(&dir).unwrap();
-            assert_eq!(seeded, read, "{name}");
-            if name == "full" {
-                // Four: `d` keyed by the pending pipeline (stage 1) would be `a`'s.
-                assert_eq!(seeded.keys.len(), 4);
-                assert_eq!(seeded.shaders.len(), 2);
-                assert!(seeded.whole > TAG.len() as u64);
-                assert_eq!(seeded.quads.len(), 2);
-                // The drawn file is left to the first save, as `Disk::read` does (#1313).
-                assert_eq!((seeded.drawn.len(), seeded.drawn_whole), (0, 0));
-            }
-            if name == "wrong-tags" || name == "empty" {
-                assert_eq!((seeded.whole, seeded.shaders_whole), (0, 0));
-            }
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-    }
-
-    /// Another leonida instance sharing the cache folder appends between this
-    /// one's start (the seed) and its first save: the save keeps those
-    /// records, as one that read the files itself would.
-    #[test]
-    fn a_first_save_keeps_records_appended_since_the_seed() {
-        let (ours, theirs, mine) = (body(&[(1, 1)], false), body(&[(1, 2)], false), body(&[(1, 3)], false));
-        let noted_mine = || Mutex::new(Some(Noted { fresh: vec![("mine".to_owned(), mine.clone())], ..Noted::default() }));
-        for grown in [false, true] {
-            let dir = temp_dir(if grown { "grown" } else { "unchanged" });
-            std::fs::write(dir.join(FILE), file_of(TAG, &[&ours], None)).unwrap();
-            let seed = Mutex::new(None);
-            assert!(seed_like_listed(&dir, &seed).unwrap());
-            let mut disk = seed.into_inner().unwrap();
-            let before: &[&[u8]] = if grown {
-                std::fs::write(dir.join(FILE), file_of(TAG, &[&ours, &theirs], None)).unwrap();
-                &[&ours, &theirs]
-            } else {
-                &[&ours]
-            };
-            assert!(matches!(save_to(&dir, &mut disk, &noted_mine(), append_shaders), Some(Ok((1, _)))), "{grown}");
-            let after: Vec<&[u8]> = before.iter().copied().chain([mine.as_slice()]).collect();
-            assert_eq!(std::fs::read(dir.join(FILE)).unwrap(), file_of(TAG, &after, None), "{grown}");
-            let disk = disk.unwrap();
-            assert!(disk.seed.is_none(), "{grown}: checked once");
-            assert_eq!(disk.keys.len(), after.len(), "{grown}");
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-    }
-
-    /// Another program replaces the shader store between the seed and the
-    /// first save with one exactly as long but holding other containers: the
-    /// save must not trust the seed's hashes, or it leaves out a container
-    /// the list it appends to names. Covers replacement by rename, in-place
-    /// rewrite with a later timestamp, and in-place rewrite with the exact
-    /// same timestamp (e.g. FAT 2 s granularity or unclosed writer handles).
-    #[test]
-    fn a_first_save_rereads_when_a_file_is_replaced_with_same_length_contents() {
-        let a = super::super::shader("pixel", b"stored shader container A");
-        let b = super::super::shader("pixel", b"stored shader container B");
-        assert_eq!(a.container.len(), b.container.len());
-        assert_ne!(a.hash, b.hash);
-        for mode in ["renamed", "in-place", "in-place-same-mtime"] {
-            let dir = temp_dir(&format!("replaced-{mode}"));
-            let path = dir.join(SHADERS_FILE);
-            let seeded = file_of(SHADERS_TAG, &[&a.container], None);
-            std::fs::write(&path, &seeded).unwrap();
-            let seed = Mutex::new(None);
-            assert!(seed_like_listed(&dir, &seed).unwrap());
-            let mut disk = seed.into_inner().unwrap();
-            assert!(disk.as_ref().unwrap().shaders.contains(&a.hash));
-            // Untouched, the seed is trusted.
-            assert!(disk.as_ref().unwrap().still_seeded(&dir), "mode={mode}");
-
-            let replaced = file_of(SHADERS_TAG, &[&b.container], None);
-            assert_eq!(replaced.len(), seeded.len());
-            match mode {
-                "renamed" => {
-                    let staged = dir.join("staged.bin");
-                    std::fs::write(&staged, &replaced).unwrap();
-                    std::fs::rename(&staged, &path).unwrap();
-                }
-                "in-place" => {
-                    let then = std::fs::metadata(&path).unwrap().modified().unwrap();
-                    let mut file = OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
-                    file.write_all(&replaced).unwrap();
-                    file.set_modified(then + std::time::Duration::from_secs(2)).unwrap();
-                }
-                "in-place-same-mtime" => {
-                    let then = std::fs::metadata(&path).unwrap().modified().unwrap();
-                    let mut file = OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
-                    file.write_all(&replaced).unwrap();
-                    file.set_modified(then).unwrap();
-                    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), then);
-                }
-                _ => unreachable!(),
-            }
-            assert_eq!(std::fs::metadata(&path).unwrap().len(), seeded.len() as u64);
-            assert!(!disk.as_ref().unwrap().still_seeded(&dir), "mode={mode}: replacement seen");
-
-            let noted = Mutex::new(Some(Noted::default()));
-            let mut record = Record::new(false);
-            record.shader(&a);
-            let key = super::super::make::key_of(std::iter::once((a.stage, a.hash.as_str())), None);
-            noted.lock().unwrap().as_mut().unwrap().note(&key, &record, std::slice::from_ref(&a));
-            assert!(matches!(save_to(&dir, &mut disk, &noted, append_shaders), Some(Ok((1, 1)))), "mode={mode}");
-
-            let mut stored = Vec::new();
-            visit_shaders(&std::fs::read(&path).unwrap(), |_, body| stored.push(body.to_vec()));
-            assert_eq!(stored, [b.container.clone(), a.container.clone()], "mode={mode}: A written again");
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-    }
-
-    #[test]
-    fn an_unreadable_file_is_an_error_and_seeds_nothing() {
-        // A folder where a file belongs: not a missing file, an error.
-        let dir = temp_dir("unreadable-list");
-        std::fs::create_dir_all(dir.join(FILE)).unwrap();
-        assert!(list_bytes_in(&dir).is_err());
-        assert!(Disk::read(&dir).is_err());
-        let disk = Mutex::new(None);
-        assert!(seed_like_listed(&dir, &disk).is_err());
-        assert!(disk.lock().unwrap().is_none());
-        let _ = std::fs::remove_dir_all(&dir);
-
-        let dir = temp_dir("unreadable-shaders");
-        std::fs::create_dir_all(dir.join(SHADERS_FILE)).unwrap();
-        assert!(container_bytes_in(&dir).is_err());
-        assert!(seed_like_listed(&dir, &disk).is_err());
-        assert!(disk.lock().unwrap().is_none());
-        let _ = std::fs::remove_dir_all(&dir);
-
-        // A key file that does not read: no seed, the save reads it all.
-        let dir = temp_dir("unreadable-quads");
-        write_catalog(&dir, false);
-        std::fs::create_dir_all(dir.join(QUADS_FILE)).unwrap();
-        assert!(!seed_like_listed(&dir, &disk).unwrap());
-        assert!(disk.lock().unwrap().is_none());
-        let _ = std::fs::remove_dir_all(&dir);
-
-        // Missing files are no error: nothing listed, nothing stored.
-        let dir = temp_dir("missing");
-        assert_eq!(container_bytes_in(&dir).unwrap(), Vec::<u8>::new());
-        assert_eq!(list_bytes_in(&dir).unwrap(), Vec::<u8>::new());
-        assert_eq!(visit_listed(&list_bytes_in(&dir).unwrap(), |_| panic!("no record")), 0);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_seed_never_replaces_an_index_or_waits_for_one() {
-        let dir = temp_dir("present");
-        write_catalog(&dir, true);
-        let existing = Disk::read(&dir).unwrap();
-        let disk = Mutex::new(Some(Disk::read(&dir).unwrap()));
-        let other = || {
-            let other = HashSet::from(["other".to_owned()]);
-            ListedRead {
-                keys: other.clone(),
-                whole: 1,
-                shaders: other,
-                shaders_whole: 1,
-                fingerprints: SeedFingerprints::default(),
-                without_shader: 0,
-            }
-        };
-        assert!(!seed_into(&disk, &dir, other()));
-        assert_eq!(disk.lock().unwrap().as_ref(), Some(&existing));
-
-        // Held by a save reading the files: left to it.
-        let empty = Mutex::new(None);
-        let held = empty.lock().unwrap();
-        assert!(!seed_into(&empty, &dir, other()));
-        drop(held);
-        assert!(empty.lock().unwrap().is_none());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// A list whose containers no other test makes (the shader table is the
     /// process's own, and keeps the stage a container was first made under):
     /// `a` (pixel `c1`), `b` (vertex `c2`, pixel `c1`, a stream), `c` (a
@@ -1982,6 +1644,54 @@ mod seed_tests {
 
     fn hex(short: u64) -> String {
         String::from_utf8(hex_u64(short).to_vec()).unwrap()
+    }
+
+    /// Leonida (this base): a record the game appends (a pipeline it learned) changes no earlier record's key, so
+    /// the precompile plans only that one (`warm-done.txt` marks the others by key).
+    #[test]
+    fn an_appended_record_keeps_every_earlier_key() {
+        let dir = temp_dir("appended");
+        let nonce = dir.display().to_string();
+        let (c1, c2) = (
+            format!("appended one {nonce}").into_bytes(),
+            format!("appended two {nonce}").into_bytes(),
+        );
+        let (h1, h2) = (stored_short(&c1), stored_short(&c2));
+        std::fs::write(
+            dir.join(SHADERS_FILE),
+            file_of(SHADERS_TAG, &[&c1, &c2], None),
+        )
+        .unwrap();
+        let (a, b, d) = (
+            body(&[(1, h1)], false),
+            body(&[(0, h2), (1, h1)], true),
+            body(&[(0, h1)], false),
+        );
+        let keys = |dir: &Path| -> Vec<String> {
+            listed_keys(dir)
+                .unwrap()
+                .keyed
+                .into_iter()
+                .map(|k| k.key)
+                .collect()
+        };
+        std::fs::write(dir.join(FILE), file_of(TAG, &[&a, &b, &d], None)).unwrap();
+        let before = keys(&dir);
+        // Appended: a creation naming both containers under stages neither was first resolved under.
+        let learned = body(&[(0, h1), (1, h2)], false);
+        std::fs::write(dir.join(FILE), file_of(TAG, &[&a, &b, &d, &learned], None)).unwrap();
+        let after = keys(&dir);
+        assert_eq!(after.len(), before.len() + 1);
+        assert_eq!(
+            after[..before.len()],
+            before[..],
+            "the earlier records keep their keys"
+        );
+        assert!(
+            !before.contains(&after[before.len()]),
+            "the appended one is new"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The first start's workers each make a few records of the list: each
