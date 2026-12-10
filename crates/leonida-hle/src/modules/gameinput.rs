@@ -1191,7 +1191,11 @@ fn host() -> Box<dyn Source> {
     }
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
+static HUB: LazyLock<&'static Hub> = LazyLock::new(|| {
+    // While the F1 settings menu is open the trainer (F4) reads neither keys nor pad, and keeps none from it.
+    leonida_menu::knobs::provide_keyboard_elsewhere(crate::settings::menu_open);
+    Hub::start(script::wrap(host()))
+});
 
 type This = *const Object;
 type Out = *mut *const c_void;
@@ -1904,6 +1908,8 @@ mod host {
                 stats::get_state(asked.elapsed(), !failed);
                 if !failed {
                     ps_slot(slot, u64::MAX);
+                    // The buttons the trainer menu (F4) reads, while it is open, are kept from the title.
+                    state.Gamepad.wButtons &= !leonida_menu::withheld_pad();
                     let down = u32::from(state.Gamepad.wButtons)
                         | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
                         | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
@@ -1973,6 +1979,8 @@ mod host {
             // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
             (0x08..=0xFE_u8)
                 .filter(|vk| !(0x10..=0x12).contains(vk))
+                // The keys the trainer menu (F4) reads, while it is open.
+                .filter(|&vk| !leonida_menu::withheld_key(vk))
                 // SAFETY: plain queries.
                 .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                 .collect()

@@ -4,7 +4,6 @@
 //! recording, the frame-rate cap, the title's clock rate), [`GameActions`]
 //! for what needs the title's scripts.
 
-use std::sync::atomic::Ordering;
 
 use crate::actions::GameActions;
 use crate::knobs::{self, Cap};
@@ -15,14 +14,13 @@ const PLAYER: usize = 1;
 const VEHICLE: usize = 2;
 const SPAWN: usize = 3;
 const WEAPONS: usize = 4;
-const WORLD: usize = 5;
-const TIME: usize = 6;
-const WEATHER: usize = 7;
-const TELEPORT: usize = 8;
-const MISC: usize = 9;
-const SETTINGS: usize = 10;
-const DISPLAY: usize = 11;
-const MENU: usize = 12;
+const TIME: usize = 5;
+const WEATHER: usize = 6;
+const TELEPORT: usize = 7;
+const MISC: usize = 8;
+const SETTINGS: usize = 9;
+const DISPLAY: usize = 10;
+const MENU: usize = 11;
 
 /// The Lua mods' page, when the mods run (`crate::mods`): the first page
 /// after Leonida's own, and the mods' pages follow it.
@@ -77,12 +75,6 @@ pub fn pages() -> Vec<Page> {
                 VEHICLE,
             ),
             page("go.weapons", "Weapons", "Weapons and ammunition.", WEAPONS),
-            page(
-                "go.world",
-                "World",
-                "The game's speed, gravity and traffic.",
-                WORLD,
-            ),
             page("go.time", "Time", "The time of day.", TIME),
             page("go.weather", "Weather", "The weather.", WEATHER),
             page("go.teleport", "Teleport", "Move the player.", TELEPORT),
@@ -287,33 +279,6 @@ pub fn pages() -> Vec<Page> {
             action("weapons.remove", "Remove all weapons", "Empty hands."),
         ],
     };
-    pages[WORLD] = Page {
-        title: "World",
-        items: vec![
-            Item::new(
-                "world.speed",
-                "Game speed",
-                "Rate of the title's clock (QueryPerformanceCounter). Experimental: what the title times with other clocks keeps its pace.",
-                Kind::Number {
-                    min: 0.1,
-                    max: 2.0,
-                    step: 0.1,
-                    decimals: 1,
-                    suffix: "x",
-                },
-            ),
-            toggle(
-                "world.slow_motion",
-                "Slow motion",
-                "The title's clock at a third of its rate (experimental, as Game speed).",
-            ),
-            toggle("world.moon_gravity", "Moon gravity", "Low gravity."),
-            toggle("world.no_traffic", "No traffic", "Empty roads."),
-            toggle("world.no_peds", "No pedestrians", "Empty pavements."),
-            toggle("world.no_police", "No random police", "No police patrols."),
-            toggle("world.blackout", "Blackout", "City lights off."),
-        ],
-    };
     pages[TIME] = Page {
         title: "Time",
         items: vec![
@@ -357,7 +322,6 @@ pub fn pages() -> Vec<Page> {
                 "Freeze weather",
                 "The weather does not change.",
             ),
-            toggle("weather.wind", "Strong wind", "Wind at its strongest."),
         ],
     };
     pages[TELEPORT] = Page {
@@ -393,11 +357,6 @@ pub fn pages() -> Vec<Page> {
                 "misc.screenshot",
                 "Save screenshot",
                 "Saves the next frame, without the menu, as a PNG (LEONIDA_SCREENSHOTS, else screenshots beside the runtime).",
-            ),
-            toggle(
-                "misc.record",
-                "Frame recording",
-                "Saves every presented frame into LEONIDA_CAPTURE while on (as a file named rec there does).",
             ),
             Item::new(
                 "misc.fps_cap",
@@ -488,9 +447,6 @@ fn with_mods(mut all: Vec<Page>, on: bool) -> Vec<Page> {
 /// Why a runtime feature is missing.
 const NO_PANEL: &str =
     "Not in this build: the FPS panel is part of diagnostics builds (--features diagnostics).";
-const NO_RECORD: &str =
-    "Not available: frame recording needs a diagnostics build and LEONIDA_CAPTURE set to a folder.";
-const NO_CLOCK: &str = "Not available: the title's clock is not the runtime's in this run (LEONIDA_MENU=0, or no title loaded).";
 const NO_SHARPNESS: &str = "Not available: the title's upscale is not DLSS in this run (LEONIDA_UPSCALE=dlss and a build with the dlss feature).";
 const NO_CAP: &str = "Not available: nothing is presented by this runtime yet.";
 const NO_SHOT: &str = "Not in this build: screenshots are read back by the diagnostics builds' frame capture (--features diagnostics).";
@@ -498,16 +454,11 @@ const NO_SHOT: &str = "Not in this build: screenshots are read back by the diagn
 /// The backend: runtime settings, else the game's scripts.
 pub struct Leonida {
     pub game: Box<dyn GameActions>,
-    /// The rate before slow motion went on.
-    before_slow: f64,
 }
 
 impl Leonida {
     pub fn new(game: Box<dyn GameActions>) -> Leonida {
-        Leonida {
-            game,
-            before_slow: 1.0,
-        }
+        Leonida { game }
     }
 }
 
@@ -545,12 +496,9 @@ impl Backend for Leonida {
                 Value::Number((v.clamp(0.0, 1.0) * 100.0).round() / 100.0)
             }
             "display.panel" => Value::Bool(knobs::PANEL.get().unwrap_or(false)),
-            "misc.record" => Value::Bool(knobs::RECORD.get().unwrap_or(false)),
             "misc.fps_cap" => Value::Index(cap_index(knobs::FPS_CAP.get().unwrap_or(Cap::Title))),
             "menu.scale" => Value::Number(f64::from(knobs::MENU_SCALE.get())),
             id if id.starts_with("mod.") => crate::mods::value(id),
-            "world.speed" => Value::Number(knobs::clock::rate()),
-            "world.slow_motion" => Value::Bool((knobs::clock::rate() - 1.0 / 3.0).abs() < 1e-6),
             id if id.starts_with("go.") || id == "misc.screenshot" || id == "settings.about" => {
                 Value::None
             }
@@ -564,31 +512,8 @@ impl Backend for Leonida {
                 knobs::SHARPNESS.set((v as f32).clamp(0.0, 1.0))?
             }
             ("display.panel", Value::Bool(on)) => knobs::PANEL.set(on)?,
-            ("misc.record", Value::Bool(on)) => {
-                knobs::RECORD.set(on)?;
-                return Ok(Some(
-                    if on {
-                        "Recording every frame."
-                    } else {
-                        "Recording stopped."
-                    }
-                    .into(),
-                ));
-            }
             ("misc.fps_cap", Value::Index(i)) => knobs::FPS_CAP.set(cap_of(i))?,
             ("menu.scale", Value::Number(v)) => knobs::MENU_SCALE.set(v as f32),
-            ("world.speed", Value::Number(v)) => {
-                knobs::clock::set_rate(v, knobs::clock::host_now())
-            }
-            ("world.slow_motion", Value::Bool(on)) => {
-                let rate = if on {
-                    self.before_slow = knobs::clock::rate();
-                    1.0 / 3.0
-                } else {
-                    self.before_slow
-                };
-                knobs::clock::set_rate(rate, knobs::clock::host_now());
-            }
             ("misc.screenshot", _) => {
                 let folder = knobs::screenshot_folder();
                 let path = folder.join(format!("leonida-{}.png", stamp()));
@@ -617,15 +542,7 @@ impl Backend for Leonida {
             "misc.fps_cap" if !knobs::FPS_CAP.there() => Err(NO_CAP.into()),
             "misc.screenshot" if !knobs::screenshots_there() => Err(NO_SHOT.into()),
             "display.panel" if !knobs::PANEL.there() => Err(NO_PANEL.into()),
-            "misc.record" if !knobs::RECORD.there() => Err(NO_RECORD.into()),
-            "display.sharpen" | "misc.fps_cap" | "misc.screenshot" | "display.panel"
-            | "misc.record" => Ok(()),
-            "world.speed" | "world.slow_motion"
-                if !knobs::clock::HOOKED.load(Ordering::Relaxed) =>
-            {
-                Err(NO_CLOCK.into())
-            }
-            "world.speed" | "world.slow_motion" => Ok(()),
+            "display.sharpen" | "misc.fps_cap" | "misc.screenshot" | "display.panel" => Ok(()),
             id => self.game.available(id),
         }
     }
@@ -681,7 +598,7 @@ mod tests {
         assert_eq!(
             main,
             [
-                "Player", "Vehicle", "Weapons", "World", "Time", "Weather", "Teleport", "Misc",
+                "Player", "Vehicle", "Weapons", "Time", "Weather", "Teleport", "Misc",
                 "Settings"
             ]
         );
@@ -771,7 +688,7 @@ mod tests {
         let mut m = Menu::new(pages(), 11);
         m.handle(Input::Toggle, &mut b);
         // Settings > Display > Sharpen.
-        for _ in 0..8 {
+        for _ in 0..7 {
             m.handle(Input::Down, &mut b);
         }
         m.handle(Input::Select, &mut b);
@@ -824,12 +741,12 @@ mod tests {
         let _one = knobs::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Nothing provides the panel, the recorder or screenshots in a test.
         let mut b = Leonida::new(Box::new(NotYet));
-        for id in ["display.panel", "misc.record", "misc.screenshot"] {
+        for id in ["display.panel", "misc.screenshot"] {
             assert!(b.available(id).is_err(), "{id}");
         }
         let mut m = Menu::new(pages(), 11);
         m.handle(Input::Toggle, &mut b);
-        for _ in 0..7 {
+        for _ in 0..6 {
             m.handle(Input::Down, &mut b);
         }
         m.handle(Input::Select, &mut b); // Misc

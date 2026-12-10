@@ -17349,6 +17349,9 @@ impl Host {
         // The Lua mods are told a frame is presented (one load with
         // LEONIDA_LUA=0; never waits for them).
         leonida_lua::tick();
+        // The trainer menu (F4): its picture handed to the overlay when it
+        // changed, before leonida's frame generation may take the present.
+        crate::overlay::trainer::present(height);
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; leonida's own stays out.
         let streamline = crate::slfg::live();
