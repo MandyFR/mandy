@@ -88,8 +88,62 @@ pub fn current() -> Lang {
     *LANG.get_or_init(|| pick(std::env::var("LEONIDA_LANGUAGE").ok().as_deref(), system()))
 }
 
-/// `english` in `lang`; English when the table has no translation.
+/// The menu's own words (its key hints, marks and badges), as message keys of
+/// the host's catalog (`locales/*.json`). Once a host gives its lookup
+/// ([`set_host`]), these words come from that catalog, in the host's language.
+pub const WORDS: &[(&str, &str)] = &[
+    ("cards.change", "Change"),
+    ("cards.choices", "Choices"),
+    ("cards.choose", "Choose"),
+    ("cards.choose_change", "Choose \u{b7} change"),
+    ("cards.close", "Close"),
+    ("cards.confirm", "Confirm"),
+    ("cards.default", "Default"),
+    ("cards.default_lower", "default"),
+    ("cards.impact_high", "fps impact: high"),
+    ("cards.impact_low", "fps impact: low"),
+    ("cards.impact_medium", "fps impact: medium"),
+    ("cards.live", "Live"),
+    ("cards.more_above", "\u{2191} more"),
+    ("cards.more_below", "\u{2193} more"),
+    ("cards.opens", "opens"),
+    ("cards.page", "Page"),
+    ("cards.recommended", "Recommended"),
+    ("cards.restart", "Restart"),
+    ("cards.title", "Settings \u{b7} F1"),
+];
+
+/// A host catalog's lookup: the text of a message key in the host's current
+/// language, `None` when it has no such key.
+pub type HostLookup = fn(&str) -> Option<&'static str>;
+
+static HOST: OnceLock<HostLookup> = OnceLock::new();
+
+/// Takes the host's catalog for the menu's own words ([`WORDS`]). From then on
+/// these words follow the host's language (which may change while the game
+/// runs), not `LEONIDA_LANGUAGE` nor the crate's table; every other text
+/// (the F3 panel's) is translated as before, in the language its caller
+/// passes. The first call wins; false when a lookup was already set.
+pub fn set_host(lookup: HostLookup) -> bool {
+    HOST.set(lookup).is_ok()
+}
+
+/// For a word of [`WORDS`], its text through `lookup` (English when the host
+/// lacks the key); `None` for any other text.
+fn host_text(lookup: HostLookup, english: &str) -> Option<&str> {
+    let (key, _) = WORDS.iter().find(|(_, en)| *en == english)?;
+    Some(lookup(key).unwrap_or(english))
+}
+
+/// `english` in `lang`; English when the table has no translation. With a
+/// host's catalog ([`set_host`]), a word of [`WORDS`] is the host's text
+/// instead, whatever `lang`.
 pub fn tr_in(lang: Lang, english: &str) -> &str {
+    if let Some(&lookup) = HOST.get()
+        && let Some(text) = host_text(lookup, english)
+    {
+        return text;
+    }
     let column = match lang {
         Lang::En => return english,
         Lang::Fr => 0,
@@ -182,6 +236,59 @@ mod tests {
             assert!(
                 TABLE[..i].iter().all(|(other, _)| other != en),
                 "{en} twice"
+            );
+        }
+    }
+
+    fn fake_host(key: &str) -> Option<&'static str> {
+        match key {
+            "cards.close" => Some("Schließen (host)"),
+            "cards.live" => Some("实时"),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_host_catalog_gives_the_menu_words_and_leaves_the_rest() {
+        assert_eq!(host_text(fake_host, "Close"), Some("Schließen (host)"));
+        assert_eq!(host_text(fake_host, "Live"), Some("实时"));
+        assert_eq!(
+            host_text(fake_host, "Confirm"),
+            Some("Confirm"),
+            "a key the host lacks: English"
+        );
+        assert_eq!(
+            host_text(fake_host, "Picture"),
+            None,
+            "not a menu word: left to the table (the F3 panel's words)"
+        );
+    }
+
+    #[test]
+    fn the_menu_words_have_valid_unique_keys_and_cover_the_painter() {
+        for (i, (key, en)) in WORDS.iter().enumerate() {
+            // The host catalog's key rule: dotted, lower-case ASCII, digits, '_'.
+            assert!(
+                key.contains('.')
+                    && key.split('.').all(|p| !p.is_empty()
+                        && p.bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')),
+                "{key}"
+            );
+            assert!(
+                WORDS[..i].iter().all(|(k, e)| k != key && e != en),
+                "{key} / {en} twice"
+            );
+        }
+        let painter = include_str!("settings.rs");
+        for (key, en) in WORDS {
+            let quoted = format!("{en:?}").replace("\u{b7}", "\\u{b7}");
+            let quoted = quoted
+                .replace('\u{2191}', "\\u{2191}")
+                .replace('\u{2193}', "\\u{2193}");
+            assert!(
+                painter.contains(&quoted),
+                "{key}: {en} is not a word of the painter"
             );
         }
     }
