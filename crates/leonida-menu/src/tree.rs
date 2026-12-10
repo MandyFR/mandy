@@ -17,8 +17,10 @@ const TELEPORT: usize = 7;
 const MISC: usize = 8;
 const SETTINGS: usize = 9;
 const MENU: usize = 10;
+/// The vehicles found by name: its items are [`search`]'s answer for what is typed.
+pub const SEARCH: usize = MENU + 1;
 /// The first of the vehicle pages (`crate::vehicles`): a category's, then its groups'.
-const VEHICLES: usize = MENU + 1;
+const VEHICLES: usize = SEARCH + 1;
 
 /// The Lua mods' page, when the mods run (`crate::mods`): the first page
 /// after Leonida's own, and the mods' pages follow it.
@@ -44,6 +46,11 @@ const fn action(id: Id, label: &'static str, help: &'static str) -> Item {
 }
 const fn page(id: Id, label: &'static str, help: &'static str, to: usize) -> Item {
     Item::new(id, label, help, Kind::Submenu(to))
+}
+
+/// The search page's items for `query` ([`SEARCH`]): the vehicles found, spawned as from their own page.
+pub fn search(query: &str) -> Vec<Item> {
+    crate::vehicles::search(query).into_iter().map(|(v, g)| action(v.id, v.label, g.help)).collect()
 }
 
 /// The pages; the first is the main menu.
@@ -206,6 +213,7 @@ pub fn pages() -> Vec<Page> {
     pages[SPAWN] = Page {
         title: "Spawn vehicle",
         items: vec![
+            page("spawn.search", "Search by name", "Type part of a vehicle's name to find it.", SEARCH),
             action(
                 "spawn.sports",
                 "Sports car",
@@ -240,6 +248,7 @@ pub fn pages() -> Vec<Page> {
     // Every vehicle by name, after the quick picks: the categories; a category of several groups
     // lists them, else its vehicles.
     pages.resize(MODS, Page { title: "", items: Vec::new() });
+    pages[SEARCH] = Page { title: "Search by name", items: Vec::new() };
     let list = |g: &crate::vehicles::Group| -> Vec<Item> {
         g.vehicles.iter().map(|v| action(v.id, v.label, g.help)).collect()
     };
@@ -475,8 +484,9 @@ mod tests {
     fn every_submenu_points_at_a_page_and_ids_are_unique() {
         let pages = pages();
         let mut ids = std::collections::HashSet::new();
-        for p in &pages {
-            assert!(!p.title.is_empty() && !p.items.is_empty(), "{}", p.title);
+        for (i, p) in pages.iter().enumerate() {
+            // The search page's items are found as one types.
+            assert!(!p.title.is_empty() && (i == SEARCH || !p.items.is_empty()), "{}", p.title);
             for item in &p.items {
                 assert!(ids.insert(item.id), "{} twice", item.id);
                 if let Kind::Submenu(to) = item.kind {
