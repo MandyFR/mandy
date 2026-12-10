@@ -544,7 +544,7 @@ function getTopbarSubtitle(): string {
         ? t('Mandy v{version} · Quick settings save automatically and apply when the game starts.', {
             version: boot?.appVersion ?? '',
           })
-        : t('Two steps: point Mandy at the game and at leonida.exe. Everything else is set up for you.')
+        : t('One step: show Mandy where the game is. Everything else is set up for you.')
     case 'Setup':
       return t('Checks your PC for the usual causes of crashes and low FPS, and fixes them in one click.')
     case 'Settings':
@@ -916,18 +916,18 @@ function renderFirstRunSetup(): string {
             ${icons.folder}<span>${esc(step1Done ? t('Change') : t('Choose Folder'))}</span>
           </button>
         </li>
-        <li class="setup-step ${step2Done ? 'done' : step1Done ? 'now' : ''}">
-          <span class="step-num">${step2Done ? icons.check : '2'}</span>
+        ${
+          // The runtime (leonida.exe) comes with Mandy and its updates: asked of the player only when it is missing.
+          step2Done
+            ? ''
+            : `<li class="setup-step ${step1Done ? 'now' : ''}">
+          <span class="step-num">2</span>
           <div class="step-copy">
-            <strong>${esc(t('Locate leonida.exe'))}</strong>
-            <small class="${pathStates.leonidaExe.state === 'error' ? 'bad' : ''}">${esc(
-              step2Done ? config.paths.leonidaExe : pathStates.leonidaExe.state === 'error' ? pathStates.leonidaExe.detail : t('Found automatically when placed beside the launcher'),
-            )}</small>
+            <strong>${esc(t("Mandy's game files are missing"))}</strong>
+            <small class="bad">${esc(pathStates.leonidaExe.state === 'error' ? pathStates.leonidaExe.detail : t('Reinstall Mandy, or let it update.'))}</small>
           </div>
-          <button type="button" class="btn ${step2Done ? 'sm' : step1Done ? 'primary sm' : 'sm'}" data-pick="leonidaExe">
-            ${icons.folder}<span>${esc(step2Done ? t('Change') : t('Browse'))}</span>
-          </button>
-        </li>
+        </li>`
+        }
       </ol>
       ${
         extraIssue
