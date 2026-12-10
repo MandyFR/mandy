@@ -898,6 +898,38 @@ mod tests {
         assert_ne!(other_setting, in_game, "another LEONIDA_ setting changes the identity: the check can fail");
     }
 
+    /// Leonida (this base): with the blobs switched off (`LEONIDA_PIPELINE_BLOBS=0`) the device has no blobs folder,
+    /// as the first start's own step asks it ([`Real`]): the note's id is the list's hash alone, and the list is made
+    /// once (the next start finds it done, and asks nothing more).
+    #[test]
+    #[ignore = "needs a D3D12 device: cargo test -p leonida with_the_blobs_off_the_list_alone_is_made_once -- --ignored"]
+    fn with_the_blobs_off_the_list_alone_is_made_once() {
+        let root = sides_root("blobs-off");
+        let said = side(&root, "real", "note", &[("LEONIDA_PIPELINE_BLOBS", "0")]);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(said, "0#started L;done L", "no blobs folder, then the note");
+    }
+
+    /// The first start's own steps ([`Real`]: the identity, the blobs folder, the look at what was made, with a
+    /// device), with nothing imported and no pipeline made.
+    struct RealButNothingMade;
+
+    impl Steps for RealButNothingMade {
+        fn identity(&mut self, pipelines: &Path) -> anyhow::Result<String> {
+            Real.identity(pipelines)
+        }
+        fn blobs_folder(&mut self) -> bool {
+            Real.blobs_folder()
+        }
+        fn kept(&mut self, pipelines: &Path, identity: &str) -> bool {
+            Real.kept(pipelines, identity)
+        }
+        fn import(&mut self, _list: &Path, _pipelines: &Path, _game: &Path) {}
+        fn make(&mut self, _from: PathBuf) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
     /// The first start's steps up to its store process's set-up: the identity as [`Real`] has it (with a device), and
     /// in place of the pipelines made, the store process's set-up (`warm::store_these`'s).
     struct UpToTheStore {
@@ -1008,6 +1040,23 @@ mod tests {
             println!(
                 "{what} {}#{}",
                 steps.asked.join(","),
+                note.lines().collect::<Vec<_>>().join(";")
+            );
+            return;
+        }
+        if mode == "real" {
+            // `ensure` with the first start's own identity, blobs folder and look at what was made (with a device),
+            // nothing imported or made, twice: a first start, the next start. Whether the device has a blobs folder,
+            // then the note.
+            let (game, list) = (root.join("title").join("title.exe"), root.join("list.bin"));
+            for _ in 0..2 {
+                ensure_with(&game, &list, &mut RealButNothingMade);
+            }
+            let note = std::fs::read_to_string(note_path(&game).unwrap()).unwrap();
+            let note = note.replace(&list_id(&list).unwrap(), "L");
+            println!(
+                "{what} {}#{}",
+                u8::from(Real.blobs_folder()),
                 note.lines().collect::<Vec<_>>().join(";")
             );
             return;
