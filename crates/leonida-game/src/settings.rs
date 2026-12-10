@@ -184,6 +184,14 @@ pub struct Setting {
     pub env: Option<&'static str>,
 }
 
+impl Setting {
+    /// Whether the launcher gives the option at the launch, by its environment variable, instead of writing it
+    /// into `settings.ini`: the output size, when it has a variable.
+    pub const fn at_launch(&self) -> bool {
+        matches!(self.target, Target::OutputSize { .. }) && self.env.is_some()
+    }
+}
+
 const fn c(text: &'static str, value: f64) -> Choice {
     Choice { text, value }
 }
