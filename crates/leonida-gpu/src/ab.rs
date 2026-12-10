@@ -7,7 +7,9 @@
 //! named here does not go by its own variable any more. Builds with `diagnostics` only;
 //! `tools/measure/ab_phases.py` reads the phase lines. Left out of Mandy's: the counters line
 //! (this base has no running totals for those counters) and the hooks of other crates (none
-//! here).
+//! here). Ported from Mandy's tree, tag `avant-fork-0912`: `d3d12/crates/leonida-gpu/src/ab.rs`
+//! and `scripts/ab_cpu.py`. Only `LEONIDA_GUARD_HOT` reads its switch here (`watch::hot`); any
+//! other name labels phases while nothing switches.
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
