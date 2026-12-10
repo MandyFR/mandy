@@ -91,6 +91,13 @@ local LINE_AGAIN = 160
 local LINE_LEAST = 80
 local TURN_FASTEST = 16
 local LINE_AWAY = 15         -- metres from the line beyond which the vehicle is not on it
+-- A vehicle still twice at one place (SKIP_NEAR metres) on the circuit: asked again for the same place, the
+-- title's driver queues behind the same vehicle or light (seen at 27 fps on a 4070, never leaving 1.2 km). The
+-- place aimed at is moved SKIP_METRES further along the line, and the benchmark's report counts it. Nothing is
+-- added to the lap: how far along it the vehicle is stays where the vehicle is.
+local SKIP_AFTER = 2
+local SKIP_NEAR = 30
+local SKIP_METRES = 75
 local CORNER_SLOWEST = 8
 local CORNER_BRAKE = 5
 local POLL = 0.5             -- seconds between two looks at the title
@@ -935,6 +942,8 @@ local function bench_report(done)
     out[#out + 1] = string.format("%-8d %9.1f %8d %8.1f %8.1f %9.1f", i, s.seconds, s.frames, s.avg_fps, s.low1_fps, s.worst_ms)
   end
   if not done then out[#out + 1] = "# stopped before the last lap" end
+  out[#out + 1] = string.format("# skips: %d (the place aimed at moved %d m ahead after %d stills at one place; no distance added)",
+    bench.skips or 0, SKIP_METRES, SKIP_AFTER)
   local text = table.concat(out, "\n") .. "\n"
   leonida.write_file("benchmark-report.txt", text)
   leonida.write_file(string.format("benchmark-report-%d.txt", os.time()), text)
@@ -1112,7 +1121,22 @@ local function bench_think()
       say(string.format("Benchmark: lap %d, %.0f of %.0f m, %.1f m from the line, %.1f m/s, cruise %.1f",
         bench.lap, line_along(), circuit.length, bench.off or -1, bench.pace or 0, bench.speed))
       drive()
-    elseif not driving or driving.mode ~= "circuit" or driving.vehicle ~= vehicle[2] or stalled() then
+    elseif not driving or driving.mode ~= "circuit" or driving.vehicle ~= vehicle[2] then
+      drive()
+    elseif stalled() then
+      local s = bench.stuck
+      if x and s and math.abs(x - s.x) + math.abs(y - s.y) <= SKIP_NEAR then
+        s.n = s.n + 1
+      else
+        s = { x = x or 0, y = y or 0, n = 1 }
+        bench.stuck = s
+      end
+      if s.n >= SKIP_AFTER then
+        bench.to = line_walk(bench.to or bench.i, SKIP_METRES)
+        bench.skips = (bench.skips or 0) + 1
+        say(string.format("Benchmark: skipped %d m ahead after %d stills at %.0f %.0f", SKIP_METRES, s.n, s.x, s.y))
+        bench.stuck = nil
+      end
       drive()
     elseif changed and me then
       natives("tune", { { SET_DRIVE_TASK_CRUISE_SPEED, me[1], me[2], f(bench.speed) } })
