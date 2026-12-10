@@ -355,6 +355,15 @@ fn clear_leftover(path: &Path) -> Result<(), InTheWay> {
     std::fs::remove_dir_all(path).map_err(|e| InTheWay::Failed(at("remove leftover", path)(e)))
 }
 
+impl std::fmt::Display for InTheWay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InTheWay::Taken(what) => write!(f, "taken: {what}"),
+            InTheWay::Failed(e) => write!(f, "{e}"),
+        }
+    }
+}
+
 /// Whether a rename's error says the target name is taken.
 fn name_taken(e: &std::io::Error) -> bool {
     matches!(e.kind(), std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty)
@@ -422,16 +431,22 @@ fn commit(
     let none_free = |real: Option<std::io::Error>| {
         exhausted(format_args!("no free save version number in v{first}..=v{last} in {}", dir.display()), real)
     };
-    // The last real error met, kept for the message if every number fails.
+    // The last real error met, kept for the message if every number fails,
+    // and why the last number skipped was, for the log.
     let mut real = None;
+    let mut reason = String::new();
     let mut number = first;
     // A leftover staging folder is cleared when it can be; one that cannot
     // makes its number unusable.
     loop {
         match free_version(&version(number)).and_then(|()| clear_leftover(&staging(number))) {
             Ok(()) => break,
-            Err(InTheWay::Taken(_)) => {}
-            Err(InTheWay::Failed(e)) => real = Some(e),
+            Err(why) => {
+                reason = why.to_string();
+                if let InTheWay::Failed(e) = why {
+                    real = Some(e);
+                }
+            }
         }
         if number == last {
             return Err(none_free(real));
@@ -447,7 +462,10 @@ fn commit(
                 Ok(()) => break Ok(()),
                 // Only an error that says the name is taken moves on; the
                 // last one is the error returned if no number is left.
-                Err(e) if name_taken(&e) && number < last => number += 1,
+                Err(e) if name_taken(&e) && number < last => {
+                    reason = at("commit", &target)(e).to_string();
+                    number += 1;
+                }
                 Err(e) if name_taken(&e) => break Err(none_free(Some(at("commit", &target)(e)))),
                 Err(e) => break Err(at("commit", &target)(e)),
             }
@@ -455,6 +473,14 @@ fn commit(
     };
     if result.is_err() {
         let _ = std::fs::remove_dir_all(&staged);
+    } else if number != first {
+        tracing::warn!(
+            dir = %dir.display(),
+            wanted = first,
+            taken = number,
+            %reason,
+            "game save: version number in the way, the next free one used"
+        );
     }
     result
 }
@@ -1219,6 +1245,7 @@ fn delete(root: &Path, name: &str) -> HRESULT {
         n => dir.with_extension(format!("{n}.gone")),
     };
     let mut real = None;
+    let mut reason = String::new();
     let mut gone = None;
     for n in 0..=COMMIT_TRIES {
         match clear_leftover(&gone_name(n)) {
@@ -1226,8 +1253,12 @@ fn delete(root: &Path, name: &str) -> HRESULT {
                 gone = Some(gone_name(n));
                 break;
             }
-            Err(InTheWay::Taken(_)) => {}
-            Err(InTheWay::Failed(e)) => real = Some(e),
+            Err(why) => {
+                reason = why.to_string();
+                if let InTheWay::Failed(e) = why {
+                    real = Some(e);
+                }
+            }
         }
     }
     let Some(gone) = gone else {
@@ -1235,6 +1266,15 @@ fn delete(root: &Path, name: &str) -> HRESULT {
         let e = exhausted(format_args!("no free name to delete {tried} as (.gone to .{COMMIT_TRIES}.gone)"), real);
         return io_error(&dir, &e);
     };
+    if gone != gone_name(0) {
+        tracing::warn!(
+            dir = %dir.display(),
+            wanted = %gone_name(0).display(),
+            taken = %gone.display(),
+            %reason,
+            "game save: delete name in the way, the next free one used"
+        );
+    }
     if let Err(e) = std::fs::rename(&dir, &gone) {
         return io_error(&dir, &e);
     }
