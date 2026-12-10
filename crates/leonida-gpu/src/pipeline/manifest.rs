@@ -57,14 +57,14 @@ const RECORD: usize = 32;
 /// run's folders, one added later) changes no pipeline: a start with only it
 /// changed keeps the manifest, the precompile's marks and the first start's
 /// note (`super::book::fingerprint`). A variable that comes to change one of
-/// these is to be added here. (Under Wine the blobs' folder follows
-/// vkd3d-proton's options too, but only when it reads their blob header,
-/// `super::blobs`.)
-const PIPELINE_VARIABLES: [&str; 8] = [
+/// these is to be added here. `LEONIDA_SHADER_REPLACE` is not: the
+/// replacements' part holds what it changes (off or not, the folder taken,
+/// every file's bytes), and the default folder named or found is one
+/// identity. (Under Wine the blobs' folder follows vkd3d-proton's options
+/// too, but only when it reads their blob header, `super::blobs`.)
+const PIPELINE_VARIABLES: [&str; 7] = [
     // The translation's float lowering (`emit::host_float_bits`; also in the translation's part).
     "LEONIDA_HOST_FLOAT",
-    // The replacement shaders taking the translation's code: their folder, or off (`shader_replace`).
-    "LEONIDA_SHADER_REPLACE",
     // Which variant of the shadow replacement a compute pipeline's code is (`shader_replace::apply`).
     "LEONIDA_NVIDIA_SHADOW_REPLACE",
     // The pipelines of these shaders are not made (`super::skipped_shader`).
@@ -881,8 +881,9 @@ mod tests {
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
-        // Only the variables pipelines follow from, by their whole name in any case, sorted.
-        assert_eq!(names, [&b"LEONIDA_SHADER_REPLACE"[..], b"Leonida_Leave_Out", b"VKD3D_CONFIG"]);
+        // Only the variables pipelines follow from, by their whole name in any case, sorted (the replacements'
+        // folder is in a part of its own).
+        assert_eq!(names, [&b"Leonida_Leave_Out"[..], b"VKD3D_CONFIG"]);
     }
 
     #[test]
@@ -899,11 +900,11 @@ mod tests {
     }
 
     /// No runtime knob is a variable a blob's name follows from (the
-    /// translator's switches, the shader replacements), and none is in the
+    /// translator's switches, a shader left out), and none is in the
     /// identity.
     #[test]
     fn runtime_knobs_never_name_a_description_input() {
-        let inputs = leonida_shader::SWITCHES.iter().copied().chain(["LEONIDA_SHADER_REPLACE"]);
+        let inputs = leonida_shader::SWITCHES.iter().copied().chain(["LEONIDA_LEAVE_OUT"]);
         for input in inputs {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");
@@ -936,8 +937,8 @@ mod tests {
             assert!(!affects_blobs(OsStr::new(switch)), "{switch}");
         }
         let base = [(
-            OsString::from("LEONIDA_SHADER_REPLACE"),
-            OsString::from("1"),
+            OsString::from("LEONIDA_LEAVE_OUT"),
+            OsString::from("0123456789abcdef"),
         )];
         let with = base.iter().cloned().chain(
             switches
@@ -964,17 +965,17 @@ mod tests {
             assert!(!affects_blobs(OsStr::new(setting)), "{setting}");
         }
         let base = [(
-            OsString::from("LEONIDA_SHADER_REPLACE"),
-            OsString::from("1"),
+            OsString::from("LEONIDA_LEAVE_OUT"),
+            OsString::from("0123456789abcdef"),
         )];
         let changed = base.iter().cloned().chain([
             (OsString::from("LEONIDA_CONTROLS"), OsString::from("mnk")),
             (OsString::from("LEONIDA_PROMPTS"), OsString::from("keys")),
         ]);
         assert_eq!(blob_env(changed), blob_env(base.iter().cloned()));
-        // A setting of the translation or of the host still does.
+        // A setting of the translation, of the pipelines made or of the host still does.
         for setting in [
-            "LEONIDA_SHADER_REPLACE",
+            "LEONIDA_LEAVE_OUT",
             "LEONIDA_HOST_FLOAT",
             "VKD3D_CONFIG",
         ] {
@@ -1012,7 +1013,7 @@ mod tests {
         ] {
             assert!(!affects_blobs(OsStr::new(setting)), "{setting}");
         }
-        assert!(affects_blobs(OsStr::new("LEONIDA_SHADER_REPLACE")));
+        assert!(affects_blobs(OsStr::new("LEONIDA_LEAVE_OUT")));
     }
 
     /// Where the cache, the data and the game are (the run's folders) changes no blob's name: the blobs' own
@@ -1073,7 +1074,6 @@ mod tests {
     fn a_variable_that_changes_pipelines_changes_the_identity() {
         let pipeline_variables = leonida_shader::SWITCHES.iter().copied().chain([
             "LEONIDA_HOST_FLOAT",
-            "LEONIDA_SHADER_REPLACE",
             "LEONIDA_NVIDIA_SHADOW_REPLACE",
             "LEONIDA_SKIP_PIPELINES",
             "LEONIDA_LEAVE_OUT",
@@ -1097,6 +1097,27 @@ mod tests {
                 "{name} in lower case"
             );
         }
+    }
+
+    /// The replacement shaders are in the identity through their own part (`crate::shader_replace::identity`:
+    /// off or not, the folder taken and every file's bytes), not through `LEONIDA_SHADER_REPLACE`: a launcher that
+    /// names the default folder and one that leaves the variable unset take the same folder and have one identity
+    /// (with the variable in the identity they had two, and the first start would run again between them).
+    #[test]
+    fn the_replacements_folder_named_or_found_is_one_identity() {
+        let unset = identity_with(&[]);
+        for value in [
+            r"C:\Leonida\bin\shader-replace",
+            "C:/Leonida/bin/shader-replace ",
+            "off",
+        ] {
+            assert_eq!(
+                identity_with(&[("LEONIDA_SHADER_REPLACE", value)]),
+                unset,
+                "LEONIDA_SHADER_REPLACE={value:?}"
+            );
+        }
+        assert!(!affects_blobs(OsStr::new("leonida_shader_replace")));
     }
 
     /// A manifest of another identity says which of its parts differ from this run's, from the digests
