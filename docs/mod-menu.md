@@ -43,6 +43,10 @@ The other `LEONIDA_MENU_*` variables belong to the F1 settings menu and its laun
 - With `LEONIDA_GAME_ACTIONS=1`, the title's own code does the work on its own thread, where it runs its own
   cheats: its wanted-level, time-of-day and weather functions, its cheat table (heal, vehicles), and its script
   natives called by their hashes (`apps/leonida/src/game_actions/effects.rs` names each one's confidence).
+- Vehicle > Spawn vehicle: the title's nine vehicle cheats, then every vehicle model by name in 13 categories
+  (`crates/leonida-menu/src/vehicles.rs`; models and keys from the GTA VI NativeDB of ScriptHook VI, CC BY 4.0).
+  The title's own spawn makes it (the vehicle spawned before is removed), then it is stood where the player is,
+  facing the player's way, on the ground (`game_actions/placed.rs`). Nothing changes until one is picked.
 - Left out: what in-game tests showed does nothing (moon gravity, no traffic, no pedestrians, no random police),
   and what nothing provides on this base (blackout, strong wind, game speed, slow motion, frame recording,
   screenshots, the frame-rate cap, DLSS sharpness, the FPS panel).

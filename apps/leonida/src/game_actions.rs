@@ -38,6 +38,7 @@ use crate::out::{say, say_err};
 use crate::player::mem;
 
 mod effects;
+mod placed;
 mod weapons;
 
 /// The title's deferred call takes four words: what the function is given, the function, how its argument is
@@ -1526,6 +1527,8 @@ impl Game {
         unsafe { effects::keep_up(self, frame) };
         // SAFETY: forwarded from this function's contract.
         unsafe { effects::tracker_after_spawn(self, frame) };
+        // SAFETY: forwarded from this function's contract.
+        unsafe { placed::step(self, frame) };
         if CLOCK_SYNC.load(Ordering::Relaxed) && self.sites.has(CLOCK_SITES) {
             let (hour, minute, second) = local_time();
             if self
@@ -1588,6 +1591,7 @@ fn work_waits(frame: u64) -> bool {
         || (GOD.load(Ordering::Relaxed) && frame >= GOD_AT.load(Ordering::Relaxed) + GOD_EVERY)
         || (WORLD_ON.load(Ordering::Relaxed) && frame >= WORLD_AT.load(Ordering::Relaxed) + WORLD_EVERY)
         || effects::waits(frame)
+        || placed::waits()
 }
 
 /// How many of the title's updates apart god mode is given to the player again while it is on.
@@ -1879,7 +1883,7 @@ fn available(id: &str) -> Option<Result<(), String>> {
                     "Not in this executable: the title's natives for it were not found.".to_owned()
                 })
         }),
-        id if SPAWNS.contains(&id) => game.ready(CHEAT_SITES, true),
+        id if SPAWNS.contains(&id) || id.starts_with("spawn.v.") => game.ready(CHEAT_SITES, true),
         "player.wanted" | "player.clear_wanted" => game.ready(WANTED_SITES, true),
         "time.hour" | "time.forward" | "time.back" | "time.system" => {
             game.ready(CLOCK_SITES, false)
@@ -1943,6 +1947,20 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
                 ),
             )
         }
+        (id, _) if id.starts_with("spawn.v.") => match leonida_menu::vehicles::find(id) {
+            Some(vehicle) => {
+                // The vehicle is read once made, to stand it where the player is: counted as pending until the
+                // title's thread takes the spawn, so the vehicle before is not taken for it.
+                {
+                    let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+                    spawned.wanted = true;
+                    (spawned.pending, spawned.reference) = (spawned.pending + 1, None);
+                }
+                placed::place_next();
+                asked(Request::Spawn(model_key(vehicle.model)), format!("Asked for {}.", vehicle.label))
+            }
+            None => Err("No such vehicle.".into()),
+        },
         ("player.wanted", Value::Number(level)) => {
             let level = level.round().clamp(0.0, 6.0) as i32;
             // Shown at once; the title's answer replaces it at its next update.
@@ -2203,6 +2221,17 @@ mod spawn_tests {
             )
         };
         assert_eq!(none, [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn every_vehicle_of_the_menu_has_the_key_of_its_name() {
+        let mut count = 0;
+        for vehicle in leonida_menu::vehicles::all() {
+            assert_eq!(model_key(vehicle.model), vehicle.key, "{}", vehicle.model);
+            assert_eq!(leonida_menu::vehicles::find(vehicle.id).map(|v| v.model), Some(vehicle.model));
+            count += 1;
+        }
+        assert!(count > 300, "{count} vehicles");
     }
 
     #[test]

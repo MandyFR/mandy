@@ -17,10 +17,12 @@ const TELEPORT: usize = 7;
 const MISC: usize = 8;
 const SETTINGS: usize = 9;
 const MENU: usize = 10;
+/// The first of the vehicle pages (`crate::vehicles`): a category's, then its groups'.
+const VEHICLES: usize = MENU + 1;
 
 /// The Lua mods' page, when the mods run (`crate::mods`): the first page
 /// after Leonida's own, and the mods' pages follow it.
-pub const MODS: usize = MENU + 1;
+pub const MODS: usize = VEHICLES + crate::vehicles::PAGES;
 
 const WEATHERS: [&str; 9] = [
     "Extra sunny",
@@ -235,6 +237,33 @@ pub fn pages() -> Vec<Page> {
             action("spawn.plane", "Plane", "A small plane beside the player."),
         ],
     };
+    // Every vehicle by name, after the quick picks: the categories; a category of several groups
+    // lists them, else its vehicles.
+    pages.resize(MODS, Page { title: "", items: Vec::new() });
+    let list = |g: &crate::vehicles::Group| -> Vec<Item> {
+        g.vehicles.iter().map(|v| action(v.id, v.label, g.help)).collect()
+    };
+    let mut next = VEHICLES;
+    for c in crate::vehicles::CATEGORIES {
+        let at = next;
+        next += 1;
+        pages[SPAWN].items.push(page(c.id, c.title, c.help, at));
+        let items = if let [only] = c.groups {
+            list(only)
+        } else {
+            c.groups
+                .iter()
+                .map(|g| {
+                    let to = next;
+                    next += 1;
+                    pages[to] = Page { title: g.title, items: list(g) };
+                    page(g.id, g.title, c.help, to)
+                })
+                .collect()
+        };
+        pages[at] = Page { title: c.title, items };
+    }
+    debug_assert_eq!(next, MODS);
     pages[WEAPONS] = Page {
         title: "Weapons",
         items: vec![

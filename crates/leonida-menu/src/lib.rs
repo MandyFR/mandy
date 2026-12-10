@@ -44,6 +44,7 @@ pub mod settings;
 pub mod shown;
 pub mod style;
 pub mod tree;
+pub mod vehicles;
 
 pub use app::{
     App, Frame, VISIBLE, enabled, frame, is_open, pad_taken, preview, scale_for, set_height,
