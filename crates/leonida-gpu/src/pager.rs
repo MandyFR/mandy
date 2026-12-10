@@ -1187,8 +1187,8 @@ fn starved_line(r: Refused, since: Option<std::time::Duration>, budget: u64) -> 
         "streamed memory: the title's budget of {} MB was asked for at launch, and {} streamed loads were \
          refused for it {since}; the title asks for them again, so streamed models and textures stay \
          lower-detail or missing, and a scripted streaming wait can end the run (0x80000003 at +0x2279daa). \
-         If the card has the memory, raise the streaming budget (stream_budget in options.ini or the \
-         settings menu, or --stream-budget) or leave it at default",
+         If the card has the memory, raise the streaming budget (the launcher's, the settings menu's \
+         stream_budget, or --stream-budget) or leave it at default",
         budget >> 20,
         r.budget,
     )

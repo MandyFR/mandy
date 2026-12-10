@@ -52,7 +52,7 @@ Two possibilities:
 ### 6. Why does my game crash after 5–10 minutes on an 8 GB GPU (e.g., RTX 3070 Laptop / 4060), or have random frame drops while driving?
 - **Crashes after 5–10 minutes:**
   1. Verify the NVIDIA shader heap (`0x001ABC0F`) is actually applied to **`leonida.exe`** (`& "C:\path\to\Leonida\bin\leonida.exe" nv-profile` should say `1024 MiB` or `2048 MiB`, not `512 MiB`).
-  2. In `Leonida\options.ini`, leave **`stream_budget = default`**: on cards under 10 GiB the streaming budget is already lowered automatically to a third of the card's memory. A budget far below it can trigger the `+0x2279daa` crash ([troubleshooting](troubleshooting-and-crashes.md)); lower **Texture Detail** instead.
+  2. Leave the streaming budget in the launcher (or `stream_budget` in the `F1` menu) at **default**: on cards under 10 GiB the streaming budget is already lowered automatically to a third of the card's memory. A budget far below it can trigger the `+0x2279daa` crash ([troubleshooting](troubleshooting-and-crashes.md)); lower **Texture Detail** instead.
   3. Press **`F1`** in-game and set **Texture Detail** to **`-1`** if VRAM still hits 100%.
   4. On 16 GB RAM PCs, make sure your Windows **Pagefile (Virtual Memory)** is enabled on an SSD (System Managed or 16–32 GB).
 - **Stutters / frame drops in new areas:**

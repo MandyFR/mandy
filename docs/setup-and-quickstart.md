@@ -69,12 +69,12 @@ Since **v1.1.8 (#852)**, `leonida.exe` automatically prefers high-performance ha
 
 ### Step 4 — Choose `series-s.cmd` or `series-x.cmd` by VRAM
 
-| GPU VRAM | Recommended Launcher | Recommended `options.ini` | Recommended `F1` Menu Settings |
+| GPU VRAM | Recommended Launcher | Streaming budget (launcher or `F1`) | Recommended `F1` Menu Settings |
 |---|---|---|---|
-| **16–32 GB** (RTX 4080/4090/5070 Ti/5080/5090, RX 7900/9070 XT) | `series-x.cmd` | `stream_budget = default` | DLSS/FSR Quality, Frame Gen 2x–4x, Reflex On |
-| **12 GB** (RTX 3060 12GB, 4070, 5070, RX 6700 XT / 9060 XT) | `series-s.cmd` *(or `series-x.cmd` w/ budget)* | `stream_budget = 3000` (if Series X) | DLSS/FSR Quality or Balanced, Frame Gen 2x |
-| **8–10 GB** (RTX 3070, 3070 Ti, 3080 10GB, 4060 Ti 8GB) | **`series-s.cmd`** | `stream_budget = default` (automatic: a third of the card's memory) | DLSS Quality or Balanced, Frame Gen 2x, Texture Detail Default/-1 |
-| **6 GB** (RTX 2060, 3060 Laptop, 4050 Laptop — *tight!*) | **`series-s.cmd`** | `stream_budget = default` (automatic: a third of the card's memory; a budget far below it can trigger the `+0x2279daa` crash) | DLSS Performance, Texture Detail -2, close browsers/overlays |
+| **16–32 GB** (RTX 4080/4090/5070 Ti/5080/5090, RX 7900/9070 XT) | `series-x.cmd` | default | DLSS/FSR Quality, Frame Gen 2x–4x, Reflex On |
+| **12 GB** (RTX 3060 12GB, 4070, 5070, RX 6700 XT / 9060 XT) | `series-s.cmd` *(or `series-x.cmd` w/ budget)* | default (no automatic lowering at 12 GB; a low budget can trigger the `+0x2279daa` crash) | DLSS/FSR Quality or Balanced, Frame Gen 2x |
+| **8–10 GB** (RTX 3070, 3070 Ti, 3080 10GB, 4060 Ti 8GB) | **`series-s.cmd`** | default (automatic on 8 GB: a third of the card's memory; a 10 GB card keeps the title's budget) | DLSS Quality or Balanced, Frame Gen 2x, Texture Detail Default/-1 |
+| **6 GB** (RTX 2060, 3060 Laptop, 4050 Laptop — *tight!*) | **`series-s.cmd`** | default (automatic: a third of the card's memory; a budget far below it can trigger the `+0x2279daa` crash) | DLSS Performance, Texture Detail -2, close browsers/overlays |
 
 > [!NOTE]
 > **Do I always launch via `series-s.cmd` or `series-x.cmd`?**
