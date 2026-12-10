@@ -176,8 +176,8 @@ pub fn interrupted(why: &str) -> bool {
 }
 
 /// What the blobs made depend on besides each pipeline's own: on this base, the warm manifest's identity (the
-/// executable, the translation's settings, the driver, the D3D12 runtime, the environment's switches and the
-/// blobs' folder: `super::manifest`), its first 16 hex digits. After the device.
+/// executable, the translation's settings, the driver, the D3D12 runtime, the few variables a pipeline follows from
+/// and the blobs' folder: `super::manifest`), its first 16 hex digits. After the device.
 pub fn fingerprint() -> String {
     crate::host::host();
     super::blobs::entries_dir()
