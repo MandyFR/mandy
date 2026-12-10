@@ -7,7 +7,8 @@
 #   Two builds (the same settings, or each its own):
 #     powershell -File tools\autopilot-bench\Run-AutopilotAbba.ps1 -LeonidaA <a\leonida.exe> -LeonidaB <b\leonida.exe>
 #
-# -A/-B: `NAME=value;NAME=value`, set for that arm's runs only (a name of the other arm's is cleared). -Warmup runs
+# -A/-B: `LEONIDA_NAME=value;...` (LEONIDA_* names only), set for that arm's runs only (a name of the other arm's
+# takes back the value it had before the session). -Warmup runs
 # of each arm come first, A then B, and are left out (each arm's pipeline cache warms: two builds do not share
 # theirs). Every other setting comes from bench.ini (-Ini) and the LEONIDA_* variables set before. Writes abba.txt in
 # the session folder (-Out, default bench-out\abba-<stamp>); `-Reread <session folder>` writes it again from runs
@@ -64,38 +65,49 @@ function Measures($report) {
     if ($m.Contains('fps avg')) { $m } else { $null }
 }
 
-# Two-sided 95 % Student t by degrees of freedom 1..10, then 1.96.
-$T95 = @(12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228)
+# Two-sided 95 % Student t by degrees of freedom 1..30, then 1.96.
+$T95 = @(12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160, 2.145, 2.131,
+    2.120, 2.110, 2.101, 2.093, 2.086, 2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042)
 function Median($a) { $s = @($a | Sort-Object); if ($s.Count % 2) { $s[($s.Count - 1) / 2] } else { ($s[$s.Count / 2 - 1] + $s[$s.Count / 2]) / 2 } }
 
 function Table($session) {
     $runs = Get-Content (Join-Path $session 'runs.txt') | Where-Object { $_ -match '^\d+ [AB] (measured|warmup) ' } | ForEach-Object {
         $f = $_ -split ' ', 4
-        [pscustomobject]@{ N = [int]$f[0]; Arm = $f[1]; Kind = $f[2]; Report = $f[3]; M = (Measures $f[3]); Why = '' }
+        [pscustomobject]@{ N = [int]$f[0]; Arm = $f[1]; Kind = $f[2]; Report = $f[3]; M = (Measures $f[3]); Why = ''; Build = '' }
     }
     $armText = Get-Content (Join-Path $session 'arms.txt')
     $lines = @("# ABBA on the autopilot benchmark, $session", "# A: $($armText[0])", "# B: $($armText[1])", '')
     $measured = @($runs | Where-Object { $_.Kind -eq 'measured' })
     # The checks: measures, the arm's settings in the settings line, the arm's build.
-    $builds = @{}
     foreach ($r in $measured) {
         if (-not $r.M) { $r.Why = 'no measures (the laps not driven to the end)'; continue }
         $head = @(Get-Content $r.Report -TotalCount 2)
-        $build = if ($head[0] -match ', leonida (.*)$') { $Matches[1] } else { '' }
+        $r.Build = if ($head[0] -match ', leonida (.*)$') { $Matches[1] } else { '' }
         $shown = if ($head.Count -gt 1) { " $($head[1] -replace '^# settings: ', '') " } else { ' ' }
         $want = Settings ((Get-Content (Join-Path $session 'arms.txt'))[[int]($r.Arm -eq 'B') + 2])
-        $absent = @($want.GetEnumerator() | Where-Object { $_.Value -notmatch '[\\/]' -and $shown -notlike "* $($_.Key)=$($_.Value) *" })
-        if ($absent.Count) { $r.Why = "its arm's setting not in its settings line: $(($absent | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')"; continue }
-        if (-not $builds.Contains($r.Arm)) { $builds[$r.Arm] = $build }
-        elseif ($builds[$r.Arm] -ne $build) { $r.Why = "another build than its arm's first run: $build"; continue }
+        # Plain text, not a pattern: a value with `[`, `*` or `?` is matched as written.
+        $absent = @($want.GetEnumerator() | Where-Object { $_.Value -notmatch '[\\/]' -and -not $shown.Contains(" $($_.Key)=$($_.Value) ") })
+        if ($absent.Count) { $r.Why = "its arm's setting not in its settings line: $(($absent | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')" }
     }
-    foreach ($arm in 'A', 'B') { if ($builds.Contains($arm)) { $lines += "build $arm`: $($builds[$arm])" } }
+    # Each arm's build is the one most of its runs that pass so far had; on a tie, the one most runs of both arms
+    # had (one exe for both arms), then the first. A run of another build is the one named, whichever came first.
+    $all = @($measured | Where-Object { -not $_.Why })
+    foreach ($arm in 'A', 'B') {
+        $ok = @($measured | Where-Object { $_.Arm -eq $arm -and -not $_.Why })
+        if (-not $ok.Count) { continue }
+        $most = @($ok | Group-Object Build | Sort-Object @{ Expression = 'Count'; Descending = $true },
+            @{ Expression = { $name = $_.Name; @($all | Where-Object { $_.Build -eq $name }).Count }; Descending = $true },
+            @{ Expression = { $name = $_.Name; [array]::IndexOf(@($ok | ForEach-Object { $_.Build }), $name) } })[0].Name
+        $lines += "build $arm`: $most"
+        foreach ($r in $ok | Where-Object { $_.Build -ne $most }) { $r.Why = "another build than most of its arm's runs: $($r.Build)" }
+    }
     foreach ($r in $measured | Where-Object { $_.Why }) { $lines += "run $($r.N) ($($r.Arm)) left out with its pair: $($r.Why)" }
     # A pair is A B B A in a row: B - A from the means of its two of each.
     $pairs = @()
     for ($i = 0; $i + 3 -lt $measured.Count; $i += 4) {
         $four = $measured[$i..($i + 3)]
-        if (($four | Where-Object { $_.Why }).Count) { continue }
+        # In @(): one match alone is no array in Windows PowerShell 5.1, and has no Count there.
+        if (@($four | Where-Object { $_.Why }).Count) { continue }
         $pairs += , $four
     }
     $lines += "pairs: $($pairs.Count) (A B B A each), runs measured: $($measured.Count), warm-up runs left out: $(@($runs | Where-Object { $_.Kind -eq 'warmup' }).Count)"
