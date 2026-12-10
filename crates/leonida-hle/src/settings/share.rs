@@ -78,7 +78,7 @@ fn entry(section: &'static str, key: &str, value: impl Into<String>) -> Entry {
 /// Start options of the menu that are an action or what shows right now, not
 /// a value the file keeps (the preset's two options are exported themselves).
 fn not_kept(key: &str) -> bool {
-    matches!(key, "graphics_preset" | "panel_shown")
+    matches!(key, "graphics_preset")
 }
 
 /// What the F10 menu has now, as entries, every excluded key left out.
@@ -358,7 +358,6 @@ fn start_needs_restart(key: &str) -> bool {
 
 fn start_needs_restart_with_haptics(key: &str, haptics_live: bool) -> bool {
     !matches!(key, "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain")
-        && !key.starts_with("panel_")
         && !(key == "ds_haptics" && haptics_live)
 }
 
@@ -927,11 +926,9 @@ mod tests {
     }
 
     #[test]
-    fn panels_and_the_display_mode_do_not_ask_for_a_restart() {
+    fn the_display_mode_and_live_pad_options_do_not_ask_for_a_restart() {
         assert!(!start_needs_restart("display_mode"));
         assert!(!start_needs_restart("ds_trigger_strength"));
-        assert!(!start_needs_restart("panel_shown"));
-        assert!(!start_needs_restart("panel_anything"));
         assert!(!start_needs_restart("ds_lightbar"));
         assert!(!start_needs_restart("haptics_gain"));
         assert!(!start_needs_restart_with_haptics("ds_haptics", true));

@@ -91,8 +91,7 @@ pub(super) fn frame() {
     }
 }
 
-/// F3 or the menu changed the panel's size to `size`: the painter goes with
-/// the pill.
+/// F3 changed the size to `size`: the painter goes with the pill.
 pub(super) fn sized(size: Size) {
     // Under the pill's lock, which the painting thread takes to show a
     // picture: what it paints for the size left is not shown after this.
@@ -100,15 +99,12 @@ pub(super) fn sized(size: Size) {
     if size != Size::Small {
         *held = None;
     }
-    if size == Size::Off {
-        super::hide_corner();
-    }
 }
 
 /// The upscaler that answers the title as it was last told: DLSS with its
 /// model, AMD's FSR with the version its runtime runs, DittoSR, else the
 /// title's own.
-fn upscaler() -> Up {
+pub(super) fn upscaler() -> Up {
     let which = if crate::dlss::wanted() {
         crate::dlss::upscaler()
     } else {
@@ -141,17 +137,17 @@ fn upscaler_of(
 /// Frame generation as one sample reads it: frames shown for each of the
 /// title's (0: off), whether Streamline generates, the layer's generator
 /// that runs, and the frames asked for (0: none).
-struct Generating {
-    per: u32,
+pub(super) struct Generating {
+    pub(super) per: u32,
     streamline: bool,
     generator: Option<Generator>,
     asked: u32,
 }
 
 impl Generating {
-    fn now() -> Generating {
+    pub(super) fn now() -> Generating {
         Generating {
-            per: super::perf::generation().0,
+            per: super::perf::generation(),
             streamline: crate::slfg::live(),
             generator: crate::dlssfg::running(),
             asked: crate::dlssfg::asked_count(),
@@ -160,7 +156,7 @@ impl Generating {
 }
 
 /// Frame generation as it runs, and why not when it was asked for.
-fn frame_generation(g: &Generating) -> Fg {
+pub(super) fn frame_generation(g: &Generating) -> Fg {
     frame_generation_of(g, facts::dlss_g, facts::fsr_fg)
 }
 
@@ -196,7 +192,8 @@ fn frame_generation_of(
     }
 }
 
-fn output() -> (u32, u32) {
+/// The output's size the overlay last asked a picture for.
+pub(super) fn output() -> (u32, u32) {
     match OUTPUT.load(Ordering::Relaxed) {
         0 => (1920, 1080),
         v => ((v >> 32) as u32, v as u32),
@@ -204,7 +201,7 @@ fn output() -> (u32, u32) {
 }
 
 /// A painted picture: its size and straight-alpha pixels.
-type Strip = Arc<(u32, u32, Vec<[u8; 4]>)>;
+pub(super) type Strip = Arc<(u32, u32, Vec<[u8; 4]>)>;
 
 /// Starts the painting thread; it ends when the pill (the sender) goes.
 fn painter() -> Sender<(PillData, u32)> {
@@ -239,7 +236,7 @@ fn paint_loop(from: Receiver<(PillData, u32)>) {
 }
 
 /// Premultiplied RGBA bytes as straight-alpha pixels.
-fn straight(px: &[u8]) -> Vec<[u8; 4]> {
+pub(super) fn straight(px: &[u8]) -> Vec<[u8; 4]> {
     px.chunks_exact(4)
         .map(|p| {
             let a = p[3];
@@ -256,7 +253,7 @@ fn straight(px: &[u8]) -> Vec<[u8; 4]> {
 
 /// A painter for the overlay giving `strip`, if it was painted for an output
 /// that high (the next paint is for the output asked now).
-fn shows(strip: Strip, painted_for: u32) -> super::Painter {
+pub(super) fn shows(strip: Strip, painted_for: u32) -> super::Painter {
     Arc::new(move |w, h| {
         OUTPUT.store((u64::from(w) << 32) | u64::from(h), Ordering::Relaxed);
         (h == painted_for && strip.1 > 0).then(|| (strip.0, strip.1, strip.2.clone()))

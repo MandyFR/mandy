@@ -329,7 +329,8 @@ pub fn mouse(act: MouseAct, fx: f32, fy: f32) -> bool {
         _ => {
             // Not kept while the menu answers no key either (the import's
             // file dialog and the wait after it, a rebind); a few at most.
-            let busy = share::picking() || s.menu.dialog_release.is_some() || s.menu.rebind.is_some();
+            let busy =
+                share::picking() || s.menu.dialog_release.is_some() || s.menu.rebind.is_some();
             if !busy && s.menu.mouse.len() < MOUSE_QUEUED_MAX {
                 s.menu.mouse.push((act, at));
             }

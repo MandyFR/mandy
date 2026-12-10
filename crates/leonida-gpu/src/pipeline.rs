@@ -629,7 +629,7 @@ pub(crate) fn compiling() -> u64 {
         .max(count.saturating_sub(COUNT_AT.load(Relaxed)))
 }
 
-/// Host pipelines, for the performance panel: made (compiled by the
+/// Host pipelines: made (compiled by the
 /// driver) and loaded from the library since the start; being made now (our
 /// translation and the driver's compile), and queued and not made yet.
 pub(crate) fn host_counts() -> [u64; 4] {
