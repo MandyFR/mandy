@@ -394,11 +394,8 @@ fn main() -> Result<()> {
             warm::run(jobs, limit, again, used, these, store, &shaders)
         }
         #[cfg(windows)]
-        Command::FirstStart { game } => {
-            // On this base: the pipelines folder is the one `run` takes for this executable.
-            first_start::step_env(&game);
-            first_start::run(&game)
-        }
+        // On this base: the pipelines folder is the one `run` takes for this executable (`first_start::ensure`).
+        Command::FirstStart { game } => first_start::run(&game),
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
