@@ -1015,7 +1015,7 @@ fn upsert_ini_key(text: &str, key: &str, aliases: &[&str], value: &str) -> Strin
     }
     if !replaced {
         if out_lines.is_empty() {
-            out_lines.push("# Mouse & Keyboard controls for leonida (editable live via F10 -> Controls)".to_owned());
+            out_lines.push("# Mouse & Keyboard controls for leonida (editable live via F1 -> Controls)".to_owned());
         }
         out_lines.push(format!("{key} = {value}"));
     }
@@ -1882,7 +1882,7 @@ pub(crate) fn set_profile(p: Profile) -> Result<PathBuf, String> {
 
 fn default_controls_ini_text(keyboard_driving: bool) -> String {
     let mut lines = vec![
-        "# Mouse & Keyboard controls for leonida (editable live via F10 -> Controls)".to_owned(),
+        "# Mouse & Keyboard controls for leonida (editable live via F1 -> Controls)".to_owned(),
         "enabled = 1".to_owned(),
         "sensitivity = 1.00".to_owned(),
         "invert_y = 0".to_owned(),
@@ -2572,6 +2572,39 @@ fn map_route(wheel_only: bool, message: u32) -> MapRoute {
     MapRoute { let_go: true, to_map }
 }
 
+/// Whole notches of a wheel turn of `delta` (120 a notch), at least one
+/// either way for a smaller turn; up positive.
+fn wheel_notches(delta: i16) -> i32 {
+    let d = i32::from(delta);
+    if d == 0 { 0 } else if d.abs() < 120 { d.signum() } else { d / 120 }
+}
+
+/// Where a mouse message's point falls in `hwnd`'s client area, as fractions
+/// of its width and height (0 to 1); `None` outside it or with no area. The
+/// wheel's point is on the screen, the others' on the client area.
+#[cfg(windows)]
+fn client_fraction(hwnd: windows_sys::Win32::Foundation::HWND, message: u32, lparam: isize) -> Option<(f32, f32)> {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, WM_MOUSEWHEEL};
+    let mut p = POINT { x: i32::from(lparam as u16 as i16), y: i32::from((lparam >> 16) as u16 as i16) };
+    let mut rc = RECT::default();
+    // SAFETY: plain queries on a window handle; a stale one fails and gives None.
+    unsafe {
+        if GetClientRect(hwnd, &mut rc) == 0 {
+            return None;
+        }
+        if message == WM_MOUSEWHEEL && ScreenToClient(hwnd, &mut p) == 0 {
+            return None;
+        }
+    }
+    let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+    if w <= 0 || h <= 0 || p.x < 0 || p.y < 0 || p.x >= w || p.y >= h {
+        return None;
+    }
+    Some((p.x as f32 / w as f32, p.y as f32 / h as f32))
+}
+
 #[cfg(windows)]
 fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
@@ -2595,6 +2628,23 @@ pub fn handle_window_message(
     } else {
         false
     };
+    // The settings menu's cards style takes the mouse while it is open (not
+    // while the title still holds it clipped: the point means nothing then,
+    // and the menu's release below comes first).
+    if matches!(message, wm::WM_MOUSEMOVE | wm::WM_LBUTTONDOWN | wm::WM_MOUSEWHEEL)
+        && crate::settings::is_open()
+        && !owns_capture(target)
+        && let Some((fx, fy)) = client_fraction(hwnd, message, lparam)
+    {
+        let act = match message {
+            wm::WM_MOUSEMOVE => crate::settings::MouseAct::Move,
+            wm::WM_LBUTTONDOWN => crate::settings::MouseAct::Click,
+            _ => crate::settings::MouseAct::Wheel(wheel_notches(((wparam >> 16) as u16) as i16)),
+        };
+        if crate::settings::menu_mouse(act, fx, fy) {
+            return true;
+        }
+    }
     if !mnk_enabled() {
         if owns_capture(target) {
             MAP_RELEASED.store(false, Ordering::Relaxed);
@@ -2822,11 +2872,12 @@ pub fn handle_window_message(
             false
         }
         wm::WM_KEYDOWN => {
-            // F10 releases mouse capture cleanly (and re-captures on close); F5 toggles force on-foot mode,
+            // F1 (the settings menu's key) and F10 (its old one) release mouse capture cleanly (and re-capture
+            // on close); F5 toggles force on-foot mode,
             // F6 toggles cursor capture, F8 cycles vehicle camera auto-center when hooked,
             // and '[' / ']' adjust look sensitivity live.
             let is_repeat = (lparam & (1 << 30)) != 0;
-            if wparam == 0x79 /* VK_F10 */ {
+            if wparam == 0x70 /* VK_F1 */ || wparam == 0x79 /* VK_F10 */ {
                 if owns_capture(target) && !menu_open {
                     set_capture(hwnd, false);
                     MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);
@@ -3467,6 +3518,16 @@ mod tests {
     use super::*;
 
     static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_wheel_turn_is_whole_notches_and_never_lost() {
+        assert_eq!(wheel_notches(0), 0);
+        assert_eq!(wheel_notches(120), 1);
+        assert_eq!(wheel_notches(-240), -2);
+        assert_eq!(wheel_notches(30), 1, "a fine wheel's step");
+        assert_eq!(wheel_notches(-1), -1);
+        assert_eq!(wheel_notches(250), 2);
+    }
 
     #[test]
     #[cfg(windows)]
@@ -4652,6 +4713,36 @@ mod tests {
             std::path::Path::new("settings.ini"),
         );
         assert_eq!(got, vec![PathBuf::from("controls.ini")]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn f1_releases_mouse_capture_as_f10_does_and_it_comes_back_on_close() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const TEST_RAW: usize = 0x1001;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        assert!(set_capture(hwnd, true));
+        // F3 (the panel's key) leaves it.
+        assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, 0x72, 0));
+        assert!(mouse_captured());
+        // F1 comes as a plain key down.
+        assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, 0x70, 0));
+        assert!(!mouse_captured());
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_F10_PENDING);
+        crate::settings::set_menu_open_for_test(true);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_OPEN);
+        crate::settings::set_menu_open_for_test(false);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(mouse_captured());
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
     }
 
     #[cfg(windows)]

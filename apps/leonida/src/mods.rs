@@ -496,7 +496,7 @@ fn load_winmm(host_name: Option<&str>) {
     println!("mods           winmm.dll: {path} ({kind}, {when}); program {host} while it loaded");
     if !is_system && !mfg_asked() {
         tracing::info!(
-            "if this winmm.dll is MFG Unlocker, enable F10 -> Start -> MFG Unlocker (or LEONIDA_MFG_UNLOCKER=1) and place Streamline DLLs in bin\\streamline\\"
+            "if this winmm.dll is MFG Unlocker, enable F1 -> Start -> MFG Unlocker (or LEONIDA_MFG_UNLOCKER=1) and place Streamline DLLs in bin\\streamline\\"
         );
     }
     if is_system && beside.is_some() {

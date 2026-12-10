@@ -14279,6 +14279,40 @@ pub(crate) fn on_wine() -> bool {
     })
 }
 
+/// The Lua mods' checked read of title memory (`leonida.memory`): false
+/// where a page of the range is not readable.
+fn lua_read(address: usize, out: &mut [u8]) -> bool {
+    read_into(address as *const u8, out)
+}
+
+/// The Lua mods' checked write into title memory: false where a page of the
+/// range is not mapped or not writable. The kernel writes nothing on such a
+/// page, but the pages before it may already be written (a partial copy);
+/// under Wine a read of our own process does the same check.
+fn lua_write(address: usize, data: &[u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if data.is_empty() {
+        return true;
+    }
+    let mut done = 0;
+    if on_wine() {
+        // SAFETY: the source is ours; Wine checks the destination first.
+        return unsafe {
+            ReadProcessMemory(GetCurrentProcess(), data.as_ptr().cast(), address as _, data.len(), &mut done)
+                != 0
+        };
+    }
+    // SAFETY: the source is ours; the kernel checks the destination and
+    // writes nothing it cannot.
+    unsafe { NtWriteVirtualMemory(GetCurrentProcess(), address as _, data.as_ptr().cast(), data.len(), &mut done) >= 0 }
+}
+
+/// Lends the Lua mods the checked reads and writes above (once).
+pub(crate) fn lend_lua_memory() {
+    leonida_lua::set_memory_host(leonida_lua::MemoryHost { read: lua_read, write: lua_write });
+}
+
 /// Copies host memory into title memory after a submission (what shaders
 /// wrote), leaving pages that are not mapped alone.
 pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
@@ -14539,7 +14573,7 @@ fn downscaled(output: (u32, u32), client: (u32, u32)) -> Option<(f64, f64, f64)>
 fn oversized_generation_warning(output: (u32, u32), client: (u32, u32)) -> Option<String> {
     let (kw, kh, surplus) = downscaled(output, client)?;
     Some(format!(
-        "frame generation is making {}x{} frames shown in a {}x{} window, which scales them down (to {:.0}% of their width and {:.0}% of their height): {:.0}% of each generated frame's pixels are made beyond what the window shows, and generating them can lower the frame rate instead of raising it. Set the output to the window's size: LEONIDA_RESOLUTION={}x{} or the F10 Resolution row (#2445)",
+        "frame generation is making {}x{} frames shown in a {}x{} window, which scales them down (to {:.0}% of their width and {:.0}% of their height): {:.0}% of each generated frame's pixels are made beyond what the window shows, and generating them can lower the frame rate instead of raising it. Set the output to the window's size: LEONIDA_RESOLUTION={}x{} or the F1 Resolution row (#2445)",
         output.0,
         output.1,
         client.0,
@@ -17290,6 +17324,9 @@ impl Host {
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
+        // The Lua mods are told a frame is presented (one load with
+        // LEONIDA_LUA=0; never waits for them).
+        leonida_lua::tick();
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; leonida's own stays out.
         let streamline = crate::slfg::live();
@@ -17586,6 +17623,9 @@ impl Host {
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
+            // The Lua mods' thread starts with the first presenter (nothing with LEONIDA_LUA=0).
+            lend_lua_memory();
+            leonida_lua::start();
             Ok(Presenter {
                 swap_chain,
                 width,

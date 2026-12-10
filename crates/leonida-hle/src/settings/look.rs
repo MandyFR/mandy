@@ -36,6 +36,8 @@ pub(super) struct Place {
     pub(super) choosing: Option<usize>,
     /// The last input came from a pad: its buttons are shown at the foot.
     pub(super) pad: bool,
+    /// What the mouse is over in the cards style (lit there).
+    pub(super) hover: Option<leonida_menu::settings::Spot>,
 }
 
 /// A row of a tab: an option (an index into the state's) or the menu's style.
@@ -235,7 +237,7 @@ fn t(key: &str) -> &str {
 /// The new look's share of a press: `act`, the actions pressed or repeating.
 /// How many values a row has and the index of the one it has, in the order
 /// the help lists them; none for a row whose value is not chosen here.
-fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
+pub(super) fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     match *item {
         Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
         Item::Style => Some((menu::Style::ALL.len(), menu::style(s).index())),
@@ -253,7 +255,7 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
 }
 
 /// The row given its value `to`, an index as [`values_of`] counts.
-fn set_to(s: &mut State, item: Item, to: usize) {
+pub(super) fn set_to(s: &mut State, item: Item, to: usize) {
     match item {
         Item::Opt(o) => {
             if menu::index(s.opts[o].wanted) != to {
@@ -283,6 +285,55 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
         Item::Restart | Item::Export | Item::Import => {}
     }
+}
+
+/// The cursor put on row `row` of tab `tab` (a click on its card), out of a
+/// list being chosen from.
+pub(super) fn select(s: &mut State, tab: usize, row: usize) {
+    let n = tabs(s).len();
+    s.menu.look.row.resize(n, 0);
+    if tab < n {
+        s.menu.look.tab = tab;
+        s.menu.look.row[tab] = row;
+    }
+    s.menu.look.choosing = None;
+}
+
+/// Tab `tab` brought up (a click on its name), on the row it was left at.
+pub(super) fn select_tab(s: &mut State, tab: usize) {
+    let row = s.menu.look.row.get(tab).copied().unwrap_or(0);
+    select(s, tab, row);
+}
+
+/// The wheel turned `notches` (up positive): the cursor moves a row a notch,
+/// or a value of the list being chosen from, and stops at either end (where
+/// the keys go round). Whether it moved.
+pub(super) fn wheel(s: &mut State, notches: i32) -> bool {
+    let tabs = tabs(s);
+    let n = tabs.len();
+    if n == 0 || s.menu.look.ask_reset {
+        return false;
+    }
+    s.menu.look.row.resize(n, 0);
+    let tab = s.menu.look.tab.min(n - 1);
+    let list = rows(&tabs[tab]);
+    if list.is_empty() {
+        return false;
+    }
+    let at = s.menu.look.row[tab].min(list.len() - 1);
+    let step = |from: usize, len: usize| (from as i64 - i64::from(notches)).clamp(0, len as i64 - 1) as usize;
+    let moved = if let Some(k) = s.menu.look.choosing {
+        let len = values_of(s, &list[at]).map_or(1, |(len, _)| len);
+        s.menu.look.choosing = Some(step(k, len));
+        s.menu.look.choosing != Some(k)
+    } else {
+        s.menu.look.row[tab] = step(at, list.len());
+        s.menu.look.row[tab] != at
+    };
+    if moved {
+        s.menu.note = None;
+    }
+    moved
 }
 
 /// The new look's share of a press: `act`, the actions pressed or repeating.

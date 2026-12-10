@@ -419,11 +419,51 @@ pub fn fit(atlas: &Atlas, text: &str, width: f32) -> String {
     format!("{}\u{2026}", out.trim_end())
 }
 
+/// Leonida: [`wrap`], at most `n` lines; when some are left out, the last one shown ends with an ellipsis.
+pub fn wrap_at_most(atlas: &Atlas, text: &str, width: f32, n: usize) -> Vec<String> {
+    let mut lines = wrap(atlas, text, width);
+    if lines.len() > n {
+        lines.truncate(n);
+        if let Some(last) = lines.last_mut() {
+            let mut out = last.clone();
+            while !out.is_empty() && atlas.measure(&format!("{out}\u{2026}")) as f32 > width {
+                out.pop();
+            }
+            *last = format!("{}\u{2026}", out.trim_end());
+        }
+    }
+    lines
+}
+
+/// Leonida: `word` as it is when it fits `width`, else in pieces that do (one character at least each).
+fn pieces(atlas: &Atlas, word: &str, width: f32) -> Vec<String> {
+    if atlas.measure(word) as f32 <= width {
+        return vec![word.to_owned()];
+    }
+    let mut out = Vec::new();
+    let mut piece = String::new();
+    for ch in word.chars() {
+        piece.push(ch);
+        if atlas.measure(&piece) as f32 > width && piece.chars().count() > 1 {
+            piece.pop();
+            out.push(std::mem::replace(&mut piece, ch.to_string()));
+        }
+    }
+    if !piece.is_empty() {
+        out.push(piece);
+    }
+    out
+}
+
 /// `text` broken into lines no wider than `width`.
 pub fn wrap(atlas: &Atlas, text: &str, width: f32) -> Vec<String> {
     let mut lines = Vec::new();
     let mut line = String::new();
-    for word in text.split_whitespace() {
+    // Leonida: a word wider than the line (Chinese has no spaces) is broken between its characters.
+    let words = text
+        .split_whitespace()
+        .flat_map(|word| pieces(atlas, word, width));
+    for word in words {
         let candidate = if line.is_empty() {
             word.to_owned()
         } else {
@@ -444,6 +484,45 @@ pub fn wrap(atlas: &Atlas, text: &str, width: f32) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_word_wider_than_the_line_is_broken_between_its_characters() {
+        let atlas = crate::font::Dots.atlas(Face::Body, 10);
+        let width = atlas.measure("abcdefgh") as f32;
+        let text = "short 菜单性能面板与诊断提示的显示语言修改后立即生效 end";
+        let lines = wrap(&atlas, text, width);
+        assert!(
+            lines.iter().all(|l| atlas.measure(l) as f32 <= width),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines.concat().replace(' ', ""),
+            text.replace(' ', ""),
+            "nothing lost"
+        );
+        assert!(lines.len() > 3);
+        // A word that fits stays whole.
+        assert_eq!(wrap(&atlas, "a bb ccc", width), ["a bb ccc"]);
+    }
+
+    #[test]
+    fn lines_left_out_end_the_last_one_shown_with_an_ellipsis() {
+        let atlas = crate::font::Dots.atlas(Face::Body, 10);
+        let width = atlas.measure("abcdefgh") as f32;
+        let text = "one two three four five six seven";
+        let all = wrap(&atlas, text, width);
+        assert!(all.len() > 2);
+        let two = wrap_at_most(&atlas, text, width, 2);
+        assert_eq!(two.len(), 2);
+        assert_eq!(two[0], all[0]);
+        assert!(two[1].ends_with('\u{2026}'), "{two:?}");
+        assert!(atlas.measure(&two[1]) as f32 <= width);
+        assert_eq!(
+            wrap_at_most(&atlas, text, width, 99),
+            all,
+            "all shown: as they are"
+        );
+    }
 
     /// Dots, and one glyph for any character it is asked for, counting the asks.
     struct Every(std::sync::Arc<std::sync::atomic::AtomicUsize>);

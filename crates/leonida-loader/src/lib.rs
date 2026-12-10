@@ -40,6 +40,10 @@ mod tls;
 mod tls_watch;
 pub mod vehicle_notch;
 mod windows;
+// The title's script natives by the shape of their handlers, and the sites the game actions (trainer, Lua mods) hook.
+pub mod game_actions;
+pub mod natives;
+mod pattern;
 
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,

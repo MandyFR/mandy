@@ -16,6 +16,8 @@ leonida-shader = { workspace = true, features = ["host"] }
 leonida-game.workspace = true
 # Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
 leonida-gpu.workspace = true
+leonida-lua.workspace = true
+leonida-menu.workspace = true
 mimalloc.workspace = true
 anyhow.workspace = true
 blake3.workspace = true

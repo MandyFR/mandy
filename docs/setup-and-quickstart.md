@@ -69,7 +69,7 @@ Since **v1.1.8 (#852)**, `leonida.exe` automatically prefers high-performance ha
 
 ### Step 4 — Choose `series-s.cmd` or `series-x.cmd` by VRAM
 
-| GPU VRAM | Recommended Launcher | Recommended `options.ini` | Recommended `F10` Menu Settings |
+| GPU VRAM | Recommended Launcher | Recommended `options.ini` | Recommended `F1` Menu Settings |
 |---|---|---|---|
 | **16–32 GB** (RTX 4080/4090/5070 Ti/5080/5090, RX 7900/9070 XT) | `series-x.cmd` | `stream_budget = default` | DLSS/FSR Quality, Frame Gen 2x–4x, Reflex On |
 | **12 GB** (RTX 3060 12GB, 4070, 5070, RX 6700 XT / 9060 XT) | `series-s.cmd` *(or `series-x.cmd` w/ budget)* | `stream_budget = 3000` (if Series X) | DLSS/FSR Quality or Balanced, Frame Gen 2x |
@@ -157,7 +157,7 @@ Leonida does not require an external launcher, but if you want to build and laun
 
 Use this when you want DLSS Frame Generation / Multi-Frame Generation through [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) (typically on RTX 30-series cards), or the built-in unlocker on RTX 40/50. An external unlocker hooks NVIDIA Streamline, not leonida's default NGX path. The Streamline backend was merged in #133; from v1.1.7 it is picked automatically for the unlocker when the files are there (#492, #438, #473).
 
-Set this in `Leonida\bin\launch.ps1` (or in the shell before `leonida.exe run`), or turn on **Start → MFG Unlocker** in the `F10` menu:
+Set this in `Leonida\bin\launch.ps1` (or in the shell before `leonida.exe run`), or turn on **Start → MFG Unlocker** in the `F1` menu:
 
 ```powershell
 $env:LEONIDA_MFG_UNLOCKER = '1'
@@ -185,7 +185,7 @@ On RTX 40 Ada and RTX 50 Blackwell, `LEONIDA_MFG_UNLOCKER=1` enables leonida's b
 
    The DLSS Super Resolution model (`nvngx_dlss.dll`) can stay in the usual `bin\dlss` folder even if Streamline is in `bin\streamline`: Streamline is also given that model folder as a plugin search path (#1080, #1250).
 
-3. **In game.** In the `F10` menu, set the frame generator to DLSS and turn frame generation on. Then choose the multiplier in the **MFG Unlocker menu** (Backspace by default), not only in `F10`.
+3. **In game.** In the `F1` menu, set the frame generator to DLSS and turn frame generation on. Then choose the multiplier in the **MFG Unlocker menu** (Backspace by default), not only in `F1`.
 
 On some setups an external unlocker stays at 2x even when a higher multiplier is asked for — for example an RTX 30-series card when the title is not on NVIDIA's list. That cap comes from the unlocker / DLSS-G, not from a leonida switch. On RTX 20/30, an external unlocker's NGX detours can also make leonida's DLSS Super Resolution fail with `0xBAD00004` while Streamline frame generation still works (#818, #1080); a warning is logged.
 

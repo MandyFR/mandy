@@ -19,11 +19,11 @@ Version numbers are `MAJOR.MINOR.PATCH`: patch = fixes, minor = new features, ma
 | File | Use it when |
 |---|---|
 | `leonida-vX.Y.Z-windows-nvidia-FULL.zip` | NVIDIA, first install — complete ready-to-run `Leonida\` folder |
-| `leonida-vX.Y.Z-windows-nvidia-UPDATE.zip` | NVIDIA, updating an existing `Leonida\` folder (replaces `bin\leonida.exe`) |
+| `leonida-vX.Y.Z-windows-nvidia-UPDATE.zip` | NVIDIA, updating an existing `Leonida\` folder (replaces `bin\leonida.exe` and `bin\shipped-pipelines.bin`) |
 | `leonida-vX.Y.Z-linux-proton-FULL.zip` / `-UPDATE.zip` | Same, for Linux/Proton |
 | `leonida-vX.Y.Z-windows-amd-FULL.zip` / `-UPDATE.zip` | Same, in the **AMD** release |
 
-The FULL zip is the whole package (`configure.cmd`, `series-x.cmd`, `series-s.cmd`, `bin\leonida.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). **It is Mandy's own complete package: no the original author base package or files from another fork are needed, and no game files are included** — you supply your own game folder.
+The FULL zip is the whole package (`configure.cmd`, `series-x.cmd`, `series-s.cmd`, `bin\leonida.exe`, `bin\shipped-pipelines.bin`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). `bin\shipped-pipelines.bin` is the repository's `pipelines\shipped-pipelines.bin` (the title's pipelines our runs saw, so a first start makes them before the title: keys, states and container hashes, no shader bytes); every zip, UPDATE included, carries it beside `leonida.exe`, or an updated folder keeps the list of the release it was installed from. **It is Mandy's own complete package: no the original author base package or files from another fork are needed, and no game files are included** — you supply your own game folder.
 
 ## Updating without recompiling shaders
 

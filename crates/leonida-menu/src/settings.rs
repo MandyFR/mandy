@@ -12,7 +12,7 @@
 
 use crate::font::{Atlas, Face};
 use crate::i18n::{Lang, tr_in};
-use crate::style::{Canvas, Rect, Type, baseline, colour, fit, mix, wrap};
+use crate::style::{Canvas, Rect, Type, baseline, colour, fit, mix, wrap, wrap_at_most};
 
 /// When a change applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,6 +176,18 @@ pub struct MenuView {
     /// Leonida: what saving would do, over the buttons ("3 changes, 2 at the next start"), and whether some wait for
     /// the next start (then in the Warn colour).
     pub pending: Option<(String, bool)>,
+    /// Leonida: the host's own keys for a value's default and for the page's reset ([`ResetKeys`]); `None`: the
+    /// crate's (R recommended, D default; the pad's X and Y).
+    pub reset_keys: Option<ResetKeys>,
+}
+
+/// Leonida: a host's keys that set values back, each a key's (or pad button's) name and what it does, translated.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResetKeys {
+    /// The row's value back to its default (also named by the detail's legend of the default's dot).
+    pub default: (String, String),
+    /// Every value of the page back to its default.
+    pub page: (String, String),
 }
 
 /// Where the bar along the bottom put its parts: the hints' end and the
@@ -571,6 +583,7 @@ fn hints(
     top: f32,
     h: f32,
     device: Device,
+    keys: Option<&ResetKeys>,
     limit: f32,
 ) -> (f32, bool) {
     let key_top = top + (h - size::KEY * s) / 2.0;
@@ -590,12 +603,14 @@ fn hints(
             vec![Hint::Key("Tab"), Hint::Label(f.tr("Page"))],
             vec![Hint::Key("Enter"), Hint::Label(f.tr("Confirm"))],
             vec![Hint::Key("Esc"), Hint::Label(f.tr("Close"))],
-            vec![
-                Hint::Key("R"),
-                Hint::Label(f.tr("Recommended")),
-                Hint::Key("D"),
-                Hint::Label(f.tr("Default")),
-            ],
+            match keys {
+                Some(k) => vec![Hint::Key(&k.default.0), Hint::Label(&k.default.1)],
+                None => vec![Hint::Key("R"), Hint::Label(f.tr("Recommended"))],
+            },
+            match keys {
+                Some(k) => vec![Hint::Key(&k.page.0), Hint::Label(&k.page.1)],
+                None => vec![Hint::Key("D"), Hint::Label(f.tr("Default"))],
+            },
         ],
         Device::Pad => vec![
             vec![Hint::Dpad(false), Hint::Label(f.tr("Choose \u{b7} change"))],
@@ -607,28 +622,30 @@ fn hints(
                 Hint::Dpad(true),
                 Hint::Dim(f.tr("opens")),
             ],
-            vec![
-                Hint::Pad("X"),
-                Hint::Label(f.tr("Recommended")),
-                Hint::Pad("Y"),
-                Hint::Label(f.tr("Default")),
-            ],
+            match keys {
+                Some(k) => vec![Hint::Pad(&k.default.0), Hint::Label(&k.default.1)],
+                None => vec![Hint::Pad("X"), Hint::Label(f.tr("Recommended"))],
+            },
+            match keys {
+                Some(k) => vec![Hint::Pad(&k.page.0), Hint::Label(&k.page.1)],
+                None => vec![Hint::Pad("Y"), Hint::Label(f.tr("Default"))],
+            },
         ],
     };
     let dim = DIM;
     // Short of room, the groups are kept by how much they are needed (move, page, close, change, confirm, the
     // opening combination) and shown in their order. The page key comes second: players did not find how to reach
     // the other pages when it was the first to go (OreoFR, 2026-12-05). The key that closes the menu stays third. The
-    // keys of the recommended and default values come last.
-    let need: [usize; 6] = match device {
-        Device::Keyboard => [0, 2, 4, 1, 3, 5],
-        Device::Pad => [0, 1, 3, 2, 4, 5],
+    // keys that set values back come last, each on its own (Leonida: the row's default, then the page's reset).
+    let need: [usize; 7] = match device {
+        Device::Keyboard => [0, 2, 4, 1, 3, 5, 6],
+        Device::Pad => [0, 1, 3, 2, 4, 5, 6],
     };
     let widths: Vec<f32> = groups
         .iter()
         .map(|g| g.iter().map(|p| hint_width(f, s, p)).sum())
         .collect();
-    let mut kept = [false; 6];
+    let mut kept = [false; 7];
     let mut used = x;
     for i in need {
         if i < widths.len() && used + widths[i] <= limit {
@@ -1025,6 +1042,7 @@ pub fn paint_scaled(view: &MenuView, s: f32, fonts: &mut Type) -> (Canvas, Foote
         footer_top,
         fh,
         view.device,
+        view.reset_keys.as_ref(),
         bx - 8.0 * s,
     );
     (
@@ -1183,18 +1201,18 @@ fn paint_detail(c: &mut Canvas, f: &Fonts, s: f32, view: &MenuView, b: Rect) {
             colour::TEXT,
         );
         y += line(f.label) + 4.0 * s;
-        for l in wrap(f.help, &view.lead, width).iter().take(8) {
+        for l in &wrap_at_most(f.help, &view.lead, width, 8) {
             c.text(f.help, left, y + f.help.ascent as f32, l, colour::MUTED);
             y += line(f.help);
         }
         return;
     };
-    for l in wrap(f.label, &detail.title, width).iter().take(2) {
+    for l in &wrap_at_most(f.label, &detail.title, width, 2) {
         c.text(f.label, left, y + f.label.ascent as f32, l, colour::TEXT);
         y += line(f.label);
     }
     y += 4.0 * s;
-    for l in wrap(f.help, &detail.text, width).iter().take(6) {
+    for l in &wrap_at_most(f.help, &detail.text, width, 6) {
         c.text(f.help, left, y + f.help.ascent as f32, l, colour::MUTED);
         y += line(f.help);
     }
@@ -1202,7 +1220,7 @@ fn paint_detail(c: &mut Canvas, f: &Fonts, s: f32, view: &MenuView, b: Rect) {
     let status: Vec<(Vec<String>, Tone)> = detail
         .status
         .iter()
-        .map(|(t, tone)| (wrap(f.help, t, width - 14.0 * s), *tone))
+        .map(|(t, tone)| (wrap_at_most(f.help, t, width - 14.0 * s, 3), *tone))
         .collect();
     let status_h: f32 = status
         .iter()
@@ -1219,8 +1237,13 @@ fn paint_detail(c: &mut Canvas, f: &Fonts, s: f32, view: &MenuView, b: Rect) {
             colour::MUTED,
         );
         if detail.default.is_some() {
-            // The legend of the default's dot, on the heading's right, with the key that sets it (D, the pad's Y).
-            let key = if view.device == Device::Pad { "Y" } else { "D" };
+            // The legend of the default's dot, on the heading's right, with the key that sets it (D, the pad's Y, or the
+            // host's own).
+            let key = match &view.reset_keys {
+                Some(k) => k.default.0.as_str(),
+                None if view.device == Device::Pad => "Y",
+                None => "D",
+            };
             let legend = format!("{} \u{b7} {key}", f.tr("default"));
             let after = c.text_right(
                 f.help,
@@ -1248,6 +1271,7 @@ fn paint_detail(c: &mut Canvas, f: &Fonts, s: f32, view: &MenuView, b: Rect) {
             .min(many - shown);
         for (k, choice) in detail.choices.iter().enumerate().skip(start).take(shown) {
             let on = detail.chosen == Some(k);
+            let arrow = more_mark(k, start, shown, many);
             if on {
                 // The chosen one as a segmented control shows it.
                 let seg_box = Rect::new(left - 6.0 * s, y, width + 12.0 * s, row - 2.0 * s);
@@ -1262,13 +1286,24 @@ fn paint_detail(c: &mut Canvas, f: &Fonts, s: f32, view: &MenuView, b: Rect) {
             } else {
                 colour::MUTED
             };
+            // (Room kept on the right for the arrow, when the row has one.)
+            let arrow_w = arrow.map_or(0.0, |a| f.seg.measure(a) as f32 + 4.0 * s);
             c.text(
                 atlas,
                 left,
                 baseline(atlas, y, row - 2.0 * s),
-                &fit(atlas, choice, width - 12.0 * s),
+                &fit(atlas, choice, width - 12.0 * s - arrow_w),
                 ink,
             );
+            if let Some(arrow) = arrow {
+                c.text_right(
+                    f.seg,
+                    right - 12.0 * s,
+                    baseline(f.seg, y, row - 2.0 * s),
+                    arrow,
+                    colour::MUTED,
+                );
+            }
             if detail.default == Some(k) {
                 c.dot(
                     right - 3.0 * s,
@@ -1312,6 +1347,22 @@ fn paint_detail(c: &mut Canvas, f: &Fonts, s: f32, view: &MenuView, b: Rect) {
         y += 6.0 * s;
     }
 }
+/// Leonida: the arrow on the right of choice `k` of `many`, of which `shown` from `start` are shown: up on the first
+/// row when there are more above, down on the last when there are more below.
+fn more_mark(k: usize, start: usize, shown: usize, many: usize) -> Option<&'static str> {
+    // One row shown: below wins (the list is read downwards).
+    if shown == 1 && k == start && start + 1 < many {
+        return Some("\u{2193}");
+    }
+    if k == start && start > 0 {
+        Some("\u{2191}")
+    } else if k + 1 == start + shown && start + shown < many {
+        Some("\u{2193}")
+    } else {
+        None
+    }
+}
+
 /// A setting's card: label and help on the left; the choices and the mark on the right. Where its choices or
 /// arrows are goes into `layout` under entry `entry`.
 #[allow(clippy::too_many_arguments)]
@@ -1481,7 +1532,7 @@ fn paint_setting(
     let lines = if setting.help.is_empty() {
         Vec::new()
     } else {
-        wrap(f.help, &setting.help, text_w)
+        wrap_at_most(f.help, &setting.help, text_w, 2)
     };
     let block = f.label.height() as f32 + lines.len().min(2) as f32 * f.help.height() as f32 * 0.95;
     let mut y = mid - block / 2.0;
@@ -1567,11 +1618,45 @@ mod tests {
             first: None,
             summary: Vec::new(),
             pending: None,
+            reset_keys: None,
         }
     }
 
     fn centre(r: &Rect) -> (f32, f32) {
         ((r.x0 + r.x1) / 2.0, (r.y0 + r.y1) / 2.0)
+    }
+
+    #[test]
+    fn a_cut_list_of_choices_says_there_are_more() {
+        // 30 choices, 16 shown from the top: only a down arrow, on the last row shown.
+        let marks: Vec<_> = (0..16).map(|k| more_mark(k, 0, 16, 30)).collect();
+        assert_eq!(marks.iter().flatten().count(), 1);
+        assert_eq!(marks[15], Some("\u{2193}"));
+        // From the middle: up on the first, down on the last.
+        assert_eq!(more_mark(7, 7, 16, 30), Some("\u{2191}"));
+        assert_eq!(more_mark(22, 7, 16, 30), Some("\u{2193}"));
+        // At the end, or all shown: no down arrow.
+        assert_eq!(more_mark(29, 14, 16, 30), None);
+        assert!((0..5).all(|k| more_mark(k, 0, 5, 5).is_none()));
+        // One row shown: down while there are more below, else up.
+        assert_eq!(more_mark(3, 3, 1, 9), Some("\u{2193}"));
+        assert_eq!(more_mark(8, 8, 1, 9), Some("\u{2191}"));
+    }
+
+    #[test]
+    fn the_hosts_reset_keys_take_the_place_of_the_crates() {
+        let mut fonts = Type::new(Box::new(Dots));
+        let own = view();
+        let mut host = view();
+        host.reset_keys = Some(ResetKeys {
+            default: ("Space".into(), "Default of the row".into()),
+            page: ("F".into(), "Reset the page".into()),
+        });
+        let (a, fa, _) = paint_scaled(&own, 1.0, &mut fonts);
+        let (b, fb, _) = paint_scaled(&host, 1.0, &mut fonts);
+        assert_ne!(a.px, b.px, "other keys, other words");
+        assert_ne!(fa.hints_end, fb.hints_end);
+        assert!(fb.hints_end <= fb.buttons_left, "still before the buttons");
     }
 
     #[test]
@@ -1941,6 +2026,7 @@ mod tests {
                             .replace("{k}", "2"),
                         true,
                     )),
+                    reset_keys: None,
                 };
                 for (width, height) in [(1280, 720), (1920, 1080), (3840, 2160), (1024, 768)] {
                     let mut fonts = Type::new(Box::new(Dots));
