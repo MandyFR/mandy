@@ -466,13 +466,62 @@ fn prepare_env(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
     Ok(child)
 }
 
+/// How long the launcher waits for a question it asks leonida.exe (`fg-tools`, `recommend`) before it gives up.
+const ASK_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The child's output, or None when it has not ended within `limit` (it is then stopped): a question that hangs
+/// leaves its card unshown instead of holding a thread.
+fn output_within(child: &mut Command, limit: std::time::Duration) -> std::io::Result<Option<std::process::Output>> {
+    use std::io::Read;
+    let mut running = child
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let mut stdout = running.stdout.take();
+    let mut stderr = running.stderr.take();
+    let read_out = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(pipe) = stdout.as_mut() {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    });
+    let read_err = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(pipe) = stderr.as_mut() {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    });
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = running.try_wait()? {
+            break status;
+        }
+        if start.elapsed() >= limit {
+            let _ = running.kill();
+            let _ = running.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    Ok(Some(std::process::Output {
+        status,
+        stdout: read_out.join().unwrap_or_default(),
+        stderr: read_err.join().unwrap_or_default(),
+    }))
+}
+
 /// What the game would find for frame generation with PLAY's settings: `leonida.exe fg-tools --json` run with
 /// the same environment (the card, an MFG Unlocker or OptiScaler found beside it, what is chosen and why). None
 /// when this leonida.exe has no such command (an older build) or its answer is not JSON.
 pub fn fg_tools(config: &Config, root: &Path) -> Result<Option<serde_json::Value>> {
     let mut child = prepare_env(config, root, Kind::Play)?;
     child.current_dir(root).env("NO_COLOR", "1").arg("fg-tools").arg("--json");
-    let out = child.stdin(std::process::Stdio::null()).output().context("Starting leonida.exe fg-tools")?;
+    let Some(out) = output_within(&mut child, ASK_LIMIT).context("Starting leonida.exe fg-tools")? else {
+        return Ok(None);
+    };
     if !out.status.success() {
         return Ok(None);
     }
@@ -494,7 +543,9 @@ pub fn recommend(config: &Config, root: &Path, action: &str) -> Result<Option<se
         }
         _ => {}
     }
-    let out = child.stdin(std::process::Stdio::null()).output().context("Starting leonida.exe recommend")?;
+    let Some(out) = output_within(&mut child, ASK_LIMIT).context("Starting leonida.exe recommend")? else {
+        return Ok(None);
+    };
     if !out.status.success() {
         return Ok(None);
     }

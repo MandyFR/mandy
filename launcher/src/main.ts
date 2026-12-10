@@ -1204,7 +1204,8 @@ function applyRecommendedLauncherOptions(lines: RecommendLine[]): void {
 }
 
 async function answerRecommend(action: 'apply' | 'decline'): Promise<void> {
-  if (recommendBusy || !recommendReport) return
+  // A running game writes its settings file back when it quits: the answer waits for it to end.
+  if (recommendBusy || !recommendReport || process?.active) return
   recommendBusy = true
   const lines = recommendReport.settings
   try {
@@ -1240,8 +1241,8 @@ function renderRecommendOnPlay(): string {
         </span>
       </div>
       <div class="mfg-inline-actions">
-        <button type="button" class="btn sm" data-action="recommend-decline"${recommendBusy ? ' disabled' : ''}>${esc(t('No thanks'))}</button>
-        <button type="button" class="btn sm primary" data-action="recommend-apply"${recommendBusy ? ' disabled' : ''}>${esc(t('Apply'))}</button>
+        <button type="button" class="btn sm" data-action="recommend-decline"${recommendBusy || process?.active ? ' disabled' : ''}>${esc(t('No thanks'))}</button>
+        <button type="button" class="btn sm primary" data-action="recommend-apply"${recommendBusy || process?.active ? ' disabled' : ''}>${esc(t('Apply'))}</button>
       </div>
     </div>`
 }
