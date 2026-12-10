@@ -138,6 +138,28 @@ pub(crate) enum C {
 const COUNTERS: usize = 80;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
+/// Held by [`log`]'s take and [`total`] (both cold: the log, a phase's end).
+static TAKING: Mutex<()> = Mutex::new(());
+
+/// What [`log`] has taken of each counter so far, so that [`total`] never goes back to 0.
+static GONE: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
+
+/// The counter since the run began, taken by the log or not yet ([`count`] goes back to 0 with it).
+pub(crate) fn total(c: C) -> u64 {
+    let i = c as usize;
+    let _one = TAKING.lock().unwrap_or_else(|e| e.into_inner());
+    GONE[i].load(Relaxed) + COUNT[i].load(Relaxed)
+}
+
+/// Processor microseconds of the submitting threads since the run began (user, kernel), between
+/// and in their submissions, counted only when `LEONIDA_AB` is on ([`crate::ab::active`]).
+static SUBMIT_CPU_US: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`SUBMIT_CPU_US`] as it is now.
+pub(crate) fn submit_cpu_us() -> [u64; 2] {
+    [SUBMIT_CPU_US[0].load(Relaxed), SUBMIT_CPU_US[1].load(Relaxed)]
+}
+
 pub(crate) fn add(c: C, n: u64) {
     COUNT[c as usize].fetch_add(n, Relaxed);
 }
@@ -1051,6 +1073,11 @@ pub(crate) fn submission_begins() {
         s.between_user += user.saturating_sub(u);
         s.between_kernel += kernel.saturating_sub(k);
         s.between_ours += ours;
+        #[cfg(windows)]
+        if crate::ab::active() {
+            SUBMIT_CPU_US[0].fetch_add(user.saturating_sub(u), Relaxed);
+            SUBMIT_CPU_US[1].fetch_add(kernel.saturating_sub(k), Relaxed);
+        }
     }
 }
 
@@ -1071,6 +1098,11 @@ pub(crate) fn submission_ends(lock: u64, before: u64) {
     s.inside_user += user.saturating_sub(u);
     s.inside_kernel += kernel.saturating_sub(k);
     s.inside_wall += now.saturating_sub(called);
+    #[cfg(windows)]
+    if crate::ab::active() {
+        SUBMIT_CPU_US[0].fetch_add(user.saturating_sub(u), Relaxed);
+        SUBMIT_CPU_US[1].fetch_add(kernel.saturating_sub(k), Relaxed);
+    }
 }
 
 /// The title calls its present (before our own copy to the window runs).
@@ -1106,15 +1138,25 @@ fn page_faults() -> u64 {
 /// second or more: a 4 s frame after an unlogged 4 s frame showed two
 /// frames' counts as one's).
 pub(crate) fn log(frames: f64) {
+    // (Under the lock `total` takes too: a swap and its add are one step to it.)
+    let one = TAKING.lock().unwrap_or_else(|e| e.into_inner());
     let counted = COUNT[C::Frames as usize].swap(0, Relaxed);
+    GONE[C::Frames as usize].fetch_add(counted, Relaxed);
     let frames = if counted > 0 { counted as f64 } else { frames };
     static FAULTS: AtomicU64 = AtomicU64::new(0);
     let faults = page_faults();
     let faults = faults - FAULTS.swap(faults, Relaxed).min(faults);
     let c: Vec<f64> = COUNT
         .iter()
-        .map(|a| a.swap(0, Relaxed) as f64 / frames)
+        .zip(&GONE)
+        .map(|(a, gone)| {
+            // What the log took still counts for an A/B phase ([`total`]).
+            let n = a.swap(0, Relaxed);
+            gone.fetch_add(n, Relaxed);
+            n as f64 / frames
+        })
         .collect();
+    drop(one);
     let mb = |v: f64| v / 1e6;
     let ms = |v: f64| v / 1e3;
     tracing::debug!(

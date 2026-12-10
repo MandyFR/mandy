@@ -2,13 +2,15 @@
 (draws a frame >= 1000), by switch bit: the median of each metric with the bit off and on, and the
 paired difference of phase N against phase N^2^bit (same cycle, differing in that bit alone;
 each phase in one pair at most) with a 95 %
-interval. Metrics: frame time (mean), the title's presents' jitter, the submitting thread's work a
-frame, and the spikes: p99 of the frames, and the phases with a frame over 100 ms. Each paired
-difference says whether it lies outside its 95 % interval (a real gap) or inside it (not told from
-noise).
+interval. Metrics: frame time (mean), the card's busy time, and the CPU block of each phase
+(list calls, tables asked, searching, submitting threads' user and kernel time), and the
+spikes: p99 of the frames, and the phases with a frame over 100 ms. Each paired difference says
+whether it lies outside its 95 % interval (a real gap) or inside it (not told from noise).
 
-Mandy's `scripts/ab_cpu.py` (avant-fork-0912), for this base's phase line, which has no card
-busy time nor CPU block (`crates/leonida-gpu/src/ab.rs`).
+Mandy's `scripts/ab_cpu.py` (avant-fork-0912), with two metrics added that her script did not read
+from the same line: the title's presents' jitter (`jitter_ms`) and the submitting thread's work a
+frame (`worked_ms`). The phase line is written by `crates/leonida-gpu/src/ab.rs` (builds with
+`diagnostics`).
 
 Usage: python -I tools/measure/ab_phases.py <leonida.log>
 """
@@ -24,6 +26,13 @@ METRICS = [
     ("p99_ms", r"tail: p99=([\d.]+)ms"),
     ("max_ms", r"max=([\d.]+)ms"),
     ("over100", r"over100=(\d+)"),
+    ("card_busy_ms", r"card idle [\d.]+ ms a frame, busy ([\d.]+)"),
+    ("list_calls_ms", r"cpu: list_calls=([\d.]+)ms"),
+    ("tables", r"tables=([\d.]+)"),
+    ("search_ms", r"search=([\d.]+)ms"),
+    ("submit_user_ms", r"submit_user=([\d.]+)ms"),
+    ("submit_kernel_ms", r"submit_kernel=([\d.]+)ms"),
+    # Added here (not in Mandy's script).
     ("jitter_ms", r"title presents jitter ([\d.]+) ms"),
     ("worked_ms", r"submitting thread worked ([\d.]+)"),
 ]

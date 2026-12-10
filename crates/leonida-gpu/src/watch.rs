@@ -563,6 +563,12 @@ struct Guards {
     hot: BTreeMap<usize, std::time::Instant>,
 }
 
+#[cfg(test)]
+thread_local! {
+    // For tests, on this thread only: what `LEONIDA_GUARD_HOT` gives, in place of the variable.
+    static HOT_FOR_TEST: std::cell::Cell<Option<Option<std::time::Duration>>> = const { std::cell::Cell::new(None) };
+}
+
 /// How long a block the title writes again soon after it was guarded is
 /// left open (`LEONIDA_GUARD_HOT=<ms>`; 20 under Wine unless set, off
 /// elsewhere; `0`: off). Ported from the Darner fork (`DARNER_GUARD_HOT`,
@@ -578,8 +584,13 @@ struct Guards {
 /// but cost 1.4 fps.
 fn hot() -> Option<std::time::Duration> {
     // `LEONIDA_AB=<s>,LEONIDA_GUARD_HOT`: its phases off rest as without it.
+    #[cfg(feature = "diagnostics")]
     if crate::ab::pick("LEONIDA_GUARD_HOT") == Some(false) {
         return None;
+    }
+    #[cfg(test)]
+    if let Some(keep) = HOT_FOR_TEST.with(std::cell::Cell::get) {
+        return keep;
     }
     static HOT: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
     *HOT.get_or_init(|| {
@@ -2079,6 +2090,24 @@ pub(crate) mod calls {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `LEONIDA_AB=<s>,LEONIDA_GUARD_HOT`: its off phases rest as without the hot blocks, its on
+    /// phases as `LEONIDA_GUARD_HOT` says.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    fn ab_turns_the_hot_blocks_off_in_its_off_phases_only() {
+        let keep = Some(std::time::Duration::from_millis(20));
+        HOT_FOR_TEST.with(|h| h.set(Some(keep)));
+        assert_eq!(hot(), keep, "without LEONIDA_AB");
+        crate::ab::set_for_test("20,LEONIDA_GUARD_HOT", 0);
+        assert_eq!(hot(), None, "off phase");
+        crate::ab::set_for_test("20,LEONIDA_GUARD_HOT", 1);
+        assert_eq!(hot(), keep, "on phase");
+        crate::ab::set_for_test("20,LEONIDA_OTHER", 0);
+        assert_eq!(hot(), keep, "another switch");
+        crate::ab::set_for_test("", 0);
+        HOT_FOR_TEST.with(|h| h.set(None));
+    }
 
     fn empty_guards() -> Guards {
         Guards {

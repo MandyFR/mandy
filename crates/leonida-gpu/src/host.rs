@@ -1977,6 +1977,11 @@ pub(crate) static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// ends that queue's idle stretch.
 pub(crate) static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
+/// Leonida: the card's idle microseconds since the start, as [`CARD_CLOCK_US`]'s first and never
+/// reset: `crate::ab` reads the card's idle and busy time a frame of each phase from it (where the
+/// frame stands at the submitting thread, a change on the card shows there and not in the frame).
+pub(crate) static CARD_IDLE_TOTAL_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
 /// since when it works now ([`now_us`] plus one; 0: it does not).
@@ -8994,7 +8999,9 @@ impl Host {
         let _ = unsafe { self.queues[queue].Signal(&clock.fences[queue], state.sent[queue]) };
         if state.idle[queue].take().is_some() {
             if let Some((since, worked_then)) = state.none.take() {
-                CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let idle = since.elapsed().as_micros() as u64;
+                CARD_CLOCK_US[0].fetch_add(idle, Ordering::Relaxed);
+                CARD_IDLE_TOTAL_US.fetch_add(idle, Ordering::Relaxed);
                 CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
             }
             clock_both(&mut state);
@@ -17352,6 +17359,10 @@ impl Host {
         // The trainer menu (F4): its picture handed to the overlay when it
         // changed, before leonida's frame generation may take the present.
         crate::overlay::trainer::present(height);
+        // Leonida: for the A/B phase lines, when each frame is handed over to be shown (before
+        // frame generation's present and ours alike).
+        #[cfg(feature = "diagnostics")]
+        crate::ab::shown();
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; leonida's own stays out.
         let streamline = crate::slfg::live();

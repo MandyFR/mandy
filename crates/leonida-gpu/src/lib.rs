@@ -16,6 +16,7 @@
 //! `present` (swap chain).
 
 /// `LEONIDA_AB`: switches that change while the title runs, each phase's frame times logged.
+#[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
 mod submitzones;
 pub mod framewaits;
