@@ -141,9 +141,21 @@ enum Place {
     Corner = 1,
     /// The trainer menu (F4), against the right side ([`trainer`]).
     Right = 2,
+    /// What the Lua mods draw, at the place their drawing says
+    /// ([`show_painted_at`]).
+    Mods = 3,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Right];
+const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Right, Place::Mods];
+
+/// Where the top left corner of what the mods draw goes ([`Place::Mods`]).
+static MODS_AT: Mutex<(u32, u32)> = Mutex::new((0, 0));
+
+/// Where a box `(w, h)` drawn by the mods at `at` goes in an output
+/// `(width, height)`: at `at`, moved in where it would pass an edge.
+fn mods_at(at: (u32, u32), (w, h): (u32, u32), (width, height): (u32, u32)) -> (u32, u32) {
+    (at.0.min(width.saturating_sub(w)), at.1.min(height.saturating_sub(h)))
+}
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -173,7 +185,7 @@ enum Content {
     Tracked(TrackedPainter),
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -249,6 +261,18 @@ pub(crate) fn show_painted_at_right(painter: Painter) {
 /// Shows nothing against the right side from the next present on.
 pub(crate) fn hide_right() {
     take_away(Place::Right);
+}
+
+/// Shows, from the next present on, the picture `painter` paints for the
+/// Lua mods with its top left corner at `at` (output pixels).
+pub(crate) fn show_painted_at(painter: Painter, at: (u32, u32)) {
+    *MODS_AT.lock().unwrap_or_else(|e| e.into_inner()) = at;
+    put_content(Place::Mods, Content::Painted(painter));
+}
+
+/// Shows nothing of the Lua mods from the next present on.
+pub(crate) fn hide_mods() {
+    take_away(Place::Mods);
 }
 
 /// The distance from the output's edges of what F3 shows in the corner, on an
@@ -999,7 +1023,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -1066,7 +1090,7 @@ mod copy {
                     (s > 0).then_some(())?;
                     (raster(panel, Look::menu(s)), 0)
                 }
-                Place::Corner | Place::Right => {
+                Place::Corner | Place::Right | Place::Mods => {
                     let look = Look::corner(corner_scale(height));
                     let (w, h) = size(panel, &look);
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
@@ -1135,6 +1159,7 @@ mod copy {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => corner_at((f.Width, f.Height), (width, height), inset),
             Place::Right => super::trainer::place(super::trainer::scale(height), (f.Width, f.Height), (width, height)),
+            Place::Mods => super::mods_at(*super::MODS_AT.lock().unwrap_or_else(|e| e.into_inner()), (f.Width, f.Height), (width, height)),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1174,6 +1199,7 @@ mod copy {
         let at = match place {
             Place::Corner => corner_at((f.Width, f.Height), (width, height), corner_margin(height)),
             Place::Right => super::trainer::place(super::trainer::scale(height), (f.Width, f.Height), (width, height)),
+            Place::Mods => super::mods_at(*super::MODS_AT.lock().unwrap_or_else(|e| e.into_inner()), (f.Width, f.Height), (width, height)),
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
@@ -1223,6 +1249,15 @@ mod tests {
             .fit(0);
         assert_eq!(panel.columns, 44);
         assert_eq!(columns(&panel.rows[0]), [0, 31]);
+    }
+
+    #[test]
+    fn what_the_mods_draw_stands_where_they_said_moved_in_at_the_edges() {
+        // The autopilot's banner: 600 x 120 at the top of a 4K output, in its middle.
+        assert_eq!(super::mods_at((1620, 24), (600, 120), (3840, 2160)), (1620, 24));
+        // Past the right and bottom edges it moves in; larger than the output it stands at 0.
+        assert_eq!(super::mods_at((3500, 2100), (600, 120), (3840, 2160)), (3240, 2040));
+        assert_eq!(super::mods_at((10, 10), (4000, 120), (3840, 2160)), (0, 10));
     }
 
     #[test]
