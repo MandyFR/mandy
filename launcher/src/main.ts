@@ -4176,7 +4176,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
 }
 
 /* ============================================================================
- * Auto-Updater (Mandy's Forgejo releases first, GitHub as fallback)
+ * Auto-Updater (Mandy's Forgejo releases only)
  * ============================================================================ */
 
 function drawUpdateUi(): void {
@@ -4196,7 +4196,7 @@ function drawUpdateUi(): void {
       railBtn.title = t('Mandy v{version} is available — click to install', { version: updateInfo.latestVersion })
     } else {
       railBtn.innerHTML = `<span class="rail-update-ver">${esc(shown)}</span>`
-      railBtn.title = t('Mandy v{version} — check for updates (Forgejo, then GitHub)', { version })
+      railBtn.title = t('Mandy v{version} — check for updates (Forgejo)', { version })
     }
   }
 
@@ -4237,7 +4237,7 @@ function drawUpdateUi(): void {
       <div class="update-banner-head">
         <div class="update-banner-copy">
           <strong>${esc(t('Mandy v{version} is available', { version: updateInfo.latestVersion }))}</strong>
-          <small>${esc(t('Installed v{version}', { version: updateInfo.currentVersion }))}${esc(sizeText)} · ${esc(t('Verified with SHA-256 from {source}', { source: updateInfo.source ?? 'GitHub' }))}</small>
+          <small>${esc(t('Installed v{version}', { version: updateInfo.currentVersion }))}${esc(sizeText)} · ${esc(t('Verified with SHA-256 from {source}', { source: updateInfo.source ?? 'Forgejo' }))}</small>
         </div>
         <div class="update-banner-actions">
           <button type="button" class="btn sm ghost" data-action="dismiss-update">${esc(t('Later'))}</button>

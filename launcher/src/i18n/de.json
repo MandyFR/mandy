@@ -870,7 +870,7 @@
   "{version} or newer": "{version} oder neuer",
   "MFG-Unlocker: Off": "MFG-Unlocker: aus",
   "Automatically unlocks native Streamline DLSS Frame Generation (2×–4×) on GeForce RTX 20/30 GPUs.": "Schaltet die Streamline-DLSS-Frame-Generierung (2× bis 4×) auf GeForce RTX 20 und 30 frei.",
-  "Mandy v{version} — check for updates (Forgejo, then GitHub)": "Mandy v{version}: nach Updates suchen (Forgejo, dann GitHub)",
+  "Mandy v{version} — check for updates (Forgejo)": "Mandy v{version}: nach Updates suchen (Forgejo)",
   "Clear shader cache": "Shader-Cache leeren",
   "Click again to clear": "Zum Leeren erneut klicken",
   "Deletes the shaders and pipelines made so far; your saves stay. The next PLAY prepares them again.": "Löscht die bisher erstellten Shader und Pipelines; deine Spielstände bleiben. Das nächste SPIELEN bereitet sie neu vor.",
