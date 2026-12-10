@@ -17271,6 +17271,9 @@ impl Host {
                 );
             }
         }
+        // A refusal of DLSS frame generation since the last present, given
+        // up before the presenter lock (it may read nvngx_dlssg.dll).
+        crate::dlssfg::before_present();
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         // The window the swap chain was made for can be destroyed after it
         // (#1325: the title's first window went at frame 3 and another took
