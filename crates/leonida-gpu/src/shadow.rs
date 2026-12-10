@@ -554,8 +554,13 @@ fn card_sweep_due(any_dirty: &AtomicBool, active_sent: &AtomicUsize) -> bool {
 }
 
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
-    // LEONIDA_OPT_CARD_DIRTY_FAST=0: every sweep locks every card, as before.
-    let fast = crate::perf_flags::opt_card_dirty_fast();
+    card_dirty_with(crate::perf_flags::opt_card_dirty_fast(), sent_as)
+}
+
+/// [`card_dirty`] with the switch as given: `fast` false
+/// (`LEONIDA_OPT_CARD_DIRTY_FAST=0`) locks and drains every card at every
+/// sweep, as before the hints.
+fn card_dirty_with(fast: bool, sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     if fast && !card_sweep_due(&CARD_ANY_DIRTY, &CARD_ACTIVE_SENT) {
         return Vec::new();
     }
@@ -5459,6 +5464,118 @@ mod card_dirty_tests {
         assert_eq!(take_card_dirty(&dirty, &has_dirty, &sent, &has_sent, &active_sent, 0, 1, false), vec![(0, 64)]);
         assert_eq!(*sent.lock().unwrap(), vec![(0, 64, 1)]);
         assert_eq!(active_sent.load(Ordering::Acquire), 1);
+    }
+
+    /// The real path, with the switch on and at 0: a copy in the card's
+    /// memory registered in `CARDED` as `lookup` registers one, ranges
+    /// marked by `Shadow::card_changed` on four writer threads while two
+    /// sweepers run `card_dirty` at once. With a last sweep after the
+    /// writers are done, every range was taken exactly once.
+    #[cfg(windows)]
+    #[test]
+    fn real_copies_marked_against_two_sweepers_lose_no_range() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+        use windows::core::Interface;
+
+        const WRITERS: usize = 4;
+        const MARKS: usize = 1_000;
+        const SIZE: u64 = 1 << 20;
+        // SAFETY: plain DXGI and D3D12 object creation.
+        let device: ID3D12Device = unsafe {
+            let warp: IDXGIAdapter = CreateDXGIFactory1::<IDXGIFactory4>().expect("factory").EnumWarpAdapter().expect("WARP");
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&warp.cast::<windows::core::IUnknown>().expect("IUnknown"), D3D_FEATURE_LEVEL_11_0, &mut device)
+                .expect("device");
+            device.expect("device")
+        };
+        let buffer = || -> ID3D12Resource {
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: SIZE,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: a plain buffer creation.
+            unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) }
+                .expect("a buffer");
+            made.expect("a buffer")
+        };
+
+        for fast in [true, false] {
+            let mut copy = Shadow::new(buffer(), std::ptr::null_mut(), 0, 0x7000_0000, SIZE);
+            CARD_BYTES[0].fetch_add(SIZE, Ordering::Relaxed);
+            copy.card = Some(Card {
+                staging: buffer(),
+                before: Mutex::default(),
+                dirty: Mutex::default(),
+                has_dirty: AtomicBool::new(false),
+                sent: Mutex::default(),
+                has_sent: AtomicBool::new(false),
+                size: SIZE,
+            });
+            let copy = Arc::new(copy);
+            // As `lookup` does for a copy in the card's memory.
+            note_carded_in(&CARDED, &copy);
+
+            let done = Arc::new(AtomicBool::new(false));
+            let taken = Arc::new(Mutex::new(Vec::new()));
+            let sweep = {
+                let copy = Arc::clone(&copy);
+                move |sent_as: u64| -> Vec<(usize, usize)> {
+                    card_dirty_with(fast, sent_as)
+                        .into_iter()
+                        .filter(|(c, _)| Arc::ptr_eq(c, &copy))
+                        .flat_map(|(_, ranges)| ranges)
+                        .collect()
+                }
+            };
+            let sweepers: Vec<_> = (0..2)
+                .map(|_| {
+                    let (done, taken, sweep) = (Arc::clone(&done), Arc::clone(&taken), sweep.clone());
+                    std::thread::spawn(move || {
+                        let mut n = 1;
+                        while !done.load(Ordering::Acquire) {
+                            let got = sweep(n);
+                            taken.lock().unwrap().extend(got);
+                            n += 1;
+                        }
+                    })
+                })
+                .collect();
+            let writers: Vec<_> = (0..WRITERS)
+                .map(|w| {
+                    let copy = Arc::clone(&copy);
+                    std::thread::spawn(move || {
+                        for m in 0..MARKS {
+                            let at = (m * WRITERS + w) * 64;
+                            copy.card_changed(at, at + 16);
+                        }
+                    })
+                })
+                .collect();
+            for w in writers {
+                w.join().unwrap();
+            }
+            done.store(true, Ordering::Release);
+            for s in sweepers {
+                s.join().unwrap();
+            }
+            let mut taken = std::mem::take(&mut *taken.lock().unwrap());
+            taken.extend(sweep(u64::MAX));
+            taken.sort_unstable();
+            let want: Vec<_> = (0..WRITERS * MARKS).map(|i| (i * 64, i * 64 + 16)).collect();
+            assert_eq!(taken, want, "fast {fast}: every marked range taken once");
+            assert!(sweep(u64::MAX).is_empty(), "fast {fast}: nothing left");
+        }
     }
 
     #[test]

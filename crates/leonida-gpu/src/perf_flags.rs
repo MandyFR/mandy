@@ -138,8 +138,8 @@ mod tests {
     }
 
     #[test]
-    fn zero_or_off_turn_it_off_even_with_spaces() {
-        for v in ["0", "off", "OFF", "Off", "0 ", " 0", "off ", "\t0\r\n"] {
+    fn the_off_words_turn_it_off_even_with_spaces() {
+        for v in ["0", "off", "OFF", "Off", "0 ", " 0", "off ", "\t0\r\n", "false", "FALSE", "no", " No "] {
             assert!(
                 !flag_on(Some(OsStr::new(v))),
                 "{v:?} should turn the flag off"
