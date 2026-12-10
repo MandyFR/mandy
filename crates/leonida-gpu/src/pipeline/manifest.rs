@@ -9,12 +9,13 @@
 //! executable (translator, root signatures, the host's description of the
 //! state), the translation's settings ([`translation_settings`]), the
 //! shader replacements, the driver, the static samplers' places
-//! (`super::samplers`), the host's D3D12 runtime and the environment's
-//! switches. The file holds a hash of all of them ([`Parts`]); a file of
-//! another identity is not read, and the next save writes it anew. A name
-//! with this run's own sampler places is never kept ([`note`]). A pipeline
-//! passed over by the manifest still has its blob checked on disk
-//! (`super::blobs::on_disk`), so a missing or deleted blob is made as before.
+//! (`super::samplers`), the host's D3D12 runtime and the few variables a
+//! pipeline follows from ([`PIPELINE_VARIABLES`]). The file holds a hash of
+//! all of them ([`Parts`]); a file of another identity is not read, and the
+//! next save writes it anew. A name with this run's own sampler places is
+//! never kept ([`note`]). A pipeline passed over by the manifest still has its
+//! blob checked on disk (`super::blobs::on_disk`), so a missing or deleted
+//! blob is made as before.
 //!
 //! The file, `warm-manifest-v1.bin` beside the blobs: [`MAGIC`], the
 //! identity (32 bytes), then records of 32 bytes: the title pipeline's key
@@ -46,102 +47,37 @@ const IDENTITY: usize = 32;
 const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
 
-/// Variables of these names change nothing a blob's name follows from:
-/// runtime knobs, logging, this switch itself, the precompile's before the
-/// title (`leonida first-start`, `leonida warm`: set in its processes and not
-/// in the game's, or holding a launcher's process id), and the run's folders
-/// (the blobs' own folder is a part of its own, [`Parts::dir`]).
-const RUNTIME_ONLY: [&str; 23] = [
-    "LEONIDA_PRELOAD",
-    "LEONIDA_KEEP_GRAPHICS_PIPELINES",
-    "LEONIDA_KEEP_DRAWN_PIPELINES",
-    "LEONIDA_KEEP_WORLD_LOAD",
-    "LEONIDA_QUAD_PREWARM",
-    "LEONIDA_QUAD_VARIANT_WAIT",
-    "LEONIDA_PIPELINE_WAIT_MS",
-    "LEONIDA_PIPELINE_HOLD_PRIORITY",
-    "LEONIDA_PIPELINE_BLOBS_MEMORY_MB",
-    "LEONIDA_WORKER_STACK_MB",
-    "LEONIDA_LOG",
-    "LEONIDA_CARD_TIMES",
-    "LEONIDA_TRACY_FINE",
-    "LEONIDA_TRACY_WAIT",
-    "LEONIDA_WARM_MANIFEST",
-    "LEONIDA_STOP_MARKER",
-    "LEONIDA_FIRST_START_TRIED",
-    "LEONIDA_PIPELINE_LEARN",
-    "LEONIDA_PIPELINE_BOOK",
-    "LEONIDA_PRECOMPILE_TITLE",
-    "LEONIDA_DATA_DIR",
-    "LEONIDA_GAME_DIR",
-    "LEONIDA_CACHE_DIR",
+/// The variables a pipeline follows from beyond the parts of their own
+/// ([`Parts`]): its blob's name (its code, root signature and state), what the
+/// host makes of it, and whether it is made at all. Only these and the
+/// translator's own switches (`leonida_shader::SWITCHES`, also in the
+/// translation's part) are in the identity, by name in any case
+/// ([`affects_blobs`]). Any other variable (a launcher's, the settings menu's,
+/// a benchmark's, the mods', the language, the log's, the precompile's own, the
+/// run's folders, one added later) changes no pipeline: a start with only it
+/// changed keeps the manifest, the precompile's marks and the first start's
+/// note (`super::book::fingerprint`). A variable that comes to change one of
+/// these is to be added here. (Under Wine the blobs' folder follows
+/// vkd3d-proton's options too, but only when it reads their blob header,
+/// `super::blobs`.)
+const PIPELINE_VARIABLES: [&str; 8] = [
+    // The translation's float lowering (`emit::host_float_bits`; also in the translation's part).
+    "LEONIDA_HOST_FLOAT",
+    // The replacement shaders taking the translation's code: their folder, or off (`shader_replace`).
+    "LEONIDA_SHADER_REPLACE",
+    // Which variant of the shadow replacement a compute pipeline's code is (`shader_replace::apply`).
+    "LEONIDA_NVIDIA_SHADOW_REPLACE",
+    // The pipelines of these shaders are not made (`super::skipped_shader`).
+    "LEONIDA_SKIP_PIPELINES",
+    // The pipelines of these shaders are not made (`super::make`'s `left_out`).
+    "LEONIDA_LEAVE_OUT",
+    // On AMD, whether the glass prepass's pipelines are made (`super::make`'s `amd_glass_left_out`).
+    "LEONIDA_AMD_GLASS_PREPASS",
+    // Under Wine, vkd3d-proton's options: how it compiles a pipeline and what its blob holds.
+    "VKD3D_CONFIG",
+    // Under Wine, the extensions vkd3d-proton is not to use: as `VKD3D_CONFIG`.
+    "VKD3D_DISABLE_EXTENSIONS",
 ];
-/// Nor do the settings menu's choices (`run::menu_choices` in `leonida`:
-/// the controls, the prompts, the pad's triggers, lightbar and rumble, the
-/// panels, the picture's mode and stretch, frame generation's backend and
-/// unlocker, the advisor) and the launchers' input and bookkeeping variables
-/// (`docs/launchers`): they change the presentation, the panels and the
-/// input, not a pipeline's translation, and a player who changes one keeps
-/// the manifest (and the precompile's marks, `super::book::fingerprint`).
-const MENU_AND_LAUNCHER: [&str; 25] = [
-    "LEONIDA_CONTROLS",
-    "LEONIDA_PROMPTS",
-    "LEONIDA_DS_TRIGGERS",
-    "LEONIDA_DS_TRIGGER_STRENGTH",
-    "LEONIDA_DS_LIGHTBAR",
-    "LEONIDA_DS_HAPTICS",
-    "LEONIDA_HAPTICS_GAIN_DB",
-    "LEONIDA_MFG_UNLOCKER",
-    "LEONIDA_FG_BACKEND",
-    "LEONIDA_PERF_OVERLAY",
-    "LEONIDA_NO_ADVISOR",
-    "LEONIDA_STRETCH",
-    "LEONIDA_DISPLAY_MODE",
-    "LEONIDA_PANEL_CORNER",
-    "LEONIDA_PANEL_OPACITY",
-    "LEONIDA_PANEL_SMALL_DETAIL",
-    "LEONIDA_PANEL_SCALE",
-    "LEONIDA_PANEL_COLOR",
-    "LEONIDA_KEYBOARD_DRIVING",
-    "LEONIDA_MOUSE_CAMERA",
-    "LEONIDA_VEHICLE_AUTO_CENTER",
-    "LEONIDA_CONTROLS_INI",
-    "LEONIDA_ROOT",
-    "LEONIDA_OLD_CP",
-    "LEONIDA_GAME_EXE",
-];
-/// Nor do the other variables beta's launcher (`launcher/src-tauri`), the docs
-/// launchers and the controls' store set: the upscalers' and frame
-/// generation's files (read when those are made, never for a title
-/// pipeline), the overlay, input, the storage cache, the sub-render threads,
-/// and those this runtime does not read at all (`LAZY_PIPELINES`, `RT`,
-/// `MIP_BIAS`, `ULTRAWIDE`, `OWNED`, the DLSS INT8 pair, `OVERLAY_THEME`,
-/// `MNK_BINDINGS`, `NV_PROFILE`; a sampler's bias would be in the static
-/// samplers' part of its own).
-const LAUNCHER_ONLY: [&str; 20] = [
-    "LEONIDA_DLSS_PRESET",
-    "LEONIDA_DLSS_INT8",
-    "LEONIDA_DLSS_INT8_DIR",
-    "LEONIDA_DLSS_PATH",
-    "LEONIDA_FSR_PATH",
-    "LEONIDA_STREAMLINE_DIR",
-    "LEONIDA_OVERLAY_THEME",
-    "LEONIDA_OWNED",
-    "LEONIDA_ULTRAWIDE",
-    "LEONIDA_SUBRENDER_WORKERS",
-    "LEONIDA_DSTORAGE_CACHE_GB",
-    "LEONIDA_MNK_BINDINGS",
-    "LEONIDA_LAZY_PIPELINES",
-    "LEONIDA_RT",
-    "LEONIDA_MIP_BIAS",
-    "LEONIDA_NV_PROFILE",
-    "LEONIDA_MFG_UNLOCKER_DLL",
-    "LEONIDA_MOUSE_SENS",
-    "LEONIDA_MOUSE_INVERT_Y",
-    "LEONIDA_WHEEL_SCROLL_INVERT",
-];
-/// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LEONIDA_PRELOAD_", "LEONIDA_LOG_", "LEONIDA_WARM_"];
 
 /// `LEONIDA_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -554,7 +490,7 @@ struct Parts {
     samplers: &'static [u8],
     /// The loaded D3D12 runtime's modules: path, size and time.
     modules: [Vec<u8>; 2],
-    /// The `LEONIDA_` and `VKD3D_` variables that may change a description.
+    /// The variables a pipeline follows from ([`affects_blobs`]), set in this run.
     env: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
@@ -789,14 +725,15 @@ fn module(name: &str) -> Vec<u8> {
     out
 }
 
-/// Whether the variable `key` may change what a pipeline is described as.
+/// Whether the variable `key` is one a pipeline follows from: one of
+/// [`PIPELINE_VARIABLES`] or of the translator's switches, by its whole name
+/// in any case (Windows reads a variable's name so).
 fn affects_blobs(key: &OsStr) -> bool {
-    let key = key.to_string_lossy().to_ascii_uppercase();
-    (key.starts_with("LEONIDA_") || key.starts_with("VKD3D_"))
-        && !RUNTIME_ONLY.contains(&key.as_str())
-        && !MENU_AND_LAUNCHER.contains(&key.as_str())
-        && !LAUNCHER_ONLY.contains(&key.as_str())
-        && !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
+    let key = key.to_string_lossy();
+    PIPELINE_VARIABLES
+        .iter()
+        .chain(leonida_shader::SWITCHES)
+        .any(|name| key.eq_ignore_ascii_case(name))
 }
 
 /// Those of `vars` that [`affects_blobs`], sorted by name and value.
@@ -812,6 +749,70 @@ fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Variables no pipeline follows from, by kind (the identity's lists of
+    /// those it left out before it took only [`PIPELINE_VARIABLES`]): runtime
+    /// knobs, logging, the manifest's own switch, the precompile's before the
+    /// title (`leonida first-start`, `leonida warm`: set in its processes and
+    /// not in the game's, or holding a launcher's process id), and the run's
+    /// folders (the blobs' own folder is a part of its own, [`Parts::dir`]).
+    const RUNTIME_ONLY: [&str; 23] = [
+        "LEONIDA_PRELOAD",
+        "LEONIDA_KEEP_GRAPHICS_PIPELINES",
+        "LEONIDA_KEEP_DRAWN_PIPELINES",
+        "LEONIDA_KEEP_WORLD_LOAD",
+        "LEONIDA_QUAD_PREWARM",
+        "LEONIDA_QUAD_VARIANT_WAIT",
+        "LEONIDA_PIPELINE_WAIT_MS",
+        "LEONIDA_PIPELINE_HOLD_PRIORITY",
+        "LEONIDA_PIPELINE_BLOBS_MEMORY_MB",
+        "LEONIDA_WORKER_STACK_MB",
+        "LEONIDA_LOG",
+        "LEONIDA_CARD_TIMES",
+        "LEONIDA_TRACY_FINE",
+        "LEONIDA_TRACY_WAIT",
+        "LEONIDA_WARM_MANIFEST",
+        "LEONIDA_STOP_MARKER",
+        "LEONIDA_FIRST_START_TRIED",
+        "LEONIDA_PIPELINE_LEARN",
+        "LEONIDA_PIPELINE_BOOK",
+        "LEONIDA_PRECOMPILE_TITLE",
+        "LEONIDA_DATA_DIR",
+        "LEONIDA_GAME_DIR",
+        "LEONIDA_CACHE_DIR",
+    ];
+    /// And the settings menu's choices (`run::menu_choices` in `leonida`: the
+    /// controls, the prompts, the pad's triggers, lightbar and rumble, the
+    /// panels, the picture's mode and stretch, frame generation's backend and
+    /// unlocker, the advisor) and the launchers' input and bookkeeping
+    /// variables (`docs/launchers`).
+    const MENU_AND_LAUNCHER: [&str; 25] = [
+        "LEONIDA_CONTROLS",
+        "LEONIDA_PROMPTS",
+        "LEONIDA_DS_TRIGGERS",
+        "LEONIDA_DS_TRIGGER_STRENGTH",
+        "LEONIDA_DS_LIGHTBAR",
+        "LEONIDA_DS_HAPTICS",
+        "LEONIDA_HAPTICS_GAIN_DB",
+        "LEONIDA_MFG_UNLOCKER",
+        "LEONIDA_FG_BACKEND",
+        "LEONIDA_PERF_OVERLAY",
+        "LEONIDA_NO_ADVISOR",
+        "LEONIDA_STRETCH",
+        "LEONIDA_DISPLAY_MODE",
+        "LEONIDA_PANEL_CORNER",
+        "LEONIDA_PANEL_OPACITY",
+        "LEONIDA_PANEL_SMALL_DETAIL",
+        "LEONIDA_PANEL_SCALE",
+        "LEONIDA_PANEL_COLOR",
+        "LEONIDA_KEYBOARD_DRIVING",
+        "LEONIDA_MOUSE_CAMERA",
+        "LEONIDA_VEHICLE_AUTO_CENTER",
+        "LEONIDA_CONTROLS_INI",
+        "LEONIDA_ROOT",
+        "LEONIDA_OLD_CP",
+        "LEONIDA_GAME_EXE",
+    ];
 
     fn parts() -> Parts {
         Parts {
@@ -876,11 +877,12 @@ mod tests {
             "LEONIDA_KEEP_WORLD_LOAD", "LEONIDA_QUAD_PREWARM", "LEONIDA_QUAD_VARIANT_WAIT", "LEONIDA_PIPELINE_BLOBS_MEMORY_MB",
             "LEONIDA_PIPELINE_WAIT_MS", "LEONIDA_PIPELINE_HOLD_PRIORITY", "LEONIDA_WORKER_STACK_MB", "LEONIDA_LOG",
             "LEONIDA_LOG_FILE", "LEONIDA_CARD_TIMES", "LEONIDA_WARM_MANIFEST", "leonida_log", "PATH", "LEONIDAX",
-            "LEONIDA_SHADER_REPLACE", "VKD3D_CONFIG", "LEONIDA_PRELOADX", "Leonida_Pipeline_Blobs",
+            "LEONIDA_SHADER_REPLACE", "VKD3D_CONFIG", "LEONIDA_PRELOADX", "Leonida_Leave_Out", "LEONIDA_SHADER_REPLACEX",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
-        assert_eq!(names, [&b"LEONIDA_PRELOADX"[..], b"LEONIDA_SHADER_REPLACE", b"Leonida_Pipeline_Blobs", b"VKD3D_CONFIG"]);
+        // Only the variables pipelines follow from, by their whole name in any case, sorted.
+        assert_eq!(names, [&b"LEONIDA_SHADER_REPLACE"[..], b"Leonida_Leave_Out", b"VKD3D_CONFIG"]);
     }
 
     #[test]
@@ -896,12 +898,12 @@ mod tests {
         }
     }
 
-    /// No runtime knob, by name or prefix, leaves out of the identity a
-    /// variable a blob's name follows from: the translator's switches, the
-    /// shader replacements, or the blobs' own switch.
+    /// No runtime knob is a variable a blob's name follows from (the
+    /// translator's switches, the shader replacements), and none is in the
+    /// identity.
     #[test]
     fn runtime_knobs_never_name_a_description_input() {
-        let inputs = leonida_shader::SWITCHES.iter().copied().chain(["LEONIDA_SHADER_REPLACE", "LEONIDA_PIPELINE_BLOBS"]);
+        let inputs = leonida_shader::SWITCHES.iter().copied().chain(["LEONIDA_SHADER_REPLACE"]);
         for input in inputs {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");
@@ -947,7 +949,7 @@ mod tests {
 
     /// The settings menu's choices (`run::menu_choices`) and the launcher's input and bookkeeping variables
     /// change only the picture's presentation, the panel and the input: no blob's name follows them, so changing
-    /// a control setting or a launcher keeps the manifest. A variable that is none of these still changes it.
+    /// a control setting or a launcher keeps the manifest. A variable a pipeline follows from still changes it.
     #[test]
     fn the_menus_and_the_launchers_settings_change_no_blob_name() {
         for setting in MENU_AND_LAUNCHER {
@@ -1019,6 +1021,81 @@ mod tests {
     fn the_runs_folders_change_no_blob_name() {
         for setting in ["LEONIDA_DATA_DIR", "LEONIDA_GAME_DIR", "LEONIDA_CACHE_DIR"] {
             assert!(!affects_blobs(OsStr::new(setting)), "{setting}");
+        }
+    }
+
+    /// The identity a run with the variables `vars` has, all else the same.
+    fn identity_with(vars: &[(&str, &str)]) -> [u8; IDENTITY] {
+        let mut p = parts();
+        p.env = blob_env(
+            vars.iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        );
+        p.identity()
+    }
+
+    /// A launch that differs from the last only by a variable no pipeline follows from (a benchmark's length, the
+    /// mods, the language, a variable added later, vkd3d-proton's log level, the blobs' switch while they are kept)
+    /// has the same identity: the precompile's marks and the first start's note still hold, and nothing is made
+    /// again. On an RTX 4070 the second start made all 93,562 pipelines again for `LEONIDA_BENCH_MAX_MINUTES`
+    /// and `LEONIDA_MODS` (2026-12-10).
+    #[test]
+    fn unrelated_variables_leave_the_identity_unchanged() {
+        let base = [
+            ("LEONIDA_SHADER_REPLACE", "C:/r"),
+            ("LEONIDA_LEAVE_OUT", "0123456789abcdef"),
+        ];
+        let before = identity_with(&base);
+        let unrelated = [
+            ("LEONIDA_BENCH_MAX_MINUTES", "5"),
+            ("LEONIDA_MODS", "benchmark"),
+            ("LEONIDA_LANGUAGE", "fr"),
+            ("LEONIDA_SOMETHING_NEW", "1"),
+            ("leonida_mods", "lower case"),
+            ("VKD3D_DEBUG", "warn"),
+            // Off, there is no blobs folder and so no manifest; on, its spelling names no blob.
+            ("LEONIDA_PIPELINE_BLOBS", "1"),
+        ];
+        for (key, value) in unrelated {
+            let with = [&base[..], &[(key, value)]].concat();
+            assert_eq!(identity_with(&with), before, "{key} changed the identity");
+        }
+        assert_eq!(
+            identity_with(&[&base[..], &unrelated[..]].concat()),
+            before,
+            "all of them at once"
+        );
+    }
+
+    /// Each variable a pipeline's blob name, its code or whether it is made follows from is in the identity: set,
+    /// or set to another value, it is another identity (and a manifest, marks and a first start of their own).
+    #[test]
+    fn a_variable_that_changes_pipelines_changes_the_identity() {
+        let pipeline_variables = leonida_shader::SWITCHES.iter().copied().chain([
+            "LEONIDA_HOST_FLOAT",
+            "LEONIDA_SHADER_REPLACE",
+            "LEONIDA_NVIDIA_SHADOW_REPLACE",
+            "LEONIDA_SKIP_PIPELINES",
+            "LEONIDA_LEAVE_OUT",
+            "LEONIDA_AMD_GLASS_PREPASS",
+            "VKD3D_CONFIG",
+            "VKD3D_DISABLE_EXTENSIONS",
+        ]);
+        let none = identity_with(&[]);
+        let mut seen = std::collections::HashSet::from([none]);
+        for name in pipeline_variables {
+            let set = identity_with(&[(name, "1")]);
+            assert!(seen.insert(set), "{name} set did not change the identity");
+            assert_ne!(
+                identity_with(&[(name, "2")]),
+                set,
+                "{name}'s value did not change the identity"
+            );
+            // Windows' variable names are read in any case.
+            assert!(
+                affects_blobs(OsStr::new(&name.to_ascii_lowercase())),
+                "{name} in lower case"
+            );
         }
     }
 

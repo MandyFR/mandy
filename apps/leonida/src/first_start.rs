@@ -861,7 +861,8 @@ mod tests {
     /// Leonida (this base): the settings the warm manifest's identity takes in are the same in the game (the menu's
     /// choices in its environment, a `LEONIDA_FIRST_START_TRIED` left in it) and in the precompile's store
     /// process (the dispatch's and `ensure`'s settings, the store's own set-up), each set up by the functions the
-    /// product runs; another `LEONIDA_` setting on one side splits them. No device: in every test run.
+    /// product runs, and whatever other variable no pipeline follows from one side has; a setting pipelines
+    /// follow from (`LEONIDA_LEAVE_OUT`) on one side splits them. No device: in every test run.
     #[test]
     fn the_game_and_the_precompile_take_the_same_settings() {
         let root = sides_root("env");
@@ -869,19 +870,82 @@ mod tests {
         let step: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let in_game = side(&root, "game", "env", &[("LEONIDA_FIRST_START_TRIED", "1")]);
         let in_step = side(&root, "step", "env", &step);
-        let other = [&step[..], &[("LEONIDA_IDENTITY_TEST_SETTING", "1")]].concat();
+        let unrelated = [&step[..], &[("LEONIDA_BENCH_MAX_MINUTES", "5"), ("LEONIDA_IDENTITY_TEST_SETTING", "1")]].concat();
+        let unrelated_setting = side(&root, "step", "env", &unrelated);
+        let other = [&step[..], &[("LEONIDA_LEAVE_OUT", "0123456789abcdef")]].concat();
         let other_setting = side(&root, "step", "env", &other);
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(in_step, in_game, "the precompile's manifest would be another build's for the game");
-        assert_ne!(other_setting, in_game, "another LEONIDA_ setting changes them: the check can fail");
+        assert_eq!(unrelated_setting, in_game, "a variable no pipeline follows from split them");
+        assert_ne!(other_setting, in_game, "a setting pipelines follow from changes them: the check can fail");
+    }
+
+    /// Leonida (this base): launches one after the other, each in a process of its own, as `leonida first-start`
+    /// runs them, the note's id following the settings the identity takes in (the device's parts, the same for
+    /// each, left out: no device). A second start that differs from the first only by variables no pipeline follows
+    /// from (`LEONIDA_BENCH_MAX_MINUTES`, `LEONIDA_MODS`, `LEONIDA_LANGUAGE`, one added later) has nothing to make;
+    /// a third with a setting pipelines follow from (`LEONIDA_LEAVE_OUT`) makes the list again. On an RTX 4070 the
+    /// second start made all 93,562 pipelines again (2026-12-10).
+    #[test]
+    fn a_start_with_only_an_unrelated_variable_changed_makes_nothing() {
+        let root = sides_root("unrelated");
+        let start = |extra: &[(&str, &str)]| {
+            let text = side_output(&root, "env-steps", "env-steps", extra);
+            let identity = text
+                .lines()
+                .find_map(|l| l.strip_prefix("env-steps "))
+                .map(str::to_owned);
+            (text, identity.unwrap_or_default())
+        };
+        let (first, first_id) = start(&[("LEONIDA_BENCH_MAX_MINUTES", "5")]);
+        let (second, second_id) = start(&[
+            ("LEONIDA_BENCH_MAX_MINUTES", "10"),
+            ("LEONIDA_MODS", "benchmark"),
+            ("LEONIDA_LANGUAGE", "fr"),
+            ("LEONIDA_SOMETHING_NEW", "1"),
+        ]);
+        let (third, third_id) = start(&[("LEONIDA_LEAVE_OUT", "0123456789abcdef")]);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            first.contains("First start with this pipeline list"),
+            "{first}"
+        );
+        assert_eq!(second_id, first_id, "{second}");
+        assert!(second.contains(NOTHING_DUE), "{second}");
+        assert_ne!(third_id, first_id, "{third}");
+        assert!(third.contains(MADE_AGAIN), "{third}");
+    }
+
+    /// The first start's steps with the note's id following the settings the identity takes in
+    /// (`known_pipelines::env_identity`, what [`Real`]'s identity takes from the environment), the pipelines made
+    /// at once. It keeps the id it gave.
+    struct EnvIdentity(Option<String>);
+
+    impl Steps for EnvIdentity {
+        fn identity(&mut self, _pipelines: &Path) -> anyhow::Result<String> {
+            let identity = leonida_hle::known_pipelines::env_identity()[..16].to_owned();
+            self.0 = Some(identity.clone());
+            Ok(identity)
+        }
+        fn blobs_folder(&mut self) -> bool {
+            true
+        }
+        fn kept(&mut self, _pipelines: &Path, _identity: &str) -> bool {
+            true
+        }
+        fn import(&mut self, _list: &Path, _pipelines: &Path, _game: &Path) {}
+        fn make(&mut self, _from: PathBuf) -> anyhow::Result<()> {
+            Ok(())
+        }
     }
 
     /// Leonida (this base): the game and the precompile's store process load a warm manifest of one identity, or
     /// the game takes the store's manifest for another build's and describes every listed pipeline again (hard
     /// requirement). Each side runs the set-up the product runs (the game's `run::use_caches`; the store's
     /// `warm::store_set_up` after the dispatch's `step_env`) and loads the manifest as the game and the store do
-    /// (`known_pipelines::load_manifest`, the host device first). A precompile process with another `LEONIDA_`
-    /// setting loads another: the check can fail.
+    /// (`known_pipelines::load_manifest`, the host device first). A precompile process with another variable no
+    /// pipeline follows from loads the same; one with a setting pipelines follow from loads another: the check can
+    /// fail.
     #[test]
     #[ignore = "needs a D3D12 device: cargo test -p leonida the_game_and_the_precompile_name_the_same_manifest -- --ignored"]
     fn the_game_and_the_precompile_name_the_same_manifest() {
@@ -890,12 +954,15 @@ mod tests {
         let step: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let in_game = side(&root, "game", "identity", &[("LEONIDA_FIRST_START_TRIED", "1")]);
         let in_step = side(&root, "step", "identity", &step);
-        let other = [&step[..], &[("LEONIDA_IDENTITY_TEST_SETTING", "1")]].concat();
+        let unrelated = [&step[..], &[("LEONIDA_BENCH_MAX_MINUTES", "5"), ("LEONIDA_MODS", "benchmark")]].concat();
+        let unrelated_setting = side(&root, "step", "identity", &unrelated);
+        let other = [&step[..], &[("LEONIDA_LEAVE_OUT", "0123456789abcdef")]].concat();
         let other_setting = side(&root, "step", "identity", &other);
         let _ = std::fs::remove_dir_all(&root);
         assert_ne!(in_game, "none", "no manifest loaded: the host device or the blobs' folder");
         assert_eq!(in_step, in_game, "the precompile's manifest would be another build's for the game");
-        assert_ne!(other_setting, in_game, "another LEONIDA_ setting changes the identity: the check can fail");
+        assert_eq!(unrelated_setting, in_game, "a variable no pipeline follows from changed the identity");
+        assert_ne!(other_setting, in_game, "a setting pipelines follow from changes the identity: the check can fail");
     }
 
     /// Leonida (this base): with the blobs switched off (`LEONIDA_PIPELINE_BLOBS=0`) the device has no blobs folder,
@@ -1001,7 +1068,7 @@ mod tests {
     /// A side of the identity tests ([`side`]), in a process of its own: prints `<what> <value>`.
     #[test]
     fn identity_fixture() {
-        // (Not `LEONIDA_` variables: those are in the identity.)
+        // (Not `LEONIDA_` variables: those are the game's settings.)
         let (Ok(mode), Ok(what)) = (std::env::var("FIRST_START_TEST_SIDE"), std::env::var("FIRST_START_TEST_WHAT")) else {
             return;
         };
@@ -1123,6 +1190,14 @@ mod tests {
                 u8::from(Real.blobs_folder()),
                 note.lines().collect::<Vec<_>>().join(";")
             );
+            return;
+        }
+        if mode == "env-steps" {
+            // One start of `ensure` with the note's id following the environment's settings, then that id.
+            let (game, list) = (root.join("title").join("title.exe"), root.join("list.bin"));
+            let mut steps = EnvIdentity(None);
+            ensure_with(&game, &list, &mut steps);
+            println!("{what} {}", steps.0.as_deref().unwrap_or("none"));
             return;
         }
         if mode == "steps" || mode == "no-blobs" {
