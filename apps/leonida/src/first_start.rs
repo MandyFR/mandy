@@ -182,13 +182,9 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
         Due::Make => {}
     }
     if made_for_another_build(&text, &list_hash) {
-        say!(
-            "The pipeline list was made here for another build or driver, or this build's blobs are gone: what is missing is made now, before the game."
-        );
+        say!("{MADE_AGAIN}");
     } else {
-        say!(
-            "First start with this pipeline list: every pipeline is made now, before the game (about 30 min on an RTX 4070). It is done once."
-        );
+        say!("First start with this pipeline list: every pipeline is made now, before the game (about 30 min on an RTX 4070). It is done once.");
     }
     let folder = game.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let archive = folder.join("shaders.rpf");
@@ -229,6 +225,11 @@ fn due_now(note: &str, id: &str, kept: impl FnOnce() -> bool) -> Due {
         due => due,
     }
 }
+
+/// Leonida (this base): what the step says when the list was made here before ([`made_for_another_build`]). It begins
+/// as the first start's lines beta's launcher shows under PLAY (`launcher/src-tauri/src/process.rs`,
+/// `first_start_note`).
+const MADE_AGAIN: &str = "The pipeline list's precompile runs again (made here for another build or driver, or this build's blobs are gone): what is missing is made now, before the game.";
 
 /// Leonida (this base): whether the note says the list `list_hash` was made here before (for another build or driver,
 /// or for this one, its blobs or manifest gone since).
@@ -494,6 +495,13 @@ mod tests {
             self.note("make", &pipelines, false);
             Ok(())
         }
+    }
+
+    /// Leonida (this base): the line said when the list is made again begins as the first start's lines beta's
+    /// launcher shows under PLAY.
+    #[test]
+    fn the_line_for_a_list_made_again_is_one_the_launcher_shows() {
+        assert!(MADE_AGAIN.starts_with("The pipeline list's precompile"), "{MADE_AGAIN}");
     }
 
     /// Leonida (this base): one first start at a time on a pipelines folder: while one holds the folder's lock, a
