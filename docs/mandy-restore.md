@@ -29,7 +29,7 @@
    - La nouvelle base n'a que des `.bat`.
 4. **Barre de précompilation sous JOUER**, avec la ligne « N of M pipelines (x %), about … left » et le marqueur d'arrêt (fermer ≠ échec).
 5. **Préréglage Auto** selon la VRAM, la RAM et le portable (5 paliers).
-   - Avec lui : résolution de sortie automatique plafonnée à 1440p sur 8 Go, et RT automatiquement coupé sur 8 Go.
+   - Avec lui : RT automatiquement coupé sur 8 Go. ~~Résolution de sortie automatique plafonnée à 1440p sur 8 Go~~ : non repris, décision d'Oreo (10/12).
 6. **Diagnostics joueurs** : mode Diagnostic, « Copier mes infos », paquet de bug et contrôle des fichiers du jeu avant JOUER (manifeste de 108 fichiers).
    - La nouvelle base a `zip-logs`, mais pas le contrôle des fichiers.
 7. **AMD** : FSR 4 et FSR 3.1 y sont. Restent à vérifier, puis remettre si absents :
@@ -41,7 +41,7 @@
 10. **Garde-fous mémoire visibles du joueur** :
     - avis à l'écran quand Windows n'a plus que 2 Go de mémoire allouable (commit) (`LEONIDA_LOW_COMMIT_MB`) ;
     - marge de 512 Mo sous le budget VRAM des cartes de moins de 7,5 Go (`LEONIDA_VRAM_MARGIN_MB`) ;
-    - FG coupée avec RT sur Series X sous 20 Go (`LEONIDA_FG_WITH_RT`).
+    - ~~FG coupée avec RT sur Series X sous 20 Go (`LEONIDA_FG_WITH_RT`)~~ : non repris, décision d'Oreo (10/12).
 
 ---
 
@@ -105,9 +105,9 @@
 | HDR10 | HDR si Windows l'a sur cet écran, sinon SDR | `host/hdr.rs`, `compose.rs` | `LEONIDA_HDR=1` (beta), `PAPER_WHITE` 150, `MAX_NITS` | testé en jeu par OreoFR le 05/12 : OK | déjà là : `crates/leonida-gpu/src/hdr.rs`, **à activer exprès** (`LEONIDA_HDR=1`) | moyenne : décider du défaut |
 | Exposition, éclaircissement des ombres, état HDR dans F1/F3 | Régler la luminosité en direct | `compose.rs`, F1 | `LEONIDA_EXPOSURE`, `LEONIDA_SHADOW_LIFT` | — | exposition déjà là (`exposure`) ; `SHADOW_LIFT` absent | basse |
 | Génération d'images DLSS | 2x par défaut sur RTX 40/50, HUD sans fantôme, nos menus par-dessus | `fg.rs`, `dlssfg.rs`, `fg/alone.rs` | `LEONIDA_FG_LIMIT_FPS` (200), `LEONIDA_FG_HUDLESS`, `LEONIDA_HUD_AFTER_FG` | 5090 : 41,1 → 37,8 calculés, ~75 affichés | déjà là : `dlssfg.rs`, `mfg.rs` (2x-6x), `hudless.rs` | basse : vérifier la limite |
-| FG coupée avec RT sur Series X sous 20 Go | Évite la VRAM pleine après quelques minutes | `play-nvidia.ps1` l. 1072-1091 | `LEONIDA_FG_WITH_RT` | rapports joueurs RTX 5080 16 Go | absent | moyenne |
+| ~~FG coupée avec RT sur Series X sous 20 Go~~ | Évite la VRAM pleine après quelques minutes | `play-nvidia.ps1` l. 1072-1091 | `LEONIDA_FG_WITH_RT` | rapports joueurs RTX 5080 16 Go | absent : **non repris, décision d'Oreo (10/12)** | — |
 | Reflex, Reflex + Boost | Latence | `reflex.rs`, `fg.rs` | `LEONIDA_REFLEX=0` (beta), `LEONIDA_FG_REFLEX=boost` | beta 8,5 % plus lente avec Reflex (3090) | déjà là : réglage `reflex`, `LEONIDA_REFLEX_SLEEP` | basse : vérifier le coût |
-| Résolution de sortie auto | Prend l'écran du joueur ; 1440p au plus sur 8 Go ; `-Lowest` ramené à la sortie | `host/menu.rs`, `play-nvidia.ps1` (a3cdb047ab) | `LEONIDA_RESOLUTION_AUTO`, `_AUTO_CAP` | 4070 : DLSS Qualité → 2560x1440 OK ; correctif « le jeu ne démarre pas » (écran ≤ 900p) | équivalent partiel : `resolution` (F10, 720p à 2160p) | moyenne : plafond 8 Go à reporter |
+| Résolution de sortie auto | Prend l'écran du joueur ; 1440p au plus sur 8 Go ; `-Lowest` ramené à la sortie | `host/menu.rs`, `play-nvidia.ps1` (a3cdb047ab) | `LEONIDA_RESOLUTION_AUTO`, `_AUTO_CAP` | 4070 : DLSS Qualité → 2560x1440 OK ; correctif « le jeu ne démarre pas » (écran ≤ 900p) | équivalent partiel : `resolution` (F10, 720p à 2160p) | moyenne ; plafond 8 Go **non repris, décision d'Oreo (10/12)** |
 | Résolution dynamique Series X 1080-1440 | Le titre descend jusqu'à 1080 lignes | `leonida-loader/src/hooks.rs` | `LEONIDA_RENDER_SCALE_MIN` (`-Lowest 1080`) | 4060 Ti : 16-18 fps contre 66-68 ms à 1440 fixe | absent | basse |
 | Formats d'écran (21:9, 32:9, 16:10, 4:3) | Ultra-large sans bandes | `run.rs`, `compose.rs` (Darner #143) | `LEONIDA_OUTPUT_ASPECT` | essai 21:9 3440x1440 : 0 ERROR | équivalent partiel : sortie 3440x1440 (`settings.rs`) | moyenne : vérifier 32:9 et 16:10 |
 | Series S en 1440/2160 ; Series X 1080/1440 avec l'interface 4K | Plus de choix de sortie | `run.rs` (#3412, #3504) | `LEONIDA_SERIES_S_OUTPUT` | — | équivalent probable : résolution sur l'une ou l'autre console | basse |
