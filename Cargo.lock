@@ -213,7 +213,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "leonida"
-version = "0.1.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -236,7 +236,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-core"
-version = "0.1.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "thiserror",
@@ -246,11 +246,11 @@ dependencies = [
 
 [[package]]
 name = "leonida-formats"
-version = "0.1.0"
+version = "1.9.0"
 
 [[package]]
 name = "leonida-game"
-version = "0.1.0"
+version = "1.9.0"
 dependencies = [
  "leonida-core",
  "leonida-formats",
@@ -264,7 +264,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-gpu"
-version = "0.1.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -282,7 +282,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-hle"
-version = "0.1.0"
+version = "1.9.0"
 dependencies = [
  "blake3",
  "leonida-core",
@@ -301,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-loader"
-version = "0.1.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -316,7 +316,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-menu"
-version = "0.1.0"
+version = "1.9.0"
 dependencies = [
  "windows-sys",
  "zlib-rs",
@@ -324,7 +324,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-pe"
-version = "0.1.0"
+version = "1.9.0"
 dependencies = [
  "object",
  "thiserror",
@@ -332,7 +332,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-pipeline"
-version = "0.1.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -343,7 +343,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-shader"
-version = "0.1.0"
+version = "1.9.0"
 dependencies = [
  "blake3",
  "leonida-tracy",
@@ -355,7 +355,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-tracy"
-version = "0.1.0"
+version = "1.9.0"
 dependencies = [
  "tracy-client",
  "tracy-client-sys",
