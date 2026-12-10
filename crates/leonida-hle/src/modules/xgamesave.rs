@@ -447,10 +447,19 @@ fn commit_with(
     let none_free = |real: Option<std::io::Error>| {
         exhausted(format_args!("no free save version number in v{first}..=v{last} in {}", dir.display()), real)
     };
-    // The last real error met, kept for the message if every number fails,
-    // and why the last number skipped was, for the log.
+    // The last real error met, kept for the message if every number fails.
     let mut real = None;
-    let mut reason = String::new();
+    // Each number skipped is logged with its own cause as it is skipped,
+    // whether or not the save then succeeds.
+    let skipped = |n: u64, why: &dyn std::fmt::Display| {
+        tracing::warn!(
+            dir = %dir.display(),
+            wanted = first,
+            skipped = n,
+            reason = %why,
+            "game save: version number in the way, skipped"
+        );
+    };
     let mut number = first;
     // A leftover staging folder is cleared when it can be; one that cannot
     // makes its number unusable.
@@ -458,7 +467,7 @@ fn commit_with(
         match free_version(&version(number)).and_then(|()| clear_leftover(&staging(number))) {
             Ok(()) => break,
             Err(why) => {
-                reason = why.to_string();
+                skipped(number, &why);
                 if let InTheWay::Failed(e) = why {
                     real = Some(e);
                 }
@@ -489,20 +498,12 @@ fn commit_with(
             if number == last {
                 break Err(none_free(Some(e)));
             }
-            reason = e.to_string();
+            skipped(number, &e);
             number += 1;
         },
     };
     if result.is_err() {
         let _ = std::fs::remove_dir_all(&staged);
-    } else if number != first {
-        tracing::warn!(
-            dir = %dir.display(),
-            wanted = first,
-            taken = number,
-            %reason,
-            "game save: version number in the way, the next free one used"
-        );
     }
     result
 }
