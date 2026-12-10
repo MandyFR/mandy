@@ -907,5 +907,9 @@
   "{found} bytes, {expected} expected": "{found} bytes, se esperaban {expected}",
   "{n} of {total} files differ from the package.": "{n} de {total} archivos difieren del juego original.",
   "{size} read in {time}": "{size} leídos en {time}",
-  "Found beside the game": "Encontrado junto al juego"
+  "Found beside the game": "Encontrado junto al juego",
+  "Recommended settings for this PC": "Ajustes recomendados para este PC",
+  "No thanks": "No, gracias",
+  "Apply": "Aplicar",
+  "Kept your settings.": "Se mantienen tus ajustes."
 }

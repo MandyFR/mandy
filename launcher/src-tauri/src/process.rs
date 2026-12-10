@@ -479,6 +479,36 @@ pub fn fg_tools(config: &Config, root: &Path) -> Result<Option<serde_json::Value
     Ok(parse_fg_tools(&String::from_utf8_lossy(&out.stdout)))
 }
 
+/// `leonida.exe recommend <game exe>`: the settings that work best on this PC beside what is set now (JSON), with
+/// PLAY's environment so it reads the same settings file. `action` "apply" writes the proposed lines, "decline"
+/// notes the player's no; anything else only reads. None when this leonida.exe has no such command.
+pub fn recommend(config: &Config, root: &Path, action: &str) -> Result<Option<serde_json::Value>> {
+    let mut child = prepare_env(config, root, Kind::Play)?;
+    child.current_dir(root).env("NO_COLOR", "1").arg("recommend").arg(config.paths.game_dir.join(GAME_EXE));
+    match action {
+        "apply" => {
+            child.arg("--apply");
+        }
+        "decline" => {
+            child.arg("--decline");
+        }
+        _ => {}
+    }
+    let out = child.stdin(std::process::Stdio::null()).output().context("Starting leonida.exe recommend")?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    Ok(parse_report(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// A report printed as one JSON object, possibly over several lines and after log lines: from the first line that
+/// opens it to the end.
+pub fn parse_report(stdout: &str) -> Option<serde_json::Value> {
+    let start = stdout.lines().position(|line| line.trim_start().starts_with('{'))?;
+    let text: Vec<&str> = stdout.lines().skip(start).collect();
+    serde_json::from_str::<serde_json::Value>(&text.join("\n")).ok().filter(|v| v.is_object())
+}
+
 /// The report's line in `leonida fg-tools --json`'s output: the last line that reads as a JSON object.
 pub fn parse_fg_tools(stdout: &str) -> Option<serde_json::Value> {
     stdout
@@ -1168,6 +1198,19 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pretty_report_is_read_after_log_lines() {
+        let out = "INFO hello
+{
+  \"version\": 1,
+  \"changes\": 2
+}
+";
+        assert_eq!(parse_report(out).unwrap()["changes"], 2);
+        assert!(parse_report("error: unrecognized subcommand
+").is_none());
+    }
 
     #[test]
     fn the_fg_tools_report_is_its_last_json_line() {

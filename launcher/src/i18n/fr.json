@@ -907,5 +907,9 @@
   "Available once the game or the shader preparation has stopped.": "Disponible une fois le jeu ou la préparation des shaders arrêté.",
   "Saved: the window shows the new language once it reloads (Reload now, or the next start of the launcher).": "Enregistré : la fenêtre passe à la nouvelle langue une fois rechargée (Recharger maintenant, ou au prochain démarrage du lanceur).",
   "The launcher's language. Auto follows Windows. The game's menu and overlay follow it too, unless a language is chosen in the game's own F1 menu.": "La langue du lanceur. Auto suit Windows. Le menu et l’affichage en jeu la suivent aussi, sauf si une langue est choisie dans le menu F1 du jeu.",
-  "Found beside the game": "Trouvé à côté du jeu"
+  "Found beside the game": "Trouvé à côté du jeu",
+  "Recommended settings for this PC": "Réglages recommandés pour ce PC",
+  "No thanks": "Non merci",
+  "Apply": "Appliquer",
+  "Kept your settings.": "Vos réglages sont gardés."
 }
