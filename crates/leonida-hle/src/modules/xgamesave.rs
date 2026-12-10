@@ -719,6 +719,31 @@ fn a_save_never_reuses_a_version_directory_that_is_already_there() {
     assert_eq!(leftovers, 0);
 }
 
+/// Blob files are named by their index in the version, never by the blob's
+/// name: names written twice in one update, kept and rewritten, or
+/// differing only by case (one file name on NTFS) never meet at one file.
+#[cfg(test)]
+#[test]
+fn colliding_blob_names_in_one_update_do_not_meet_at_one_file() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("leonida-collide-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "SARC0015");
+    commit(&dir, 1, "SARC0015", "", &[("Data", Source::Data(b"old")), ("data", Source::Data(b"kept"))]).unwrap();
+    let update = Update { dir: dir.clone(), name: "SARC0015".into(), display: None, changes: vec![
+        ("Data".into(), Some(b"first".to_vec())),
+        ("Data".into(), Some(b"last".to_vec())),
+        ("DATA".into(), Some(b"upper".to_vec())),
+    ] };
+    let hr = update.submit();
+    let c = Container { dir: dir.clone(), name: "SARC0015".into() };
+    let read = read(&c, None);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(hr, S_OK);
+    let expected: Vec<(String, Vec<u8>)> = [("DATA", &b"upper"[..]), ("Data", b"last"), ("data", b"kept")]
+        .iter().map(|(n, d)| ((*n).to_owned(), d.to_vec())).collect();
+    assert_eq!(read.unwrap(), expected);
+}
+
 /// A `v<N>.new` an earlier save left and that cannot be removed (here a
 /// file of that name; a file in a folder held open does the same) does not
 /// block saving: staging into it failed (ERROR_DIRECTORY), and so did
