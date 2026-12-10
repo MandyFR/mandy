@@ -26,7 +26,7 @@ use super::menu::{self, BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, 
 /// Where the cursor is in the new look.
 #[derive(Default)]
 pub(super) struct Place {
-    tab: usize,
+    pub(super) tab: usize,
     /// Per tab: the row picked (an index into the tab's rows).
     row: Vec<usize>,
     /// Asking whether to reset the tab's options to their defaults.
@@ -61,14 +61,14 @@ pub(super) enum Item {
     KeyboardDriving,
 }
 
-struct Section {
-    title: &'static str,
+pub(super) struct Section {
+    pub(super) title: &'static str,
     items: Vec<Item>,
 }
 
-struct Tab {
-    name: &'static str,
-    sections: Vec<Section>,
+pub(super) struct Tab {
+    pub(super) name: &'static str,
+    pub(super) sections: Vec<Section>,
 }
 
 /// The tested options' places: tab, then its sections and their keys. A
@@ -149,7 +149,7 @@ fn untested_tab(key: &str) -> usize {
 }
 
 /// The tabs with the options there are, every option in one of them.
-fn tabs(s: &State) -> Vec<Tab> {
+pub(super) fn tabs(s: &State) -> Vec<Tab> {
     let find = |key: &str| s.opts.iter().position(|o| o.def.key == key);
     let mut placed = vec![false; s.opts.len()];
     let mut tabs: Vec<Tab> = LAYOUT
@@ -224,7 +224,7 @@ fn tabs(s: &State) -> Vec<Tab> {
     tabs
 }
 
-fn rows(tab: &Tab) -> Vec<Item> {
+pub(super) fn rows(tab: &Tab) -> Vec<Item> {
     tab.sections.iter().flat_map(|s| s.items.iter().copied()).collect()
 }
 
@@ -458,7 +458,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
 
 /// A row's control at the right of the list.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Control {
+pub(super) enum Control {
     /// Off or on, as a switch.
     Switch(bool),
     /// One of a list: the value, its place ("2 / 5") and both arrows.
@@ -467,7 +467,7 @@ enum Control {
 
 /// A line of the list as it is laid out.
 #[derive(Clone)]
-enum Line {
+pub(super) enum Line {
     Heading(String),
     Row { label: String, value: String, values: Vec<String>, control: Control, dim: bool, pending: bool },
 }
@@ -475,21 +475,21 @@ enum Line {
 /// What the picture shows, read from the state under its lock, so that the
 /// painting (at the present) needs nothing of it.
 #[derive(Clone)]
-struct View {
+pub(super) struct View {
     chinese: bool,
     title: String,
     tabs: Vec<String>,
-    tab: usize,
-    lines: Vec<Line>,
-    picked: usize,
-    help_title: String,
-    help_text: String,
-    options: Vec<(String, bool)>,
+    pub(super) tab: usize,
+    pub(super) lines: Vec<Line>,
+    pub(super) picked: usize,
+    pub(super) help_title: String,
+    pub(super) help_text: String,
+    pub(super) options: Vec<(String, bool)>,
     /// The option the cursor is on while a value is chosen from the list.
     pub(super) choosing: Option<usize>,
-    notes: Vec<String>,
-    foot_note: Option<String>,
-    pad: bool,
+    pub(super) notes: Vec<String>,
+    pub(super) foot_note: Option<String>,
+    pub(super) pad: bool,
     ask_reset: bool,
     see: u8,
     /// The text's own scale (letters and button prompts, not the layout).
@@ -542,7 +542,15 @@ fn console_name(series_s: bool) -> &'static str {
     if series_s { "Xbox Series S" } else { "Xbox Series X" }
 }
 
-fn view(s: &State) -> View {
+/// Whether a start option (`super::extra::STARTS`) takes effect at once
+/// rather than at the next start.
+pub(super) fn start_is_live(key: &str) -> bool {
+    matches!(key, "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain")
+        || key.starts_with("panel_")
+        || (key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
+}
+
+pub(super) fn view(s: &State) -> View {
     let chinese = leonida_core::i18n::language().starts_with("zh");
     let tabs = tabs(s);
     let tab = s.menu.look.tab.min(tabs.len() - 1);
@@ -757,16 +765,7 @@ fn view(s: &State) -> View {
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
             let at = super::extra::current(s, i);
-            let mut notes = if matches!(
-                o.key,
-                "display_mode"
-                    | "graphics_preset"
-                    | "ds_trigger_strength"
-                    | "ds_lightbar"
-                    | "haptics_gain"
-            ) || o.key.starts_with("panel_")
-                || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
-            {
+            let mut notes = if start_is_live(o.key) {
                 Vec::new()
             } else {
                 vec![t("look.console.next").to_owned()]
