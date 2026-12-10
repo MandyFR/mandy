@@ -14,8 +14,10 @@
 //! player's lists of the title's creations before the plan ([`import_shipped`]); the book `leonida warm` makes is
 //! those lists, which the game also adds the pipelines it learns to. The note follows the shipped list and this
 //! build's warm manifest identity (with no blobs folder, the list alone, as here): a run that learned pipelines does
-//! not make the first start due again, a new build, driver or translation setting does, and then every listed
-//! pipeline is described again ([`due_now`]). A precompile that left pipelines unmade or not kept is noted `failed`.
+//! not make the first start due again, a new build, driver or translation setting does ([`due_now`]): after a new
+//! build every listed pipeline is described again and only one whose blob changed is compiled; a new driver has a
+//! blobs folder of its own, empty, and the whole list is compiled again (Mandy's precompile also made it again then:
+//! its marks followed the driver). A precompile that left pipelines unmade or not kept is noted `failed`.
 //! `run` starts the step at every start with a shipped list; its own process finds whether it is due.)
 
 use std::path::{Path, PathBuf};
@@ -246,6 +248,8 @@ fn note_end(path: &Path, id: &str, made: anyhow::Result<()>) {
 /// disk, or none to keep). With the blobs folder deleted the list is made again whole; with only the manifest deleted
 /// the marks plan nothing and the store describes every listed pipeline again to write it. A new build's id is
 /// another: every listed pipeline is described again in the processes, and only one whose blob changed is compiled.
+/// A new driver's id is another too, and its blobs folder (one per card and driver) is empty: the whole list is
+/// compiled again.
 fn due_now(note: &str, id: &str, kept: impl FnOnce() -> bool) -> Due {
     match due(note, id) {
         Due::Done if !kept() => Due::Make,
