@@ -110,6 +110,36 @@ const MENU_AND_LAUNCHER: [&str; 25] = [
     "LEONIDA_OLD_CP",
     "LEONIDA_GAME_EXE",
 ];
+/// Nor do the other variables beta's launcher (`launcher/src-tauri`), the docs
+/// launchers and the controls' store set: the upscalers' and frame
+/// generation's files (read when those are made, never for a title
+/// pipeline), the overlay, input, the storage cache, the sub-render threads,
+/// and those this runtime does not read at all (`LAZY_PIPELINES`, `RT`,
+/// `MIP_BIAS`, `ULTRAWIDE`, `OWNED`, the DLSS INT8 pair, `OVERLAY_THEME`,
+/// `MNK_BINDINGS`, `NV_PROFILE`; a sampler's bias would be in the static
+/// samplers' part of its own).
+const LAUNCHER_ONLY: [&str; 20] = [
+    "LEONIDA_DLSS_PRESET",
+    "LEONIDA_DLSS_INT8",
+    "LEONIDA_DLSS_INT8_DIR",
+    "LEONIDA_DLSS_PATH",
+    "LEONIDA_FSR_PATH",
+    "LEONIDA_STREAMLINE_DIR",
+    "LEONIDA_OVERLAY_THEME",
+    "LEONIDA_OWNED",
+    "LEONIDA_ULTRAWIDE",
+    "LEONIDA_SUBRENDER_WORKERS",
+    "LEONIDA_DSTORAGE_CACHE_GB",
+    "LEONIDA_MNK_BINDINGS",
+    "LEONIDA_LAZY_PIPELINES",
+    "LEONIDA_RT",
+    "LEONIDA_MIP_BIAS",
+    "LEONIDA_NV_PROFILE",
+    "LEONIDA_MFG_UNLOCKER_DLL",
+    "LEONIDA_MOUSE_SENS",
+    "LEONIDA_MOUSE_INVERT_Y",
+    "LEONIDA_WHEEL_SCROLL_INVERT",
+];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LEONIDA_PRELOAD_", "LEONIDA_LOG_", "LEONIDA_WARM_"];
 
@@ -188,8 +218,9 @@ fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
     loaded.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Reads the manifest of this build, if it is on (`make::listed`, before
-/// the listed pipelines are queued; until then every pipeline is made as
+/// Reads the manifest of this build, if it is on (at the title's first
+/// creation, `make::first_creation`, and in the precompile's processes,
+/// `super::book::load_manifest`; until then every pipeline is made as
 /// without one). Hashes the executable, on the calling thread.
 pub(crate) fn load() {
     if MANIFEST.get().is_some() {
@@ -212,8 +243,8 @@ pub(crate) fn load() {
         Ok(bytes) => match decode(&bytes, &identity) {
             Some(entries) => (entries, "this build's"),
             None => {
-                // Said at info: a precompile's manifest the game does not read costs every listed pipeline's
-                // description again, which shows nowhere else.
+                // Said at info: a manifest this process does not read (another identity) costs a description of
+                // each pipeline it would pass over, and makes the first start run again: that shows nowhere else.
                 let written = std::fs::read_to_string(dir.join(PARTS_FILE)).unwrap_or_default();
                 let file_identity = bytes.get(MAGIC.len()..HEADER).map(|id| {
                     blake3::Hash::from_bytes(id.try_into().unwrap_or([0; 32])).to_hex()[..16]
@@ -252,7 +283,13 @@ pub(crate) fn load() {
     if count > 0 {
         tracing::info!(entries = count, ?mode, ms, "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed");
     } else {
-        tracing::debug!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
+        // At info: a run that finds none (no precompile for this build, or its manifest not written) says so.
+        tracing::info!(
+            file = found,
+            ?mode,
+            ms,
+            "pipeline warm manifest: no entries"
+        );
     }
 }
 
@@ -752,6 +789,7 @@ fn affects_blobs(key: &OsStr) -> bool {
     (key.starts_with("LEONIDA_") || key.starts_with("VKD3D_"))
         && !RUNTIME_ONLY.contains(&key.as_str())
         && !MENU_AND_LAUNCHER.contains(&key.as_str())
+        && !LAUNCHER_ONLY.contains(&key.as_str())
         && !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
 }
 
@@ -934,6 +972,39 @@ mod tests {
         ] {
             assert!(affects_blobs(OsStr::new(setting)), "{setting}");
         }
+    }
+
+    /// Leonida (this base): the other variables beta's launcher (`launcher/src-tauri`), the docs launchers and the
+    /// controls' store set change no blob name: the upscalers' and frame generation's files, the overlay, input,
+    /// the storage cache, the sub-render threads, and those this runtime does not read at all. A player who
+    /// changes one keeps the precompile's manifest.
+    #[test]
+    fn the_launchers_other_settings_change_no_blob_name() {
+        for setting in [
+            "LEONIDA_DLSS_PRESET",
+            "LEONIDA_DLSS_INT8",
+            "LEONIDA_DLSS_INT8_DIR",
+            "LEONIDA_DLSS_PATH",
+            "LEONIDA_FSR_PATH",
+            "LEONIDA_STREAMLINE_DIR",
+            "LEONIDA_OVERLAY_THEME",
+            "LEONIDA_OWNED",
+            "LEONIDA_ULTRAWIDE",
+            "LEONIDA_SUBRENDER_WORKERS",
+            "LEONIDA_DSTORAGE_CACHE_GB",
+            "LEONIDA_MNK_BINDINGS",
+            "LEONIDA_LAZY_PIPELINES",
+            "LEONIDA_RT",
+            "LEONIDA_MIP_BIAS",
+            "LEONIDA_NV_PROFILE",
+            "LEONIDA_MFG_UNLOCKER_DLL",
+            "LEONIDA_MOUSE_SENS",
+            "LEONIDA_MOUSE_INVERT_Y",
+            "LEONIDA_WHEEL_SCROLL_INVERT",
+        ] {
+            assert!(!affects_blobs(OsStr::new(setting)), "{setting}");
+        }
+        assert!(affects_blobs(OsStr::new("LEONIDA_SHADER_REPLACE")));
     }
 
     /// Where the cache, the data and the game are (the run's folders) changes no blob's name: the blobs' own
