@@ -2947,3 +2947,7 @@ dd {
 .kb-sens-control .input.num {
   width: 86px;
 }
+
+/* Mandy's advanced options field (Settings > Advanced). */
+#advanced-options { width: 100%; margin-top: 8px; }
+.field-error { color: var(--danger); font-size: 12px; margin: 6px 0 0; }

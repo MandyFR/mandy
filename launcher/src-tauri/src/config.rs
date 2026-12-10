@@ -58,6 +58,9 @@ pub struct LaunchOptions {
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
+    /// Mandy's advanced options: LEONIDA_* variables as NAME=value, separated by ; or new lines, passed last at
+    /// PLAY (they win over the launcher's own).
+    pub advanced: String,
 }
 
 impl Default for LaunchOptions {
@@ -81,6 +84,7 @@ impl Default for LaunchOptions {
             dstorage_cache_gb: None,
             use_mfg_unlocker: false,
             mfg_unlocker: PathBuf::new(),
+            advanced: String::new(),
         }
     }
 }

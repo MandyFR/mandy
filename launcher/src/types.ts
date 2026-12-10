@@ -37,6 +37,8 @@ export interface LaunchOptions {
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
   mfgUnlocker: string
+  /** Mandy's advanced options: LEONIDA_* variables, NAME=value separated by ; or new lines. */
+  advanced: string
 }
 
 export interface Theme {

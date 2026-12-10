@@ -811,5 +811,9 @@
   "Raised for leonida.exe (no 0x887A0005 device resets from a full heap).": "Augmenté pour leonida.exe (pas de perte de périphérique 0x887A0005 due à un tas plein).",
   "Turned off: DLSS Frame Generation may not start.": "Désactivé : la génération d’images DLSS peut ne pas démarrer.",
   "Windows default.": "Réglage par défaut de Windows.",
-  "Pipelines · {done} / {total}": "Pipelines · {done} / {total}"
+  "Pipelines · {done} / {total}": "Pipelines · {done} / {total}",
+  "Advanced options": "Options avancées",
+  "(what PLAY passes to the game)": "(ce que JOUER passe au jeu)",
+  "LEONIDA_* variables for the runtime, as NAME=value separated by ;. Only when someone asks you to.": "Variables LEONIDA_* pour le jeu, en NOM=valeur séparées par ;. Seulement si quelqu’un vous le demande.",
+  "Not passed (not NAME=value with a LEONIDA_ name): {parts}": "Non transmis (pas NOM=valeur avec un nom LEONIDA_) : {parts}"
 }

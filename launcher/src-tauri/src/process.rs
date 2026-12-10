@@ -409,6 +409,10 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if let Some(cap) = launch.dstorage_cache_gb {
         child.env("LEONIDA_DSTORAGE_CACHE_GB", cap.to_string());
     }
+    // The advanced options last, so a variable typed there wins over the launcher's own (as in Mandy).
+    for (name, value) in parse_advanced(&launch.advanced).0 {
+        child.env(name, value);
+    }
 
     child
         .arg("run")
@@ -428,6 +432,45 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child.arg("-skipToIIS");
     }
     Ok(child)
+}
+
+/// Mandy's advanced options (`parse_advanced`): `NAME=value` pairs separated by `;` or new lines, each NAME a
+/// LEONIDA_* variable (`LEONIDA_` then 1 to 64 of A-Z, 0-9, _). A value in matching quotes loses them; a value with a
+/// double quote or a NUL is not passed. Returns the pairs in order (a later one of the same name wins), and the
+/// parts that are not such a pair (shown, not passed).
+pub(crate) fn parse_advanced(text: &str) -> (Vec<(String, String)>, Vec<String>) {
+    let mut values: Vec<(String, String)> = Vec::new();
+    let mut wrong = Vec::new();
+    for part in text.split([';', '\r', '\n']) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (name, value, sep) = match part.split_once('=') {
+            Some((name, value)) => (name.trim(), value.trim(), true),
+            None => (part, "", false),
+        };
+        let mut value = value;
+        if value.len() >= 2 {
+            let (first, last) = (value.as_bytes()[0], value.as_bytes()[value.len() - 1]);
+            if first == last && (first == b'"' || first == b'\'') {
+                value = &value[1..value.len() - 1];
+            }
+        }
+        if !sep || !advanced_name(name) || value.contains(['"', '\0']) {
+            wrong.push(part.to_owned());
+            continue;
+        }
+        values.retain(|(known, _)| known != name);
+        values.push((name.to_owned(), value.to_owned()));
+    }
+    (values, wrong)
+}
+
+fn advanced_name(name: &str) -> bool {
+    name.strip_prefix("LEONIDA_").is_some_and(|rest| {
+        (1..=64).contains(&rest.len()) && rest.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    })
 }
 
 /// The precompile's progress lines leonida.exe writes before the game (Mandy's protocol, MANDY_LAUNCHER=1):
@@ -1036,6 +1079,17 @@ mod tests {
         assert!(text.contains("internal Mandy error (0x00000065)"));
         assert!(text.contains("opt.rs:4211"));
         assert!(!text.contains("VRAM"));
+    }
+
+    #[test]
+    fn advanced_options_read_as_mandy() {
+        let (values, wrong) = parse_advanced("LEONIDA_A=1; LEONIDA_B = 'two words'
+foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
+        assert_eq!(values, vec![("LEONIDA_B".to_owned(), "two words".to_owned()), ("LEONIDA_A".to_owned(), "3".to_owned())]);
+        assert_eq!(wrong, vec!["foo=1", "LEONIDA_C", "LEONIDA_D=\"x\"y", "leonida_e=1"]);
+        assert_eq!(parse_advanced("LEONIDA_X=\"quoted\"").0, vec![("LEONIDA_X".to_owned(), "quoted".to_owned())]);
+        assert!(parse_advanced(&format!("LEONIDA_{}=1", "A".repeat(65))).0.is_empty());
+        assert!(parse_advanced("").0.is_empty());
     }
 
     #[test]

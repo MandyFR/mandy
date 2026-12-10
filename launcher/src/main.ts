@@ -2150,6 +2150,17 @@ function drawSettingsTabContent(): void {
     .join('')
 
   let sections = ''
+  if (matches('advanced options leonida variables more')) {
+    const wrong = advancedWrongParts(config.launch.advanced ?? '')
+    sections += `
+      <div class="adv-section">
+        <h3 class="adv-section-title">${esc(t('Advanced options'))} <span class="muted">${esc(t('(what PLAY passes to the game)'))}</span></h3>
+        <input class="input mono" id="advanced-options" type="text" data-option="advanced" spellcheck="false"
+          autocomplete="off" value="${esc(config.launch.advanced ?? '')}" placeholder="LEONIDA_NAME=value; LEONIDA_OTHER=1"
+          title="${esc(t('LEONIDA_* variables for the runtime, as NAME=value separated by ;. Only when someone asks you to.'))}" />
+        ${wrong.length ? `<p class="field-error">${esc(t('Not passed (not NAME=value with a LEONIDA_ name): {parts}', { parts: wrong.join('; ') }))}</p>` : ''}
+      </div>`
+  }
   if (engineHtml) {
     sections += `
       <div class="adv-section">
@@ -3070,6 +3081,22 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
         : formatChoiceLabel(String(value))
   void saveConfig(`${label}: ${valStr}`).catch(() => undefined)
   refreshSettingsViewPreservingFocus()
+}
+
+/** The parts of the advanced options that are not passed (process.rs parse_advanced, Mandy's rules): not
+ *  NAME=value, a NAME that is not LEONIDA_ then 1-64 of A-Z 0-9 _, or a value with a double quote. */
+function advancedWrongParts(text: string): string[] {
+  const wrong: string[] = []
+  for (const raw of text.split(/[;\r\n]+/)) {
+    const part = raw.trim()
+    if (!part) continue
+    const at = part.indexOf('=')
+    const name = at < 0 ? part : part.slice(0, at).trim()
+    let value = at < 0 ? '' : part.slice(at + 1).trim()
+    if (value.length >= 2 && value[0] === value[value.length - 1] && (value[0] === '"' || value[0] === "'")) value = value.slice(1, -1)
+    if (at < 0 || !/^LEONIDA_[A-Z0-9_]{1,64}$/.test(name) || /["\0]/.test(value)) wrong.push(part)
+  }
+  return wrong
 }
 
 function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: keyof LaunchOptions): void {
