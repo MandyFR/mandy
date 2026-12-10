@@ -663,7 +663,11 @@ function updateChrome(): void {
       statusText.textContent = t('Stopping…')
     } else if (process?.active) {
       statusDot.classList.add('live')
-      if (process.kind === 'play') {
+      const note = /^@note (.+)$/.exec(process.message?.trim() ?? '')
+      if (process.kind === 'play' && note) {
+        // The first start's own line (process.rs first_start_note), as the game wrote it.
+        statusText.textContent = note[1]
+      } else if (process.kind === 'play') {
         const elapsed = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
         statusText.textContent = t('Running · {elapsed}', { elapsed })
       } else if (process.kind === 'shaders') {
@@ -893,11 +897,13 @@ function updateShaderDrawer(): void {
     if (msgEl) {
       msgEl.textContent =
         precompile.phase === 'pipelines'
-          ? t('Pipelines · {done} / {total} · {left} left', {
-              done: done.toLocaleString(),
-              total: total.toLocaleString(),
-              left: leftText(precompile.left),
-            })
+          ? precompile.left > 0
+            ? t('Pipelines · {done} / {total} · {left} left', {
+                done: done.toLocaleString(),
+                total: total.toLocaleString(),
+                left: leftText(precompile.left),
+              })
+            : t('Pipelines · {done} / {total}', { done: done.toLocaleString(), total: total.toLocaleString() })
           : t('Translating the shaders · {left} left', { left: leftText(precompile.left) })
     }
     const pctEl = el('shader-pct')

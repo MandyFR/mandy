@@ -465,6 +465,44 @@ fn precompile_progress(text: &str) -> Option<(&'static str, u64, u64, u64)> {
     Some((phase, done.min(total), total, left))
 }
 
+/// The precompile's line when its list is known: "94112 pipelines known, 36709 made before (...), 0 bad; 94112 to
+/// make, 14 processes". Gives how many are to make (the bar turns to the pipelines before the first is made).
+fn precompile_start(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let (head, rest) = text.split_once(" pipelines known, ")?;
+    head.trim().parse::<u64>().ok()?;
+    let (_, tail) = rest.split_once("; ")?;
+    let (count, after) = tail.split_once(" to make")?;
+    after.trim_start().starts_with(',').then_some(())?;
+    count.trim().parse().ok()
+}
+
+/// The precompile's end: its summary ("<n> made in <s> s (...)"), the first start's "The pipeline list is made",
+/// or a start with nothing to make.
+fn precompile_end(text: &str) -> bool {
+    let text = text.trim();
+    if text.contains("The pipeline list is made") || precompile_start(text) == Some(0) {
+        return true;
+    }
+    let Some((made, rest)) = text.split_once(" made in ") else { return false };
+    let seconds = rest.split_once(" s").map(|(s, _)| s);
+    made.rsplit(' ').next().is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        && seconds.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The first start's own lines, shown as they are under PLAY (first_start.rs).
+fn first_start_note(text: &str) -> bool {
+    let text = text.trim();
+    [
+        "First start with this pipeline list",
+        "The pipeline list is made",
+        "The pipeline list's precompile",
+        "Another first start is making",
+    ]
+    .iter()
+    .any(|prefix| text.starts_with(prefix))
+}
+
 fn progress(text: &str) -> Option<(u64, u64)> {
     let text = text.trim();
     if let Some(rest) = text.strip_prefix("PROGRESS ") {
@@ -769,7 +807,17 @@ impl Runner {
                         || lower.contains("unknown command")
                         || lower.contains("unexpected argument")
                         || lower.contains("unknown subcommand"));
-                if let Some((phase, done, total, left)) = precompile_progress(&line.text) {
+                if first_start_note(&line.text) && !precompile_end(&line.text) {
+                    update = Some(format!("@note {}", line.text.trim()));
+                } else if precompile_end(&line.text) {
+                    output.status.done = None;
+                    output.status.total = None;
+                    update = Some(String::new());
+                } else if let Some(total) = precompile_start(&line.text) {
+                    output.status.done = Some(0);
+                    output.status.total = Some(total);
+                    update = Some("@pipelines 0".to_owned());
+                } else if let Some((phase, done, total, left)) = precompile_progress(&line.text) {
                     // The bar under PLAY: "@<phase> <seconds left>" for the interface to word; done = total ends it.
                     if done >= total {
                         output.status.done = None;
@@ -1015,7 +1063,23 @@ mod tests {
     }
 
     #[test]
-        fn precompile_progress_reads_mandys_lines() {
+        fn precompile_start_end_and_notes() {
+        let start = "94112 pipelines known, 36709 made before (a list), 0 bad; 94112 to make, 14 processes";
+        assert_eq!(precompile_start(start), Some(94112));
+        assert!(!precompile_end(start));
+        assert!(precompile_end("94112 pipelines known, 94112 made before (a list), 0 bad; 0 to make, 14 processes"));
+        assert!(precompile_end("94112 made in 377 s (3 have no host pipeline, 0 ended their process); ms each: 4"));
+        assert!(precompile_end("The pipeline list is made: later starts make only what is missing."));
+        assert!(!precompile_end("made in heaven"));
+        assert!(!precompile_end("12 made in a hurry"));
+        assert!(first_start_note("First start with this pipeline list: every pipeline is made now, before the game (x)"));
+        assert!(first_start_note("The pipeline list's precompile failed (x); the next start tries again."));
+        assert!(first_start_note("Another first start is making this folder's pipelines: this one waits for it."));
+        assert!(!first_start_note("shipped pipelines: 93505"));
+    }
+
+    #[test]
+    fn precompile_progress_reads_mandys_lines() {
         assert_eq!(
             precompile_progress("@progress pipelines 120 93505 340"),
             Some(("pipelines", 120, 93505, 340))

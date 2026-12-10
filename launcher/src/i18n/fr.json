@@ -813,5 +813,6 @@
   "Windows default.": "Réglage par défaut de Windows.",
   "Installed.": "Installé.",
   "Microsoft Visual C++ runtime": "Runtime Visual C++ de Microsoft",
-  "Missing: leonida.exe cannot start without it. PLAY installs it too.": "Absent : leonida.exe ne peut pas démarrer sans lui. JOUER l’installe aussi."
+  "Missing: leonida.exe cannot start without it. PLAY installs it too.": "Absent : leonida.exe ne peut pas démarrer sans lui. JOUER l’installe aussi.",
+  "Pipelines · {done} / {total}": "Pipelines · {done} / {total}"
 }
