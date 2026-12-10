@@ -7,6 +7,7 @@ mod pcsetup;
 mod process;
 mod runtimes;
 mod settings;
+mod stats;
 mod updater;
 
 use std::{
@@ -65,6 +66,12 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
 #[tauri::command]
 fn hardware_info() -> hardware::Hardware {
     hardware::detect()
+}
+
+/// The launcher's record of the last runs (launcher-stats.json): the Play page's Pipelines card.
+#[tauri::command]
+fn launcher_stats(state: State<'_, Launcher>) -> stats::Stats {
+    stats::load(&state.base)
 }
 
 #[tauri::command]
@@ -355,6 +362,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             bootstrap,
             hardware_info,
+            launcher_stats,
             check_path,
             save_config,
             load_settings,

@@ -15,6 +15,7 @@ use tauri::{AppHandle, Emitter};
 use crate::{
     config::{self, Config, GAME_EXE},
     settings::{self, DEFAULT, SETTINGS, Values},
+    stats,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -590,6 +591,8 @@ struct Output {
     app: AppHandle,
     log: File,
     status: Status,
+    /// PLAY only: the launcher's record of the runs (stats.rs), with its folder and this run's state.
+    stats: Option<(PathBuf, stats::Stats, stats::Run)>,
 }
 
 impl Output {
@@ -603,6 +606,29 @@ impl Output {
             let _ = writeln!(self.log, "[{}] {}", line.source, line.text);
         }
         let _ = self.app.emit("process-log", lines);
+    }
+
+    /// Takes a line of leonida.exe into the record (PLAY only) and tells the interface when it changed.
+    fn record(&mut self, text: &str) {
+        let Some((base, record, run)) = self.stats.as_mut() else { return };
+        let Some(event) = stats::parse(text) else { return };
+        if record.apply(run, event, stats::now()) {
+            let _ = stats::save(base, record);
+            let _ = self.app.emit("launcher-stats", &*record);
+        }
+    }
+
+    /// The game's start or end (PLAY only), as Unix time.
+    fn record_time(&mut self, start: bool) {
+        let Some((base, record, _)) = self.stats.as_mut() else { return };
+        let now = Some(stats::now());
+        if start {
+            record.last_start_at = now;
+        } else {
+            record.last_stop_at = now;
+        }
+        let _ = stats::save(base, record);
+        let _ = self.app.emit("launcher-stats", &*record);
     }
 
     fn note(&mut self, text: impl Into<String>) {
@@ -664,6 +690,7 @@ impl Runner {
                 total: None,
                 failed: false,
             },
+            stats: (kind == Kind::Play).then(|| (base.to_owned(), stats::load(base), stats::Run::default())),
         };
         *active = Active {
             kind: Some(kind),
@@ -673,6 +700,7 @@ impl Runner {
         drop(active);
         let runner = self.clone();
         output.message(format!("Starting {}", kind.label()));
+        output.record_time(true);
         thread::spawn(move || {
             output.note(format!(
                 "{} • {}",
@@ -712,6 +740,7 @@ impl Runner {
                 }
             };
             output.note(&message);
+            output.record_time(false);
             output.message(message);
             *active = Active::default();
         });
@@ -818,6 +847,7 @@ impl Runner {
             }
             let mut update = None;
             for line in &lines {
+                output.record(&line.text);
                 let lower = line.text.to_ascii_lowercase();
                 if panic.is_none()
                     && let Some(at) = lower.find("panicked at ")

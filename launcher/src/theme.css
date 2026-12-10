@@ -25,20 +25,20 @@
 :root,
 :root[data-theme="mandy"] {
   color-scheme: dark;
-  --bg: #14121f;
-  --bg-elevated: #1b1829;
-  --surface: #221f33;
-  --surface-hover: #2c2940;
-  --border: #2a2738;
-  --border-strong: #46425a;
-  --fg: #ecebf3;
-  --fg-muted: #a9a6bd;
-  --fg-subtle: #7d7a93;
-  --accent: #8b5cf6;
+  --bg: #201c2a;
+  --bg-elevated: #1a1722;
+  --surface: #282433;
+  --surface-hover: #332e40;
+  --border: #332f3c;
+  --border-strong: #413e4b;
+  --fg: #f1eef6;
+  --fg-muted: #bdb6cb;
+  --fg-subtle: #9a93a8;
+  --accent: #7c4fe8;
   --accent-fg: #ffffff;
   --ok: #4cc38a;
-  --warn: #d9a441;
-  --danger: #ec5a5f;
+  --warn: #e6ad55;
+  --danger: #e5484d;
 }
 
 :root[data-theme="ember"] {

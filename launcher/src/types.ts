@@ -96,6 +96,22 @@ export interface Hardware {
   vramBytes: number | null
   logicalCores: number
   os: string
+  /** The display driver's version (NVIDIA's own numbering on NVIDIA cards). */
+  driver?: string | null
+}
+
+/** The launcher's record of the last runs (launcher-stats.json, stats.rs): Unix times in seconds. */
+export interface LauncherStats {
+  known?: number | null
+  madeBefore?: number | null
+  bad?: number | null
+  ready?: number | null
+  lastCheckSecs?: number | null
+  lastFullPrecompileSecs?: number | null
+  lastFullPrecompileAt?: number | null
+  lastFullPrecompileMade?: number | null
+  lastStartAt?: number | null
+  lastStopAt?: number | null
 }
 
 export interface ProcessStatus {
@@ -173,6 +189,12 @@ export interface BindingsPayload {
   bindings: Bindings
 }
 
+/** A Mesuré / Attendu value: an English template, translated, then filled from `vars`. */
+export interface SetupFact {
+  text: string
+  vars: Record<string, string>
+}
+
 export interface SetupCheck {
   id: string
   title: string
@@ -181,6 +203,8 @@ export interface SetupCheck {
   fix?: string | null
   admin: boolean
   reboot: boolean
+  measured?: SetupFact | null
+  expected?: SetupFact | null
 }
 
 export interface SaveSource {

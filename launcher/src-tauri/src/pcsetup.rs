@@ -27,6 +27,20 @@ pub enum Status {
     Info,
 }
 
+/// A short value for the Mesuré / Attendu columns: an English template the interface translates (its
+/// `{name}` parts filled from `vars` after translation), so numbers stay numbers in every language.
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Fact {
+    pub text: &'static str,
+    pub vars: std::collections::BTreeMap<&'static str, String>,
+}
+
+/// A [`Fact`] without values (`fact("On", [])`) or with them (`fact("{gb} GB", [("gb", "8".into())])`).
+fn fact<const N: usize>(text: &'static str, vars: [(&'static str, String); N]) -> Fact {
+    Fact { text, vars: vars.into_iter().collect() }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Check {
@@ -40,11 +54,20 @@ pub struct Check {
     pub admin: bool,
     /// The fix takes effect after a restart of Windows.
     pub reboot: bool,
+    /// What was read on this PC, when it could be read.
+    pub measured: Option<Fact>,
+    /// What the check wants.
+    pub expected: Option<Fact>,
 }
 
 impl Check {
     fn new(id: &'static str, title: &'static str, status: Status, detail: impl Into<String>) -> Self {
-        Self { id, title, status, detail: detail.into(), fix: None, admin: false, reboot: false }
+        Self { id, title, status, detail: detail.into(), fix: None, admin: false, reboot: false, measured: None, expected: None }
+    }
+    fn facts(mut self, measured: Option<Fact>, expected: Fact) -> Self {
+        self.measured = measured;
+        self.expected = Some(expected);
+        self
     }
     fn fix(mut self, label: &'static str, admin: bool, reboot: bool) -> Self {
         if self.status != Status::Ok {
@@ -201,7 +224,7 @@ fn facts() -> Facts {
 
 /// NVIDIA's version from the user-mode driver version `a.b.c.d` (e.g.
 /// 32.0.15.7216 → 572.16): the last digit of `c` and the four of `d`.
-fn nvidia_version(umd: u64) -> (u32, u32) {
+pub(crate) fn nvidia_version(umd: u64) -> (u32, u32) {
     let c = ((umd >> 16) & 0xffff) as u32;
     let d = (umd & 0xffff) as u32;
     let joined = (c % 10) * 10000 + d;
@@ -250,7 +273,14 @@ fn check_pagefile(facts: &Facts) -> Check {
     let title = "Windows pagefile";
     let state = reg_value(MEMORY_KEY, "PagingFiles").map(|d| parse_pagefile(&d));
     let wanted_mb = ((facts.ram_gb.max(16.0)) * 1024.0) as u64;
-    match state {
+    let expected = fact("System managed or {gb} GB", [("gb", (wanted_mb.max(16384) / 1024).to_string())]);
+    let measured = match &state {
+        Some(Pagefile::Managed) => Some(fact("System managed", [])),
+        Some(Pagefile::Custom(mb)) => Some(fact("Up to {gb} GB", [("gb", (mb / 1024).to_string())])),
+        Some(Pagefile::None) => Some(fact("Off", [])),
+        None => None,
+    };
+    let check = match state {
         Some(Pagefile::Managed) => Check::new("pagefile", title, Status::Ok, "System managed: Windows grows it when the game needs more memory."),
         Some(Pagefile::Custom(mb)) if mb >= wanted_mb.max(16384) => {
             Check::new("pagefile", title, Status::Ok, format!("Custom, up to {} GB.", mb / 1024))
@@ -265,7 +295,8 @@ fn check_pagefile(facts: &Facts) -> Check {
         Some(Pagefile::None) => Check::new("pagefile", title, Status::Bad, "Turned off. The game needs one: crashes are likely.")
             .fix("Set to System Managed", true, true),
         None => Check::new("pagefile", title, Status::Info, "Could not be read."),
-    }
+    };
+    check.facts(measured, expected)
 }
 
 fn check_gpu(facts: &Facts) -> Check {
@@ -274,7 +305,8 @@ fn check_gpu(facts: &Facts) -> Check {
         return Check::new("gpu", title, Status::Info, "Could not be read.");
     }
     let vram = format!("{} · {:.0} GB VRAM", facts.gpu, facts.vram_gb);
-    match facts.vendor {
+    let measured = fact("{gpu} · {gb} GB", [("gpu", facts.gpu.clone()), ("gb", format!("{:.0}", facts.vram_gb))]);
+    let check = match facts.vendor {
         0x10de => Check::new("gpu", title, Status::Ok, vram),
         0x1002 => Check::new(
             "gpu",
@@ -284,14 +316,17 @@ fn check_gpu(facts: &Facts) -> Check {
         )
         .fix("Open Mandy releases", false, false),
         _ => Check::new("gpu", title, Status::Warn, format!("{vram}. Mandy is tuned and tested on NVIDIA only.")),
-    }
+    };
+    check.facts(Some(measured), fact("NVIDIA", []))
 }
 
 fn check_driver(facts: &Facts) -> Option<Check> {
     let (major, minor) = facts.nvidia_driver?;
     let title = "NVIDIA driver";
     let detail = format!("Version {major}.{minor:02}.");
-    Some(if (major, minor) >= MIN_NVIDIA_DRIVER {
+    let measured = fact("{version}", [("version", format!("{major}.{minor:02}"))]);
+    let expected = fact("{version} or newer", [("version", format!("{}.{:02}", MIN_NVIDIA_DRIVER.0, MIN_NVIDIA_DRIVER.1))]);
+    let check = if (major, minor) >= MIN_NVIDIA_DRIVER {
         Check::new("driver", title, Status::Ok, detail)
     } else {
         Check::new(
@@ -301,7 +336,8 @@ fn check_driver(facts: &Facts) -> Option<Check> {
             format!("{detail} Older than {}.{:02}: update for DLSS 4 / Frame Generation and fewer driver resets.", MIN_NVIDIA_DRIVER.0, MIN_NVIDIA_DRIVER.1),
         )
         .fix("Get the latest driver", false, false)
-    })
+    };
+    Some(check.facts(Some(measured), expected))
 }
 
 fn check_preset(facts: &Facts, console: &str, texture: &str) -> Option<Check> {
@@ -313,12 +349,22 @@ fn check_preset(facts: &Facts, console: &str, texture: &str) -> Option<Check> {
     } else {
         "Series S and Texture Detail −2 levels (fixes textures staying black or blurry on 6 GB cards)".to_owned()
     };
-    Some(if ok {
+    let console_label = |c: &str| if c == "series-s" { "Series S".to_owned() } else if c == "series-x" { "Series X".to_owned() } else { c.to_owned() };
+    let (measured, expected) = if want_texture == "default" {
+        (fact("{console}", [("console", console_label(console))]), fact("{console}", [("console", console_label(want_console))]))
+    } else {
+        (
+            fact("{console} · textures {texture}", [("console", console_label(console)), ("texture", texture.to_owned())]),
+            fact("{console} · textures {texture}", [("console", console_label(want_console)), ("texture", want_texture.to_owned())]),
+        )
+    };
+    let check = if ok {
         Check::new("preset", title, Status::Ok, format!("Matches the recommendation for {:.0} GB: {wanted}.", facts.vram_gb))
     } else {
         Check::new("preset", title, Status::Warn, format!("Recommended for {:.0} GB: {wanted}.", facts.vram_gb))
             .fix("Apply recommended", false, false)
-    })
+    };
+    Some(check.facts(Some(measured), expected))
 }
 
 fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<Check> {
@@ -326,10 +372,13 @@ fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<Check> {
         return None;
     }
     let title = "NVIDIA shader heap";
+    let expected = fact("{mb} MiB", [("mb", crate::process::nv_heap_mb_for((facts.vram_gb > 0.0).then(|| (facts.vram_gb * (1u64 << 30) as f64) as usize)).to_string())]);
     Some(match crate::process::nv_heap_check(exe, root) {
-        Some(0) => Check::new("nvprofile", title, Status::Ok, "Raised for leonida.exe (no 0x887A0005 device resets from a full heap)."),
+        Some(0) => Check::new("nvprofile", title, Status::Ok, "Raised for leonida.exe (no 0x887A0005 device resets from a full heap).")
+            .facts(Some(fact("Raised", [])), expected),
         Some(1) => Check::new("nvprofile", title, Status::Bad, "At the driver's 512 MiB: the game fills it and the device is lost (0x887A0005). PLAY asks to raise it.")
-            .fix("Raise it", true, false),
+            .fix("Raise it", true, false)
+            .facts(Some(fact("{mb} MiB (driver default)", [("mb", "512".into())])), expected),
         _ => return None,
     })
 }
@@ -343,8 +392,9 @@ fn check_gpu_preference(facts: &Facts, exe: &Path) -> Option<Check> {
         return None;
     }
     let title = "GPU used by leonida.exe";
+    let expected = fact("High performance", []);
     Some(if gpu_pref_value(exe).is_some_and(|v| v.contains("GpuPreference=2")) {
-        Check::new("gpupref", title, Status::Ok, "Set to High performance.")
+        Check::new("gpupref", title, Status::Ok, "Set to High performance.").facts(Some(fact("High performance", [])), expected)
     } else {
         Check::new(
             "gpupref",
@@ -353,6 +403,7 @@ fn check_gpu_preference(facts: &Facts, exe: &Path) -> Option<Check> {
             "This PC has more than one GPU. Windows may run the game on the integrated one (very slow, or 0xC0000409 crashes).",
         )
         .fix("Use High performance GPU", false, false)
+        .facts(Some(fact("Windows chooses", [])), expected)
     })
 }
 
@@ -368,10 +419,13 @@ fn check_hags(facts: &Facts) -> Option<Check> {
 /// HwSchMode 1 is HAGS turned off on purpose; no value at all is Windows' own default, under which DLSS Frame
 /// Generation has run (RTX 4070 laptop, 2x, 9 Dec 2026): only an explicit 1 is worth a warning.
 fn hags_check(title: &'static str, mode: Option<u32>) -> Check {
+    let expected = fact("On or Windows default", []);
     match mode {
-        Some(1) => Check::new("hags", title, Status::Warn, "Turned off: DLSS Frame Generation may not start.").fix("Turn on", true, true),
-        Some(2) => Check::new("hags", title, Status::Ok, "On."),
-        _ => Check::new("hags", title, Status::Ok, "Windows default."),
+        Some(1) => Check::new("hags", title, Status::Warn, "Turned off: DLSS Frame Generation may not start.")
+            .fix("Turn on", true, true)
+            .facts(Some(fact("Off", [])), expected),
+        Some(2) => Check::new("hags", title, Status::Ok, "On.").facts(Some(fact("On", [])), expected),
+        _ => Check::new("hags", title, Status::Ok, "Windows default.").facts(Some(fact("Windows default", [])), expected),
     }
 }
 
@@ -387,11 +441,15 @@ fn check_game_files(game_dir: &Path) -> Check {
         return Check::new("gamefiles", title, Status::Info, "Choose the game folder in Settings → Game & Paths first.");
     }
     let missing: Vec<&str> = GAME_FILES.iter().filter(|(p, _)| !game_dir.join(p).is_file()).map(|(_, l)| *l).collect();
-    if missing.is_empty() {
+    let all = GAME_FILES.len().to_string();
+    let measured = fact("{found} of {all} files", [("found", (GAME_FILES.len() - missing.len()).to_string()), ("all", all.clone())]);
+    let expected = fact("{all} files the game checks at start", [("all", all)]);
+    let check = if missing.is_empty() {
         Check::new("gamefiles", title, Status::Ok, "The files the game checks at start are there.")
     } else {
         Check::new("gamefiles", title, Status::Bad, format!("Missing: {}. Re-copy your game dump.", missing.join(", ")))
-    }
+    };
+    check.facts(Some(measured), expected)
 }
 
 /// Programs that remap controllers (and can swap or double buttons) and
@@ -416,7 +474,8 @@ fn running(list: &[(&str, &'static str)], procs: &[String]) -> Vec<&'static str>
 fn check_controllers(procs: &[String]) -> Check {
     let title = "Controller remappers";
     let found = running(REMAPPERS, procs);
-    if found.is_empty() {
+    let measured = if found.is_empty() { fact("None running", []) } else { fact("{names}", [("names", found.join(", "))]) };
+    let check = if found.is_empty() {
         Check::new(
             "remappers",
             title,
@@ -433,7 +492,8 @@ fn check_controllers(procs: &[String]) -> Check {
                 found.join(", ")
             ),
         )
-    }
+    };
+    check.facts(Some(measured), fact("None running", []))
 }
 
 fn check_overlays(procs: &[String]) -> Option<Check> {
@@ -445,6 +505,7 @@ fn check_overlays(procs: &[String]) -> Option<Check> {
             Status::Warn,
             format!("{} running: its overlay can crash Frame Generation or cost frames. Close it if you have problems.", found.join(", ")),
         )
+        .facts(Some(fact("{names}", [("names", found.join(", "))])), fact("None running", []))
     })
 }
 
@@ -464,6 +525,8 @@ fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
     let title = "Memory and disk";
     let mut notes = Vec::new();
     let mut status = Status::Ok;
+    let ram = (facts.ram_gb > 0.0).then(|| format!("{:.0}", facts.ram_gb));
+    let mut free_text = None;
     if facts.ram_gb > 0.0 {
         if facts.ram_gb < 15.0 {
             status = Status::Warn;
@@ -473,6 +536,7 @@ fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
         }
     }
     if let Some(free) = (!cache_dir.as_os_str().is_empty()).then(|| free_gb(cache_dir)).flatten() {
+        free_text = Some(format!("{free:.0}"));
         if free < 20.0 {
             status = Status::Warn;
             notes.push(format!("Only {free:.0} GB free on the shader cache drive: keep at least 20 GB free."));
@@ -480,7 +544,14 @@ fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
             notes.push(format!("{free:.0} GB free on the shader cache drive."));
         }
     }
+    let measured = match (ram, free_text) {
+        (Some(ram), Some(free)) => Some(fact("{ram} GB RAM · {free} GB free", [("ram", ram), ("free", free)])),
+        (Some(ram), None) => Some(fact("{ram} GB RAM", [("ram", ram)])),
+        (None, Some(free)) => Some(fact("{free} GB free", [("free", free)])),
+        (None, None) => None,
+    };
     Check::new("memory", title, status, notes.join(" "))
+        .facts(measured, fact("{ram} GB RAM · {free} GB free", [("ram", "16".into()), ("free", "20".into())]))
 }
 
 /// Every check, for the launcher's config and the settings it read.
@@ -689,6 +760,21 @@ mod tests {
         assert_eq!(parse_pagefile(r"C:\pagefile.sys 16 4096"), Pagefile::Custom(4096));
         assert_eq!(parse_pagefile(r"C:\pagefile.sys 1024 2048\0D:\pagefile.sys 8192 32768"), Pagefile::Custom(32768));
         assert_eq!(parse_pagefile(""), Pagefile::None);
+    }
+
+    #[test]
+    fn checks_say_what_they_measured_and_expect() {
+        let off = hags_check("t", Some(1));
+        assert_eq!(off.measured, Some(fact("Off", [])));
+        assert_eq!(off.expected, Some(fact("On or Windows default", [])));
+        let memory = check_memory(&Facts { ram_gb: 31.8, ..Facts::default() }, Path::new(""));
+        assert_eq!(memory.measured, Some(fact("{ram} GB RAM", [("ram", "32".into())])));
+        let files = check_game_files(Path::new("Z:/no/such/folder"));
+        assert_eq!(files.measured, Some(fact("{found} of {all} files", [("found", "0".into()), ("all", "2".into())])));
+        assert!(check_game_files(Path::new("")).measured.is_none());
+        // Serialized as the interface reads it: a template and its values.
+        let json = serde_json::to_string(&fact("{gb} GB", [("gb", "8".into())])).unwrap();
+        assert_eq!(json, r#"{"text":"{gb} GB","vars":{"gb":"8"}}"#);
     }
 
     #[test]

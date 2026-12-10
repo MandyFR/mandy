@@ -3,7 +3,9 @@ import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open } from '@tauri-apps/plugin-dialog'
-import { t } from './i18n'
+import { lang, t } from './i18n'
+import heroScene from './assets/hero-scene.svg?raw'
+import logoUrl from './assets/logo.png'
 import {
   advancedEngineFields,
   advancedGroup,
@@ -52,6 +54,7 @@ import type {
   Config,
   Definition,
   Hardware,
+  LauncherStats,
   LaunchOptions,
   LiveTelemetry,
   LogFilter,
@@ -66,6 +69,7 @@ import type {
   RuntimeProgress,
   SaveSource,
   SetupCheck,
+  SetupFact,
   SettingsTab,
   ShaderStats,
   SprintMode,
@@ -174,6 +178,9 @@ let bindingsError: string | undefined
 let bindingsSaveTimer: number | undefined
 let capturingBind: { action: string; index: number | null } | null = null
 let lookKeysOpen = false
+
+/** The launcher's record of the last runs (stats.rs): the Pipelines card and the hero's lead line. */
+let stats: LauncherStats = {}
 
 let telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
 let shaderStats: ShaderStats = { translated: null, total: null, cached: null, pipelines: null }
@@ -552,6 +559,7 @@ function ingestLogMetrics(line: LogLine): void {
 function getPageTitleHtml(): string {
   if (tab === 'Setup') return t('PC <b>Setup</b>')
   if (tab !== 'Play') return esc(TABS.find(item => item.id === tab)?.label ?? tab)
+  if (precompilePhase()) return esc(t('Preparing the game'))
   if (process?.active && process.kind === 'play') return t('Playing <b>GTA VI</b>')
   if (process?.active && process.kind === 'shaders') return t('Preparing <b>shaders</b>')
   if (!ready) return t('Set up <b>Mandy</b>')
@@ -566,8 +574,18 @@ function getTopbarSubtitle(): string {
             version: boot?.appVersion ?? '',
           })
         : t('One step: show Mandy where the game is. Everything else is set up for you.')
-    case 'Setup':
-      return t('Checks your PC for the usual causes of crashes and low FPS, and fixes them in one click.')
+    case 'Setup': {
+      if (!setupChecks.length) return t('Checks your PC for the usual causes of crashes and low FPS, and fixes them in one click.')
+      const problems = setupProblems().length
+      const okCount = setupChecks.filter(c => c.status === 'ok').length
+      return [
+        t('{ok} / {all} in order', { ok: okCount, all: setupChecks.length }),
+        problems ? t('{n} to fix', { n: problems }) : '',
+        t('nothing changes until you press a button'),
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    }
     case 'Settings':
       return t('Synced with settings.ini and the launcher config. Changes save automatically and apply the next time the game starts.')
     case 'Runtimes': {
@@ -704,6 +722,10 @@ function updateChrome(): void {
   const metaEl = el('topbar-meta')
   if (titleEl) titleEl.innerHTML = getPageTitleHtml()
   if (metaEl) metaEl.textContent = getTopbarSubtitle()
+  const heroTitle = el('hero-title')
+  if (heroTitle) heroTitle.innerHTML = getPageTitleHtml()
+  updatePlayHero()
+  updateSettingsTabCounts()
   updateTopbarLiveChip()
   updatePaletteTrigger()
 
@@ -845,7 +867,7 @@ function updateHeroButtons(): void {
 function updateHeroLiveReadout(): void {
   const box = el('hero-telemetry')
   if (!box) return
-  const show = !!process?.active && process.kind === 'play'
+  const show = !!process?.active && process.kind === 'play' && !precompilePhase()
   box.hidden = !show
   if (!show) return
 
@@ -897,15 +919,11 @@ function updateShaderDrawer(): void {
     if (msgEl) {
       msgEl.textContent =
         precompile.phase === 'pipelines'
-          ? precompile.left > 0
-            ? t('Pipelines · {done} / {total} · {left} left', {
-                done: done.toLocaleString(),
-                total: total.toLocaleString(),
-                left: leftText(precompile.left),
-              })
-            : t('Pipelines · {done} / {total}', { done: done.toLocaleString(), total: total.toLocaleString() })
-          : t('Translating the shaders · {left} left', { left: leftText(precompile.left) })
+          ? t('Pipelines · {done} / {total}', { done: formatCount(done), total: formatCount(total) })
+          : t('Translating the shaders')
     }
+    const leftEl = el('shader-left')
+    if (leftEl) leftEl.textContent = precompile.left > 0 ? t('{left} left', { left: leftText(precompile.left) }) : ''
     const pctEl = el('shader-pct')
     if (pctEl) pctEl.textContent = `${pct}%`
     const track = el('shader-track')
@@ -920,6 +938,8 @@ function updateShaderDrawer(): void {
   }
 
   const msgEl = el('shader-msg')
+  const leftEl = el('shader-left')
+  if (leftEl) leftEl.textContent = ''
   const pctEl = el('shader-pct')
   const track = el('shader-track')
   const fill = el('shader-fill')
@@ -1127,101 +1147,265 @@ function updateQuickGraphics(): void {
   updateChrome()
 }
 
-function renderFactsBarInner(): string {
-  const gpuShort = compactGpuName(hardware?.gpu)
-  const vram = hardware?.vramBytes != null ? formatBytes(hardware.vramBytes) : ''
-  const gpuLine = vram ? `${gpuShort} · ${vram}` : gpuShort
-  const gameName = config.paths.gameDir ? baseName(config.paths.gameDir) : t('Not set')
-  const verifiedCount = packages.filter(p => p.status === 'Verified').length
-  const totalCount = packages.length || 8
-  const rtOk = runtimesChecked && verifiedCount === totalCount
-  const rtLabel = !runtimesChecked
-    ? t('Checking runtimes…')
-    : rtOk
-      ? t('{verified}/{total} runtimes verified', { verified: verifiedCount, total: totalCount })
-      : totalCount - verifiedCount === 1
-        ? t('1 runtime missing')
-        : t('{n} runtimes missing', { n: totalCount - verifiedCount })
+/** "36 s", "6 min 12 s", "1 h 4 min" for a duration in seconds. */
+function formatSecs(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds))
+  if (s >= 3600) return t('{h} h {m} min', { h: Math.floor(s / 3600), m: Math.floor((s % 3600) / 60) })
+  if (s >= 60) return s % 60 ? t('{m} min {s} s', { m: Math.floor(s / 60), s: s % 60 }) : t('{m} min', { m: s / 60 })
+  return t('{s} s', { s })
+}
 
+/** "2 h ago", "3 days ago" for a Unix time in seconds. */
+function formatAgo(unix: number): string {
+  const s = Math.max(0, Math.floor(Date.now() / 1000 - unix))
+  if (s < 60) return t('just now')
+  if (s < 3600) return t('{n} min ago', { n: Math.floor(s / 60) })
+  if (s < 86400) return t('{n} h ago', { n: Math.floor(s / 3600) })
+  const days = Math.floor(s / 86400)
+  return days === 1 ? t('yesterday') : t('{n} days ago', { n: days })
+}
+
+function formatCount(n: number): string {
+  return n.toLocaleString(lang === 'fr' ? 'fr-FR' : 'en-US')
+}
+
+/** The last three parts of a path (Documents\GTA\GTA6), the whole path in the tooltip. */
+function shortPath(path: string): string {
+  const parts = path.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean)
+  return parts.length > 3 ? parts.slice(-3).join('\\') : path
+}
+
+/** The checks of Prepare the PC that want something (bad or warn). */
+function setupProblems(): SetupCheck[] {
+  return setupChecks.filter(c => c.status === 'bad' || c.status === 'warn')
+}
+
+/** A check's title inside a sentence: lower-case first letter unless it starts an acronym (NVIDIA, GPU). */
+function inSentence(text: string): string {
+  return text.length > 1 && text[1] === text[1].toLowerCase() ? text[0].toLowerCase() + text.slice(1) : text
+}
+
+/** The Play page's status line: state · console · upscaler · frame generation, from the config and settings.ini. */
+function playStatusParts(): string[] {
+  const parts: string[] = []
+  const consoleLabel = config.launch.console === 'series-x' ? 'Series X' : config.launch.console === 'series-s' ? 'Series S' : ''
+  if (consoleLabel) parts.push(consoleLabel)
+  const up = settingValue('upscaler')
+  if (up === 'dlss' || up === 'fsr') {
+    const mode = settingValue('upscaler_mode')
+    parts.push(mode !== 'default' ? `${displayToken(up)} ${formatChoiceLabel(mode)}` : displayToken(up))
+  } else if (up === 'off') {
+    parts.push(t('No upscaler'))
+  }
+  const fg = settingValue('frame_generation')
+  if (fg !== 'default' && fg !== 'off') parts.push(t('generation {n}', { n: displayToken(fg) }))
+  return parts
+}
+
+/** The status word and its dot: green only for ready and running. */
+function playState(): { text: string; dot: string } {
+  if (stopping) return { text: t('Stopping…'), dot: 'warn' }
+  if (process?.active) {
+    if (precompilePhase()) return { text: t('Preparing the game'), dot: 'live' }
+    if (process.kind === 'play') return { text: t('Running'), dot: 'live' }
+    if (process.kind === 'shaders') return { text: t('Preparing Shaders'), dot: 'live' }
+    return { text: t('NV Profile…'), dot: 'live' }
+  }
+  if (starting) return { text: t('Starting…'), dot: 'live' }
+  if (process?.failed) return { text: t('Last run failed'), dot: 'danger' }
+  if (ready) return { text: t('Ready'), dot: 'ok' }
+  return { text: t('Setup required'), dot: 'warn' }
+}
+
+function updatePlayHero(): void {
+  const kicker = el('hero-status')
+  if (kicker) {
+    const state = playState()
+    const parts = [state.text, ...(ready ? playStatusParts() : [])]
+    kicker.innerHTML = `<span class="dot ${state.dot}"></span><span>${esc(parts.join(' · '))}</span>`
+  }
+  const lede = el('hero-lede')
+  if (lede) lede.textContent = heroLede()
+  const prep = el<HTMLButtonElement>('hero-setup-btn')
+  if (prep) {
+    const n = setupProblems().length
+    prep.textContent = n ? t('Prepare the PC · {n} points', { n }) : t('PC Setup')
+  }
+}
+
+function heroLede(): string {
+  if (!ready) return t('One step: show Mandy where the game is. Everything else is set up for you.')
+  const precompile = precompilePhase()
+  if (precompile && process) {
+    const count =
+      precompile.phase === 'pipelines'
+        ? t('Pipelines · {done} / {total}', { done: formatCount(process.done ?? 0), total: formatCount(process.total ?? 0) })
+        : t('Translating the shaders')
+    return precompile.left > 0 ? `${count} · ${t('{left} left', { left: leftText(precompile.left) })}` : count
+  }
+  if (process?.active && process.kind === 'play' && !precompilePhase()) {
+    return t('The game is running. Quick settings apply at the next start.')
+  }
+  const known = stats.known ?? 0
+  const readyCount = stats.ready
+  if (readyCount == null) return t('Quick settings save automatically and apply when the game starts.')
+  if (known > 0 && readyCount >= known) {
+    return t('The {n} pipelines are precompiled: the game starts without compiling shaders on the way.', { n: formatCount(known) })
+  }
+  if (known > 0) {
+    return t('{ready} of {known} pipelines precompiled: the rest are made before the game, at the next start.', {
+      ready: formatCount(readyCount),
+      known: formatCount(known),
+    })
+  }
+  return t('Quick settings save automatically and apply when the game starts.')
+}
+
+function renderIssueInner(): string {
+  const problems = setupProblems()
+  if (!problems.length) return ''
+  const names = problems.map(c => inSentence(t(c.title))).join(', ')
+  return `${icons.alert}<span><b>${esc(problems.length === 1 ? t('1 point to fix') : t('{n} points to fix', { n: problems.length }))}</b>${esc(t(': {names}', { names }))}</span>
+    <button type="button" class="link-btn issue-open" data-tab="Setup">${esc(t('Open'))}</button>`
+}
+
+function updateIssueLine(): void {
+  const line = el('play-issue')
+  if (!line) return
+  const html = renderIssueInner()
+  line.hidden = !html
+  line.innerHTML = html
+}
+
+function statRow(label: string, value: string | null, hint = ''): string {
+  return `<div class="kv"><span>${esc(label)}</span><span class="mono${value ? '' : ' unknown'}"${hint && !value ? ` title="${esc(hint)}"` : ''}>${esc(value ?? '—')}${!value && hint ? `<small>${esc(hint)}</small>` : ''}</span></div>`
+}
+
+function renderPipelinesInner(): string {
+  const known = stats.known ?? null
+  const readyCount = stats.ready ?? null
+  const upToDate = known != null && known > 0 && readyCount != null && readyCount >= known && !precompilePhase()
+  const afterFirst = t('after the first start')
+  const played = stats.lastStopAt ?? stats.lastStartAt ?? null
+  const game = config.paths.gameDir
   return `
-    <span class="fact-item" title="${esc(hardware?.gpu ?? '')}">
-      <span class="dot ok"></span>
-      <span>${esc(gpuLine)}</span>
-    </span>
-    <button type="button" class="fact-item clickable" data-jump-settings="game" title="${esc(config.paths.gameDir)}">
-      ${icons.folder}
-      <span>${esc(gameName)}</span>
-    </button>
-    <button type="button" class="fact-item clickable" data-tab="Runtimes">
-      <span class="dot ${!runtimesChecked ? 'hollow' : rtOk ? 'ok' : 'warn'}"></span>
-      <span>${esc(rtLabel)}</span>
-    </button>`
+    <h2 class="card-h">${esc(t('Pipelines'))}${
+      upToDate ? `<span class="card-state"><span class="dot ok"></span>${esc(t('up to date'))}</span>` : ''
+    }</h2>
+    <div class="fig">${
+      readyCount != null
+        ? `<b>${esc(formatCount(readyCount))}</b><span>${esc(t('precompiled'))}</span>`
+        : `<b class="unknown">—</b><span>${esc(t('counted at the first start'))}</span>`
+    }</div>
+    ${statRow(t('Checked at the last start'), stats.lastCheckSecs != null ? formatSecs(stats.lastCheckSecs) : null, afterFirst)}
+    ${statRow(t('First preparation'), stats.lastFullPrecompileSecs != null ? formatSecs(stats.lastFullPrecompileSecs) : null, afterFirst)}
+    ${statRow(t('Last played'), played != null ? formatAgo(played) : null)}
+    <div class="kv"><span>${esc(t('Game'))}</span><button type="button" class="mono kv-link" data-jump-settings="game" title="${esc(game)}">${esc(game ? shortPath(game) : t('Not set'))}</button></div>`
+}
+
+function updatePipelinesCard(): void {
+  const host = el('pipelines-body')
+  if (host) host.innerHTML = renderPipelinesInner()
+}
+
+/** The rail's "This PC" block: card, video memory, driver, console profile, runtimes. */
+function renderRailPcInner(): string {
+  const vram = hardware?.vramBytes != null ? `${Math.round(hardware.vramBytes / 2 ** 30)} ${t('GB')}` : '—'
+  const verifiedCount = packages.filter(p => p.status === 'Verified').length
+  const totalCount = packages.length
+  const rtText = !runtimesChecked || !totalCount ? '—' : `${verifiedCount} / ${totalCount}`
+  const rtWarn = runtimesChecked && totalCount > 0 && verifiedCount < totalCount
+  const consoleLabel = config.launch.console === 'series-x' ? 'Series X' : 'Series S'
+  return `
+    <h3>${esc(t('This PC'))}</h3>
+    <div title="${esc(hardware?.gpu ?? '')}"><span>${esc(t('Card'))}</span><span>${esc(hardware ? compactGpuName(hardware.gpu).replace(/\s+GPU$/i, '') : '—')}</span></div>
+    <div><span>${esc(t('Video memory'))}</span><span>${esc(vram)}</span></div>
+    <div><span>${esc(t('Driver'))}</span><span>${esc(hardware?.driver ?? '—')}</span></div>
+    <div><span>${esc(t('Profile'))}</span><span>${esc(consoleLabel)}</span></div>
+    <button type="button" data-tab="Runtimes" class="${rtWarn ? 'warn' : ''}"><span>${esc(t('Runtimes'))}</span><span>${esc(rtText)}</span></button>`
 }
 
 function updateFactsBar(): void {
-  const bar = el('play-facts')
-  if (bar) bar.innerHTML = renderFactsBarInner()
+  const rail = el('rail-pc')
+  if (rail) rail.innerHTML = renderRailPcInner()
+  updatePipelinesCard()
+  updatePlayHero()
 }
 
 function renderPlay(): string {
+  const scene = `<div class="hero-scene" aria-hidden="true">${heroScene}</div>`
+  const hero = `
+    <section class="hero" aria-label="${esc(t('Play'))}">
+      ${scene}
+      <div class="hero-copy">
+        <p class="hero-status" id="hero-status"></p>
+        <h1 class="hero-title" id="hero-title">${getPageTitleHtml()}</h1>
+        <p class="hero-lede" id="hero-lede"></p>
+        <div class="hero-actions">
+          <button type="button" class="btn primary big btn-launch" id="topbar-launch" data-action="topbar-launch">${icons.play}<span>${esc(t('Play'))}</span></button>
+          <button type="button" class="btn big ghost" id="hero-setup-btn" data-tab="Setup">${esc(t('PC Setup'))}</button>
+        </div>
+      </div>
+    </section>
+    <div class="issue" id="play-issue" role="status"${setupProblems().length ? '' : ' hidden'}>${renderIssueInner()}</div>`
+
   if (!ready) {
     return `
       <div class="play-stack">
-        ${renderFirstRunSetup()}
-        <footer class="facts-bar" id="play-facts">${renderFactsBarInner()}</footer>
+        ${hero}
+        <div class="play-body">${renderFirstRunSetup()}</div>
       </div>`
   }
 
   return `
     <div class="play-stack">
-      <section class="live-panel" id="hero-telemetry" aria-label="${esc(t('Live game stats'))}" hidden>
-        <div class="live-stat">
-          <span class="live-stat-label">${esc(t('Frame rate'))}</span>
-          <span class="live-stat-val" id="telemetry-fps">—</span>
-        </div>
-        <div class="live-stat">
-          <span class="live-stat-label">${esc(t('Frame time'))}</span>
-          <span class="live-stat-val" id="telemetry-ms">—</span>
-        </div>
-        <div class="live-stat">
-          <span class="live-stat-label">${esc(t('Session'))}</span>
-          <span class="live-stat-val" id="telemetry-elapsed">00:00</span>
-        </div>
-      </section>
-        <div class="shader-drawer" id="shader-drawer" aria-label="${esc(t('Shader preparation'))}" hidden>
-          <div class="shader-drawer-top">
-            <div class="shader-drawer-title">
-              <span class="dot live"></span>
-              <span id="shader-title">${esc(t('Preparing Shaders'))}</span>
-              <span class="shader-drawer-msg" id="shader-msg">${esc(t('Starting…'))}</span>
-            </div>
-            <div class="shader-drawer-right">
-              <span class="shader-pct" id="shader-pct">…</span>
-              <button type="button" class="btn sm" id="shader-cancel" data-action="stop-process">${esc(t('Cancel'))}</button>
-            </div>
+      ${hero}
+      <div class="play-body">
+        <section class="live-panel" id="hero-telemetry" aria-label="${esc(t('Live game stats'))}" hidden>
+          <div class="live-stat">
+            <span class="live-stat-label">${esc(t('Frame rate'))}</span>
+            <span class="live-stat-val" id="telemetry-fps">—</span>
           </div>
-          <div class="progress-track indeterminate" id="shader-track" role="progressbar" aria-label="${esc(t('Shader preparation progress'))}">
-            <div class="progress-fill" id="shader-fill"></div>
+          <div class="live-stat">
+            <span class="live-stat-label">${esc(t('Frame time'))}</span>
+            <span class="live-stat-val" id="telemetry-ms">—</span>
           </div>
-          <dl class="shader-counters" id="shader-counters">
-            <div class="shader-counter"><dt>${esc(t('Translated'))}</dt><dd id="shader-c-translated">—</dd></div>
-            <div class="shader-counter"><dt>${esc(t('Cached'))}</dt><dd id="shader-c-cached">—</dd></div>
-            <div class="shader-counter"><dt>${esc(t('Pipelines'))}</dt><dd id="shader-c-pipelines">—</dd></div>
-            <div class="shader-counter"><dt>${esc(t('Elapsed'))}</dt><dd id="shader-c-elapsed">00:00</dd></div>
-          </dl>
-        </div>
+          <div class="live-stat">
+            <span class="live-stat-label">${esc(t('Session'))}</span>
+            <span class="live-stat-val" id="telemetry-elapsed">00:00</span>
+          </div>
+        </section>
+        <div class="play-grid">
+          <section class="card pipelines-card" aria-label="${esc(t('Pipelines'))}">
+            <div id="pipelines-body">${renderPipelinesInner()}</div>
+            <div class="prep" id="shader-drawer" aria-label="${esc(t('Shader preparation'))}" hidden>
+              <div class="prep-head">
+                <span class="dot live"></span>
+                <span class="prep-title" id="shader-title">${esc(t('Preparing Shaders'))}</span>
+                <span class="prep-pct mono" id="shader-pct">…</span>
+                <button type="button" class="btn sm ghost" id="shader-cancel" data-action="stop-process">${esc(t('Cancel'))}</button>
+              </div>
+              <div class="progress-track indeterminate" id="shader-track" role="progressbar" aria-label="${esc(t('Shader preparation progress'))}">
+                <div class="progress-fill" id="shader-fill"></div>
+              </div>
+              <div class="prep-meta"><span id="shader-msg">${esc(t('Starting…'))}</span><span id="shader-left"></span></div>
+              <dl class="shader-counters" id="shader-counters">
+                <div class="shader-counter"><dt>${esc(t('Translated'))}</dt><dd id="shader-c-translated">—</dd></div>
+                <div class="shader-counter"><dt>${esc(t('Cached'))}</dt><dd id="shader-c-cached">—</dd></div>
+                <div class="shader-counter"><dt>${esc(t('Pipelines'))}</dt><dd id="shader-c-pipelines">—</dd></div>
+                <div class="shader-counter"><dt>${esc(t('Elapsed'))}</dt><dd id="shader-c-elapsed">00:00</dd></div>
+              </dl>
+            </div>
+          </section>
 
-      <section class="quick-card" aria-label="${esc(t('Quick graphics settings'))}">
-        <div class="section-head">
-          <h2 class="section-title">${esc(t('Quick settings'))}</h2>
-          <button type="button" class="link-btn" data-jump-settings="graphics">
-            <span>${esc(t('All settings'))}</span>${icons.arrowRight}
-          </button>
+          <section class="card quick-card" aria-label="${esc(t('Quick graphics settings'))}">
+            <h2 class="card-h">${esc(t('Quick settings'))}
+              <button type="button" class="link-btn" data-jump-settings="graphics">${esc(t('All settings'))}</button>
+            </h2>
+            <div id="quick-graphics-body">${renderQuickGraphicsInner()}</div>
+          </section>
         </div>
-        <div id="quick-graphics-body">${renderQuickGraphicsInner()}</div>
-      </section>
-
-      <footer class="facts-bar" id="play-facts">${renderFactsBarInner()}</footer>
+      </div>
     </div>`
 }
 
@@ -2040,11 +2224,12 @@ function drawSettingsTabContent(): void {
   const host = el('settings-content')
   if (!host) return
 
-  // Update underline tabs active state
+  // The sub-tab column: active tab and modified counts
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-settings-tab]')) {
     const active = btn.dataset.settingsTab === settingsTab
     btn.setAttribute('aria-selected', String(active))
   }
+  updateSettingsTabCounts()
 
   // Update Reset Tab button label/visibility
   const resetBtn = el<HTMLButtonElement>('reset-tab-btn')
@@ -2205,24 +2390,68 @@ function drawSettingsTabContent(): void {
     ${sections || `<div class="empty-state">${esc(t('No advanced settings match “{search}”.', { search: search.trim() }))}</div>`}`
 }
 
+/** How many settings of a settings tab differ from their default (null: the tab has no such count). */
+function settingsTabModifiedCount(id: SettingsTab): number | null {
+  const counted = (keys: string[]): number =>
+    keys.filter(key => (definitions.has(key) || launchFields.some(f => f.key === key)) && isFieldModified(key)).length
+  switch (id) {
+    case 'graphics':
+      return counted([...graphicsTabFields, ...postfxFields])
+    case 'upscaling':
+      return counted(upscalingTabFields)
+    case 'game':
+      return counted(gameTabLaunchFields)
+    case 'advanced':
+      return (
+        counted([...advancedEngineFields, ...advancedOverrideFields]) +
+        [...definitions.values()].filter(def => def.advanced && !def.launchOnly && isTitleModified(def.key)).length +
+        ((config.launch.advanced ?? '').trim() ? 1 : 0)
+      )
+    default:
+      return null
+  }
+}
+
+function updateSettingsTabCounts(): void {
+  for (const item of settingsTabs) {
+    const host = el('settings-count-' + item.id)
+    if (!host) continue
+    const n = settingsTabModifiedCount(item.id)
+    host.textContent = n == null ? '' : String(n)
+  }
+}
+
+/** The page head's buttons for the current page (Settings: save state and reset; PC Setup: recheck and fix all). */
+function renderPageActions(): string {
+  if (tab === 'Settings') {
+    return `
+      <span class="sync-pill" id="settings-sync-pill"><span class="dot ok"></span><span>${esc(t('Auto-saved'))}</span></span>
+      <button type="button" class="btn" id="reset-tab-btn" data-action="reset-tab">${icons.revert}<span>${esc(t('Reset tab'))}</span></button>`
+  }
+  if (tab === 'Setup') {
+    const fixable = setupChecks.filter(c => c.fix && c.id !== 'gpu' && c.id !== 'driver')
+    return `
+      <button type="button" class="btn" data-action="setup-recheck"${setupLoading ? ' disabled' : ''}>${icons.refresh}<span>${esc(t('Recheck'))}</span></button>
+      <button type="button" class="btn primary" data-action="setup-apply-all"${!fixable.length || setupBusy || setupLoading ? ' disabled' : ''}>
+        <span>${esc(fixable.length ? t('Fix all ({n})', { n: fixable.length }) : t('Nothing to fix'))}</span>
+      </button>`
+  }
+  return ''
+}
+
 function renderSettings(): string {
   return `
-    <div class="settings-shell">
-      <div class="tabs-row">
-        <div class="underline-tabs" role="tablist" aria-label="${esc(t('Settings categories'))}">
-          ${settingsTabs
-            .map(
-              item => `<button type="button" class="underline-tab" role="tab" data-settings-tab="${item.id}" aria-selected="${settingsTab === item.id}">${esc(item.label)}</button>`,
-            )
-            .join('')}
-        </div>
-        <div class="settings-header-right">
-          <span class="sync-pill" id="settings-sync-pill"><span class="dot ok"></span><span>${esc(t('Auto-saved'))}</span></span>
-          <button type="button" class="link-btn quiet" id="reset-tab-btn" data-action="reset-tab">
-            ${icons.revert}<span>${esc(t('Reset tab'))}</span>
-          </button>
-        </div>
-      </div>
+    <div class="settings-split">
+      <nav class="sub-nav" role="tablist" aria-orientation="vertical" aria-label="${esc(t('Settings categories'))}">
+        ${settingsTabs
+          .map(
+            item => `<button type="button" class="sub-tab" role="tab" data-settings-tab="${item.id}" aria-selected="${settingsTab === item.id}">
+              <span>${esc(item.label)}</span><span class="mono sub-count" id="settings-count-${item.id}"></span>
+            </button>`,
+          )
+          .join('')}
+        <p class="sub-note">${esc(t('The number counts the modified settings; a dot marks them in the list.'))}</p>
+      </nav>
       <div class="settings-content" id="settings-content"></div>
     </div>`
 }
@@ -2714,7 +2943,10 @@ function renderPane(): void {
   if (!canvas || !pane) return
 
   canvas.classList.toggle('is-console', tab === 'Console')
+  canvas.classList.toggle('is-play', tab === 'Play')
   pane.setAttribute('aria-labelledby', 'tab-' + tab)
+  const actions = el('page-actions')
+  if (actions) actions.innerHTML = renderPageActions()
 
   switch (tab) {
     case 'Play':
@@ -3229,6 +3461,8 @@ let setupChecks: SetupCheck[] = []
 let setupLoading = false
 let setupBusy: string | null = null
 let setupResults: Record<string, string> = {}
+/** When the last check came back (ms), for the check log. */
+let setupCheckedAt: number | null = null
 let saveSources: SaveSource[] | null = null
 let savesExtra: string | null = null
 
@@ -3257,6 +3491,7 @@ async function refreshSetup(): Promise<void> {
         : Promise.resolve([] as SaveSource[]),
     ])
     setupChecks = checks
+    setupCheckedAt = Date.now()
     saveSources = saves
   } catch (error) {
     setNotice(error, true)
@@ -3270,9 +3505,11 @@ async function refreshSetup(): Promise<void> {
 function updateSetupBadge(): void {
   const badge = el('nav-badge-setup')
   if (!badge) return
-  const problems = setupChecks.filter(c => c.status === 'bad' || c.status === 'warn').length
+  const problems = setupProblems().length
   badge.hidden = problems === 0
   badge.textContent = String(problems)
+  updateIssueLine()
+  updatePlayHero()
 }
 
 async function applySetupFix(id: string): Promise<boolean> {
@@ -3321,41 +3558,71 @@ async function applyAllSetupFixes(): Promise<void> {
   )
 }
 
+/** A Mesuré / Attendu value in the interface's language. */
+function factText(fact: SetupFact | null | undefined): string {
+  return fact ? t(fact.text, fact.vars) : ''
+}
+
+function setupStateLabel(check: SetupCheck): string {
+  return check.status === 'ok'
+    ? t('In order')
+    : check.status === 'bad'
+      ? t('Fix needed')
+      : check.status === 'warn'
+        ? t('Recommended')
+        : t('Info')
+}
+
 function renderSetupRow(check: SetupCheck): string {
-  const dot = check.status === 'ok' ? 'ok' : check.status === 'info' ? 'hollow' : 'warn'
-  const label =
-    check.status === 'ok'
-      ? t('OK')
-      : check.status === 'bad'
-        ? t('Fix needed')
-        : check.status === 'warn'
-          ? t('Recommended')
-          : t('Info')
+  const tone = check.status === 'ok' ? 'ok' : check.status === 'info' ? 'info' : 'warn'
   const busy = setupBusy === check.id
   const result = setupResults[check.id]
   const flags = [check.admin ? t('asks for admin') : '', check.reboot ? t('needs a restart') : ''].filter(Boolean).join(' · ')
+  const measured = factText(check.measured)
+  const expected = factText(check.expected)
+  const showDetail = check.status !== 'ok' || !measured
   return `
-    <article class="runtime-row setup-row" data-status="${esc(check.status)}">
-      <div class="runtime-info">
-        <div class="runtime-title-line">
-          <span class="dot ${dot}"></span>
-          <h2 class="runtime-title">${esc(t(check.title))}</h2>
-          <span class="runtime-tag setup-tag-${esc(check.status)}">${esc(label)}</span>
-        </div>
-        <p class="runtime-detail">${esc(t(check.detail))}</p>
-        ${result ? `<p class="runtime-files-note">${esc(result)}</p>` : ''}
+    <div class="tr" role="row" data-status="${esc(check.status)}">
+      <span class="tr-icon ${tone}">${check.status === 'ok' ? icons.check : check.status === 'info' ? icons.info : icons.alert}</span>
+      <div class="tr-title" title="${esc(t(check.detail))}">
+        <b>${esc(t(check.title))}</b>
+        ${showDetail ? `<small>${esc(t(check.detail))}</small>` : ''}
+        ${result ? `<small class="tr-result">${esc(result)}</small>` : ''}
       </div>
-      <div class="runtime-actions">
-        ${
-          check.fix
-            ? `<button type="button" class="btn sm ${check.status === 'bad' ? 'primary' : ''}" data-action="setup-fix" data-fix="${esc(check.id)}"${busy || setupBusy ? ' disabled' : ''} title="${esc(flags)}">
-                ${busy ? icons.refresh : icons.check}<span>${esc(busy ? t('Applying…') : t(check.fix))}</span>
-              </button>`
-            : ''
-        }
-        ${flags && check.fix ? `<span class="setup-flags">${esc(flags)}</span>` : ''}
-      </div>
-    </article>`
+      <span class="mono tr-measured">${esc(measured || '—')}</span>
+      <span class="mono tr-expected">${esc(expected || '—')}</span>
+      <span class="tr-state ${tone}">${esc(setupStateLabel(check))}</span>
+      <span class="tr-act">${
+        check.fix
+          ? `<button type="button" class="btn sm ${check.status === 'bad' ? 'primary' : ''}" data-action="setup-fix" data-fix="${esc(check.id)}"${busy || setupBusy ? ' disabled' : ''} title="${esc(flags)}">
+              <span>${esc(busy ? t('Applying…') : t(check.fix))}</span>
+            </button>
+            ${flags ? `<small class="setup-flags">${esc(flags)}</small>` : ''}`
+          : ''
+      }</span>
+    </div>`
+}
+
+/** The last check's log: when it came back, each check's id, its state and what it read. */
+function renderSetupLog(): string {
+  if (!setupChecks.length || setupCheckedAt == null) return ''
+  const time = new Date(setupCheckedAt)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const stamp = `${pad(time.getHours())}:${pad(time.getMinutes())}:${pad(time.getSeconds())}`
+  const width = Math.max(...setupChecks.map(c => c.id.length))
+  const lines = setupChecks
+    .map(check => {
+      const word = check.status === 'ok' ? t('ok') : check.status === 'info' ? t('info') : t('to do')
+      const cls = check.status === 'ok' ? 'o' : check.status === 'info' ? '' : 'w'
+      const what = factText(check.measured) || t(check.detail)
+      return `<div><span class="t">${stamp}</span>  ${esc(check.id.padEnd(width))}  <span class="${cls}">${esc(word.padEnd(8))}</span>${esc(what)}</div>`
+    })
+    .join('')
+  return `
+    <section class="log" aria-label="${esc(t('Check log'))}">
+      <h2>${esc(t('Check log'))}<span class="mono">${esc(formatAgo(setupCheckedAt / 1000))}</span></h2>
+      ${lines}
+    </section>`
 }
 
 function renderSaves(): string {
@@ -3405,45 +3672,16 @@ function renderSaves(): string {
 }
 
 function renderSetup(): string {
-  const problems = setupChecks.filter(c => c.status === 'bad' || c.status === 'warn')
-  const fixable = setupChecks.filter(c => c.fix && c.id !== 'gpu' && c.id !== 'driver')
-  const needsAdmin = fixable.some(c => c.admin)
   const list = setupChecks.length
     ? setupChecks.map(renderSetupRow).join('')
     : `<div class="empty-state">${esc(setupLoading ? t('Checking your PC…') : t('Press Recheck to check your PC.'))}</div>`
   return `
-    <div class="runtimes-stack">
-      <section class="runtimes-header-bar">
-        <div class="runtimes-summary">
-          <div class="runtimes-summary-top">
-            <span class="card-title">${esc(t('PC Setup'))}</span>
-            <span class="readiness-pill">
-              <span class="dot ${problems.length ? 'warn' : setupChecks.length ? 'ok' : 'hollow'}"></span>
-              <span>${esc(
-                setupLoading
-                  ? t('Checking…')
-                  : problems.length
-                    ? t('{n} to look at', { n: problems.length })
-                    : setupChecks.length
-                      ? t('All good')
-                      : t('Not checked'),
-              )}</span>
-            </span>
-          </div>
-          <div class="runtimes-dir"><span class="runtimes-dir-text">${esc(
-            needsAdmin
-              ? t('Some fixes ask for administrator approval once. Nothing changes until you press a button.')
-              : t('Nothing changes until you press a button.'),
-          )}</span></div>
-        </div>
-        <div class="runtimes-top-actions">
-          <button type="button" class="btn sm" data-action="setup-recheck"${setupLoading ? ' disabled' : ''}>${icons.refresh}<span>${esc(t('Recheck'))}</span></button>
-          <button type="button" class="btn primary" data-action="setup-apply-all"${!fixable.length || setupBusy || setupLoading ? ' disabled' : ''}>
-            ${icons.check}<span>${esc(fixable.length ? t('Apply all recommended ({n})', { n: fixable.length }) : t('Nothing to fix'))}</span>
-          </button>
-        </div>
+    <div class="setup-stack">
+      <section class="table" role="table" aria-label="${esc(t('PC checks'))}">
+        <div class="tr th" role="row"><span></span><span>${esc(t('Check'))}</span><span>${esc(t('Measured'))}</span><span>${esc(t('Expected'))}</span><span>${esc(t('State'))}</span><span></span></div>
+        ${list}
       </section>
-      <section class="card" aria-label="${esc(t('PC checks'))}">${list}</section>
+      ${renderSetupLog()}
       ${renderSaves()}
     </div>`
 }
@@ -3668,20 +3906,22 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
  * ============================================================================ */
 
 function drawUpdateUi(): void {
-  const version = boot?.appVersion || '0.2.0'
+  const version = boot?.appVersion || ''
+  // "1.9.0-beta.2" reads "1.9.0 beta.2" under the name.
+  const shown = version.replace('-', ' ')
   const railBtn = el<HTMLButtonElement>('rail-update-btn')
   if (railBtn) {
     railBtn.disabled = updateChecking || updateInstalling
     railBtn.classList.toggle('has-update', Boolean(updateInfo?.updateAvailable))
     if (updateInstalling) {
-      railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">${esc(t('Updating…'))}</span>`
+      railBtn.innerHTML = `<span class="rail-update-label">${esc(t('Updating…'))}</span>`
     } else if (updateChecking) {
-      railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">${esc(t('Checking…'))}</span>`
+      railBtn.innerHTML = `<span class="rail-update-ver">${esc(shown)}</span><span class="rail-update-label">${esc(t('Checking…'))}</span>`
     } else if (updateInfo?.updateAvailable) {
-      railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">${esc(t('Update v{version}', { version: updateInfo.latestVersion }))}</span>`
+      railBtn.innerHTML = `<span class="rail-update-label">${esc(t('Update v{version}', { version: updateInfo.latestVersion }))}</span>`
       railBtn.title = t('Mandy v{version} is available — click to install', { version: updateInfo.latestVersion })
     } else {
-      railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">${esc(t('Check updates'))}</span>`
+      railBtn.innerHTML = `<span class="rail-update-ver">${esc(shown)}</span>`
       railBtn.title = t('Mandy v{version} — check for updates (GitHub, mirror git.gtahub.st)', { version })
     }
   }
@@ -4244,19 +4484,16 @@ async function syncWindowMaxState(): Promise<void> {
 function mountShell(): void {
   app.innerHTML = `
     <div class="app-frame" id="app-frame">
-      <div class="titlebar" data-tauri-drag-region>
-        <div class="win-controls" aria-label="${esc(t('Window controls'))}">
-          <button type="button" class="win-btn" data-action="win-min" title="${esc(t('Minimize'))}" aria-label="${esc(t('Minimize window'))}">${icons.winMin}</button>
-          <button type="button" class="win-btn" id="win-max-btn" data-action="win-max" title="${esc(t('Maximize'))}" aria-label="${esc(t('Maximize window'))}">${icons.winMax}</button>
-          <button type="button" class="win-btn close" data-action="win-close" title="${esc(t('Close'))}" aria-label="${esc(t('Close window'))}">${icons.winClose}</button>
-        </div>
-      </div>
-
       <div class="shell">
         <aside class="rail" aria-label="${esc(t('Launcher navigation'))}">
-          <div class="wordmark" data-tauri-drag-region aria-label="Mandy">
-            <span class="wordmark-name" data-tauri-drag-region>Mandy</span>
-            <span class="wordmark-by" data-tauri-drag-region>Lanceur</span>
+          <div class="brand" data-tauri-drag-region>
+            <img class="brand-logo" src="${logoUrl}" alt="" data-tauri-drag-region>
+            <div class="brand-text" data-tauri-drag-region>
+              <span class="brand-name" data-tauri-drag-region>Mandy</span>
+              <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="${esc(t("Check for updates (Mandy's releases)"))}">
+                <span class="rail-update-ver"></span>
+              </button>
+            </div>
           </div>
           <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="${esc(t('Primary views'))}">
             ${TABS.map(
@@ -4274,25 +4511,37 @@ function mountShell(): void {
             ).join('')}
           </nav>
           <div class="rail-footer">
-            <div class="rail-links">
-              <button type="button" class="rail-link releases" data-action="open-link" data-link="mandy-releases" title="${esc(t("Mandy's releases"))}">
-                <span class="rail-link-icon">${icons.chat}</span>
-                <span class="rail-link-text"><strong>Mandy</strong><small>${esc(t('Releases and news'))}</small></span>
-              </button>
-            </div>
-            <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="${esc(t("Check for updates (Mandy's releases)"))}">
-              <span class="rail-update-ver">v0.2.0</span>
-              <span class="rail-update-label">${esc(t('Check updates'))}</span>
+            <button type="button" class="rail-status" data-action="rail-status" title="${esc(t('Show details'))}">
+              <span class="dot" id="rail-status-dot"></span>
+              <span class="rail-status-text" id="rail-status-text" aria-live="polite">${esc(t('Initializing…'))}</span>
+              <span class="live-chip" id="topbar-live-chip" hidden>
+                <span class="dot live"></span>
+                <span class="live-chip-label" id="topbar-live-label"></span>
+              </span>
             </button>
+            <button type="button" class="rail-link" data-action="open-link" data-link="mandy-releases" title="${esc(t("Mandy's releases"))}">
+              ${icons.chat}<span>${esc(t('Releases and news'))}</span>
+            </button>
+            <div class="rail-pc" id="rail-pc"></div>
           </div>
         </aside>
 
         <div class="workspace">
+          <div class="titlebar" data-tauri-drag-region>
+            <div class="win-controls" aria-label="${esc(t('Window controls'))}">
+              <button type="button" class="win-btn" data-action="win-min" title="${esc(t('Minimize'))}" aria-label="${esc(t('Minimize window'))}">${icons.winMin}</button>
+              <button type="button" class="win-btn" id="win-max-btn" data-action="win-max" title="${esc(t('Maximize'))}" aria-label="${esc(t('Maximize window'))}">${icons.winMax}</button>
+              <button type="button" class="win-btn close" data-action="win-close" title="${esc(t('Close'))}" aria-label="${esc(t('Close window'))}">${icons.winClose}</button>
+            </div>
+          </div>
           <main class="canvas" id="canvas">
             <div class="canvas-inner">
               <header class="page-head">
-                <h1 class="page-title" id="topbar-title">${esc(t('Play'))}</h1>
-                <p class="page-meta" id="topbar-meta"></p>
+                <div class="page-head-text">
+                  <h1 class="page-title" id="topbar-title">${esc(t('Play'))}</h1>
+                  <p class="page-meta" id="topbar-meta"></p>
+                </div>
+                <div class="page-actions" id="page-actions"></div>
               </header>
               <div class="update-banner" id="update-banner" role="region" aria-label="${esc(t('Mandy update'))}" hidden></div>
               <div class="notice" id="notice" role="status" hidden></div>
@@ -4301,20 +4550,6 @@ function mountShell(): void {
           </main>
         </div>
       </div>
-
-      <footer class="actionbar">
-        <button type="button" class="foot-status" data-action="rail-status" title="${esc(t('Show details'))}">
-          <span class="dot" id="rail-status-dot"></span>
-          <span class="rail-status-text" id="rail-status-text" aria-live="polite">${esc(t('Initializing…'))}</span>
-          <span class="live-chip" id="topbar-live-chip" hidden>
-            <span class="dot live"></span>
-            <span class="live-chip-label" id="topbar-live-label"></span>
-          </span>
-        </button>
-        <button type="button" class="btn primary btn-launch" id="topbar-launch" data-action="topbar-launch">
-          ${icons.play}<span>${esc(t('Play'))}</span>
-        </button>
-      </footer>
     </div>
 
     <div class="drawer-backdrop" id="drawer-backdrop"></div>
@@ -4371,6 +4606,10 @@ async function main(): Promise<void> {
       updateConsoleFilterCounts()
       if (tab === 'Console') appendConsoleLines(stamped)
     }),
+    listen<LauncherStats>('launcher-stats', ({ payload }) => {
+      stats = payload ?? {}
+      updateFactsBar()
+    }),
     listen<RuntimeProgress>('runtime-progress', ({ payload }) => {
       runtimeProgress = payload
       updateTopbarLiveChip()
@@ -4385,6 +4624,15 @@ async function main(): Promise<void> {
   applyThemeToDocument(config.theme)
   wireEvents()
   renderPane()
+  updateFactsBar()
+  void invoke<LauncherStats>('launcher_stats')
+    .then(result => {
+      stats = result ?? {}
+      updateFactsBar()
+    })
+    .catch(() => {
+      // No record yet: the card shows its dashes.
+    })
   void syncWindowMaxState()
   void applyUiScale()
   window.addEventListener('resize', () => {

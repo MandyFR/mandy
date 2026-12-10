@@ -1,10 +1,10 @@
 """Checks the launcher's French table (src/i18n/fr.json) against the texts the interface shows.
 
 Every text passed to t('...') in src/*.ts, and every text from the Rust side that the interface translates when it
-shows it (the settings' labels, descriptions and choices, the runtimes' details, the PC checks' titles, fixes and
-fixed details), must have an entry. Prints the missing ones, the entries nothing uses any more, the entries kept in
-English on purpose (same text) and the ones whose {placeholders} differ. Exits 1 when an entry is missing or a
-placeholder differs.
+shows it (the settings' labels, descriptions and choices, the runtimes' details, the PC checks' titles, fixes,
+fixed details and Measured / Expected templates), must have an entry. Prints the missing ones, the entries nothing
+uses any more, the entries kept in English on purpose (same text) and the ones whose {placeholders} differ. Exits 1
+when an entry is missing or a placeholder differs.
 
     python -I launcher/scripts/check_i18n.py
 """
@@ -110,6 +110,11 @@ def rust_keys():
         if m.group(2):
             keys.setdefault(unescape_rust(m.group(2)), where)
         keys.setdefault(unescape_rust(m.group(3)), where)
+    # The Measured / Expected templates (fact("...", [...])); one made of placeholders only has nothing to translate.
+    for m in re.finditer(r"\bfact\(\s*" + RUST_STR, pcsetup):
+        text = unescape_rust(m.group(1))
+        if re.search(r"[A-Za-z]", re.sub(r"\{\w+\}", "", text)):
+            keys.setdefault(text, where + " (fact)")
     return keys
 
 

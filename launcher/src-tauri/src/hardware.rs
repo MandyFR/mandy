@@ -7,6 +7,19 @@ pub struct Hardware {
     vram_bytes: Option<usize>,
     logical_cores: usize,
     os: String,
+    /// The display driver's version: NVIDIA's own numbering (572.16) on NVIDIA cards, Windows' user-mode driver
+    /// version (a.b.c.d) on the others.
+    driver: Option<String>,
+}
+
+/// The driver version as the card's maker numbers it, from Windows' user-mode driver version.
+pub(crate) fn driver_text(vendor: u32, umd: u64) -> String {
+    if vendor == 0x10de {
+        let (major, minor) = crate::pcsetup::nvidia_version(umd);
+        format!("{major}.{minor:02}")
+    } else {
+        format!("{}.{}.{}.{}", umd >> 48, (umd >> 32) & 0xffff, (umd >> 16) & 0xffff, umd & 0xffff)
+    }
 }
 
 impl Hardware {
@@ -23,7 +36,8 @@ pub fn detect() -> Hardware {
         Win32::{
             Graphics::Dxgi::{
                 CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
-                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6,
+                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
+                IDXGIFactory6,
             },
             System::SystemInformation::OSVERSIONINFOW,
         },
@@ -55,10 +69,17 @@ pub fn detect() -> Hardware {
                             )
                             .ok()
                     })
-                    .filter_map(|adapter| adapter.GetDesc1().ok())
-                    .find(|desc| desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
+                    .filter_map(|adapter| adapter.GetDesc1().ok().map(|desc| (adapter, desc)))
+                    .find(|(_, desc)| desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
             })
     };
+    // The user-mode driver version DXGI reports for the device interface.
+    let driver = adapter.as_ref().and_then(|(adapter, desc)| {
+        unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
+            .ok()
+            .map(|umd| driver_text(desc.VendorId, umd as u64))
+    });
+    let adapter = adapter.map(|(_, desc)| desc);
     let os = if unsafe { RtlGetVersion(&mut version) }.is_ok() {
         let name = if version.dwBuildNumber >= 22000 {
             "Windows 11"
@@ -81,6 +102,7 @@ pub fn detect() -> Hardware {
         vram_bytes: adapter.map(|desc| desc.DedicatedVideoMemory),
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
         os,
+        driver,
     }
 }
 
@@ -91,5 +113,19 @@ pub fn detect() -> Hardware {
         vram_bytes: None,
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
         os: std::env::consts::OS.to_owned(),
+        driver: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn driver_versions_read_as_their_maker_numbers_them() {
+        // 32.0.15.7216: NVIDIA 572.16
+        let umd = (32u64 << 48) | (15 << 16) | 7216;
+        assert_eq!(driver_text(0x10de, umd), "572.16");
+        assert_eq!(driver_text(0x1002, (31u64 << 48) | (24 << 16) | 30011), "31.0.24.30011");
     }
 }
