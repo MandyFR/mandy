@@ -48,7 +48,7 @@ fn mark_of(s: &State, item: Item) -> Mark {
         Item::Console if super::menu::console_fixed() => Mark::Info,
         Item::Style | Item::See | Item::Text => Mark::Live,
         Item::Heap | Item::Console | Item::KeyboardDriving => Mark::Restart,
-        Item::Export | Item::Import | Item::Restart => Mark::Info,
+        Item::Export | Item::Import | Item::Restart | Item::Recommend => Mark::Info,
     }
 }
 
@@ -95,6 +95,10 @@ fn status_of(notes: &[String], tone: Tone) -> Vec<(String, Tone)> {
 
 /// The menu as cards, for the tab and row the cursor is on.
 pub(super) fn menu_view(s: &State) -> MenuView {
+    // The recommended settings under review take the whole menu.
+    if let Some(r) = &s.menu.review {
+        return super::recommend::card_view(r, s.menu.look.pad);
+    }
     let tabs = look::tabs(s);
     let v = look::view(s);
     let tab = v.tab.min(tabs.len().saturating_sub(1));
@@ -413,6 +417,14 @@ fn row_of(v: &MenuView, entry: usize) -> Option<usize> {
 /// the menu took it, and whether the menu changed (to be shown again).
 fn mouse_on(s: &mut State, act: MouseAct, hit: Option<Hit>, spot: Option<Spot>) -> (bool, bool) {
     use super::menu::{BACK, CONFIRM, LEFT, RIGHT};
+    if s.menu.review.is_some() {
+        let lit = act == MouseAct::Move && s.menu.look.hover != spot;
+        if lit {
+            s.menu.look.hover = spot;
+        }
+        let changed = super::recommend::mouse(s, act, hit);
+        return (act != MouseAct::Move, lit || changed);
+    }
     match act {
         MouseAct::Move => {
             let changed = s.menu.look.hover != spot;
