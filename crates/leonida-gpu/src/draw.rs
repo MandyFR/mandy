@@ -1885,7 +1885,8 @@ impl<T> Picks<T> {
     }
 
     /// Updates `slot` to `now`, skipping all index/span mutations when nothing
-    /// changed.
+    /// changed. (The pass calls [`Self::update_with`] with its switch.)
+    #[cfg(test)]
     fn update(&mut self, slot: u32, now: Option<Picked<T>>) {
         self.update_with(slot, now, true);
     }
@@ -1908,7 +1909,9 @@ impl<T> Picks<T> {
 
     /// Returns the cached snapshot of `(shadow, min_from, max_to)` for every
     /// copy in `spans`, rebuilding only when a span was added, removed, or
-    /// changed its outer endpoints.
+    /// changed its outer endpoints. (The pass calls
+    /// [`Self::published_spans_with`] with its switch.)
+    #[cfg(test)]
     fn published_spans(&mut self) -> std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]> {
         self.published_spans_with(true)
     }
