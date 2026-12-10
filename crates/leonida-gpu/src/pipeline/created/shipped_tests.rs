@@ -20,6 +20,8 @@ const PIXEL: &[u8] = b"hand-made pixel stand-in, not a shader";
 const COMPUTE: &[u8] = b"hand-made compute stand-in, not a shader";
 const ABSENT: &[u8] = b"hand-made pixel stand-in that no game holds";
 const OWN: &[u8] = b"hand-made pixel stand-in of the player's own";
+/// The game an import is made against, as the caller names it.
+const GAME: &str = "a game's files";
 
 fn short(container: &[u8]) -> u64 {
     u64::from_be_bytes(blake3::hash(container).as_bytes()[..8].try_into().unwrap())
@@ -515,7 +517,7 @@ fn an_import_adds_the_records_the_player_lacks_and_their_containers_once() {
     std::fs::write(dir.join(SHADERS_FILE), file_of(SHADERS_TAG, &[VERTEX, OWN])).unwrap();
     let shipped = file_of(TAG, &[&r1, &r2, &r3, &r4]);
 
-    let mut import = Import::plan(&dir, shipped.clone()).unwrap();
+    let mut import = Import::plan(&dir, shipped.clone(), GAME).unwrap();
     assert_eq!(import.still_needed(), 3);
     assert!(import.needs(short(PIXEL)) && !import.needs(short(VERTEX)));
     assert!(!import.take(OWN).unwrap(), "not named by a record to add");
@@ -536,7 +538,7 @@ fn an_import_adds_the_records_the_player_lacks_and_their_containers_once() {
     let keys: HashSet<String> = [&r4, &r5, &r1, &r2].iter().map(|b| key_of_body(b)).collect();
     assert_eq!(read.keys, keys);
 
-    let again = Import::plan(&dir, shipped).unwrap();
+    let again = Import::plan(&dir, shipped, GAME).unwrap();
     assert_eq!(again.still_needed(), 0);
     assert_eq!(again.finish().unwrap(), Imported { shipped: 4, known: 3, missing_before: 1, ..Imported::default() });
     let _ = std::fs::remove_dir_all(&dir);
@@ -550,7 +552,7 @@ fn an_import_into_a_fresh_folder_makes_both_files_and_a_dry_run_writes_nothing()
     let (vertex, pixel, compute) = (shader("vertex", VERTEX), shader("pixel", PIXEL), shader("compute", COMPUTE));
     let (r1, r2) = (creation(&[&vertex, &pixel], Some(3)), creation(&[&compute], None));
     let shipped = file_of(TAG, &[&r1, &r2]);
-    let import = Import::plan(&dir, shipped.clone()).unwrap();
+    let import = Import::plan(&dir, shipped.clone(), GAME).unwrap();
     assert_eq!(
         import.dry(&HashSet::from([short(VERTEX), short(PIXEL)])),
         Imported { shipped: 2, wanted: 2, needed: 3, containers: 2, added: 1, missing: 1, ..Imported::default() }
@@ -580,31 +582,190 @@ fn an_import_leaves_a_file_it_does_not_read_as_it_is() {
         let dir = temp_dir("other-tag");
         let other = b"NOTATAG1\x02\x00\x00\x00\x00\x00".to_vec();
         std::fs::write(dir.join(file), &other).unwrap();
-        assert!(Import::plan(&dir, shipped.clone()).is_err(), "{file}");
+        assert!(Import::plan(&dir, shipped.clone(), GAME).is_err(), "{file}");
         assert_eq!(std::fs::read(dir.join(file)).unwrap(), other, "{file}");
         let _ = std::fs::remove_dir_all(&dir);
     }
     let dir = temp_dir("bad-shipped");
-    assert!(Import::plan(&dir, b"NOTATAG1".to_vec()).is_err(), "a shipped list of another kind");
+    assert!(Import::plan(&dir, b"NOTATAG1".to_vec(), GAME).is_err(), "a shipped list of another kind");
     let mut torn = shipped.clone();
     torn.pop();
-    assert!(Import::plan(&dir, torn).is_err(), "a shipped list cut short");
+    assert!(Import::plan(&dir, torn, GAME).is_err(), "a shipped list cut short");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A list another program appended to after the plan read it is not
-/// written over: the import stops with an error and the other's records
-/// stay.
+/// A list another program appended to, or rewrote at the same length,
+/// after the plan read it is not written over: the import stops with an
+/// error and the other's records stay.
 #[test]
 fn an_import_keeps_records_appended_to_the_list_meanwhile() {
-    let dir = temp_dir("meanwhile");
-    let (compute, own) = (shader("compute", COMPUTE), shader("pixel", OWN));
-    let (ours, theirs) = (creation(&[&compute], None), creation(&[&own], None));
-    std::fs::write(dir.join(SHADERS_FILE), file_of(SHADERS_TAG, &[COMPUTE, OWN])).unwrap();
-    let import = Import::plan(&dir, file_of(TAG, &[&ours])).unwrap();
-    assert_eq!(import.still_needed(), 0);
-    std::fs::write(dir.join(FILE), file_of(TAG, &[&theirs])).unwrap();
-    assert!(import.finish().is_err());
-    assert_eq!(std::fs::read(dir.join(FILE)).unwrap(), file_of(TAG, &[&theirs]));
+    let (compute, own, vertex) = (shader("compute", COMPUTE), shader("pixel", OWN), shader("vertex", VERTEX));
+    let (ours, theirs, mine) = (creation(&[&compute], None), creation(&[&own], None), creation(&[&vertex], None));
+    assert_eq!(theirs.len(), mine.len());
+    for before in [None, Some(&mine)] {
+        let dir = temp_dir("meanwhile");
+        std::fs::write(dir.join(SHADERS_FILE), file_of(SHADERS_TAG, &[COMPUTE, OWN, VERTEX])).unwrap();
+        if let Some(mine) = before {
+            std::fs::write(dir.join(FILE), file_of(TAG, &[mine])).unwrap();
+        }
+        let import = Import::plan(&dir, file_of(TAG, &[&ours]), GAME).unwrap();
+        assert_eq!(import.still_needed(), 0);
+        std::fs::write(dir.join(FILE), file_of(TAG, &[&theirs])).unwrap();
+        assert!(import.finish().is_err(), "{}", before.is_some());
+        assert_eq!(std::fs::read(dir.join(FILE)).unwrap(), file_of(TAG, &[&theirs]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A store another program appended to, or rewrote at the same length,
+/// after the plan read it is not written over.
+#[test]
+fn a_store_changed_since_the_plan_is_not_written_over() {
+    const SAME_LENGTH: &[u8] = b"hand-made VERTEX stand-in, not a shader";
+    assert_eq!(SAME_LENGTH.len(), VERTEX.len());
+    let pixel = shader("pixel", PIXEL);
+    let needs_pixel = creation(&[&pixel], None);
+    for theirs in [file_of(SHADERS_TAG, &[VERTEX, OWN]), file_of(SHADERS_TAG, &[SAME_LENGTH])] {
+        let dir = temp_dir("store-changed");
+        std::fs::write(dir.join(SHADERS_FILE), file_of(SHADERS_TAG, &[VERTEX])).unwrap();
+        let mut import = Import::plan(&dir, file_of(TAG, &[&needs_pixel]), GAME).unwrap();
+        assert!(import.needs(short(PIXEL)));
+        std::fs::write(dir.join(SHADERS_FILE), &theirs).unwrap();
+        assert!(import.take(PIXEL).is_err());
+        assert_eq!(std::fs::read(dir.join(SHADERS_FILE)).unwrap(), theirs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A shipped key met twice is added once.
+#[test]
+fn a_shipped_key_met_twice_is_added_once() {
+    let dir = temp_dir("twice");
+    let compute = shader("compute", COMPUTE);
+    let record = creation(&[&compute], None);
+    std::fs::write(dir.join(SHADERS_FILE), file_of(SHADERS_TAG, &[COMPUTE])).unwrap();
+    let done = Import::plan(&dir, file_of(TAG, &[&record, &record]), GAME).unwrap().finish().unwrap();
+    assert_eq!((done.wanted, done.added), (1, 1));
+    assert_eq!(std::fs::read(dir.join(FILE)).unwrap(), file_of(TAG, &[&record]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A creation whose stream holds one render target, in `format`.
+fn target_creation(shader: &Arc<Shader>, format: u32) -> Vec<u8> {
+    let mut r = Record::new(true);
+    r.shader(shader);
+    let mut targets = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 1, ..Default::default() };
+    targets.RTFormats[0] = DXGI_FORMAT(format as i32);
+    let sub = title_sub(15, targets);
+    // SAFETY: a whole render target formats subobject.
+    unsafe { r.subobject(15, sub.as_ptr(), sub.len()) };
+    r.body()
+}
+
+/// The player's list holds the title's own target formats where the
+/// shipped list holds the stand-ins the recording card took (86 and 115:
+/// 28, 67: 10). Keying the player's records takes the stand-ins without
+/// asking the host device (none is made in this process): the shipped
+/// records are known, not appended again.
+#[test]
+fn a_players_record_in_a_format_the_host_may_refuse_is_keyed_without_the_device() {
+    let dir = temp_dir("stand-ins");
+    let pixel = shader("pixel", PIXEL);
+    let player: Vec<Vec<u8>> = [86, 115, 67].into_iter().map(|f| target_creation(&pixel, f)).collect();
+    let shipped: Vec<Vec<u8>> = [28, 10].into_iter().map(|f| target_creation(&pixel, f)).collect();
+    std::fs::write(dir.join(FILE), file_of(TAG, &[&player[0], &player[1], &player[2]])).unwrap();
+    let asked = crate::resource::HOST_ASKED.with(std::cell::Cell::get);
+    let import = Import::plan(&dir, file_of(TAG, &[&shipped[0], &shipped[1]]), GAME).unwrap();
+    // The plan runs on this thread: the host was never asked about a format.
+    assert_eq!(crate::resource::HOST_ASKED.with(std::cell::Cell::get), asked, "the host was asked");
+    assert_eq!(import.dry(&HashSet::new()), Imported { shipped: 2, known: 2, ..Imported::default() });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Depth bounds on, depth off and no depth format: the earlier line keyed
+/// it as `depth-bounds`, as this base does, so it is kept.
+#[test]
+fn depth_bounds_with_depth_off_and_no_depth_format_are_kept() {
+    let mut t = title(true);
+    t.depth.DepthEnable = false.into();
+    t.depth_format = 0;
+    let g = t.state();
+    let key = key_text(&[shader("vertex", VERTEX), shader("pixel", PIXEL)], Some(&g));
+    let record = old_record(&key_bytes(&key), &[(0, false, VERTEX), (1, false, PIXEL)], Some(&t.old_bytes()));
+    let (_, counts) = convert(&old_file(&[(0, &record)])).unwrap();
+    assert_eq!(counts, Converted { read: 1, keys_matched: 1, written: 1, containers: 2, ..Converted::default() });
+}
+
+/// After an import finished, the next start has nothing to plan while the
+/// shipped list, the game's files and the lists it wrote are the same (the
+/// game appending to the lists changes nothing); another list, another
+/// game, or lists rewritten or removed are planned again.
+#[test]
+fn a_finished_import_is_up_to_date_until_the_list_the_game_or_the_lists_change() {
+    let dir = temp_dir("marker");
+    let (vertex, pixel, compute, own) =
+        (shader("vertex", VERTEX), shader("pixel", PIXEL), shader("compute", COMPUTE), shader("pixel", OWN));
+    let (r1, r2) = (creation(&[&vertex, &pixel], Some(3)), creation(&[&compute], None));
+    let shipped = file_of(TAG, &[&r1, &r2]);
+    assert!(!Import::up_to_date(&dir, &shipped, GAME).unwrap(), "never imported");
+    let mut import = Import::plan(&dir, shipped.clone(), GAME).unwrap();
+    for container in [VERTEX, PIXEL, COMPUTE] {
+        assert!(import.take(container).unwrap());
+    }
+    assert!(!Import::up_to_date(&dir, &shipped, GAME).unwrap(), "not finished");
+    import.finish().unwrap();
+    assert!(Import::up_to_date(&dir, &shipped, GAME).unwrap());
+
+    let append = |file: &str, body: &[u8]| {
+        let mut bytes = std::fs::read(dir.join(file)).unwrap();
+        bytes.extend((body.len() as u32).to_le_bytes());
+        bytes.extend(body);
+        std::fs::write(dir.join(file), bytes).unwrap();
+    };
+    append(SHADERS_FILE, OWN);
+    append(FILE, &creation(&[&own], None));
+    assert!(Import::up_to_date(&dir, &shipped, GAME).unwrap(), "after the game's own appends");
+    assert!(!Import::up_to_date(&dir, &shipped, "another game").unwrap(), "another game");
+    assert!(!Import::up_to_date(&dir, &file_of(TAG, &[&r1]), GAME).unwrap(), "another shipped list");
+
+    for file in [FILE, SHADERS_FILE] {
+        let kept = std::fs::read(dir.join(file)).unwrap();
+        let mut rewritten = kept.clone();
+        rewritten[TAG.len() + 5] ^= 1;
+        std::fs::write(dir.join(file), &rewritten).unwrap();
+        assert!(!Import::up_to_date(&dir, &shipped, GAME).unwrap(), "{file} rewritten");
+        std::fs::remove_file(dir.join(file)).unwrap();
+        assert!(!Import::up_to_date(&dir, &shipped, GAME).unwrap(), "{file} removed");
+        std::fs::write(dir.join(file), &kept).unwrap();
+        assert!(Import::up_to_date(&dir, &shipped, GAME).unwrap(), "{file} as it was");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A record left out for a container the game's files lack is passed over
+/// only against the same files: a repaired or updated game is looked in
+/// again, and the record goes in once its container is found.
+#[test]
+fn records_left_out_are_passed_over_only_against_the_same_game() {
+    let dir = temp_dir("notes");
+    let absent = shader("pixel", ABSENT);
+    let shipped = file_of(TAG, &[&creation(&[&absent], None)]);
+    assert_eq!(Import::plan(&dir, shipped.clone(), GAME).unwrap().finish().unwrap().missing, 1);
+    assert_eq!(
+        Import::plan(&dir, shipped.clone(), GAME).unwrap().dry(&HashSet::new()),
+        Imported { shipped: 1, missing_before: 1, ..Imported::default() }
+    );
+    let repaired = "the game's files, repaired";
+    let mut import = Import::plan(&dir, shipped.clone(), repaired).unwrap();
+    assert_eq!(import.still_needed(), 1);
+    assert!(import.take(ABSENT).unwrap());
+    assert_eq!(
+        import.finish().unwrap(),
+        Imported { shipped: 1, wanted: 1, needed: 1, containers: 1, added: 1, ..Imported::default() }
+    );
+    assert_eq!(
+        Import::plan(&dir, shipped, repaired).unwrap().dry(&HashSet::new()),
+        Imported { shipped: 1, known: 1, ..Imported::default() }
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

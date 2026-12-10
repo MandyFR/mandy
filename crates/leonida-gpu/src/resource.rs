@@ -250,6 +250,17 @@ fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times [`target_format`], on this thread, was given a format
+    /// a host may refuse, which it asks the host device about (tests).
+    pub(crate) static HOST_ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The formats the console renders to and writes that a host may refuse,
+/// each with the one that stands in for it there ([`target_format`]).
+pub(crate) const TARGET_STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
+
 /// A format as the host has it. The console's 16-bit depth with stencil
 /// (and its typeless views) has no PC format: the 24-bit ones stand in.
 pub(crate) fn pc_format(format: u32) -> u32 {
@@ -280,14 +291,15 @@ pub(crate) fn pc_format(format: u32) -> u32 {
 /// itself in the 16-bit format are skipped ([`stands_in`]); convert them
 /// if a pass turns out to need one.
 pub(crate) fn target_format(format: u32) -> u32 {
-    const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
-    let Some(i) = STAND_INS.iter().position(|&(f, _)| f == format) else {
+    let Some(i) = TARGET_STAND_INS.iter().position(|&(f, _)| f == format) else {
         return format;
     };
+    #[cfg(test)]
+    HOST_ASKED.with(|asked| asked.set(asked.get() + 1));
     use windows::Win32::Graphics::Direct3D12::*;
     static REFUSED: std::sync::OnceLock<[bool; 3]> = std::sync::OnceLock::new();
     let refused = REFUSED.get_or_init(|| {
-        STAND_INS.map(|(f, stand_in)| {
+        TARGET_STAND_INS.map(|(f, stand_in)| {
             let Some(host) = crate::host::host() else {
                 return false;
             };
@@ -317,7 +329,7 @@ pub(crate) fn target_format(format: u32) -> u32 {
         })
     });
     if refused[i] {
-        return STAND_INS[i].1;
+        return TARGET_STAND_INS[i].1;
     }
     format
 }

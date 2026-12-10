@@ -12,10 +12,17 @@
 //! hands them in ([`Import::take`], written to `created-shaders.bin` at
 //! once), then appends to the player's list the records whose containers
 //! are all there ([`Import::finish`]): the player's own records stay as
-//! they are, and the list never names a container the store has not. A
-//! record whose container was not found is noted ([`MISSING`]) and passed
-//! over by later imports, so that a start does not read the archive again
-//! for it; removing the note makes the next import look again.
+//! they are (a torn last record is cut, as the game's own save cuts it),
+//! and the list never names a container the store has not. A record whose
+//! container was not found is noted ([`MISSING`]) against the game's files
+//! as the caller names them, and passed over by later imports against the
+//! same files, so that a start does not read the archive again for it; a
+//! repaired or updated game is looked in again. A finished import leaves a
+//! mark ([`DONE`]): while the shipped list, the game's files and the lists
+//! it wrote are as it left them, a start plans nothing ([`Import::up_to_date`]).
+//! Keying never asks the host device ([`key_without_device`]). Run it
+//! while no game uses the folder: a list or store another program changed
+//! since the plan is not written over, but nothing locks them.
 //!
 //! [`convert`] made the shipped file from the earlier line's
 //! `pipeline-recipes.bin` (`LNPRCP01`): its records held each shader's whole
@@ -32,20 +39,28 @@
 
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use super::{
-    FILE, GraphicsStates, INPUT_LAYOUT, Reader, SHADERS_FILE, SHADERS_TAG, STAGES, TAG, append, append_quads,
-    buffered_writer, listed, open_at, read_or_empty, shader_index, short_hash, try_read_key_file, visit_listed,
+    FILE, FileFingerprint, GraphicsStates, INPUT_LAYOUT, Listed, Reader, SHADERS_FILE, SHADERS_TAG, STAGES, TAG,
+    append, append_quads, buffered_writer, decode_graphics_state, listed, open_at, read_fingerprinted, short_hash,
+    visit_listed, visit_shaders,
 };
+use crate::resource::TARGET_STAND_INS;
 
 /// The shipped list's name: beside the executable in a package.
 pub const FILE_NAME: &str = "shipped-pipelines.bin";
 /// The keys of the shipped records an import left out because a container
-/// they name was not in the player's files, a line each, beside the lists.
+/// they name was not in the player's files, beside the lists: a first line
+/// `game <the files>`, then a key a line.
 const MISSING: &str = "shipped-missing.txt";
+/// Left by a finished import: `shipped <BLAKE3 of the list>`, `game <the
+/// files>`, then per list its name, its length and its [`mark`].
+const DONE: &str = "shipped-done.txt";
+/// The bytes a [`mark`] samples at a list's start and before its end.
+const MARK_BYTES: u64 = 64 * 1024;
 /// The first bytes of the earlier line's recipes file.
 const OLD_MAGIC: &[u8; 8] = b"LNPRCP01";
 /// In a recipe, a stage's number with this bit: a masked twin, its form's
@@ -323,7 +338,7 @@ pub fn convert(old: &[u8]) -> Result<(Vec<u8>, Converted), String> {
     let mut states = GraphicsStates::default();
     for (key, body) in &made {
         let Some(record) = listed(body) else { return Err("a record made does not read".into()) };
-        if record.key_cached(&mut states) != *key {
+        if key_without_device(&record, &mut states) != *key {
             counts.keys_mismatched += 1;
             continue;
         }
@@ -364,10 +379,19 @@ pub struct Imported {
     pub added: usize,
     /// Records left out: a container they name was not found.
     pub missing: usize,
+    /// Nothing was planned: an earlier import finished with this list and
+    /// these game files, and the lists it wrote are still there.
+    pub up_to_date: bool,
 }
 
 impl std::fmt::Display for Imported {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.up_to_date {
+            return f.write_str(
+                "shipped pipelines: put into these lists already (the list, the game's files and the lists are as the \
+                 last import left them)",
+            );
+        }
         write!(
             f,
             "{} shipped pipelines: {} in the list already, {} added ({} of {} containers found in the game's files), \
@@ -416,6 +440,101 @@ fn changed(path: &Path) -> io::Error {
     io::Error::other(format!("{} changed while the shipped list was imported: run it again", path.display()))
 }
 
+/// Whether the file at `path` still holds what `seen` fingerprinted (its
+/// content, not only its length; missing if it was missing).
+fn unchanged(path: &Path, seen: FileFingerprint) -> bool {
+    match seen {
+        FileFingerprint::Missing => seen.matches_at(path, 0),
+        FileFingerprint::Present { len, .. } => seen.matches_at(path, len),
+    }
+}
+
+/// A record's key as the game gives it on a card that takes the render
+/// target stand-ins (`resource::target_format`), worked out without the
+/// host device. Keying reads the target formats through `target_format`,
+/// which asks the device about the formats it may stand in for: it would
+/// make a device in this process, and where none can be made it would keep
+/// the title's formats, which no shipped record holds (their states hold
+/// the stand-ins the recording card took). So the stand-ins are put in
+/// first. On a card that takes the title's formats themselves, such a
+/// record keys as its stand-in version, which the title never asks for
+/// there: at worst a shipped record the title would not use is not added.
+fn key_without_device<'a>(record: &Listed<'a>, states: &mut GraphicsStates<'a>) -> String {
+    match record.state.and_then(with_stand_ins) {
+        Some(raw) => record.key_with(&decode_graphics_state(&raw).describe()),
+        None => record.key_cached(states),
+    }
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+    bytes.get(at..at.checked_add(4)?).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
+}
+
+/// A stream's subobjects with each render target format a host may refuse
+/// replaced by its stand-in; `None` when it holds none.
+fn with_stand_ins(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out: Option<Vec<u8>> = None;
+    let mut at = 0;
+    while let (Some(kind), Some(len)) = (u32_at(raw, at), u32_at(raw, at + 4)) {
+        let data = at + 8;
+        let end = data.saturating_add(len as usize).min(raw.len());
+        if kind == 15 {
+            // D3D12_RT_FORMAT_ARRAY: its 8 formats, then their count.
+            for format_at in (data..end).step_by(4).take(8) {
+                let Some(format) = u32_at(raw, format_at).filter(|_| format_at + 4 <= end) else { break };
+                if let Some(&(_, stand_in)) = TARGET_STAND_INS.iter().find(|&&(title, _)| title == format) {
+                    out.get_or_insert_with(|| raw.to_vec())[format_at..format_at + 4]
+                        .copy_from_slice(&stand_in.to_le_bytes());
+                }
+            }
+        }
+        at = end;
+    }
+    out
+}
+
+/// What a [`DONE`] mark keeps of a list `len` bytes long: BLAKE3 of the
+/// length and of its first and last [`MARK_BYTES`] before `len`; `None`
+/// when the file is shorter (or missing, unless `len` is 0). The game only
+/// appends to the lists: a list rewritten, cut or removed changes its mark.
+fn mark(path: &Path, len: u64) -> io::Result<Option<String>> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&len.to_le_bytes());
+    if len > 0 {
+        let mut file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if file.metadata()?.len() < len {
+            return Ok(None);
+        }
+        let sample = len.min(MARK_BYTES);
+        let mut bytes = vec![0; sample as usize];
+        file.read_exact(&mut bytes)?;
+        hasher.update(&bytes);
+        file.seek(SeekFrom::Start(len - sample))?;
+        file.read_exact(&mut bytes)?;
+        hasher.update(&bytes);
+    }
+    Ok(Some(hasher.finalize().to_hex().to_string()))
+}
+
+/// The keys noted missing against the game's files `game`; `None` when no
+/// note was made against them.
+fn noted_missing(dir: &Path, game: &str) -> io::Result<Option<HashSet<String>>> {
+    let text = match std::fs::read_to_string(dir.join(MISSING)) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut lines = text.lines().map(str::trim);
+    if lines.next().and_then(|first| first.strip_prefix("game ")) != Some(game) {
+        return Ok(None);
+    }
+    Ok(Some(lines.filter(|line| !line.is_empty()).map(str::to_owned).collect()))
+}
+
 /// The shipped list's records: key, where the body lies, its containers.
 type Wanted = (String, Range<usize>, Vec<u64>);
 
@@ -431,7 +550,7 @@ fn shipped_records(bytes: &[u8]) -> Option<Vec<Wanted>> {
         let range = at + 4..(at + 4).checked_add(len)?;
         let record = listed(bytes.get(range.clone())?)?;
         let shaders = record.shaders().iter().map(|&(_, hash)| hash).collect();
-        all.push((record.key_cached(&mut states), range.clone(), shaders));
+        all.push((key_without_device(&record, &mut states), range.clone(), shaders));
         at = range.end;
     }
     Some(all)
@@ -442,14 +561,18 @@ fn shipped_records(bytes: &[u8]) -> Option<Vec<Wanted>> {
 pub struct Import {
     dir: PathBuf,
     shipped: Vec<u8>,
+    /// The game's files as the caller names them.
+    game: String,
+    /// Whether [`MISSING`] was made against them.
+    noted: bool,
     wanted: Vec<Wanted>,
     /// The containers the records to add name that the store lacked.
     need: HashSet<u64>,
     found: HashSet<u64>,
-    /// The list's length as read, and its last whole record's end.
-    list: (u64, u64),
+    /// The list as read, and its last whole record's end.
+    list: (FileFingerprint, u64),
     /// The same of the store, read only when a record is to be added.
-    store: (u64, u64),
+    store: Option<(FileFingerprint, u64)>,
     writer: Option<BufWriter<File>>,
     counts: Imported,
 }
@@ -459,20 +582,66 @@ impl Import {
     /// exist): which records to add and which containers they need. Writes
     /// nothing. A shipped list that does not read whole, or a list or store
     /// of another kind, is an error.
-    pub fn plan(dir: &Path, shipped: Vec<u8>) -> io::Result<Import> {
+    /// Whether an import of `shipped` against the game's files `game` (as
+    /// the caller names them: no line break) finished in `dir`, and the
+    /// lists are as it left them but for what the game appended since
+    /// ([`DONE`]): then there is nothing to plan.
+    pub fn up_to_date(dir: &Path, shipped: &[u8], game: &str) -> io::Result<bool> {
+        let text = match std::fs::read_to_string(dir.join(DONE)) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let mut lines = text.lines();
+        if lines.next() != Some(format!("shipped {}", blake3::hash(shipped).to_hex()).as_str())
+            || lines.next() != Some(format!("game {game}").as_str())
+        {
+            return Ok(false);
+        }
+        for file in [FILE, SHADERS_FILE] {
+            let mut fields = lines.next().unwrap_or_default().split(' ');
+            let (Some(name), Some(Ok(len)), Some(kept)) = (fields.next(), fields.next().map(str::parse), fields.next())
+            else {
+                return Ok(false);
+            };
+            if name != file || mark(&dir.join(file), len)?.as_deref() != Some(kept) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The [`DONE`] mark of the lists in the folder now.
+    fn done_mark(&self) -> io::Result<String> {
+        let mut text = format!("shipped {}\ngame {}\n", blake3::hash(&self.shipped).to_hex(), self.game);
+        for file in [FILE, SHADERS_FILE] {
+            let path = self.dir.join(file);
+            let len = length(&path)?;
+            let kept = mark(&path, len)?.ok_or_else(|| changed(&path))?;
+            text.push_str(&format!("{file} {len} {kept}\n"));
+        }
+        Ok(text)
+    }
+
+    pub fn plan(dir: &Path, shipped: Vec<u8>, game: &str) -> io::Result<Import> {
+        if game.contains(['\n', '\r']) {
+            return Err(invalid("the game's files are named on one line".into()));
+        }
         let records = shipped_records(&shipped).ok_or_else(|| invalid("the shipped list does not read whole".into()))?;
         let list_path = dir.join(FILE);
         ours(&list_path, TAG)?;
-        let bytes = read_or_empty(&list_path)?;
+        let (bytes, list_seen) = read_fingerprinted(&list_path)?;
         let mut keys = HashSet::new();
         let mut states = GraphicsStates::default();
         let whole = visit_listed(&bytes, |record| {
-            keys.insert(record.key_cached(&mut states));
+            keys.insert(key_without_device(&record, &mut states));
         });
         drop(states);
-        let list = (bytes.len() as u64, whole);
+        let list = (list_seen, whole);
         drop(bytes);
-        let missing = try_read_key_file(dir, MISSING)?;
+        let noted = noted_missing(dir, game)?;
+        let noted_here = noted.is_some();
+        let missing = noted.unwrap_or_default();
         let mut counts = Imported { shipped: records.len(), ..Imported::default() };
         let mut wanted = Vec::new();
         for record in records {
@@ -485,18 +654,32 @@ impl Import {
             }
         }
         counts.wanted = wanted.len();
-        let (mut need, mut store) = (HashSet::new(), (0, 0));
+        let (mut need, mut store) = (HashSet::new(), None);
         if !wanted.is_empty() {
             let store_path = dir.join(SHADERS_FILE);
             ours(&store_path, SHADERS_TAG)?;
-            let len = length(&store_path)?;
-            let (stored, whole) = shader_index(&store_path)?;
-            let stored: HashSet<u64> = stored.iter().filter_map(|h| u64::from_str_radix(h, 16).ok()).collect();
-            store = (len, whole);
+            let (bytes, seen) = read_fingerprinted(&store_path)?;
+            let mut stored = HashSet::new();
+            let whole = visit_shaders(&bytes, |full, _| {
+                stored.insert(short_hash(full));
+            });
+            store = Some((seen, whole));
             need = wanted.iter().flat_map(|w| w.2.iter().copied()).filter(|h| !stored.contains(h)).collect();
         }
         counts.needed = need.len();
-        Ok(Import { dir: dir.to_path_buf(), shipped, wanted, need, found: HashSet::new(), list, store, writer: None, counts })
+        Ok(Import {
+            dir: dir.to_path_buf(),
+            shipped,
+            game: game.to_owned(),
+            noted: noted_here,
+            wanted,
+            need,
+            found: HashSet::new(),
+            list,
+            store,
+            writer: None,
+            counts,
+        })
     }
 
     /// How many containers are still to be found.
@@ -512,19 +695,25 @@ impl Import {
     /// A container of the player's files: written to the store at once if
     /// a record to add needs it and it was not yet. Whether it was.
     pub fn take(&mut self, container: &[u8]) -> io::Result<bool> {
-        let short = short_of(container);
+        self.take_hashed(short_of(container), container)
+    }
+
+    /// [`Import::take`] of a container whose [`short_of`] the caller has.
+    pub fn take_hashed(&mut self, short: u64, container: &[u8]) -> io::Result<bool> {
+        debug_assert_eq!(short, short_of(container));
         if !self.needs(short) {
             return Ok(false);
         }
         let len = u32::try_from(container.len()).map_err(|_| invalid("a container of 4 GiB or more".into()))?;
         if self.writer.is_none() {
             let path = self.dir.join(SHADERS_FILE);
-            if length(&path)? != self.store.0 {
+            let (seen, whole) = self.store.expect("a container is needed only once the store was read");
+            if !unchanged(&path, seen) {
                 return Err(changed(&path));
             }
             std::fs::create_dir_all(&self.dir)?;
-            let mut out = buffered_writer(open_at(&path, self.store.1)?);
-            if self.store.1 == 0 {
+            let mut out = buffered_writer(open_at(&path, whole)?);
+            if whole == 0 {
                 out.write_all(SHADERS_TAG)?;
             }
             self.writer = Some(out);
@@ -572,18 +761,24 @@ impl Import {
                 missing.push(record.0.clone());
             }
         }
+        std::fs::create_dir_all(&self.dir)?;
         if !bodies.is_empty() {
             let path = self.dir.join(FILE);
-            if length(&path)? != self.list.0 {
+            if !unchanged(&path, self.list.0) {
                 return Err(changed(&path));
             }
-            std::fs::create_dir_all(&self.dir)?;
             append(&path, self.list.1, TAG, bodies.into_iter())?;
         }
-        if !missing.is_empty() {
-            std::fs::create_dir_all(&self.dir)?;
-            append_quads(&self.dir.join(MISSING), &missing)?;
+        let note = self.dir.join(MISSING);
+        if !self.noted {
+            // Made against other files, or none yet: started anew.
+            let mut text = format!("game {}\n", self.game);
+            missing.iter().for_each(|key| text.extend([key.as_str(), "\n"]));
+            std::fs::write(&note, text)?;
+        } else if !missing.is_empty() {
+            append_quads(&note, &missing)?;
         }
+        std::fs::write(self.dir.join(DONE), self.done_mark()?)?;
         Ok(counts)
     }
 }
