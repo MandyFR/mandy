@@ -91,11 +91,32 @@ fn build() -> &'static [u8; 32] {
     })
 }
 
+/// What tells one set of translations from another ([`build`]).
+///
+/// Leonida: Mandy's (`shader_cache.rs`, as it was before the fork), on this base's [`build`].
+pub(crate) fn translation() -> [u8; 32] {
+    *build()
+}
+
+/// Puts the translation of `container` into the cache before any title asks
+/// for it (`leonida shaders`): whether it was there already, or why it does
+/// not translate. The host is opened first, as a run does: what the card
+/// can do decides the form of some programs.
+///
+/// Leonida: Mandy's, as it was before the fork.
+pub fn precompile(container: &[u8]) -> Result<bool, String> {
+    let _ = crate::host::host();
+    let misses = MISSES.load(Ordering::Relaxed);
+    host_shader(container)?;
+    // (Counts other threads' misses too: the caller only adds them up.)
+    Ok(MISSES.load(Ordering::Relaxed) == misses)
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| leonida_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, "shader.dxil", translate)
+    translation_of(container, "shader.dxil", translate)
 }
 
 /// The quad mask variant of a pixel program's translation
@@ -103,10 +124,11 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| leonida_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, "shader-quad-mask.dxil", translate)
+    translation_of(container, "shader-quad-mask.dxil", translate)
 }
 
-fn translation(
+// Leonida (this base): named `translation` on beta; renamed, Mandy's [`translation`] takes the name.
+fn translation_of(
     container: &[u8],
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,

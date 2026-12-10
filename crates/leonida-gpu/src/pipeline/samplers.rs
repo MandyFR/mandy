@@ -126,10 +126,7 @@ pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u
     places_in(
         list,
         samplers,
-        || {
-            RUN_OWN.set(true);
-            run()
-        },
+        run,
         |w| match root_with(device, w) {
             Ok(root) => roots.push(root),
             Err(e) => tracing::warn!(error = %e, "static samplers: refused"),
@@ -176,35 +173,6 @@ fn encode(places: &[(u32, Option<u128>)]) -> Vec<u8> {
         }
     }
     name
-}
-
-thread_local! {
-    /// A name [`places`] made on this thread since [`take_run_own`] holds
-    /// this run's own number.
-    static RUN_OWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Whether a name [`places`] made on this thread since the last call holds
-/// this run's own number: its blob is never read in a later run, which must
-/// not pass the pipeline over for it (`super::manifest`).
-pub(crate) fn take_run_own() -> bool {
-    RUN_OWN.replace(false)
-}
-
-/// What [`places`] puts in this run's names, for the identity of the
-/// pipelines' warm manifest (`super::manifest`): nothing where the order does
-/// not matter, the places of [`TITLE`] when [`prime`] made it whole, or this
-/// run's own places when it refused one.
-pub(crate) fn identity() -> &'static [u8] {
-    let Some(made) = MADE.get() else {
-        return b"unordered";
-    };
-    let made = made.lock().unwrap_or_else(|e| e.into_inner());
-    if made.samplers.starts_with(&TITLE) {
-        b"title places"
-    } else {
-        b"this run's places"
-    }
 }
 
 /// A number of this run's own.
@@ -302,7 +270,7 @@ mod tests {
     #[test]
     fn generation_passes_over_earlier_blobs() {
         let root = b"a serialized root signature".as_slice();
-        let named = |places: &[u8]| super::super::blobs::name("compute", &[root, places].concat(), &[b"code"], "");
+        let named = |places: &[u8]| super::super::library::name("compute", &[root, places].concat(), &[b"code"], "");
         for place in [0u32, 1, 7, 24] {
             let before = [b"sampler places".as_slice(), &place.to_le_bytes()].concat();
             let now = encode(&[(place, None)]);
@@ -314,7 +282,7 @@ mod tests {
         assert_ne!(two, [b"sampler places".as_slice(), &3u32.to_le_bytes(), &5u32.to_le_bytes()].concat());
         assert_eq!(encode(&[(3, Some(9))]).len(), 14 + 4 + 4 + 16);
         assert!(encode(&[]).is_empty());
-        assert_eq!(named(&encode(&[])), super::super::blobs::name("compute", root, &[b"code"], ""));
+        assert_eq!(named(&encode(&[])), super::super::library::name("compute", root, &[b"code"], ""));
     }
 
     /// [`places`] without a device, on the list [`prime`] makes: every
@@ -325,7 +293,7 @@ mod tests {
     fn places_lookup_encodes_title_and_unlisted_with_generation() {
         use std::cell::Cell;
         let root = b"a serialized root signature".as_slice();
-        let named = |places: &[u8]| super::super::blobs::name("compute", &[root, places].concat(), &[b"code"], "");
+        let named = |places: &[u8]| super::super::library::name("compute", &[root, places].concat(), &[b"code"], "");
         let tag = |places: &[u32]| {
             let mut bytes = b"sampler places".to_vec();
             bytes.extend(GENERATION.to_le_bytes());
@@ -370,7 +338,7 @@ mod tests {
         let none = places_in(&mut made, &[], run, |_| unreachable!());
         assert!(none.is_empty());
         assert_eq!(runs.get(), 2);
-        assert_eq!(named(&none), super::super::blobs::name("compute", root, &[b"code"], ""));
+        assert_eq!(named(&none), super::super::library::name("compute", root, &[b"code"], ""));
     }
 
     /// Needs an NVIDIA card on native Windows, where [`prime`] makes the
@@ -381,31 +349,21 @@ mod tests {
     fn places_are_the_lists() {
         let device = &crate::host::host().expect("a device").device;
         if crate::host::on_wine() || !nvidia(device) {
-            assert_eq!(identity(), b"unordered");
             eprintln!("not NVIDIA on native Windows, static samplers are not primed; skipped");
             return;
         }
-        assert_eq!(identity(), b"title places");
-        let _ = take_run_own();
         for (i, w) in TITLE.iter().enumerate() {
             let name = places(device, &[sampler(w)]);
             assert_eq!(
                 name,
                 [b"sampler places".as_slice(), &GENERATION.to_le_bytes(), &(i as u32).to_le_bytes()].concat()
             );
-            assert!(!take_run_own(), "a listed sampler's place is every run's");
         }
         let mut other = TITLE[0];
         other[4] = 0.25f32.to_bits();
         let name = places(device, &[sampler(&other)]);
         assert_eq!(name.len(), 14 + 4 + 4 + 16);
-        assert!(take_run_own(), "one not listed has this run's own");
-        assert!(!take_run_own(), "taken");
         assert_eq!(name, places(device, &[sampler(&other)]));
-        assert!(take_run_own());
         assert!(places(device, &[]).is_empty());
-        assert!(!take_run_own());
-        // Samplers made past the list leave the identity as it was.
-        assert_eq!(identity(), b"title places");
     }
 }

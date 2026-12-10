@@ -94,7 +94,7 @@ fn bad_line(key: &str, why: &str, fingerprint: Option<&str>) -> String {
 /// The keys `warm-bad.txt` (`text`) keeps out of this precompile: under `fingerprint` with
 /// [`known::bad_fp_on`] ([`known::bad_keys`]), the first word of every line without. A line of a
 /// process that was interrupted ([`known::interrupted`]) keeps none out either way.
-fn bad_listed<'a>(text: &'a str, fingerprint: Option<&str>) -> HashSet<&'a str> {
+pub(crate) fn bad_listed<'a>(text: &'a str, fingerprint: Option<&str>) -> HashSet<&'a str> {
     match fingerprint {
         Some(fingerprint) => known::bad_keys(text, fingerprint),
         None => text
@@ -396,19 +396,20 @@ pub fn run(
     let began = Instant::now();
     // `LEONIDA_PIPELINE_RECIPES` (off by default): the shipped recipes the book lacks go into it first, with the
     // containers found in the player's own files, and are made below as the book's own.
-    // (On this base no shipped recipes are put into the book first: the book is the game's own list. `shaders`
-    // stays for the command line.)
-    let _ = shaders;
-    // On this base: the pipelines folder too, before the device the fingerprint makes (it follows the blobs').
-    known::use_library(dir.clone());
+    crate::recipes::before_warm(&dir, shaders, known::learn_on(), leonida_hle::pipeline_tags::current());
+    // Leonida (this base): the translations are in the cache's `shaders` folder, which the pipelines folder is not
+    // always beside (`LEONIDA_PIPELINE_CACHE_DIR`, the title's `pipeline_cache_dir`).
     leonida_hle::known_pipelines::use_translations(leonida_core::Config::load()?.cache_subdir("shaders")?);
+    // Leonida (this base): the pipelines folder too, which this device's blobs folder is in (`blobs_kept` below).
+    known::use_library(dir.clone());
     let fingerprint = known::fingerprint();
     // Leonida (this base): the marks below are not trusted without blobs in this device's blobs folder (the folder
     // deleted): every pipeline is looked at again. A precompile interrupted before its store keeps them: the next
     // makes only what is left, and marks only that. With no blobs folder at all they are trusted, as Mandy's.
-    let again = again_now(again, known::blobs_kept());
+    let again = again_now(again, leonida_gpu::pipeline::precompile::blobs_kept());
     keep_children_log(&dir);
     note_interrupted(false);
+    note_planned(false);
     // Leonida: the driver keeps a cache on disk for each name a process runs under (the launcher's
     // `leonida_sm.exe` beside `leonida.exe`), so what was made is noted for the name it was made under.
     let mark = driver_mark(&fingerprint);
@@ -435,8 +436,19 @@ pub fn run(
     let used = used || auto_used(&early, std::env::var("LEONIDA_WARM_AUTO_USED").ok().as_deref());
     let early: HashSet<&str> = early.lines().collect();
     let mut all = planned(&keys, &done, &bad, &early, again, used);
-    // (`LEONIDA_PIPELINE_TAGS` is not on this base.)
-    if schedule_on() {
+    // Leonida (this base): the plan went over the book and the learned list as they are ([`was_planned`]).
+    note_planned(true);
+    if leonida_hle::pipeline_tags::on() {
+        // `LEONIDA_PIPELINE_TAGS=1`: the slow ones, those that stuttered, then the most drawn go first; the rest keep
+        // the order above, and the list's keys of other settings come last. Nothing is left out.
+        let ranker = leonida_hle::pipeline_tags::Ranker::of(&dir);
+        let last = ranker.arrange(&keys, &mut all);
+        say!(
+            "LEONIDA_PIPELINE_TAGS: {} keys in the list, settings {:04x}: slow and most drawn first, {last} pipelines of other settings last",
+            ranker.listed(),
+            leonida_hle::pipeline_tags::current()
+        );
+    } else if schedule_on() {
         let text = std::fs::read_to_string(dir.join("slow-pipelines.txt")).unwrap_or_default();
         let ms = recorded_ms(&text);
         let split = all.partition_point(|&n| early.contains(keys[n].as_str()));
@@ -453,12 +465,9 @@ pub fn run(
     // A translator change that touches ten programs makes again the pipelines of those ten. After Darner's
     // marks by name (TrustNo1/Darner, GPL-3.0); here only the pipelines this translation has not made are
     // named, so a start with nothing new names nothing. `LEONIDA_WARM_BY_CONTENT=0`: as before.
-    // (On this base a name is the one this build's warm manifest has (`known::names`), and the marks follow this
-    // build's identity, the executable's hash included: a new build has neither, so nothing is reused by content.
-    // Every listed pipeline is planned again and described in the processes (about 2,343 processes of 40 for the
-    // shipped list; only one whose blob name changed is compiled), then the store names them all for the manifest.
-    // A new driver also has no marks (the identity follows the driver), and its blobs folder (one per card and
-    // driver) is empty: no blob to pass a pipeline over for, so every listed pipeline is compiled again.)
+    // Leonida (this base): a new driver has no marks (the fingerprint follows the driver), and its blobs folder (one
+    // per card and driver) is empty: no blob to pass a pipeline over for, so every pipeline of the book is compiled
+    // again (Mandy's precompile also made them all again then: its marks followed the driver).
     let by_content = driver_mark(&known::made_for(&dir));
     let content_on = !again && std::env::var_os("LEONIDA_WARM_BY_CONTENT").is_none_or(|v| v != "0");
     let content_done: HashSet<&str> = if content_on { marked(&listed, &by_content) } else { HashSet::new() };
@@ -695,13 +704,13 @@ pub(crate) fn ended(unmade: usize, unkept: usize) -> Result<()> {
     anyhow::bail!("{unmade} planned pipelines were not made and {unkept} were not kept as blobs")
 }
 
-/// Leonida (this base): of the `of` pipelines the store was given, how many it did not keep: none counted when no
-/// manifest names what it keeps (`manifest`: off, or no blobs folder, so it keeps nothing by design), nor with
+/// Leonida (this base): of the `of` pipelines the store was given, how many it did not keep: none counted when the
+/// device keeps no blobs in a folder (`folder`: false, so nothing is kept by design), nor with
 /// `LEONIDA_WARM_DONE_ALL=1` (`done_all`: pipelines with no host pipeline are marked made then, as Mandy's switch
 /// does, and the store, which keeps only a host pipeline's blob, cannot keep them; its report does not tell them from
 /// one it did not keep); all of them when it did not end well (`ended_well`).
-fn unkept(of: usize, kept: usize, ended_well: bool, manifest: bool, done_all: bool) -> usize {
-    match (ended_well, manifest && !done_all) {
+fn unkept(of: usize, kept: usize, ended_well: bool, folder: bool, done_all: bool) -> usize {
+    match (ended_well, folder && !done_all) {
         (false, _) => of,
         (true, true) => of.saturating_sub(kept),
         (true, false) => 0,
@@ -718,7 +727,7 @@ fn again_now(again: bool, blobs: Option<bool>) -> bool {
 /// processors within the game's memory cap; one at least.
 pub(crate) fn default_jobs(jobs: Option<usize>) -> usize {
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    jobs.unwrap_or_else(|| processes(cores, known::compile_memory_cap()))
+    jobs.unwrap_or_else(|| processes(cores, leonida_gpu::pipeline::precompile::compile_memory_cap()))
         .max(1)
 }
 
@@ -808,7 +817,7 @@ pub(crate) fn driver_mark(fingerprint: &str) -> String {
 }
 
 /// Leonida: what `text` (warm-done.txt) marks done under `mark`: lines `<mark> <key or name>`.
-fn marked<'a>(text: &'a str, mark: &str) -> HashSet<&'a str> {
+pub(crate) fn marked<'a>(text: &'a str, mark: &str) -> HashSet<&'a str> {
     text.lines().filter_map(|line| line.split_once(' ').filter(|(of, _)| *of == mark).map(|(_, what)| what)).collect()
 }
 
@@ -915,13 +924,6 @@ fn store_as_blobs(
             todo.len(),
             began.elapsed().as_secs_f64()
         );
-        // Leonida (this base): what the next precompile passes over undescribed.
-        match known::manifest_entries() {
-            Some(n) => say!("the warm manifest of this build names {n} pipelines"),
-            None => say!(
-                "no warm manifest of this build on disk: the next start looks at every listed pipeline again"
-            ),
-        }
     }
     store_unkept(todo.len(), there.len(), well)
 }
@@ -929,14 +931,8 @@ fn store_as_blobs(
 /// Leonida (this base): what [`store_as_blobs`] counts as not kept after its process, of the `of` pipelines it gave
 /// it (`kept` kept, `well`: it ended well), [`unkept`]. (In a function of its own for its test.)
 pub(crate) fn store_unkept(of: usize, kept: usize, well: bool) -> usize {
-    // Leonida (this base): a manifest names what the store keeps only when it is on and the device has a blobs folder.
-    unkept(
-        of,
-        kept,
-        well,
-        known::manifest_switched_on() && known::blobs_folder(),
-        done_all(),
-    )
+    // Leonida (this base): the store keeps blobs only when the device has a blobs folder.
+    unkept(of, kept, well, leonida_gpu::pipeline::precompile::blobs_folder(), done_all())
 }
 
 /// After the store process (`ended`: why it ended, if it ended badly): whether it ended well. Then the pipelines it
@@ -1002,12 +998,11 @@ fn store_gave_up(dir: &Path, fingerprint: &str) -> bool {
     store_failures(&failed, fingerprint) >= 2
 }
 
-/// Leonida (this base): whether a precompile of this build leaves no warm manifest on disk by design: the manifest
-/// switched off (`LEONIDA_WARM_MANIFEST=0`), the store switched off (`LEONIDA_WARM_LIBRARY=0`), or the store given
-/// up for the translation `fingerprint` (failed twice, [`store_gave_up`], `library-failed.txt` in `dir`). The first
-/// start's `done` for this build then counts without the manifest on disk.
-pub(crate) fn no_manifest_to_keep(dir: &Path, fingerprint: &str) -> bool {
-    !known::manifest_switched_on() || !blob_store_on() || store_gave_up(dir, fingerprint)
+/// Leonida (this base): whether a precompile for the translation `fingerprint` keeps no blobs by design: the store
+/// switched off (`LEONIDA_WARM_LIBRARY=0`), or given up for that translation (failed twice, [`store_gave_up`],
+/// `library-failed.txt` in `dir`). The first start's `done` then counts without blobs in this device's folder.
+pub(crate) fn no_blobs_to_keep(dir: &Path, fingerprint: &str) -> bool {
+    !blob_store_on() || store_gave_up(dir, fingerprint)
 }
 
 /// Leonida (this base): [`failed_line`] for a store that ended with `why`; an interrupted one is told to the first
@@ -1189,7 +1184,7 @@ const CHILDREN_LOG: &str = "warm-children.log";
 static CHILDREN: Mutex<Option<std::fs::File>> = Mutex::new(None);
 
 /// Leonida (this base): from now on, what the precompile's processes say on stderr (their log: the store's
-/// "pipeline warm manifest: written entries=N" among it) is kept in `warm-children.log` in `dir`, written anew.
+/// "pipeline blobs saved: ..." among it) is kept in `warm-children.log` in `dir`, written anew.
 fn keep_children_log(dir: &Path) {
     let file = std::fs::File::create(dir.join(CHILDREN_LOG));
     if let Err(e) = &file {
@@ -1279,6 +1274,20 @@ static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn note_interrupted(interrupted: bool) {
     INTERRUPTED.store(interrupted, Ordering::Relaxed);
+}
+
+/// Leonida (this base, review B F4): whether this process's last precompile ([`run`]) reached its plan: it read the
+/// book and the learned list (the shipped recipes put in first) and chose what to make. One that ended before (the
+/// translation failed, the folder could not be read) went over nothing the game met in play.
+static PLANNED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn note_planned(planned: bool) {
+    PLANNED.store(planned, Ordering::Relaxed);
+}
+
+/// Whether this process's last precompile ([`run`]) reached its plan ([`PLANNED`]).
+pub(crate) fn was_planned() -> bool {
+    PLANNED.load(Ordering::Relaxed)
 }
 
 /// Whether this process's last precompile ([`run`]) was interrupted.
@@ -2281,8 +2290,8 @@ d x
     }
 
     /// Leonida (this base): the marks are not trusted without blobs in this device's blobs folder (deleted): every
-    /// pipeline is looked at again. With blobs there (a precompile interrupted before its store wrote the manifest),
-    /// they are: only what is left is planned.
+    /// pipeline is looked at again. With blobs there (a precompile interrupted before its store), they are: only what
+    /// is left is planned.
     #[test]
     fn the_marks_need_this_devices_blobs() {
         assert!(!again_now(false, Some(true)));
@@ -2306,7 +2315,7 @@ d x
 
     /// Leonida (this base): a precompile that left pipelines unmade, or that the store did not keep, ends with an
     /// error (the first start notes `failed`); one that made and kept them all ends well. The store's count: none
-    /// without a manifest to name what it keeps, all of them when it did not end well.
+    /// without a blobs folder to keep them in, all of them when it did not end well.
     #[test]
     fn a_precompile_that_left_pipelines_unmade_or_unkept_ends_with_an_error() {
         assert!(ended(0, 0).is_ok());
@@ -2317,7 +2326,7 @@ d x
         assert_eq!(
             unkept(10, 0, true, false, false),
             0,
-            "no manifest names what it keeps"
+            "no blobs folder to keep them in"
         );
         assert_eq!(unkept(10, 4, false, true, false), 10, "it did not end well");
         assert_eq!(
@@ -2351,7 +2360,7 @@ d x
         );
     }
 
-    /// Leonida (this base): with no blobs folder at all (`LEONIDA_PIPELINE_BLOBS=0`, or no adapter or driver
+    /// Leonida (this base): with no blobs folder at all (no adapter or driver
     /// identity) the marks are trusted, as Mandy's always were: nothing is ever kept there, so forcing every pipeline
     /// again made each precompile compile the whole list.
     #[test]
@@ -2487,7 +2496,7 @@ d x
     #[test]
     fn the_precompile_starts_its_processes_within_the_memory() {
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let cap = known::compile_memory_cap();
+        let cap = leonida_gpu::pipeline::precompile::compile_memory_cap();
         assert_eq!(default_jobs(None), processes(cores, cap));
         assert!(default_jobs(None) <= cap.max(1));
         assert_eq!(default_jobs(Some(3)), 3);
@@ -2664,9 +2673,9 @@ d x
         let dir = std::env::temp_dir().join(format!("leonida-warm-children-log-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         keep_children_log(&dir);
-        log_child_line(b"pipeline warm manifest: written entries=3");
+        log_child_line(b"pipeline blobs saved: made from their blob 3");
         let text = std::fs::read_to_string(dir.join(CHILDREN_LOG)).unwrap();
-        assert!(text.contains("pipeline warm manifest: written entries=3"), "{text}");
+        assert!(text.contains("pipeline blobs saved: made from their blob 3"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

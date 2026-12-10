@@ -45,8 +45,9 @@ pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 
 /// The book of pipelines the precompile before the title makes (`leonida warm`,
-/// `leonida first-start`), under Mandy's name.
-pub use leonida_gpu::pipeline::book as known_pipelines;
+/// `leonida first-start`), and the tags of its keys: Mandy's.
+pub use leonida_gpu::pipeline::known as known_pipelines;
+pub use leonida_gpu::pipeline::tags as pipeline_tags;
 
 pub use leonida_gpu::bvh;
 pub use leonida_gpu::cardmem;

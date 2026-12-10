@@ -3,9 +3,8 @@
 //! Leonida: the reading of `warm-bad.txt` from Mandy's `pipeline/guard.rs` (avant-fork-0912), as it was. Not
 //! ported: that file's guard against the driver's compiler crashing on a worker (its vectored exception handler,
 //! the watcher that names the pipeline in `warm-bad.txt`, `note_bad` and `add_bad`); on this base the precompile
-//! before the title (`leonida warm`) names such pipelines. Adapted: the file is beside the base's pipelines
-//! (`super::blobs::dir`, Mandy's `super::library::folder`), and the book is `super::book` (Mandy's
-//! `super::known`).
+//! before the title (`leonida warm`) names such pipelines. The file is beside the pipelines
+//! (`super::library::folder`), and the book is `super::known`, as Mandy's.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -23,7 +22,7 @@ static BAD_KEYS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 pub(super) fn bad_keys<R>(f: impl FnOnce(&mut HashMap<String, String>) -> R) -> R {
     let mut keys = BAD_KEYS.lock().unwrap_or_else(|e| e.into_inner());
     let keys =
-        keys.get_or_insert_with(|| read_bad(super::blobs::dir().map(std::path::PathBuf::as_path)));
+        keys.get_or_insert_with(|| read_bad(super::library::folder().as_deref()));
     f(keys)
 }
 
@@ -43,31 +42,31 @@ pub(super) fn bad_reason(key: &str) -> Option<String> {
 }
 
 /// The fingerprint `LEONIDA_WARM_BAD_FP=1` reads `warm-bad.txt` under: this run's translator and
-/// driver ([`super::book::fingerprint`]); none when the switch is off or the host is not up yet
+/// driver ([`super::known::fingerprint`]); none when the switch is off or the host is not up yet
 /// (then every line counts, the safe side).
 fn current_fingerprint() -> Option<String> {
-    (super::book::bad_fp_on() && crate::host::host().is_some()).then(super::book::fingerprint)
+    (super::known::bad_fp_on() && crate::host::host().is_some()).then(super::known::fingerprint)
 }
 
 /// [`parse_bad`] for a run under `fingerprint`: a line `<key> fp=<other>` of another translator or
 /// driver does not keep its pipeline out (the precompile tried it again there); lines without a
-/// fingerprint do ([`super::book::bad_entry`]). `None`: every line, as [`parse_bad`].
+/// fingerprint do ([`super::known::bad_entry`]). `None`: every line, as [`parse_bad`].
 fn parse_bad_for(listed: &str, fingerprint: Option<&str>) -> HashMap<String, String> {
     let Some(fingerprint) = fingerprint else { return parse_bad(listed) };
     listed
         .lines()
         .filter(|line| !line.trim_start().starts_with('#'))
-        .filter_map(|line| super::book::bad_entry(line, fingerprint))
+        .filter_map(|line| super::known::bad_entry(line, fingerprint))
         .map(|(key, why)| (key.to_owned(), why.to_owned()))
         .collect()
 }
 
 /// The keys `warm-bad.txt` lists, each with the reason its line gives
-/// ([`super::book::bad_why`]): the first word of each line that is not a
+/// ([`super::known::bad_why`]): the first word of each line that is not a
 /// comment, nor the line of a precompile's process that was interrupted
-/// ([`super::book::interrupted`]: no pipeline's fault).
+/// ([`super::known::interrupted`]: no pipeline's fault).
 fn parse_bad(listed: &str) -> HashMap<String, String> {
-    use super::book::{bad_why, interrupted};
+    use super::known::{bad_why, interrupted};
     listed
         .lines()
         .filter(|line| !line.trim_start().starts_with('#'))
@@ -111,7 +110,7 @@ mod tests {
         assert!(read_bad(None).is_empty());
     }
 
-    /// Leonida (this base): the game reads `warm-bad.txt` from its own pipelines folder (`super::blobs::dir`) the
+    /// Leonida (this base): the game reads `warm-bad.txt` from its own pipelines folder (`super::library::folder`) the
     /// first time it asks ([`bad_reason`]), so a listed pipeline is kept out of the run. In a process of its own: the
     /// list and the folder are read once a run.
     #[test]
@@ -119,7 +118,7 @@ mod tests {
         const CHILD: &str = "GUARD_TEST_PIPELINES_DIR";
         let key = "0123456789abcdef0123456789abcdef";
         if let Some(dir) = std::env::var_os(CHILD) {
-            super::super::blobs::use_pipeline_cache(std::path::PathBuf::from(dir));
+            super::super::library::use_pipeline_cache(std::path::PathBuf::from(dir));
             println!(
                 "bad {}",
                 bad_reason(key).unwrap_or_else(|| "none".to_owned())

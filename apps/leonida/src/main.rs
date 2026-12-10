@@ -21,9 +21,10 @@ mod mods;
 mod out;
 mod player;
 mod pieces;
+#[cfg(windows)]
+mod recipes;
 mod run;
 mod shader;
-mod shipped;
 mod subrender;
 mod translate;
 #[cfg(windows)]
@@ -78,6 +79,30 @@ struct Cli {
     lang: Option<String>,
     #[command(subcommand)]
     command: Command,
+}
+
+/// `leonida pipeline-recipes`.
+#[cfg(windows)]
+#[derive(Subcommand)]
+enum RecipesCommand {
+    /// Write the recipes of the pipeline cache folders' books and learned lists, merged, one per key, with the
+    /// tags of their `pipeline-tags.txt`: keys, stages, container hashes, masked rows and graphics states only.
+    Export {
+        /// The file to write (`pipeline-recipes.bin`).
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Pipeline cache folders (`cache-2/pipelines`), one per PC or run.
+        #[arg(required = true)]
+        dirs: Vec<PathBuf>,
+    },
+    /// Count the recipes a player's files can describe (as a new player's start would), writing nothing.
+    Check {
+        /// The recipes file.
+        file: PathBuf,
+        /// The player's `shaders.rpf` or game folder.
+        #[arg(required = true)]
+        shaders: Vec<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -140,13 +165,10 @@ enum Command {
         #[arg(long)]
         jobs: Option<std::num::NonZeroUsize>,
     },
-    /// The pipeline list shipped with leonida (`shipped-pipelines.bin`):
-    /// made from the earlier line's recipes, checked against a player's
-    /// game, put into a player's lists before the first start.
-    ShippedPipelines {
-        #[command(subcommand)]
-        action: shipped::Action,
-    },
+    /// Pipeline recipes (`pipeline-recipes.bin`): the descriptions of known pipelines, without their shaders.
+    #[cfg(windows)]
+    #[command(subcommand)]
+    PipelineRecipes(RecipesCommand),
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -193,9 +215,10 @@ enum Command {
         jobs: Option<usize>,
     },
     /// Make the host pipelines of every pipeline the title ever created
-    /// (runs write them down in the pipelines folder, `created-pipelines.bin`),
-    /// so that their blobs are on disk before a run needs one: once per
-    /// change of the translator or the driver. Goes on where it was stopped.
+    /// (runs write them down unless `LEONIDA_PIPELINE_BOOK=0`), so that the
+    /// driver's cache on disk has them before a run needs one: once per change
+    /// of the translator or the driver. Goes on where it was stopped.
+    /// (On this base: and their blobs, which the game looks up first.)
     #[cfg(windows)]
     Warm {
         /// Processes at once (default: two thirds of the logical cores).
@@ -207,8 +230,7 @@ enum Command {
         /// Those made before too.
         #[arg(long)]
         again: bool,
-        /// Only the pipelines earlier runs drew with (`early-pipelines.txt`;
-        /// nothing on this base writes it yet, so this makes none).
+        /// Only the pipelines earlier runs drew with.
         #[arg(long)]
         used: bool,
         /// (What the processes it starts are given.)
@@ -217,8 +239,9 @@ enum Command {
         /// (With --these: the process that puts them into the pipeline library.)
         #[arg(long, hide = true)]
         store: bool,
-        /// The player's game folder (or its `shaders.rpf`): the pipelines folder
-        /// is the one `run` takes for that game (else `LEONIDA_GAME_DIR`'s).
+        /// The player's shader archive (`shaders.rpf`) or game folder, where the containers of the pipeline
+        /// recipes are found (`LEONIDA_PIPELINE_RECIPES`, off by default).
+        /// (On this base: the pipelines folder is the one `run` takes for that game, else `LEONIDA_GAME_DIR`'s.)
         #[arg(long)]
         shaders: Vec<PathBuf>,
     },
@@ -323,7 +346,10 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
         }
-        Command::ShippedPipelines { action } => shipped::run(action),
+        #[cfg(windows)]
+        Command::PipelineRecipes(RecipesCommand::Export { out, dirs }) => recipes::export(&out, &dirs),
+        #[cfg(windows)]
+        Command::PipelineRecipes(RecipesCommand::Check { file, shaders }) => recipes::check(&file, &shaders),
         Command::Run {
             exe,
             unimplemented,
@@ -555,7 +581,7 @@ mod tests {
     /// `run --execute` starts the first start's process before the title, `--first-start-tried` keeps it from
     /// starting, and `run` without `--execute` never starts it: from the command line as it is read, through what
     /// `main` calls. (The process is this test program, which runs no test on `first-start <name>`; the shipped list
-    /// is the source tree's.)
+    /// is the source tree's `pipeline-recipes.bin`.)
     #[cfg(windows)]
     #[test]
     fn runs_command_line_decides_whether_the_first_start_starts() {

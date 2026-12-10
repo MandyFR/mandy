@@ -19,17 +19,17 @@ Version numbers are `MAJOR.MINOR.PATCH`: patch = fixes, minor = new features, ma
 | File | Use it when |
 |---|---|
 | `leonida-vX.Y.Z-windows-nvidia-FULL.zip` | NVIDIA, first install — complete ready-to-run `Leonida\` folder |
-| `leonida-vX.Y.Z-windows-nvidia-UPDATE.zip` | NVIDIA, updating an existing `Leonida\` folder (replaces `bin\leonida.exe` and `bin\shipped-pipelines.bin`) |
+| `leonida-vX.Y.Z-windows-nvidia-UPDATE.zip` | NVIDIA, updating an existing `Leonida\` folder (replaces `bin\leonida.exe` and `bin\pipeline-recipes.bin`) |
 | `leonida-vX.Y.Z-linux-proton-FULL.zip` / `-UPDATE.zip` | Same, for Linux/Proton |
 | `leonida-vX.Y.Z-windows-amd-FULL.zip` / `-UPDATE.zip` | Same, in the **AMD** release |
 
-The FULL zip is the whole package (`configure.cmd`, `series-x.cmd`, `series-s.cmd`, `bin\leonida.exe`, `bin\shipped-pipelines.bin`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). `bin\shipped-pipelines.bin` is the repository's `pipelines\shipped-pipelines.bin` (the title's pipelines our runs saw, so a first start makes them before the title: keys, states and container hashes, no shader bytes); every zip, UPDATE included, carries it beside `leonida.exe`, or an updated folder keeps the list of the release it was installed from. **It is Mandy's own complete package: no the original author base package or files from another fork are needed, and no game files are included** — you supply your own game folder.
+The FULL zip is the whole package (`configure.cmd`, `series-x.cmd`, `series-s.cmd`, `bin\leonida.exe`, `bin\pipeline-recipes.bin`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). `bin\pipeline-recipes.bin` is the repository's `pipeline-recipes.bin` (Mandy's recipes of the title's pipelines our runs saw, so a first start makes them before the title: keys, states and shader hashes, no shader bytes); every zip, UPDATE included, carries it beside `leonida.exe`, or an updated folder keeps the list of the release it was installed from. **It is Mandy's own complete package: no the original author base package or files from another fork are needed, and no game files are included** — you supply your own game folder.
 
 ## Updating without recompiling shaders
 
 Extract a new FULL zip to a *new* folder, then copy `cache\`, `data\` and `game-dir.txt` from the old folder — or simply extract the **UPDATE** zip over your existing folder. Starting from an empty `cache\` forces a full shader recompile.
 
-Since **v1.1.7 (PR #376)**, native Windows pipeline blobs are stored per adapter, driver version, and PIX mode (`cache\pipelines\blobs-windows-v1-<adapter>-<driver>-plain`), so driver updates automatically start a clean cache folder without colliding with older driver blobs. You can also relocate `cache\pipelines` to another drive with `LEONIDA_PIPELINE_CACHE_DIR` or `pipeline_cache_dir` in `settings.ini` (**#512**).
+Pipeline blobs are stored per GPU and driver version (`cache\pipelines\blobs-<vendor>-<device>-<driver>-<hash>`), so a driver update starts a clean folder, and the earlier driver's folder of the same GPU is removed by itself. Folders of earlier builds (`blobs-windows-v1-...`) are not read any more. You can also relocate `cache\pipelines` to another drive with `LEONIDA_PIPELINE_CACHE_DIR` or `pipeline_cache_dir` in `settings.ini` (**#512**).
 
 **Release policy:** Patch releases (`v1.1.x`) stay **Cache: NONE** whenever possible; shader-translator upgrades are batched together into major milestones (such as `v1.2.0`) so users only recompile once.
 
@@ -39,7 +39,7 @@ Every release states, right under its title, what updating from the previous rel
 
 | Label | Meaning |
 |---|---|
-| **NONE** | No shader/pipeline recompile. Drop-in `leonida.exe` update; cached CPU translations (`cache\shaders\`) and driver PSO blobs (`cache\pipelines\blobs-*`) stay valid, and any warm-manifest rebuild reuses those caches without re-translating DXIL or recompiling driver PSOs. |
+| **NONE** | No shader/pipeline recompile. Drop-in `leonida.exe` update; cached CPU translations (`cache\shaders\`) and driver PSO blobs (`cache\pipelines\blobs-*`) stay valid. |
 | **PARTIAL** | Only affected shaders and/or pipelines invalidate and rebuild (for example, per-hash rule changes, scoped subsystem edits, replacement-shader updates, or localized pipeline/descriptor changes). Unaffected shaders in `cache\shaders\` and unaffected driver PSO blobs in `cache\pipelines\blobs-*` are reused. |
 | **FULL** | Core shader-translator/optimizer code, global shader-cache settings (such as descriptor view-heap limits or `shader_cache::build()`), or global pipeline state/root-signature hashing changed, causing cached CPU translations (`cache\shaders\`) and/or all driver PSO blobs (`cache\pipelines\blobs-*`) to miss on first launch. Where translated DXIL bytes do not change, existing driver PSO blobs keyed by DXIL bytes are still reused. Keep your `cache\` folder — it is invalidated automatically, deleting it changes nothing. |
 

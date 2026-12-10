@@ -333,6 +333,7 @@ dependencies = [
  "leonida-pipeline",
  "leonida-shader",
  "leonida-tracy",
+ "tempfile",
  "tracing",
  "windows",
  "windows-sys",

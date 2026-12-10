@@ -28,6 +28,8 @@ fn host_gpu_failed(what: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     super::gameinput::shutdown();
     leonida_loader::log_crash(&format!("leonida: host GPU failure: {what}"));
+    // The pipelines noted in the last seconds, for the next run (Mandy's).
+    leonida_gpu::pipeline::known::flush_on_gpu_failure();
     const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
     // SAFETY: ends our own process.
     unsafe { TerminateProcess(GetCurrentProcess(), DXGI_ERROR_DEVICE_REMOVED) };
@@ -48,7 +50,7 @@ pub fn use_shader_cache(dir: std::path::PathBuf, pipelines: std::path::PathBuf) 
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     #[cfg(windows)]
     {
-        leonida_gpu::pipeline::book::precompile_shader(container)
+        leonida_gpu::shader_cache::precompile(container)
     }
     #[cfg(not(windows))]
     {

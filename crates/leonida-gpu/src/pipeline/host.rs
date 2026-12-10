@@ -24,20 +24,22 @@ mod tests;
 
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
+///
+/// Leonida (this base): its fields `pub(super)`, as Mandy's (the book, `super::known`, writes and reads them).
 pub(crate) struct GraphicsState {
-    blend: D3D12_BLEND_DESC,
-    sample_mask: u32,
-    rasterizer: D3D12_RASTERIZER_DESC,
-    depth: D3D12_DEPTH_STENCIL_DESC,
-    depth_bounds: bool,
+    pub(super) blend: D3D12_BLEND_DESC,
+    pub(super) sample_mask: u32,
+    pub(super) rasterizer: D3D12_RASTERIZER_DESC,
+    pub(super) depth: D3D12_DEPTH_STENCIL_DESC,
+    pub(super) depth_bounds: bool,
     /// Input elements, their names pointing into `names`.
-    inputs: Vec<D3D12_INPUT_ELEMENT_DESC>,
-    names: Vec<CString>,
-    strip_cut: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE,
+    pub(super) inputs: Vec<D3D12_INPUT_ELEMENT_DESC>,
+    pub(super) names: Vec<CString>,
+    pub(super) strip_cut: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE,
     pub(crate) topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE,
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
-    depth_format: DXGI_FORMAT,
-    samples: DXGI_SAMPLE_DESC,
+    pub(super) depth_format: DXGI_FORMAT,
+    pub(super) samples: DXGI_SAMPLE_DESC,
 }
 
 // SAFETY: `inputs`'s `SemanticName` pointers reference the `CString` heap buffers owned by
@@ -257,6 +259,10 @@ impl GraphicsState {
     /// Installs input layout elements directly from owned semantic names and
     /// `[semantic_index, format, input_slot, aligned_byte_offset, input_slot_class, instance_data_step_rate]`
     /// records (matching `read(12, ...)` without an intermediate copy).
+    ///
+    /// Leonida (this base): its reader, beta's list of the title's creations (`created.rs`), went with Mandy's book;
+    /// left for its test.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_input_layout(
         &mut self,
         names: Vec<CString>,
@@ -592,7 +598,7 @@ pub(crate) struct HostPipeline {
 enum Fallback<T> {
     /// Made, with the rectangle geometry stage if the `bool`.
     Made(T, bool),
-    /// Its blob is on disk: not made now (`super::blobs::unless_on_disk`),
+    /// Its blob is on disk: not made now (`super::library::unless_kept`),
     /// and not refused.
     PassedOver,
     /// The host refused it.
@@ -647,7 +653,7 @@ impl HostPipeline {
         let _zone = leonida_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
-        super::blobs::label(format!("{shaders:?}"));
+        super::library::label(format!("{shaders:?}"));
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
             [cs] if cs.stage == "compute" => Some(cs),
@@ -861,13 +867,12 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::blobs::name("compute", &root_blob, &[dxil(0)], "");
+            let name = super::library::name("compute", &root_blob, &[dxil(0)], "");
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let made = super::blobs::pipeline(
-                &name,
-                "compute",
+            let made = super::library::pipeline(
+                Some(&name),
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |cached| unsafe {
@@ -876,6 +881,8 @@ impl HostPipeline {
             );
             let pso = match made {
                 Ok(pso) => pso,
+                // Leonida (Mandy's): named only, or passed over for its blob (`super::library::naming`).
+                Err(_) if super::library::naming() => return None,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     host.log_messages();
@@ -925,14 +932,14 @@ impl HostPipeline {
         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
-            let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
+            let name = super::library::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
             let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
                 Ok(pso) => pso,
-                // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
-                Err(_) if super::blobs::passed_over() => return None,
+                // Its blob is on disk, or it is named only: not made now (`super::library::naming`).
+                Err(_) if super::library::naming() => return None,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
                     host.log_messages();
@@ -1007,16 +1014,15 @@ impl HostPipeline {
         // A pipeline with the geometry stage has a name of its own on
         // disk; the others keep theirs.
         let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::blobs::name("graphics rectangles", &root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
-            None => super::blobs::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
+            Some(gs) => super::library::name("graphics rectangles", &root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
+            None => super::library::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
                 return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
             }
-            super::blobs::pipeline(
-                name,
-                "graphics",
+            super::library::pipeline(
+                Some(name),
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |cached| unsafe {
@@ -1035,7 +1041,7 @@ impl HostPipeline {
                 }
                 make(&desc, &name(rect_gs.as_ref().filter(|_| with_gs)))
             },
-            super::blobs::passed_over,
+            super::library::naming,
             || {
                 tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
                 host.log_messages();
@@ -1048,7 +1054,7 @@ impl HostPipeline {
                 }
                 pso
             }
-            // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
+            // Its blob is on disk, or it is named only: not made now (`super::library::naming`).
             Fallback::PassedOver => return None,
             Fallback::Refused(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
@@ -1114,6 +1120,19 @@ impl HostPipeline {
     }
 }
 
+impl HostPipeline {
+    /// Leonida: the library name [`HostPipeline::new`] would give this pipeline (the hash of its translated
+    /// code, root signature and state), found without asking the driver for anything but the root signature;
+    /// `None` where it would have none. After Darner's `HostPipeline::name_of` (TrustNo1/Darner, GPL-3.0).
+    ///
+    /// Leonida (this base): Mandy's, with `quad` for [`HostPipeline::new`] (the quad mask variant).
+    pub(crate) fn name_of(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<String> {
+        super::library::name_only(|| {
+            let _ = HostPipeline::new(shaders, g, quad);
+        })
+    }
+}
+
 /// The host's cached pipeline in `cached` (none: an empty one), as a
 /// description or a stream gives it at creation (`pipeline::blobs`).
 fn cached_pso(cached: Option<&[u8]>) -> D3D12_CACHED_PIPELINE_STATE {
@@ -1141,11 +1160,11 @@ fn with_cached<D>(
 #[repr(C, align(8))]
 struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
 
+// Leonida (this base): no `kind` (beta's blobs counted by kind; Mandy's `library::pipeline` does not).
 fn stream_pipeline<S>(
     device: &ID3D12Device,
     stream: &mut S,
     name: &str,
-    kind: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     /// The stream with a cached pipeline after its subobjects
@@ -1167,9 +1186,8 @@ fn stream_pipeline<S>(
             &cast
         }
     };
-    super::blobs::pipeline(
-        name,
-        kind,
+    super::library::pipeline(
+        Some(name),
         |cached| match cached {
             // SAFETY: the stream holds whole subobjects pointing at live data.
             None => unsafe { device.CreatePipelineState(&desc) },
@@ -1262,13 +1280,13 @@ fn graphics_depth_bounds_pipeline(
     };
     if d.GS.pShaderBytecode.is_null() {
         let mut stream = base;
-        stream_pipeline(device, &mut stream, name, "graphics")
+        stream_pipeline(device, &mut stream, name)
     } else {
         let mut stream = StreamGs {
             base,
             gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, d.GS),
         };
-        stream_pipeline(device, &mut stream, name, "graphics")
+        stream_pipeline(device, &mut stream, name)
     }
 }
 
@@ -1321,7 +1339,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name, "mesh")
+        stream_pipeline(device, &mut stream, name)
     };
     if depth_bounds {
         let mut stream = Stream {
@@ -1340,7 +1358,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name, "mesh")
+        stream_pipeline(device, &mut stream, name)
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }
@@ -1353,7 +1371,8 @@ fn code_slice(t: Option<&Translated>) -> &[u8] {
     t.map_or(&[], |t| &t.host.dxil[..])
 }
 
-fn root_signature(
+// Leonida (this base): `pub(super)`, as Mandy's (`super::library`'s test makes one).
+pub(super) fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
@@ -1471,8 +1490,8 @@ mod cache_tests {
             let copies: Vec<Vec<u8>> = code.iter().map(|&c| copied(c)).collect();
             let copies: Vec<&[u8]> = copies.iter().map(|c| &c[..]).collect();
             assert_eq!(
-                super::super::blobs::name(kind, &root, &borrowed, state),
-                super::super::blobs::name(kind, &root, &copies, state),
+                super::super::library::name(kind, &root, &borrowed, state),
+                super::super::library::name(kind, &root, &copies, state),
                 "{kind}"
             );
             let mut with_gs = borrowed.clone();
@@ -1480,8 +1499,8 @@ mod cache_tests {
             let mut copies_gs = copies.clone();
             copies_gs.push(&gs);
             assert_eq!(
-                super::super::blobs::name(kind, &root, &with_gs, state),
-                super::super::blobs::name(kind, &root, &copies_gs, state),
+                super::super::library::name(kind, &root, &with_gs, state),
+                super::super::library::name(kind, &root, &copies_gs, state),
             );
         }
         assert!(code_slice(None).is_empty());

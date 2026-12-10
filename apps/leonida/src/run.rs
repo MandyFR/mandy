@@ -300,9 +300,9 @@ pub fn run(
 
 /// The title's caches as the game uses them, set before the title starts:
 /// the graphics pipelines' residency, the shader translations and the
-/// compiled pipelines' folder, our replacement shaders. The warm manifest's
-/// identity follows them; the precompile's processes set up the same
-/// (`first_start` test `the_game_and_the_precompile_name_the_same_manifest`).
+/// compiled pipelines' folder, our replacement shaders. The translations'
+/// fingerprint and the blobs' names follow them; the precompile's processes
+/// set up the same (`first_start` test `the_game_and_the_precompile_have_one_fingerprint`).
 pub(crate) fn use_caches(cfg: &leonida_core::Config, settings: &Path) -> Result<()> {
     let keep = leonida_hle::settings::layer_value(settings, "keep_graphics_pipelines");
     let keep_env = std::env::var_os("LEONIDA_KEEP_GRAPHICS_PIPELINES");
