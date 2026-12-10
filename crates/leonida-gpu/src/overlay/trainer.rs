@@ -41,6 +41,7 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 /// thread the first time, and shows, moves or hides its picture.
 pub(crate) fn present(height: u32) {
     leonida_menu::start();
+    mods();
     let Some(frame) = leonida_menu::frame(height) else {
         if SHOWN.swap(0, Ordering::Relaxed) != 0 {
             let mut s = state();
@@ -62,6 +63,39 @@ pub(crate) fn present(height: u32) {
     start_converting();
     state().next = Some((frame.version, layers));
     WORK.notify_one();
+}
+
+/// The version of the mods' drawing last shown (0: none).
+static MODS_SHOWN: AtomicU64 = AtomicU64::new(0);
+
+/// For each present: shows what the Lua mods draw (`leonida_menu::overlay`)
+/// at the place their drawing says, when it changed, or hides it when they
+/// draw nothing. While no mod draws, one load ([`leonida_menu::work`]).
+fn mods() {
+    let frame = (leonida_menu::work() & leonida_menu::LUA_DRAW != 0)
+        .then(leonida_menu::overlay::frame)
+        .flatten();
+    let Some(frame) = frame else {
+        if MODS_SHOWN.swap(0, Ordering::Relaxed) != 0 {
+            super::hide_mods();
+        }
+        return;
+    };
+    if MODS_SHOWN.swap(frame.version, Ordering::Relaxed) == frame.version {
+        return;
+    }
+    let layers = frame.layers;
+    let (w, h) = (layers.width, layers.height);
+    if w == 0 || h == 0 || layers.pixels.len() != (2 * w * h * 4) as usize {
+        return;
+    }
+    // A drawing of the mods is small (a banner): turned straight here.
+    let pixels: Arc<Vec<[u8; 4]>> = Arc::new(straight(&layers));
+    let (x, y) = frame.origin.unwrap_or((0, 0));
+    super::show_painted_at(
+        Arc::new(move |_, _| Some((w, h, pixels.as_ref().clone()))),
+        (x.max(0) as u32, y.max(0) as u32),
+    );
 }
 
 /// The thread that turns each new picture straight and hands it to the
