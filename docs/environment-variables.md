@@ -111,6 +111,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LEONIDA_*
 | Variable | Values | Default | Description |
 |---|---|---|---|
 | `LEONIDA_GAME_DIR` | `<folder>` | unset | The user's dump of the title. An empty value is as unset. |
+| `LEONIDA_ALIAS_SHARE` | `0`, `off`, `false`, `no` / `1`, `on`, `true`, `yes` | auto (`1` when DXGI local budget < 10 GiB, else `0`) | Controls whether host copies of the title's render-target alias pool share heap memory. Sharing saves ~1–1.5 GiB of VRAM on 8–10 GiB cards, but can cause green/red fringes where water meets objects or green/yellow blocks in Focus on Series S. Set `0` to give each alias-pool target its own memory when those artifacts appear. |
 | `LEONIDA_CACHE_DIR` | `<folder>` | unset (`%LOCALAPPDATA%\leonida\cache`) | Root for all derived data (translated shaders, pipeline cache, images). An empty value is as unset; the launchers set it next to `leonida.exe`. |
 | `LEONIDA_DATA_DIR` | `<folder>` | unset (`%LOCALAPPDATA%\leonida\data`) | Root for persistent local storage — what titles write and must keep (saves, settings), kept separate from the cache, which may be deleted at any time. An empty value is as unset; the launchers set it next to `leonida.exe`. |
 | `LEONIDA_NO_MODS` | `0`, `1` | `0` | Skips loading `.dll`/`.asi` files from `mods\` when `1`. |
