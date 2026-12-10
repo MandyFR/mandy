@@ -92,6 +92,14 @@ pub(crate) fn opt_recycled_clean() -> bool {
     env_bool(&ON, "LEONIDA_OPT_RECYCLED_CLEAN", "skip the second clear of an untouched recycled draw state")
 }
 
+/// Whether the heap buffer pass claims its frame before taking its lock, so
+/// that a same-frame sibling recorder returns at once instead of waiting.
+#[inline]
+pub(crate) fn opt_heap_claim() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LEONIDA_OPT_HEAP_CLAIM", "heap buffer pass frame claimed before its lock")
+}
+
 #[inline]
 pub(crate) fn opt_skip_untouched_lists() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
