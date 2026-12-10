@@ -18,9 +18,8 @@ use crate::{config::Config, process};
 
 pub const REPO: &str = "leonida/mandy";
 
-/// Where releases are published. GitHub is asked first; the mirror on
-/// git.gtahub.st (Forgejo, same release JSON shape) is used when GitHub
-/// cannot be reached or its download fails.
+/// Where releases are published: Mandy's Forgejo first (its release JSON has GitHub's shape); GitHub only when
+/// the Forgejo cannot be reached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     GitHub,
@@ -31,7 +30,7 @@ impl Source {
     fn name(self) -> &'static str {
         match self {
             Source::GitHub => "GitHub",
-            Source::Mirror => "git.gtahub.st",
+            Source::Mirror => "Mandy's Forgejo",
         }
     }
 
@@ -196,7 +195,8 @@ fn allowed_update_url(url: &str) -> bool {
             | "objects.githubusercontent.com"
             | "release-assets.githubusercontent.com"
             | "uploads.github.com"
-            | "git.gtahub.st"
+            | "clearfieldswimming.com"
+            | "git.leonida.now"
     )
 }
 
@@ -232,10 +232,10 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 /// The latest release, from GitHub or, when GitHub fails, from the mirror.
 pub fn check() -> Result<UpdateInfo> {
-    match check_source(Source::GitHub) {
+    match check_source(Source::Mirror) {
         Ok(info) => Ok(info),
-        Err(github) => check_source(Source::Mirror).map_err(|mirror| {
-            anyhow!("Could not check for updates. GitHub: {github:#}. git.gtahub.st: {mirror:#}")
+        Err(mirror) => check_source(Source::GitHub).map_err(|github| {
+            anyhow!("Could not check for updates. Mandy's Forgejo: {mirror:#}. GitHub: {github:#}")
         }),
     }
 }
