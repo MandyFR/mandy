@@ -88,7 +88,7 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
         let text = o.wanted.map_or("default", |i| o.def.choices[i].text);
         out.push(entry(SETTINGS_SECTION, o.def.key, text));
     }
-    out.push(entry(MENU_SECTION, "style", if menu::classic(s) { "classic" } else { "new" }));
+    out.push(entry(MENU_SECTION, "style", menu::style(s).name()));
     out.push(entry(MENU_SECTION, "see", menu::see(s).to_string()));
     out.push(entry(MENU_SECTION, "text", look::text_name(s)));
     // The console only when it was chosen in the menu: else it follows the host.
@@ -183,7 +183,7 @@ pub(super) fn parse(text: &str) -> Result<Vec<Line>, String> {
 /// A value of the menu's own file to set.
 #[derive(Debug, PartialEq)]
 pub(super) enum MenuSet {
-    Style { classic: bool },
+    Style(menu::Style),
     See(u8),
     Text(&'static str),
     Console { series_s: bool },
@@ -260,10 +260,9 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                 },
             },
             MENU_SECTION => match l.key.as_str() {
-                "style" => match l.value.to_ascii_lowercase().as_str() {
-                    "classic" => plan.menu.push(MenuSet::Style { classic: true }),
-                    "new" => plan.menu.push(MenuSet::Style { classic: false }),
-                    _ => bad(&mut plan),
+                "style" => match menu::Style::named(&l.value) {
+                    Some(st) => plan.menu.push(MenuSet::Style(st)),
+                    None => bad(&mut plan),
                 },
                 "see" => match l.value.parse::<u8>().ok().filter(|v| menu::SEES.contains(v)) {
                     Some(v) => plan.menu.push(MenuSet::See(v)),
@@ -390,11 +389,7 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
     }
     for set in std::mem::take(&mut plan.menu) {
         match set {
-            MenuSet::Style { classic } => {
-                if menu::classic(s) != classic {
-                    menu::switch_style(s);
-                }
-            }
+            MenuSet::Style(st) => menu::set_style(s, st),
             MenuSet::See(v) => menu::set_see(s, v),
             MenuSet::Text(name) => menu::set_value(s, "text", (name != look::text_names()[0]).then_some(name)),
             MenuSet::Console { series_s } => {
@@ -757,7 +752,9 @@ mod tests {
         let keys: Vec<&str> = plan.settings.iter().map(|&(i, _)| SETTINGS[i].key).collect();
         assert_eq!(keys, ["gamma", "upscaler"]);
         assert!(plan.settings.iter().all(|&(_, pick)| pick.is_none()), "default stays default");
-        assert_eq!(plan.menu, [MenuSet::Style { classic: false }, MenuSet::See(30), MenuSet::Text("large")]);
+        assert_eq!(plan.menu, [MenuSet::Style(menu::Style::New), MenuSet::See(30), MenuSet::Text("large")]);
+        let cards = render(&[entry(MENU_SECTION, "style", "Cards")]);
+        assert_eq!(super::plan(&parse(&cards).expect("parses")).menu, [MenuSet::Style(menu::Style::Cards)]);
         assert_eq!(plan.starts.len(), 1);
         let (i, v) = plan.starts[0];
         assert_eq!((STARTS[i].key, STARTS[i].values[v].0), ("advisor", "0"));

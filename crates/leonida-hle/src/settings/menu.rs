@@ -207,9 +207,48 @@ pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     }
 }
 
-/// Whether the classic panel is shown: it is unless the menu file asks for the new look.
+/// The menu's styles, in the order the style row lists them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Style {
+    /// The new look, painted here.
+    New,
+    /// The classic text panel.
+    Classic,
+    /// The cards, painted by leonida-menu.
+    Cards,
+}
+
+impl Style {
+    pub(super) const ALL: [Style; 3] = [Style::New, Style::Cards, Style::Classic];
+
+    /// Its name in the menu file and in the shared settings.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Style::New => "new",
+            Style::Classic => "classic",
+            Style::Cards => "cards",
+        }
+    }
+
+    /// The style a name stands for, any case.
+    pub(super) fn named(name: &str) -> Option<Style> {
+        Style::ALL.into_iter().find(|st| st.name().eq_ignore_ascii_case(name))
+    }
+
+    /// Its place in [`Style::ALL`].
+    pub(super) fn index(self) -> usize {
+        Style::ALL.iter().position(|&st| st == self).unwrap_or(0)
+    }
+}
+
+/// The style the menu file asks for: the classic panel unless it names another.
+pub(super) fn style(s: &State) -> Style {
+    value(s, "style").as_deref().and_then(Style::named).unwrap_or(Style::Classic)
+}
+
+/// Whether the classic panel is the style chosen.
 pub(super) fn classic(s: &State) -> bool {
-    value(s, "style").as_deref() != Some("new")
+    style(s) == Style::Classic
 }
 
 /// The console chosen for the next start (true: Series S).
@@ -248,10 +287,11 @@ pub(super) fn switch_console(s: &mut State) {
     println!("settings       menu: console at the next start -> {}", if to { "Series S" } else { "Series X" });
 }
 
-/// The other style, kept in its file.
-pub(super) fn switch_style(s: &mut State) {
-    let to = !classic(s);
-    set_value(s, "style", Some(if to { "classic" } else { "new" }));
+/// The style `to`, kept in its file.
+pub(super) fn set_style(s: &mut State, to: Style) {
+    if style(s) != to {
+        set_value(s, "style", Some(to.name()));
+    }
 }
 
 /// The options of a settings page (`TAB_PICTURE` or `TAB_UNTESTED`), by index.
@@ -582,7 +622,7 @@ fn act_on(s: &mut State, act: u32) {
     let Some(&o) = list.get(at) else { return };
     s.menu.note = None;
     if o == STYLE_ROW && act & CONFIRM != 0 {
-        switch_style(s);
+        set_style(s, Style::New);
         return;
     }
     if o == EXPORT_ROW && act & CONFIRM != 0 {
@@ -1229,13 +1269,17 @@ fn show_controls(s: &State) {
     });
 }
 
-/// The menu as it stands, shown from the next present: the new look, or
-/// the classic panel if it is chosen or the new look cannot be painted.
+/// The menu as it stands, shown from the next present: the style chosen, or
+/// the classic panel if it is chosen or the other cannot be painted.
 fn show(s: &State) {
-    if !classic(s) && super::look::show(s) {
-        return;
+    let shown = match style(s) {
+        Style::New => super::look::show(s),
+        Style::Cards => super::cards::show(s),
+        Style::Classic => false,
+    };
+    if !shown {
+        show_classic(s);
     }
-    show_classic(s);
 }
 
 /// The classic panel for the menu as it stands.
