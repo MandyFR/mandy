@@ -5,8 +5,8 @@
 //! a frame copies, the process's and the card's memory (the card's as use / the limit of the kept
 //! textures / budget), what of the card's memory each of the layer's pools holds
 //! (`crate::hostmem`), and the host pipelines made and being made. F3 (`leonida_hle`'s gameinput)
-//! goes through its sizes: small (one line painted by [`super::painted`]: the rate, the frame time
-//! and the 1 % low), medium (this panel, as text) and off. Shown from the start with
+//! goes through its sizes: small (the fps pill, [`super::pill`]: the rate, the upscaler and frame
+//! generation, pipelines compiling), medium (this panel, as text) and off. Shown from the start with
 //! `LEONIDA_PERF_OVERLAY` (`mini`, or `1` or `medium`). The settings menu, in the middle, shows
 //! beside it.
 //!
@@ -109,7 +109,7 @@ pub fn toggle() {
     if now == Size::Off {
         super::hide_corner();
     }
-    super::painted::sized(now);
+    super::pill::sized(now);
 }
 
 /// Shows the panel at `size` from now on (the settings menu): as F3 would after enough presses.
@@ -124,7 +124,7 @@ pub fn set_size(size: Size) {
     if size == Size::Off {
         super::hide_corner();
     }
-    super::painted::sized(size);
+    super::pill::sized(size);
 }
 
 /// Sessions of the panel so far: one more each time it shows after being off, so that its history
@@ -275,8 +275,8 @@ mod sampler {
             return;
         }
         if size == Size::Small {
-            // (The small panel is painted: its record is `painted`'s.)
-            super::super::painted::frame(PRESENTS.load(Ordering::Relaxed));
+            // (The small size is the pill: its record is `pill`'s.)
+            super::super::pill::frame();
             return;
         }
         let mut held = lock();

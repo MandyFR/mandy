@@ -329,6 +329,7 @@ dependencies = [
  "leonida-core",
  "leonida-formats",
  "leonida-lua",
+ "leonida-menu",
  "leonida-pipeline",
  "leonida-shader",
  "leonida-tracy",
