@@ -109,6 +109,14 @@ pub(crate) fn opt_card_dirty_fast() -> bool {
     env_bool(&ON, "LEONIDA_OPT_CARD_DIRTY_FAST", "lock-free card_dirty fast path")
 }
 
+/// Whether a reset command allocator goes back to the thread that made it
+/// instead of a pool every thread shares.
+#[inline]
+pub(crate) fn opt_allocator_affinity() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LEONIDA_OPT_ALLOCATOR_AFFINITY", "reset command allocators kept by their thread")
+}
+
 #[inline]
 pub(crate) fn opt_skip_untouched_lists() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
