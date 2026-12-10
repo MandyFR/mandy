@@ -18,6 +18,7 @@
 //! boundary before it makes the renderer's resources again
 //! (`leonida_game::settings::When::Reset`).
 
+mod cards;
 mod extra;
 mod file;
 mod look;

@@ -111,6 +111,14 @@ pub trait FontSource {
     /// `face` with `px` pixels from the top of the tallest letters to the
     /// bottom of the lowest (the em height).
     fn atlas(&self, face: Face, px: u32) -> Atlas;
+
+    /// Leonida: the glyphs of `chars` (past ASCII and [`extra_chars`]: the
+    /// letters of other scripts) for `face` at `px`, for a text that needs
+    /// them ([`crate::style::Type::want`]); none for those it cannot make.
+    /// None by default: the atlas's stand-ins are drawn.
+    fn glyphs(&self, _face: Face, _px: u32, _chars: &[char]) -> Vec<(char, Glyph)> {
+        Vec::new()
+    }
 }
 
 /// The built-in dot font, scaled to whole dots; the script face is the bold

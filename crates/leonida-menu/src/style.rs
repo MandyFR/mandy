@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 
-use crate::font::{Atlas, Face, FontSource};
+use crate::font::{Atlas, Face, FontSource, Glyph};
 
 /// Straight RGBA.
 pub type Rgba = [u8; 4];
@@ -60,6 +60,8 @@ pub fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
 pub struct Type {
     source: Box<dyn FontSource + Send>,
     made: HashMap<(Face, u32), Atlas>,
+    /// Leonida: the characters past an atlas's own a text needs ([`Type::want`]), in order.
+    wanted: Vec<char>,
 }
 
 impl Type {
@@ -67,15 +69,43 @@ impl Type {
         Type {
             source,
             made: HashMap::new(),
+            wanted: Vec::new(),
         }
     }
 
     /// `face` at `px` pixels of em height.
     pub fn atlas(&mut self, face: Face, px: u32) -> &Atlas {
         let px = px.max(6);
-        self.made
-            .entry((face, px))
-            .or_insert_with(|| self.source.atlas(face, px))
+        let (source, wanted) = (&self.source, &self.wanted);
+        self.made.entry((face, px)).or_insert_with(|| {
+            let mut atlas = source.atlas(face, px);
+            let lacking = lacking(&atlas, wanted);
+            add(&mut atlas, source.glyphs(face, px, &lacking));
+            atlas
+        })
+    }
+
+    /// Leonida: makes the characters of `text` an atlas lacks (Cyrillic,
+    /// Chinese, Latin past Latin-1, a sign its face does not have) part of
+    /// every atlas, made and to be made, where the source has them
+    /// ([`FontSource::glyphs`]); the others keep their stand-ins. Call it with
+    /// the texts before painting them.
+    pub fn want(&mut self, text: &str) {
+        let mut new: Vec<char> = text
+            .chars()
+            .filter(|&c| !c.is_ascii() && !c.is_control() && self.wanted.binary_search(&c).is_err())
+            .collect();
+        new.sort_unstable();
+        new.dedup();
+        if new.is_empty() {
+            return;
+        }
+        for (&(face, px), atlas) in &mut self.made {
+            let lacking = lacking(atlas, &new);
+            add(atlas, self.source.glyphs(face, px, &lacking));
+        }
+        self.wanted.extend(new);
+        self.wanted.sort_unstable();
     }
 
     /// Several faces at once, for painters that hold them together.
@@ -85,6 +115,25 @@ impl Type {
         }
         wanted.map(|(face, px)| &self.made[&(face, px.max(6))])
     }
+}
+
+/// Leonida: of `chars`, those the atlas has no glyph of.
+fn lacking(atlas: &Atlas, chars: &[char]) -> Vec<char> {
+    chars
+        .iter()
+        .copied()
+        .filter(|&c| atlas.extra.binary_search_by_key(&c, |(e, _)| *e).is_err())
+        .collect()
+}
+
+/// Leonida: `glyphs` added to the atlas's characters past ASCII, kept in order.
+fn add(atlas: &mut Atlas, glyphs: Vec<(char, Glyph)>) {
+    if glyphs.is_empty() {
+        return;
+    }
+    atlas.extra.extend(glyphs);
+    atlas.extra.sort_by_key(|(c, _)| *c);
+    atlas.extra.dedup_by_key(|(c, _)| *c);
 }
 
 /// A premultiplied RGBA picture.
@@ -395,6 +444,56 @@ pub fn wrap(atlas: &Atlas, text: &str, width: f32) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Dots, and one glyph for any character it is asked for, counting the asks.
+    struct Every(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl FontSource for Every {
+        fn atlas(&self, face: Face, px: u32) -> Atlas {
+            crate::font::Dots.atlas(face, px)
+        }
+        fn glyphs(&self, _: Face, _: u32, chars: &[char]) -> Vec<(char, Glyph)> {
+            self.0
+                .fetch_add(chars.len(), std::sync::atomic::Ordering::Relaxed);
+            chars
+                .iter()
+                .map(|&c| {
+                    (
+                        c,
+                        Glyph {
+                            advance: 7,
+                            ..Glyph::default()
+                        },
+                    )
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn wanted_characters_join_every_atlas_made_before_and_after() {
+        let asked = std::sync::Arc::default();
+        let mut fonts = Type::new(Box::new(Every(std::sync::Arc::clone(&asked))));
+        let before = fonts.atlas(Face::Body, 12).measure("Сразу");
+        fonts.want("Сразу, 中文 · é");
+        let has = |a: &Atlas, c: char| a.extra.binary_search_by_key(&c, |(e, _)| *e).is_ok();
+        let a = fonts.atlas(Face::Body, 12);
+        assert!(has(a, 'С') && has(a, '中'), "made before");
+        assert_eq!(a.measure("Сразу"), 5 * 7);
+        assert_ne!(before, 5 * 7, "stand-ins before");
+        let b = fonts.atlas(Face::Bold, 20);
+        assert!(has(b, 'у') && has(b, '文'), "made after");
+        assert!(b.extra.windows(2).all(|w| w[0].0 < w[1].0), "kept in order");
+        // Nine new characters (С р а з у 中 文 · é: the dot font has no sign past ASCII), asked once for the
+        // first atlas and once for the second.
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 18);
+        fonts.want("Сразу");
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::Relaxed),
+            18,
+            "not asked again"
+        );
+    }
 
     #[test]
     fn rounded_corners_leave_the_corner_out_and_fill_the_middle() {

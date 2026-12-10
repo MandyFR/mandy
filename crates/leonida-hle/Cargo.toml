@@ -14,6 +14,7 @@ leonida-loader.workspace = true
 leonida-pe.workspace = true
 leonida-formats.workspace = true
 leonida-game.workspace = true
+leonida-menu.workspace = true
 opus-pure.workspace = true
 zlib-rs.workspace = true
 blake3.workspace = true

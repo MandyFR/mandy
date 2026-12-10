@@ -290,6 +290,7 @@ dependencies = [
  "leonida-game",
  "leonida-gpu",
  "leonida-loader",
+ "leonida-menu",
  "leonida-pe",
  "leonida-tracy",
  "opus-pure",
