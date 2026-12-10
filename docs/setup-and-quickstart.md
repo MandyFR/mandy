@@ -83,7 +83,7 @@ Since **v1.1.8 (#852)**, `leonida.exe` automatically prefers high-performance ha
 > **Prefer separate one-click launchers for KB+M, Xbox, and PlayStation gamepads?** See [docs/launchers/README.md](launchers/README.md) for pure-ASCII `.bat` templates with matching on-screen prompts (`keys` / `xbox` / `playstation` + DualSense adaptive triggers).
 
 ### Step 5 — The First Start Prepares the Pipelines
-Before the game window opens, `leonida.exe` translates the game's shaders and then makes every pipeline earlier runs listed, in processes of its own (`leonida.exe first-start`); the console or the launcher shows the progress. It is done once per list: later starts make only what is missing. On a new install there is no list yet: the first run makes its pipelines while you play, and lists them for the next start.
+Before the game window opens the first time, `leonida.exe` puts the pipeline list shipped with it (`shipped-pipelines.bin`) into your pipeline lists, translates the game's shaders and makes every listed pipeline, in processes of its own (`leonida.exe first-start`); the console or the launcher shows the progress. It is done once per shipped list. In the game, only a pipeline the list never saw is compiled, when the game first needs it; it is listed for the next start.
 
 Right after the title starts, it lands on its idle screen, which can look like a plain grey screen that waits for a **Start** press — that is expected, not a hang. Press **Enter** (keyboard) or **Start**/**A** (controller) to continue to the title menu.
 
