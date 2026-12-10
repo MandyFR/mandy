@@ -296,6 +296,18 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
 /// The child with what PLAY says to the game in its environment (and, for the shader and profile tools, their
 /// arguments too); `prepare_command` adds PLAY's own arguments.
 fn prepare_env(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
+    env_for(config, root, kind, true)
+}
+
+/// PLAY's environment for a question asked of leonida.exe (`fg-tools`, `recommend`), with nothing written: no shader
+/// cache folder made, no bindings.ini created when it is missing (only an existing one is named), the MFG Unlocker's
+/// first-launch menu left as it is.
+fn question_env(config: &Config, root: &Path) -> Result<Command> {
+    env_for(config, root, Kind::Play, false)
+}
+
+/// `prepare_env`'s work; `writes` false leaves every file and folder as it is (`question_env`).
+fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Command> {
     let paths = &config.paths;
     let mut child = command(&paths.leonida_exe);
     child.current_dir(root);
@@ -322,7 +334,9 @@ fn prepare_env(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
     config::validate_path("cacheDir", &paths.cache_dir)?;
     config::validate_path("shaderReplace", &paths.shader_replace)?;
 
-    fs::create_dir_all(&paths.cache_dir).context("Creating the shader cache directory")?;
+    if writes {
+        fs::create_dir_all(&paths.cache_dir).context("Creating the shader cache directory")?;
+    }
     child
         .env("LEONIDA_GAME_DIR", &paths.game_dir)
         .env("LEONIDA_CACHE_DIR", &paths.cache_dir);
@@ -376,19 +390,19 @@ fn prepare_env(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
         Some(paths.bindings.clone())
     } else {
         let candidate = paths.game_dir.join("bindings.ini");
+        let fallback = paths.data_dir.join("bindings.ini");
         if candidate.is_file() {
             Some(candidate)
+        } else if !writes {
+            fallback.is_file().then_some(fallback)
         } else if crate::bindings::save(&candidate, crate::bindings::Bindings::default()).is_ok() {
             Some(candidate)
+        } else if fallback.is_file()
+            || crate::bindings::save(&fallback, crate::bindings::Bindings::default()).is_ok()
+        {
+            Some(fallback)
         } else {
-            let fallback = paths.data_dir.join("bindings.ini");
-            if fallback.is_file()
-                || crate::bindings::save(&fallback, crate::bindings::Bindings::default()).is_ok()
-            {
-                Some(fallback)
-            } else {
-                None
-            }
+            None
         }
     };
     if let Some(bindings) = bindings_file {
@@ -403,7 +417,7 @@ fn prepare_env(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
         // Mandy already configures the unlocker: keep its first-launch menu closed.
         let ini = root.join(MFG_UI_INI);
         let text = fs::read_to_string(&ini).unwrap_or_default();
-        if let Some(seen) = mfg_menu_marked_seen(&text) {
+        if let Some(seen) = mfg_menu_marked_seen(&text).filter(|_| writes) {
             if let Err(error) = fs::write(&ini, seen) {
                 eprintln!("could not write {}: {error}", ini.display());
             }
@@ -517,7 +531,7 @@ fn output_within(child: &mut Command, limit: std::time::Duration) -> std::io::Re
 /// the same environment (the card, an MFG Unlocker or OptiScaler found beside it, what is chosen and why). None
 /// when this leonida.exe has no such command (an older build) or its answer is not JSON.
 pub fn fg_tools(config: &Config, root: &Path) -> Result<Option<serde_json::Value>> {
-    let mut child = prepare_env(config, root, Kind::Play)?;
+    let mut child = question_env(config, root)?;
     child.current_dir(root).env("NO_COLOR", "1").arg("fg-tools").arg("--json");
     let Some(out) = output_within(&mut child, ASK_LIMIT).context("Starting leonida.exe fg-tools")? else {
         return Ok(None);
@@ -534,7 +548,7 @@ pub fn fg_tools(config: &Config, root: &Path) -> Result<Option<serde_json::Value
 /// (apply or decline) that fails or does not end is an error carrying leonida.exe's last stderr line, so the
 /// launcher does not report a change that was not written.
 pub fn recommend(config: &Config, root: &Path, action: &str) -> Result<Option<serde_json::Value>> {
-    let mut child = prepare_env(config, root, Kind::Play)?;
+    let mut child = question_env(config, root)?;
     child.current_dir(root).env("NO_COLOR", "1").arg("recommend").arg(config.paths.game_dir.join(GAME_EXE));
     let answer = match action {
         "apply" => Some("--apply"),
@@ -1486,6 +1500,77 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             env[std::ffi::OsStr::new("LEONIDA_DLSS_INT8_DIR")],
             Some(runtime.as_os_str())
         );
+    }
+
+    /// Every file and folder under `dir`, for a before/after comparison.
+    fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut found = Vec::new();
+        let mut stack = vec![dir.to_owned()];
+        while let Some(at) = stack.pop() {
+            for entry in fs::read_dir(&at).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    found.push((path.clone(), Vec::new()));
+                    stack.push(path);
+                } else {
+                    found.push((path.clone(), fs::read(&path).unwrap()));
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn questions_write_nothing_play_does() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("bin");
+        let game = temp.path().join("game");
+        let data = temp.path().join("data");
+        for dir in [&game, &data, &root.join("shader-replace"), &root.join("mfg"), &root.join("streamline")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        fs::write(root.join("mfg").join("MFGUnlocker.dll"), b"dll").unwrap();
+        fs::write(root.join("streamline").join("sl.interposer.dll"), b"dll").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game.clone(),
+                leonida_exe: root.join("leonida.exe"),
+                data_dir: data.clone(),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        config.launch.use_mfg_unlocker = true;
+
+        let before = tree(temp.path());
+        let child = question_env(&config, &root).unwrap();
+        assert_eq!(tree(temp.path()), before, "a question leaves the folders as they were");
+        let env: std::collections::HashMap<_, _> = child.get_envs().collect();
+        assert!(!env.contains_key(std::ffi::OsStr::new("LEONIDA_MNK_BINDINGS")), "no bindings.ini to name");
+        assert_eq!(
+            env[std::ffi::OsStr::new("LEONIDA_MFG_UNLOCKER")],
+            Some(root.join("mfg").join("MFGUnlocker.dll").as_os_str()),
+            "the same unlocker as PLAY"
+        );
+
+        // An existing bindings.ini is named, as PLAY names it.
+        fs::write(data.join("bindings.ini"), b"").unwrap();
+        let child = question_env(&config, &root).unwrap();
+        let env: std::collections::HashMap<_, _> = child.get_envs().collect();
+        assert_eq!(
+            env[std::ffi::OsStr::new("LEONIDA_MNK_BINDINGS")],
+            Some(data.join("bindings.ini").as_os_str())
+        );
+        fs::remove_file(data.join("bindings.ini")).unwrap();
+
+        // PLAY itself still makes what the game needs.
+        prepare_env(&config, &root, Kind::Play).unwrap();
+        assert!(game.join("bindings.ini").is_file());
+        assert!(root.join(MFG_UI_INI).is_file());
+        assert!(temp.path().join("cache").is_dir());
     }
 
     #[test]
