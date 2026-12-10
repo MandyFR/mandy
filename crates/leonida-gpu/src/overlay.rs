@@ -14,9 +14,10 @@
 //! shown, the present reads one flag and nothing else is done; nothing runs
 //! on the recording threads.
 
+mod facts;
 mod font;
 pub mod perf;
-mod painted;
+pub(crate) mod pill;
 pub mod panels;
 
 use std::sync::Mutex;
@@ -1116,7 +1117,7 @@ mod copy {
             return None;
         }
         let at = match place {
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
+            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), super::pill::margin(height)),
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))

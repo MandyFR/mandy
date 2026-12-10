@@ -140,6 +140,8 @@ pub enum Up {
     Own,
     /// A plain stretch of the picture.
     Simple,
+    /// Another upscaler in the title's place, by its name (`DittoSR`).
+    Other(&'static str),
 }
 
 impl Up {
@@ -161,6 +163,7 @@ impl Up {
             Up::GameFsr => tr_in(lang, "FSR 3.1 (game's own)").to_owned(),
             Up::Own => tr_in(lang, "Game's own").to_owned(),
             Up::Simple => tr_in(lang, if short { "Simple" } else { "Simple resize" }).to_owned(),
+            Up::Other(name) => (*name).to_owned(),
         }
     }
 }
@@ -175,10 +178,12 @@ pub enum FgRun {
     Fsr(Tech),
     /// NVIDIA's driver Smooth Motion (its frames are the driver's, not counted here).
     Smooth,
+    /// Another generator by its name (`MVFG`, `DittoSR`), frames shown per frame rendered.
+    Other(&'static str, u32),
 }
 
 impl FgRun {
-    /// `DLSS FG 2x`, `FSR FG 3.1`, `FSR FG 4`, `Smooth Motion`; none when off.
+    /// `DLSS FG 2x`, `FSR FG 3.1`, `FSR FG 4`, `Smooth Motion`, `MVFG FG 2x`; none when off.
     pub fn name(&self) -> Option<String> {
         match self {
             FgRun::Off => None,
@@ -188,6 +193,7 @@ impl FgRun {
                 None => "FSR FG".to_owned(),
             }),
             FgRun::Smooth => Some("Smooth Motion".to_owned()),
+            FgRun::Other(name, per) => Some(format!("{name} FG {per}x")),
         }
     }
 }
@@ -916,6 +922,19 @@ mod tests {
         assert!(badges(Some(&Up::Own), &off, Lang::En).is_empty());
         assert_eq!(text(Some(&Up::GameFsr), &two), "DLSS FG 2x");
         assert_eq!(text(Some(&Up::Simple), &off), "Simple");
+        // Another upscaler and another generator, by their names.
+        let mvfg = Fg {
+            running: FgRun::Other("MVFG", 2),
+            off_reason: None,
+        };
+        assert_eq!(
+            badges(Some(&Up::Other("DittoSR")), &mvfg, Lang::En),
+            [
+                ("DittoSR".to_owned(), Chip::Plain),
+                ("MVFG FG 2x".to_owned(), Chip::Fg)
+            ]
+        );
+        assert_eq!(text(Some(&Up::Own), &mvfg), "MVFG FG 2x");
         assert_eq!(
             badges(Some(&Up::Simple), &off, Lang::Fr)[0].0,
             tr_in(Lang::Fr, "Simple")

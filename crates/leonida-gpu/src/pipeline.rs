@@ -608,6 +608,27 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Pipelines the driver really compiled (a making of 20 ms or more) in about
+/// the last two seconds: what the F3 pill shows as compiling. [`making`]
+/// counts the queue, which also holds pipelines that come from the driver's
+/// cache or their blob at once, so a count of it showed hundreds "compiling"
+/// on a warm cache.
+pub(crate) fn compiling() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static AT_MS: AtomicU64 = AtomicU64::new(0);
+    static COUNT_AT: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let count = blobs::COMPILED.load(Relaxed);
+    if now.saturating_sub(AT_MS.load(Relaxed)) >= 2000 {
+        LAST.store(count.saturating_sub(COUNT_AT.swap(count, Relaxed)), Relaxed);
+        AT_MS.store(now, Relaxed);
+    }
+    // Those since the last window too, so that a compile shows at once.
+    LAST.load(Relaxed)
+        .max(count.saturating_sub(COUNT_AT.load(Relaxed)))
+}
+
 /// Host pipelines, for the performance panel: made (compiled by the
 /// driver) and loaded from the library since the start; being made now (our
 /// translation and the driver's compile), and queued and not made yet.

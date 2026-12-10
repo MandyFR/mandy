@@ -347,6 +347,12 @@ fn fsr_version() -> String {
     })
 }
 
+/// The version AMD's runtime named for the last FSR frame generation context
+/// made (the F3 pill's badge); none before one was made.
+pub(crate) fn fsr_runs() -> Option<String> {
+    held(&FSR_RUNS).clone()
+}
+
 /// What was asked for.
 fn asked() -> u32 {
     ASKED.load(Relaxed)
