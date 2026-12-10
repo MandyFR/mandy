@@ -453,6 +453,10 @@ pub fn run(
     // A translator change that touches ten programs makes again the pipelines of those ten. After Darner's
     // marks by name (TrustNo1/Darner, GPL-3.0); here only the pipelines this translation has not made are
     // named, so a start with nothing new names nothing. `LEONIDA_WARM_BY_CONTENT=0`: as before.
+    // (On this base a name is the one this build's warm manifest has (`known::names`), and the marks follow this
+    // build's identity, the executable's hash included: a new build has neither, so nothing is reused by content.
+    // Every listed pipeline is planned again and described in the processes (about 2,343 of 40 for the shipped
+    // list; only one whose blob name changed is compiled), then the store names them all for the manifest.)
     let by_content = driver_mark(&known::made_for(&dir));
     let content_on = !again && std::env::var_os("LEONIDA_WARM_BY_CONTENT").is_none_or(|v| v != "0");
     let content_done: HashSet<&str> = if content_on { marked(&listed, &by_content) } else { HashSet::new() };

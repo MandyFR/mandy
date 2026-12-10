@@ -12,8 +12,11 @@
 //!
 //! (On this base: the shipped list is `shipped-pipelines.bin` (`crate::shipped`), and its records go into the
 //! player's lists of the title's creations before the plan ([`import_shipped`]); the book `leonida warm` makes is
-//! those lists, which the game also adds the pipelines it learns to. The note follows the shipped list, as here: a run
-//! that learned pipelines does not make the first start due again.)
+//! those lists, which the game also adds the pipelines it learns to. The note follows the shipped list and this
+//! build's warm manifest identity (with no blobs folder, the list alone, as here): a run that learned pipelines does
+//! not make the first start due again, a new build, driver or translation setting does, and then every listed
+//! pipeline is described again ([`due_now`]). A precompile that left pipelines unmade or not kept is noted `failed`.
+//! `run` starts the step at every start with a shipped list; its own process finds whether it is due.)
 
 use std::path::{Path, PathBuf};
 
@@ -239,8 +242,10 @@ fn note_end(path: &Path, id: &str, made: anyhow::Result<()>) {
 }
 
 /// Leonida (this base): [`due`] for the list's precompile for this build (`id`: the list's and this build's warm
-/// manifest identity): done only while this build's manifest is on disk (`kept`, looked at only then): with its blobs'
-/// folder or its manifest deleted, the list is made again, which makes only what is missing (`leonida warm`'s marks).
+/// manifest identity): done only while what was made is kept (`kept`, looked at only then: this build's manifest on
+/// disk, or none to keep). With the blobs folder deleted the list is made again whole; with only the manifest deleted
+/// the marks plan nothing and the store describes every listed pipeline again to write it. A new build's id is
+/// another: every listed pipeline is described again in the processes, and only one whose blob changed is compiled.
 fn due_now(note: &str, id: &str, kept: impl FnOnce() -> bool) -> Due {
     match due(note, id) {
         Due::Done if !kept() => Due::Make,
@@ -255,7 +260,7 @@ const NOTHING_DUE: &str = "pipelines: the list was made before, nothing to make"
 /// Leonida (this base): what the step says when the list was made here before ([`made_for_another_build`]). It begins
 /// as the first start's lines beta's launcher shows under PLAY (`launcher/src-tauri/src/process.rs`,
 /// `first_start_note`).
-const MADE_AGAIN: &str = "The pipeline list's precompile runs again (made here for another build or driver, or this build's blobs are gone): what is missing is made now, before the game.";
+const MADE_AGAIN: &str = "The pipeline list's precompile runs again (made here for another build or driver, or this build's blobs or manifest are gone): the list is gone over before the game, and only a pipeline without its blob is compiled.";
 
 /// Leonida (this base): whether the note says the list `list_hash` was made here before (for another build or driver,
 /// or for this one, its blobs or manifest gone since).
