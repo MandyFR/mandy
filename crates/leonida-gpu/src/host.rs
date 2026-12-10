@@ -960,6 +960,42 @@ mod graphics_queue_calls_tests {
         assert!(call_spans(host, "with_queue(").len() >= 10);
         assert!(host[present.0..present.1].contains(&format!(".{}(", "Present")));
     }
+
+    /// sparse.rs maps tiles in exactly one place, `fn update`, and `update`
+    /// runs only inside `Host::tiles_send` (which holds the graphics queue's
+    /// lock): a second mapping call, or `update` called from elsewhere, would
+    /// race frame generation's Present in the driver.
+    #[test]
+    fn sparse_tile_mappings_go_through_tiles_send() {
+        let source = include_str!("sparse.rs");
+        let is_comment = |at: usize| {
+            let start = source[..at].rfind('\n').map_or(0, |i| i + 1);
+            source[start..at].trim_start().starts_with("//")
+        };
+        let line_of = |at: usize| source[..at].matches('\n').count() + 1;
+        // Built here, so that this test's own text holds no call.
+        let call = format!(".{}(", "UpdateTileMappings");
+        let maps: Vec<usize> = source.match_indices(&call).map(|(at, _)| at).filter(|&at| !is_comment(at)).collect();
+        assert_eq!(maps.len(), 1, "tile mapping calls in sparse.rs at lines {:?}", maps.iter().map(|&at| line_of(at)).collect::<Vec<_>>());
+        let body = fn_span(source, "update");
+        assert!(body.0 < maps[0] && maps[0] < body.1, "the mapping call (line {}) is outside fn update", line_of(maps[0]));
+        let sent = call_spans(source, "tiles_send(");
+        let mut uses = Vec::new();
+        let mut outside = Vec::new();
+        for (at, _) in source.match_indices("update(") {
+            let before = source[..at].chars().next_back();
+            let own_name = before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.');
+            if own_name || is_comment(at) || source[..at].ends_with("fn ") {
+                continue;
+            }
+            uses.push(line_of(at));
+            if !sent.iter().any(|&(a, b)| a < at && at < b) {
+                outside.push(line_of(at));
+            }
+        }
+        assert!(!uses.is_empty(), "the scan finds the calls of update");
+        assert!(outside.is_empty(), "update called outside tiles_send at sparse.rs lines {outside:?}");
+    }
 }
 
 #[cfg(test)]
