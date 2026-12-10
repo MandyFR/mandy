@@ -199,7 +199,6 @@
   "Play": "Jouer",
   "PC Setup": "Préparer le PC",
   "Settings": "Réglages",
-  "Runtimes": "Runtimes",
   "Console": "Console",
   "Quality": "Qualité",
   "Balanced": "Équilibré",
@@ -443,7 +442,6 @@
   "MFG-Unlocker DLL": "DLL MFG-Unlocker",
   "{ext} files": "Fichiers {ext}",
   "Installing {id}…": "Installation de {id}…",
-  "Installed and verified DLSS Frame Gen + MFG-Unlocker runtimes.": "Runtimes de génération d’images DLSS et MFG-Unlocker installés et vérifiés.",
   "Import runtime files": "Importer des fichiers de runtime",
   "Runtime files": "Fichiers de runtime",
   "Preparing…": "Préparation…",
@@ -807,5 +805,6 @@
   "Off: DLSS Frame Generation cannot run without it.": "Désactivée : la génération d’images DLSS ne peut pas fonctionner sans elle.",
   "Choose the game folder in Settings → Game & Paths first.": "Choisissez d’abord le dossier du jeu dans Réglages → Jeu et dossiers.",
   "The files the game checks at start are there.": "Les fichiers que le jeu vérifie au démarrage sont présents.",
-  "None running. If buttons still feel swapped, turn off Steam Input for Mandy (when added to Steam) and the controller's own remap app (e.g. SCUF).": "Aucun en cours. Si des boutons semblent encore inversés, désactivez Steam Input pour Mandy (s’il est ajouté à Steam) et l’application de remappage de la manette (par ex. SCUF)."
+  "None running. If buttons still feel swapped, turn off Steam Input for Mandy (when added to Steam) and the controller's own remap app (e.g. SCUF).": "Aucun en cours. Si des boutons semblent encore inversés, désactivez Steam Input pour Mandy (s’il est ajouté à Steam) et l’application de remappage de la manette (par ex. SCUF).",
+  "Runtimes installed and verified.": "Runtimes installés et vérifiés."
 }

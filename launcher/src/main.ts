@@ -83,7 +83,6 @@ const TABS: { id: Tab; label: string; icon: string }[] = [
   { id: 'Play', label: t('Play'), icon: icons.play },
   { id: 'Setup', label: t('PC Setup'), icon: icons.setup },
   { id: 'Settings', label: t('Settings'), icon: icons.settings },
-  { id: 'Runtimes', label: t('Runtimes'), icon: icons.runtimes },
   { id: 'Console', label: t('Console'), icon: icons.console },
 ]
 
@@ -136,6 +135,8 @@ let updateProgress: UpdateProgress | undefined
 let updateDismissed = false
 let packages: Package[] = []
 let runtimesChecked = false
+/** The automatic install of the runtimes this PC lacks was tried this session (autoInstallRuntimes). */
+let autoRuntimesTried = false
 let runtimeRequest = 0
 let settingsRequest = 0
 let configQueue: Promise<void> = Promise.resolve()
@@ -2763,8 +2764,9 @@ async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Prom
     if (key === 'leonidaExe') {
       packages = []
       runtimesChecked = false
+      autoRuntimesTried = false
       runtimeRequest++
-      void refreshRuntimes(tab === 'Runtimes')
+      void refreshRuntimes(tab === 'Runtimes').then(autoInstallRuntimes)
     }
     if (tab === 'Settings') drawSettingsTabContent()
     await refreshReady()
@@ -2853,6 +2855,18 @@ async function refreshRuntimes(rerender = true): Promise<void> {
   }
 }
 
+/** The runtimes this PC lacks, installed by themselves once a session: no page to open. DLSS, Streamline and
+ *  MFG only on an NVIDIA card; the others (Agility SDK, SDL, FSR) everywhere. A failure leaves a notice. */
+async function autoInstallRuntimes(): Promise<void> {
+  if (autoRuntimesTried || !config.paths.leonidaExe || runtimeBusy || !runtimesChecked) return
+  autoRuntimesTried = true
+  const nvidia = isNvidiaGpu()
+  const ids = packages
+    .filter(p => p.status === 'Missing' && (nvidia || !/^(dlss|streamline|mfg)/.test(p.id)))
+    .map(p => p.id)
+  if (ids.length) await installRuntimeIds(ids)
+}
+
 async function installRuntimeIds(ids: string[]): Promise<void> {
   if (runtimeBusy || isBusyProcess() || !config.paths.leonidaExe || !ids.length) return
   runtimeBusy = true
@@ -2870,7 +2884,7 @@ async function installRuntimeIds(ids: string[]): Promise<void> {
       packages = await invoke<Package[]>('install_runtimes', { leonidaExe, id })
     }
     runtimesChecked = true
-    setNotice(t('Installed and verified DLSS Frame Gen + MFG-Unlocker runtimes.'))
+    setNotice(t('Runtimes installed and verified.'))
   } catch (error) {
     setNotice(error, true)
     await refreshRuntimes(false)
@@ -4287,7 +4301,7 @@ async function main(): Promise<void> {
   void refreshSettings()
   void refreshBindings()
   if (config.paths.leonidaExe) {
-    void refreshRuntimes(false)
+    void refreshRuntimes(false).then(autoInstallRuntimes)
   }
   drawUpdateUi()
   window.setTimeout(() => {
