@@ -757,6 +757,9 @@ impl Runner {
         let kind = output.status.kind;
         match kind {
             Kind::Play => {
+                if crate::pcsetup::ensure_gpu_preference(&config.paths.leonida_exe) {
+                    output.note("leonida.exe now runs on the High performance GPU (Windows graphics preference).");
+                }
                 ensure_nvprofile(&config.paths.leonida_exe, root, output);
             }
             Kind::Shaders => {

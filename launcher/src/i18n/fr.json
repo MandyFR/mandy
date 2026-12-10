@@ -872,5 +872,6 @@
   "{mb} MiB (driver default)": "{mb} Mio (défaut du pilote)",
   "{ram} GB RAM": "{ram} Go de RAM",
   "{ram} GB RAM · {free} GB free": "{ram} Go de RAM · {free} Go libres",
-  "{version} or newer": "{version} ou plus récent"
+  "{version} or newer": "{version} ou plus récent",
+  "MFG-Unlocker: Off": "MFG-Unlocker : désactivé"
 }

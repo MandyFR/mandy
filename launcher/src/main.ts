@@ -3349,8 +3349,9 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
 function applyBestPreset(): void {
   const nvidia = isNvidiaGpu()
   if (nvidia) {
-    config.launch.useMfgUnlocker = true
-    void saveConfig(t('MFG-Unlocker: On')).catch(() => undefined)
+    // MFG-Unlocker only where it helps: RTX 20/30 (isRtx20or30); every other card keeps it off.
+    config.launch.useMfgUnlocker = isRtx20or30()
+    void saveConfig(config.launch.useMfgUnlocker ? t('MFG-Unlocker: On') : t('MFG-Unlocker: Off')).catch(() => undefined)
     pendingSettingWrites.upscaler = 'dlss'
     pendingSettingWrites.upscaler_mode = 'quality'
     pendingSettingWrites.frame_generation = '2x'

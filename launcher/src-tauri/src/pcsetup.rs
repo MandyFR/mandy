@@ -387,6 +387,22 @@ fn gpu_pref_value(exe: &Path) -> Option<String> {
     reg_value(GPU_PREFS_KEY, &exe.to_string_lossy())
 }
 
+/// Before PLAY, as Mandy did: Windows told to run leonida.exe on the High performance GPU (the per-user
+/// preference, no administrator), so a laptop or a PC with two GPUs never starts it on the integrated one. Only
+/// written when it says something else; on a single-GPU PC Windows has nothing to choose and ignores it.
+/// Returns whether it was written now.
+pub(crate) fn ensure_gpu_preference(exe: &Path) -> bool {
+    if !exe.is_file() || gpu_pref_value(exe).is_some_and(|v| v.contains("GpuPreference=2")) {
+        return false;
+    }
+    command("reg.exe")
+        .args(["add", GPU_PREFS_KEY, "/v", &exe.to_string_lossy(), "/t", "REG_SZ", "/d", "GpuPreference=2;", "/f"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 fn check_gpu_preference(facts: &Facts, exe: &Path) -> Option<Check> {
     if facts.adapters < 2 || !exe.is_file() {
         return None;
