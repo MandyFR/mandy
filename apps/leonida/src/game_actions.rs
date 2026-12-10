@@ -110,6 +110,8 @@ pub enum Request {
     Info,
     /// A trainer action done by natives ([`effects`]), by its index there.
     Effect(usize),
+    /// A trainer toggle ([`effects`]) set on or off, by its menu id (for tests: the menu sets it itself).
+    Toggle(String, bool),
 }
 
 /// The title's functions, each at the address its pattern gave.
@@ -457,16 +459,40 @@ fn spawn_call_target(code: &[u8], at: usize) -> Option<usize> {
 
 /// The names the menu's weather choices are looked up by in the title's table of weather types (which holds
 /// the hashes of its types' names, loaded from the title's data), in the order of the menu's list.
-pub const WEATHER_NAMES: [&str; 9] = [
-    "EXTRASUNNY",
-    "CLEAR",
-    "CLOUDS",
-    "OVERCAST",
-    "FOGGY",
-    "RAIN",
-    "THUNDER",
-    "SMOG",
-    "WINDY",
+pub const WEATHER_NAMES: [&str; 33] = [
+    "sunny",
+    "highpressure",
+    "am_highpressure_su",
+    "am_clear",
+    "am_mixed",
+    "am_sunny_w",
+    "fog",
+    "am_fog",
+    "am_heavyrain",
+    "am_thunder_storm",
+    "am_thunder_storm_au",
+    "am_thunder_thick_au",
+    "am_thunder_lightning_au",
+    "am_thunder_lightning_su",
+    "am_tropical_storm",
+    "am_tropical_storm_au",
+    "hurricane",
+    "misty",
+    "clouds",
+    "overcast",
+    "overcastdark",
+    "drizzle",
+    "rain",
+    "shower",
+    "thunder",
+    "thunderstorm",
+    "hail",
+    "sandstorm",
+    "am_sunny",
+    "am_overcast",
+    "am_veryfoggy",
+    "am_clear_au",
+    "am_hurricane",
 ];
 
 /// The menu's vehicle items, in the order of the title's nine vehicle cheats (7 to 15). Which vehicle each
@@ -567,6 +593,10 @@ fn parse_command(text: &str) -> Result<Command, String> {
                 effects::action_index(id)
                     .ok_or_else(|| format!("action: {id} is not a menu action"))?,
             )
+        }
+        "toggle" => {
+            let id = rest.first().ok_or("toggle: a menu id and 0 or 1")?;
+            Request::Toggle((*id).to_owned(), int(1)? != 0)
         }
         "native" => {
             let slot = |word: &str| -> Result<u64, String> {
@@ -1071,6 +1101,7 @@ impl Game {
             Request::Info => Ok(unsafe { self.info(frame) }),
             // SAFETY: forwarded from this function's contract.
             Request::Effect(index) => unsafe { effects::run(self, index) },
+            Request::Toggle(ref id, on) => effects::set(id, on).ok_or_else(|| format!("{id} is not a menu toggle")),
         }
     }
 
@@ -1891,10 +1922,8 @@ fn available(id: &str) -> Option<Result<(), String>> {
             game.ready(CLOCK_SITES, false)
         }
         "time.paused" => game.ready(PAUSE_SITES, false),
-        "weather.type" | "weather.freeze" => game.ready(WEATHER_SITES, false).and_then(|()| {
-            game.weather()
-                .map(|_| ())
-                .ok_or_else(|| "Not yet: the title's weather types are not loaded.".to_owned())
+        "weather.type" | "weather.index" | "weather.freeze" => game.ready(WEATHER_SITES, false).and_then(|()| {
+            game.weather().map(|_| ()).ok_or_else(|| "Not yet: the title's weather types are not loaded.".to_owned())
         }),
         _ => return effects::available(game, id),
     })
@@ -1924,6 +1953,7 @@ fn value(id: &str) -> Option<Value> {
             });
             Value::Index(shown.unwrap_or(0))
         }
+        "weather.index" => Value::Number(game.weather().map_or(0.0, |w| f64::from(w.next))),
         "weather.freeze" => Value::Bool(game.weather().is_some_and(|w| w.forced != u32::MAX)),
         _ => return effects::value(id).map(Value::Bool),
     })
@@ -1963,6 +1993,17 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
             }
             None => Err("No such vehicle.".into()),
         },
+        ("weather.index", Value::Number(index)) => {
+            let index = index.round().max(0.0) as usize;
+            match game.weather().map(|w| (w.hashes.get(index).copied(), w.hashes.len())) {
+                Some((Some(hash), _)) => {
+                    let name = WEATHER_NAMES.iter().find(|n| joaat(n) == hash).map_or_else(|| format!("{hash:08x}"), |n| (*n).to_owned());
+                    asked(Request::Weather(index as u32), format!("Asked for weather {index} ({name})."))
+                }
+                Some((None, count)) => Err(format!("The title has {count} weather types: 0 to {}.", count.saturating_sub(1))),
+                None => Err("The title's weather types are not loaded.".into()),
+            }
+        }
         ("player.wanted", Value::Number(level)) => {
             let level = level.round().clamp(0.0, 6.0) as i32;
             // Shown at once; the title's answer replaces it at its next update.

@@ -431,7 +431,7 @@ mod tests {
         assert!(app.repaint(1.0).is_none());
         app.handle(Input::Down);
         let l = app.repaint(1.0).unwrap();
-        assert_eq!((l.highlight, l.rows), (1, 8));
+        assert_eq!((l.highlight, l.rows), (1, 9));
         assert!(app.repaint(1.5).is_some(), "a new scale paints again");
     }
 

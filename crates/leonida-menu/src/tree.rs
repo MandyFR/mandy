@@ -17,8 +17,10 @@ const TELEPORT: usize = 7;
 const MISC: usize = 8;
 const SETTINGS: usize = 9;
 const MENU: usize = 10;
+/// Traffic, pedestrians, police, gravity.
+const WORLD: usize = MENU + 1;
 /// The vehicles found by name: its items are [`search`]'s answer for what is typed.
-pub const SEARCH: usize = MENU + 1;
+pub const SEARCH: usize = WORLD + 1;
 /// The title's own nine vehicle cheats, under the categories.
 const QUICK: usize = SEARCH + 1;
 /// The first of the vehicle pages (`crate::vehicles`): a category's, then its groups'.
@@ -28,16 +30,42 @@ const VEHICLES: usize = QUICK + 1;
 /// after Leonida's own, and the mods' pages follow it.
 pub const MODS: usize = VEHICLES + crate::vehicles::PAGES;
 
-const WEATHERS: [&str; 9] = [
-    "Extra sunny",
+/// The weather types offered by name, in the order of the app's `WEATHER_NAMES`; "Weather number" reaches
+/// every type the title has.
+const WEATHERS: [&str; 33] = [
+    "Sunny",
+    "High pressure",
+    "High pressure (SU)",
     "Clear",
+    "Mixed",
+    "Sunny (W)",
+    "Fog",
+    "Ambient fog",
+    "Heavy rain",
+    "Thunder storm",
+    "Thunder storm (AU)",
+    "Thick thunder (AU)",
+    "Lightning (AU)",
+    "Lightning (SU)",
+    "Tropical storm",
+    "Tropical storm (AU)",
+    "Hurricane",
+    "Misty",
     "Clouds",
     "Overcast",
-    "Foggy",
+    "Dark overcast",
+    "Drizzle",
     "Rain",
+    "Shower",
     "Thunder",
-    "Smog",
-    "Windy",
+    "Thunderstorm",
+    "Hail",
+    "Sandstorm",
+    "Sunny (ambient)",
+    "Overcast (ambient)",
+    "Very foggy",
+    "Clear (AU)",
+    "Hurricane (ambient)",
 ];
 
 const fn toggle(id: Id, label: &'static str, help: &'static str) -> Item {
@@ -62,7 +90,7 @@ pub fn pages() -> Vec<Page> {
             title: "",
             items: Vec::new()
         };
-        MENU + 1
+        MODS
     ];
     pages[MAIN] = Page {
         title: "Main menu",
@@ -82,6 +110,7 @@ pub fn pages() -> Vec<Page> {
             page("go.weapons", "Weapons", "Weapons and ammunition.", WEAPONS),
             page("go.time", "Time", "The time of day.", TIME),
             page("go.weather", "Weather", "The weather.", WEATHER),
+            page("go.world", "World", "Traffic, pedestrians, police and gravity.", WORLD),
             page("go.teleport", "Teleport", "Move the player.", TELEPORT),
             page("go.misc", "Misc", "The HUD and the mobile radio.", MISC),
             page("go.settings", "Settings", "The menu itself.", SETTINGS),
@@ -113,6 +142,7 @@ pub fn pages() -> Vec<Page> {
                 "Money: 20 000 $",
                 "Fills the cash you carry up to the game's cap (20 000 $).",
             ),
+            action("player.clean", "Clean blood and water", "Wash off blood and dry off."),
             toggle("player.god", "God mode", "The player takes no damage."),
             toggle(
                 "player.never_wanted",
@@ -142,6 +172,12 @@ pub fn pages() -> Vec<Page> {
                 "No ragdoll",
                 "The player does not fall over.",
             ),
+            toggle("player.ignored", "Ignored by everyone", "People and police pay you no attention."),
+            toggle("player.freeze", "Freeze position", "You stay where you are."),
+            toggle("player.no_gravity", "No gravity", "You float."),
+            toggle("player.no_collision", "No collision", "You go through walls and things."),
+            toggle("player.breath", "Unlimited breath", "Stay underwater as long as you like."),
+            toggle("player.ability", "Special ability always charged", "The special ability's meter stays full."),
         ],
     };
     pages[VEHICLE] = Page {
@@ -174,6 +210,8 @@ pub fn pages() -> Vec<Page> {
                 "Random paint",
                 "A new colour for the current vehicle.",
             ),
+            action("vehicle.open_doors", "Open all doors", "Open every door, the bonnet and the boot."),
+            action("vehicle.close_doors", "Close all doors", "Shut them all."),
             toggle(
                 "vehicle.god",
                 "Indestructible",
@@ -195,6 +233,8 @@ pub fn pages() -> Vec<Page> {
                 "Seatbelt",
                 "Never thrown through the windscreen.",
             ),
+            toggle("vehicle.hazards", "Hazard lights", "Both indicators flash."),
+            toggle("vehicle.alarm", "Alarm", "The car alarm is set."),
             action(
                 "vehicle.tracker",
                 "Remove tracker",
@@ -256,6 +296,18 @@ pub fn pages() -> Vec<Page> {
     // lists them, else its vehicles.
     pages.resize(MODS, Page { title: "", items: Vec::new() });
     pages[SEARCH] = Page { title: "Search by name", items: Vec::new() };
+    pages[WORLD] = Page {
+        title: "World",
+        items: vec![
+            toggle("world.no_traffic", "No traffic", "Empty roads."),
+            toggle("world.no_peds", "No pedestrians", "Empty pavements."),
+            toggle("world.no_police", "No random police", "No police patrols."),
+            toggle("world.no_trains", "No trains", "No random trains."),
+            toggle("world.no_boats", "No boats", "No random boats."),
+            toggle("world.blackout", "Blackout", "City lights off."),
+            toggle("world.moon_gravity", "Moon gravity", "Low gravity."),
+        ],
+    };
     pages[QUICK] = quick;
     let list = |g: &crate::vehicles::Group| -> Vec<Item> {
         g.vehicles.iter().map(|v| action(v.id, v.label, g.help)).collect()
@@ -359,6 +411,18 @@ pub fn pages() -> Vec<Page> {
                 "Freeze weather",
                 "The weather does not change.",
             ),
+            Item::new(
+                "weather.index",
+                "Other weather (number)",
+                "Any of the game's weather types, by its number in the game's own list.",
+                Kind::Number {
+                    min: 0.0,
+                    max: 255.0,
+                    step: 1.0,
+                    decimals: 0,
+                    suffix: "",
+                },
+            ),
         ],
     };
     pages[TELEPORT] = Page {
@@ -369,6 +433,7 @@ pub fn pages() -> Vec<Page> {
                 "To waypoint",
                 "To the waypoint set on the map.",
             ),
+            action("teleport.clear_waypoint", "Remove waypoint", "Take the waypoint off the map."),
             action(
                 "teleport.save",
                 "Save position",
@@ -396,6 +461,15 @@ pub fn pages() -> Vec<Page> {
                 "Mobile radio off",
                 "No radio outside vehicles.",
             ),
+            action("misc.radio_next", "Next radio station", "Skip to the next station."),
+            action("misc.filter_off", "Colour filter: off", "The game's own colours."),
+            action("misc.filter_vice_neon", "Colour filter: Vice Neon", "A neon look."),
+            action("misc.filter_miami_pink", "Colour filter: Miami Pink", "A pink look."),
+            action("misc.filter_golden_hour", "Colour filter: Golden Hour", "Warm evening light."),
+            action("misc.filter_synthwave", "Colour filter: Synthwave", "Purple and blue."),
+            action("misc.filter_noir", "Colour filter: Noir", "Dark and colourless."),
+            action("misc.filter_old_film", "Colour filter: Old Film", "Washed-out colours."),
+            action("misc.filter_night_vision", "Colour filter: Night Vision", "Green night vision."),
         ],
     };
     pages[SETTINGS] = Page {
@@ -513,7 +587,7 @@ mod tests {
         assert_eq!(
             main,
             [
-                "Player", "Vehicle", "Weapons", "Time", "Weather", "Teleport", "Misc", "Settings"
+                "Player", "Vehicle", "Weapons", "Time", "Weather", "World", "Teleport", "Misc", "Settings"
             ]
         );
     }
