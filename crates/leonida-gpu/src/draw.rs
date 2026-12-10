@@ -3752,7 +3752,13 @@ impl State {
                     // to structure view k (`crate::rt`; a replacement that declares positions).
                     let gpu = match crate::rt::instances_view(slot) {
                         Some(k) => arrays[k],
-                        None => crate::rt::pool(),
+                        None => {
+                            // The positions the structures were built from, with no
+                            // structure view bound to note the read: ordered against
+                            // other queues' ray-tracing writes all the same.
+                            list.note_rt_read();
+                            crate::rt::pool()
+                        }
                     };
                     let Some(gpu) = gpu else {
                         once!(slot, "dispatch: dropped, its shader reads positions the host side does not have (or its structure view is not bound)");
@@ -8406,6 +8412,24 @@ mod hud_scissors_reuse_tests {
         map_hud_scissors_into(&mut output, &[], viewport);
         assert!(output.is_empty());
         assert_eq!(output.capacity(), capacity);
+    }
+}
+
+#[cfg(test)]
+mod rt_positions_read_tests {
+    /// A dispatch whose shader reads the positions' pool directly (no
+    /// structure view for the slot) marks its list as reading ray-tracing
+    /// data, as one bound to a structure view does.
+    #[test]
+    fn binding_the_positions_pool_notes_an_rt_read() {
+        let source = include_str!("draw.rs");
+        let start = source.find("if crate::rt::is_positions_slot(slot) {").expect("the positions slot");
+        let block = &source[start..];
+        let block = &block[..block.find("continue;").expect("its end")];
+        let pool = block.find("crate::rt::pool()").expect("the pool bound");
+        let none = block.find("None =>").expect("the arm with no structure view");
+        let read = block.find("list.note_rt_read();").expect("an RT read noted");
+        assert!(none < read && read < pool, "noted in the arm that binds the pool");
     }
 }
 
