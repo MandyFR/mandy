@@ -77,13 +77,23 @@ const RESET_BY_LINE: [bool; COUNTERS] = {
     r
 };
 
+/// Of [`Counters`], those only the logged report (every 5 s at most, with a
+/// frame line) takes back to 0: the diagnostics' `copystat::log`.
+const RESET_BY_REPORT: [bool; COUNTERS] = {
+    let mut r = [false; COUNTERS];
+    r[at::RECORD_NS] = true;
+    r[at::PIPE_WAIT_US] = true;
+    r
+};
+
 /// Whether this build has the diagnostics, whose counters (the recorder's
 /// time, the pipeline waits) only it measures; a release build shows the
 /// panel without those lines.
 const DIAGNOSTICS: bool = cfg!(feature = "diagnostics");
 
 /// The counters read for the panel. They grow, and some go back to 0 with
-/// the frame line ([`RESET_BY_LINE`]).
+/// the frame line ([`RESET_BY_LINE`]) or the logged report
+/// ([`RESET_BY_REPORT`]).
 #[derive(Clone, Copy, Default)]
 struct Counters([u64; COUNTERS]);
 
@@ -131,10 +141,11 @@ impl Counters {
     }
 
     /// These counters as the frame line leaves them, right behind a reading
-    /// made as it is due: those it takes back to 0 at 0.
-    fn after_line(mut self) -> Counters {
-        for (c, reset) in self.0.iter_mut().zip(RESET_BY_LINE) {
-            if reset {
+    /// made as it is due: those it takes back to 0 at 0, and with the logged
+    /// `report`, those it takes back too.
+    fn after_line(mut self, report: bool) -> Counters {
+        for (i, c) in self.0.iter_mut().enumerate() {
+            if RESET_BY_LINE[i] || (report && RESET_BY_REPORT[i]) {
                 *c = 0;
             }
         }
@@ -583,8 +594,9 @@ static PAINT_US: AtomicU64 = AtomicU64::new(0);
 
 /// One of the title's frames reached the host's present, while the panel
 /// shows; `line`: the frame line is due right behind this call (its counters
-/// go back to 0 then).
-pub(super) fn frame(line: bool) {
+/// go back to 0 then); `report`: the logged report comes with it (and takes
+/// the diagnostics' counters back to 0 too).
+pub(super) fn frame(line: bool, report: bool) {
     let began = Instant::now();
     let mut held = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
     // The size is read again under the lock that hiding the panel takes: a
@@ -620,11 +632,11 @@ pub(super) fn frame(line: bool) {
     let elapsed = began.saturating_duration_since(s.since);
     if elapsed < EVERY && !(line && elapsed * 2 >= EVERY) {
         if line {
-            // The numbers are not due yet: what the line is about to take
-            // back to 0 is kept for them.
+            // The numbers are not due yet: what the line (and the report)
+            // is about to take back to 0 is kept for them.
             let counters = Counters::now();
             s.carried = s.carried.plus(counters.since(s.before));
-            s.before = counters.after_line();
+            s.before = counters.after_line(report);
         }
         s.cost += began.elapsed();
         return;
@@ -638,7 +650,7 @@ pub(super) fn frame(line: bool) {
         .plus(counters.since(s.before))
         .per(frames);
     s.before = if line {
-        counters.after_line()
+        counters.after_line(report)
     } else {
         counters
     };
@@ -732,15 +744,48 @@ mod tests {
         let mut at_line = before;
         at_line.0[at::STOOD] = 25;
         let carried = Counters::default().plus(at_line.since(before));
-        let after = at_line.after_line();
+        let after = at_line.after_line(false);
         let mut due = after;
         due.0[at::STOOD] = 7;
         assert_eq!(carried.plus(due.since(after)).0[at::STOOD], 22);
     }
 
     #[test]
+    fn the_report_takes_the_diagnostics_counters_back_too() {
+        // The frame line alone leaves the recorder's time and the pipeline
+        // waits; the five-second report (`copystat::log`) takes them to 0.
+        let second = Counters([7; COUNTERS]).after_line(false);
+        let report = Counters([7; COUNTERS]).after_line(true);
+        for i in [at::RECORD_NS, at::PIPE_WAIT_US] {
+            assert_eq!((second.0[i], report.0[i]), (7, 0), "counter {i}");
+        }
+        for i in 0..COUNTERS {
+            if RESET_BY_LINE[i] {
+                assert_eq!(report.0[i], 0, "counter {i}");
+            }
+        }
+        assert_eq!(report.0[at::WORKED], 7);
+    }
+
+    #[test]
+    fn what_came_before_an_early_report_is_carried_to_the_numbers() {
+        // Waits read at 10, the report comes at 25 and takes them to 0; the
+        // numbers are due at 30 after it: 15 + 30 (not 15 + 5, as if they had
+        // grown on from 25).
+        let mut before = Counters::default();
+        before.0[at::PIPE_WAIT_US] = 10;
+        let mut at_report = before;
+        at_report.0[at::PIPE_WAIT_US] = 25;
+        let carried = Counters::default().plus(at_report.since(before));
+        let after = at_report.after_line(true);
+        let mut due = after;
+        due.0[at::PIPE_WAIT_US] = 30;
+        assert_eq!(carried.plus(due.since(after)).0[at::PIPE_WAIT_US], 45);
+    }
+
+    #[test]
     fn after_the_frame_line_its_counters_start_from_nothing() {
-        let after = Counters([7; COUNTERS]).after_line();
+        let after = Counters([7; COUNTERS]).after_line(false);
         for i in 0..COUNTERS {
             assert_eq!(
                 after.0[i],

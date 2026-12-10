@@ -14911,8 +14911,13 @@ impl Meter {
         self.stalls.presented(now);
         let elapsed = now.saturating_duration_since(self.since);
         let line = elapsed >= std::time::Duration::from_secs(1);
+        // The logged report comes with a line at most every 5 s; it also takes
+        // the diagnostics' counters (`copystat::log`) back to 0. It must stay the
+        // condition of the block below that calls it: F3's panel is told by it.
+        let logged_report =
+            line && now.saturating_duration_since(self.logged) >= std::time::Duration::from_secs(5);
         // (Before the line below takes the counters F3's panel reads back to 0.)
-        crate::overlay::perf::frame(line);
+        crate::overlay::perf::frame(line, logged_report);
         crate::cardzones::frame();
         if !line {
             return;
@@ -15087,7 +15092,8 @@ impl Meter {
         // Over the same frames as the counts above.
         #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
-        if now.saturating_duration_since(self.logged) >= std::time::Duration::from_secs(5) {
+        // (F3's panel counts on `copystat::log` running here only then.)
+        if logged_report {
             self.logged = now;
             // Counts taken only here span the frames since the last logged
             // line, not the last second's `frames`.
