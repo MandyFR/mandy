@@ -189,9 +189,9 @@ enum Command {
         jobs: Option<usize>,
     },
     /// Make the host pipelines of every pipeline the title ever created
-    /// (runs write them down unless `LEONIDA_PIPELINE_BOOK=0`), so that the
-    /// driver's cache on disk has them before a run needs one: once per change
-    /// of the translator or the driver. Goes on where it was stopped.
+    /// (runs write them down in the pipelines folder, `created-pipelines.bin`),
+    /// so that their blobs are on disk before a run needs one: once per
+    /// change of the translator or the driver. Goes on where it was stopped.
     #[cfg(windows)]
     Warm {
         /// Processes at once (default: two thirds of the logical cores).
@@ -203,7 +203,8 @@ enum Command {
         /// Those made before too.
         #[arg(long)]
         again: bool,
-        /// Only the pipelines earlier runs drew with.
+        /// Only the pipelines earlier runs drew with (`early-pipelines.txt`;
+        /// nothing on this base writes it yet, so this makes none).
         #[arg(long)]
         used: bool,
         /// (What the processes it starts are given.)
@@ -212,8 +213,8 @@ enum Command {
         /// (With --these: the process that puts them into the pipeline library.)
         #[arg(long, hide = true)]
         store: bool,
-        /// The player's shader archive (`shaders.rpf`) or game folder, where the containers of the pipeline
-        /// recipes are found (`LEONIDA_PIPELINE_RECIPES`, off by default).
+        /// The player's game folder (or its `shaders.rpf`): the pipelines folder
+        /// is the one `run` takes for that game (else `LEONIDA_GAME_DIR`'s).
         #[arg(long)]
         shaders: Vec<PathBuf>,
     },
@@ -356,8 +357,11 @@ fn main() -> Result<()> {
             // started this exe (first_start.rs).
             // (On this base: after the settings menu's choices, which `run` puts in the environment: the first
             // start's processes then name their blobs and manifest as the game does.)
+            // (On this base: only when the title really starts, `--execute`.)
             #[cfg(windows)]
-            first_start::before_title(&exe);
+            if execute {
+                first_start::before_title(&exe);
+            }
             run::run(
                 &exe,
                 unimplemented,
@@ -380,16 +384,19 @@ fn main() -> Result<()> {
             store,
             shaders,
         } => {
-            // On this base: the settings menu's choices, as the game has them (its processes inherit them).
-            if these.is_none() {
-                run::menu_env(None);
+            // On this base: the game's folder given names the pipelines folder as `run` takes it for that
+            // game (its processes inherit it).
+            if these.is_none()
+                && let Some(game) = shaders.first()
+            {
+                run::precompile_for(&run::title_folder(game));
             }
             warm::run(jobs, limit, again, used, these, store, &shaders)
         }
         #[cfg(windows)]
         Command::FirstStart { game } => {
-            // On this base: the settings menu's choices, as the game has them.
-            run::menu_env(Some(&game));
+            // On this base: the pipelines folder is the one `run` takes for this executable.
+            first_start::step_env(&game);
             first_start::run(&game)
         }
         Command::Config => show_config(),
