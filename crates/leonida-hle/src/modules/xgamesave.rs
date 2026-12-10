@@ -233,13 +233,14 @@ fn torn(version: &Path, why: &str) {
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     let mut committed = Vec::new();
     let mut highest = 0;
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
+    for entry in std::fs::read_dir(dir).map_err(at("list", dir))? {
+        let entry = entry.map_err(at("list", dir))?;
         let file = entry.file_name();
         let file = file.to_string_lossy();
         if let Some(n) = version_number(&file) {
             highest = highest.max(n);
-            if entry.file_type()?.is_dir() { committed.push(n); }
+            let kind = entry.file_type().map_err(|e| at("inspect", &entry.path())(e))?;
+            if kind.is_dir() { committed.push(n); }
         } else if file.strip_suffix(".new").and_then(version_number).is_some() {
             let _ = std::fs::remove_dir_all(entry.path());
         }
@@ -250,7 +251,7 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         let manifest = match std::fs::read(path.join(MANIFEST)) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
+            Err(e) => return Err(at("read", &path.join(MANIFEST))(e)),
         };
         let Some(mut names) = parse_manifest(&manifest) else { continue };
         let blobs = names.split_off(2);
@@ -265,7 +266,7 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
                 continue;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+            Err(e) => return Err(at("read", &path.join(BLOB_COUNT))(e)),
         }
         // A manifest whose end was overwritten (zeros) keeps its length and
         // often its count; the hash of its bytes, staged in the same `.new`
@@ -278,17 +279,18 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
                 continue;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+            Err(e) => return Err(at("read", &path.join(MANIFEST_HASH))(e)),
         }
         let expected = container_dir(Path::new(""), &name);
         if !dir.file_name().zip(expected.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)) {
             continue;
         }
         let complete = (0..blobs.len()).try_fold(true, |ok, b| -> std::io::Result<bool> {
-            match std::fs::metadata(path.join(b.to_string())) {
+            let blob = path.join(b.to_string());
+            match std::fs::metadata(&blob) {
                 Ok(m) => Ok(ok && m.is_file()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(e) => Err(e),
+                Err(e) => Err(at("inspect", &blob)(e)),
             }
         })?;
         if !complete { continue; }
@@ -590,9 +592,16 @@ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
             .iter()
             .map(|(n, d)| (n.as_str(), Source::Data(d)))
             .collect();
-        commit(&dir, 1, name, &display, &sources).ok()?;
+        if let Err(e) = commit(&dir, 1, name, &display, &sources) {
+            tracing::warn!(container = name, %e, "game save: not moved to the versioned layout yet");
+            return None;
+        }
     }
-    std::fs::remove_dir_all(old).ok()?;
+    if let Err(e) = std::fs::remove_dir_all(old) {
+        let e = at("remove old layout", old)(e);
+        tracing::warn!(container = name, %e, "game save: moved, the old layout is left for a later open");
+        return None;
+    }
     tracing::debug!(container = name, "game save: moved to the versioned layout");
     Some(dir)
 }
@@ -645,7 +654,11 @@ impl Provider {
         let root = saves
             .join(format!("{:016X}", xuser::XUID))
             .join(file_name(config));
-        std::fs::create_dir_all(&root).map_err(|_| NO_ACCESS)?;
+        std::fs::create_dir_all(&root).map_err(|e| {
+            let e = at("create provider folder", &root)(e);
+            tracing::warn!(%e, "game save: provider not opened");
+            NO_ACCESS
+        })?;
         let _saves = saves_lock();
         containers(&root); // converts old containers now
         Ok(Provider { root })
@@ -1276,6 +1289,7 @@ fn delete(root: &Path, name: &str) -> HRESULT {
         );
     }
     if let Err(e) = std::fs::rename(&dir, &gone) {
+        let e = wrap(e, format_args!("delete {} as {}", dir.display(), gone.display()), &gone);
         return io_error(&dir, &e);
     }
     let _ = std::fs::remove_dir_all(&gone);
@@ -1293,7 +1307,8 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
         .into_iter()
         .map(|name| {
             let i = version.blobs.iter().position(|b| *b == name).ok_or(BLOB_NOT_FOUND)?;
-            let data = std::fs::read(version.blob(i)).map_err(|e| io_error(&c.dir, &e))?;
+            let blob = version.blob(i);
+            let data = std::fs::read(&blob).map_err(|e| io_error(&c.dir, &at("read", &blob)(e)))?;
             Ok((name, data))
         })
         .collect()
