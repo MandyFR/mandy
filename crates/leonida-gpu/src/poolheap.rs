@@ -410,8 +410,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         // `crate::resource` (`residency::for_texture_flags`), placed here
         // they take their heap's priority, which is theirs (high) unless
         // turned off (`residency::alias_pool`, LEONIDA_RESIDENCY_ALIAS_POOL=0).
-        if crate::residency::alias_pool() {
-            crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Critical);
+        if let Some(priority) = pool_heap_priority(crate::residency::alias_pool()) {
+            crate::residency::set_heap(&host.device, &heap, priority);
         }
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         held += desc.SizeInBytes;
@@ -439,6 +439,15 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         .map(|(i, o)| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc }))
         .collect();
     Ok(Layout { range, placement, heaps, places })
+}
+
+/// The residency priority of the pool's heaps, with the switch
+/// (`crate::residency::alias_pool`) `on`: the render targets' own
+/// ([`Priority::Critical`](crate::residency::Priority::Critical)), not the
+/// elevated tier under it, which still ranks below the card buffer heaps a
+/// new heap takes room from; with it off, the heaps keep the default.
+fn pool_heap_priority(on: bool) -> Option<crate::residency::Priority> {
+    on.then_some(crate::residency::Priority::Critical)
 }
 
 /// The size and alignment of a texture of `desc` made castable to `casts`,
@@ -495,4 +504,19 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pool_heap_priority;
+    use crate::residency::Priority;
+
+    #[test]
+    fn the_pools_heaps_take_the_render_targets_priority_when_on() {
+        // The render targets' tier, not the elevated one under it, and the
+        // default priority (no call) with the switch off.
+        assert_eq!(pool_heap_priority(true), Some(Priority::Critical));
+        assert_ne!(pool_heap_priority(true), Some(Priority::Elevated));
+        assert_eq!(pool_heap_priority(false), None);
+    }
 }
