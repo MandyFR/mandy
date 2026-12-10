@@ -91,7 +91,7 @@ local LINE_AGAIN = 160
 local LINE_LEAST = 80
 local TURN_FASTEST = 16
 local LINE_AWAY = 15         -- metres from the line beyond which the vehicle is not on it
--- A vehicle still twice at one place (SKIP_NEAR metres) on the circuit: asked again for the same place, the
+-- A vehicle still twice running at one place (SKIP_NEAR metres, |dx| + |dy|) on the circuit: asked again for the same place, the
 -- title's driver queues behind the same vehicle or light (seen at 27 fps on a 4070, never leaving 1.2 km). The
 -- place aimed at is moved SKIP_METRES further along the line, and the benchmark's report counts it. Nothing is
 -- added to the lap: how far along it the vehicle is stays where the vehicle is.
@@ -942,8 +942,10 @@ local function bench_report(done)
     out[#out + 1] = string.format("%-8d %9.1f %8d %8.1f %8.1f %9.1f", i, s.seconds, s.frames, s.avg_fps, s.low1_fps, s.worst_ms)
   end
   if not done then out[#out + 1] = "# stopped before the last lap" end
-  out[#out + 1] = string.format("# skips: %d (the place aimed at moved %d m ahead after %d stills at one place; no distance added)",
-    bench.skips or 0, SKIP_METRES, SKIP_AFTER)
+  local each = {}
+  for i, s in ipairs(bench.laps) do each[i] = tostring(s.skips or 0) end
+  out[#out + 1] = string.format("# skips: %d (by lap: %s; the place aimed at moved %d m ahead after %d stills at one place; no distance added)",
+    bench.skips or 0, #each > 0 and table.concat(each, " ") or "no lap ended", SKIP_METRES, SKIP_AFTER)
   local text = table.concat(out, "\n") .. "\n"
   leonida.write_file("benchmark-report.txt", text)
   leonida.write_file(string.format("benchmark-report-%d.txt", os.time()), text)
@@ -960,7 +962,7 @@ end
 local function bench_stop(why, done)
   if not bench then return end
   bench_record()
-  if #bench.laps > 0 then bench_report(done) end
+  if #bench.laps > 0 or (bench.skips or 0) > 0 then bench_report(done) end
   if bench.protected then bench_options(bench.protected, me, false, bench.protected) end
   if bench.no_npc then bench_population(false) end
   bench = nil
@@ -1092,6 +1094,8 @@ local function bench_think()
     bench.laps[#bench.laps + 1] = stats(bench.ms)
     bench.ms = {}
     local s = bench.laps[#bench.laps]
+    if s then s.skips = bench.lap_skips or 0 end
+    bench.lap_skips, bench.stuck = 0, nil
     if s then
       say(string.format("Benchmark: lap %d in %.1f s, %.1f fps", bench.lap, s.seconds, s.avg_fps))
       tell(string.format("Lap %d: %.1f fps, 1%% low %.1f", bench.lap, s.avg_fps, s.low1_fps), 8)
@@ -1124,16 +1128,19 @@ local function bench_think()
     elseif not driving or driving.mode ~= "circuit" or driving.vehicle ~= vehicle[2] then
       drive()
     elseif stalled() then
+      -- Only stills one after the other count (the one before at most two stalls ago), not one of a lap before.
       local s = bench.stuck
-      if x and s and math.abs(x - s.x) + math.abs(y - s.y) <= SKIP_NEAR then
-        s.n = s.n + 1
+      if x and s and math.abs(x - s.x) + math.abs(y - s.y) <= SKIP_NEAR and now - s.at <= 2 * STALL_SECONDS + 1 then
+        s.n, s.at = s.n + 1, now
       else
-        s = { x = x or 0, y = y or 0, n = 1 }
+        s = { x = x or 0, y = y or 0, n = 1, at = now }
         bench.stuck = s
       end
-      if s.n >= SKIP_AFTER then
-        bench.to = line_walk(bench.to or bench.i, SKIP_METRES)
+      -- (Not in the first 30 m of the first lap: the title's opening scene may still hold the vehicle there.)
+      if s.n >= SKIP_AFTER and (bench.lap > 1 or line_along() >= 30) then
+        bench.to = line_walk(bench.to, SKIP_METRES)
         bench.skips = (bench.skips or 0) + 1
+        bench.lap_skips = (bench.lap_skips or 0) + 1
         say(string.format("Benchmark: skipped %d m ahead after %d stills at %.0f %.0f", SKIP_METRES, s.n, s.x, s.y))
         bench.stuck = nil
       end
