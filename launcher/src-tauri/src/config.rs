@@ -127,6 +127,7 @@ impl Config {
                     .find(|dir| dir.join(GAME_EXE).is_file())
                     .map(Path::to_owned)
             })
+            .or_else(find_game_dir)
             .unwrap_or_default();
         let leonida_exe = [beside, cwd.as_deref(), Some(game_dir.as_path())]
             .into_iter()
@@ -176,7 +177,15 @@ impl Config {
                 let beside = env::current_exe()
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));
-                if migrate_core_exe(&mut config.paths, beside.as_deref()) {
+                let mut changed = migrate_core_exe(&mut config.paths, beside.as_deref());
+                // A saved config without the game's folder: look for it once more (a copy added since).
+                if config.paths.game_dir.as_os_str().is_empty()
+                    && let Some(dir) = find_game_dir()
+                {
+                    config.paths.game_dir = dir;
+                    changed = true;
+                }
+                if changed {
                     let _ = config.save(base);
                 }
                 Ok(config)
@@ -423,4 +432,63 @@ mod tests {
 fn is_this_launcher(file: &std::path::Path) -> bool {
     let canon = |p: &std::path::Path| std::fs::canonicalize(p).ok();
     std::env::current_exe().ok().and_then(|me| canon(&me)).is_some_and(|me| canon(file) == Some(me))
+}
+
+/// The game's folder found on this PC without asking: the usual places a copy is kept (the user's Documents,
+/// Desktop, Downloads and Games folders, and the root, Games, XboxGames and Program Files folders of every
+/// drive), a few levels down, skipping Windows' own folders. Bounded (depth, folders looked at) so a first start
+/// stays quick; the first folder holding the game's exe wins.
+pub fn find_game_dir() -> Option<PathBuf> {
+    const DEPTH: usize = 4;
+    const MAX_FOLDERS: usize = 40_000;
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(home) = env::var_os("USERPROFILE").map(PathBuf::from) {
+        for sub in ["Documents", "Desktop", "Downloads", "Games", "OneDrive/Documents", "OneDrive/Desktop"] {
+            roots.push(home.join(sub));
+        }
+    }
+    for letter in b'C'..=b'Z' {
+        let drive = PathBuf::from(format!("{}:\\", letter as char));
+        if !drive.is_dir() {
+            continue;
+        }
+        for sub in ["Games", "XboxGames", "Jeux", "Program Files", "Program Files (x86)"] {
+            roots.push(drive.join(sub));
+        }
+        roots.push(drive);
+    }
+    let skip = |name: &str| {
+        let n = name.to_ascii_lowercase();
+        n.starts_with('$')
+            || n.starts_with('.')
+            || matches!(
+                n.as_str(),
+                "windows" | "programdata" | "appdata" | "system volume information" | "recovery" | "node_modules"
+                    | "perflogs" | "msocache" | "windowsapps"
+            )
+    };
+    let mut seen = 0usize;
+    for root in roots {
+        let mut queue = std::collections::VecDeque::from([(root, 0usize)]);
+        while let Some((dir, depth)) = queue.pop_front() {
+            if dir.join(GAME_EXE).is_file() {
+                return Some(dir);
+            }
+            seen += 1;
+            if seen > MAX_FOLDERS || depth >= DEPTH {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let Ok(kind) = entry.file_type() else { continue };
+                if kind.is_dir() && !kind.is_symlink() && !skip(&entry.file_name().to_string_lossy()) {
+                    queue.push_back((entry.path(), depth + 1));
+                }
+            }
+        }
+        if seen > MAX_FOLDERS {
+            break;
+        }
+    }
+    None
 }
