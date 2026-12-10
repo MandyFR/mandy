@@ -43,6 +43,12 @@ struct FenceDesc {
     compare: usize,
 }
 
+/// The fallback `WaitOnAddress` timeout of `fence_wait_detour`. `fence::set`
+/// wakes waiters at once with `WakeByAddressAll`, so this ceiling only bounds
+/// the recovery from a missed wake; 25 ms spares the 1 ms timer wake-ups a
+/// waiter took on every GPU-bound frame (16-35 ms).
+const FENCE_WAIT_TIMEOUT_MS: u32 = 25;
+
 fn fence_reached(observed: u64, expected: u64) -> bool {
     observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
 }
@@ -96,7 +102,9 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
     }
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
-        let woken = unsafe { leonida_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, 1) };
+        let woken = unsafe {
+            leonida_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, FENCE_WAIT_TIMEOUT_MS)
+        };
         observed = value.load(Ordering::Acquire);
         if observed == u64::MAX {
             return fallback();
@@ -3155,7 +3163,15 @@ pub fn speech(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{fence_reached, map_upscaler_mode};
+    use super::{FENCE_WAIT_TIMEOUT_MS, fence_reached, map_upscaler_mode};
+
+    #[test]
+    fn fence_wait_timeout_spares_1ms_timer_wakeups_and_stays_bounded() {
+        const {
+            assert!(FENCE_WAIT_TIMEOUT_MS >= 16);
+            assert!(FENCE_WAIT_TIMEOUT_MS <= 100);
+        }
+    }
 
     #[test]
     fn fence_wait_uses_the_titles_wrapping_comparison() {
