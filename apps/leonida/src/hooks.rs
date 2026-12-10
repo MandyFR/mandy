@@ -362,6 +362,20 @@ mod alias_pool_tests {
         // The page table moved near the image holds eight bytes a page.
         assert!(ALIAS_PAGES as usize * 8 <= 512 << 10);
     }
+
+    #[test]
+    fn alias_pool_line_says_the_consoles_count_when_none_was_patched() {
+        let kept = super::alias_pool_line(ALIAS_PAGES, 0, 2, 0x7ff6_0000_0000);
+        assert!(kept.contains("not enlarged"), "{kept}");
+        assert!(kept.contains("console's count kept"), "{kept}");
+        assert!(!kept.contains("0xffff pages"), "{kept}");
+        assert!(!kept.contains("MiB"), "{kept}");
+        let given = super::alias_pool_line(ALIAS_PAGES, 2, 2, 0x7ff6_0000_0000);
+        assert!(given.contains("alias pool of 0xffff pages (4095 MiB) in 2 of 2"), "{given}");
+        for line in [kept, given] {
+            assert!(!line.contains('\n') && !line.contains("  "), "{line:?}");
+        }
+    }
 }
 
 /// The write-combined heap's size given to the title in place of the
@@ -538,11 +552,25 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         leonida_hle::alias_pool_pages(ALIAS_PAGES as usize);
     }
     // At info: the one line that tells which pool a crash at title+0x2473e88 had.
-    tracing::info!(
-        "hook: alias pool of {ALIAS_PAGES:#x} pages ({} MiB) in {pages} of {} console models' counts, its page table moved to {table:#x}",
-        ALIAS_PAGES as usize >> 4,
-        c.alias_pages.len()
-    );
+    tracing::info!("{}", alias_pool_line(ALIAS_PAGES, pages, c.alias_pages.len(), table));
+}
+
+/// The line of the alias pool `capacities` gave the title: `count` pages
+/// patched into `patched` of the `models` console models' counts, the page
+/// table moved to `table`. With no count patched the pool is the console's,
+/// and the line says so rather than the count that was not written.
+fn alias_pool_line(count: u32, patched: usize, models: usize, table: usize) -> String {
+    if patched == 0 {
+        return format!(
+            "hook: alias pool not enlarged: none of the {models} console models' counts patched, the console's \
+             count kept; its page table moved to {table:#x}"
+        );
+    }
+    format!(
+        "hook: alias pool of {count:#x} pages ({} MiB) in {patched} of {models} console models' counts, its page \
+         table moved to {table:#x}",
+        count as usize >> 4,
+    )
 }
 
 /// `sub_140BC0380(this, size, slot)` as it was.
