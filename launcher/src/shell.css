@@ -477,6 +477,16 @@ select:disabled {
   letter-spacing: 0.01em;
 }
 
+/* Mandy's PLAY: the violet-to-pink gradient of the Mandy launcher (not while running or disabled). */
+.btn.primary.btn-launch:not(.is-running):not(:disabled) {
+  background: linear-gradient(90deg, #8b5cf6 0%, #ec4899 100%);
+  color: #ffffff;
+}
+
+.btn.primary.btn-launch:not(.is-running):not(:disabled):hover {
+  filter: brightness(1.08);
+}
+
 .btn-launch svg {
   width: 15px;
   height: 15px;
