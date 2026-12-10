@@ -4,7 +4,8 @@ Every text passed to t('...') in src/*.ts, and every text from the Rust side tha
 shows it (the settings' labels, descriptions and choices, the runtimes' details, the PC checks' titles, fixes,
 fixed details and Measured / Expected templates), must have an entry in every table. Prints, per table, the missing
 ones, the entries nothing uses any more, the ones whose {placeholders} differ and, with --same, the entries kept in
-English on purpose (same text). Exits 1 when any table has an entry missing or a placeholder that differs.
+English on purpose (same text). Exits 1 when any table has an entry missing, an unused one or a placeholder that
+differs.
 
     python -I launcher/scripts/check_i18n.py [--same]
 """
@@ -127,7 +128,7 @@ LANGUAGES = ("fr", "es", "pt", "de")
 
 
 def check(code, used):
-    """Prints one table's report; True when nothing is missing and no placeholder differs."""
+    """Prints one table's report; True when nothing is missing or unused and no placeholder differs."""
     name = code + ".json"
     table = json.loads(read(os.path.join(LAUNCHER, "src", "i18n", name)))
     missing = sorted(k for k in used if k not in table)
@@ -146,7 +147,7 @@ def check(code, used):
             print(f"{code} SAME     {key!r}")
     print(f"{name}: {len(used)} texts, {len(used) - len(missing)} in {name}, {len(missing)} missing, "
           f"{len(same)} kept as in English, {len(unused)} unused entries, {len(bad)} placeholder mismatches")
-    return not (missing or bad)
+    return not (missing or unused or bad)
 
 
 def main():

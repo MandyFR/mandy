@@ -901,8 +901,6 @@
   "Your info is on the clipboard: paste it in your help request.": "Vos infos sont dans le presse-papiers : collez-les dans votre demande d’aide.",
   "Logs saved, Explorer shows the zip. Check it before sharing: {file}": "Journaux enregistrés, l’Explorateur montre le zip. Relisez-le avant de le partager : {file}",
   "leonida.exe made no zip ({why}): this one holds the launcher log only. Check it before sharing: {file}": "leonida.exe n’a pas fait de zip ({why}) : celui-ci ne contient que le journal du lanceur. Relisez-le avant de le partager : {file}",
-  "The files the game checks at start are there.": "Les fichiers que le jeu vérifie au démarrage sont présents.",
-  "{all} files the game checks at start": "les {all} fichiers vérifiés au lancement",
   "Auto ({language})": "Auto ({language})",
   "Reload now": "Recharger maintenant",
   "Available once the game or the shader preparation has stopped.": "Disponible une fois le jeu ou la préparation des shaders arrêté.",
