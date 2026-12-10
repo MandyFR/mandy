@@ -1022,8 +1022,9 @@ pub fn feed_watchdog_at(at: usize) {
     make::feed_watchdog_at(at);
 }
 
-/// Holds the calling title thread until every queued pipeline is made
-/// (`make::render_phases_built`).
+/// The title's render phases are built (`make::render_phases_built`):
+/// nothing waits here, the title's pipelines were made before it by the
+/// first start.
 pub fn render_phases_built() {
     make::render_phases_built();
 }

@@ -197,8 +197,9 @@ pub(crate) fn note_quad(key: &str) {
     }
 }
 
-/// A draw asked for the graphics pipeline with `key` (called at most once per
-/// pipeline per run from `make::ready`).
+/// A draw or a dispatch asked for the pipeline with `key` (called at most once
+/// per pipeline per run from `make::ready`): the next start makes it at its
+/// creation (`make::starts_at_creation`).
 pub(crate) fn note_drawn(key: &str) {
     if super::blobs::dir().is_none() {
         return;
@@ -718,7 +719,7 @@ pub(crate) fn quads_in(dir: &Path) -> HashSet<String> {
     read_key_file(dir, QUADS_FILE)
 }
 
-/// The keys of the graphics pipelines draws of earlier runs asked for.
+/// The keys of the pipelines draws and dispatches of earlier runs asked for.
 pub(crate) fn drawn() -> HashSet<String> {
     super::blobs::dir()
         .and_then(|dir| std::fs::read(dir.join(DRAWN_FILE)).ok())

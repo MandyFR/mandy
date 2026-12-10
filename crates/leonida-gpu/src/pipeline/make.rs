@@ -499,7 +499,7 @@ fn drawn_before(key: &str) -> bool {
             let drawn = super::created::drawn();
             tracing::info!(
                 count = drawn.len(),
-                "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LEONIDA_KEEP_DRAWN_PIPELINES=0 to disable)"
+                "pipelines: pipelines draws and dispatches asked for in earlier runs are made at their creation, graphics ones kept resident (LEONIDA_KEEP_DRAWN_PIPELINES=0 to disable)"
             );
             drawn
         })
@@ -663,10 +663,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             // The next precompile makes the variant with its pipeline (`super::book`).
             super::created::note_quad(&base.key);
         }
-        if !p.computes() {
-            // The next start keeps it resident once made ([`drawn_before`]).
-            super::created::note_drawn(&p.key);
-        }
+        // The next start makes it at its creation ([`starts_at_creation`]), a graphics one kept resident once
+        // made ([`drawn_before`]). (Leonida: compute ones too, as Mandy's early list noted dispatches.)
+        super::created::note_drawn(&p.key);
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
@@ -1331,8 +1330,9 @@ fn queue_skips_warmed(warmed: bool, world: bool) -> bool {
     warmed && !world
 }
 
-/// At the title's creation of a pipeline: the one with its key, queued for
-/// the workers. The first creation loads the warm manifest ([`first_creation`]).
+/// At the title's creation of a pipeline: the one with its key, started only
+/// when an earlier run drew or dispatched with it ([`starts_at_creation`]).
+/// The first creation loads the warm manifest ([`first_creation`]).
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
     static FIRST: std::sync::Once = std::sync::Once::new();
     FIRST.call_once(first_creation);
@@ -1355,7 +1355,16 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     {
         p.world.store(true, Ordering::Relaxed);
     }
-    queue(&p);
+    // Leonida (Mandy's `early_start`): a compute one an earlier run dispatched with, a graphics one an earlier
+    // run drew with and kept resident (`keep_drawn_pipeline`, under the commit guard).
+    let used = if p.computes() {
+        drawn_before(&p.key)
+    } else {
+        keep_drawn_pipeline(&p.key)
+    };
+    if starts_at_creation(used, p.world.load(Ordering::Relaxed)) {
+        queue(&p);
+    }
     // `LEONIDA_QUAD_PREWARM`: a creation before the render phases (the menu's
     // set, the world's load) has its quad mask variant queued with it, so
     // that the workers make both, and keep it (`keeps_quad_variant`,
@@ -1378,6 +1387,15 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         }
     }
     p
+}
+
+/// Leonida (Mandy's `make::early_start` with `library::wanted_early`, by default): whether the title's creation
+/// of a pipeline starts it: one an earlier run drew or dispatched with (`used`: `drawn-pipelines.txt`), made
+/// from its blob and kept, or one the world's load keeps (`world`, `LEONIDA_KEEP_WORLD_LOAD=1`). Every other
+/// is made from its blob at its first draw or dispatch ([`ready`]): nothing is made in the background for
+/// being created, as the first start (`leonida first-start`) made every pipeline of the list before the title.
+fn starts_at_creation(used: bool, world: bool) -> bool {
+    used || world
 }
 
 /// Pipelines made and kept because the title created them during its
@@ -1469,8 +1487,9 @@ fn in_world_load(hooked: bool, phases_done: bool, batch_made_ms: u64, now_ms: u6
 /// undescribed, `Pending::make`), and the thread that says when the
 /// title's first batch is made starts ([`progress`]). Nothing else is
 /// queued: the pipelines the title ever created were made before it by the
-/// first start (`leonida first-start`), and each is made from its blob when
-/// the title creates it.
+/// first start (`leonida first-start`), and each is made from its blob at
+/// its first draw or dispatch, or at its creation when an earlier run used
+/// it ([`starts_at_creation`]).
 fn first_creation() {
     let spawned = std::thread::Builder::new()
         .name("leonida-pipelines-manifest".into())
@@ -2519,6 +2538,34 @@ mod tests {
             before + 1,
             "refused for warm-bad.txt"
         );
+    }
+
+    /// Leonida (Mandy's `early_start`): the title's creation starts a pipeline only when an earlier run drew or
+    /// dispatched with it, or the world's load keeps it (`LEONIDA_KEEP_WORLD_LOAD=1`); every other is made from its
+    /// blob at its first draw or dispatch.
+    #[test]
+    fn a_creation_starts_only_what_an_earlier_run_used() {
+        assert!(!starts_at_creation(false, false));
+        assert!(starts_at_creation(true, false));
+        assert!(starts_at_creation(false, true));
+    }
+
+    /// Leonida (Mandy's `early_start`): a pipeline no earlier run drew with is not queued by its creation: nothing
+    /// is made in the background for being created.
+    #[test]
+    fn a_created_pipeline_no_run_used_is_not_queued() {
+        let shader = Arc::new(Shader {
+            stage: "vertex",
+            hash: "created-never-drawn-0001".to_owned(),
+            container: Default::default(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+        });
+        let waiting = WAITING.load(Ordering::Relaxed);
+        let p = created(Pending::new(vec![shader], None));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert!(p.made.get().is_none());
+        assert_eq!(WAITING.load(Ordering::Relaxed), waiting);
     }
 
     #[test]
