@@ -14279,6 +14279,39 @@ pub(crate) fn on_wine() -> bool {
     })
 }
 
+/// The Lua mods' checked read of title memory (`leonida.memory`): false
+/// where a page of the range is not readable.
+fn lua_read(address: usize, out: &mut [u8]) -> bool {
+    read_into(address as *const u8, out)
+}
+
+/// The Lua mods' checked write into title memory: false where a page of the
+/// range is not mapped or not writable (the kernel writes nothing it cannot;
+/// under Wine a read of our own process does the same check).
+fn lua_write(address: usize, data: &[u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if data.is_empty() {
+        return true;
+    }
+    let mut done = 0;
+    if on_wine() {
+        // SAFETY: the source is ours; Wine checks the destination first.
+        return unsafe {
+            ReadProcessMemory(GetCurrentProcess(), data.as_ptr().cast(), address as _, data.len(), &mut done)
+                != 0
+        };
+    }
+    // SAFETY: the source is ours; the kernel checks the destination and
+    // writes nothing it cannot.
+    unsafe { NtWriteVirtualMemory(GetCurrentProcess(), address as _, data.as_ptr().cast(), data.len(), &mut done) >= 0 }
+}
+
+/// Lends the Lua mods the checked reads and writes above (once).
+pub(crate) fn lend_lua_memory() {
+    leonida_lua::set_memory_host(leonida_lua::MemoryHost { read: lua_read, write: lua_write });
+}
+
 /// Copies host memory into title memory after a submission (what shaders
 /// wrote), leaving pages that are not mapped alone.
 pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
@@ -17590,6 +17623,7 @@ impl Host {
             );
             self.log_video_memory("right after the swap chain is made");
             // The Lua mods' thread starts with the first presenter (nothing with LEONIDA_LUA=0).
+            lend_lua_memory();
             leonida_lua::start();
             Ok(Presenter {
                 swap_chain,

@@ -665,6 +665,9 @@ unsafe fn clean(game: &Game) -> Result<String, String> {
 
 /// 1.0.2.1: the title's script reference (two slots) to entity resolver its vehicle commands call first.
 const FN_ENTITY_FROM_REF: usize = 0x00D3_5050;
+/// The resolver's first bytes on 1.0.2.1 (`push rsi; sub rsp, 0x20; call ...`): checked before each call, so a
+/// build or patch with other code there is not called into.
+const FN_ENTITY_FROM_REF_START: [u8; 9] = [0x56, 0x48, 0x83, 0xEC, 0x20, 0xE8, 0x76, 0x22, 0x70];
 /// 1.0.2.1: where the title keeps its inventory manager (a pointer), which maps inventory ids to inventories.
 /// The way to the cash carried below is fraustiz/fro-trainer's (`samples/trainer/trainer.hpp`, `trainer::cash`,
 /// MIT licence), found from the title's balance native; rewritten here, not copied.
@@ -778,7 +781,11 @@ pub(super) fn known_build(game: &Game) -> bool {
 unsafe fn vehicle_entry(game: &Game) -> Result<usize, String> {
     // SAFETY: forwarded from this function's contract.
     let car = unsafe { game.vehicle_ref() }?;
-    // SAFETY: the title's own resolver, called as its vehicle commands call it: a pointer to the two slots.
+    let start = crate::player::mem::read_vec(game.base + FN_ENTITY_FROM_REF, FN_ENTITY_FROM_REF_START.len());
+    if start.as_deref() != Some(&FN_ENTITY_FROM_REF_START[..]) {
+        return Err("the title's vehicle resolver is not where 1.0.2.1 has it".into());
+    }
+    // SAFETY: the title's own resolver (its first bytes checked above), called as its vehicle commands call it: a pointer to the two slots.
     let resolve: unsafe extern "win64" fn(*const [u64; 2]) -> usize =
         unsafe { std::mem::transmute(game.base + FN_ENTITY_FROM_REF) };
     let vehicle = unsafe { resolve(&car) };
