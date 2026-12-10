@@ -239,6 +239,27 @@ function compactGpuName(gpu: string | null | undefined): string {
     .trim()
 }
 
+/** An RTX 20 or 30 card: the only ones without DLSS Frame Generation of their own, where MFG-Unlocker is
+ *  worth having (RTX 40 does 2x by itself, RTX 50 has multi frame generation; at this game's frame rates the
+ *  unlocker's 3x/4x only adds latency there). */
+function isRtx20or30(): boolean {
+  return !!hardware?.gpu && /rtx\s*(20|30)\d0/i.test(hardware.gpu)
+}
+
+/** Once per PC: MFG-Unlocker on for an RTX 20/30, off for every other card (the player's own choice after that
+ *  is kept: the decision is remembered in local storage). */
+function applyMfgDefault(): void {
+  if (!hardware?.gpu) return
+  try {
+    if (window.localStorage.getItem('mfgDefaultApplied') === '1') return
+    window.localStorage.setItem('mfgDefaultApplied', '1')
+  } catch {
+    return
+  }
+  const want = isRtx20or30()
+  if (config.launch.useMfgUnlocker !== want) setLaunchOptionValue('useMfgUnlocker', want)
+}
+
 function isNvidiaGpu(): boolean {
   return !hardware?.gpu || /nvidia|geforce|rtx|gtx/i.test(hardware.gpu)
 }
@@ -2862,7 +2883,7 @@ async function autoInstallRuntimes(): Promise<void> {
   autoRuntimesTried = true
   const nvidia = isNvidiaGpu()
   const ids = packages
-    .filter(p => p.status === 'Missing' && (nvidia || !/^(dlss|streamline|mfg)/.test(p.id)))
+    .filter(p => p.status === 'Missing' && (nvidia || !/^(dlss|streamline|mfg)/.test(p.id)) && (p.id !== 'mfg' || isRtx20or30()))
     .map(p => p.id)
   if (ids.length) await installRuntimeIds(ids)
 }
@@ -4322,6 +4343,7 @@ async function main(): Promise<void> {
   void invoke<Hardware>('hardware_info')
     .then(result => {
       hardware = result
+      applyMfgDefault()
       if (tab === 'Play') {
         updateFactsBar()
         updateQuickGraphics()

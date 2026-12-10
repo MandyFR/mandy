@@ -79,7 +79,7 @@ impl Default for LaunchOptions {
             perf_overlay: false,
             ultrawide: false,
             dstorage_cache_gb: None,
-            use_mfg_unlocker: true,
+            use_mfg_unlocker: false,
             mfg_unlocker: PathBuf::new(),
         }
     }
