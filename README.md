@@ -28,6 +28,9 @@ The configuration, folders and switches are described under [`docs/`](docs/).
   gamingwithhomie and the people its own credits name, itself based on CNF's original source (commit
   `1c2a608`) and on [VIctory](https://github.com/Marvisak/VIctory): the whole layer of this branch comes from
   its `v1.3.0` release (`f2d29fe`), renamed. Used with its maintainer's written agreement.
+- **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GPL-3.0), by skuza: the desktop launcher in
+  `launcher/` comes from its `v0.4.13` launcher, renamed and put in Mandy's look. Its fonts (Archivo) are under
+  the SIL Open Font License, kept beside them (`launcher/src/fonts/OFL.txt`).
 - The third-party notices inside the files (forks, ports and authors they name) are kept, with that port's own
   name replaced by this one's throughout the code.
 
