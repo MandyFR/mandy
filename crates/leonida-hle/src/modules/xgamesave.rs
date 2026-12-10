@@ -268,8 +268,9 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
             Err(e) => return Err(e),
         }
         // A manifest whose end was overwritten (zeros) keeps its length and
-        // often its count; its hash, written before it, tells. None: a
-        // version written before the hash.
+        // often its count; the hash of its bytes, staged in the same `.new`
+        // directory and committed by the same rename, tells. None: a version
+        // written before the hash.
         match std::fs::read(path.join(MANIFEST_HASH)) {
             Ok(hash) if hash == fnv1a(&manifest).to_le_bytes() => {}
             Ok(_) => {
@@ -1270,3 +1271,12 @@ static VTABLE: Methods<30> = Methods([
     submit_async as *const (),         // 0xe0
     submit_result as *const (),        // 0xe8
 ]);
+
+#[cfg(test)]
+#[test]
+fn the_save_hash_is_pinned_to_fnv1a_64() {
+    // container_dir names every save folder with this hash: a changed constant
+    // would move every save, so its values are pinned.
+    assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
+    assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
+}
