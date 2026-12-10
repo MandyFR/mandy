@@ -17,11 +17,13 @@ Mandy's `docs/mod-menu.md` (on `main`, with the history of how the title's funct
 
 The menu reads the keys only while one of the runtime's windows is in front. While it is open those keys and the
 pad's d-pad, A and B are kept from the title, whatever reads the pads (XInput, SDL3, a script; in
-`crates/leonida-hle/src/modules/gameinput.rs`, beside Z-ROX's hold). A key or button still held when the menu
-closes stays kept until it is let go, so the press that closed it does not reach the game.
+`crates/leonida-hle/src/modules/gameinput.rs`, beside Z-ROX's hold). A key, or a button of a pad XInput reads,
+still held when the menu closes stays kept until it is let go, so the press that closed it does not reach the
+game.
 
-While the F1 settings menu is open it has the input: the trainer reads neither keys nor pad, keeps nothing from
-the title, and a press that closes F1 is not a press in the trainer.
+While the F1 settings menu is open it has the input: the trainer keeps nothing from the title and acts on no
+press, and after F1 closed on none until every key and button is let go of, so the press that closed F1 is not
+one in the trainer.
 
 ## Variables
 
@@ -49,5 +51,5 @@ The other `LEONIDA_MENU_*` variables belong to the F1 settings menu and its laun
 
 A thread of its own samples the keys and pads every 16 ms while the menu is closed, 8 ms while it is open, and
 paints the menu on the CPU only when it changes. A present with the menu closed reads one flag; with it open, a
-new picture is made straight-alpha by another thread (`crates/leonida-gpu/src/overlay/trainer.rs`), so the present
-only hands the overlay what is ready.
+new picture is made straight-alpha by another thread (`crates/leonida-gpu/src/overlay/trainer.rs`), and the
+present copies it to the overlay (1 to 3 ms in 4K for each new picture, nothing while it stays the same).

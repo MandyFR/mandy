@@ -72,18 +72,8 @@ pub fn pages() -> Vec<Page> {
             page("go.time", "Time", "The time of day.", TIME),
             page("go.weather", "Weather", "The weather.", WEATHER),
             page("go.teleport", "Teleport", "Move the player.", TELEPORT),
-            page(
-                "go.misc",
-                "Misc",
-                "The HUD and the mobile radio.",
-                MISC,
-            ),
-            page(
-                "go.settings",
-                "Settings",
-                "The menu itself.",
-                SETTINGS,
-            ),
+            page("go.misc", "Misc", "The HUD and the mobile radio.", MISC),
+            page("go.settings", "Settings", "The menu itself.", SETTINGS),
         ],
     };
     pages[PLAYER] = Page {
@@ -415,9 +405,7 @@ impl Backend for Leonida {
         match id {
             "menu.scale" => Value::Number(f64::from(knobs::MENU_SCALE.get())),
             id if id.starts_with("mod.") => crate::mods::value(id),
-            id if id.starts_with("go.") || id == "settings.about" => {
-                Value::None
-            }
+            id if id.starts_with("go.") || id == "settings.about" => Value::None,
             id => self.game.value(id),
         }
     }
@@ -471,8 +459,7 @@ mod tests {
         assert_eq!(
             main,
             [
-                "Player", "Vehicle", "Weapons", "Time", "Weather", "Teleport", "Misc",
-                "Settings"
+                "Player", "Vehicle", "Weapons", "Time", "Weather", "Teleport", "Misc", "Settings"
             ]
         );
     }
