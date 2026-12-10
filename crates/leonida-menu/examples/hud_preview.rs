@@ -393,6 +393,7 @@ fn main() {
             ),
             true,
         )),
+        reset_keys: None,
     };
     let started = std::time::Instant::now();
     let s = leonida_menu::settings::scale_for(width, height);
