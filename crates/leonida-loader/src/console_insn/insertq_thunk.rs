@@ -194,7 +194,7 @@ mod host {
     };
     use windows_sys::Win32::System::Memory::{
         MEM_IMAGE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
-        PAGE_EXECUTE_WRITECOPY, PAGE_READWRITE, VirtualProtect, VirtualQuery,
+        PAGE_EXECUTE_WRITECOPY, VirtualProtect, VirtualQuery,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -374,15 +374,20 @@ mod host {
         // (the page is never freed: the title calls into it to the end).
         let functions = (thunk + slot.functions as u64) as *mut IMAGE_RUNTIME_FUNCTION_ENTRY;
         let mut was = 0;
+        // The page stays executable while the slot is written: the thunks
+        // already on it may be running on other threads, and a page without
+        // execute would fault them.
         // SAFETY: our page; the slot from `used` on is unused, and
         // `functions` is 4-aligned within it.
         unsafe {
-            if VirtualProtect(page as _, 4096, PAGE_READWRITE, &mut was) == 0 {
+            if VirtualProtect(page as _, 4096, PAGE_EXECUTE_READWRITE, &mut was) == 0 {
                 return Err("its thunk page cannot be written");
             }
             std::ptr::copy_nonoverlapping(slot.bytes.as_ptr(), thunk as *mut u8, slot.bytes.len());
             std::ptr::copy_nonoverlapping(table.as_ptr(), functions, 2);
-            VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut was);
+            if VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut was) == 0 {
+                return Err("its thunk page cannot be made read-only again");
+            }
             FlushInstructionCache(GetCurrentProcess(), thunk as _, SLOT);
         }
         USED.store((used + SLOT) as u64, Relaxed);
@@ -444,6 +449,87 @@ mod host {
             FlushInstructionCache(GetCurrentProcess(), word.cast(), width);
         }
         result
+    }
+
+    #[cfg(all(test, target_arch = "x86_64"))]
+    mod tests {
+        use super::{PAGE, USED, place};
+        use crate::console_insn::REPLACING;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+        use std::sync::{Arc, Mutex};
+
+        /// The tests here change this module's statics: one at a time.
+        pub(super) static SERIAL: Mutex<()> = Mutex::new(());
+
+        /// Holds `REPLACING` (as `patch` does around `place`) until dropped.
+        pub(super) struct Replacing;
+        impl Replacing {
+            pub(super) fn take() -> Self {
+                while REPLACING.swap(true, std::sync::atomic::Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                Replacing
+            }
+        }
+        impl Drop for Replacing {
+            fn drop(&mut self) {
+                REPLACING.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+
+        /// A thread runs a placed thunk in a loop while more thunks are
+        /// written on the same page: the page never loses execute, so it
+        /// never faults.
+        #[test]
+        fn a_thunk_runs_while_others_are_placed_on_its_page() {
+            let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+            let slot = super::layout(1, 2, 8, 0).expect("a thunk");
+            let at = a_thunk_runs_while_others_are_placed_on_its_page as *const () as usize as u64;
+            let (thunk, page) = {
+                let _hold = Replacing::take();
+                PAGE.store(0, Relaxed);
+                USED.store(0, Relaxed);
+                // SAFETY: this thread holds `REPLACING`.
+                let thunk = unsafe { place(at, &slot) }.expect("a first thunk");
+                (thunk, PAGE.load(Relaxed))
+            };
+            let stop = Arc::new(AtomicBool::new(false));
+            let calls = Arc::new(AtomicU64::new(0));
+            let runner = {
+                let (stop, calls) = (Arc::clone(&stop), Arc::clone(&calls));
+                std::thread::spawn(move || {
+                    while !stop.load(Relaxed) {
+                        for _ in 0..64 {
+                            // SAFETY: the thunk is a leaf that changes xmm1
+                            // (declared) and keeps everything else.
+                            unsafe {
+                                std::arch::asm!("call {t}", t = in(reg) thunk, out("xmm1") _);
+                            }
+                        }
+                        calls.fetch_add(64, Relaxed);
+                    }
+                })
+            };
+            while calls.load(Relaxed) < 10_000 {
+                std::thread::yield_now();
+            }
+            let mut placed = 0;
+            while USED.load(Relaxed) as usize + super::SLOT <= 4096 {
+                let _hold = Replacing::take();
+                // SAFETY: this thread holds `REPLACING`.
+                unsafe { place(at, &slot) }.expect("another thunk");
+                assert_eq!(PAGE.load(Relaxed), page, "the same page");
+                placed += 1;
+                std::thread::yield_now();
+            }
+            let before = calls.load(Relaxed);
+            while calls.load(Relaxed) < before + 10_000 {
+                std::thread::yield_now();
+            }
+            stop.store(true, Relaxed);
+            runner.join().expect("the thunk ran without a fault");
+            assert!(placed >= 30, "{placed} thunks placed beside the running one");
+        }
     }
 }
 
