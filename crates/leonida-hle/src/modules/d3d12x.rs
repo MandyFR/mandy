@@ -43,6 +43,20 @@ pub fn use_shader_cache(dir: std::path::PathBuf, pipelines: std::path::PathBuf) 
     leonida_gpu::shader_cache::use_shader_cache(dir);
 }
 
+/// Translates `container` into the cache ([`use_shader_cache`]) ahead of
+/// any run: whether it was there already, or why it does not translate.
+pub fn precompile(container: &[u8]) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        leonida_gpu::pipeline::book::precompile_shader(container)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = container;
+        Err("no host".into())
+    }
+}
+
 pub use leonida_gpu::pipeline::{
     configure_graphics_pipeline_residency, render_phases_hooked, save_pipeline_cache, stacks_at_stall,
     wait_until_all_made,

@@ -142,7 +142,7 @@ impl Pending {
     /// choice is made under the queue's lock, where a first ask queues it
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
-    fn make(&self) {
+    pub(super) fn make(&self) {
         if self.made.get().is_some() {
             return;
         }
@@ -301,6 +301,19 @@ impl Pending {
     /// Whether it is a compute pipeline.
     fn computes(&self) -> bool {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
+    }
+
+    /// Whether [`Pending::make`] ended with no host pipeline for it: one of
+    /// its shaders does not translate, the host refused it, or it was left
+    /// out. One made and released, or passed over for its blob, has one.
+    pub(super) fn refused(&self) -> bool {
+        matches!(self.made.get(), Some(None))
+    }
+
+    /// Whether the workers leave it alone, as [`queue`] does: no shader, or
+    /// one of them skipped (`LEONIDA_SKIP_PIPELINES`).
+    pub(super) fn skipped(&self) -> bool {
+        self.shaders.is_empty() || super::skipped_shader(&self.shaders).is_some()
     }
 
 
@@ -1271,7 +1284,7 @@ fn until_made(p: &Pending, left: Duration) {
 }
 
 /// The key of the quad mask variant of the pipeline with `key`.
-fn quad_key(key: &str) -> String {
+pub(super) fn quad_key(key: &str) -> String {
     blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned()
 }
 

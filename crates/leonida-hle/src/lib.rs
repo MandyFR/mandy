@@ -43,6 +43,11 @@ pub mod vehicle;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
+
+/// The book of pipelines the precompile before the title makes (`leonida warm`,
+/// `leonida first-start`), under Mandy's name.
+pub use leonida_gpu::pipeline::book as known_pipelines;
+
 pub use leonida_gpu::bvh;
 pub use leonida_gpu::cardmem;
 pub use leonida_gpu::cardzones;

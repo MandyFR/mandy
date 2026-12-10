@@ -825,6 +825,11 @@ pub(crate) fn quads() -> HashSet<String> {
     super::blobs::dir().map_or_else(HashSet::new, |dir| read_key_file(dir, QUADS_FILE))
 }
 
+/// [`quads`] of the list in `dir`.
+pub(crate) fn quads_in(dir: &Path) -> HashSet<String> {
+    read_key_file(dir, QUADS_FILE)
+}
+
 /// The keys of the graphics pipelines draws of earlier runs asked for.
 pub(crate) fn drawn() -> HashSet<String> {
     super::blobs::dir()
@@ -913,6 +918,12 @@ impl<'a> Listed<'a> {
     }
 
     fn key_with(&self, described: &str) -> String {
+        self.key_staged(|i| self.shaders()[i].0, described)
+    }
+
+    /// [`Listed::key_with`], with the `i`th shader under the stage `stage(i)`:
+    /// the one its container was resolved under ([`walk_resolved`]).
+    fn key_staged(&self, stage: impl Fn(usize) -> &'static str, described: &str) -> String {
         let shaders = self.shaders();
         let mut stack = [[0u8; 16]; 4];
         let mut heap = Vec::new();
@@ -926,9 +937,10 @@ impl<'a> Listed<'a> {
             &heap
         };
         super::make::key_of_described(
-            shaders.iter().zip(hexes).map(|(&(stage, _), buf)| {
-                (stage, std::str::from_utf8(buf).expect("ASCII hex"))
-            }),
+            hexes
+                .iter()
+                .enumerate()
+                .map(|(i, buf)| (stage(i), std::str::from_utf8(buf).expect("ASCII hex"))),
             described,
         )
     }
@@ -1078,6 +1090,190 @@ pub(crate) fn read_listed(
     });
     let fingerprints = SeedFingerprints { list: list_fingerprint, shaders: shaders_fingerprint };
     Ok(ListedRead { keys, whole, shaders: stored.hashes(), shaders_whole, fingerprints, without_shader })
+}
+
+/// The records the list in `dir` holds whole, as [`visit_listed`] reads
+/// them: a torn last one, and anything after a record that does not read,
+/// left out. None without a list; an error other than a missing file is
+/// returned.
+pub(crate) fn count_listed(dir: &Path) -> io::Result<u64> {
+    let list = list_bytes_in(dir)?;
+    let mut count = 0;
+    visit_listed(&list, |_| count += 1);
+    Ok(count)
+}
+
+/// The store's containers in `path`, read one at a time: the short hashes of
+/// all it holds whole, and the bytes (with their hash) of those in `keep`.
+/// Of two containers of one short hash the later is kept, as
+/// [`ListedShaders::new`] keeps it. An error other than a missing file is
+/// returned.
+fn stored_containers(path: &Path, keep: &HashSet<u64>) -> io::Result<StoredContainers> {
+    let mut stored = StoredContainers::default();
+    each_stored(path, |full, container| {
+        let short = short_hash(full);
+        stored.shorts.insert(short);
+        if keep.contains(&short) {
+            stored.kept.insert(short, (full, container.to_vec()));
+        }
+    })?;
+    Ok(stored)
+}
+
+#[derive(Default)]
+struct StoredContainers {
+    shorts: HashSet<u64>,
+    kept: HashMap<u64, (blake3::Hash, Vec<u8>)>,
+}
+
+/// Visits each container the store in `path` holds whole, with its hash,
+/// reading one at a time.
+fn each_stored(path: &Path, mut visit: impl FnMut(blake3::Hash, &[u8])) -> io::Result<()> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let size = file.metadata()?.len();
+    let mut reader = BufReader::with_capacity(CATALOG_BUFFER_CAPACITY, file);
+    let mut tag = [0; SHADERS_TAG.len()];
+    if !read_complete(&mut reader, &mut tag)? || &tag != SHADERS_TAG {
+        return Ok(());
+    }
+    let (mut at, mut length, mut container) = (SHADERS_TAG.len() as u64, [0; 4], Vec::new());
+    while read_complete(&mut reader, &mut length)? {
+        let len = u32::from_le_bytes(length);
+        at += 4 + u64::from(len);
+        // A torn last record: not read (nor its length taken in memory).
+        if at > size {
+            break;
+        }
+        container.resize(len as usize, 0);
+        if !read_complete(&mut reader, &mut container)? {
+            break;
+        }
+        visit(blake3::hash(&container), &container);
+    }
+    Ok(())
+}
+
+/// Visits the list's records (`list`, the file's bytes) in file order as
+/// [`read_listed`] resolves them, without making a shader: each record's
+/// place in the file, the record, and the stage each of its shaders is
+/// resolved under (the one its container was first resolved under in the
+/// file, as [`ListedShaders::resolve`] keeps it), or `None` for a record
+/// naming a container the store lacks (`stored`, by short hash). As there,
+/// the containers before the first one missing in a record are resolved.
+fn walk_resolved<'a>(
+    list: &'a [u8],
+    stored: &HashSet<u64>,
+    mut visit: impl FnMut(u64, &Listed<'a>, Option<&[&'static str]>),
+) {
+    let mut first: HashMap<u64, &'static str> = HashMap::new();
+    let (mut index, mut stages) = (0, Vec::new());
+    visit_listed(list, |listed| {
+        stages.clear();
+        let mut all = true;
+        for &(stage, short) in listed.shaders() {
+            if !stored.contains(&short) {
+                all = false;
+                break;
+            }
+            stages.push(*first.entry(short).or_insert(stage));
+        }
+        visit(index, &listed, all.then_some(stages.as_slice()));
+        index += 1;
+    });
+}
+
+/// What [`listed_keys`] reads of the list.
+pub(crate) struct ListedKeys {
+    /// The records it holds whole ([`count_listed`]), in file order.
+    pub(crate) keyed: Vec<Keyed>,
+}
+
+/// A record of the list, keyed.
+pub(crate) struct Keyed {
+    /// Its place in the file.
+    pub(crate) index: u64,
+    /// The key of the pipeline [`read_listed`] hands for it; for a record
+    /// naming a container the store lacks, the key it keeps in the index.
+    pub(crate) key: String,
+    /// Whether the store holds its containers ([`read_listed`] hands it).
+    pub(crate) makeable: bool,
+    /// With a graphics state: whether it can take the quad sample mask
+    /// (`GraphicsState::takes_quad_mask`); `None` without one.
+    pub(crate) quad_able: Option<bool>,
+}
+
+/// The key of each record of the list in `dir`, as [`read_listed`] keys the
+/// pipeline it hands for it (a record naming a container the store lacks:
+/// as it keys it in the index), without making any (the precompile's list of
+/// pipelines, `super::book`). An error other than a missing file is returned.
+pub(crate) fn listed_keys(dir: &Path) -> io::Result<ListedKeys> {
+    let stored = stored_containers(&dir.join(SHADERS_FILE), &HashSet::new())?;
+    let list = list_bytes_in(dir)?;
+    let (mut states, mut keyed) = (GraphicsStates::default(), Vec::new());
+    walk_resolved(&list, &stored.shorts, |index, listed, stages| {
+        let (graphics, described) = listed.graphics_cached(&mut states);
+        let key = match stages {
+            Some(stages) => listed.key_staged(|i| stages[i], described),
+            None => listed.key_with(described),
+        };
+        keyed.push(Keyed {
+            index,
+            key,
+            makeable: stages.is_some(),
+            quad_able: graphics.map(|g| g.takes_quad_mask()),
+        });
+    });
+    Ok(ListedKeys { keyed })
+}
+
+/// The records of the list in `dir` at the places `chosen`, each handed to
+/// `hand` with its place as [`read_listed`] hands it (the same shaders under
+/// the same stages, the same state and key), in file order; a record naming
+/// a container the store lacks, or a place past the list, is not handed.
+/// Only the containers of the chosen records are read into memory: a first
+/// start's worker makes a few hundred of the list (`super::precompile`). An
+/// error other than a missing file is returned.
+pub(crate) fn read_listed_these(
+    dir: &Path,
+    chosen: &HashSet<u64>,
+    mut hand: impl FnMut(u64, super::make::Pending),
+) -> io::Result<()> {
+    let list = list_bytes_in(dir)?;
+    let mut wanted = HashSet::new();
+    let mut index = 0;
+    visit_listed(&list, |listed| {
+        if chosen.contains(&index) {
+            wanted.extend(listed.shaders().iter().map(|&(_, short)| short));
+        }
+        index += 1;
+    });
+    let stored = stored_containers(&dir.join(SHADERS_FILE), &wanted)?;
+    let mut states = GraphicsStates::default();
+    walk_resolved(&list, &stored.shorts, |index, listed, stages| {
+        let Some(stages) = stages.filter(|_| chosen.contains(&index)) else {
+            return;
+        };
+        let shaders: Option<Vec<Arc<Shader>>> = listed
+            .shaders()
+            .iter()
+            .zip(stages)
+            .map(|(&(_, short), &stage)| {
+                let (full, container) = stored.kept.get(&short)?;
+                Some(super::shader_hashed(stage, container, *full))
+            })
+            .collect();
+        let Some(shaders) = shaders else { return };
+        let (graphics, described) = listed.graphics_cached(&mut states);
+        hand(
+            index,
+            super::make::Pending::new_described(shaders, graphics, described),
+        );
+    });
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1751,6 +1947,141 @@ mod seed_tests {
         assert!(!seed_into(&empty, &dir, other()));
         drop(held);
         assert!(empty.lock().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A list whose containers no other test makes (the shader table is the
+    /// process's own, and keeps the stage a container was first made under):
+    /// `a` (pixel `c1`), `b` (vertex `c2`, pixel `c1`, a stream), `c` (a
+    /// container the store lacks), `d` (`c1` as a vertex program, which `a`
+    /// resolved as a pixel one first), `e` (a missing container, then `c2`),
+    /// then a torn record. The containers' short hashes.
+    fn write_own_catalog(dir: &Path) -> (u64, u64) {
+        let nonce = dir.display().to_string();
+        let c1 = format!("first start container one {nonce}").into_bytes();
+        let c2 = format!("first start container two {nonce}").into_bytes();
+        let (h1, h2) = (stored_short(&c1), stored_short(&c2));
+        let unstored = stored_short(format!("never stored {nonce}").as_bytes());
+        let a = body(&[(1, h1)], false);
+        let b = body(&[(0, h2), (1, h1)], true);
+        let c = body(&[(0, unstored)], false);
+        let d = body(&[(0, h1)], false);
+        let e = body(&[(0, unstored), (1, h2)], false);
+        std::fs::write(
+            dir.join(FILE),
+            file_of(TAG, &[&a, &b, &c, &d, &e], Some((64, &[1, 2, 3]))),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(SHADERS_FILE),
+            file_of(SHADERS_TAG, &[&c1, &c2], Some((100, &[9]))),
+        )
+        .unwrap();
+        (h1, h2)
+    }
+
+    fn hex(short: u64) -> String {
+        String::from_utf8(hex_u64(short).to_vec()).unwrap()
+    }
+
+    /// The first start's workers each make a few records of the list: each
+    /// comes back as the whole list's reading hands it (the same stages,
+    /// state and key), in file order, whatever was asked and in what order.
+    #[test]
+    fn chosen_records_come_back_as_the_whole_list_hands_them() {
+        let dir = temp_dir("these");
+        let (h1, h2) = write_own_catalog(&dir);
+        let key = |shaders: &[(&str, u64)], graphics: Option<&GraphicsState>| {
+            let hexes: Vec<String> = shaders.iter().map(|&(_, h)| hex(h)).collect();
+            super::super::make::key_of(
+                shaders
+                    .iter()
+                    .zip(&hexes)
+                    .map(|(&(s, _), h)| (s, h.as_str())),
+                graphics,
+            )
+        };
+        // `d` alone, before anything made its container: the stage `a` gives
+        // it in the whole list, not its own.
+        let mut got = Vec::new();
+        read_listed_these(&dir, &HashSet::from([3]), |i, p| {
+            got.push((i, p.key().to_owned()))
+        })
+        .unwrap();
+        assert_eq!(got, [(3, key(&[("pixel", h1)], None))]);
+        let mut whole = Vec::new();
+        read_listed(&dir, |p| {
+            whole.push(p.key().to_owned());
+            Arc::new(p)
+        })
+        .unwrap();
+        assert_eq!(whole.len(), 3, "a, b and d: c and e lack a container");
+        assert_eq!(
+            whole[1],
+            key(
+                &[("vertex", h2), ("pixel", h1)],
+                Some(&GraphicsState::default())
+            )
+        );
+        // Asked out of order, with records that cannot be made: in file order, those that can.
+        got.clear();
+        read_listed_these(&dir, &HashSet::from([4, 3, 0, 2, 9]), |i, p| {
+            got.push((i, p.key().to_owned()))
+        })
+        .unwrap();
+        assert_eq!(got, [(0, whole[0].clone()), (3, whole[2].clone())]);
+        // The keys alone, for the plan, without making anything.
+        let listed = listed_keys(&dir).unwrap();
+        assert_eq!(listed.keyed.len(), 5, "the torn record is left out");
+        let made: Vec<(u64, bool)> = listed.keyed.iter().map(|k| (k.index, k.makeable)).collect();
+        assert_eq!(
+            made,
+            [(0, true), (1, true), (2, false), (3, true), (4, false)],
+            "every record, by its place"
+        );
+        let keyed: Vec<(u64, &str, bool)> = listed
+            .keyed
+            .iter()
+            .filter(|k| k.makeable)
+            .map(|k| (k.index, k.key.as_str(), k.quad_able.is_some()))
+            .collect();
+        assert_eq!(
+            keyed,
+            [
+                (0, whole[0].as_str(), false),
+                (1, whole[1].as_str(), true),
+                (3, whole[2].as_str(), false)
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The first start counts the list's whole records: a torn last one (a
+    /// kill cut it short) and anything after a record that does not read are
+    /// left out, as the game's reading leaves them; no list is none.
+    #[test]
+    fn the_list_is_counted_up_to_its_last_whole_record() {
+        let dir = temp_dir("count");
+        write_own_catalog(&dir);
+        assert_eq!(count_listed(&dir).unwrap(), 5);
+        let good = body(&[(1, 7)], false);
+        std::fs::write(
+            dir.join(FILE),
+            file_of(TAG, &[&good, &[1, 255], &good], None),
+        )
+        .unwrap();
+        assert_eq!(
+            count_listed(&dir).unwrap(),
+            1,
+            "a record that does not read ends the list"
+        );
+        std::fs::remove_file(dir.join(FILE)).unwrap();
+        assert_eq!(count_listed(&dir).unwrap(), 0);
+        std::fs::create_dir_all(dir.join(FILE)).unwrap();
+        assert!(
+            count_listed(&dir).is_err(),
+            "a list that does not read is an error, not none"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
