@@ -178,6 +178,9 @@ pub(super) struct Menu {
     values: Option<std::collections::BTreeMap<String, String>>,
     /// Where the cursor is in the new look.
     pub(super) look: super::look::Place,
+    /// Clicks and wheel turns the window took for the cards, made at the
+    /// next poll (where the keys act).
+    mouse: Vec<(MouseAct, super::cards::Pointed)>,
 }
 
 /// The menu's own file as it stands: read once, then as changed.
@@ -285,6 +288,70 @@ pub(super) fn switch_console(s: &mut State) {
     let to = !series_s(s);
     set_value(s, "console", Some(if to { "series-s" } else { "series-x" }));
     println!("settings       menu: console at the next start -> {}", if to { "Series S" } else { "Series X" });
+}
+
+/// What the mouse did over the game's window, for the menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseAct {
+    Move,
+    Click,
+    /// The wheel turned: notches, up positive.
+    Wheel(i32),
+}
+
+/// The mouse at (`fx`, `fy`), fractions of the window's client area (0 to
+/// 1), while the menu is open in the cards style: true if the menu took it
+/// (the title is then not to get it). From the window's procedure: a move
+/// only lights what it is over; a click or a wheel turn is made at the next
+/// poll, as a key is (a change can wait on the system, as the heap's
+/// elevation does, and the window must keep answering).
+pub fn mouse(act: MouseAct, fx: f32, fy: f32) -> bool {
+    let mut guard = super::state();
+    let Some(s) = guard.as_mut() else {
+        return false;
+    };
+    if !s.menu.open || style(s) != Style::Cards {
+        return false;
+    }
+    let Some(at) = super::cards::point(fx, fy) else {
+        return false;
+    };
+    match act {
+        MouseAct::Move => {
+            if super::cards::apply(s, act, &at).1 {
+                show(s);
+            }
+            false
+        }
+        MouseAct::Click if at.off(s) => false,
+        _ => {
+            // Not kept while the menu answers no key either (the import's
+            // file dialog and the wait after it, a rebind); a few at most.
+            let busy = share::picking() || s.menu.dialog_release.is_some() || s.menu.rebind.is_some();
+            if !busy && s.menu.mouse.len() < MOUSE_QUEUED_MAX {
+                s.menu.mouse.push((act, at));
+            }
+            true
+        }
+    }
+}
+
+/// The most clicks and wheel turns kept between two polls.
+const MOUSE_QUEUED_MAX: usize = 8;
+
+/// The clicks and wheel turns taken since the last poll, made.
+fn mouse_queued(s: &mut State) {
+    let queued = std::mem::take(&mut s.menu.mouse);
+    if queued.is_empty() || !s.menu.open || style(s) != Style::Cards {
+        return;
+    }
+    let mut changed = false;
+    for (act, at) in &queued {
+        changed |= super::cards::apply(s, *act, at).1;
+    }
+    if changed {
+        show(s);
+    }
 }
 
 /// The style `to`, kept in its file.
@@ -519,6 +586,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
     }
 
+    mouse_queued(s);
     let pressed = held & !s.menu.held;
     s.menu.held = held;
     if pressed & FIRST_PERSON != 0
@@ -537,6 +605,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             s.menu.open = true;
             super::set_menu_open(true);
             s.menu.swallow = None;
+            s.menu.look.hover = None;
+            s.menu.mouse.clear();
             show(s);
         }
         return true;
