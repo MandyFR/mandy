@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex};
 
 use leonida_game::settings::When;
 use leonida_menu::i18n::Lang;
-use leonida_menu::settings::{ButtonKind, Detail, Device, Entry, Mark, MenuView, Setting, Tone};
+use leonida_menu::settings::{
+    ButtonKind, Detail, Device, Entry, Mark, MenuView, ResetKeys, Setting, Tone,
+};
 use leonida_menu::style::{Canvas, Rgba, Type, colour};
 
 use super::State;
@@ -200,6 +202,18 @@ pub(super) fn menu_view(s: &State) -> MenuView {
         first: None,
         summary: Vec::new(),
         pending: None,
+        // The new look's keys: Space (the pad's X) for the row's default, F
+        // (the pad's Y) for the page's reset.
+        reset_keys: Some(ResetKeys {
+            default: (
+                if v.pad { "X" } else { "Space" }.to_owned(),
+                leonida_core::i18n::text("look.foot.reset_default").to_owned(),
+            ),
+            page: (
+                if v.pad { "Y" } else { "F" }.to_owned(),
+                leonida_core::i18n::text("look.foot.reset_all").to_owned(),
+            ),
+        }),
     }
 }
 
@@ -229,6 +243,9 @@ fn texts(v: &MenuView, lookup: impl Fn(&str) -> Option<&'static str>) -> Vec<&st
     }
     texts.extend(v.summary.iter().map(|x| x.0.as_str()));
     texts.extend(v.pending.iter().map(|x| x.0.as_str()));
+    if let Some(k) = &v.reset_keys {
+        texts.extend([k.default.1.as_str(), k.page.1.as_str()]);
+    }
     texts.extend(
         leonida_menu::i18n::WORDS
             .iter()
@@ -656,6 +673,20 @@ mod tests {
         look::act_on(&mut s, menu::BACK);
         let v = menu_view(&s);
         assert!(v.buttons.is_empty() && v.selected.is_some());
+    }
+
+    #[test]
+    fn the_cards_name_the_new_looks_reset_keys() {
+        let mut s = state(None);
+        let keys = menu_view(&s).reset_keys.expect("our keys");
+        assert_eq!(
+            (keys.default.0.as_str(), keys.page.0.as_str()),
+            ("Space", "F")
+        );
+        assert_eq!(keys.page.1, leonida_core::i18n::text("look.foot.reset_all"));
+        s.menu.look.pad = true;
+        let keys = menu_view(&s).reset_keys.expect("our buttons");
+        assert_eq!((keys.default.0.as_str(), keys.page.0.as_str()), ("X", "Y"));
     }
 
     #[test]
