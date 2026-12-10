@@ -859,12 +859,59 @@ function updateHeroLiveReadout(): void {
   }
 }
 
+/** "about 5 min" / "about 40 s" for the seconds left the precompile announces. */
+function leftText(seconds: number): string {
+  if (seconds >= 3600) return t('about {n} h {m} min', { n: Math.floor(seconds / 3600), m: Math.floor((seconds % 3600) / 60) })
+  if (seconds >= 60) return t('about {n} min', { n: Math.ceil(seconds / 60) })
+  return t('about {n} s', { n: Math.max(1, seconds) })
+}
+
+/** The precompile before the game (PLAY): process.message is "@pipelines <seconds left>" or "@shaders <seconds
+ *  left>" while leonida.exe writes its "@progress" lines (process.rs precompile_progress). */
+function precompilePhase(): { phase: 'pipelines' | 'shaders'; left: number } | null {
+  if (!process?.active || process.kind !== 'play' || process.done == null || !process.total) return null
+  const m = /^@(pipelines|shaders) (\d+)$/.exec(process.message.trim())
+  return m ? { phase: m[1] as 'pipelines' | 'shaders', left: Number(m[2]) } : null
+}
+
 function updateShaderDrawer(): void {
   const drawer = el('shader-drawer')
   if (!drawer) return
-  const show = !!process?.active && process.kind === 'shaders'
+  const precompile = precompilePhase()
+  const show = !!process?.active && (process.kind === 'shaders' || precompile != null)
   drawer.hidden = !show
   if (!show || !process) return
+  const titleEl = el('shader-title')
+  const countersEl = el('shader-counters')
+  if (titleEl) titleEl.textContent = precompile ? t('Preparing the game') : t('Preparing Shaders')
+  if (countersEl) countersEl.hidden = precompile != null
+  if (precompile) {
+    const done = process.done ?? 0
+    const total = process.total ?? 1
+    const pct = Math.min(100, Math.floor((done / total) * 100))
+    const msgEl = el('shader-msg')
+    if (msgEl) {
+      msgEl.textContent =
+        precompile.phase === 'pipelines'
+          ? t('Pipelines · {done} / {total} · {left} left', {
+              done: done.toLocaleString(),
+              total: total.toLocaleString(),
+              left: leftText(precompile.left),
+            })
+          : t('Translating the shaders · {left} left', { left: leftText(precompile.left) })
+    }
+    const pctEl = el('shader-pct')
+    if (pctEl) pctEl.textContent = `${pct}%`
+    const track = el('shader-track')
+    const fill = el('shader-fill')
+    if (track && fill) {
+      track.classList.remove('indeterminate')
+      fill.style.width = `${pct}%`
+    }
+    const cancelBtn = el<HTMLButtonElement>('shader-cancel')
+    if (cancelBtn) cancelBtn.disabled = stopping
+    return
+  }
 
   const msgEl = el('shader-msg')
   const pctEl = el('shader-pct')
@@ -1139,7 +1186,7 @@ function renderPlay(): string {
           <div class="shader-drawer-top">
             <div class="shader-drawer-title">
               <span class="dot live"></span>
-              <span>${esc(t('Preparing Shaders'))}</span>
+              <span id="shader-title">${esc(t('Preparing Shaders'))}</span>
               <span class="shader-drawer-msg" id="shader-msg">${esc(t('Starting…'))}</span>
             </div>
             <div class="shader-drawer-right">
@@ -1150,7 +1197,7 @@ function renderPlay(): string {
           <div class="progress-track indeterminate" id="shader-track" role="progressbar" aria-label="${esc(t('Shader preparation progress'))}">
             <div class="progress-fill" id="shader-fill"></div>
           </div>
-          <dl class="shader-counters">
+          <dl class="shader-counters" id="shader-counters">
             <div class="shader-counter"><dt>${esc(t('Translated'))}</dt><dd id="shader-c-translated">—</dd></div>
             <div class="shader-counter"><dt>${esc(t('Cached'))}</dt><dd id="shader-c-cached">—</dd></div>
             <div class="shader-counter"><dt>${esc(t('Pipelines'))}</dt><dd id="shader-c-pipelines">—</dd></div>
@@ -4230,9 +4277,6 @@ function mountShell(): void {
             <span class="dot live"></span>
             <span class="live-chip-label" id="topbar-live-label"></span>
           </span>
-        </button>
-        <button type="button" class="btn text" data-process="shaders" title="${esc(t("Translate and cache the game's shaders ahead of play"))}">
-          ${icons.shaders}<span>${esc(t('Prepare Shaders'))}</span>
         </button>
         <button type="button" class="btn primary btn-launch" id="topbar-launch" data-action="topbar-launch">
           ${icons.play}<span>${esc(t('Play'))}</span>

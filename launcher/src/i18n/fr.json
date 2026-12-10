@@ -523,8 +523,6 @@
   "Mandy update": "Mise à jour de Mandy",
   "Show details": "Voir le détail",
   "Initializing…": "Initialisation…",
-  "Translate and cache the game's shaders ahead of play": "Traduire et mettre en cache les shaders du jeu avant de jouer",
-  "Prepare Shaders": "Préparer les shaders",
   "Close Palette Studio": "Fermer l’atelier des couleurs",
   "Reset": "Réinitialiser",
   "Copy CSS Tokens": "Copier les variables CSS",
@@ -806,5 +804,11 @@
   "Applies to the Mandy launcher and all in-game overlays (F3 performance panel, F1 menu, pipeline progress). Default: Mandy.": "S’applique au lanceur Mandy et à tous les affichages en jeu (performances F3, menu F1, progression des pipelines). Par défaut : Mandy.",
   "One step: show Mandy where the game is. Everything else is set up for you.": "Une seule étape : indiquez à Mandy où est le jeu. Tout le reste est réglé pour vous.",
   "Mandy's game files are missing": "Des fichiers de Mandy manquent",
-  "Reinstall Mandy, or let it update.": "Réinstallez Mandy, ou laissez-le se mettre à jour."
+  "Reinstall Mandy, or let it update.": "Réinstallez Mandy, ou laissez-le se mettre à jour.",
+  "Pipelines · {done} / {total} · {left} left": "Pipelines · {done} / {total} · {left} restantes",
+  "Preparing the game": "Préparation du jeu",
+  "Translating the shaders · {left} left": "Traduction des shaders · {left} restantes",
+  "about {n} h {m} min": "environ {n} h {m} min",
+  "about {n} min": "environ {n} min",
+  "about {n} s": "environ {n} s"
 }

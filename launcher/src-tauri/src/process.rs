@@ -222,6 +222,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         }
     }
     child.env("LEONIDA_LOG", "info").env("NO_COLOR", "1");
+    // MANDY_LAUNCHER: leonida.exe writes its precompile progress for the launcher's bar (one "@progress" line as
+    // each pipeline is ready), Mandy's protocol; not a LEONIDA_ name, which the loop above clears.
+    child.env("MANDY_LAUNCHER", "1");
     if kind == Kind::Profile {
         return Ok(child);
     }
@@ -381,6 +384,26 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child.arg("-skipToIIS");
     }
     Ok(child)
+}
+
+/// The precompile's progress lines leonida.exe writes before the game (Mandy's protocol, MANDY_LAUNCHER=1):
+/// `@progress pipelines <made> <all> <seconds left>` and `@progress shaders <kB read> <kB in all> <seconds left>`.
+/// Gives the phase ("pipelines" or "shaders"), done, total and seconds left.
+fn precompile_progress(text: &str) -> Option<(&'static str, u64, u64, u64)> {
+    let rest = text.trim().strip_prefix("@progress ")?;
+    let mut parts = rest.split_whitespace();
+    let phase = match parts.next()? {
+        "pipelines" => "pipelines",
+        "shaders" => "shaders",
+        _ => return None,
+    };
+    let done: u64 = parts.next()?.parse().ok()?;
+    let total: u64 = parts.next()?.parse().ok()?;
+    let left: u64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((phase, done.min(total), total, left))
 }
 
 fn progress(text: &str) -> Option<(u64, u64)> {
@@ -686,7 +709,18 @@ impl Runner {
                         || lower.contains("unknown command")
                         || lower.contains("unexpected argument")
                         || lower.contains("unknown subcommand"));
-                if output.status.kind == Kind::Shaders {
+                if let Some((phase, done, total, left)) = precompile_progress(&line.text) {
+                    // The bar under PLAY: "@<phase> <seconds left>" for the interface to word; done = total ends it.
+                    if done >= total {
+                        output.status.done = None;
+                        output.status.total = None;
+                        update = Some(String::new());
+                    } else {
+                        output.status.done = Some(done);
+                        output.status.total = Some(total);
+                        update = Some(format!("@{phase} {left}"));
+                    }
+                } else if output.status.kind == Kind::Shaders {
                     if let Some((done, total)) = progress(&line.text) {
                         output.status.done = Some(done);
                         output.status.total = Some(total);
@@ -696,6 +730,8 @@ impl Runner {
                     }
                 }
             }
+            // The progress lines feed the bar only, never the Output panel (one per pipeline: tens of thousands).
+            lines.retain(|line| precompile_progress(&line.text).is_none());
             if !lines.is_empty() {
                 output.lines(&lines);
             }
@@ -908,6 +944,23 @@ mod tests {
         assert!(text.contains("internal Mandy error (0x00000065)"));
         assert!(text.contains("opt.rs:4211"));
         assert!(!text.contains("VRAM"));
+    }
+
+    #[test]
+    fn precompile_progress_reads_mandys_lines() {
+        assert_eq!(
+            precompile_progress("@progress pipelines 120 93505 340"),
+            Some(("pipelines", 120, 93505, 340))
+        );
+        assert_eq!(
+            precompile_progress("  @progress shaders 2048 65536 12 "),
+            Some(("shaders", 2048, 65536, 12))
+        );
+        assert_eq!(precompile_progress("@progress pipelines 10 5 0"), Some(("pipelines", 5, 5, 0)));
+        assert_eq!(precompile_progress("@progress other 1 2 3"), None);
+        assert_eq!(precompile_progress("@progress pipelines 1 2"), None);
+        assert_eq!(precompile_progress("@progress pipelines 1 2 3 4"), None);
+        assert_eq!(precompile_progress("progress pipelines 1 2 3"), None);
     }
 
     #[test]
