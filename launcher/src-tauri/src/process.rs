@@ -399,10 +399,6 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             "LEONIDA_LAZY_PIPELINES",
             if launch.lazy_pipelines { "1" } else { "0" },
         )
-        .env(
-            "LEONIDA_PERF_OVERLAY",
-            if launch.perf_overlay { "1" } else { "0" },
-        )
         .env("LEONIDA_ULTRAWIDE", if launch.ultrawide { "1" } else { "0" });
     if let Some(bias) = launch.mip_bias {
         child.env("LEONIDA_MIP_BIAS", bias.to_string());
@@ -1013,7 +1009,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
             }
         }
         0x887A_0005 | 0x887A_0006 => {
-            "GPU Driver Reset / Device Removed (0x887A0005): On NVIDIA, run Apply NVIDIA Profile in Settings -> Advanced (sets 2 GB shader heap). On 8 GB GPUs, use Series S and close browsers/overlays.".into()
+            "GPU Driver Reset / Device Removed (0x887A0005): On NVIDIA, raise the NVIDIA shader heap in Prepare the PC (PLAY asks for it once). On 8 GB GPUs, use Series S and close browsers/overlays.".into()
         }
         0xC000_0409 => {
             "Out of VRAM / Pagefile or Integrated GPU selected (0xC0000409): Set leonida.exe to High Performance GPU in Windows Graphics Settings, use Series S, and ensure Windows Virtual Memory (pagefile) is System Managed.".into()
@@ -1068,7 +1064,7 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
     }
     message.push_str(". ");
     let hint = if lower.contains("887a0005") || lower.contains("887a0006") || lower.contains("887a0007") {
-        "The GPU driver reset: run Apply NVIDIA Profile in Settings -> Advanced, use Series S on 8 GB cards, and close browsers and overlays."
+        "The GPU driver reset: raise the NVIDIA shader heap in Prepare the PC, use Series S on 8 GB cards, and close browsers and overlays."
     } else if lower.contains("8007000e") || lower.contains("bad_alloc") || lower.contains("out of memory") {
         "Windows ran out of memory: set your pagefile to System Managed and close other heavy apps."
     } else if lower.contains("sl.") || lower.contains("mfgunlocker") || lower.contains("nvngx") {

@@ -96,13 +96,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'useMfgUnlocker',
     label: t('Built-in MFG-Unlocker'),
-    description: t('Automatically unlocks native Streamline DLSS Frame Generation (2×–4×) on GeForce RTX 20/30/40 GPUs.'),
-    control: 'toggle',
-  },
-  {
-    key: 'perfOverlay',
-    label: t('Performance Overlay'),
-    description: t('Shows frame time, FPS, and VRAM usage on screen (toggle anytime with F3).'),
+    description: t('Automatically unlocks native Streamline DLSS Frame Generation (2×–4×) on GeForce RTX 20/30 GPUs.'),
     control: 'toggle',
   },
   {
@@ -326,7 +320,6 @@ export const graphicsTabFields: string[] = [
   'frame_rate',
   'texture_detail',
   'gamma',
-  'perfOverlay',
 ]
 
 /** Post-processing & screen effect toggles shown under Graphics. */

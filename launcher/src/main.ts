@@ -3898,7 +3898,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
 }
 
 /* ============================================================================
- * Auto-Updater (GitHub Releases, git.gtahub.st mirror)
+ * Auto-Updater (Mandy's Forgejo releases first, GitHub as fallback)
  * ============================================================================ */
 
 function drawUpdateUi(): void {
@@ -3918,7 +3918,7 @@ function drawUpdateUi(): void {
       railBtn.title = t('Mandy v{version} is available — click to install', { version: updateInfo.latestVersion })
     } else {
       railBtn.innerHTML = `<span class="rail-update-ver">${esc(shown)}</span>`
-      railBtn.title = t('Mandy v{version} — check for updates (GitHub, mirror git.gtahub.st)', { version })
+      railBtn.title = t('Mandy v{version} — check for updates (Forgejo, then GitHub)', { version })
     }
   }
 
