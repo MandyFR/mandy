@@ -186,8 +186,8 @@
 | Linux | Jouer sous Proton ou VKD3D | `scripts/play-linux.sh`, `docs/linux.md` | — | — | équivalent : release Linux/Proton, `LEONIDA_WINE_NO_SPARSE` | basse |
 | Runtime Vulkan (`gta6rt`) | — | `runtime/` | — | — | absent | ne pas remettre : abandonné (OreoFR, 08/12) |
 | `make_game.py`, traducteur RDNA2 → SPIR-V, viewer de carte | — | `make_game.py`, `tools/`, `viewer/` | — | — | absent | ne pas remettre dans le runtime (outil à part) |
-| Phases A/B dans un run et temps par image | Mesurer deux réglages dans la même partie | `leonida.rs`, `ab.rs` | `LEONIDA_AB`, `LEONIDA_FRAME_TIMES` | base des mesures de findings | absent (`CARD_TIMES` déjà là) | **haute** (équipe) |
-| Scripts de porte et de comparaison | Portes de 300 s, ABBA, statistiques des présents | `scripts/game-gate.ps1`, `game-abba.ps1`, `ab_cpu.py`, `bench_compare.py`, `present_windows.py`, `indirect_census.py` | — | — | équivalent partiel : `tools/measure/analyze.py`, `tools/frame-report/` | moyenne |
+| Phases A/B dans un run et temps par image | Mesurer deux réglages dans la même partie | `leonida.rs`, `ab.rs` | `LEONIDA_AB`, `LEONIDA_FRAME_TIMES` | base des mesures de findings | `LEONIDA_AB` porté (#3692, builds `diagnostics`, seul `LEONIDA_GUARD_HOT` câblé) ; `LEONIDA_FRAME_TIMES` absent (`CARD_TIMES` déjà là) | **haute** (équipe) |
+| Scripts de porte et de comparaison | Portes de 300 s, ABBA, statistiques des présents | `scripts/game-gate.ps1`, `game-abba.ps1`, `ab_cpu.py`, `bench_compare.py`, `present_windows.py`, `indirect_census.py` | — | — | équivalent partiel : `tools/measure/analyze.py`, `tools/frame-report/` ; `ab_cpu.py` porté en `tools/measure/ab_phases.py` (#3692) | moyenne |
 | Tracy, PIX, Aftermath, DRED, rejeu de listes | — | `leonida-tracy`, `pix.rs`, `replay/` | `LEONIDA_RECORD*` | — | déjà là | basse |
 | Contrôle « aucune donnée du jeu », `switches.md` généré | Règles dures du dépôt | `scripts/check_no_game_data.py`, `tools/d3d12_switches.py`, `tests/test_d3d12_switches.py` | — | CI | absent | moyenne |
 
