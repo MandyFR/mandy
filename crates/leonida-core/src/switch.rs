@@ -30,6 +30,18 @@ fn value_on(name: &str, value: Option<&OsStr>) -> bool {
     }
 }
 
+/// Whether the value of an optimization switch (`LEONIDA_OPT_*`, which
+/// default to on) leaves its optimization on: unset, empty or any value but
+/// an off word (`0`, `off`, `false`, `no`; any case, trimmed). The one parser
+/// of those switches, whichever crate reads them; unlike [`on`], an empty
+/// value keeps the default.
+pub fn opt_on(value: Option<&OsStr>) -> bool {
+    match said(value) {
+        Said::Off => value.is_some_and(|v| v.to_string_lossy().trim().is_empty()),
+        Said::Unset | Said::On | Said::Unknown(_) => true,
+    }
+}
+
 /// Read the word variable `name` from the environment: the one of `words`
 /// it is set to, `None` when unset or empty, and `None` with a warning for
 /// any other value (the caller decides what `None` means). Each call reads the variable again and warns again, so
@@ -78,8 +90,19 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Said, said, value_on, word_in};
+    use super::{Said, opt_on, said, value_on, word_in};
     use std::ffi::OsStr;
+
+    #[test]
+    fn an_optimization_switch_is_on_unless_an_off_word() {
+        assert!(opt_on(None));
+        for value in ["", " ", "1", "on", "yes", "true", "anything"] {
+            assert!(opt_on(Some(OsStr::new(value))), "{value:?} keeps it on");
+        }
+        for value in ["0", "off", "OFF", "false", "FALSE", "no", " No ", "0 ", "\t0\r\n"] {
+            assert!(!opt_on(Some(OsStr::new(value))), "{value:?} turns it off");
+        }
+    }
 
     fn said_str(value: &str) -> Said<'_> {
         said(Some(OsStr::new(value)))

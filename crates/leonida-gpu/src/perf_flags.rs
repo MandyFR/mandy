@@ -13,18 +13,12 @@ pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     })
 }
 
-/// The values that turn a flag off.
-const OFF_WORDS: [&str; 4] = ["0", "off", "false", "no"];
-
-/// Whether a flag's value leaves its optimization on: unset, or anything but
-/// `0` / `off` / `false` / `no` (any case), the off words of
-/// `leonida_core::switch`. The value is trimmed first: `set LEONIDA_OPT_COPY_BATCH=0 ` in a
-/// `.cmd` keeps the space, and the switch must still turn the path off.
+/// Whether a flag's value leaves its optimization on: unset, empty, or
+/// anything but `0` / `off` / `false` / `no` (any case, trimmed: `set
+/// LEONIDA_OPT_COPY_BATCH=0 ` in a `.cmd` keeps the space). The one parser of
+/// the `LEONIDA_OPT_*` switches, `leonida_core::switch::opt_on`.
 fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
-    value
-        .and_then(|v| v.to_str())
-        .map(str::trim)
-        .is_none_or(|v| !OFF_WORDS.iter().any(|w| v.eq_ignore_ascii_case(w)))
+    leonida_core::switch::opt_on(value)
 }
 
 #[inline]

@@ -26,16 +26,11 @@
 /// The switch that turns the patch off.
 const SWITCH: &str = "LEONIDA_OPT_INSERTQ_PATCH";
 
-/// Whether a value of [`SWITCH`] leaves the patch on: unset, or anything but
-/// an off word of `leonida_core::switch` (`0`, `off`, `false`, `no`, empty;
-/// any case, trimmed).
+/// Whether a value of [`SWITCH`] leaves the patch on: read as every
+/// `LEONIDA_OPT_*` switch is (`leonida_core::switch::opt_on`): unset, empty
+/// or anything but `0`, `off`, `false`, `no` (any case, trimmed).
 fn wanted(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_none_or(|v| {
-        !matches!(
-            v.to_string_lossy().trim().to_ascii_lowercase().as_str(),
-            "" | "0" | "off" | "false" | "no"
-        )
-    })
+    leonida_core::switch::opt_on(value)
 }
 
 /// Bytes of a thunk page one thunk, its constant and its unwind data take.
@@ -602,11 +597,12 @@ mod tests {
     fn the_switch_is_on_unless_an_off_word() {
         use std::ffi::OsStr;
         assert!(wanted(None));
-        for v in ["1", "on", "yes", "true", "anything"] {
+        // Empty keeps it on, as for every other LEONIDA_OPT_* switch.
+        for v in ["1", "on", "yes", "true", "anything", ""] {
             assert!(wanted(Some(OsStr::new(v))), "{v:?} keeps the patch");
         }
         // Off: every execution is emulated, as before the patch.
-        for v in ["0", "off", "OFF", "false", "No", " 0 ", ""] {
+        for v in ["0", "off", "OFF", "false", "No", " 0 "] {
             assert!(!wanted(Some(OsStr::new(v))), "{v:?} turns the patch off");
         }
     }
