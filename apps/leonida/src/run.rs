@@ -36,17 +36,9 @@ pub fn run(
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = leonida_hle::runtime::Title::from_manifest(&manifest);
-    let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
-    let keep = leonida_hle::settings::layer_value(&settings, "keep_graphics_pipelines");
-    let keep_env = std::env::var_os("LEONIDA_KEEP_GRAPHICS_PIPELINES");
-    leonida_hle::modules::d3d12x::configure_graphics_pipeline_residency(keep_graphics_pipelines(
-        keep_env.as_deref(),
-        keep.as_deref(),
-    ));
+    let settings = settings_path(&cfg, title_dir);
+    use_caches(&cfg, &settings)?;
     let images = cfg.cache_subdir("images")?;
-    leonida_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
-    // Our replacement shaders, before the title starts.
-    leonida_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.
     leonida_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
     // Keep an owner in this scope until the watchdog guard has joined its worker.
@@ -306,6 +298,66 @@ pub fn run(
     Ok(())
 }
 
+/// The title's caches as the game uses them, set before the title starts:
+/// the graphics pipelines' residency, the shader translations and the
+/// compiled pipelines' folder, our replacement shaders. The warm manifest's
+/// identity follows them; the precompile's processes set up the same
+/// (`first_start` test `the_game_and_the_precompile_name_the_same_manifest`).
+pub(crate) fn use_caches(cfg: &leonida_core::Config, settings: &Path) -> Result<()> {
+    let keep = leonida_hle::settings::layer_value(settings, "keep_graphics_pipelines");
+    let keep_env = std::env::var_os("LEONIDA_KEEP_GRAPHICS_PIPELINES");
+    leonida_hle::modules::d3d12x::configure_graphics_pipeline_residency(keep_graphics_pipelines(
+        keep_env.as_deref(),
+        keep.as_deref(),
+    ));
+    leonida_hle::modules::d3d12x::use_shader_cache(
+        cfg.cache_subdir("shaders")?,
+        pipelines_dir(cfg, settings)?,
+    );
+    // Our replacement shaders, before the title starts.
+    leonida_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+    Ok(())
+}
+
+/// The settings menu's start options put in the environment as `run` puts
+/// them before the title ([`menu_choices`]), for the commands that work for
+/// the title before it starts (`leonida first-start`, `leonida warm`): the
+/// warm manifest's identity follows every `LEONIDA_` variable, so their
+/// processes name it as the game does. `game` is the title's executable;
+/// without it, the title's folder is `LEONIDA_GAME_DIR`. A variable already
+/// set is left as it is (in a step `run` started, all of them).
+pub(crate) fn menu_env(game: Option<&Path>) {
+    let exe = match game {
+        Some(game) => game.to_path_buf(),
+        None => match leonida_core::Config::load() {
+            Ok(cfg) => cfg.game_dir.unwrap_or_else(|| ".".into()).join("title.exe"),
+            Err(_) => return,
+        },
+    };
+    let _ = menu_choices(&exe, None, None);
+}
+
+/// The title's settings file: `settings.ini` in the data folder's folder of
+/// the title's id, from the package's `MicrosoftGame.config` in `title_dir`
+/// (id 0 without one).
+pub(crate) fn settings_path(cfg: &leonida_core::Config, title_dir: &Path) -> std::path::PathBuf {
+    let manifest =
+        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    let title = leonida_hle::runtime::Title::from_manifest(&manifest);
+    cfg.data_dir
+        .join(format!("{:08X}", title.id))
+        .join("settings.ini")
+}
+
+/// The folder compiled pipelines are kept in, as `run` takes it ([`pipelines_dir`]), for the commands that
+/// work on it before the title (`leonida first-start`, `leonida warm`, `leonida shaders`): the title's settings
+/// are found from `LEONIDA_GAME_DIR` (the current folder without it).
+pub(crate) fn pipelines_folder() -> Result<std::path::PathBuf> {
+    let cfg = leonida_core::Config::load()?;
+    let settings = settings_path(&cfg, cfg.game_dir.as_deref().unwrap_or(Path::new(".")));
+    pipelines_dir(&cfg, &settings)
+}
+
 /// The folder compiled pipelines are kept in: `LEONIDA_PIPELINE_CACHE_DIR`,
 /// else `pipeline_cache_dir` of the title's settings file (read here, before
 /// the title starts), else the cache's `pipelines`. A folder asked for that
@@ -341,7 +393,7 @@ pub(crate) fn pipelines_dir(cfg: &leonida_core::Config, settings: &Path) -> Resu
 
 /// Whether warmed graphics pipelines stay resident: `LEONIDA_KEEP_GRAPHICS_PIPELINES`
 /// when set, else `keep_graphics_pipelines` in settings.ini. The variable is read
-/// trimmed, as `LEONIDA_PRELOAD` is: cmd's `set LEONIDA_KEEP_GRAPHICS_PIPELINES=1 && ...`
+/// trimmed: cmd's `set LEONIDA_KEEP_GRAPHICS_PIPELINES=1 && ...`
 /// leaves `1 `, which was read as off with no word. Any value but `0` or `1` is
 /// still off, and is now said.
 fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>) -> bool {

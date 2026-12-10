@@ -7,6 +7,8 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+#[cfg(windows)]
+mod first_start;
 mod game_actions;
 mod header;
 mod heap_events;
@@ -24,6 +26,8 @@ mod shader;
 mod shipped;
 mod subrender;
 mod translate;
+#[cfg(windows)]
+mod warm;
 mod ziplogs;
 
 use std::path::PathBuf;
@@ -175,6 +179,51 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
+    /// Translate every shader found (as `translate` finds them) into the
+    /// shader cache, so that no run has to: a few minutes, once per change
+    /// of the translator.
+    Shaders {
+        paths: Vec<PathBuf>,
+        /// Worker threads (default: every logical core).
+        #[arg(long)]
+        jobs: Option<usize>,
+    },
+    /// Make the host pipelines of every pipeline the title ever created
+    /// (runs write them down unless `LEONIDA_PIPELINE_BOOK=0`), so that the
+    /// driver's cache on disk has them before a run needs one: once per change
+    /// of the translator or the driver. Goes on where it was stopped.
+    #[cfg(windows)]
+    Warm {
+        /// Processes at once (default: two thirds of the logical cores).
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// At most this many pipelines.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Those made before too.
+        #[arg(long)]
+        again: bool,
+        /// Only the pipelines earlier runs drew with.
+        #[arg(long)]
+        used: bool,
+        /// (What the processes it starts are given.)
+        #[arg(long, hide = true)]
+        these: Option<String>,
+        /// (With --these: the process that puts them into the pipeline library.)
+        #[arg(long, hide = true)]
+        store: bool,
+        /// The player's shader archive (`shaders.rpf`) or game folder, where the containers of the pipeline
+        /// recipes are found (`LEONIDA_PIPELINE_RECIPES`, off by default).
+        #[arg(long)]
+        shaders: Vec<PathBuf>,
+    },
+    /// The first start with the shipped pipeline list: translates the game's shaders and makes every pipeline of
+    /// the list, once per list (`run` does it by itself before the title; this is the same step alone).
+    #[cfg(windows)]
+    FirstStart {
+        /// The title's executable (its folder holds shaders.rpf).
+        game: PathBuf,
+    },
     /// Show the paths the environment gives (`LEONIDA_GAME_DIR`,
     /// `LEONIDA_CACHE_DIR`, `LEONIDA_DATA_DIR`) and check them.
     Config,
@@ -303,6 +352,12 @@ fn main() -> Result<()> {
                 advisor::check(heap);
                 mods::load_all(host);
             }
+            // The first start with the shipped pipeline list makes every pipeline of it before the title, whatever
+            // started this exe (first_start.rs).
+            // (On this base: after the settings menu's choices, which `run` puts in the environment: the first
+            // start's processes then name their blobs and manifest as the game does.)
+            #[cfg(windows)]
+            first_start::before_title(&exe);
             run::run(
                 &exe,
                 unimplemented,
@@ -313,6 +368,29 @@ fn main() -> Result<()> {
                 card_budget,
                 &title_args,
             )
+        }
+        Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
+        #[cfg(windows)]
+        Command::Warm {
+            jobs,
+            limit,
+            again,
+            used,
+            these,
+            store,
+            shaders,
+        } => {
+            // On this base: the settings menu's choices, as the game has them (its processes inherit them).
+            if these.is_none() {
+                run::menu_env(None);
+            }
+            warm::run(jobs, limit, again, used, these, store, &shaders)
+        }
+        #[cfg(windows)]
+        Command::FirstStart { game } => {
+            // On this base: the settings menu's choices, as the game has them.
+            run::menu_env(Some(&game));
+            first_start::run(&game)
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
