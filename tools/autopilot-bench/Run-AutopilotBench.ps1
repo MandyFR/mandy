@@ -47,6 +47,8 @@ $lines = foreach ($line in Get-Content (Join-Path $modDir 'config.txt')) {
     } else { $line }
 }
 $lines | Set-Content (Join-Path $modDir 'config.txt') -Encoding utf8
+$found = $lines | ForEach-Object { if ($_ -match '^([a-z_]+)\s*=') { $Matches[1] } }
+foreach ($key in $set.Keys) { if ($set[$key] -and $found -notcontains $key) { "warning: no ``$key`` line in the mod's config.txt: it keeps its own value" } }
 
 # The run: the game actions on, the mods from the copy; every other LEONIDA_* set before stays as it is.
 $env:LEONIDA_GAME_ACTIONS = '1'
@@ -61,13 +63,17 @@ $p = Start-Process -FilePath $leonida -ArgumentList @('run', "`"$game`"", '--exe
 function Running { Get-Process leonida -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq (Resolve-Path $leonida).Path } }
 Start-Sleep 5
 $report = Join-Path $modDir 'benchmark-report.txt'
-$limit = [int]$cfg['max_minutes']
+$limit = if ([int]$cfg['max_minutes'] -gt 0) { [int]$cfg['max_minutes'] } else { 30 }
 while ((Running) -and ((Get-Date) - $started).TotalMinutes -lt $limit) { Start-Sleep 5 }
 if (Running) { "stopped after $limit min"; Running | Stop-Process -Force }
 
 # The report: the renderer's 5 s windows between the mod's first and last benchmark lines.
 $clean = Get-Content $log, "$log.out" -ErrorAction SilentlyContinue | ForEach-Object { $_ -replace "$([char]27)\[[0-9;]*m", '' }
-function At($l) { if ($l -match '^(\d{4}-\d\d-\d\dT[\d:.]+)Z') { [datetime]::Parse($Matches[1]) } }
+function At($l) {
+    if ($l -match '^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)') {
+        [datetime]::ParseExact($Matches[1], 'yyyy-MM-ddTHH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
+    }
+}
 $from = $clean | Where-Object { $_ -match 'Benchmark start:' } | Select-Object -First 1 | ForEach-Object { At $_ }
 $to = $clean | Where-Object { $_ -match 'Benchmark: lap \d+ in' } | Select-Object -Last 1 | ForEach-Object { At $_ }
 $fps = @(); $prep = @(); $p95 = @(); $p99 = @(); $longest = 0.0
@@ -81,12 +87,19 @@ foreach ($l in $clean) {
 }
 function Median($a) { if ($a.Count) { $s = $a | Sort-Object; $s[[int][math]::Floor(($s.Count - 1) / 2)] } else { [double]::NaN } }
 function Tenth($a) { if ($a.Count) { $s = $a | Sort-Object; $s[[int][math]::Floor(($s.Count - 1) * 0.1)] } else { [double]::NaN } }
+# The build as the run's own log gives it (`leonida build ..., commit ...`), not the repository's.
+$build = $clean | Where-Object { $_ -match '^leonida\s+build (.*)$' } | Select-Object -First 1 | ForEach-Object { $Matches[1].Trim() }
+if (-not $build) { $build = '(build line not found in the log)' }
 $errors = @($clean | Where-Object { $_ -match '^\S+\s+ERROR ' }).Count
 $lost = @($clean | Where-Object { $_ -match 'device (removed|lost|hung)' }).Count
-$vars = Get-ChildItem env:LEONIDA_* | Where-Object { $_.Name -notmatch '_DIR$|_PATH$|^LEONIDA_MODS$|^LEONIDA_BENCH_' } |
+$vars = Get-ChildItem env:LEONIDA_* | Where-Object {
+        # No paths, and nothing that holds a place in the title (an address, a site, a watchdog's kick).
+        $_.Name -notmatch '_DIR$|_PATH$|_KICK$|_SITES?$|_ADDR(ESS)?$|_RVA$|^LEONIDA_MODS$|^LEONIDA_BENCH_' -and
+        $_.Value -notmatch '0x[0-9a-fA-F]{5,}|\+[0-9a-fA-F]{5,}|[\\/]'
+    } |
     ForEach-Object { "$($_.Name)=$($_.Value)" }
 $summary = @(
-    "# autopilot benchmark $stamp, leonida $((Get-Item $leonida).VersionInfo.FileVersion) $(git -C $repo rev-parse --short HEAD 2>$null)"
+    "# autopilot benchmark $stamp, leonida $build"
     "# settings: $(($vars | Sort-Object) -join ' ')"
     ''
     $(if (Test-Path $report) { Get-Content $report } else { '# the mod wrote no report (the laps were not driven to the end)' })
