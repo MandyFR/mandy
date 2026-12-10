@@ -186,16 +186,19 @@ enum Command {
     #[cfg(windows)]
     #[command(visible_alias = "nvprofile")]
     NvProfile {
-        /// Set the heap to this many MiB (1024 or 2048) for leonida.exe and leonida_sm.exe.
+        /// Set the heap to this many MiB (1024 or 2048) for leonida.exe, leonida_sm.exe and this exe's
+        /// own name.
         #[arg(long, conflicts_with = "remove")]
         mb: Option<u32>,
-        /// Delete Mandy's profile: the driver's own settings apply again.
+        /// Delete Mandy's profile (and the one an earlier beta made): the driver's own settings apply
+        /// again.
         #[arg(long)]
         remove: bool,
-        /// Only say whether the heap is 1 GiB or more (exit code 0), not (1), or no NVIDIA driver (2).
+        /// Only say whether the heap is 1 GiB or more for leonida.exe and this exe's own name (exit
+        /// code 0), not (1), or no NVIDIA driver (2).
         #[arg(long, conflicts_with_all = ["mb", "remove"])]
         check: bool,
-        /// More exe names to set or show, besides leonida.exe and leonida_sm.exe.
+        /// More exe names to set or show, besides leonida.exe, leonida_sm.exe and this exe's own name.
         #[arg(long = "exe")]
         exes: Vec<String>,
     },
@@ -319,17 +322,75 @@ fn main() -> Result<()> {
             remove,
             check,
             exes,
-        } => {
-            let exes = nvprofile::exe_names(&with_own_name(nvprofile::own_name(), exes));
-            if check {
-                std::process::exit(check_code(nvprofile::check(&exes)));
-            }
-            match (mb, remove) {
-                (_, true) => nvprofile::remove(),
-                (Some(mb), false) => nvprofile::install(mb, &exes),
-                (None, false) => nvprofile::status(&exes),
-            }
-        }
+        } => nv_profile(
+            &Driver,
+            nvprofile::own_name(),
+            mb,
+            remove,
+            check,
+            exes,
+            |code| std::process::exit(code),
+        ),
+    }
+}
+
+/// What `leonida nv-profile` asks of NVIDIA's driver settings: Mandy's module ([`Driver`]), or a
+/// fake in the tests.
+#[cfg(windows)]
+trait NvSettings {
+    fn status(&self, exes: &[String]) -> Result<()>;
+    fn check(&self, exes: &[String]) -> Result<bool>;
+    fn install(&self, mb: u32, exes: &[String]) -> Result<()>;
+    fn remove(&self) -> Result<()>;
+}
+
+/// The driver's own settings, through `leonida_gpu::nvprofile`.
+#[cfg(windows)]
+struct Driver;
+
+#[cfg(windows)]
+impl NvSettings for Driver {
+    fn status(&self, exes: &[String]) -> Result<()> {
+        nvprofile::status(exes)
+    }
+
+    fn check(&self, exes: &[String]) -> Result<bool> {
+        nvprofile::check(exes)
+    }
+
+    fn install(&self, mb: u32, exes: &[String]) -> Result<()> {
+        nvprofile::install(mb, exes)
+    }
+
+    fn remove(&self) -> Result<()> {
+        nvprofile::remove()
+    }
+}
+
+/// `leonida nv-profile`, Mandy's dispatch, run as `own` (this exe's file name): `--check` ends the
+/// process through `exit` with [`check_code`], reading only the exes this line runs; the others
+/// return their result, with Mandy's whole list of exe names.
+#[cfg(windows)]
+fn nv_profile(
+    driver: &impl NvSettings,
+    own: String,
+    mb: Option<u32>,
+    remove: bool,
+    check: bool,
+    exes: Vec<String>,
+    exit: impl FnOnce(i32),
+) -> Result<()> {
+    let extra = with_own_name(own, exes);
+    if check {
+        let exes = nvprofile::checked_exe_names(&extra);
+        exit(check_code(driver.check(&exes)));
+        return Ok(());
+    }
+    let exes = nvprofile::exe_names(&extra);
+    match (mb, remove) {
+        (_, true) => driver.remove(),
+        (Some(mb), false) => driver.install(mb, &exes),
+        (None, false) => driver.status(&exes),
     }
 }
 
@@ -399,9 +460,10 @@ mod tests {
 /// `leonida nv-profile` (also `nvprofile`) as Mandy had it, and the exit codes the launcher reads.
 #[cfg(all(test, windows))]
 mod nv_profile_tests {
-    use super::{Cli, Command, check_code, nvprofile, with_own_name};
+    use super::{Cli, Command, NvSettings, check_code, nv_profile, nvprofile, with_own_name};
     use clap::Parser;
     use clap::error::ErrorKind;
+    use std::cell::RefCell;
 
     /// The options `args` (after `leonida`) parse to: `--mb`, `--remove`, `--check`, `--exe`.
     fn parsed(args: &[&str]) -> Result<(Option<u32>, bool, bool, Vec<String>), ErrorKind> {
@@ -529,6 +591,153 @@ mod nv_profile_tests {
                 "other.exe"
             ]
         );
+    }
+
+    /// The driver's settings as the dispatch asks them, faked: `--check`'s answer (`None`: no NVIDIA
+    /// driver, and then every call fails), and the calls made with their exe names.
+    struct FakeDriver {
+        answer: Option<bool>,
+        calls: RefCell<Vec<String>>,
+    }
+
+    impl FakeDriver {
+        fn call(&self, what: String) -> anyhow::Result<()> {
+            self.calls.borrow_mut().push(what);
+            self.answer
+                .map(|_| ())
+                .ok_or_else(|| anyhow::anyhow!("no nvapi64.dll"))
+        }
+    }
+
+    impl NvSettings for FakeDriver {
+        fn status(&self, exes: &[String]) -> anyhow::Result<()> {
+            self.call(format!("status {}", exes.join(",")))
+        }
+
+        fn check(&self, exes: &[String]) -> anyhow::Result<bool> {
+            self.call(format!("check {}", exes.join(",")))?;
+            Ok(self.answer.unwrap_or_default())
+        }
+
+        fn install(&self, mb: u32, exes: &[String]) -> anyhow::Result<()> {
+            self.call(format!("install {mb} {}", exes.join(",")))
+        }
+
+        fn remove(&self) -> anyhow::Result<()> {
+            self.call("remove".to_owned())
+        }
+    }
+
+    /// `leonida nv-profile <args>` through clap and the dispatch, run as `own`: the calls made, the exit
+    /// code it ended with (`--check`), and whether it returned `Ok`.
+    fn dispatch(
+        answer: Option<bool>,
+        own: &str,
+        args: &[&str],
+    ) -> (Vec<String>, Option<i32>, bool) {
+        let args: Vec<&str> = std::iter::once("nv-profile")
+            .chain(args.iter().copied())
+            .collect();
+        let (mb, remove, check, exes) = parsed(&args).expect("nv-profile parses");
+        let driver = FakeDriver {
+            answer,
+            calls: RefCell::default(),
+        };
+        let mut code = None;
+        let done = nv_profile(&driver, own.to_owned(), mb, remove, check, exes, |c| {
+            code = Some(c)
+        });
+        (driver.calls.into_inner(), code, done.is_ok())
+    }
+
+    fn calls(calls: &[&str]) -> Vec<String> {
+        calls.iter().map(|c| (*c).to_owned()).collect()
+    }
+
+    /// What the launcher reads before PLAY: the process ends with `--check`'s code, 0, 1 or 2.
+    #[test]
+    fn check_ends_the_process_with_mandys_codes() {
+        let check = calls(&["check leonida.exe"]);
+        assert_eq!(
+            dispatch(Some(true), "leonida.exe", &["--check"]),
+            (check.clone(), Some(0), true)
+        );
+        assert_eq!(
+            dispatch(Some(false), "leonida.exe", &["--check"]),
+            (check.clone(), Some(1), true)
+        );
+        assert_eq!(
+            dispatch(None, "leonida.exe", &["--check"]),
+            (check, Some(2), true)
+        );
+    }
+
+    /// `--check` reads the exes this line runs: leonida.exe and this exe's own name (and any `--exe`),
+    /// not leonida_sm.exe, which nothing on it starts.
+    #[test]
+    fn check_reads_leonida_and_the_own_name_only() {
+        assert_eq!(
+            dispatch(Some(true), "leonida-diag.exe", &["--check"]).0,
+            calls(&["check leonida.exe,leonida-diag.exe"])
+        );
+        assert_eq!(
+            dispatch(Some(true), "leonida.exe", &["--check", "--exe", "x"]).0,
+            calls(&["check leonida.exe,x.exe"])
+        );
+    }
+
+    /// `--mb` writes Mandy's whole list, with this exe's own name and those of `--exe`.
+    #[test]
+    fn mb_writes_mandys_list_and_the_own_name() {
+        assert_eq!(
+            dispatch(Some(true), "leonida-diag.exe", &["--mb", "1024"]),
+            (
+                calls(&["install 1024 leonida.exe,leonida_sm.exe,leonida-diag.exe"]),
+                None,
+                true
+            )
+        );
+        assert_eq!(
+            dispatch(
+                Some(true),
+                "leonida.exe",
+                &["--mb", "2048", "--exe", "title.exe"]
+            )
+            .0,
+            calls(&["install 2048 leonida.exe,leonida_sm.exe,title.exe"])
+        );
+    }
+
+    #[test]
+    fn remove_removes_and_does_nothing_else() {
+        let remove = (calls(&["remove"]), None, true);
+        assert_eq!(dispatch(Some(true), "leonida.exe", &["--remove"]), remove);
+        assert_eq!(
+            dispatch(Some(true), "leonida.exe", &["--remove", "--exe", "x"]),
+            remove
+        );
+    }
+
+    #[test]
+    fn without_an_option_it_shows_mandys_list() {
+        assert_eq!(
+            dispatch(Some(true), "leonida-diag.exe", &[]),
+            (
+                calls(&["status leonida.exe,leonida_sm.exe,leonida-diag.exe"]),
+                None,
+                true
+            )
+        );
+    }
+
+    /// A refused write ends `leonida` with an error (exit code 1): the launcher's elevated `--mb` reads
+    /// only 0 as done.
+    #[test]
+    fn a_failed_write_or_read_is_an_error() {
+        for args in [&["--mb", "1024"][..], &["--remove"], &[]] {
+            let (_, code, ok) = dispatch(None, "leonida.exe", args);
+            assert_eq!((code, ok), (None, false), "{args:?}");
+        }
     }
 }
 

@@ -25,6 +25,11 @@ pub const PROFILE: &str = "Mandy (shader heap)";
 pub const SIZES_MB: [u32; 2] = [1024, 2048];
 /// The exe names the game runs under: the runtime, and the copy the launcher starts for Smooth Motion.
 pub const GAME_EXES: [&str; 2] = ["leonida.exe", "leonida_sm.exe"];
+/// The exe names `--check` reads ([`checked_exe_names`]): the runtime only, as nothing on this line starts
+/// `leonida_sm.exe`; [`install`] still writes all of [`GAME_EXES`].
+pub const RUN_EXES: [&str; 1] = ["leonida.exe"];
+/// The profile beta's own `nv-profile` made before Mandy's came back: [`remove`] deletes it as well.
+pub const BETA_PROFILE: &str = "Leonida (shader heap)";
 
 const TEXT_LEN: usize = 2048;
 type Text = [u16; TEXT_LEN];
@@ -105,12 +110,18 @@ pub fn bytes_of(mb: u32) -> u32 {
 /// The exe names a profile is made for: [`GAME_EXES`] and those given, file names only, each once
 /// (case-insensitive), `.exe` added where missing.
 pub fn exe_names(extra: &[String]) -> Vec<String> {
+    file_names(&GAME_EXES, extra)
+}
+
+/// The exe names `--check` reads: [`RUN_EXES`] and those given, made as [`exe_names`] makes them.
+pub fn checked_exe_names(extra: &[String]) -> Vec<String> {
+    file_names(&RUN_EXES, extra)
+}
+
+/// `base` and `extra`, file names only, each once (case-insensitive), `.exe` added where missing.
+fn file_names(base: &[&str], extra: &[String]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    for name in GAME_EXES
-        .iter()
-        .copied()
-        .chain(extra.iter().map(String::as_str))
-    {
+    for name in base.iter().copied().chain(extra.iter().map(String::as_str)) {
         let name = name.rsplit(['\\', '/']).next().unwrap_or(name).trim();
         if name.is_empty() {
             continue;
@@ -262,6 +273,21 @@ struct Drs {
     session: Session,
 }
 
+/// The driver's settings as [`check`], [`install`] and [`remove`] use them: a [`Drs`] session on the driver,
+/// a fake in the tests.
+trait Settings {
+    fn find_profile(&self, name: &str) -> Result<Option<Handle>>;
+    /// The profile the driver applies to `exe`, with its name.
+    fn profile_of(&self, exe: &str) -> Result<Option<(Handle, String)>>;
+    /// The heap setting in `profile`, `None` where it does not set it.
+    fn heap(&self, profile: Handle) -> Result<Option<u32>>;
+    fn set_heap(&self, profile: Handle, bytes: u32) -> Result<()>;
+    fn create_profile(&self, name: &str) -> Result<Handle>;
+    fn add_app(&self, profile: Handle, exe: &str) -> Result<()>;
+    fn delete_profile(&self, profile: Handle) -> Result<()>;
+    fn save(&self) -> Result<()>;
+}
+
 impl Drs {
     fn open() -> Result<Self> {
         let api = Api::load()?;
@@ -280,6 +306,36 @@ impl Drs {
         Ok(drs)
     }
 
+    fn profile_name(&self, handle: Handle) -> Result<String> {
+        let mut info = zeroed::<Profile>();
+        info.version = version::<Profile>(1);
+        // SAFETY: a handle of this session and an out-parameter.
+        let status = unsafe { (self.api.get_profile_info)(self.session, handle, &mut *info) };
+        if status != OK {
+            bail!("NvAPI_DRS_GetProfileInfo failed ({status})");
+        }
+        Ok(from_text(&info.name))
+    }
+
+    /// A DWORD setting `id` in `profile`, `None` where it does not set it.
+    fn dword(&self, profile: Handle, id: u32) -> Result<Option<u32>> {
+        let mut setting = zeroed::<Setting>();
+        setting.version = version::<Setting>(1);
+        // SAFETY: a handle of this session and an out-parameter.
+        match unsafe { (self.api.get_setting)(self.session, profile, id, &mut *setting) } {
+            OK => Ok(Some(u32::from_le_bytes([
+                setting.current[0],
+                setting.current[1],
+                setting.current[2],
+                setting.current[3],
+            ]))),
+            SETTING_NOT_FOUND => Ok(None),
+            status => bail!("NvAPI_DRS_GetSetting failed ({status})"),
+        }
+    }
+}
+
+impl Settings for Drs {
     fn find_profile(&self, name: &str) -> Result<Option<Handle>> {
         let name = text(name);
         let mut handle: Handle = std::ptr::null_mut();
@@ -307,37 +363,9 @@ impl Drs {
         }
     }
 
-    fn profile_name(&self, handle: Handle) -> Result<String> {
-        let mut info = zeroed::<Profile>();
-        info.version = version::<Profile>(1);
-        // SAFETY: a handle of this session and an out-parameter.
-        let status = unsafe { (self.api.get_profile_info)(self.session, handle, &mut *info) };
-        if status != OK {
-            bail!("NvAPI_DRS_GetProfileInfo failed ({status})");
-        }
-        Ok(from_text(&info.name))
-    }
-
     /// The heap setting in `profile`, `None` where it does not set it.
     fn heap(&self, profile: Handle) -> Result<Option<u32>> {
         self.dword(profile, SHADER_HEAP_SETTING)
-    }
-
-    /// A DWORD setting `id` in `profile`, `None` where it does not set it.
-    fn dword(&self, profile: Handle, id: u32) -> Result<Option<u32>> {
-        let mut setting = zeroed::<Setting>();
-        setting.version = version::<Setting>(1);
-        // SAFETY: a handle of this session and an out-parameter.
-        match unsafe { (self.api.get_setting)(self.session, profile, id, &mut *setting) } {
-            OK => Ok(Some(u32::from_le_bytes([
-                setting.current[0],
-                setting.current[1],
-                setting.current[2],
-                setting.current[3],
-            ]))),
-            SETTING_NOT_FOUND => Ok(None),
-            status => bail!("NvAPI_DRS_GetSetting failed ({status})"),
-        }
     }
 
     fn set_heap(&self, profile: Handle, bytes: u32) -> Result<()> {
@@ -435,7 +463,11 @@ pub fn status(exes: &[String]) -> Result<()> {
 /// the launcher, which asks to raise it before PLAY (`leonida nv-profile --check`: exit code 0 set, 1 not set,
 /// 2 no NVIDIA driver or an error).
 pub fn check(exes: &[String]) -> Result<bool> {
-    let drs = Drs::open()?;
+    check_in(&Drs::open()?, exes)
+}
+
+/// [`check`] in the settings `drs` gives.
+fn check_in(drs: &impl Settings, exes: &[String]) -> Result<bool> {
     for exe in exes {
         let heap = match drs.profile_of(exe)? {
             Some((handle, _)) => drs.heap(handle)?,
@@ -474,8 +506,12 @@ pub fn install(mb: u32, exes: &[String]) -> Result<()> {
     if !SIZES_MB.contains(&mb) {
         bail!("--mb {mb}: use 1024 or 2048");
     }
+    install_in(&Drs::open()?, mb, exes)
+}
+
+/// [`install`] in the settings `drs` gives, `mb` one of [`SIZES_MB`].
+fn install_in(drs: &impl Settings, mb: u32, exes: &[String]) -> Result<()> {
     let bytes = bytes_of(mb);
-    let drs = Drs::open()?;
     let ours = match drs.find_profile(PROFILE)? {
         Some(handle) => handle,
         None => drs.create_profile(PROFILE)?,
@@ -503,9 +539,19 @@ pub fn install(mb: u32, exes: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Deletes [`PROFILE`].
+/// Deletes [`PROFILE`], and [`BETA_PROFILE`] where beta's own command made it.
 pub fn remove() -> Result<()> {
-    let drs = Drs::open()?;
+    remove_in(&Drs::open()?)
+}
+
+/// [`remove`] in the settings `drs` gives.
+fn remove_in(drs: &impl Settings) -> Result<()> {
+    // Beta's own command made this one before Mandy's came back: undone as well (not on Mandy).
+    if let Some(old) = drs.find_profile(BETA_PROFILE)? {
+        drs.delete_profile(old)?;
+        drs.save()?;
+        println!("removed the profile \"{BETA_PROFILE}\" that an earlier beta made");
+    }
     match drs.find_profile(PROFILE)? {
         Some(handle) => {
             drs.delete_profile(handle)?;
@@ -541,6 +587,7 @@ pub fn query_heap_mb(exe: &str) -> Option<Option<u32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
 
     #[test]
     fn the_heap_value_is_the_size_in_bytes() {
@@ -603,5 +650,197 @@ mod tests {
         assert_eq!(SHADER_HEAP_SETTING, 0x001A_BC0F);
         assert_eq!(SIZES_MB, [1024, 2048]);
         assert_eq!(GAME_EXES, ["leonida.exe", "leonida_sm.exe"]);
+        assert_eq!(BETA_PROFILE, "Leonida (shader heap)");
+    }
+
+    /// `--check` reads only the exes this line runs: no `leonida_sm.exe`, which nothing here starts.
+    #[test]
+    fn checked_names_leave_out_leonida_sm() {
+        let extra = vec!["leonida-diag.exe".to_owned(), "LEONIDA.EXE".to_owned()];
+        assert_eq!(
+            checked_exe_names(&extra),
+            ["leonida.exe", "leonida-diag.exe"]
+        );
+        assert_eq!(checked_exe_names(&[]), ["leonida.exe"]);
+    }
+
+    /// A driver's profiles as a fake [`Settings`]: each with its name, heap and exes (`None` once deleted),
+    /// and the number of saves.
+    #[derive(Default)]
+    struct Fake {
+        profiles: RefCell<Vec<Option<(String, Option<u32>, Vec<String>)>>>,
+        saves: Cell<u32>,
+    }
+
+    fn handle(index: usize) -> Handle {
+        std::ptr::without_provenance_mut(index + 1)
+    }
+
+    fn index(handle: Handle) -> usize {
+        handle.addr() - 1
+    }
+
+    impl Fake {
+        fn with(profiles: &[(&str, Option<u32>, &[&str])]) -> Self {
+            let profiles = profiles
+                .iter()
+                .map(|(name, heap, exes)| {
+                    let exes = exes.iter().map(|e| (*e).to_owned()).collect();
+                    Some(((*name).to_owned(), *heap, exes))
+                })
+                .collect();
+            Self {
+                profiles: RefCell::new(profiles),
+                saves: Cell::new(0),
+            }
+        }
+
+        /// The profiles left, with their heaps and exes.
+        fn left(&self) -> Vec<(String, Option<u32>, Vec<String>)> {
+            self.profiles.borrow().iter().flatten().cloned().collect()
+        }
+    }
+
+    impl Settings for Fake {
+        fn find_profile(&self, name: &str) -> Result<Option<Handle>> {
+            let profiles = self.profiles.borrow();
+            Ok(profiles
+                .iter()
+                .position(|p| p.as_ref().is_some_and(|p| p.0 == name))
+                .map(handle))
+        }
+
+        fn profile_of(&self, exe: &str) -> Result<Option<(Handle, String)>> {
+            let profiles = self.profiles.borrow();
+            let found = profiles.iter().enumerate().find_map(|(i, p)| {
+                let p = p.as_ref()?;
+                p.2.iter()
+                    .any(|e| e.eq_ignore_ascii_case(exe))
+                    .then(|| (handle(i), p.0.clone()))
+            });
+            Ok(found)
+        }
+
+        fn heap(&self, profile: Handle) -> Result<Option<u32>> {
+            Ok(self.profiles.borrow()[index(profile)]
+                .as_ref()
+                .and_then(|p| p.1))
+        }
+
+        fn set_heap(&self, profile: Handle, bytes: u32) -> Result<()> {
+            self.profiles.borrow_mut()[index(profile)]
+                .as_mut()
+                .expect("a profile")
+                .1 = Some(bytes);
+            Ok(())
+        }
+
+        fn create_profile(&self, name: &str) -> Result<Handle> {
+            let mut profiles = self.profiles.borrow_mut();
+            profiles.push(Some((name.to_owned(), None, Vec::new())));
+            Ok(handle(profiles.len() - 1))
+        }
+
+        fn add_app(&self, profile: Handle, exe: &str) -> Result<()> {
+            let mut profiles = self.profiles.borrow_mut();
+            profiles[index(profile)]
+                .as_mut()
+                .expect("a profile")
+                .2
+                .push(exe.to_owned());
+            Ok(())
+        }
+
+        fn delete_profile(&self, profile: Handle) -> Result<()> {
+            self.profiles.borrow_mut()[index(profile)] = None;
+            Ok(())
+        }
+
+        fn save(&self) -> Result<()> {
+            self.saves.set(self.saves.get() + 1);
+            Ok(())
+        }
+    }
+
+    fn names(exes: &[&str]) -> Vec<String> {
+        exes.iter().map(|e| (*e).to_owned()).collect()
+    }
+
+    #[test]
+    fn an_exe_in_no_profile_is_not_raised() {
+        let drs = Fake::with(&[(PROFILE, Some(bytes_of(2048)), &["other.exe"])]);
+        assert!(!check_in(&drs, &names(&["leonida.exe"])).unwrap());
+    }
+
+    #[test]
+    fn every_exe_listed_is_checked_not_only_the_first() {
+        let raised = Some(bytes_of(1024));
+        let drs = Fake::with(&[
+            (PROFILE, raised, &["leonida.exe"]),
+            ("Other", None, &["b.exe"]),
+        ]);
+        assert!(!check_in(&drs, &names(&["leonida.exe", "b.exe"])).unwrap());
+        assert!(!check_in(&drs, &names(&["leonida.exe", "c.exe"])).unwrap());
+        assert!(!check_in(&drs, &names(&["b.exe", "leonida.exe"])).unwrap());
+        let drs = Fake::with(&[
+            (PROFILE, raised, &["leonida.exe"]),
+            ("Other", raised, &["b.exe"]),
+        ]);
+        assert!(check_in(&drs, &names(&["leonida.exe", "b.exe"])).unwrap());
+    }
+
+    /// A heap a profile of beta's own command (or NVIDIA Profile Inspector's) raised counts as raised.
+    #[test]
+    fn a_heap_raised_in_another_profile_counts() {
+        let drs = Fake::with(&[(BETA_PROFILE, Some(bytes_of(1024)), &["leonida.exe"])]);
+        assert!(check_in(&drs, &checked_exe_names(&[])).unwrap());
+        let drs = Fake::with(&[(BETA_PROFILE, Some(512 << 20), &["leonida.exe"])]);
+        assert!(!check_in(&drs, &checked_exe_names(&[])).unwrap());
+    }
+
+    #[test]
+    fn install_adds_the_exes_to_mandys_profile_and_sets_the_heap_where_they_are() {
+        let drs = Fake::with(&[(BETA_PROFILE, Some(bytes_of(1024)), &["leonida.exe"])]);
+        install_in(&drs, 2048, &exe_names(&[])).unwrap();
+        let heap = Some(bytes_of(2048));
+        assert_eq!(
+            drs.left(),
+            [
+                (BETA_PROFILE.to_owned(), heap, names(&["leonida.exe"])),
+                (PROFILE.to_owned(), heap, names(&["leonida_sm.exe"])),
+            ]
+        );
+        assert_eq!(drs.saves.get(), 1);
+        install_in(&drs, 1024, &exe_names(&[])).unwrap();
+        assert_eq!(drs.left().len(), 2, "Mandy's profile is made once");
+    }
+
+    #[test]
+    fn remove_deletes_mandys_profile_and_betas_old_one() {
+        let both = Fake::with(&[
+            (BETA_PROFILE, Some(bytes_of(2048)), &["leonida.exe"]),
+            (PROFILE, Some(bytes_of(2048)), &["leonida_sm.exe"]),
+            ("Other", Some(bytes_of(1024)), &["other.exe"]),
+        ]);
+        remove_in(&both).unwrap();
+        assert_eq!(
+            both.left(),
+            [(
+                "Other".to_owned(),
+                Some(bytes_of(1024)),
+                names(&["other.exe"])
+            )]
+        );
+        assert!(both.saves.get() >= 1, "deletions are saved");
+
+        let betas = Fake::with(&[(BETA_PROFILE, Some(bytes_of(2048)), &["leonida.exe"])]);
+        remove_in(&betas).unwrap();
+        assert!(betas.left().is_empty());
+        assert!(betas.saves.get() >= 1, "deletions are saved");
+
+        let none = Fake::with(&[("Other", Some(bytes_of(1024)), &["other.exe"])]);
+        remove_in(&none).unwrap();
+        assert_eq!(none.left().len(), 1);
+        assert_eq!(none.saves.get(), 0, "nothing to save");
     }
 }
