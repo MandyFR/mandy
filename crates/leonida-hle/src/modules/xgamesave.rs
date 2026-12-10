@@ -574,7 +574,19 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
 /// a `.display` file) into a committed version, then removes it.
 fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
     let dir = container_dir(root, name);
-    let done = current_named(&dir, name).ok()?.is_some(); // a crash after the commit
+    // A version already there: a crash after the commit.
+    let done = match current_named(&dir, name) {
+        Ok(v) => v.is_some(),
+        Err(e) => {
+            tracing::warn!(
+                container = name,
+                dir = %dir.display(),
+                %e,
+                "game save: not moved to the versioned layout yet, the versioned folder cannot be read"
+            );
+            return None;
+        }
+    };
     if !done {
         // Every blob is read or nothing is moved: a blob left out here would
         // be deleted with the old folder below, now or at a later open. What
@@ -594,7 +606,11 @@ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
             Err(e) => return refused(&old.join(".display"), e),
         };
         let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
-        for entry in std::fs::read_dir(old).ok()? {
+        let entries = match std::fs::read_dir(old) {
+            Ok(entries) => entries,
+            Err(e) => return refused(old, at("list", old)(e)),
+        };
+        for entry in entries {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(e) => return refused(old, e),
