@@ -118,13 +118,14 @@ pub(super) fn generation() -> u32 {
 
 /// One of the title's frames reached the host's present (on either path);
 /// `line`: the frame line is due right behind this call, and takes some of
-/// the counters the panel reads back to 0.
-pub(crate) fn frame(line: bool) {
+/// the counters the panel reads back to 0; `report`: the logged report comes
+/// with it, and takes the diagnostics' counters back too.
+pub(crate) fn frame(line: bool, report: bool) {
     poll_key();
     match size() {
         Size::Off => {}
         Size::Small => super::pill::frame(),
-        Size::Medium => super::panel::frame(line),
+        Size::Medium => super::panel::frame(line, report),
     }
 }
 
