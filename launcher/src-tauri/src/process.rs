@@ -524,6 +524,7 @@ fn first_start_note(text: &str) -> bool {
         "The pipeline list's precompile",
         "Another first start is making",
         "pipelines: the list was made before",
+        "pipelines: the game met pipelines while playing",
     ]
     .iter()
     .any(|prefix| text.starts_with(prefix))
@@ -1144,6 +1145,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         assert!(first_start_note("The pipeline list's precompile failed (x); the next start tries again."));
         assert!(first_start_note("Another first start is making this folder's pipelines: this one waits for it."));
         assert!(!first_start_note("shipped pipelines: 93505"));
+        assert!(first_start_note("pipelines: the game met pipelines while playing that are not made yet: 12"));
     }
 
     #[test]
