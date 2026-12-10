@@ -57,6 +57,14 @@ pub(crate) fn opt_release_held() -> bool {
     )
 }
 
+/// Whether a mip drain retires its upload buffers once each in one batch and
+/// gathers the slots its handles show under one registry lock.
+#[inline]
+pub(crate) fn opt_mips_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LEONIDA_OPT_MIPS_BATCH", "deduplicated mip upload retirement and batched slot lookup")
+}
+
 /// Whether the pass over the buffer views shaders pick by index keeps its
 /// slots and its per-copy spans from pass to pass, skipping unchanged slots.
 #[inline]
