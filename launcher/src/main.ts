@@ -1223,6 +1223,20 @@ async function answerRecommend(action: 'apply' | 'decline'): Promise<void> {
   }
 }
 
+/** A proposed line's name as the settings pages show it: the launcher option's label (console, budgets), else the
+ * game setting's translated label, else its raw key. */
+function recommendLabel(line: RecommendLine): string {
+  const option =
+    line.launcher_option === 'console' ? 'console'
+    : line.launcher_option === 'stream_budget' ? 'streamBudget'
+    : line.launcher_option === 'card_budget' ? 'cardBudget'
+    : null
+  const field = option ? launchFields.find(f => f.key === option) : undefined
+  if (field) return field.label
+  const label = definitions.get(line.key)?.label
+  return label ? t(label) : line.key
+}
+
 /** Offered once, on a new install the player has not answered yet, when something would change. */
 function renderRecommendOnPlay(): string {
   const r = recommendReport
@@ -1230,7 +1244,7 @@ function renderRecommendOnPlay(): string {
   const changed = r.settings.filter(line => line.change)
   const items = changed
     .slice(0, 6)
-    .map(line => `<li><code>${esc(line.key)}</code> → <strong>${esc(line.proposed)}</strong> <span class="mfg-inline-sub">${esc(line.reason)}</span></li>`)
+    .map(line => `<li><span title="${esc(line.key)}">${esc(recommendLabel(line))}</span> →<strong>${esc(line.proposed)}</strong> <span class="mfg-inline-sub">${esc(line.reason)}</span></li>`)
     .join('')
   return `
     <div class="mfg-inline-bar">
