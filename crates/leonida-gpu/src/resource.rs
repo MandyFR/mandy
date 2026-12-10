@@ -1284,6 +1284,8 @@ pub(crate) struct HostTexture {
     shape: [u32; 3],
     /// The bytes the host gives it.
     bytes: u64,
+    #[cfg(feature = "diagnostics")]
+    pub(crate) first_use_id: u64,
     /// The host texture's resource flags, as made (a description never
     /// changes): what the list's moves and [`HostTexture::title_written`]
     /// read in place of asking the texture (`GetDesc`) at every use.
@@ -2020,6 +2022,11 @@ fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -
 }
 
 impl HostTexture {
+    #[cfg(all(test, feature = "diagnostics"))]
+    pub(crate) fn first_use_fixture(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self::new(texture, crate::barriers::LAYOUT_COMMON))
+    }
+
     /// The host copy of a title texture, made in host layout `layout`.
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
@@ -2034,6 +2041,8 @@ impl HostTexture {
             texture,
             bytes,
             flags: desc.Flags.0 as u32,
+            #[cfg(feature = "diagnostics")]
+            first_use_id: crate::texture_first_use::fresh_texture_id(),
             filled: false,
             fed: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -2149,6 +2158,22 @@ impl HostTexture {
         self.flags & TARGET_DEPTH_UNORDERED == 0
     }
 
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn first_use_full_copy(&self, subresources: impl ExactSizeIterator<Item = u32>) -> bool {
+        if self.first_use_id == 0 || !self.title_written() || self.rest.is_some() || self.shape[2] != 1 {
+            return false;
+        }
+        let whole = self.shape[0] as usize * self.shape[1] as usize;
+        let mut next = 0usize;
+        for subresource in subresources {
+            if subresource as usize != next {
+                return false;
+            }
+            next += 1;
+        }
+        next == whole
+    }
+
     /// Whether its contents go up at the title's events ([`HostTexture::fed`]).
     pub(crate) fn fed(&self) -> bool {
         self.fed.load(std::sync::atomic::Ordering::Relaxed)
@@ -2176,6 +2201,10 @@ impl HostTexture {
 
 impl Drop for HostTexture {
     fn drop(&mut self) {
+        #[cfg(feature = "diagnostics")]
+        if self.first_use_id != 0 {
+            crate::texture_first_use::retire_texture(self.first_use_id);
+        }
         use std::sync::atomic::Ordering::Relaxed;
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
