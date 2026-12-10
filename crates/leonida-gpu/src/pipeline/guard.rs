@@ -22,12 +22,18 @@ static BAD_KEYS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 
 pub(super) fn bad_keys<R>(f: impl FnOnce(&mut HashMap<String, String>) -> R) -> R {
     let mut keys = BAD_KEYS.lock().unwrap_or_else(|e| e.into_inner());
-    let keys = keys.get_or_insert_with(|| {
-        super::blobs::dir()
-            .and_then(|dir| std::fs::read_to_string(dir.join(BAD_FILE)).ok())
-            .map_or_else(HashMap::new, |listed| parse_bad_for(&listed, current_fingerprint().as_deref()))
-    });
+    let keys =
+        keys.get_or_insert_with(|| read_bad(super::blobs::dir().map(std::path::PathBuf::as_path)));
     f(keys)
+}
+
+/// The keys `warm-bad.txt` in `dir` lists, as [`bad_keys`] loads them. (Leonida: in a function of its own for its
+/// test.)
+fn read_bad(dir: Option<&std::path::Path>) -> HashMap<String, String> {
+    dir.and_then(|dir| std::fs::read_to_string(dir.join(BAD_FILE)).ok())
+        .map_or_else(HashMap::new, |listed| {
+            parse_bad_for(&listed, current_fingerprint().as_deref())
+        })
 }
 
 /// The reason `warm-bad.txt` gives for `key` ("" for a line that gives
@@ -84,6 +90,26 @@ pub(super) fn not_made(why: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Leonida: the game reads `warm-bad.txt` from its folder (as [`bad_keys`] loads it): every key it lists
+    /// with its reason, comments and an interrupted process's line left out; nothing without the file.
+    #[test]
+    fn warm_bad_is_read_from_the_pipelines_folder() {
+        let dir = std::env::temp_dir().join(format!("leonida-guard-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(read_bad(Some(&dir)).is_empty(), "no file");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(BAD_FILE),
+            "# a comment\n0123456789abcdef0123456789abcdef exit code: 0xc0000005\nfedcba9876543210fedcba9876543210 exit code: 0xc000013a\n",
+        )
+        .unwrap();
+        let bad = read_bad(Some(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        assert!(bad["0123456789abcdef0123456789abcdef"].contains("0xc0000005"));
+        assert!(read_bad(None).is_empty());
+    }
 
     /// Under `LEONIDA_WARM_BAD_FP=1` a line of another fingerprint no longer keeps its pipeline out
     /// of the run; one of this fingerprint, or without one, does.

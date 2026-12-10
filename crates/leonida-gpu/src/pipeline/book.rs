@@ -192,6 +192,21 @@ pub fn kept_for_this_build() -> bool {
     super::blobs::entries_dir().is_some_and(super::manifest::on_disk_for)
 }
 
+/// Leonida (this base): whether this PC's blobs folder for the device holds blobs (after the device): the marks of
+/// pipelines made before are trusted only then (a precompile interrupted before its store wrote this build's
+/// manifest keeps them; the folder deleted does not).
+pub fn blobs_kept() -> bool {
+    crate::host::host();
+    super::blobs::entries_dir().is_some_and(holds_blobs)
+}
+
+/// Whether `dir` holds a blob: blobs are kept in folders of two hex digits (`super::blobs`), the manifest beside
+/// them is no blob.
+fn holds_blobs(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .is_ok_and(|mut entries| entries.any(|e| e.is_ok_and(|e| e.path().is_dir())))
+}
+
 /// Leonida: what a pipeline's name ([`names`]) is good for besides what is in it: on this base the blobs' folder
 /// (adapter, driver, PIX mode) and the static samplers' places (`super::samplers`). After the device.
 pub fn made_for(_dir: &Path) -> String {
@@ -484,6 +499,27 @@ mod tests {
         let mut told = Vec::new();
         make(&dir, &[0], |n, came| told.push((n, came)));
         assert_eq!(told, [(0, None), (0, Some((0.0, false)))]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Leonida (this base): a precompile interrupted before its store keeps its marks (the blobs it made are on
+    /// disk, its manifest not written yet); a blobs folder deleted does not.
+    #[test]
+    fn a_blobs_folder_holds_blobs_once_one_is_written() {
+        let dir = std::env::temp_dir().join(format!("leonida-book-holds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!holds_blobs(&dir), "no folder");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!holds_blobs(&dir), "an empty folder");
+        std::fs::write(dir.join("warm-manifest-v1.bin"), b"VICMAN01").unwrap();
+        assert!(!holds_blobs(&dir), "a manifest alone");
+        std::fs::create_dir_all(dir.join("ab")).unwrap();
+        std::fs::write(
+            dir.join("ab").join("cdef0123456789abcdef0123456789"),
+            b"VICBLOB1",
+        )
+        .unwrap();
+        assert!(holds_blobs(&dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
