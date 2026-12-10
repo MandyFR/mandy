@@ -76,12 +76,13 @@ fn mods() {
         .then(leonida_menu::overlay::frame)
         .flatten();
     let Some(frame) = frame else {
-        if MODS_SHOWN.swap(0, Ordering::Relaxed) != 0 {
+        // One read while no mod draws; the swap only once, when what they drew goes.
+        if MODS_SHOWN.load(Ordering::Relaxed) != 0 && MODS_SHOWN.swap(0, Ordering::Relaxed) != 0 {
             super::hide_mods();
         }
         return;
     };
-    if MODS_SHOWN.swap(frame.version, Ordering::Relaxed) == frame.version {
+    if MODS_SHOWN.load(Ordering::Relaxed) == frame.version {
         return;
     }
     let layers = frame.layers;
@@ -89,6 +90,8 @@ fn mods() {
     if w == 0 || h == 0 || layers.pixels.len() != (2 * w * h * 4) as usize {
         return;
     }
+    // Marked shown once it is known good: a bad picture is looked at again, the one before kept meanwhile.
+    MODS_SHOWN.store(frame.version, Ordering::Relaxed);
     // A drawing of the mods is small (a banner): turned straight here.
     let pixels: Arc<Vec<[u8; 4]>> = Arc::new(straight(&layers));
     let (x, y) = frame.origin.unwrap_or((0, 0));
