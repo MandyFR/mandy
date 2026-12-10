@@ -341,13 +341,107 @@ mod ui_pool_tests {
     }
 }
 
+#[cfg(test)]
+mod alias_pool_tests {
+    use super::{alias_pages_asked, ALIAS_PAGES, ALIAS_PAGES_LEAST};
+
+    #[test]
+    fn alias_pool_count_survives_the_titles_32_bit_shift() {
+        // The page allocation does `mov ecx, count; shl ecx, 16` and then
+        // asks for `(bytes + 0xFFFF) >> 16` pages: the count must come back.
+        let bytes = ALIAS_PAGES.checked_mul(1 << 16).expect("count fits the title's 32-bit bytes");
+        assert_eq!((u64::from(bytes) + 0xFFFF) >> 16, u64::from(ALIAS_PAGES));
+        // The most bytes of aliased resources at one step seen on Series X
+        // at 3840x2160 with every quality option at ultra (the placer's rax
+        // at its break, +0x2473E88).
+        assert!(u64::from(ALIAS_PAGES) << 16 >= 0x975D_0000);
+    }
+
+    #[test]
+    fn alias_pool_page_table_fits_one_near_block() {
+        // The page table moved near the image holds eight bytes a page.
+        assert!(ALIAS_PAGES as usize * 8 <= 512 << 10);
+    }
+
+    #[test]
+    fn alias_pool_count_is_the_most_the_titles_count_holds() {
+        // Pinned: a smaller default brings back the 4K-ultra break at
+        // title+0x2473E88, a larger one overflows the title's `shl 16`.
+        assert_eq!(ALIAS_PAGES, 0xFFFF);
+        assert_eq!(ALIAS_PAGES_LEAST, 0x8000);
+    }
+
+    #[test]
+    fn alias_pages_variable_takes_counts_from_the_old_pool_to_the_most() {
+        assert_eq!(alias_pages_asked("0x8000"), Some(0x8000));
+        assert_eq!(alias_pages_asked(" 0X8000 "), Some(0x8000));
+        assert_eq!(alias_pages_asked("32768"), Some(0x8000));
+        assert_eq!(alias_pages_asked("0xffff"), Some(0xFFFF));
+        assert_eq!(alias_pages_asked("0xC000"), Some(0xC000));
+        // Below the old pool, past the title's 32-bit bytes, or not a count.
+        for refused in ["0x7fff", "0", "0x10000", "65536", "", "8000h", "-1", "0x"] {
+            assert_eq!(alias_pages_asked(refused), None, "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn alias_pool_line_says_the_consoles_count_when_none_was_patched() {
+        let kept = super::alias_pool_line(ALIAS_PAGES, 0, 2, 0x7ff6_0000_0000);
+        assert!(kept.contains("not enlarged"), "{kept}");
+        assert!(kept.contains("console's count kept"), "{kept}");
+        assert!(!kept.contains("0xffff pages"), "{kept}");
+        assert!(!kept.contains("MiB"), "{kept}");
+        let given = super::alias_pool_line(ALIAS_PAGES, 2, 2, 0x7ff6_0000_0000);
+        assert!(given.contains("alias pool of 0xffff pages (4095 MiB) in 2 of 2"), "{given}");
+        for line in [kept, given] {
+            assert!(!line.contains('\n') && !line.contains("  "), "{line:?}");
+        }
+    }
+}
+
 /// The write-combined heap's size given to the title in place of the
 /// console's: the most its allocator's u32 offsets hold, on the heap's
 /// 2 MiB pages.
 const WC_HEAP: u64 = 0xF000_0000;
-/// The alias pool's pages given to the title in place of the console's
-/// (2 GiB): the title turns the count into bytes in 32 bits.
-const ALIAS_PAGES: u32 = 0x8000;
+/// The alias pool's pages given to the title in place of the console's:
+/// the most the title's count holds, since its page allocation turns the
+/// count into bytes with a 32-bit `shl 16` (4 GiB less one page). The
+/// pages are a reserved section never committed (`leonida_hle`
+/// `alias_pool_pages`), so the count costs addresses, not memory. 2 GiB
+/// (0x8000) was not enough on Series X at 3840x2160 with every quality
+/// option at ultra: the placer (title+0x2473E20) wanted 0x975D0000 bytes
+/// and broke at title+0x2473E88 (`0x80000003`) on every start.
+const ALIAS_PAGES: u32 = 0xFFFF;
+/// The least count `LEONIDA_ALIAS_PAGES` may ask for: the 2 GiB pool given
+/// before [`ALIAS_PAGES`], to go back to when the larger pool is in doubt.
+const ALIAS_PAGES_LEAST: u32 = 0x8000;
+
+/// The alias pool's page count `LEONIDA_ALIAS_PAGES` asks for, `value`
+/// (hexadecimal with `0x`, or decimal), when it lies from
+/// [`ALIAS_PAGES_LEAST`] to [`ALIAS_PAGES`]; `None` otherwise.
+fn alias_pages_asked(value: &str) -> Option<u32> {
+    let value = value.trim();
+    let count = match value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")) {
+        Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+        None => value.parse().ok()?,
+    };
+    (ALIAS_PAGES_LEAST..=ALIAS_PAGES).contains(&count).then_some(count)
+}
+
+/// The alias pool's page count for this run: `LEONIDA_ALIAS_PAGES` when it
+/// is one [`alias_pages_asked`] takes, else [`ALIAS_PAGES`].
+fn alias_pages() -> u32 {
+    let Ok(value) = std::env::var("LEONIDA_ALIAS_PAGES") else {
+        return ALIAS_PAGES;
+    };
+    alias_pages_asked(&value).unwrap_or_else(|| {
+        tracing::warn!(
+            "hook: LEONIDA_ALIAS_PAGES={value:?} is not a page count from {ALIAS_PAGES_LEAST:#x} to \
+             {ALIAS_PAGES:#x}: {ALIAS_PAGES:#x} kept"
+        );
+        ALIAS_PAGES
+    })
+}
 
 /// `xmem_extheap_alloc_vfn` and `xmem_extheap_free_vfn` as they were.
 static WC_HEAP_ALLOC: AtomicUsize = AtomicUsize::new(0);
@@ -449,7 +543,8 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         c.wc_heap.len()
     );
 
-    let table = match leonida_loader::near_data(base + c.alias_page_table, ALIAS_PAGES as usize * 8) {
+    let count = alias_pages();
+    let table = match leonida_loader::near_data(base + c.alias_page_table, count as usize * 8) {
         Ok(table) => table,
         Err(e) => {
             tracing::warn!("hook: alias pool not enlarged: {e}");
@@ -490,13 +585,13 @@ pub fn capacities(blake3_hex: &str, base: usize) {
     let pages = c
         .alias_pages
         .iter()
-        .filter(|&&(rva, opcode, count)| {
+        .filter(|&&(rva, opcode, console)| {
             let code = |n: u32| {
                 let mut code = [opcode; 5];
                 code[1..].copy_from_slice(&n.to_le_bytes());
                 code
             };
-            match unsafe { leonida_loader::patch(base + rva, &code(count), &code(ALIAS_PAGES)) } {
+            match unsafe { leonida_loader::patch(base + rva, &code(console), &code(count)) } {
                 Ok(()) => true,
                 Err(e) => {
                     tracing::warn!("hook: alias pool page count at title+{rva:#x} not patched: {e}");
@@ -506,13 +601,28 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         })
         .count();
     if pages > 0 {
-        leonida_hle::alias_pool_pages(ALIAS_PAGES as usize);
+        leonida_hle::alias_pool_pages(count as usize);
     }
-    tracing::debug!(
-        "hook: alias pool of {ALIAS_PAGES:#x} pages ({} MiB) in {pages} of {} console models' counts, its page table moved to {table:#x}",
-        ALIAS_PAGES as usize >> 4,
-        c.alias_pages.len()
-    );
+    // At info: the one line that tells which pool a crash at title+0x2473e88 had.
+    tracing::info!("{}", alias_pool_line(count, pages, c.alias_pages.len(), table));
+}
+
+/// The line of the alias pool `capacities` gave the title: `count` pages
+/// patched into `patched` of the `models` console models' counts, the page
+/// table moved to `table`. With no count patched the pool is the console's,
+/// and the line says so rather than the count that was not written.
+fn alias_pool_line(count: u32, patched: usize, models: usize, table: usize) -> String {
+    if patched == 0 {
+        return format!(
+            "hook: alias pool not enlarged: none of the {models} console models' counts patched, the console's \
+             count kept; its page table moved to {table:#x}"
+        );
+    }
+    format!(
+        "hook: alias pool of {count:#x} pages ({} MiB) in {patched} of {models} console models' counts, its page \
+         table moved to {table:#x}",
+        count as usize >> 4,
+    )
 }
 
 /// `sub_140BC0380(this, size, slot)` as it was.

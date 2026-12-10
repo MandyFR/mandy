@@ -844,7 +844,7 @@ pub fn paint_scaled(view: &MenuView, s: f32, fonts: &mut Type) -> (Canvas, Foote
     // (No violet-to-pink bar on top: OreoFR, 2026-12-05.)
     let x = MAIN_PAD_X * s;
     let brand_base = baseline(f.brand, 0.0, BRAND_ROW * s);
-    let end = c.text(f.brand, x, brand_base, "Mandy", colour::TEXT);
+    let end = crate::mark::paint(&mut c, x, BRAND_ROW * s, s, colour::TEXT);
     c.text(
         f.help,
         end + 12.0 * s,

@@ -72,7 +72,10 @@
 //! A generator given up after failures ([`give_up`]) goes off at the next
 //! present and stays off: a count asked of it later is not taken, and
 //! [`offered`] says why; unless one is named, the other generates if it
-//! can. A feature a generator refuses to make is not asked of it again
+//! can ([`pick`]), and with one named there is no frame generation. NGX
+//! refusing DLSS's feature for any size or format ([`refused_at_any_size`])
+//! gives DLSS up the same way: unless a generator is named, FSR takes over.
+//! Any other feature a generator refuses to make is not asked of it again
 //! for the same picture, render size and flags; it steps aside meanwhile,
 //! and the other does not take over.
 
@@ -247,7 +250,20 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
 /// The generator [`ask_generator`] named; unless it named one, DLSS where it
 /// can generate, else FSR where it can.
 fn chosen() -> Generator {
-    match ASKED_GENERATOR.load(Relaxed) {
+    choose(ASKED_GENERATOR.load(Relaxed), can)
+}
+
+/// The most frames `generator` generates to one of the title's in this run;
+/// none where it cannot ([`can`], [`offered_by`]).
+fn generates(generator: Generator) -> Option<u32> {
+    if can(generator) { offered_by(generator).ok() } else { None }
+}
+
+/// The rule of [`chosen`]: the generator `named` names (as
+/// [`ASKED_GENERATOR`]), else DLSS where it can generate, else FSR where it
+/// can (`can`: as [`can`]).
+fn choose(named: u32, can: impl Fn(Generator) -> bool) -> Generator {
+    match named {
         1 => Generator::Dlss,
         2 => Generator::Fsr,
         3 => Generator::Mvfg,
@@ -255,6 +271,22 @@ fn chosen() -> Generator {
         _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
         _ => Generator::Dlss,
     }
+}
+
+/// The rule of [`wanted`]: the generator [`choose`] picks, and the frames
+/// it generates to each of the title's for `count` asked: none where it
+/// does not generate (`generates`: the most it does, as [`generates`]). A
+/// named generator that does not generate gives none: no other takes over.
+/// `generates` is asked once, of the generator picked: it reads the
+/// environment (`crate::mfg::effective_max_generated`), at every present.
+fn pick(
+    named: u32,
+    count: u32,
+    can: impl Fn(Generator) -> bool,
+    generates: impl Fn(Generator) -> Option<u32>,
+) -> (Generator, u32) {
+    let generator = choose(named, can);
+    (generator, generates(generator).map_or(0, |most| count.min(most)))
 }
 
 /// The generator that generates when frames are asked for, and the most
@@ -360,11 +392,7 @@ fn asked() -> u32 {
 
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
-    let generator = chosen();
-    match offered_by(generator) {
-        Ok(most) if can(generator) => (generator, asked().min(most)),
-        _ => (generator, 0),
-    }
+    pick(ASKED_GENERATOR.load(Relaxed), asked(), can, generates)
 }
 
 /// The frames generated to each of the title's as of its last present (0:
@@ -1490,19 +1518,22 @@ impl Presenting {
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
         });
-        if let Some(panel) = panel {
+        let overlay_ack = panel.and_then(|recorded| {
             // Until that list has run (or at once, if it did not).
-            self.retire(Box::new(panel));
-        }
+            self.retire(Box::new(recorded.keep));
+            recorded.ack
+        });
         if ran {
-            self.present();
+            self.present(overlay_ack);
         }
     }
 
-    fn present(&self) {
+    fn present(&self, ack: Option<crate::overlay::PresentAck>) {
         let _zone = leonida_tracy::zone!("frame generation: swap chain Present");
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
+        let result = unsafe { self.swap_chain.Present(0, crate::host::present_flags()) };
+        crate::host::presented(result);
+        crate::overlay::acknowledge(result, ack);
         PRESENTED.fetch_add(1, Relaxed);
     }
 
@@ -1691,9 +1722,111 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
             render = format_args!("{}x{}", render[0], render[1]),
             "DLSS frame generation: the feature could not be made; the title's frames are presented as they are"
         );
+        // Given up at the next present, before it takes any lock of the
+        // present ([`before_present`]): what to try reads nvngx_dlssg.dll,
+        // and neither the NGX lock, [`PRESENTING`] nor the host's presenter
+        // is held there.
+        NGX_REFUSAL.store(result, Relaxed);
         return None;
     }
     Some(NgxFeature { handle: handle as usize, params: params as usize })
+}
+
+/// The last failure NGX returned for making the frame generation feature,
+/// taken at the next present by [`before_present`] (0: none since).
+static NGX_REFUSAL: AtomicU32 = AtomicU32::new(0);
+
+/// Called by the host at each present before it takes its presenter lock
+/// (and so before [`present`] takes [`PRESENTING`]): gives DLSS up where
+/// NGX refused its feature at any size since the last present. DLSS goes
+/// off at this present ([`wanted`] is asked after).
+pub(crate) fn before_present() {
+    take_refusal(&NGX_REFUSAL, &GAVE_UP, || {
+        refusal_to_try(
+            crate::mfg::external_loaded(),
+            crate::dlss::model_folder().is_some(),
+            dlssg_version,
+        )
+    });
+}
+
+/// Takes the refusal `refusal` holds (as [`NGX_REFUSAL`]) and gives DLSS
+/// up in `slots` where it is for any size ([`give_up_refused`]); true
+/// where this call gave it up.
+fn take_refusal(
+    refusal: &AtomicU32,
+    slots: &[OnceLock<String>; 4],
+    to_try: impl FnOnce() -> Option<String>,
+) -> bool {
+    match refusal.swap(0, Relaxed) {
+        0 => false,
+        result => give_up_refused(slots, result, to_try),
+    }
+}
+
+/// Whether FSR generating now is FSR taking over from DLSS: no generator was
+/// named (`asked` 0, see [`ASKED_GENERATOR`]) and DLSS was given up.
+fn takes_over_from_dlss(asked: u32, generator: Generator, dlss_gave_up: bool) -> bool {
+    asked == 0 && generator == Generator::Fsr && dlss_gave_up
+}
+
+// Giving DLSS frame generation up at a refusal for any size follows the
+// reference build's v1.3.1 fix; the deferred give-up, the advice under an
+// external MFG Unlocker and the take-over line are ours.
+
+/// Whether NGX's `result` for making the frame generation feature says this
+/// system cannot run it at any size or format: then DLSS is given up for the
+/// run, where other refusals are kept for the pictures they were for.
+///
+/// Only `FeatureNotSupported` (0xBAD00001): "not supported by this system,
+/// card or graphics API" (`crate::dlss::result_name`). `FeatureNotFound`
+/// (0xBAD00004) is "no feature of this handle", a lookup that failed, not
+/// the system; `UnableToInitializeFeature` (0xBAD0000B) and `OutOfDate`
+/// (0xBAD0000C) name a library or driver the player can change, and no log
+/// shows them at every size yet: they stay kept per picture, as before.
+fn refused_at_any_size(result: u32) -> bool {
+    result == 0xBAD0_0001
+}
+
+/// Gives DLSS up in `slots` (as [`GAVE_UP`]) where NGX's `result` for
+/// making its feature refuses it at any size ([`refused_at_any_size`]):
+/// unless a generator is named, FSR then takes over ([`pick`]). True where
+/// this call gave it up.
+fn give_up_refused(
+    slots: &[OnceLock<String>; 4],
+    result: u32,
+    to_try: impl FnOnce() -> Option<String>,
+) -> bool {
+    refused_at_any_size(result)
+        && give_up_in(
+            slots,
+            Generator::Dlss,
+            format_args!("NGX would not make the feature ({})", result_text(result)),
+            to_try,
+        )
+}
+
+/// What to try once NGX refused DLSS frame generation at any size: with an
+/// external MFG Unlocker loaded (`crate::mfg::external_loaded`), which lets
+/// it through only once Streamline started and refuses every creation on
+/// this path with 0xBAD00001 (`crate::slfg`), the Streamline backend and
+/// its files (the unlocker is loaded whether or not they are there); else
+/// as after failures ([`to_try`]).
+fn refusal_to_try(
+    external_unlocker: bool,
+    folder_named: bool,
+    dlssg_version: impl FnOnce() -> String,
+) -> Option<String> {
+    if external_unlocker {
+        let [common, dlss_g, reflex, pcl] = crate::slfg::PLUGINS;
+        return Some(format!(
+            "an external MFG Unlocker is loaded, and lets DLSS frame generation through Streamline only: \
+             LEONIDA_FG_BACKEND=streamline, with Streamline's {interposer}, {common}, {dlss_g}, {reflex} and {pcl} \
+             in the streamline folder beside leonida.exe (or LEONIDA_STREAMLINE_DIR set to their folder)",
+            interposer = crate::slfg::INTERPOSER,
+        ));
+    }
+    to_try(Generator::Dlss, folder_named, dlssg_version)
 }
 
 /// What one of NGX's evaluations is told, besides its index.
@@ -1819,14 +1952,27 @@ fn give_up(
     why: std::fmt::Arguments,
     to_try: impl FnOnce() -> Option<String>,
 ) {
+    give_up_in(&GAVE_UP, generator, why, to_try);
+}
+
+/// [`give_up`] in `slots` (as [`GAVE_UP`]); true where this call gave
+/// `generator` up.
+fn give_up_in(
+    slots: &[OnceLock<String>; 4],
+    generator: Generator,
+    why: std::fmt::Arguments,
+    to_try: impl FnOnce() -> Option<String>,
+) -> bool {
     let why = why.to_string();
-    if GAVE_UP[generator.index()].set(why.clone()).is_ok() {
+    let now = slots[generator.index()].set(why.clone()).is_ok();
+    if now {
         let named = ASKED_GENERATOR.load(Relaxed) != 0;
         tracing::error!(
             "{}",
             give_up_line(generator, &why, named, to_try().as_deref())
         );
     }
+    now
 }
 
 /// The line that says `generator` is given up for the run: why, what
@@ -1881,8 +2027,189 @@ fn to_try(
 #[cfg(test)]
 mod give_up_tests {
     use super::{
-        FAILURES_TO_GIVE_UP, Generator, failures_in_a_row, give_up_line, gives_up, to_try,
+        FAILURES_TO_GIVE_UP, Generator, failures_in_a_row, give_up_line, gives_up,
+        refused_at_any_size, result_text, takes_over_from_dlss, to_try,
+        give_up_refused, pick, refusal_to_try, take_refusal,
     };
+    use std::cell::Cell;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+    /// What `pick` is told of what can generate (as [`super::can`]) in a
+    /// run where every generator can, less what `slots` gave up.
+    fn can(slots: &[OnceLock<String>; 4]) -> impl Fn(Generator) -> bool + '_ {
+        |g| slots[g.index()].get().is_none()
+    }
+
+    /// What `pick` is told in a run where DLSS generates up to 3 and FSR 1,
+    /// less what `slots` gave up.
+    fn generates(slots: &[OnceLock<String>; 4]) -> impl Fn(Generator) -> Option<u32> + '_ {
+        |g| {
+            slots[g.index()].get().is_none().then_some(match g {
+                Generator::Dlss => 3,
+                _ => 1,
+            })
+        }
+    }
+
+    #[test]
+    fn named_mvfg_and_ditto_are_picked_and_never_replaced() {
+        let slots = [const { OnceLock::new() }; 4];
+        assert_eq!(pick(3, 2, can(&slots), generates(&slots)), (Generator::Mvfg, 1));
+        assert_eq!(pick(4, 2, can(&slots), generates(&slots)), (Generator::Ditto, 1));
+        // Given up, a named one gives none: no other takes over.
+        slots[Generator::Mvfg.index()].set("gone".into()).unwrap();
+        slots[Generator::Ditto.index()].set("gone".into()).unwrap();
+        assert_eq!(pick(3, 2, can(&slots), generates(&slots)), (Generator::Mvfg, 0));
+        assert_eq!(pick(4, 2, can(&slots), generates(&slots)), (Generator::Ditto, 0));
+    }
+
+    #[test]
+    fn with_none_named_and_neither_dlss_nor_fsr_generating_dlss_gives_none() {
+        let slots = [const { OnceLock::new() }; 4];
+        slots[Generator::Dlss.index()].set("gone".into()).unwrap();
+        slots[Generator::Fsr.index()].set("gone".into()).unwrap();
+        // MVFG and DittoSR generate, but are only ever named.
+        assert_eq!(pick(0, 2, can(&slots), generates(&slots)), (Generator::Dlss, 0));
+        // FSR that can (offered) but generates none is chosen with 0 frames: no generation.
+        let fsr_only = |g| g == Generator::Fsr;
+        assert_eq!(pick(0, 2, fsr_only, |_| None), (Generator::Fsr, 0));
+    }
+
+    /// Each `generates` reads the environment (`crate::mfg`): `pick` asks it
+    /// once, of the generator it picked, and chooses by `can` alone.
+    #[test]
+    fn pick_asks_what_generates_once() {
+        let slots = [const { OnceLock::new() }; 4];
+        for (named, dlss_gone) in [(0, false), (0, true), (1, false), (2, false), (3, false), (4, false)] {
+            if dlss_gone {
+                let _ = slots[Generator::Dlss.index()].set("gone".into());
+            }
+            let asked = Cell::new(0);
+            let counted = |g| {
+                asked.set(asked.get() + 1);
+                generates(&slots)(g)
+            };
+            pick(named, 1, can(&slots), counted);
+            assert_eq!(asked.get(), 1, "named {named}, DLSS given up {dlss_gone}");
+        }
+    }
+
+    /// `present` notes NGX's refusal and the next present takes it before
+    /// any lock of the present (`before_present`): DLSS is given up there,
+    /// once, where the refusal is for any size; what to try is asked only then.
+    #[test]
+    fn a_refusal_is_taken_once_at_the_next_present() {
+        let slots = [const { OnceLock::new() }; 4];
+        let refusal = AtomicU32::new(0);
+        assert!(!take_refusal(&refusal, &slots, || unreachable!("nothing refused")));
+        // Refused for one picture: kept per picture, nothing given up.
+        refusal.store(0xBAD0_0005, Relaxed);
+        assert!(!take_refusal(&refusal, &slots, || unreachable!("not given up")));
+        assert_eq!(refusal.load(Relaxed), 0);
+        assert!(slots[Generator::Dlss.index()].get().is_none());
+        // Refused at any size: given up, and FSR takes over.
+        refusal.store(0xBAD0_0001, Relaxed);
+        let asked = Cell::new(0);
+        assert!(take_refusal(&refusal, &slots, || {
+            asked.set(asked.get() + 1);
+            Some("advice".into())
+        }));
+        // Asked at most once: only for the line, which a test without a
+        // log subscriber does not write.
+        assert!(asked.get() <= 1);
+        assert_eq!(refusal.load(Relaxed), 0);
+        assert_eq!(pick(0, 1, can(&slots), generates(&slots)), (Generator::Fsr, 1));
+        // Refused again: already given up, nothing asked.
+        refusal.store(0xBAD0_0001, Relaxed);
+        assert!(!take_refusal(&refusal, &slots, || unreachable!("already given up")));
+    }
+
+    #[test]
+    fn a_refusal_at_any_size_hands_frame_generation_to_fsr_where_none_is_named() {
+        let slots = [const { OnceLock::new() }; 4];
+        assert_eq!(pick(0, 1, can(&slots), generates(&slots)), (Generator::Dlss, 1));
+        assert!(give_up_refused(&slots, 0xBAD0_0001, || None));
+        assert!(slots[Generator::Dlss.index()].get().is_some_and(|why| why.contains("FeatureNotSupported")));
+        assert_eq!(pick(0, 1, can(&slots), generates(&slots)), (Generator::Fsr, 1));
+        // Once is enough: the second refusal gives nothing up anew.
+        assert!(!give_up_refused(&slots, 0xBAD0_0001, || None));
+    }
+
+    #[test]
+    fn a_feature_made_or_refused_for_one_picture_keeps_dlss() {
+        let slots = [const { OnceLock::new() }; 4];
+        for result in [0x1, 0xBAD0_0004, 0xBAD0_0005, 0xBAD0_000B, 0xBAD0_000C, 0xBAD0_000D] {
+            assert!(!give_up_refused(&slots, result, || None), "{}", result_text(result));
+        }
+        assert_eq!(pick(0, 2, can(&slots), generates(&slots)), (Generator::Dlss, 2));
+    }
+
+    #[test]
+    fn a_named_dlss_refused_at_any_size_gives_no_frame_generation() {
+        let slots = [const { OnceLock::new() }; 4];
+        give_up_refused(&slots, 0xBAD0_0001, || None);
+        assert_eq!(pick(1, 1, can(&slots), generates(&slots)), (Generator::Dlss, 0));
+        // FSR named still generates.
+        assert_eq!(pick(2, 1, can(&slots), generates(&slots)), (Generator::Fsr, 1));
+    }
+
+    #[test]
+    fn no_count_asked_is_off_whatever_generates() {
+        let slots = [const { OnceLock::new() }; 4];
+        assert_eq!(pick(0, 0, can(&slots), generates(&slots)).1, 0);
+        give_up_refused(&slots, 0xBAD0_0001, || None);
+        assert_eq!(pick(0, 0, can(&slots), generates(&slots)), (Generator::Fsr, 0));
+        // More than a generator makes is cut to what it makes.
+        assert_eq!(pick(0, 5, can(&slots), generates(&slots)), (Generator::Fsr, 1));
+    }
+
+    #[test]
+    fn under_an_external_unlocker_the_streamline_backend_is_advised() {
+        let said = refusal_to_try(true, false, || unreachable!("no file read")).expect("advice");
+        assert!(said.contains("LEONIDA_FG_BACKEND=streamline"), "{said}");
+        // The unlocker is loaded whether or not Streamline's files are
+        // there: the advice names them, and where they go.
+        for file in std::iter::once(crate::slfg::INTERPOSER).chain(crate::slfg::PLUGINS) {
+            assert!(said.contains(file), "{file}: {said}");
+        }
+        assert!(said.contains("LEONIDA_STREAMLINE_DIR"), "{said}");
+        let said = refusal_to_try(false, false, || "version".to_owned()).expect("advice");
+        assert!(said.starts_with("another version of nvngx_dlssg.dll"), "{said}");
+    }
+
+    #[test]
+    fn fsr_takes_over_only_where_none_is_named_and_dlss_was_given_up() {
+        assert!(takes_over_from_dlss(0, Generator::Fsr, true));
+        // DLSS still there, or FSR named, or DLSS named: no take-over.
+        assert!(!takes_over_from_dlss(0, Generator::Fsr, false));
+        assert!(!takes_over_from_dlss(2, Generator::Fsr, true));
+        assert!(!takes_over_from_dlss(1, Generator::Dlss, true));
+        assert!(!takes_over_from_dlss(0, Generator::Dlss, true));
+    }
+
+    #[test]
+    fn dlss_is_given_up_only_where_ngx_refuses_the_feature_at_any_size() {
+        assert!(refused_at_any_size(0xBAD0_0001));
+        assert!(result_text(0xBAD0_0001).contains("(FeatureNotSupported: "));
+        // A success; no feature of a handle; a library or driver to change;
+        // refusals of a picture's size, format or memory.
+        for result in [
+            0x1, 0xBAD0_0000, 0xBAD0_0004, 0xBAD0_0005, 0xBAD0_000B, 0xBAD0_000C, 0xBAD0_000D, 0xBAD0_000E,
+        ] {
+            assert!(!refused_at_any_size(result), "{}", result_text(result));
+        }
+    }
+
+    #[test]
+    fn a_refusal_at_any_size_says_fsr_may_take_over_only_where_none_is_named() {
+        let why = "NGX would not make the feature (0xbad00001 (FeatureNotSupported: a reason))";
+        let auto = give_up_line(Generator::Dlss, why, false, None);
+        assert!(auto.starts_with("DLSS frame generation is off for the rest of the run: NGX would not make"));
+        assert!(auto.ends_with("the other generator takes over where it can"), "{auto}");
+        let named = give_up_line(Generator::Dlss, why, true, None);
+        assert!(named.ends_with("the title's frames are presented as they are"), "{named}");
+    }
 
     #[test]
     fn a_generator_is_given_up_at_the_eighth_failure_in_a_row() {
@@ -2041,6 +2368,18 @@ fn switch(
     }
     GENERATED_EACH.store(wanted, Relaxed);
     RUNNING.store(generator.index() as u32 + 1, Relaxed);
+    let dlss_gave_up = GAVE_UP[Generator::Dlss.index()].get();
+    if takes_over_from_dlss(ASKED_GENERATOR.load(Relaxed), generator, dlss_gave_up.is_some()) {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                "frame generation: FSR takes over from DLSS, given up for the run ({}); \
+                 with a generator named (LEONIDA_FRAME_GENERATOR, the layer's menu) none takes over, \
+                 and LEONIDA_FRAME_GENERATOR=dlss would give no frame generation",
+                dlss_gave_up.map_or("", String::as_str)
+            );
+        }
+    }
     tracing::info!(
         generated_each = wanted,
         "{} frame generation: on, {wanted} generated to each frame of the title ({}x)",
@@ -2333,6 +2672,8 @@ pub(crate) fn present(
                 p.retire(Box::new(old));
             }
         }
+        // A refusal at any size gives DLSS up at the next present, before
+        // its locks ([`before_present`]).
         Some(None) => p.refused = Some(wanted),
         None => {}
     }

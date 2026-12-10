@@ -13,7 +13,8 @@
 //!
 //! - [`Priority::Critical`] (`D3D12_RESIDENCY_PRIORITY_HIGH`, `0xA001_0000`):
 //!   committed render targets, depth-stencil textures and depth twins, frame
-//!   generation and sharpening surfaces, and card-local buffer heaps (`heaps::Kind::Card`).
+//!   generation and sharpening surfaces, card-local buffer heaps (`heaps::Kind::Card`),
+//!   and the shared alias pool's heaps on cards under 10 GiB ([`alias_pool`]).
 //! - [`Priority::Elevated`] (`0x9000_0000`, midpoint between `NORMAL` and `HIGH`):
 //!   committed unordered-access textures, shader-writable card buffers, and
 //!   CPU-visible VRAM (`GPU_UPLOAD` / NVAPI CVV) allocations.
@@ -105,6 +106,37 @@ pub(crate) fn enabled() -> bool {
     })
 }
 
+/// Whether the shared alias pool's heaps are tagged, from whether priorities
+/// are on at all and the value of `LEONIDA_RESIDENCY_ALIAS_POOL` (unset is on).
+fn alias_pool_wanted(priorities_on: bool, value: Option<&std::ffi::OsStr>) -> bool {
+    priorities_on && flag_on(value)
+}
+
+/// Whether the shared alias pool's heaps (`crate::poolheap`, cards with a
+/// budget under 10 GiB, `crate::cardmem::share_pool`) are tagged
+/// [`Priority::Critical`], as the committed render targets and depth buffers
+/// they stand for are (`LEONIDA_RESIDENCY_ALIAS_POOL`, default on, `0` turns
+/// it off; needs `LEONIDA_RESIDENCY_PRIORITY` on).
+///
+/// Left at the default priority, that heap (about 0.5 GiB of every pass's
+/// targets) ranks under the card buffer heaps and is what the system moves
+/// to the PC's memory when a new heap needs room. In the reference build a
+/// kernel trace of a run on a card of 8 GB showed a 512 MiB heap of aliased
+/// placed resources at the default class moved off the card for two new
+/// 128 MiB heaps of the high class, 22 failed moves back, and the wait for
+/// the card at 90 to 128 ms a frame from then on. On by default since a run
+/// there on a card of 8 GB compared the two: without it 25.9 fps fell to 7.7
+/// with the wait for the card at 98 ms, with it 26.5 fps fell only to 18 to
+/// 20 with the wait at 3 to 15 ms.
+pub(crate) fn alias_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = alias_pool_wanted(enabled(), std::env::var_os("LEONIDA_RESIDENCY_ALIAS_POOL").as_deref());
+        tracing::info!(on, "residency: the shared alias pool's heaps at the render targets' priority (LEONIDA_RESIDENCY_ALIAS_POOL)");
+        on
+    })
+}
+
 /// Classifies a committed texture's `D3D12_RESOURCE_FLAGS` bitmask into a
 /// residency tier, or `None` to leave read-only/streamed textures at WDDM's
 /// default `NORMAL` priority.
@@ -140,22 +172,22 @@ pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, pri
 }
 
 /// Sets the WDDM residency priority of an `ID3D12Heap` (covering all resources
-/// placed inside it).
-pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Priority) {
+/// placed inside it). Whether the priority was set (`false` with priorities
+/// off, unsupported, or the call failed).
+pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Priority) -> bool {
     if !enabled() || !SUPPORTED.load(Ordering::Relaxed) {
-        return;
+        return false;
     }
-    if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
-        set_pageable(device, &pageable, priority);
-    }
+    heap.cast::<ID3D12Pageable>().is_ok_and(|pageable| set_pageable(device, &pageable, priority))
 }
 
-fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) {
+/// Whether the priority was set.
+fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) -> bool {
     let Ok(device1) = device.cast::<ID3D12Device1>() else {
         if SUPPORTED.swap(false, Ordering::Relaxed) {
             tracing::info!("residency: ID3D12Device1 unavailable; leaving default residency priorities");
         }
-        return;
+        return false;
     };
     let objects = [Some(pageable.clone())];
     let priorities = [priority.raw()];
@@ -164,11 +196,13 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
     match result {
         Ok(()) => {
             COUNTS[priority.bucket()].fetch_add(1, Ordering::Relaxed);
+            true
         }
         Err(e) if e.code() == E_NOTIMPL || e.code() == E_NOINTERFACE => {
             if SUPPORTED.swap(false, Ordering::Relaxed) {
                 tracing::info!(error = %e, "residency: SetResidencyPriority unsupported; leaving default priorities");
             }
+            false
         }
         Err(e) => {
             COUNTS[3].fetch_add(1, Ordering::Relaxed);
@@ -176,6 +210,7 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
             if !SAID.swap(true, Ordering::Relaxed) {
                 tracing::debug!(error = %e, ?priority, "residency: SetResidencyPriority failed (said once)");
             }
+            false
         }
     }
 }
@@ -206,7 +241,7 @@ mod tests {
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-    use super::{Priority, counts, flag_on, for_texture_flags, set_heap, set_resource};
+    use super::{Priority, alias_pool_wanted, counts, flag_on, for_texture_flags, set_heap, set_resource};
 
     #[test]
     fn env_flag_defaults_on_and_respects_disable_values() {
@@ -217,6 +252,26 @@ mod tests {
         assert!(flag_on(Some(OsStr::new("true"))));
         for off in ["0", "off", "OFF", "false", "FALSE", "no", "NO", " 0 ", "off\r\n", "\tfalse "] {
             assert!(!flag_on(Some(OsStr::new(off))), "{off:?} should disable residency priorities");
+        }
+    }
+
+    #[test]
+    fn the_alias_pool_switch_is_on_unless_turned_off() {
+        // `alias_pool` reads LEONIDA_RESIDENCY_ALIAS_POOL through `alias_pool_wanted`: unset is on.
+        assert!(alias_pool_wanted(true, None));
+        for on in ["", "1", "on", "ON", "true", "Yes", " 1 ", "on\r\n"] {
+            assert!(alias_pool_wanted(true, Some(OsStr::new(on))), "{on:?} should keep the alias pool's priority");
+        }
+        for off in ["0", "off", "OFF", "false", "no", " 0 ", "0\r\n"] {
+            assert!(!alias_pool_wanted(true, Some(OsStr::new(off))), "{off:?} should leave the alias pool's priority alone");
+        }
+    }
+
+    #[test]
+    fn the_alias_pool_switch_needs_residency_priorities_on() {
+        // With LEONIDA_RESIDENCY_PRIORITY off nothing is tagged, whatever the pool's own switch says.
+        for value in [None, Some(OsStr::new("1")), Some(OsStr::new("on"))] {
+            assert!(!alias_pool_wanted(false, value), "{value:?} must not tag the pool with priorities off");
         }
     }
 

@@ -157,11 +157,20 @@ struct Slot {
 /// solid each pixel is over the frame), or none if it does not fit.
 pub type Painter = std::sync::Arc<dyn Fn(u32, u32) -> Option<(u32, u32, Vec<[u8; 4]>)> + Send + Sync>;
 
+/// Called for a recorded picture only once its Present returned S_OK.
+pub type PresentAck = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+/// A middle painter with the input map for the exact pixels it produced.
+pub type TrackedPainter = std::sync::Arc<
+    dyn Fn(u32, u32) -> Option<(u32, u32, Vec<[u8; 4]>, PresentAck)> + Send + Sync
+>;
+
 /// What a place shows: a panel of text, or a picture painted by its owner.
 #[derive(Clone)]
 enum Content {
     Panel(Panel),
     Painted(Painter),
+    Tracked(TrackedPainter),
 }
 
 static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
@@ -201,6 +210,19 @@ pub fn show(panel: Panel) {
 /// paints for the output (called again on each show and output change).
 pub fn show_painted(painter: Painter) {
     put_content(Place::Middle, Content::Painted(painter));
+}
+
+/// Shows an interactive picture in the middle. Rendering alone does not publish input.
+pub fn show_tracked(painter: TrackedPainter) {
+    put_content(Place::Middle, Content::Tracked(painter));
+}
+
+pub(crate) fn acknowledge(result: windows::core::HRESULT, ack: Option<PresentAck>) {
+    if result == windows::Win32::Foundation::S_OK
+        && let Some(ack) = ack
+    {
+        ack();
+    }
 }
 
 /// Shows no panel in the middle from the next present on.
@@ -587,7 +609,7 @@ fn picture(
     output: (u32, u32),
     squeeze_by: (f32, f32),
     draw: impl FnOnce(&Panel) -> Option<(Picture, u32)>,
-) -> Option<(u64, Picture, u32)> {
+) -> Option<(u64, Picture, u32, Option<PresentAck>)> {
     let (number, panel) = {
         let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
         let (number, panel) = panel.as_ref()?;
@@ -596,21 +618,26 @@ fn picture(
         }
         (*number, panel.clone())
     };
-    match panel {
+    let (width, height, pixels, ack) = match panel {
         Content::Panel(panel) => {
             let (picture, inset) = draw(&panel)?;
-            Some((number, picture, inset))
+            return Some((number, picture, inset, None));
         }
         Content::Painted(paint) => {
-            let (width, height, pixels) = paint(output.0, output.1)?;
-            if width == 0 || height == 0 || pixels.len() != (width * height) as usize {
-                return None;
-            }
-            let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
-            let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
-            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
+            let (w, h, pixels) = paint(output.0, output.1)?;
+            (w, h, pixels, None)
         }
+        Content::Tracked(paint) => {
+            let (w, h, pixels, ack) = paint(output.0, output.1)?;
+            (w, h, pixels, Some(ack))
+        }
+    };
+    if width == 0 || height == 0 || pixels.len() != width.checked_mul(height)? as usize {
+        return None;
     }
+    let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
+    let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
+    Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0, ack))
 }
 
 /// `picture` made `fx` as wide and `fy` as high, each pixel the mean of what it covers:
@@ -760,22 +787,23 @@ float4 shade(float4 at : SV_Position) : SV_Target {
     // SAFETY: as above.
     unsafe impl Sync for Pass {}
 
-    fn pass(host: &Host) -> Option<&'static Pass> {
-        static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-        PASS.get_or_init(|| {
-            let made = || -> windows::core::Result<Pass> {
-                let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-                let ps = crate::host::compile(SOURCE, s!("shade"), s!("ps_5_1"))?;
-                // SAFETY: the root signature is inside the pixel shader.
-                let root: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, &ps[..])? };
-                Ok(Pass { root, vs, ps, made: Mutex::default() })
-            };
-            made().inspect_err(|e| tracing::warn!(error = %e, "overlay: no blend pass, the menu is drawn solid")).ok()
-        })
-        .as_ref()
+    fn make_pass(device: &ID3D12Device) -> windows::core::Result<Pass> {
+        let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
+        let ps = crate::host::compile(SOURCE, s!("shade"), s!("ps_5_1"))?;
+        // SAFETY: the root signature is inside the pixel shader.
+        let root = unsafe { device.CreateRootSignature(0, &ps[..])? };
+        Ok(Pass { root, vs, ps, made: Mutex::default() })
     }
 
-    fn pipeline(host: &Host, pass: &Pass, format: DXGI_FORMAT) -> Option<ID3D12PipelineState> {
+    fn pass(host: &Host) -> Option<&'static Pass> {
+        static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+        PASS.get_or_init(|| make_pass(&host.device)
+            .inspect_err(|e| tracing::warn!(error = %e, "overlay: no blend pass, the menu is drawn solid"))
+            .ok())
+            .as_ref()
+    }
+
+    fn pipeline(device: &ID3D12Device, pass: &Pass, format: DXGI_FORMAT) -> Option<ID3D12PipelineState> {
         let mut made = pass.made.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, p)) = made.iter().find(|m| m.0 == format.0) {
             return p.clone();
@@ -815,7 +843,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 ..Default::default()
             };
-            host.device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc)
+            device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc)
         }
         .inspect_err(|e| tracing::warn!(error = %e, format = format.0, "overlay: no blend pipeline for this format"))
         .ok();
@@ -830,7 +858,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
 
     /// Whether a picture can be blended over a back buffer of `format`.
     pub(super) fn ready(host: &Host, format: DXGI_FORMAT) -> bool {
-        takes(format) && pass(host).is_some_and(|p| pipeline(host, p, format).is_some())
+        takes(format) && pass(host).is_some_and(|p| pipeline(&host.device, p, format).is_some())
     }
 
     /// Records `picture` (RGBA rows `pitch` bytes apart, `size` pixels)
@@ -851,11 +879,28 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             return false;
         }
         let Some(pass) = pass(host) else { return false };
-        let Some(pipeline) = pipeline(host, pass, format) else { return false };
+        let Some(pipeline) = pipeline(&host.device, pass, format) else { return false };
         let rtv = host.rtv(0, Some(back), None);
         let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
         let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active());
         let words = [at.0, at.1, pitch, linear, size.0.max(1), size.1.max(1), pq, crate::hdr::paper_white().to_bits()];
+        record_draw(list, back, picture, rtv, pass, &pipeline, (width, height), words);
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_draw(
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        picture: &ID3D12Resource,
+        rtv: D3D12_CPU_DESCRIPTOR_HANDLE,
+        pass: &Pass,
+        pipeline: &ID3D12PipelineState,
+        (width, height): (u32, u32),
+        words: [u32; 8],
+    ) {
+        let at = (words[0], words[1]);
+        let size = (words[4], words[5]);
         let rect = RECT {
             left: at.0 as i32,
             top: at.1 as i32,
@@ -866,7 +911,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         unsafe {
             list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
             list.SetGraphicsRootSignature(&pass.root);
-            list.SetPipelineState(&pipeline);
+            list.SetPipelineState(pipeline);
             list.SetGraphicsRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
             list.SetGraphicsRootShaderResourceView(1, picture.GetGPUVirtualAddress());
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
@@ -883,9 +928,30 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             list.DrawInstanced(3, 1, 0, 0);
             list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
         }
-        true
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_offscreen(
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        upload: &ID3D12Resource,
+        rtv: D3D12_CPU_DESCRIPTOR_HANDLE,
+        output: (u32, u32),
+        at: (u32, u32),
+        size: (u32, u32),
+    ) -> (ID3D12RootSignature, ID3D12PipelineState) {
+        let pass = make_pass(device).expect("compile the production overlay blend shader");
+        let pso = pipeline(device, &pass, DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
+        let words = [at.0, at.1, size.0 * 4, 0, size.0, size.1, 0, 0];
+        record_draw(list, back, upload, rtv, &pass, &pso, output, words);
+        (pass.root, pso)
     }
 }
+
+#[cfg(test)]
+mod hardware;
 
 /// The copy of the drawn panel into the back buffer (D3D12).
 mod copy {
@@ -909,6 +975,12 @@ mod copy {
         inset: u32,
         /// The buffer holds RGBA blended over the frame, not a texture copied.
         blend: bool,
+        ack: Option<super::PresentAck>,
+    }
+
+    pub(crate) struct Recorded {
+        pub(crate) keep: Vec<ID3D12Resource>,
+        pub(crate) ack: Option<super::PresentAck>,
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
@@ -951,14 +1023,20 @@ mod copy {
         format: DXGI_FORMAT,
         width: u32,
         height: u32,
-    ) -> Option<Vec<ID3D12Resource>> {
+    ) -> Option<Recorded> {
         let texel = texel(format)?;
-        let buffers: Vec<ID3D12Resource> = PLACES
-            .iter()
-            .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
-            .collect();
-        (!buffers.is_empty()).then_some(buffers)
+        let mut recorded = Recorded { keep: Vec::new(), ack: None };
+        for place in PLACES {
+            if SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire)
+                && let Some((buffer, ack)) = record_one(host, list, back, format, texel, width, height, place)
+            {
+                recorded.keep.push(buffer);
+                if place == Place::Middle {
+                    recorded.ack = ack;
+                }
+            }
+        }
+        (!recorded.keep.is_empty()).then_some(recorded)
     }
 
     /// [`record`] for the panel at `place`.
@@ -972,14 +1050,14 @@ mod copy {
         width: u32,
         height: u32,
         place: Place,
-    ) -> Option<ID3D12Resource> {
+    ) -> Option<(ID3D12Resource, Option<super::PresentAck>)> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let sq = squeeze_of(width, height);
         let output = (width, height, format.0, sq);
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false });
+        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false, ack: None });
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
         let draw = |panel: &Panel| {
             let (picture, inset) = match place {
@@ -997,7 +1075,7 @@ mod copy {
             };
             Some((squeeze(picture, fx, fy), inset))
         };
-        if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
+        if let Some((number, picture, inset, ack)) = picture(place, d.number, (width, height), (fx, fy), draw) {
             if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
                 let pitch = u64::from(picture.width) * 4;
                 let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
@@ -1017,7 +1095,9 @@ mod copy {
                 d.number = number;
                 d.inset = 0;
                 d.blend = true;
-                return blended(host, list, back, format, width, height, d, place);
+                d.ack = ack;
+                return blended(host, list, back, format, width, height, d, place)
+                    .map(|buffer| (buffer, d.ack.clone()));
             }
             d.blend = false;
             let pitch = (picture.width as u64 * texel.bytes() as u64)
@@ -1039,9 +1119,11 @@ mod copy {
             d.buffer = Some((resource, footprint));
             d.number = number;
             d.inset = inset;
+            d.ack = ack;
         }
         if d.blend {
-            return blended(host, list, back, format, width, height, d, place);
+            return blended(host, list, back, format, width, height, d, place)
+                .map(|buffer| (buffer, d.ack.clone()));
         }
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
@@ -1070,7 +1152,7 @@ mod copy {
         // holds the footprint at (x, y); the caller keeps the buffer until
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some(buffer.clone())
+        Some((buffer.clone(), d.ack.clone()))
     }
 
     /// The painted picture in `d`, blended over the middle of the output.
@@ -1156,5 +1238,27 @@ mod tests {
         let panel = Panel { columns: 30, rows: vec![row(&[(0, "RAM"), (24, "6.3 GB")])] }.fit(33);
         assert_eq!(panel.columns, 33);
         assert_eq!(columns(&panel.rows[0]), [0, 27]);
+    }
+}
+
+#[cfg(test)]
+mod acknowledgement_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use windows::Win32::Foundation::{E_FAIL, S_FALSE, S_OK};
+
+    #[test]
+    fn only_a_successful_visible_present_publishes_the_recorded_map() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let ack: PresentAck = {
+            let hits = hits.clone();
+            Arc::new(move || { hits.fetch_add(1, Ordering::Relaxed); })
+        };
+        acknowledge(E_FAIL, Some(ack.clone()));
+        acknowledge(S_FALSE, Some(ack.clone()));
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+        acknowledge(S_OK, Some(ack));
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
     }
 }
