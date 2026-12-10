@@ -1275,6 +1275,7 @@ extern "system" fn present(
             .filter_map(|(_, plane)| crate::resource::host_copy(unsafe { *plane.resources }))
             .collect();
         let reflex = crate::reflex::present_begin();
+        crate::ab::shown();
         let shown = host.present(&texture, &over, frame);
         crate::reflex::present_end(reflex);
         #[cfg(feature = "diagnostics")]
@@ -1288,6 +1289,8 @@ extern "system" fn present(
     if let Some(hook) = ON_PRESENT.get() {
         hook();
     }
+    // `LEONIDA_AB`: the phase's frame, and the next phase's switches at its start.
+    crate::ab::presented(|_, _, _| {});
     // The profiler's frame: from present to present.
     leonida_tracy::frame_mark();
     S_OK

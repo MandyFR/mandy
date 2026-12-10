@@ -577,6 +577,10 @@ struct Guards {
 /// 286 with 20 ms, the frame rate after it unchanged; 50 ms cut as many
 /// but cost 1.4 fps.
 fn hot() -> Option<std::time::Duration> {
+    // `LEONIDA_AB=<s>,LEONIDA_GUARD_HOT`: its phases off rest as without it.
+    if crate::ab::pick("LEONIDA_GUARD_HOT") == Some(false) {
+        return None;
+    }
     static HOT: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
     *HOT.get_or_init(|| {
         let given = std::env::var("LEONIDA_GUARD_HOT").ok().and_then(|v| v.trim().parse::<f64>().ok());
