@@ -57,6 +57,14 @@ pub(crate) fn opt_release_held() -> bool {
     )
 }
 
+/// Whether the pass over the buffer views shaders pick by index keeps its
+/// slots and its per-copy spans from pass to pass, skipping unchanged slots.
+#[inline]
+pub(crate) fn opt_heap_spans() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LEONIDA_OPT_HEAP_SPANS", "cached heap buffer view spans")
+}
+
 /// Whether to install the detour of the title's spinning fence wait on
 /// supported builds (`LEONIDA_OPT_FENCE_WAIT`).
 pub fn opt_fence_wait() -> bool {
