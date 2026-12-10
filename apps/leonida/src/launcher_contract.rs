@@ -12,7 +12,8 @@
 //! `@progress <pipelines|shaders> <made> <all> <seconds left>`;
 //! `precompile_start` reads `<n> pipelines known, … bad; <n> to make, <n>
 //! processes`; `precompile_end` reads `<n> made in <s> s (` and `The pipeline
-//! list is made`; `first_start_note` reads the `pipelines:` notes.
+//! list is made`; `first_start_note` reads six prefixes, fixed below with the
+//! `say!` that writes each.
 
 const WARM: &str = include_str!("warm.rs");
 const FIRST_START: &str = include_str!("first_start.rs");
@@ -49,7 +50,8 @@ fn the_made_line_is_the_one_the_launcher_reads() {
     );
 }
 
-/// The pipeline blobs' line, also read by `precompile_end`.
+/// The pipeline blobs' line. No launcher parser reads it today; the launcher's
+/// side asserts that it is *not* an end, so adding a reader shows up there.
 #[test]
 fn the_blobs_line_is_the_one_the_launcher_reads() {
     assert!(
@@ -67,26 +69,50 @@ fn the_list_made_note_is_the_one_the_launcher_reads() {
     );
 }
 
-/// The start with nothing to make: `precompile_start` returns `Some(0)` for it.
+/// A start with nothing to make. `first_start_note` reads it (its prefix
+/// `pipelines: the list was made before`), not `precompile_start`, which looks
+/// for ` pipelines known, `. The `({} ms)` form is the one the launcher's
+/// prefix sees, so it is pinned here and not through the tests' own text.
 #[test]
 fn the_nothing_to_make_line_is_the_one_the_launcher_reads() {
     assert!(
-        FIRST_START.contains("\"pipelines: the list was made before, nothing to make\""),
-        "first_start.rs no longer writes the nothing-to-make line"
+        FIRST_START.contains("const NOTHING_DUE: &str = \"pipelines: the list was made before, nothing to make\";"),
+        "first_start.rs no longer declares the nothing-to-make note"
     );
     assert!(
-        FIRST_START.contains("\"pipelines: the list was made before, nothing to make (\"")
-            || FIRST_START.contains("nothing to make ("),
-        "first_start.rs no longer writes the nothing-to-make line's ( seconds ) form"
+        FIRST_START.contains("\"{NOTHING_DUE} ({} ms)\""),
+        "first_start.rs no longer writes the nothing-to-make note with (ms)"
     );
 }
 
 /// The note a run writes when it met pipelines the list did not have:
-/// `first_start_note` reads it.
+/// `first_start_note` reads it, through its prefix.
 #[test]
 fn the_met_pipelines_note_is_the_one_the_launcher_reads() {
     assert!(
-        FIRST_START.contains("\"pipelines: the game met pipelines while playing that are not made yet\""),
-        "first_start.rs no longer writes the met-pipelines note"
+        FIRST_START.contains("const MET_DUE: &str = \"pipelines: the game met pipelines while playing that are not made yet\";"),
+        "first_start.rs no longer declares the met-pipelines note"
+    );
+    assert!(
+        FIRST_START.contains("\"{MET_DUE}: {n}\""),
+        "first_start.rs no longer writes the met-pipelines note with its count"
+    );
+}
+
+/// The other three prefixes `first_start_note` matches, each with the `say!`
+/// that writes it.
+#[test]
+fn the_other_first_start_notes_are_the_ones_the_launcher_reads() {
+    assert!(
+        FIRST_START.contains("say!(\"First start with this pipeline list: every pipeline is made now"),
+        "first_start.rs no longer writes the first-start note"
+    );
+    assert!(
+        FIRST_START.contains("say!(\"The pipeline list's precompile failed twice on this PC"),
+        "first_start.rs no longer writes the gave-up note"
+    );
+    assert!(
+        FIRST_START.contains("say!(\"Another first start is making this folder's pipelines"),
+        "first_start.rs no longer writes the waiting-for-another-start note"
     );
 }
