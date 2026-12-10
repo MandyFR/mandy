@@ -6,30 +6,52 @@
 //! cursor's row, in straight alpha, so that the frame shows through what
 //! the menu leaves clear (the vehicle inset among it).
 //!
+//! The conversion to straight alpha (a few milliseconds for a 4K menu) is
+//! done by a thread of this module's, not by the present.
+//!
 //! While the menu is closed a present reads one flag ([`leonida_menu::is_open`]).
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Once};
 
 use leonida_menu::paint::{LEFT, Layers, TOP};
 
-/// The version of the picture handed to the overlay (0: none yet).
+/// The version of the picture last asked to be shown (0: none).
 static SHOWN: AtomicU64 = AtomicU64::new(0);
-/// Whether the overlay holds the menu.
-static UP: AtomicBool = AtomicBool::new(false);
+
+/// What the converting thread is to show next, and whether the overlay holds
+/// the menu: held while the overlay is told to show or to hide, so a
+/// picture converted late never shows after the menu was hidden.
+struct State {
+    next: Option<(u64, Arc<Layers>)>,
+    up: bool,
+}
+
+static STATE: Mutex<State> = Mutex::new(State {
+    next: None,
+    up: false,
+});
+static WORK: Condvar = Condvar::new();
+
+fn state() -> std::sync::MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// For each present of an output `height` lines high: starts the menu's
 /// thread the first time, and shows, moves or hides its picture.
 pub(crate) fn present(height: u32) {
     leonida_menu::start();
     let Some(frame) = leonida_menu::frame(height) else {
-        if UP.swap(false, Ordering::Relaxed) {
-            super::hide_right();
-            SHOWN.store(0, Ordering::Relaxed);
+        if SHOWN.swap(0, Ordering::Relaxed) != 0 {
+            let mut s = state();
+            s.next = None;
+            if std::mem::take(&mut s.up) {
+                super::hide_right();
+            }
         }
         return;
     };
-    if SHOWN.swap(frame.version, Ordering::Relaxed) == frame.version && UP.load(Ordering::Relaxed) {
+    if SHOWN.swap(frame.version, Ordering::Relaxed) == frame.version {
         return;
     }
     let layers = frame.layers;
@@ -37,9 +59,41 @@ pub(crate) fn present(height: u32) {
     if w == 0 || h == 0 || layers.pixels.len() != (2 * w * h * 4) as usize {
         return;
     }
-    let pixels: Arc<Vec<[u8; 4]>> = Arc::new(straight(&layers));
-    super::show_painted_at_right(Arc::new(move |_, _| Some((w, h, pixels.as_ref().clone()))));
-    UP.store(true, Ordering::Relaxed);
+    start_converting();
+    state().next = Some((frame.version, layers));
+    WORK.notify_one();
+}
+
+/// The thread that turns each new picture straight and hands it to the
+/// overlay, unless a newer one came or the menu closed meanwhile.
+fn start_converting() {
+    static START: Once = Once::new();
+    START.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("trainer menu picture".into())
+            .spawn(|| {
+                loop {
+                    let (version, layers) = {
+                        let mut s = state();
+                        loop {
+                            if let Some(next) = s.next.take() {
+                                break next;
+                            }
+                            s = WORK.wait(s).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    let pixels: Arc<Vec<[u8; 4]>> = Arc::new(straight(&layers));
+                    let (w, h) = (layers.width, layers.height);
+                    let mut s = state();
+                    if s.next.is_none() && SHOWN.load(Ordering::Relaxed) == version {
+                        super::show_painted_at_right(Arc::new(move |_, _| {
+                            Some((w, h, pixels.as_ref().clone()))
+                        }));
+                        s.up = true;
+                    }
+                }
+            });
+    });
 }
 
 /// The menu's picture as one layer of straight RGBA: the highlighted layer

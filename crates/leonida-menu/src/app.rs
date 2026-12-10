@@ -241,12 +241,14 @@ fn run() {
     let mut pad_kept = 0u16;
     loop {
         let now = Instant::now();
-        // The keyboard is read with one of our windows in front, and not
-        // while something else of ours has it (the F1 settings menu).
-        let focused = crate::poll::focused() && !knobs::keyboard_elsewhere();
-        // The pad too, while the F1 settings menu has the input.
-        let pad = if knobs::keyboard_elsewhere() { 0 } else { pads.buttons() };
-        let held = if focused {
+        // The keyboard is read with one of our windows in front. While
+        // something else of ours has the input (the F1 settings menu), the
+        // presses are still followed, so a key or button that closes it is
+        // not a new press here once it is let go of, but none is acted on.
+        let away = knobs::keyboard_elsewhere();
+        let focused = crate::poll::focused() && !away;
+        let pad = pads.buttons();
+        let held = if crate::poll::focused() {
             Held::of_keys(crate::poll::held_keys())
         } else {
             Held::default()
@@ -254,7 +256,9 @@ fn run() {
         let held = held.union(Held::of_pad(pad));
         let mut changed = false;
         for input in keys.step(held, now) {
-            changed |= app.handle(input);
+            if !away {
+                changed |= app.handle(input);
+            }
         }
         changed |= app.refresh_mods();
         let open = app.menu.is_open();
