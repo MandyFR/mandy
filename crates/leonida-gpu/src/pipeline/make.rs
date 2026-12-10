@@ -2692,15 +2692,34 @@ mod tests {
     /// and the pipelines that use them are passed over.
     #[test]
     fn every_worker_holds_a_leaving_guard() {
+        assert_eq!(worker_guard_before_loop(include_str!("make.rs")), Ok(()));
+    }
+
+    /// The check reads code, not comments: a guard whose line is commented
+    /// out is no guard.
+    #[test]
+    fn a_commented_out_leaving_guard_does_not_count() {
         let source = include_str!("make.rs");
-        let start = source.find("\nfn workers() -> bool {").expect("fn workers");
-        let end = start + 1 + source[start + 1..].find("\n}").expect("its end");
-        let body = &source[start..end];
-        let spawn = body.find(".spawn(move ||").expect("the worker thread");
+        let guard = "let _leaving = Leaving {";
+        let at = source.find(guard).expect("the worker's guard");
+        let commented = format!("{}// {}", &source[..at], &source[at..]);
+        assert_eq!(worker_guard_before_loop(&commented), Err("the worker body declares a Leaving guard"));
+    }
+
+    /// Whether `source`'s worker body declares its [`Leaving`] guard before
+    /// its loop, `//` comment lines left out; the error names what is
+    /// missing.
+    fn worker_guard_before_loop(source: &str) -> Result<(), &'static str> {
+        let code: Vec<&str> = source.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+        let code = code.join("\n");
+        let start = code.find("\nfn workers() -> bool {").ok_or("fn workers")?;
+        let end = start + 1 + code[start + 1..].find("\n}").ok_or("its end")?;
+        let body = &code[start..end];
+        let spawn = body.find(".spawn(move ||").ok_or("the worker thread")?;
         let worker = &body[spawn..];
-        let guard = worker.find("let _leaving = Leaving {").expect("the worker body declares a Leaving guard");
-        let first_loop = worker.find("loop {").expect("the worker's loop");
-        assert!(guard < first_loop, "the guard is declared before the worker's loop");
+        let guard = worker.find("let _leaving = Leaving {").ok_or("the worker body declares a Leaving guard")?;
+        let first_loop = worker.find("loop {").ok_or("the worker's loop")?;
+        if guard < first_loop { Ok(()) } else { Err("the guard is declared before the worker's loop") }
     }
 
     #[test]
