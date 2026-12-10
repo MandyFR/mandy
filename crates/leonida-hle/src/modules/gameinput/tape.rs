@@ -20,7 +20,9 @@
 //!
 //! On this base the tape wraps the host's input ([`wrap`], over `LEONIDA_INPUT_SCRIPT`'s): slots 0-3 are the
 //! host pads as read, 4 the pad the keys make (the stand-in), which the hub presses into every pad there is.
-//! On replay the taped stand-in is pressed into slot 0, or is slot 0 where the tape has no pad.
+//! On replay the taped stand-in is pressed into slot 0, or is slot 0 where the tape has no pad. A replayed tape
+//! replaces `LEONIDA_INPUT_SCRIPT`'s pads too. A tape with no reading at all is not played (a warning, the run
+//! plays live), and a first step over an hour in is warned of (a tape written in decimal, likely).
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -30,6 +32,9 @@ use super::{KeyState, PADS, PadState, Rumbler, Source};
 
 /// The pad devices the title can see: the host slots, then the keyboard's stand-in.
 pub(super) type Pads = [Option<PadState>; PADS + 1];
+
+/// A first step later than this (an hour) is warned of: likely a tape written in decimal.
+const FIRST_PLAUSIBLE_MS: u64 = 3_600_000;
 
 const HEADER: &str = "# leonida pad tape: ms slot buttons lt rt lx ly rx ry (hex, floats as bits); `ms slot -`: no pad";
 
@@ -131,6 +136,25 @@ impl Replay {
                 lines = bad.len(),
                 first = *first,
                 "input replay: lines that are not a step (nor `wait`), skipped"
+            );
+        }
+        // A tape with no reading at all (empty, or every line refused) would leave the live pads while the run
+        // believes it is taped: not played, said so, and the run plays live.
+        let Some(first) = steps.iter().find_map(|s| match s {
+            Step::Set { ms, .. } => Some(*ms),
+            Step::Wait => None,
+        }) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "no step read; the run plays live",
+            ));
+        };
+        // Times are hexadecimal: a tape written in decimal reads some ten times later, its first step
+        // perhaps never due.
+        if first > FIRST_PLAUSIBLE_MS {
+            tracing::warn!(
+                first_ms = first,
+                "input replay: the first step is over an hour in (times are hexadecimal milliseconds)"
             );
         }
         tracing::info!(path = %path.display(), steps = steps.len(), "input replayed from a file");
@@ -450,6 +474,25 @@ mod tests {
         // Slot 5, a short and a long reading, a bad time, a bad word: never a disconnect.
         assert_eq!(bad.len(), 5);
         assert_eq!(bad[0], "10 5 -");
+    }
+
+    #[test]
+    fn a_tape_with_no_reading_is_not_played() {
+        let dir = TempDir::new();
+        for (name, text) in [
+            ("empty", ""),
+            ("comments", "# a note\n\nwait\n"),
+            ("refused", "WAIT\n10 9 -\n"),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            let e = Tape::replay(&path).err().expect(name);
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{name}");
+        }
+        // A late first step (decimal written as hex) is still played, only warned of.
+        let path = dir.path().join("late");
+        std::fs::write(&path, "60000 0 -\n").unwrap();
+        assert!(Tape::replay(&path).is_ok());
     }
 
     #[test]
