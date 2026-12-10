@@ -1351,3 +1351,57 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         );
     }
 }
+
+/// The other side of the contract: the lines `apps/leonida` writes, fed to
+/// the parsers here. `apps/leonida/src/launcher_contract.rs` fixes the same
+/// text on its side; who changes one line changes both, or one of the two
+/// tests fails.
+#[cfg(test)]
+mod launcher_contract {
+    use super::{first_start_note, precompile_end, precompile_progress, precompile_start};
+
+    #[test]
+    fn the_progress_line_is_read() {
+        assert_eq!(
+            precompile_progress("@progress pipelines 120 93505 340"),
+            Some(("pipelines", 120, 93505, 340))
+        );
+        assert_eq!(
+            precompile_progress("@progress shaders 2048 65536 0"),
+            Some(("shaders", 2048, 65536, 0))
+        );
+    }
+
+    #[test]
+    fn the_known_line_is_read_and_counts_what_is_left() {
+        let line = "94112 pipelines known, 36709 made before (a list), 0 bad; 57403 to make, 14 processes";
+        assert_eq!(precompile_start(line), Some(57403));
+        let done = "94112 pipelines known, 94112 made before (a list), 0 bad; 0 to make, 14 processes";
+        assert_eq!(precompile_start(done), Some(0));
+    }
+
+    #[test]
+    fn the_summary_line_ends_a_precompile() {
+        assert!(precompile_end(
+            "94112 made in 377 s (3 have no host pipeline, 0 ended their process); ms each: median 4.0"
+        ));
+        // Written by warm.rs, but no launcher parser reads it today: kept
+        // false here so that adding a reader is a visible change on both sides.
+        assert!(!precompile_end(
+            "90000 of 94112 kept as pipeline blobs, in 36 s"
+        ));
+        assert!(precompile_end(
+            "The pipeline list is made: later starts make only what is missing."
+        ));
+    }
+
+    #[test]
+    fn the_first_start_notes_are_read() {
+        assert!(first_start_note(
+            "pipelines: the game met pipelines while playing that are not made yet: 12"
+        ));
+        assert!(first_start_note(
+            "pipelines: the list was made before, nothing to make (605 ms)"
+        ));
+    }
+}
