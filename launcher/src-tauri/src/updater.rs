@@ -453,6 +453,8 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
             "mandy.exe" | "leonida.exe" | "mandy-launcher.exe" | "LICENSE" | "README.md"
             // Microsoft's Visual C++ runtime, shipped beside leonida.exe (app-local copy): the game's own imports.
             | "vcruntime140.dll" | "vcruntime140_1.dll" | "msvcp140.dll"
+            // The shipped pipeline list (recipes, no shader code), made before the game on a first start.
+            | "pipeline-recipes.bin"
             | "CHANGELOG.md",
             None,
         ) => Some(clean),
@@ -712,6 +714,7 @@ mod tests {
         }
         assert_eq!(allowed_release_entry("msvcp140_atomic_wait.dll"), None);
         assert_eq!(allowed_release_entry("bin/vcruntime140.dll"), None);
+        assert_eq!(allowed_release_entry("pipeline-recipes.bin"), Some(PathBuf::from("pipeline-recipes.bin")));
     }
 
     #[test]
