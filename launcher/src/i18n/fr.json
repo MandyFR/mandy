@@ -811,8 +811,5 @@
   "Raised for leonida.exe (no 0x887A0005 device resets from a full heap).": "Augmenté pour leonida.exe (pas de perte de périphérique 0x887A0005 due à un tas plein).",
   "Turned off: DLSS Frame Generation may not start.": "Désactivé : la génération d’images DLSS peut ne pas démarrer.",
   "Windows default.": "Réglage par défaut de Windows.",
-  "Installed.": "Installé.",
-  "Microsoft Visual C++ runtime": "Runtime Visual C++ de Microsoft",
-  "Missing: leonida.exe cannot start without it. PLAY installs it too.": "Absent : leonida.exe ne peut pas démarrer sans lui. JOUER l’installe aussi.",
   "Pipelines · {done} / {total}": "Pipelines · {done} / {total}"
 }

@@ -356,16 +356,6 @@ fn check_gpu_preference(facts: &Facts, exe: &Path) -> Option<Check> {
     })
 }
 
-fn check_vcredist() -> Check {
-    let title = "Microsoft Visual C++ runtime";
-    if crate::vcredist::installed() {
-        Check::new("vcredist", title, Status::Ok, "Installed.")
-    } else {
-        Check::new("vcredist", title, Status::Bad, "Missing: leonida.exe cannot start without it. PLAY installs it too.")
-            .fix("Install", true, false)
-    }
-}
-
 fn check_hags(facts: &Facts) -> Option<Check> {
     if facts.vendor != 0x10de {
         return None;
@@ -504,7 +494,6 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     checks.push(check_pagefile(&facts));
     checks.extend(check_nvprofile(&facts, exe, root));
     checks.extend(check_gpu_preference(&facts, exe));
-    checks.push(check_vcredist());
     checks.extend(check_hags(&facts));
     checks.push(check_game_files(&config.paths.game_dir));
     checks.push(check_controllers(&procs));
@@ -529,13 +518,6 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
                 "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers' -Name HwSchMode -Type DWord -Value 2",
             )?;
             Ok("Hardware-accelerated GPU scheduling turned on. Restart Windows to apply it.".into())
-        }
-        "vcredist" => {
-            if crate::vcredist::install()? {
-                Ok("Microsoft's Visual C++ runtime is installed. Restart Windows to finish it.".into())
-            } else {
-                Ok("Microsoft's Visual C++ runtime is installed.".into())
-            }
         }
         "nvprofile" => {
             // Asked on purpose: a prompt declined at PLAY is asked again from here on.

@@ -127,21 +127,6 @@ pub(crate) fn run_nvprofile_elevated(_exe: &Path, _root: &Path, _mb: u32) -> Opt
     None
 }
 
-/// Before PLAY: Microsoft's Visual C++ runtime, which leonida.exe cannot start without, installed when missing
-/// (Windows asks once). The game is started either way: without it Windows says which DLL is missing.
-fn ensure_vcredist(output: &mut Output) {
-    if crate::vcredist::installed() {
-        return;
-    }
-    output.message("Installing Microsoft's Visual C++ runtime (Windows asks)…");
-    output.note("leonida.exe needs Microsoft's Visual C++ runtime, which is not on this PC: installing it.");
-    match crate::vcredist::install() {
-        Ok(false) => output.note("Microsoft's Visual C++ runtime is installed."),
-        Ok(true) => output.note("Microsoft's Visual C++ runtime is installed; Windows wants a restart to finish it."),
-        Err(error) => output.note(format!("{error:#} The game cannot start without it: Prepare the PC installs it.")),
-    }
-}
-
 /// Before PLAY, as Mandy's play script did: on an NVIDIA card whose heap is not raised yet, Windows' administrator
 /// prompt asks to raise it (1 GiB, 2 GiB above 8 GB). The game starts whatever the answer; a declined prompt is not
 /// asked again until nv-heap-declined.txt is deleted (Prepare the PC's button asks again). LEONIDA_NV_PROFILE=0:
@@ -700,7 +685,6 @@ impl Runner {
         let kind = output.status.kind;
         match kind {
             Kind::Play => {
-                ensure_vcredist(output);
                 ensure_nvprofile(&config.paths.leonida_exe, root, output);
             }
             Kind::Shaders => {
