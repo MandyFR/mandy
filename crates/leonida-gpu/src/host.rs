@@ -3456,6 +3456,9 @@ pub(crate) struct HostList {
     /// (`crate::barriers::Marks`).
     #[cfg(feature = "diagnostics")]
     barrier_marks: Mutex<crate::barriers::Marks>,
+    /// Diagnostics: first-use ledger for this list (texture first use).
+    #[cfg(feature = "diagnostics")]
+    first_use: Mutex<crate::texture_first_use::Recording>,
 }
 
 /// An allocator and a closed list of their own (the card copies' lists,
@@ -7893,6 +7896,8 @@ impl Host {
                 stamps: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
                 barrier_marks: Mutex::default(),
+                #[cfg(feature = "diagnostics")]
+                first_use: Mutex::default(),
             })
         }
     }
@@ -8781,7 +8786,8 @@ impl Host {
     /// lists submitted so far left it in to the copy destination layout
     /// where those do not hold a copy's write (`crate::barriers::bracket`),
     /// copies every upload in event order, and takes it back.
-    fn object_send(&self, number: u64) {
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+    fn object_send(&self, number: u64, submitted: &mut [u64; 2]) {
         let _zone = leonida_tracy::zone!("object_send");
         let uploads = crate::texevents::take_objects();
         if uploads.is_empty() {
@@ -8837,6 +8843,22 @@ impl Host {
         };
         if let Err(e) = sent {
             fail(format_args!("the texture events' uploads into texture objects could not be sent ({e})"));
+        }
+        #[cfg(feature = "diagnostics")]
+        if uploads.iter().any(|u| u.host.first_use_id != 0) {
+            if let Ok(fence) = self.signal(submitted, crate::queues::GRAPHICS) {
+                crate::texture_first_use::submitted(
+                    crate::queues::GRAPHICS,
+                    fence,
+                    uploads.iter().filter_map(|u| {
+                        use crate::texture_first_use::Event;
+                        let texture = u.host.first_use_id;
+                        (texture != 0).then_some(if u.full { Event::Upload { texture } } else { Event::Invalidate { texture } })
+                    }),
+                );
+            } else {
+                crate::texture_first_use::lost();
+            }
         }
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
@@ -10124,7 +10146,7 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
-        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2]);
+        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2], None);
     }
 
     /// Host queue `queue` runs nothing sent to it from here on before the
@@ -10627,7 +10649,7 @@ impl Host {
         late_threads();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, true, false, queue, after)
+            self.submit(&runs, true, false, queue, after, None)
         };
         let Some((submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -10713,7 +10735,26 @@ impl Host {
     /// them finishes before the present copy runs. The caller keeps the
     /// list and does not reset it before the submission whose number comes
     /// back has finished ([`FINISHED`]).
-    fn execute_own(&self, list: &HostList, textures: impl IntoIterator<Item = usize>) -> u64 {
+    fn execute_present_copy(&self, copy: &HostList) -> [u64; 2] {
+        let mut marks = [0; 2];
+        let _ = self.submit(&[copy], false, false, crate::queues::GRAPHICS, [0; 2], Some(&mut marks));
+        marks
+    }
+
+    fn present_compute_cutoff(&self, submitted: &[u64; 2]) -> u64 {
+        #[cfg(feature = "diagnostics")]
+        if crate::texture_first_use::enabled() {
+            // SAFETY: this is this host's private compute queue fence.
+            let completed = unsafe { self.fences[crate::queues::COMPUTE].GetCompletedValue() };
+            if completed != u64::MAX {
+                return submitted[crate::queues::COMPUTE].min(completed);
+            }
+        }
+        let _ = submitted;
+        0
+    }
+
+    fn execute_own(&self, list: &HostList, textures: impl IntoIterator<Item = usize>) -> (u64, [u64; 2]) {
         late_threads();
         self.sweep(true);
         let active = enter_submit_guard();
@@ -10722,8 +10763,11 @@ impl Host {
         submitting(1, 1);
         let number = active.advance_started();
         crate::queues::submitted(crate::queues::GRAPHICS);
-        self.object_send(number);
+        self.object_send(number, &mut submitted);
         let from = submitted[crate::queues::GRAPHICS];
+        let real = list.list.cast().ok();
+        let copy_sent = real.is_some();
+        let compute_before = self.present_compute_cutoff(&submitted);
         let mut touch = Touch { from, ..Touch::default() };
         if self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0 {
             for key in textures {
@@ -10732,13 +10776,15 @@ impl Host {
             self.graphics_lists(&touch, 0);
         }
         let fence = crate::submitzones::host(|| {
-            self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[list.list.cast().ok()])
+            self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[real])
         });
         self.card_sent(crate::queues::GRAPHICS);
         let fence = match fence {
             Ok(fence) => fence,
             Err(e) => fail(format_args!("the present's copy could not be sent and followed by a signal ({e})")),
         };
+        let graphics_copy_signal = if copy_sent { fence } else { 0 };
+        let copy_marks = [graphics_copy_signal, compute_before];
         let layers = crate::cardzones::layers_sent(1, crate::queues::GRAPHICS);
         let sent_at = crate::cardzones::sent_at();
         submitting(0, 0);
@@ -10765,7 +10811,7 @@ impl Host {
         LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
         drop(submitted);
-        number
+        (number, copy_marks)
     }
 
     /// Runs [`sweep`] outside `self.submitted.lock()` before a submission starts:
@@ -10821,6 +10867,7 @@ impl Host {
         own: bool,
         queue: usize,
         after: [u64; 2],
+        capture: Option<&mut [u64; 2]>,
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
@@ -10909,7 +10956,7 @@ impl Host {
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
-        self.object_send(this_submission);
+        self.object_send(this_submission, &mut submitted);
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -11016,6 +11063,23 @@ impl Host {
         let mut ends: Vec<usize> = Vec::new();
         let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
+        #[cfg(feature = "diagnostics")]
+        let mut first_use_lists: Vec<&HostList> = Vec::new();
+        #[cfg(feature = "diagnostics")]
+        let first_use_events = |lists: &[&HostList]| -> Option<Vec<crate::texture_first_use::Event>> {
+            let mut combined = Vec::new();
+            for list in lists {
+                let recording = list.first_use.lock().unwrap_or_else(|e| e.into_inner());
+                match recording.snapshot() {
+                    Some(mut events) => combined.append(&mut events),
+                    None => {
+                        crate::texture_first_use::lost();
+                        return None;
+                    }
+                }
+            }
+            Some(combined)
+        };
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
@@ -11081,7 +11145,12 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
-                lists.push(list.list.cast().ok());
+                let real = list.list.cast().ok();
+                #[cfg(feature = "diagnostics")]
+                if real.is_some() && crate::texture_first_use::enabled() {
+                    first_use_lists.push(list);
+                }
+                lists.push(real);
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
@@ -11268,7 +11337,15 @@ impl Host {
             self.card_sent(queue);
             crate::submitzones::to(crate::submitzones::Place::After);
             let (marks, fence) = match signalled {
-                Ok(sent) => sent,
+                Ok(sent) => {
+                    #[cfg(feature = "diagnostics")]
+                    if crate::texture_first_use::enabled() {
+                        if let Some(events) = first_use_events(&first_use_lists) {
+                            crate::texture_first_use::submitted(queue, sent.1, events);
+                        }
+                    }
+                    sent
+                }
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
             let mut closed: Vec<Closed> = Vec::new();
@@ -11340,6 +11417,7 @@ impl Host {
         crate::vmcalls::set(crate::vmcalls::Phase::Card);
         // Behind every copy the copy queue was sent so far, as above.
         self.behind_copies(crate::queues::GRAPHICS);
+        let mut copy_capture = capture.map(|out| (out, self.present_compute_cutoff(&submitted)));
         for (i, group) in groups.iter().enumerate() {
             let _zone = leonida_tracy::zone!("synchronous submission: run and wait");
             let started = std::time::Instant::now();
@@ -11351,6 +11429,11 @@ impl Host {
                 });
                 match waited {
                     Ok(()) => {
+                        if let Some((out, compute_before)) = &mut copy_capture
+                            && group.iter().any(Option::is_some)
+                        {
+                            **out = [submitted[crate::queues::GRAPHICS], *compute_before];
+                        }
                         working(false);
                         #[cfg(feature = "diagnostics")]
                         let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
@@ -11424,6 +11507,12 @@ impl Host {
                 }
             }
             let _ = (i, started);
+        }
+        #[cfg(feature = "diagnostics")]
+        if crate::texture_first_use::enabled() {
+            if let Some(events) = first_use_events(&first_use_lists) {
+                crate::texture_first_use::submitted(crate::queues::GRAPHICS, submitted[crate::queues::GRAPHICS], events);
+            }
         }
         let _ = &firsts;
         crate::cardzones::layers_unread();
@@ -11957,6 +12046,33 @@ impl HostList {
         }
     }
 
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn first_use_begin(&self) {
+        let enabled = crate::texture_first_use::enabled();
+        if !enabled {
+            return;
+        }
+        self.first_use.lock().unwrap_or_else(|e| e.into_inner()).begin();
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn first_use_candidate(&self, id: u64) {
+        let enabled = crate::texture_first_use::enabled();
+        if !enabled {
+            return;
+        }
+        self.first_use.lock().unwrap_or_else(|e| e.into_inner()).candidate(id);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn first_use_end(&self, ok: bool) {
+        let enabled = crate::texture_first_use::enabled();
+        if !enabled {
+            return;
+        }
+        self.first_use.lock().unwrap_or_else(|e| e.into_inner()).end(ok);
+    }
+
     /// What the list kept for its last recording goes. Only after the
     /// list's last submission finished.
     fn clear(&self) {
@@ -11971,6 +12087,10 @@ impl HostList {
         }
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
+        #[cfg(feature = "diagnostics")]
+        if crate::texture_first_use::enabled() {
+            self.first_use.lock().unwrap_or_else(|e| e.into_inner()).reset();
+        }
         crate::query::reset(self);
         self.zones.reset();
         self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -12032,6 +12152,10 @@ impl HostList {
         // (By what the title asks: unordered access to a depth texture,
         // which its host copy's flags do not allow, writes its twin.)
         let write = wanted & WRITE_STATES != 0;
+        #[cfg(feature = "diagnostics")]
+        if legal & WRITE_STATES != 0 && copy.first_use_id != 0 {
+            self.first_use.lock().unwrap_or_else(|e| e.into_inner()).invalidate(copy.first_use_id);
+        }
         let class = use_class(wanted);
         let (before, _new) = {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
@@ -17325,17 +17449,17 @@ impl Host {
             }
             crate::cardzones::layer_close(list);
             copy.close();
-            let flown = match slot {
+            let (flown, _copy_marks) = match slot {
                 Some(i) => {
                     let textures = std::iter::once(std::ptr::from_ref(shown) as usize)
                         .chain(over.iter().map(|plane| std::ptr::from_ref(plane.0) as usize));
-                    let flown = self.execute_own(copy, textures);
+                    let (flown, copy_marks) = self.execute_own(copy, textures);
                     p.ahead[i].1 = flown;
-                    flown
+                    (flown, copy_marks)
                 }
                 None => {
-                    self.execute(&[copy]);
-                    0
+                    let copy_marks = self.execute_present_copy(copy);
+                    (0, copy_marks)
                 }
             };
             #[cfg(feature = "diagnostics")]
@@ -17355,6 +17479,12 @@ impl Host {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
                 let result = p.swap_chain.Present(0, present_flags());
+                #[cfg(feature = "diagnostics")]
+                if _copy_marks[0] != 0 && crate::texture_first_use::enabled() {
+                    let cutoffs = _copy_marks;
+                    let completed = self.fences.each_ref().map(|f| f.GetCompletedValue());
+                    crate::texture_first_use::presented(frame, result.0 == 0, cutoffs, completed);
+                }
                 presented(result);
                 crate::overlay::acknowledge(result, overlay_ack);
                 if streamline {
@@ -19501,6 +19631,8 @@ pub(crate) mod pix_test_support {
             stamps: OnceLock::new(),
             #[cfg(feature = "diagnostics")]
             barrier_marks: Mutex::default(),
+            #[cfg(feature = "diagnostics")]
+            first_use: Mutex::default(),
         };
         (host_list, MockListLog { ops, failures })
     }
@@ -19685,3 +19817,7 @@ mod fault_address_tests {
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
     }
 }
+
+#[cfg(all(test, feature = "diagnostics"))]
+#[path = "texture_first_use/gpu_fixture.rs"]
+mod first_use_gpu_fixture;
