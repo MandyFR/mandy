@@ -30,6 +30,7 @@ pub mod gdi;
 pub mod hud;
 pub mod i18n;
 mod i18n_table;
+mod mark;
 pub mod input;
 pub mod knobs;
 pub mod model;

@@ -53,7 +53,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
 
-const INTERPOSER: &str = "sl.interposer.dll";
+pub(crate) const INTERPOSER: &str = "sl.interposer.dll";
 /// The project id NGX is given (engine "custom", no NVIDIA application id).
 const PROJECT_ID: &CStr = c"4e1b7a3c-52d9-4f60-8c2e-91a7d3b5f04c";
 const ENGINE_VERSION: &CStr = c"leonida 0.1";
@@ -219,7 +219,7 @@ fn usual_dirs() -> Vec<PathBuf> {
 
 /// What Streamline loads from its folder for frame generation, besides the
 /// interposer: the plugins of the features [`init`] asks for.
-const PLUGINS: [&str; 4] = ["sl.common.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll"];
+pub(crate) const PLUGINS: [&str; 4] = ["sl.common.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll"];
 
 /// A file of Streamline's that is not there, and the folders it was looked
 /// for in.
@@ -837,6 +837,39 @@ static TAGGED: AtomicU64 = AtomicU64::new(0);
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
+/// Consecutive presents, frame generation on, at which DLSS-G reported no
+/// generated frame shown ([`quiet_step`]).
+static QUIET: AtomicU32 = AtomicU32::new(0);
+
+/// After this many presents in a row with frame generation on and nothing
+/// generated (about ten seconds of play), the generator is taken as not
+/// started: DLSS-G shows generated frames from its first presents.
+const QUIET_PRESENTS: u32 = 600;
+
+/// The quiet count after one more present at which `shown` frames were
+/// shown for the title's one, and whether this present is the one where it
+/// is reported (once on reaching [`QUIET_PRESENTS`], again only after a
+/// generated frame has been shown in between).
+fn quiet_step(quiet: u32, shown: u32) -> (u32, bool) {
+    if shown > 1 {
+        return (0, false);
+    }
+    let quiet = quiet.saturating_add(1);
+    (quiet, quiet == QUIET_PRESENTS)
+}
+
+/// Frame generation is on through Streamline yet nothing was generated for
+/// [`QUIET_PRESENTS`] presents: whatever answers for DLSS-G took the options
+/// and generates nothing. MFG Unlocker does that on RTX 20/30 when its own
+/// start fails ("DLSS frame generation could not start on this GPU").
+/// Never said with OptiScaler next to `leonida.exe`: its frames are not in
+/// DLSS-G's count.
+fn refused(quiet: u32, optiscaler: bool) -> bool {
+    quiet >= QUIET_PRESENTS && !optiscaler
+}
+
+/// What to do about [`refused`], for the log and the menu's status.
+const REFUSED_ADVICE: &str = "with MFG Unlocker on an RTX 20/30 card add OptiScaler (FGInput=dlssg, FGOutput=xefg), or pick the FSR frame generator and remove the unlocker: docs/frame-generation.md";
 
 /// Before the present of frame `frame` (its Reflex number) of a picture of
 /// `size` (the back buffer's): the frame's constants and tags, and frame
@@ -986,6 +1019,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         }
         if !on {
             FG_PER.store(1, Relaxed);
+            QUIET.store(0, Relaxed);
         }
         return;
     }
@@ -1043,6 +1077,15 @@ pub(crate) fn after_present() {
         return;
     }
     FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
+    let (quiet, say) = quiet_step(QUIET.load(Relaxed), state.num_frames_actually_presented);
+    QUIET.store(quiet, Relaxed);
+    if say && refused(quiet, crate::mfg::optiscaler().is_some()) {
+        tracing::warn!(
+            presents = quiet,
+            external_unlocker = crate::mfg::external_loaded(),
+            "Streamline: DLSS Frame Generation is on, but no generated frame was shown: the generator did not start; {REFUSED_ADVICE}"
+        );
+    }
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
     let before = FG_STATUS.swap(state.status, Relaxed);
     if state.status != before {
@@ -1070,6 +1113,7 @@ pub(crate) fn resizing() {
         s.generated = 0;
         s.previous_sizes = None;
         FG_PER.store(1, Relaxed);
+        QUIET.store(0, Relaxed);
     }
 }
 
@@ -1092,6 +1136,10 @@ pub(crate) fn status() -> Option<String> {
     }
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let mut said = match state.as_ref() {
+        Some(s) if s.on && refused(QUIET.load(Relaxed), crate::mfg::optiscaler().is_some()) => format!(
+            "DLSS-G through Streamline: {}x asked, but no generated frame is shown (the generator did not start: {REFUSED_ADVICE}).",
+            s.generated + 1
+        ),
         Some(s) if s.on => format!("DLSS-G through Streamline: {}x (shown {}x).", s.generated + 1, FG_PER.load(Relaxed)),
         _ => "DLSS-G through Streamline: off (on at the next frame with the upscaler's inputs).".to_owned(),
     };
@@ -1126,6 +1174,29 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An RTX 30 card with MFG Unlocker and no OptiScaler: Streamline took
+    /// the options and every present showed the title's frame alone.
+    #[test]
+    fn a_generator_that_never_shows_a_frame_is_reported_once_and_not_with_optiscaler() {
+        let mut quiet = 0;
+        let mut reported = 0;
+        for _ in 0..QUIET_PRESENTS * 3 {
+            let (next, say) = quiet_step(quiet, 1);
+            quiet = next;
+            reported += u32::from(say);
+        }
+        assert_eq!(reported, 1);
+        assert!(refused(quiet, false));
+        assert!(!refused(quiet, true), "OptiScaler's frames are not in DLSS-G's count");
+        assert!(!refused(QUIET_PRESENTS - 1, false));
+        // 0 before DLSS-G's first present counts as 1.
+        assert_eq!(quiet_step(5, 0), (6, false));
+        // A generated frame restarts the count; it can be reported again later.
+        assert_eq!(quiet_step(quiet, 3), (0, false));
+        assert_eq!(quiet_step(QUIET_PRESENTS - 1, 1), (QUIET_PRESENTS, true));
+        assert_eq!(quiet_step(u32::MAX, 1), (u32::MAX, false));
+    }
 
     #[test]
     fn backend_variable_asks_streamline_only_by_its_names() {

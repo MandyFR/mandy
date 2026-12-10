@@ -687,6 +687,7 @@ pub(super) fn close(s: &mut State) {
         &s.menu.last_vks,
         Instant::now(),
     ));
+    super::cards::retire();
     overlay::hide();
 }
 
@@ -1382,11 +1383,15 @@ fn show(s: &State) {
         return;
     }
     let shown = match style(s) {
-        Style::New => super::look::show(s),
+        Style::New => {
+            super::cards::retire();
+            super::look::show(s)
+        }
         Style::Cards => super::cards::show(s),
         Style::Classic => false,
     };
     if !shown {
+        super::cards::retire();
         show_classic(s);
     }
 }
