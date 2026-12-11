@@ -2048,7 +2048,9 @@ fn slots_of_met_watches(
 /// The keys of `Picks::by_watch` in order of their beginning, with the
 /// highest end among each prefix of them. Kept by `put` and `take` (the
 /// ordered set); the two vectors are made again, on the pass that wants
-/// them, after a change.
+/// them, after a change. Not free when the switch is off: `put` and `take`
+/// still pay one `insert` or `remove` of the set, O(log n), per new or
+/// emptied watch.
 #[derive(Default)]
 struct WatchIndex {
     keys: std::collections::BTreeSet<(u64, u64)>,
@@ -8930,7 +8932,7 @@ mod picks_tests {
 
 #[cfg(test)]
 mod merged_watch_tests {
-    use super::{merged_slots_of_met_watches, joined, slots_of_met_watches, WatchIndex};
+    use super::{joined, merged_slots_of_met_watches, slots_of_met_watches, Picked, Picks, WatchIndex};
     use std::collections::BTreeSet;
 
     type Watches = crate::host::FastMap<(u64, u64), BTreeSet<u32>>;
@@ -9036,5 +9038,69 @@ mod merged_watch_tests {
         index.remove((0, 9));
         index.refresh();
         assert_eq!((index.sorted.as_slice(), index.max_end.as_slice()), (&[(1, 2)][..], &[2][..]));
+    }
+
+    /// The index is kept by `Picks::put` and `Picks::take` themselves, so
+    /// this drives those (not a hand-built index), refreshes as the pass
+    /// does, and compares both walks and the expected slots.
+    #[test]
+    fn index_kept_by_picks_put_and_take_matches_the_search_per_watch() {
+        let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+        for case in 0..3_000 {
+            let span = [8, 40, 400][case % 3];
+            let mut picks = Picks::<u32>::default();
+            let mut model: std::collections::BTreeMap<u32, (u64, u64)> = Default::default();
+            for _ in 0..rng.next(60) + 1 {
+                let slot = rng.next(10) as u32;
+                // A slot is taken before it is put again, as `update` does.
+                if rng.next(3) == 0 || model.contains_key(&slot) {
+                    assert_eq!(picks.take(slot).map(|p| p.watch), model.remove(&slot), "case {case}");
+                }
+                if rng.next(5) != 0 {
+                    let start = rng.next(span);
+                    let watch = (start, start + rng.next(span / 2 + 1));
+                    picks.put(slot, Picked { copy: None, watch, entry: None });
+                    model.insert(slot, watch);
+                }
+                // Overlapping, nested and shared watches come from the small range.
+            }
+            if case % 7 == 0 {
+                // Remove down to the last slot, and sometimes past it.
+                let slots: Vec<u32> = model.keys().copied().collect();
+                for slot in slots {
+                    picks.take(slot);
+                    model.remove(&slot);
+                }
+            }
+            let keys: Vec<(u64, u64)> = {
+                let mut k: Vec<_> = model.values().copied().collect();
+                k.sort_unstable();
+                k.dedup();
+                k
+            };
+            // No dead keys, none missing.
+            assert_eq!(picks.watch_index.keys.iter().copied().collect::<Vec<_>>(), keys, "case {case}");
+            picks.watch_index.refresh();
+            let changes: Vec<(u64, u64)> = (0..rng.next(8))
+                .map(|_| {
+                    let start = rng.next(span);
+                    (start, start + rng.next(span / 4 + 2))
+                })
+                .collect();
+            let changes = joined(changes);
+            let (mut old, mut new) = (Vec::new(), Vec::new());
+            slots_of_met_watches(&picks.by_watch, &changes, &mut old);
+            merged_slots_of_met_watches(&picks.by_watch, &picks.watch_index, &changes, &mut new);
+            old.sort_unstable();
+            new.sort_unstable();
+            let mut want: Vec<u32> = model
+                .iter()
+                .filter(|&(_, &w)| super::meets(&changes, w))
+                .map(|(&s, _)| s)
+                .collect();
+            want.sort_unstable();
+            assert_eq!(old, new, "case {case}: {model:?} against {changes:?}");
+            assert_eq!(new, want, "case {case}: {model:?} against {changes:?}");
+        }
     }
 }
