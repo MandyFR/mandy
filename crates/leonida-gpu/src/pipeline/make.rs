@@ -433,7 +433,7 @@ const LOW_COMMIT_HEADROOM_BYTES: u64 = 8 << 30;
 const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
 /// Resume that retention once the headroom is back to 6 GiB or more: 2 GiB
 /// above the floor, so a reading near it does not switch the pause on and
-/// off every sample (#2446).
+/// off every sample (upstream #2446).
 const DRAWN_RESUME_COMMIT_HEADROOM_BYTES: u64 = 6 << 30;
 const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
 const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
@@ -475,7 +475,7 @@ fn commit_sample_wanted(keep_graphics: bool, keep_drawn: bool, paused: bool) -> 
 /// floor, and resumes only from [`DRAWN_RESUME_COMMIT_HEADROOM_BYTES`] up.
 /// A pause used to last the rest of the run, so one low reading (a browser
 /// opening, or a page file Windows had not grown yet) stopped retention for
-/// the whole session (#2446).
+/// the whole session (upstream #2446).
 fn drawn_commit_paused(paused: bool, headroom_bytes: u64) -> bool {
     match paused {
         true => headroom_bytes < DRAWN_RESUME_COMMIT_HEADROOM_BYTES,
@@ -626,7 +626,7 @@ struct SystemCommit {
     /// The commit limit the page files can grow to: the limit and what
     /// they can still grow ([`page_file_growth`]), read at one moment.
     /// Windows extends a page file below its maximum on demand, so part of
-    /// it is commit the limit does not show yet (#2446); and as a file
+    /// it is commit the limit does not show yet (upstream #2446); and as a file
     /// grows, the limit takes what the growth gives up, so the sum stays
     /// what it was and an older reading of it holds against a fresh limit.
     ceiling: u64,
@@ -1952,7 +1952,7 @@ fn progress() {
                         commit_warning_active = low;
                     }
                     // Every sample, not only a low one: a pause ends once
-                    // the headroom is back (#2446). A paused guard is
+                    // the headroom is back (upstream #2446). A paused guard is
                     // looked at whatever the settings: a quad mask variant's
                     // worker pauses it with drawn-pipeline retention off.
                     if keep_drawn_pipelines_enabled() || DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
@@ -2028,7 +2028,7 @@ type FrameSpent = (Option<u64>, Duration);
 /// The budget is the newest frame's: a thread still recording an older
 /// frame when a newer one has begun gets nothing. Reset for it, the count
 /// went back to that older frame, the next thread on the newer frame reset
-/// it again, and each of them waited a whole budget (#4270).
+/// it again, and each of them waited a whole budget (upstream #4270).
 fn run_with_frame_budget(
     spent_lock: &Mutex<FrameSpent>,
     budget: Duration,
@@ -2930,7 +2930,7 @@ mod tests {
     #[test]
     fn headroom_counts_what_the_page_file_can_still_grow() {
         const GIB: u64 = 1 << 30;
-        // #2446: 32 GB RAM, page file 8 GB now of 24 GB at most, 37.4 of 40.1 GB committed.
+        // upstream #2446: 32 GB RAM, page file 8 GB now of 24 GB at most, 37.4 of 40.1 GB committed.
         let pf = PageFile {
             size: 8 * GIB,
             most: 24 * GIB,
@@ -3453,7 +3453,7 @@ mod tests {
         assert!(!drawn_commit_paused(true, 6 * GIB));
         assert!(!drawn_commit_paused(true, 16 * GIB));
 
-        // #2446's run: one sample at 2.6 GiB, then the page file grows.
+        // upstream #2446's run: one sample at 2.6 GiB, then the page file grows.
         let mut paused = false;
         let mut seen = Vec::new();
         for headroom_mib in [9000u64, 2696, 3500, 5000, 7000, 7500, 4500, 3000] {
