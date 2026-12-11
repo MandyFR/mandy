@@ -125,7 +125,10 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "display_mode",
         store: Store::Menu,
-        values: &[("windowed", "look.display.windowed"), ("borderless", "look.display.borderless")],
+        // Kept by name (the default, first, not written): a file's
+        // `display_mode = borderless` keeps its meaning, and `windowed` is
+        // written when chosen (`leonida run` passes it on).
+        values: &[("borderless", "look.display.borderless"), ("windowed", "look.display.windowed")],
         first: Some("LEONIDA_DISPLAY_MODE"),
     },
     Start { key: "stretch", store: Store::Menu, values: OFF_ON, first: Some("LEONIDA_STRETCH") },
@@ -627,8 +630,21 @@ mod tests {
         }
     }
 
+    /// A state over an empty settings file in `dir`.
+    fn scratch_state(dir: &std::path::Path) -> State {
+        State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        }
+    }
+
     /// Alt+Enter keeps the mode it switched to in the menu's file, the way
-    /// the menu's row does: borderless written, windowed (the default) taken
+    /// the menu's row does: windowed written, borderless (the default) taken
     /// out, and a switch to what is already kept writes nothing.
     #[test]
     fn alt_enter_keeps_the_display_mode_for_the_next_start() {
@@ -637,30 +653,61 @@ mod tests {
         }
         let dir = std::env::temp_dir().join(format!("leonida-extra-alt-enter-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("a scratch folder");
-        let mut s = State {
-            path: dir.join("settings.ini"),
-            file: super::super::file::File::parse(""),
-            opts: Vec::new(),
-            menu: super::super::menu::Menu::default(),
-            manager: None,
-            live: false,
-            applied: false,
-        };
+        let mut s = scratch_state(&dir);
         let kept = |s: &State| menu::value(s, "display_mode");
         alt_enter_switched(&mut s, true);
-        let after_on = kept(&s);
-        let file_on = std::fs::read_to_string(dir.join("menu_style.ini")).unwrap_or_default();
-        alt_enter_switched(&mut s, true);
-        let after_again = kept(&s);
+        let after_default = kept(&s);
         alt_enter_switched(&mut s, false);
         let after_off = kept(&s);
         let file_off = std::fs::read_to_string(dir.join("menu_style.ini")).unwrap_or_default();
+        alt_enter_switched(&mut s, false);
+        let after_again = kept(&s);
+        alt_enter_switched(&mut s, true);
+        let after_on = kept(&s);
+        let file_on = std::fs::read_to_string(dir.join("menu_style.ini")).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(after_on.as_deref(), Some("borderless"));
-        assert!(file_on.contains("display_mode = borderless"), "{file_on:?}");
-        assert_eq!(after_again.as_deref(), Some("borderless"));
-        assert_eq!(after_off, None);
-        assert!(!file_off.contains("display_mode"), "{file_off:?}");
+        assert_eq!(after_default, None);
+        assert_eq!(after_off.as_deref(), Some("windowed"));
+        assert!(file_off.contains("display_mode = windowed"), "{file_off:?}");
+        assert_eq!(after_again.as_deref(), Some("windowed"));
+        assert_eq!(after_on, None);
+        assert!(!file_on.contains("display_mode"), "{file_on:?}");
+    }
+
+    /// With nothing kept the display mode is borderless; a kept `windowed`
+    /// stays windowed and a kept `borderless` (written while windowed was
+    /// the default) still means borderless.
+    #[test]
+    fn the_display_mode_is_borderless_unless_windowed_is_kept() {
+        let i = start("display_mode").expect("display_mode");
+        assert_eq!(STARTS[i].values[0].0, "borderless");
+        let dir = std::env::temp_dir().join(format!("leonida-extra-display-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = scratch_state(&dir);
+        let shown = |s: &State| STARTS[i].values[current(s, i)].0;
+        let nothing = shown(&s);
+        menu::set_value(&mut s, "display_mode", Some("windowed"));
+        let windowed = shown(&s);
+        let file = std::fs::read_to_string(dir.join("menu_style.ini")).unwrap_or_default();
+        menu::set_value(&mut s, "display_mode", Some("borderless"));
+        let borderless = shown(&s);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(nothing, "borderless");
+        assert_eq!(windowed, "windowed");
+        assert!(file.contains("display_mode = windowed"), "{file:?}");
+        assert_eq!(borderless, "borderless");
+    }
+
+    /// The window starts borderless when `LEONIDA_DISPLAY_MODE` is unset or
+    /// names a full-screen mode, and windowed only when it says so.
+    #[test]
+    fn the_window_starts_borderless_unless_windowed_is_asked() {
+        for mode in ["", "  ", "borderless", "Borderless", "fullscreen", "exclusive", "borderless-fullscreen"] {
+            assert!(leonida_gpu::starts_borderless(mode), "{mode:?}");
+        }
+        for mode in ["windowed", "WINDOWED", " windowed ", "window"] {
+            assert!(!leonida_gpu::starts_borderless(mode), "{mode:?}");
+        }
     }
 
     #[test]

@@ -17638,28 +17638,26 @@ impl Host {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
-            // Apply startup display mode (`LEONIDA_DISPLAY_MODE=borderless|fullscreen|windowed`)
-            // asynchronously via PostMessageW to the window thread so we never deadlock the
-            // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
+            // Apply startup display mode (`LEONIDA_DISPLAY_MODE=borderless|fullscreen|windowed`,
+            // borderless when unset: [`starts_borderless`]) asynchronously via PostMessageW to
+            // the window thread so we never deadlock the Win32 message loop from the render
+            // thread (Issue #31 & Wine PR #23).
             let display_mode = std::env::var("LEONIDA_DISPLAY_MODE")
                 .or_else(|_| std::env::var("DARNER_DISPLAY_MODE"))
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            match display_mode.as_str() {
-                "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" => {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        Some(hwnd),
-                        WM_APP_BORDERLESS,
-                        windows::Win32::Foundation::WPARAM(0),
-                        windows::Win32::Foundation::LPARAM(0),
-                    );
-                    tracing::info!(
-                        mode = %display_mode,
-                        "display mode: borderless fullscreen queued on window thread"
-                    );
-                }
-                _ => {}
+                .unwrap_or_default();
+            if starts_borderless(&display_mode) {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(hwnd),
+                    WM_APP_BORDERLESS,
+                    windows::Win32::Foundation::WPARAM(0),
+                    windows::Win32::Foundation::LPARAM(0),
+                );
+                tracing::info!(
+                    mode = %display_mode.trim(),
+                    "display mode: borderless fullscreen queued on window thread"
+                );
+            } else {
+                tracing::info!("display mode: windowed (LEONIDA_DISPLAY_MODE=windowed)");
             }
             let copy = self.new_list()?;
             copy.close();
@@ -18595,6 +18593,15 @@ extern "system" fn window_proc(
     }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+/// Whether the window starts borderless over its monitor, given
+/// `LEONIDA_DISPLAY_MODE` (empty when unset): borderless is the default, and
+/// only `windowed` (or `window`) keeps the framed window. `fullscreen`,
+/// `exclusive` and `borderless-fullscreen` are borderless too.
+pub fn starts_borderless(display_mode: &str) -> bool {
+    let mode = display_mode.trim().to_ascii_lowercase();
+    !matches!(mode.as_str(), "windowed" | "window")
 }
 
 /// For the procedure of a window (the title's, through `leonida-hle`, or

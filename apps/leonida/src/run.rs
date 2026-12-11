@@ -1103,7 +1103,12 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         }),
         ("advisor", "LEONIDA_NO_ADVISOR", |v| (v == "0").then_some("1")),
         ("stretch", "LEONIDA_STRETCH", |v| (v == "1").then_some("1")),
-        ("display_mode", "LEONIDA_DISPLAY_MODE", |v| (v == "borderless").then_some("borderless")),
+        // Borderless is the default (unset); a kept `windowed` has to be passed on.
+        ("display_mode", "LEONIDA_DISPLAY_MODE", |v| match v {
+            "windowed" => Some("windowed"),
+            "borderless" => Some("borderless"),
+            _ => None,
+        }),
     ];
     for (key, var, to) in vars {
         if std::env::var_os(var).is_some() {
