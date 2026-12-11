@@ -80,9 +80,9 @@ extern "system" fn launch_new_game(
         .and_then(runtime::image_path)
         .unwrap_or_default();
     let ours: Vec<_> = std::env::args_os().skip(1).collect();
-    let target = relaunch_target(&exe, current.as_os_str(), |p| p.is_file());
+    let (target, fell_back) = relaunch_target(&exe, current.as_os_str(), |p| p.is_file());
     let target = target.as_os_str();
-    if target == current {
+    if fell_back {
         tracing::warn!(
             "XLaunchNewGame: path read back from the ANSI page is not a file, relaunching the current executable"
         );
@@ -113,23 +113,25 @@ fn launch_text(s: *const c_char) -> String {
 /// in which case the current executable, whose path never left UTF-16.
 /// A relative `exe` is resolved against the directory of the current
 /// executable (not the working directory) before the test and in the result.
+/// The flag is true only for that fallback, not when the title relaunches
+/// itself with its own, existing path.
 fn relaunch_target(
     exe: &str,
     current: &std::ffi::OsStr,
     is_file: impl Fn(&std::path::Path) -> bool,
-) -> std::ffi::OsString {
+) -> (std::ffi::OsString, bool) {
     let read = std::path::Path::new(exe);
     if exe.is_empty() || current.is_empty() {
-        return read.as_os_str().to_owned();
+        return (read.as_os_str().to_owned(), false);
     }
     let resolved = match std::path::Path::new(current).parent() {
         Some(dir) if read.is_relative() => dir.join(read),
         _ => read.to_path_buf(),
     };
     if is_file(&resolved) {
-        resolved.into_os_string()
+        (resolved.into_os_string(), false)
     } else {
-        current.to_owned()
+        (current.to_owned(), true)
     }
 }
 
@@ -255,19 +257,40 @@ mod tests {
     fn relaunch_falls_back_to_current_exe_when_read_path_is_missing() {
         let current = OsStr::new("C:\\Games\\\u{30b2}\\game.exe");
         let lossy = r"C:\Games\?\game.exe";
-        assert_eq!(relaunch_target(lossy, current, |_| false), current);
-        assert_eq!(relaunch_target(lossy, current, |_| true), OsStr::new(lossy));
-        assert_eq!(relaunch_target("", current, |_| false), OsStr::new(""));
+        assert_eq!(
+            relaunch_target(lossy, current, |_| false),
+            (current.to_owned(), true)
+        );
+        assert_eq!(
+            relaunch_target(lossy, current, |_| true),
+            (OsString::from(lossy), false)
+        );
+        assert_eq!(
+            relaunch_target("", current, |_| false),
+            (OsString::new(), false)
+        );
+    }
+
+    #[test]
+    fn relaunching_itself_with_an_existing_path_is_not_a_fallback() {
+        let current = OsStr::new(r"C:\Games\game.exe");
+        let (target, fell_back) = relaunch_target(r"C:\Games\game.exe", current, |_| true);
+        assert_eq!(target, current);
+        assert!(!fell_back);
     }
 
     #[test]
     fn relative_exe_is_resolved_against_the_current_exe_directory() {
         let current = OsStr::new(r"C:\Games\old.exe");
         let next_to_it = std::path::PathBuf::from(r"C:\Games\new.exe");
-        let target = relaunch_target("new.exe", current, |p| p == next_to_it);
+        let (target, fell_back) = relaunch_target("new.exe", current, |p| p == next_to_it);
         assert_eq!(target, next_to_it.as_os_str());
+        assert!(!fell_back);
         // Not found next to the exe: the current executable, not the cwd.
-        assert_eq!(relaunch_target("new.exe", current, |_| false), current);
+        assert_eq!(
+            relaunch_target("new.exe", current, |_| false),
+            (current.to_owned(), true)
+        );
     }
 
     /// The first character that survives a round trip through the machine's
