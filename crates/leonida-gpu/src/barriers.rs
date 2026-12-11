@@ -99,6 +99,7 @@ pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
+const ACCESS_INDEX_BUFFER: u32 = 0x4;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
@@ -469,7 +470,15 @@ impl Global {
     /// Whether `self` enforces every synchronization and cache-visibility edge
     /// that `other` enforces when both appear in the same `Barrier` call (after
     /// [`Read::host_access`] has normalized access pairs).
+    ///
+    /// A COMMON barrier never absorbs an entry that names INDIRECT_ARGUMENT or
+    /// INDEX_BUFFER: those are the accesses a stricter AMD or Intel driver could
+    /// treat differently from a COMMON barrier, so such an entry is kept.
     fn subsumes(self, other: Global) -> bool {
+        let strict = ACCESS_INDIRECT_ARGUMENT | ACCESS_INDEX_BUFFER;
+        if other.access.iter().any(|&a| a & strict != 0) && self.access.contains(&ACCESS_COMMON) {
+            return false;
+        }
         let sync_covers = |a: u32, b: u32| (a & SYNC_ALL != 0) || (b & !a) == 0;
         let access_covers = |a: u32, b: u32| a == ACCESS_COMMON || (b != ACCESS_COMMON && (b & !a) == 0);
         sync_covers(self.sync[0], other.sync[0])
@@ -1456,8 +1465,8 @@ pub(crate) fn sync_seen(list: &HostList, cache: bool, flags: u32, control: u32, 
 #[cfg(test)]
 mod coalesce_tests {
     use super::{
-        ACCESS_COMMON, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_INDIRECT_ARGUMENT,
-        ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, FULL, Global, Read, SYNC_ALL,
+        ACCESS_COMMON, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_INDEX_BUFFER,
+        ACCESS_INDIRECT_ARGUMENT, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, FULL, Global, Read, SYNC_ALL,
         SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_EXECUTE_INDIRECT,
     };
 
@@ -1540,6 +1549,33 @@ mod coalesce_tests {
     }
 
     #[test]
+    fn common_barrier_keeps_entries_naming_indirect_argument_or_index_buffer() {
+        let common = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+        };
+        for named in [ACCESS_INDIRECT_ARGUMENT, ACCESS_INDEX_BUFFER] {
+            let strict = Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, named],
+            };
+            for kept in [vec![common, strict], vec![strict, common]] {
+                let mut read = Read { kept: kept.clone(), ..Default::default() };
+                read.coalesce_globals();
+                assert_eq!(read.kept, kept);
+            }
+        }
+        // Entries naming neither still fold into the COMMON barrier.
+        let plain = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let mut read = Read { kept: vec![common, plain], ..Default::default() };
+        read.coalesce_globals();
+        assert_eq!(read.kept, vec![common]);
+    }
+
+    #[test]
     fn specific_access_never_subsumes_access_common_and_widen_coalesces() {
         let specific = Global {
             sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING | SYNC_EXECUTE_INDIRECT],
@@ -1550,7 +1586,7 @@ mod coalesce_tests {
             access: [ACCESS_COMMON, ACCESS_COMMON],
         };
         assert!(!specific.subsumes(common));
-        assert!(common.subsumes(specific));
+        assert!(!common.subsumes(specific));
 
         // After widen(), an execute-indirect barrier and an already-widened one match and merge.
         let raw_indirect = Global {
