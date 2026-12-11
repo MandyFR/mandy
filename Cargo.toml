@@ -77,6 +77,14 @@ debug = "line-tables-only"
 # `leonida-gpu`, and without this nothing is inlined over that line.
 lto = "thin"
 
+# A measured experiment, not the shipped build: whole-program LTO and one
+# codegen unit, for an A/B against `release` on CPU-bound machines
+# (`cargo build --profile release-fat -p leonida`). Slower to compile.
+[profile.release-fat]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p leonida --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
