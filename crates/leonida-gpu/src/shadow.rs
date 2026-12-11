@@ -2977,6 +2977,7 @@ impl Shadow {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let first = pieces[0].0 / PAGE;
         let last = (pieces[pieces.len() - 1].1 - 1) / PAGE;
+        let takes = self.takes_in((first * PAGE).max(start), ((last + 1) * PAGE).min(end));
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().skip_while(|&&(p, _)| p < first).peekable();
         // Per page of the pieces: stale, and why.
@@ -2994,6 +2995,11 @@ impl Shadow {
                 stale.push(Some(*at == 0));
                 if (page * PAGE).max(start) >= span.0 && ((page + 1) * PAGE).min(end) <= span.1 {
                     *at = now;
+                }
+                // As in [`Shadow::copy_stale`]: a page over a taken buffer
+                // is never noted copied.
+                if meets_any(&takes, (page * PAGE).max(start), ((page + 1) * PAGE).min(end)) {
+                    *at = 0;
                 }
             } else {
                 stale.push(None);
@@ -3066,6 +3072,7 @@ impl Shadow {
     /// asking), whole pages within the buffer.
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
         let base = self.start as usize / PAGE;
+        let takes = self.takes_in(from, to);
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().peekable();
         let (mut bytes, mut run) = (0, None);
@@ -3092,6 +3099,12 @@ impl Shadow {
                 if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
                     *at = now;
                 }
+                // A page with bytes of a taken buffer, which the copy
+                // leaves alone: noted never copied, so once the buffer is
+                // given back the next refresh copies all of it.
+                if meets_any(&takes, (page * PAGE).max(start), ((page + 1) * PAGE).min(end)) {
+                    *at = 0;
+                }
                 run.get_or_insert(page);
             } else if let Some(first) = run.take() {
                 bytes += self.copy((first * PAGE).max(from), (page * PAGE).min(to));
@@ -3104,19 +3117,62 @@ impl Shadow {
         bytes
     }
 
-    /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
+    /// Copies title memory `[from, to)`, cut to the buffer, into the copy,
+    /// but the bytes of taken buffers there (`crate::wcheap`): title memory
+    /// there is not what the GPU holds. They are left alone and counted
+    /// (`crate::regions::skipped`); an ask that reads them is said where it
+    /// is made (`crate::regions::ask_reaches_taken`). A window refreshes
+    /// the whole span between its first and last ask, and in one run that
+    /// span held 8 taken buffers no ask read: each refresh read them (3.3
+    /// MB, a stale-read error each time). Returns the bytes copied.
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
-        #[cfg(feature = "diagnostics")]
-        if from < to {
-            crate::regions::read(from, to);
+        if from >= to {
+            return 0;
         }
+        let takes = self.takes_in(from, to);
+        if takes.is_empty() {
+            return self.copy_title(from, to);
+        }
+        let (mut at, mut copied, mut left) = (from, 0, 0);
+        for (a, b) in takes {
+            let (a, b) = (a.max(from), b.min(to));
+            if a > at {
+                copied += self.copy_title(at, a);
+            }
+            left += b.saturating_sub(a.max(at));
+            at = at.max(b);
+        }
+        if at < to {
+            copied += self.copy_title(at, to);
+        }
+        crate::regions::skipped(left);
+        copied
+    }
+
+    /// Copies title memory `[from, to)` (inside the buffer, not empty) into
+    /// the copy.
+    fn copy_title(&self, from: usize, to: usize) -> usize {
+        let start = self.start as usize;
+        #[cfg(feature = "diagnostics")]
+        crate::regions::read(from, to);
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
         self.card_changed(from - start, to - start);
         to - from
+    }
+
+    /// The taken buffers (`crate::wcheap`) sharing a byte with title memory
+    /// `[from, to)`, in address order, whose bytes [`Shadow::copy`] leaves
+    /// alone; none for a copy of memory the GPU owns, which nothing copies
+    /// into.
+    fn takes_in(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        if self.owned || from >= to || !crate::regions::touches_taken(from, to - from) {
+            return Vec::new();
+        }
+        crate::regions::taken_spans(from, to - from)
     }
 
     /// At submission, the ranges of title memory a submission's lists read
@@ -3559,6 +3615,11 @@ fn keep(answer: Kept) {
     });
 }
 
+/// Whether one of `spans` (`[start, end)`) shares a byte with `[lo, hi)`.
+fn meets_any(spans: &[(usize, usize)], lo: usize, hi: usize) -> bool {
+    spans.iter().any(|&(a, b)| a < hi && lo < b)
+}
+
 /// How the layer registers a title buffer (`crate::wcheap::registering`).
 pub(crate) enum Registered {
     /// Mirrored, as any title memory.
@@ -3690,6 +3751,11 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
                 }
                 stale.extend(gone);
             }
+        }
+        // Not taken itself, over a taken buffer: its copy leaves that
+        // buffer's bytes alone (`Shadow::copy`); counted, said once.
+        if take.is_none() && crate::regions::touches_taken(start as usize, len as usize) {
+            crate::regions::refused(crate::regions::Refused::BufferOver, start as usize, len as usize);
         }
         let (taken, upload, object) = match class {
             Registered::Mirrored => (false, false, None),
@@ -4978,8 +5044,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         return Some(shadow);
     }
     // Partly over a taken buffer (`crate::wcheap`): mirrored as any window,
-    // its bytes there title memory's (counted). That is wrong only for an
-    // ask that reads them: an ask inside a buffer gets the buffer's copy
+    // around that buffer (`Shadow::copy` leaves its bytes alone; counted).
+    // That is wrong only for an ask that reads them: an ask inside a buffer gets the buffer's copy
     // (`lookup`), and a view through the window reads its own range alone,
     // so only an ask whose reach meets the taken buffer is said as an error.
     if crate::regions::touches_taken(start as usize, len as usize) {

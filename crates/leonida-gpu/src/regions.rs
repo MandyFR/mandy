@@ -422,6 +422,21 @@ impl OwnedIndex {
             .collect()
     }
 
+    fn taken_spans(&self, at: usize, len: usize) -> Vec<(usize, usize)> {
+        let end = at.saturating_add(len.max(1));
+        if let Some(snap) = self.fast.snapshot() {
+            if snap.taken_count == 0 || !(snap.taken_min < end && at < snap.taken_max) {
+                return Vec::new();
+            }
+        }
+        let mut spans: Vec<(usize, usize)> = meeting(&self.read().map, at, end)
+            .filter(|r| r.2 == Owner::Taken)
+            .map(|r| (r.0, r.1))
+            .collect();
+        spans.reverse();
+        spans
+    }
+
     fn pool_ranges(&self) -> Vec<(usize, usize)> {
         if let Some(snap) = self.fast.snapshot() {
             if snap.pool_count == 0 {
@@ -908,6 +923,12 @@ pub(crate) fn in_taken(at: usize, len: usize) -> bool {
 /// The starts of the taken buffers sharing a byte with `[at, at + len)`.
 pub(crate) fn taken_meeting(at: usize, len: usize) -> Vec<usize> {
     OWNED.taken_meeting(at, len)
+}
+
+/// The taken buffers sharing a byte with `[at, at + len)`, as `[start,
+/// end)`, in address order.
+pub(crate) fn taken_spans(at: usize, len: usize) -> Vec<(usize, usize)> {
+    OWNED.taken_spans(at, len)
 }
 
 /// The buffer at `[start, start + len)` of the write-combined heap is the
@@ -1578,18 +1599,20 @@ pub(crate) fn into(to: usize, len: usize) {
 /// What still went through title memory where the GPU
 /// owns it, by kind ([`REFUSED_WORDS`]): left undone, or done as before
 /// where nothing else can be. Counted in every build, said once each.
-pub(crate) static REFUSED: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+pub(crate) static REFUSED: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
-const REFUSED_WORDS: [&str; 9] = [
+const REFUSED_WORDS: [&str; 10] = [
     "rectangle lists whose vertices lie in it not drawn",
     "read backs into it not made (a pitch or offset the host cannot copy to)",
     "bottom-of-pipe writes into it made in title memory only",
     "constants in it read from title memory (no room on the card for the list)",
     "title copies over it not made (no host copy)",
     "windows of title memory outside buffers made in it",
-    "windows of title memory made partly over a taken buffer (mirrored: their bytes there are title memory's)",
-    "windows of title memory already over a buffer when it was taken (mirrored as before)",
+    "windows of title memory made partly over a taken buffer (mirrored around it: the copy leaves its bytes alone)",
+    "windows of title memory already over a buffer when it was taken (from then on mirrored around it)",
     "title copies partly over it made in title memory (a side neither wholly the GPU's nor wholly not)",
+    "title buffers registered over a taken buffer without being taken (mirrored around it: the copy leaves its \
+     bytes alone)",
 ];
 
 /// Kinds of [`REFUSED`].
@@ -1607,6 +1630,9 @@ pub(crate) enum Refused {
     WindowBefore,
     /// A title copy with a side partly in memory the GPU owns.
     CopyPart,
+    /// A title buffer registered over a taken buffer without being taken
+    /// itself (`crate::shadow::register`).
+    BufferOver,
 }
 
 /// Something of kind `kind` at `[at, at + len)` went through title memory
@@ -1624,12 +1650,13 @@ pub(crate) fn refused(kind: Refused, at: usize, len: usize) {
 
 /// A window of title memory outside buffers, `[start, start + bytes)` for
 /// an ask of `[at, at + len)` made at `asker`, lies partly over a taken
-/// buffer: it is mirrored as any window, so on the card it shows title
-/// memory's bytes there and not what the GPU wrote into the buffer.
-/// Counted with [`REFUSED`]. Harmless while no ask reads those bytes (an
-/// ask inside the buffer gets the buffer's copy, and a view through the
-/// window reads only its own range), so said only at the debug level; an
-/// ask that reads them is [`ask_reaches_taken`].
+/// buffer: it is mirrored as any window, around the buffer (its refreshes
+/// leave the buffer's bytes alone, [`skipped`]), so on the card it does
+/// not show what the GPU wrote into the buffer. Counted with [`REFUSED`].
+/// Harmless while no ask reads those bytes (an ask inside the buffer gets
+/// the buffer's copy, and a view through the window reads only its own
+/// range), so said only at the debug level; an ask that reads them is
+/// [`ask_reaches_taken`].
 #[cold]
 pub(crate) fn window_over_taken(at: usize, len: usize, start: usize, bytes: usize, asker: &'static std::panic::Location<'static>) {
     let nth = REFUSED[Refused::WindowPart as usize].fetch_add(1, Relaxed) + 1;
@@ -1721,6 +1748,20 @@ pub(crate) fn stale_read(at: usize, len: usize, from: &'static std::panic::Locat
              (a reader's first 16 said, then each that doubles its count)"
         );
     }
+}
+
+/// Refreshes of copies of title memory (`crate::shadow`'s `Shadow::copy`)
+/// that left the bytes of taken buffers alone, and those bytes, since the
+/// start. A window of title memory outside buffers is refreshed over the
+/// whole span between its first and last ask, which held taken buffers no
+/// ask read in one run: each such refresh read them (up to 3.3 MB, an
+/// error each time as a stale read, though no shader saw those bytes).
+pub(crate) static SKIPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A refresh of a copy left `bytes` of taken buffers alone ([`SKIPPED`]).
+pub(crate) fn skipped(bytes: usize) {
+    SKIPPED[0].fetch_add(1, Relaxed);
+    SKIPPED[1].fetch_add(bytes as u64, Relaxed);
 }
 
 /// The stale reads by reader since the start, most bytes first.
@@ -1896,6 +1937,12 @@ pub(crate) fn log(frames: f64) {
                 } else {
                     readers.iter().take(12).map(|(at, n, b)| format!("{at} {n} reads {:.2} MB", *b as f64 / 1e6)).collect::<Vec<_>>().join(", ")
                 },
+            );
+            tracing::debug!(
+                "  memory the GPU owns, refreshes of copies of title memory that left taken buffers' bytes alone: \
+                 since the start {} refreshes, {:.2} MB",
+                SKIPPED[0].load(Relaxed),
+                SKIPPED[1].load(Relaxed) as f64 / 1e6,
             );
         }
     }
