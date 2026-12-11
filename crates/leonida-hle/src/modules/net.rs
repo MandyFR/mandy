@@ -21,8 +21,8 @@
 //!   `CertVerifyRevocation` use what the machine has cached: the host's
 //!   crypt32 would fetch issuers, revocation lists and OCSP answers itself
 //!   (it loads cryptnet on its own). LDAP certificate stores are refused.
-//!   cryptnet is outside the host policy: a title can neither load nor
-//!   import it.
+//!   cryptnet is outside the host policy: through our loader a title can
+//!   neither load nor import it.
 //! * Each kind of block is logged once per host, at info so a release log
 //!   shows it: the host only, never a port, path, query or payload. Past
 //!   `LISTED_MAX` hosts, blocked calls are only counted.
@@ -1189,7 +1189,8 @@ fn open_store(
     host(provider, encoding, legacy_provider, flags, para)
 }
 
-/// The LDAP store provider, by number or by name (any case).
+/// The LDAP store provider: by number, by name (any case), or by number
+/// written as a name (`#16`).
 fn ldap_provider(provider: *const c_char) -> bool {
     // Numbers are below 0x10000, as resource ids.
     if (provider as usize) < 0x1_0000 {
@@ -1197,13 +1198,38 @@ fn ldap_provider(provider: *const c_char) -> bool {
     }
     // SAFETY: not a number, so the title passes a NUL-terminated name; the
     // constant is one too.
-    let (name, ldap) = unsafe {
+    let (name, ldap_name) = unsafe {
         (
-            CStr::from_ptr(provider),
-            CStr::from_ptr(sz_CERT_STORE_PROV_LDAP_W.cast()),
+            CStr::from_ptr(provider).to_bytes(),
+            CStr::from_ptr(sz_CERT_STORE_PROV_LDAP_W.cast()).to_bytes(),
         )
     };
-    name.to_bytes().eq_ignore_ascii_case(ldap.to_bytes())
+    name.eq_ignore_ascii_case(ldap_name) || numbered(name) == Some(CERT_STORE_PROV_LDAP_W as u64)
+}
+
+/// The provider number a `#<number>` name stands for, read as crypt32 reads
+/// it (the C runtime's `atol` after the `#`, seen on the host with LDAP on
+/// loopback): white space, one sign, then decimal digits up to the first
+/// other character, so `#016`, `# 16`, `#+16` and `#16x` are all 16. `None`
+/// for a negative or a number too large to be one: crypt32 refuses those.
+fn numbered(name: &[u8]) -> Option<u64> {
+    let rest = name.strip_prefix(b"#")?;
+    let start = rest
+        .iter()
+        .position(|b| !b" \t\n\x0b\x0c\r".contains(b))
+        .unwrap_or(rest.len());
+    let (negative, rest) = match &rest[start..] {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        rest => (false, rest),
+    };
+    let number = rest
+        .iter()
+        .take_while(|b| b.is_ascii_digit())
+        .fold(0u64, |n, d| {
+            n.saturating_mul(10).saturating_add(u64::from(d - b'0'))
+        });
+    (!negative || number == 0).then_some(number)
 }
 
 /// The directory an LDAP store names: `para` is its URL, unless the caller
@@ -1221,8 +1247,10 @@ fn ldap_host(flags: u32, para: *const c_void) -> String {
 // shortcut: other crypt32 calls can go on the network too and pass to the
 // host: CertSelectCertificateChains (chain building with the caller's
 // flags), CertRetrieveLogoOrBiometricInfo and CryptRetrieveTimeStamp (URL
-// fetches), CertVerifyCTLUsage (CTL updates), and system stores opened on
-// another computer by name. Vet one when a title uses it.
+// fetches), CertVerifyCTLUsage (CTL updates). CertOpenStore with the file
+// name, system, system registry or physical provider and a network share
+// path (\\machine\...) reads over the local network: left as is. Vet one
+// when a title uses it.
 pub(crate) fn crypt32() -> HleModule {
     HleModule {
         name: "crypt32",
@@ -1698,6 +1726,15 @@ mod tests {
         )
     }
 
+    #[test]
+    fn the_cache_only_note_is_one_debug_line_per_call() {
+        let lines = logged(|| {
+            cache_only("NoteTestCall");
+            cache_only("NoteTestCall");
+        });
+        assert_eq!(lines, [cache_only_note("NoteTestCall")]);
+    }
+
     /// A made-up pointer: the fake host functions below only compare them.
     fn marker(n: usize) -> *mut c_void {
         std::ptr::without_provenance_mut(n)
@@ -1753,11 +1790,15 @@ mod tests {
             | CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE;
         let got = GOT.lock().unwrap_or_else(|e| e.into_inner()).clone();
         assert_eq!(
-            (got, lines),
-            (
-                vec![[0x10, 0x20, 0x30, 0x40, 0x50, passed as usize, 0x60, 0x70]],
-                vec![cache_only_note("CertGetCertificateChain")]
-            )
+            got,
+            [[0x10, 0x20, 0x30, 0x40, 0x50, passed as usize, 0x60, 0x70]]
+        );
+        // The note is once per process: none if the shim ran before.
+        assert!(
+            lines
+                .iter()
+                .all(|line| *line == cache_only_note("CertGetCertificateChain")),
+            "{lines:?}"
         );
     }
 
@@ -1802,18 +1843,22 @@ mod tests {
         let passed = asked | CERT_CHAIN_FIND_BY_ISSUER_CACHE_ONLY_URL_FLAG;
         let got = GOT.lock().unwrap_or_else(|e| e.into_inner()).clone();
         assert_eq!(
-            (got, lines),
-            (
-                vec![[
-                    0x10,
-                    0x0001_0001,
-                    passed as usize,
-                    CERT_CHAIN_FIND_BY_ISSUER as usize,
-                    0x20,
-                    0x30
-                ]],
-                vec![cache_only_note("CertFindChainInStore")]
-            )
+            got,
+            [[
+                0x10,
+                0x0001_0001,
+                passed as usize,
+                CERT_CHAIN_FIND_BY_ISSUER as usize,
+                0x20,
+                0x30
+            ]]
+        );
+        // The note is once per process: none if the shim ran before.
+        assert!(
+            lines
+                .iter()
+                .all(|line| *line == cache_only_note("CertFindChainInStore")),
+            "{lines:?}"
         );
     }
 
@@ -1861,11 +1906,15 @@ mod tests {
         let passed = CERT_VERIFY_REV_CHAIN_FLAG | CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION;
         let got = GOT.lock().unwrap_or_else(|e| e.into_inner()).clone();
         assert_eq!(
-            (got, lines),
-            (
-                vec![[0x0001_0001, 1, 2, 0x10, passed as usize, 0x20, 0x30]],
-                vec![cache_only_note("CertVerifyRevocation")]
-            )
+            got,
+            [[0x0001_0001, 1, 2, 0x10, passed as usize, 0x20, 0x30]]
+        );
+        // The note is once per process: none if the shim ran before.
+        assert!(
+            lines
+                .iter()
+                .all(|line| *line == cache_only_note("CertVerifyRevocation")),
+            "{lines:?}"
         );
     }
 
@@ -1895,6 +1944,13 @@ mod tests {
                 c"Ldap".as_ptr(),
                 c"LDAP".as_ptr(),
                 c"ldap".as_ptr(),
+                // crypt32 reads "#<number>" as the number (atol after the '#').
+                c"#16".as_ptr(),
+                c"#016".as_ptr(),
+                c"#0016".as_ptr(),
+                c"#+16".as_ptr(),
+                c"# \t16".as_ptr(),
+                c"#16x".as_ptr(),
             ] {
                 let store = open_store(
                     host,
@@ -1904,7 +1960,13 @@ mod tests {
                     CERT_STORE_READONLY_FLAG,
                     url.as_ptr().cast(),
                 );
-                assert!(store.is_null());
+                let name = if (provider as usize) < 0x1_0000 {
+                    format!("#{} (a number)", provider as usize)
+                } else {
+                    // SAFETY: a C string literal above.
+                    format!("{:?}", unsafe { CStr::from_ptr(provider) })
+                };
+                assert!(store.is_null(), "provider {name}");
                 // SAFETY: no pointers.
                 assert_eq!(unsafe { GetLastError() }, ERROR_BAD_NET_RESP);
             }
@@ -1945,11 +2007,17 @@ mod tests {
             ]);
             marker(0x99)
         }
-        let providers: [*const c_char; 4] = [
+        let providers: [*const c_char; 9] = [
             CERT_STORE_PROV_MEMORY.cast(),
             CERT_STORE_PROV_SYSTEM_W.cast(),
             sz_CERT_STORE_PROV_SYSTEM_W.cast(),
             c"Ldapx".as_ptr(),
+            // Numbers that are not the LDAP provider, as crypt32 reads them.
+            c"#99".as_ptr(),
+            c"#2".as_ptr(),
+            c"#0x10".as_ptr(),
+            c"#-16".as_ptr(),
+            c"#4294967312".as_ptr(),
         ];
         for provider in providers {
             let store = open_store(host, provider, 0x0001_0001, 0x10, 0x2_0000, marker(0x20));
@@ -2074,7 +2142,10 @@ mod tests {
                 Resolution::Missing,
                 "import of cryptnet.dll!{name}"
             );
-            // What `GetProcAddress` gives for a cryptnet the host loaded itself.
+            // No override answers for cryptnet. A cryptnet handle a title got
+            // around our loader (ntdll's `LdrLoadDll`, say) would still reach
+            // the real functions: `GetProcAddress` falls through to the host
+            // for it. That gap is older and wider than cryptnet.
             assert_eq!(
                 crate::registry::lookup("cryptnet.dll", name),
                 None,
