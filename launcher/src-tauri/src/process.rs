@@ -1755,21 +1755,20 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         let before = tree(temp.path());
         let child = question_env(&config, &root).unwrap();
         assert_eq!(tree(temp.path()), before, "a question leaves the folders as they were");
-        let env: std::collections::HashMap<_, _> = child.get_envs().collect();
-        assert!(!env.contains_key(std::ffi::OsStr::new("LEONIDA_MNK_BINDINGS")), "no bindings.ini to name");
+        // env_value, not get_envs: a LEONIDA_ variable of this machine's own is listed there too, as removed.
+        assert_eq!(env_value(&child, "LEONIDA_MNK_BINDINGS"), None, "no bindings.ini to name");
         assert_eq!(
-            env[std::ffi::OsStr::new("LEONIDA_MFG_UNLOCKER")],
-            Some(root.join("mfg").join("MFGUnlocker.dll").as_os_str()),
+            env_value(&child, "LEONIDA_MFG_UNLOCKER"),
+            Some(root.join("mfg").join("MFGUnlocker.dll").to_string_lossy().into_owned()),
             "the same unlocker as PLAY"
         );
 
         // An existing bindings.ini is named, as PLAY names it.
         fs::write(data.join("bindings.ini"), b"").unwrap();
         let child = question_env(&config, &root).unwrap();
-        let env: std::collections::HashMap<_, _> = child.get_envs().collect();
         assert_eq!(
-            env[std::ffi::OsStr::new("LEONIDA_MNK_BINDINGS")],
-            Some(data.join("bindings.ini").as_os_str())
+            env_value(&child, "LEONIDA_MNK_BINDINGS"),
+            Some(data.join("bindings.ini").to_string_lossy().into_owned())
         );
         fs::remove_file(data.join("bindings.ini")).unwrap();
 
