@@ -616,6 +616,78 @@ pub(super) enum Came {
     Made { why: &'static str, kept: bool, took: Duration },
 }
 
+/// Leonida: why [`make`] made a pipeline without a usable blob ([`MadeWithout`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Without {
+    /// No blob under its name.
+    Absent,
+    /// A file that is not whole, or could not be read.
+    Damaged,
+    /// A blob the driver refused, with its result code.
+    Refused(i32),
+}
+
+impl Without {
+    /// As the title thread's line says it (`super::make::make_here`): the driver's code in hex.
+    pub(super) fn text(self) -> String {
+        match self {
+            Without::Absent => "no blob".to_owned(),
+            Without::Damaged => "blob damaged".to_owned(),
+            Without::Refused(code) => format!("blob refused by the driver ({:#010x})", code as u32),
+        }
+    }
+}
+
+/// The bytes of a name [`MadeWithout`] keeps, at most: a name is 32 hex digits ([`super::library::name`]).
+const NAME_MOST: usize = 64;
+
+/// Leonida: a pipeline [`make`] made without a usable blob: its name (its first [`NAME_MOST`] bytes), why, the
+/// making without the blob ([`Came::Made`]'s `took`) and whether its blob is kept now. Plain data, for
+/// [`take_made_without`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MadeWithout {
+    name: [u8; NAME_MOST],
+    len: usize,
+    pub(super) without: Without,
+    pub(super) took: Duration,
+    pub(super) kept: bool,
+}
+
+impl MadeWithout {
+    pub(super) fn new(name: &str, without: Without, took: Duration, kept: bool) -> MadeWithout {
+        let mut len = name.len().min(NAME_MOST);
+        while !name.is_char_boundary(len) {
+            len -= 1;
+        }
+        let mut bytes = [0; NAME_MOST];
+        bytes[..len].copy_from_slice(&name.as_bytes()[..len]);
+        MadeWithout {
+            name: bytes,
+            len,
+            without,
+            took,
+            kept,
+        }
+    }
+
+    /// Its name as the store knows it (cut to [`NAME_MOST`] bytes).
+    pub(super) fn name(&self) -> &str {
+        std::str::from_utf8(&self.name[..self.len]).unwrap_or_default()
+    }
+}
+
+std::thread_local! {
+    /// Leonida: the last pipeline [`make`] made on this thread without a usable blob, for the line a title thread
+    /// says of one it made itself (`super::make::make_here`; the workers' are never said). Plain data, no
+    /// destructor (a `thread_local` with one breaks the title's own thread-exit callback).
+    static MADE_WITHOUT: std::cell::Cell<Option<MadeWithout>> = const { std::cell::Cell::new(None) };
+}
+
+/// Leonida: [`MADE_WITHOUT`], which goes back to none.
+pub(super) fn take_made_without() -> Option<MadeWithout> {
+    MADE_WITHOUT.with(std::cell::Cell::take)
+}
+
 /// The pipeline named `name`: made by `create` from its blob if `store` has
 /// one, else (or if the driver refuses the blob) by `create(None)`, its blob
 /// (`blob_of`) then kept (`shape` for [`INDEX`]). Generic over the pipeline
@@ -627,7 +699,7 @@ pub(super) fn make<T>(
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
     blob_of: impl FnOnce(&T) -> windows::core::Result<Vec<u8>>,
 ) -> windows::core::Result<(T, Came)> {
-    let (why, replace) = match store.read(name) {
+    let (why, replace, without) = match store.read(name) {
         Found::Blob(blob) => {
             let began = Instant::now();
             match create(Some(&blob)) {
@@ -639,17 +711,17 @@ pub(super) fn make<T>(
                     if note_refused(e.code()) {
                         tracing::info!(error = %e, "pipeline blobs: the driver refused a blob (another driver or card, or another description): its pipeline is made without it and the blob replaced; the summary line counts them by code");
                     }
-                    ("its blob was refused", true)
+                    ("its blob was refused", true, Without::Refused(e.code().0))
                 }
             }
         }
         Found::Absent => {
             STATS.absent.fetch_add(1, Ordering::Relaxed);
-            ("no blob", false)
+            ("no blob", false, Without::Absent)
         }
         Found::Damaged => {
             STATS.damaged.fetch_add(1, Ordering::Relaxed);
-            ("its blob was damaged", true)
+            ("its blob was damaged", true, Without::Damaged)
         }
     };
     let began = Instant::now();
@@ -672,6 +744,7 @@ pub(super) fn make<T>(
             false
         }
     };
+    MADE_WITHOUT.with(|m| m.set(Some(MadeWithout::new(name, without, took, kept))));
     Ok((made, Came::Made { why, kept, took }))
 }
 
@@ -884,6 +957,86 @@ mod tests {
         written(dir.path(), NAME, b"driver B");
         let store = Store::new(Some(dir.path().to_owned()));
         assert_eq!(driver.make(&store, b"driver B"), Came::FromBlob);
+    }
+
+    /// Leonida: a pipeline made without a usable blob is told once on its thread, for the line a title thread
+    /// says of one it made itself (`super::super::make::make_here`): its name, why (the driver's code when it
+    /// refused the blob), the making without the blob, and whether its blob is kept now. One made from its blob
+    /// tells nothing.
+    #[test]
+    fn a_making_without_a_usable_blob_is_told_once_with_its_name_reason_and_code() {
+        let told = || take_made_without().map(|m| (m.name().to_owned(), m.without, m.kept));
+        let dir = tempfile::tempdir().unwrap();
+        let driver = Driver(RefCell::new(Vec::new()));
+        let store = Store::new(Some(dir.path().to_owned()));
+        assert_eq!(told(), None);
+        driver.make(&store, b"driver A");
+        assert_eq!(told(), Some((NAME.to_owned(), Without::Absent, true)));
+        // Taken: told once.
+        assert_eq!(told(), None);
+        // Made from its blob: nothing told.
+        assert_eq!(driver.make(&store, b"driver A"), Came::FromBlob);
+        assert_eq!(told(), None);
+        written(dir.path(), NAME, b"driver A");
+        // Another driver refuses it: told with the driver's code.
+        let store = Store::new(Some(dir.path().to_owned()));
+        driver.make(&store, b"driver B");
+        assert_eq!(
+            told(),
+            Some((NAME.to_owned(), Without::Refused(E_INVALIDARG.0), true))
+        );
+        written(dir.path(), NAME, b"driver B");
+        // A damaged file.
+        let path = file_of(dir.path(), NAME);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[HEAD] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        let store = Store::new(Some(dir.path().to_owned()));
+        driver.make(&store, b"driver B");
+        assert_eq!(told(), Some((NAME.to_owned(), Without::Damaged, true)));
+        // The driver gives no blob: told as not kept, with the making's own time.
+        let store = Store::new(None);
+        let (_, came) = make(&store, NAME, None, |_| Ok(()), |_| Ok(Vec::new())).unwrap();
+        let Came::Made { took, .. } = came else {
+            panic!("made without a blob: {came:?}")
+        };
+        let made = take_made_without().expect("told");
+        assert_eq!(
+            (made.name(), made.without, made.kept, made.took),
+            (NAME, Without::Absent, false, took)
+        );
+    }
+
+    /// Leonida: a name longer than [`MadeWithout`] keeps is cut on a character's boundary.
+    #[test]
+    fn a_long_name_is_cut_where_a_character_ends() {
+        let long = format!("a{}", "é".repeat(NAME_MOST));
+        let made = MadeWithout::new(&long, Without::Absent, Duration::ZERO, false);
+        assert!(
+            made.name().len() <= NAME_MOST && made.name().len() >= NAME_MOST - 1,
+            "{}",
+            made.name().len()
+        );
+        assert!(long.starts_with(made.name()));
+        assert_eq!(
+            MadeWithout::new(NAME, Without::Absent, Duration::ZERO, false).name(),
+            NAME
+        );
+    }
+
+    /// Leonida: why a pipeline had no usable blob, as the title thread's line says it: the driver's code in hex.
+    #[test]
+    fn a_reason_reads_with_the_drivers_code_in_hex() {
+        assert_eq!(Without::Absent.text(), "no blob");
+        assert_eq!(Without::Damaged.text(), "blob damaged");
+        assert_eq!(
+            Without::Refused(E_INVALIDARG.0).text(),
+            "blob refused by the driver (0x80070057)"
+        );
+        assert_eq!(
+            Without::Refused(0x887e_0003_u32 as i32).text(),
+            "blob refused by the driver (0x887e0003)"
+        );
     }
 
     #[test]

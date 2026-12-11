@@ -1457,15 +1457,57 @@ fn claim(p: &Pending) -> bool {
 /// made" line after it never came).
 ///
 /// Its creation is counted towards the in-play split ([`in_play_counts`]).
+///
+/// Leonida: one it made without a usable blob held this thread for the driver's compile, and is said in a line
+/// by name ([`made_without_line`]); the workers' are not, nor one made from its blob.
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
     let _ = super::library::take_last_came();
+    let _ = super::blobs::take_made_without();
     let began = Instant::now();
     p.make();
-    note_in_play(super::library::take_last_came(), began.elapsed());
+    let whole = began.elapsed();
+    note_in_play(super::library::take_last_came(), whole);
+    if let Some(made) = super::blobs::take_made_without() {
+        let line = made_without_line(&made, whole);
+        tracing::warn!(
+            name = line.name,
+            pso = %p.key(),
+            reason = %line.reason,
+            made_ms = %line.made_ms,
+            whole_ms = %line.whole_ms,
+            kept = line.kept,
+            "pipeline: a title thread made a pipeline itself without a usable blob"
+        );
+    }
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     finished();
+}
+
+/// Leonida: the fields of the line [`make_here`] says of a pipeline it made without a usable blob
+/// ([`made_without_line`]).
+#[derive(Debug, PartialEq)]
+struct MadeWithoutLine<'a> {
+    name: &'a str,
+    reason: String,
+    made_ms: String,
+    whole_ms: String,
+    kept: bool,
+}
+
+/// Leonida: what [`make_here`] says of `made`, a pipeline it made without a usable blob in `whole` (with its
+/// translation, root signature and a blob the driver refused): its name among the blobs, why, the making without
+/// the blob and the whole in ms, and whether its blob is kept now. Nothing of its blob, shaders or description.
+fn made_without_line(made: &super::blobs::MadeWithout, whole: Duration) -> MadeWithoutLine<'_> {
+    let ms = |d: Duration| format!("{:.1}", d.as_secs_f64() * 1e3);
+    MadeWithoutLine {
+        name: made.name(),
+        reason: made.without.text(),
+        made_ms: ms(made.took),
+        whole_ms: ms(whole),
+        kept: made.kept,
+    }
 }
 
 /// In-play creations of one kind (from its blob or made without one): how many, their total and longest time.
@@ -3375,6 +3417,38 @@ mod tests {
         let (blob, compiled) = in_play_of(&split);
         assert_eq!(blob, InPlay { n: 1, total_ms: 5.0, longest_ms: 5.0 });
         assert_eq!(compiled, InPlay { n: 2, total_ms: 16.0, longest_ms: 9.0 });
+    }
+
+    /// Leonida: the line a title thread says of a pipeline it made itself without a usable blob ([`make_here`]):
+    /// its name among the blobs, why (the driver's code when it refused the blob), the making without the blob
+    /// and the whole making in ms, and whether its blob is kept now. Nothing of its blob, shaders or description.
+    #[test]
+    fn a_title_threads_making_without_a_blob_is_said_with_name_reason_times_and_kept() {
+        use super::super::blobs::{MadeWithout, Without};
+        let name = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+        let refused = Without::Refused(windows::Win32::Foundation::E_INVALIDARG.0);
+        let made = MadeWithout::new(name, refused, Duration::from_micros(2_712_340), true);
+        assert_eq!(
+            made_without_line(&made, Duration::from_micros(2_950_049)),
+            MadeWithoutLine {
+                name,
+                reason: "blob refused by the driver (0x80070057)".to_owned(),
+                made_ms: "2712.3".to_owned(),
+                whole_ms: "2950.0".to_owned(),
+                kept: true,
+            }
+        );
+        let made = MadeWithout::new(name, Without::Absent, Duration::from_micros(470), false);
+        let line = made_without_line(&made, Duration::from_micros(1_260));
+        assert_eq!(
+            (
+                line.reason.as_str(),
+                line.made_ms.as_str(),
+                line.whole_ms.as_str(),
+                line.kept
+            ),
+            ("no blob", "0.5", "1.3", false)
+        );
     }
 
     /// Leonida (Mandy's `Pending::make_with`, `super::guard`): a pipeline `warm-bad.txt` lists (the driver's
