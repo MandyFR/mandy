@@ -1,7 +1,7 @@
 //! AMD's FidelityFX runtime on the host: the loader
 //! `amd_fidelityfx_loader_dx12.dll` and the effect libraries beside it
 //! (`amd_fidelityfx_upscaler_dx12.dll`, `amd_fidelityfx_framegeneration_dx12.dll`),
-//! from the folder `leonida_FSR_PATH` names. FSR upscaling ([`crate::dlss`])
+//! from the folder `LEONIDA_FSR_PATH` names. FSR upscaling ([`crate::dlss`])
 //! and FSR frame generation ([`crate::dlssfg`]) call it through [`api`].
 //!
 //! The runtime is loaded and called by function pointer, not linked:
@@ -14,13 +14,13 @@
 //!
 //! A second runtime of the same API is DittoSR ([`Library::Ditto`]): one
 //! DLL, `amd_fidelityfx_dx12.dll` of its build, from the folder
-//! `leonida_DITTOSR_PATH` names, else `dittosr\` beside `leonida.exe`. It answers
+//! `LEONIDA_DITTOSR_PATH` names, else `dittosr\` beside `leonida.exe`. It answers
 //! the upscaler itself and, with `frame_gen=1` in the `dittosr.ini` beside
 //! it, frame generation with a context of its own (prepare and dispatch
 //! alone, as [`crate::fsrfg`] drives it). Without AMD's DLL beside it (as
 //! `amd_fidelityfx_dx12.orig.dll`) it is DittoSR alone. Its menu and its
 //! keys are left off in that ini (`menu_key=0`: no hook of the swap chain or
-//! the queues; `reload_key=0`, `toggle_key=0`: F9 and F10 are the layer's).
+//! the queues; `reload_key=0`, `toggle_key=0`: F1, F3 and F10 are the layer's).
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -347,7 +347,7 @@ pub fn provider(library: Library, context: &mut Context) -> Option<String> {
 }
 
 /// Loads a runtime once the host device is made: AMD's from
-/// `leonida_FSR_PATH`, DittoSR's from `leonida_DITTOSR_PATH` (else `dittosr\`
+/// `LEONIDA_FSR_PATH`, DittoSR's from `LEONIDA_DITTOSR_PATH` (else `dittosr\`
 /// beside `leonida.exe`). Ok: the line to print, with the versions offered on
 /// this device; Err: why it is not there. Calling again returns the first
 /// answer.
@@ -368,18 +368,18 @@ fn library_path(library: Library) -> Result<String, String> {
     let named = |var: &str| std::env::var(var).ok().filter(|p| !p.trim().is_empty());
     match library {
         Library::Amd => {
-            let folder = match named("leonida_FSR_PATH") {
+            let folder = match named("LEONIDA_FSR_PATH") {
                 Some(folder) => folder,
                 None => beside_exe("fsr")?,
             };
             let dll = format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/']));
-            if named("leonida_FSR_PATH").is_none() && !std::path::Path::new(&dll).is_file() {
-                return Err("leonida_FSR_PATH unset (and no fsr\\ folder beside the executable)".to_owned());
+            if named("LEONIDA_FSR_PATH").is_none() && !std::path::Path::new(&dll).is_file() {
+                return Err("LEONIDA_FSR_PATH unset (and no fsr\\ folder beside the executable)".to_owned());
             }
             Ok(dll)
         }
         Library::Ditto => {
-            let folder = match named("leonida_DITTOSR_PATH") {
+            let folder = match named("LEONIDA_DITTOSR_PATH") {
                 Some(folder) => folder,
                 None => beside_exe("dittosr")?,
             };

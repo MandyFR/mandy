@@ -15,6 +15,7 @@ use leonida_shader::{
 };
 use leonida_shader::{io, resource};
 
+use crate::out::say;
 use crate::shader::{MAX_FILE, Source, sources};
 use leonida_hle::modules::d3d12x::shader_replace;
 
@@ -177,12 +178,12 @@ pub fn run(
     let paths = crate::default_paths(paths)?;
     // As the layer does, with our replacements (`shader_replace`).
     shader_replace::open().map_err(anyhow::Error::msg)?;
-    // `leonida_HOST_MAX_WAVE=32`: translate as for a host whose waves have
+    // `LEONIDA_HOST_MAX_WAVE=32`: translate as for a host whose waves have
     // at most 32 lanes (as the runtime does on such a card).
-    if let Some(n) = host_max_wave_from_env(std::env::var("leonida_HOST_MAX_WAVE").ok().as_deref()) {
+    if let Some(n) = host_max_wave_from_env(std::env::var("LEONIDA_HOST_MAX_WAVE").ok().as_deref()) {
         leonida_shader::emit::set_host_max_wave(n);
     }
-    let nvidia = std::env::var("leonida_HOST_NVIDIA").ok().is_some_and(|v| {
+    let nvidia = std::env::var("LEONIDA_HOST_NVIDIA").ok().is_some_and(|v| {
         let s = v.trim();
         s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
     });
@@ -319,6 +320,108 @@ pub fn run(
     failed.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
     for (reason, (n, example)) in failed {
         println!("  {n:>7}  {reason}  (e.g. {example})");
+    }
+    Ok(())
+}
+
+/// Every shader found into the cache runs translate from.
+pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+    let cfg = leonida_core::Config::load()?;
+    // On this base: the cache's translations beside the game's pipelines folder, and the replacement
+    // shaders opened before the device the first translation makes (`d3d12x::precompile`): the
+    // translations' key follows both, as in the game.
+    leonida_hle::modules::d3d12x::use_shader_cache(
+        cfg.cache_subdir("shaders")?,
+        crate::run::pipelines_folder()?,
+    );
+    shader_replace::open().map_err(anyhow::Error::msg)?;
+    let paths = crate::default_paths(paths)?;
+    let threads =
+        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let started = std::time::Instant::now();
+    let seen = Mutex::new(HashSet::new());
+    let done = AtomicUsize::new(0);
+    let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
+    // The files first, with their sizes: the launcher's bar (`MANDY_LAUNCHER=1`) fills by the kilobytes of them
+    // gone through, the shaders' count being known only once all are read. Each file's share moves with its
+    // shaders, so one large archive fills the bar as it goes.
+    let files: Vec<(PathBuf, usize)> = paths
+        .iter()
+        .flat_map(|root| walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok))
+        .filter_map(|entry| {
+            let len = entry.metadata().map_or(0, |m| m.len());
+            (entry.file_type().is_file() && len <= MAX_FILE).then(|| (entry.into_path(), (len / 1024) as usize))
+        })
+        .collect();
+    let all_kb = files.iter().map(|f| f.1).sum::<usize>().max(1);
+    let for_launcher = crate::warm::for_launcher();
+    let clock = Mutex::new(crate::warm::ProgressClock::new("shaders"));
+    let gone_kb = AtomicUsize::new(0);
+    let tell = |kb: usize| {
+        if for_launcher && let Some(line) = lock(&clock).tick(kb.min(all_kb), all_kb, started.elapsed().as_secs_f64()) {
+            say!("{line}");
+        }
+    };
+    for (path, file_kb) in &files {
+        let before_kb = gone_kb.load(Ordering::Relaxed);
+        {
+            let Ok(data) = std::fs::read(path) else {
+                gone_kb.store(before_kb + file_kb, Ordering::Relaxed);
+                continue;
+            };
+            let jobs = sources(&data);
+            let next = AtomicUsize::new(0);
+            let jobs_done = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for _ in 0..threads.min(jobs.len()) {
+                    s.spawn(|| {
+                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            let k = jobs_done.fetch_add(1, Ordering::Relaxed) + 1;
+                            tell(before_kb + file_kb * k / jobs.len());
+                            let Some(bytes) = job.bytes() else { continue };
+                            let hash = blake3::hash(&bytes);
+                            if !lock(&seen).insert(hash) {
+                                continue;
+                            }
+                            match leonida_hle::modules::d3d12x::precompile(&bytes) {
+                                Ok(_) => {
+                                    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                                    if !for_launcher && n.is_multiple_of(1000) {
+                                        say!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
+                                    }
+                                }
+                                Err(why) => {
+                                    let mut failed = lock(&failed);
+                                    failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        gone_kb.store(before_kb + file_kb, Ordering::Relaxed);
+        tell(before_kb + file_kb);
+    }
+    // The bar full, whatever the last tick said.
+    if for_launcher {
+        say!("{}", crate::warm::progress_line("shaders", all_kb, all_kb, 0.0, 0.0));
+    }
+    let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
+    say!(
+        "{} shaders in the cache, {} do not translate, {:.0} s",
+        done.load(Ordering::Relaxed),
+        failed.values().map(|f| f.0).sum::<usize>(),
+        started.elapsed().as_secs_f64()
+    );
+    // Each reason a shader does not translate: in a console as before; from the launcher only in the log, so the
+    // Output panel keeps the one line above instead of a screen of the translator's own words.
+    for (why, (n, hash)) in failed {
+        if for_launcher {
+            tracing::info!("{n:>5}  {why}  (e.g. {hash})");
+        } else {
+            say!("  {n:>5}  {why}  (e.g. {hash})");
+        }
     }
     Ok(())
 }
@@ -579,9 +682,9 @@ fn check(
     if t.list && shader.root_srvs.contains(&emit::SLOT_SHIFTS) {
         t.lines.push(format!("{}  adds raw view shifts (t253)", label()));
     }
-    // `leonida_EMIT_DUMP` with `--list`: every emitted shader as a file.
+    // `LEONIDA_EMIT_DUMP` with `--list`: every emitted shader as a file.
     if t.list
-        && let Ok(dir) = std::env::var("leonida_EMIT_DUMP")
+        && let Ok(dir) = std::env::var("LEONIDA_EMIT_DUMP")
     {
         let name: String = label()
             .chars()
@@ -625,7 +728,7 @@ fn check(
                 .find(|l| l.contains("error"))
                 .unwrap_or(text.lines().next().unwrap_or(""))
                 .to_owned();
-            if let Ok(dir) = std::env::var("leonida_EMIT_DUMP") {
+            if let Ok(dir) = std::env::var("LEONIDA_EMIT_DUMP") {
                 let n = t
                     .failed
                     .get(&format!("validator: {first}"))
@@ -826,8 +929,8 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Parses the `leonida_HOST_MAX_WAVE` override. Trim shell-added whitespace,
-/// as other leonida switches do.
+/// Parses the `LEONIDA_HOST_MAX_WAVE` override. Trim shell-added whitespace,
+/// as other LEONIDA switches do.
 fn host_max_wave_from_env(value: Option<&str>) -> Option<u32> {
     value.and_then(|value| value.trim().parse().ok())
 }

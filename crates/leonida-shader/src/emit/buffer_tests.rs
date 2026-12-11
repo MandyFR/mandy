@@ -588,7 +588,6 @@ mod gpu {
                     ud[u.index as usize] = match (u.root, u.slot) {
                         (RootType::Constants, 0) => case[u.dword as usize],
                         (RootType::Table, 1) | (RootType::ResourceHeap, 2) => 0,
-                        (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
                         other => return Err(format!("unexpected user data {other:?}")),
                     };
                 }
@@ -1130,7 +1129,7 @@ mod gpu {
             crate::emit::lower::TEST_HOST_WAVE32.set(prev_wave);
 
             assert_eq!(base_w32, non_nv_w32, "wave32 non-NVIDIA must match baseline DXIL");
-            assert_ne!(base_w32, nv_w32, "wave32 NVIDIA with leonida_HOST_FLOAT must emit optimized DXIL");
+            assert_ne!(base_w32, nv_w32, "wave32 NVIDIA with LEONIDA_HOST_FLOAT must emit optimized DXIL");
         }
     }
 
@@ -1498,17 +1497,17 @@ mod gpu {
     }
 
     /// A device as [`device`] makes it, with the debug layer and GPU-based validation on when
-    /// `leonida_TEST_GBV` is set: then an error if either cannot be turned on or the device has no
+    /// `LEONIDA_TEST_GBV` is set: then an error if either cannot be turned on or the device has no
     /// info queue (no debug layer on it), rather than a device without them.
     fn checked_device(warp: bool) -> Result<Host, String> {
-        let gbv = std::env::var_os("leonida_TEST_GBV").is_some();
+        let gbv = std::env::var_os("LEONIDA_TEST_GBV").is_some();
         if gbv {
             // SAFETY: a plain D3D12 call with a valid out pointer, before any device is made.
             unsafe {
                 let mut debug: Option<ID3D12Debug1> = None;
                 D3D12GetDebugInterface(&mut debug)
-                    .map_err(|e| format!("leonida_TEST_GBV: no debug interface: {}", e.message()))?;
-                let d = debug.ok_or("leonida_TEST_GBV: no ID3D12Debug1 for GPU-based validation")?;
+                    .map_err(|e| format!("LEONIDA_TEST_GBV: no debug interface: {}", e.message()))?;
+                let d = debug.ok_or("LEONIDA_TEST_GBV: no ID3D12Debug1 for GPU-based validation")?;
                 d.EnableDebugLayer();
                 d.SetEnableGPUBasedValidation(true);
             }
@@ -1517,7 +1516,7 @@ mod gpu {
         if gbv {
             host.device
                 .cast::<ID3D12InfoQueue>()
-                .map_err(|e| format!("leonida_TEST_GBV: the device has no info queue: {}", e.message()))?;
+                .map_err(|e| format!("LEONIDA_TEST_GBV: the device has no info queue: {}", e.message()))?;
         }
         Ok(host)
     }
@@ -1647,7 +1646,6 @@ mod gpu {
             for u in &shader.user_data {
                 ud[u.index as usize] = match (u.root, u.slot) {
                     (RootType::Constants, 0) | (RootType::Table, 1) => 0,
-                    (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
                     other => return Err(format!("unexpected user data {other:?}")),
                 };
             }
@@ -1682,12 +1680,12 @@ mod gpu {
     /// every lane stores 1 at byte `4 * (lane + 1)` through `s[8:11]`. On the console the
     /// region's scalar load runs once for the wave, so every lane stores through the second
     /// view. Per backend (hardware, WARP): the view each lane stored through. With
-    /// `leonida_TEST_GBV` (the debug layer and GPU-based validation) the hardware backend must run
+    /// `LEONIDA_TEST_GBV` (the debug layer and GPU-based validation) the hardware backend must run
     /// and the debug layer must report no corruption, error or warning; WARP may refuse the
     /// console's wave size.
     #[test]
     fn lanes_that_skipped_a_region_store_through_the_descriptor_it_loaded() {
-        let gbv = std::env::var_os("leonida_TEST_GBV").is_some();
+        let gbv = std::env::var_os("LEONIDA_TEST_GBV").is_some();
         const VCC_LO: u32 = 106;
         const EXEC_LO: u32 = 126;
         let body = [
@@ -1739,7 +1737,7 @@ mod gpu {
             let got = run_two_views(&host, &shader);
             let messages = match debug_messages(&host) {
                 Ok(messages) => messages,
-                Err(e) if gbv => panic!("{backend}: leonida_TEST_GBV: {e}"),
+                Err(e) if gbv => panic!("{backend}: LEONIDA_TEST_GBV: {e}"),
                 Err(_) => Vec::new(),
             };
             for (severity, m) in messages {
@@ -1768,7 +1766,7 @@ mod gpu {
             }
         }
         if gbv {
-            assert!(ran.contains(&"hardware"), "leonida_TEST_GBV: the hardware backend did not run ({})", skipped.join("; "));
+            assert!(ran.contains(&"hardware"), "LEONIDA_TEST_GBV: the hardware backend did not run ({})", skipped.join("; "));
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }

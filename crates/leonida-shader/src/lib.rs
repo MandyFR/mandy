@@ -114,23 +114,21 @@ pub fn scoped_sources() -> &'static [&'static str] {
 
 /// Crate source files outside shader translation (`emit::translate` /
 /// `emit::translate_quad_masked`): offline tests, host D3D12 test runner,
-/// DXIL validator wrapper, the synthetic geometry shader `rect_list_gs`, and
-/// `ir.rs`'s tests (`ir/tests.rs`, compiled by tests only).
+/// DXIL validator wrapper, and the synthetic geometry shader `rect_list_gs`.
 pub fn aux_sources() -> &'static [&'static str] {
     &[
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/host.rs"),
         include_str!("emit/rect.rs"),
         include_str!("emit/validator.rs"),
-        include_str!("ir/tests.rs"),
     ]
 }
 
 /// The switches the translation of a shader reads (`LEONIDA_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
-    "leonida_LOOP_REPORT",
-    "leonida_MESH_EDGE_FLAGS",
-    "leonida_SHADER_LOOP_LIMIT",
-    "leonida_SHADER_OPT",
+    "LEONIDA_LOOP_REPORT",
+    "LEONIDA_MESH_EDGE_FLAGS",
+    "LEONIDA_SHADER_LOOP_LIMIT",
+    "LEONIDA_SHADER_OPT",
 ];

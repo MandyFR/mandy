@@ -1,5 +1,5 @@
 //! More recording threads than the title's build has: eight, or what
-//! `leonida_SUBRENDER_WORKERS` asks (6 to 8; 5 leaves the title as it is).
+//! `LEONIDA_SUBRENDER_WORKERS` asks (6 to 8; 5 leaves the title as it is).
 //!
 //! The title records its parallel render phases on five threads, a count
 //! compiled into it: its per-thread data are static arrays of five (by the
@@ -620,16 +620,16 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 }
 
 /// The recording threads to run, if more than the build's: what
-/// `leonida_SUBRENDER_WORKERS` asks for, else `most`.
+/// `LEONIDA_SUBRENDER_WORKERS` asks for, else `most`.
 fn asked(most: usize) -> Option<usize> {
-    let Ok(text) = std::env::var("leonida_SUBRENDER_WORKERS") else {
+    let Ok(text) = std::env::var("LEONIDA_SUBRENDER_WORKERS") else {
         return (most > BUILT).then_some(most);
     };
     match text.trim().parse::<usize>() {
         Ok(n) if n == BUILT => None,
         Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
         _ => {
-            tracing::warn!("recording threads: leonida_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
+            tracing::warn!("recording threads: LEONIDA_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
             None
         }
     }

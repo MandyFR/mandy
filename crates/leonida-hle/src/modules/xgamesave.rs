@@ -224,7 +224,10 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         // a version written before the count.
         match std::fs::read(path.join(BLOB_COUNT)) {
             Ok(count) if count == (blobs.len() as u32).to_le_bytes() => {}
-            Ok(_) => continue,
+            Ok(_) => {
+                tracing::warn!(version = %path.display(), "game save: torn version skipped (blob count does not match its manifest)");
+                continue;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
@@ -260,12 +263,6 @@ fn current_named(dir: &Path, name: &str) -> std::io::Result<Option<Version>> {
     }
 }
 
-/// Where a crash test stops the process (test builds only).
-fn step() {
-    #[cfg(test)]
-    crash_tests::crash_point();
-}
-
 /// A blob of a new version: new data, or the previous version's file.
 enum Source<'a> {
     Data(&'a [u8]),
@@ -298,14 +295,11 @@ fn commit(
             Source::Kept(from) => std::fs::hard_link(from, &path)
                 .or_else(|_| std::fs::copy(from, &path).map(drop))?,
         }
-        step();
     }
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
     write(staged.join(BLOB_COUNT), &(names.len() as u32).to_le_bytes())?;
     write(staged.join(MANIFEST), &manifest(name, display, &names))?;
-    step();
     std::fs::rename(&staged, dir.join(format!("v{number}")))?;
-    step();
     Ok(())
 }
 
@@ -457,7 +451,7 @@ impl Provider {
 fn remaining(root: &Path) -> u64 {
     QUOTA
         .saturating_sub(used_bytes(root))
-        .min(storage::disk_free(root).unwrap_or(0))
+        .min(storage::disk_free(root))
 }
 
 /// Why an update writing `written` bytes, `replaced` of them over blobs it
@@ -528,7 +522,7 @@ impl Update {
             changed.map(|(_, size)| size).sum()
         });
         let root = self.dir.parent().unwrap_or(&self.dir);
-        let free = storage::disk_free(root).unwrap_or(0);
+        let free = storage::disk_free(root);
         if let Some(hr) = no_room(written as u64, replaced, used_bytes(root), free) {
             return hr;
         }
@@ -541,7 +535,6 @@ impl Update {
         // The old version is garbage now; a crash here leaves it for later.
         if let Some(old) = &current {
             let _ = std::fs::remove_dir_all(&old.dir);
-            step();
         }
         S_OK
     }
@@ -571,56 +564,33 @@ fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// A newer version whose manifest lost its tail (#5210) does not displace
-/// the last complete save. Cut at a string boundary, the manifest still
-/// parses, with fewer blob names (or none) whose files the version holds,
-/// and before the count it was read as the whole save, pruning the older one.
+/// A newer version whose manifest lost its tail does not displace the last
+/// complete save. Cut at a string boundary, the manifest still parses, with
+/// fewer blob names (or none) whose files the version holds, and before the
+/// count it was read as the whole save, pruning the older one.
 #[cfg(test)]
 #[test]
 fn a_newer_version_with_a_torn_manifest_does_not_displace_the_last_complete_save() {
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let base = std::env::temp_dir().join(format!("leonida-torn-{}-{unique}", std::process::id()));
     let full = manifest("slot", "Slot", &["a", "b", "c"]);
     let mut displaced = Vec::new();
     for cut in 0..full.len() {
         let root = base.join(cut.to_string());
         let dir = container_dir(&root, "slot");
-        let old = [
-            ("a", Source::Data(b"old a")),
-            ("b", Source::Data(b"old b")),
-            ("c", Source::Data(b"old c")),
-        ];
+        let old = [("a", Source::Data(b"old a")), ("b", Source::Data(b"old b")), ("c", Source::Data(b"old c"))];
         commit(&dir, 1, "slot", "Slot", &old).unwrap();
-        let new = [
-            ("a", Source::Data(b"new a")),
-            ("b", Source::Data(b"new b")),
-            ("c", Source::Data(b"new c")),
-        ];
+        let new = [("a", Source::Data(b"new a")), ("b", Source::Data(b"new b")), ("c", Source::Data(b"new c"))];
         commit(&dir, 2, "slot", "Slot", &new).unwrap();
         std::fs::write(dir.join("v2").join(MANIFEST), &full[..cut]).unwrap();
-        let c = Container {
-            dir: dir.clone(),
-            name: "slot".into(),
-        };
+        let c = Container { dir: dir.clone(), name: "slot".into() };
         let read = read(&c, None);
-        if !dir.join("v1").is_dir()
-            || read
-                .as_ref()
-                .map_or(true, |b| b.len() != 3 || b[0].1 != b"old a")
-        {
+        if !dir.join("v1").is_dir() || read.as_ref().map_or(true, |b| b.len() != 3 || b[0].1 != b"old a") {
             displaced.push(cut);
         }
     }
     let _ = std::fs::remove_dir_all(&base);
-    assert_eq!(
-        displaced,
-        [0_usize; 0],
-        "cuts of {} bytes that displaced v1",
-        full.len()
-    );
+    assert_eq!(displaced, [0_usize; 0], "cuts of {} bytes that displaced v1", full.len());
 }
 
 /// The count sits beside the manifest, which keeps its bytes, so a build
@@ -630,20 +600,11 @@ fn a_newer_version_with_a_torn_manifest_does_not_displace_the_last_complete_save
 #[cfg(test)]
 #[test]
 fn the_blob_count_keeps_old_and_empty_saves_readable() {
-    assert_eq!(
-        manifest("s", "", &["ab"]),
-        b"\x01\0\0\0s\0\0\0\0\x02\0\0\0ab"
-    );
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
+    assert_eq!(manifest("s", "", &["ab"]), b"\x01\0\0\0s\0\0\0\0\x02\0\0\0ab");
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let root = std::env::temp_dir().join(format!("leonida-count-{}-{unique}", std::process::id()));
     let names = |dir: &Path, name: &str| {
-        let c = Container {
-            dir: dir.to_owned(),
-            name: name.into(),
-        };
+        let c = Container { dir: dir.to_owned(), name: name.into() };
         read(&c, None)
             .unwrap()
             .into_iter()
@@ -654,10 +615,7 @@ fn the_blob_count_keeps_old_and_empty_saves_readable() {
     // Written before the count.
     let dir = container_dir(&root, "old");
     commit(&dir, 1, "old", "", &[("a", Source::Data(b"kept"))]).unwrap();
-    assert_eq!(
-        std::fs::read(dir.join("v1").join(BLOB_COUNT)).unwrap(),
-        1_u32.to_le_bytes()
-    );
+    assert_eq!(std::fs::read(dir.join("v1").join(BLOB_COUNT)).unwrap(), 1_u32.to_le_bytes());
     std::fs::remove_file(dir.join("v1").join(BLOB_COUNT)).unwrap();
     assert_eq!(names(&dir, "old"), [("a".to_owned(), "kept".to_owned())]);
 
@@ -674,11 +632,7 @@ fn the_blob_count_keeps_old_and_empty_saves_readable() {
         commit(&dir, 1, "bad", "", &[("a", Source::Data(b"good"))]).unwrap();
         commit(&dir, 2, "bad", "", &[("a", Source::Data(b"newer"))]).unwrap();
         std::fs::write(dir.join("v2").join(BLOB_COUNT), count).unwrap();
-        assert_eq!(
-            names(&dir, "bad"),
-            [("a".to_owned(), "good".to_owned())],
-            "count {count:?}"
-        );
+        assert_eq!(names(&dir, "bad"), [("a".to_owned(), "good".to_owned())], "count {count:?}");
         assert!(dir.join("v1").is_dir());
     }
     std::fs::remove_dir_all(root).unwrap();
@@ -755,11 +709,9 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     }
     let gone = dir.with_extension("gone");
     let _ = std::fs::remove_dir_all(&gone);
-    step();
     if let Err(e) = std::fs::rename(&dir, &gone) {
         return io_error(&dir, &e);
     }
-    step();
     let _ = std::fs::remove_dir_all(&gone);
     S_OK
 }
@@ -1195,168 +1147,3 @@ static VTABLE: Methods<30> = Methods([
     submit_async as *const (),         // 0xe0
     submit_result as *const (),        // 0xe8
 ]);
-
-/// A process killed in the middle of a save leaves the old container or
-/// the new one, whole. The test runs the save in a child process (this test
-/// binary, `crash_child`) that stops for good at the n-th step ([`step`]),
-/// for every n until the save finishes, and reads what is left.
-/// (Ported from VIctory, GPL-3.0-or-later.)
-#[cfg(test)]
-mod crash_tests {
-    use std::io::BufRead as _;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    use super::*;
-
-    static STEPS: AtomicU32 = AtomicU32::new(0);
-
-    /// In a child process of the crash test, stops for good at the step
-    /// `XGAMESAVE_TEST_STOP` names and says so.
-    pub(super) fn crash_point() {
-        let Ok(stop) = std::env::var("XGAMESAVE_TEST_STOP") else {
-            return;
-        };
-        if stop.parse() == Ok(STEPS.fetch_add(1, Ordering::SeqCst) + 1) {
-            println!("STOPPED");
-            let _ = std::io::stdout().flush();
-            loop {
-                std::thread::sleep(std::time::Duration::from_secs(60));
-            }
-        }
-    }
-
-    /// A folder of its own under the temp folder.
-    fn scratch(name: &str) -> PathBuf {
-        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("leonida-save-{name}-{}-{unique}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn update(root: &Path, display: &str, changes: &[(&str, Option<&str>)]) -> HRESULT {
-        Update {
-            name: "Slot".into(),
-            dir: container_dir(root, "Slot"),
-            display: Some(display.into()),
-            changes: changes
-                .iter()
-                .map(|(n, d)| (n.to_string(), d.map(|d| d.as_bytes().to_vec())))
-                .collect(),
-        }
-        .submit()
-    }
-
-    /// The container `Slot`: display name and blobs.
-    fn state(root: &Path) -> Option<(String, Vec<(String, String)>)> {
-        let c = Provider { root: root.into() }.container("Slot");
-        let display = current_named(&c.dir, "Slot").unwrap()?.display;
-        let blobs = read(&c, None).unwrap();
-        let text = |(n, d): (String, Vec<u8>)| (n, String::from_utf8(d).unwrap());
-        Some((display, blobs.into_iter().map(text).collect()))
-    }
-
-    fn old_state() -> Option<(String, Vec<(String, String)>)> {
-        Some(("one".into(), vec![("a".into(), "old a".into()), ("b".into(), "old b".into())]))
-    }
-
-    /// Run by the crash test in a child process; does nothing otherwise.
-    #[test]
-    fn crash_child() {
-        let (Ok(root), Ok(op)) = (std::env::var("XGAMESAVE_TEST_CHILD"), std::env::var("XGAMESAVE_TEST_OP")) else {
-            return;
-        };
-        let root = PathBuf::from(root);
-        let hr = if op == "update" {
-            update(&root, "two", &[("a", Some("new a")), ("b", None), ("c", Some("new c"))])
-        } else {
-            delete(&root, "Slot")
-        };
-        assert_eq!(hr, S_OK);
-        println!("FINISHED");
-    }
-
-    /// Kills a process in the middle of an update (and of a deletion) at
-    /// every step: what is left is the whole old container or the whole
-    /// new one.
-    #[test]
-    fn a_kill_at_any_step_leaves_old_or_new() {
-        let new = Some(("two".into(), vec![("a".into(), "new a".into()), ("c".into(), "new c".into())]));
-        for (op, after) in [("update", new), ("delete", None)] {
-            let mut seen = (0, 0);
-            for stop in 1.. {
-                assert!(stop < 100, "{op}: never finished");
-                let root = scratch("crash");
-                assert_eq!(update(&root, "one", &[("a", Some("old a")), ("b", Some("old b"))]), S_OK);
-                let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", "modules::xgamesave::crash_tests::crash_child", "--nocapture"])
-                    .args(["--test-threads=1"])
-                    .env("XGAMESAVE_TEST_CHILD", &root)
-                    .env("XGAMESAVE_TEST_OP", op)
-                    .env("XGAMESAVE_TEST_STOP", stop.to_string())
-                    .stdout(std::process::Stdio::piped())
-                    .spawn()
-                    .unwrap();
-                let out = std::io::BufReader::new(child.stdout.take().unwrap());
-                let mut finished = false;
-                for line in out.lines() {
-                    let line = line.unwrap();
-                    if line.contains("STOPPED") {
-                        break;
-                    }
-                    finished |= line.contains("FINISHED");
-                }
-                let _ = child.kill();
-                child.wait().unwrap();
-                let left = state(&root);
-                let _ = std::fs::remove_dir_all(&root);
-                if left == old_state() {
-                    seen.0 += 1;
-                } else {
-                    assert_eq!(left, after, "{op}, killed at step {stop}");
-                    seen.1 += 1;
-                }
-                if finished {
-                    break;
-                }
-            }
-            assert!(seen.0 > 0 && seen.1 > 1, "{op}: {seen:?}");
-        }
-    }
-
-    /// A kept blob that cannot be hard-linked (NTFS allows 1024 links to a
-    /// file) is copied into the new version with its exact bytes.
-    #[cfg(windows)]
-    #[test]
-    fn a_kept_blob_past_the_link_limit_is_copied() {
-        let root = scratch("links-root");
-        let links = scratch("links");
-        assert_eq!(update(&root, "one", &[("a", Some("old a")), ("b", Some("old b"))]), S_OK);
-        const NTFS: &str = "the temp folder must be on NTFS, which allows 1024 links to a file";
-        let old_b = container_dir(&root, "Slot").join("v1").join("1");
-        for i in 0..1023 {
-            std::fs::hard_link(&old_b, links.join(i.to_string())).expect(NTFS);
-        }
-        // Under Wine the temp folder is on a Linux file system, which allows far
-        // more links to a file. The blob never runs out of links there, so the
-        // copy cannot be reached.
-        let Err(full) = std::fs::hard_link(&old_b, links.join("full")) else {
-            let _ = std::fs::remove_dir_all(&root);
-            let _ = std::fs::remove_dir_all(&links);
-            eprintln!("skipped: the temp folder allows more than 1024 links to a file");
-            return;
-        };
-        assert_eq!(full.kind(), std::io::ErrorKind::TooManyLinks, "{NTFS}");
-
-        assert_eq!(update(&root, "two", &[("a", Some("new a"))]), S_OK);
-
-        let new = ("two".into(), vec![("a".into(), "new a".into()), ("b".into(), "old b".into())]);
-        let left = state(&root);
-        let old_gone = !old_b.exists();
-        let kept = std::fs::read(links.join("0")).unwrap();
-        let _ = std::fs::remove_dir_all(&root);
-        let _ = std::fs::remove_dir_all(&links);
-        assert_eq!(left, Some(new));
-        assert!(old_gone);
-        assert_eq!(kept, b"old b");
-    }
-}

@@ -33,12 +33,12 @@ pub fn ask_scale(value: f64) {
     SCALE.store(value.to_bits(), Ordering::Relaxed);
 }
 
-/// `leonida_EXPERIMENTAL_VIRTUAL_HUD=1`: the experimental virtual HUD, read
+/// `LEONIDA_EXPERIMENTAL_VIRTUAL_HUD=1`: the experimental virtual HUD, read
 /// once for the run. Every reader of the switch asks here, so all agree.
 pub fn virtual_hud() -> bool {
     static VIRTUAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *VIRTUAL.get_or_init(|| {
-        let value = std::env::var("leonida_EXPERIMENTAL_VIRTUAL_HUD").ok();
+        let value = std::env::var("LEONIDA_EXPERIMENTAL_VIRTUAL_HUD").ok();
         virtual_hud_said(value.as_deref())
     })
 }
@@ -114,7 +114,7 @@ pub(crate) fn viewport(
 mod tests {
     use super::{virtual_hud_said, virtual_size};
 
-    /// cmd keeps the space in `set leonida_EXPERIMENTAL_VIRTUAL_HUD=1 && leonida ...`.
+    /// cmd keeps the space in `set LEONIDA_EXPERIMENTAL_VIRTUAL_HUD=1 && leonida ...`.
     #[test]
     fn the_virtual_hud_switch_ignores_surrounding_whitespace() {
         for on in ["1", "1 ", " 1", "1\r\n"] {

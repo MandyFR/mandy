@@ -624,7 +624,7 @@ impl Converter {
     }
 }
 
-/// `leonida_VOICE_LOG=<ms>`: every `ms`, a line per active stream with the
+/// `LEONIDA_VOICE_LOG=<ms>`: every `ms`, a line per active stream with the
 /// frames decoded for it since it was activated (`None`: deactivated).
 #[cfg(feature = "diagnostics")]
 fn opus_log(connection: *const Connection, stream: usize, frames: Option<u32>) {

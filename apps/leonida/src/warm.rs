@@ -1,0 +1,2760 @@
+//! `leonida warm`: host pipelines made ahead of a run (`known_pipelines`), in
+//! processes of their own: a compiler that crashes or hangs costs one pipeline.
+
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::io::{self, Read, Write};
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use leonida_hle::known_pipelines as known;
+
+use crate::out::say;
+
+/// Pipelines a process makes before another takes its place: the compiler's
+/// and the translations' memory goes with it.
+const AT_ONCE: usize = 40;
+/// A pipeline that takes longer is taken for one the compiler hangs on.
+const LONGEST: Duration = Duration::from_secs(180);
+
+/// As the runs count one that takes long.
+const SLOW_MS: f64 = 1000.0;
+
+/// Processes in a row that end before they begin a pipeline after which a worker stops: they
+/// did not start for want of something the system has (0xc0000142, the PC out of resources),
+/// and no pipeline is to blame.
+const STARTS: u32 = 5;
+
+/// `LEONIDA_WARM_START_RETRY=1` (off by default): a process that ends before it began a
+/// pipeline (no `at N` line) is not blamed on the first pipeline left: that one is not put in
+/// `warm-bad.txt` for good, and the process is started again after a pause (2, 4, 8 ... s, at
+/// most 30), `STARTS` times in a row without a pipeline made at most. Off: the first pipeline
+/// left is noted as bad whatever ended the process, as before, but an interrupt ([`drive`]).
+///
+/// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner; warm.rs by trustno1-coder, commit f93268c; at commit 75441c1, apps/darner/src/warm.rs `after`, `failed_in_a_row`,
+/// `pause`), GPL-3.0.
+fn start_retry_on() -> bool {
+    std::env::var_os("LEONIDA_WARM_START_RETRY").is_some_and(|v| v == "1")
+}
+
+/// What a worker does after a process of its own ended with `rest` left, `ended` badly or not,
+/// and `at` the pipeline it had begun and not made.
+#[derive(Debug, PartialEq)]
+enum After {
+    /// Nothing left, or it ended well.
+    Done,
+    /// The pipeline at this place in `rest` ended it: noted as bad, and the rest goes on after it.
+    Blame(usize),
+    /// It ended before it began one: no pipeline is noted, and it is tried again after a pause.
+    Again,
+}
+
+fn after(rest: &[usize], ended: bool, at: Option<usize>) -> After {
+    if !ended || rest.is_empty() {
+        return After::Done;
+    }
+    at.and_then(|n| rest.iter().position(|&m| m == n)).map_or(After::Again, After::Blame)
+}
+
+/// Processes in a row that ended without a pipeline made, after one that made `made` and ended
+/// between pipelines ([`After::Again`]): one that made progress is no failed start, and the count
+/// begins again.
+fn failed_in_a_row(before: u32, made: usize) -> u32 {
+    if made > 0 { 0 } else { before + 1 }
+}
+
+/// The pause before the `tries`th start again: 2, 4, 8 ... seconds, at most 30.
+fn pause(tries: u32) -> Duration {
+    Duration::from_secs((1u64 << tries.clamp(1, 5)).min(30))
+}
+
+/// `LEONIDA_WARM_BAD_FP=1` (off by default, [`known::bad_fp_on`]): a pipeline that ended a process is
+/// quarantined in `warm-bad.txt` under the translator and driver it ended it on
+/// (`<key> fp=<fingerprint> <why>`; the key stays first), and the next precompile, and the game's
+/// guard (`pipeline/guard.rs`), skip it only under that fingerprint: after a translator or driver
+/// change it is tried again. Lines without a fingerprint stay out whatever it is.
+///
+/// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner; warm.rs by trustno1-coder, commit f93268c; at commit 75441c1, apps/darner/src/warm.rs `bad_keys`; Darner's own source
+/// credits TaynanGT's Vice-Tay#316 and BlueCatsz's Belobug#294; file by trustno1-coder,
+/// https://git.gtahub.st/TrustNo1/Darner), GPL-3.0.
+/// The line `warm-bad.txt` gets for `key` that ended a process (`why`): under `fingerprint` when
+/// there is one ([`known::bad_fp_on`]), the one [`bad_listed`] reads the file under.
+fn bad_line(key: &str, why: &str, fingerprint: Option<&str>) -> String {
+    match fingerprint {
+        Some(fingerprint) => format!("{key} fp={fingerprint} {why}"),
+        None => format!("{key} {why}"),
+    }
+}
+
+/// The keys `warm-bad.txt` (`text`) keeps out of this precompile: under `fingerprint` with
+/// [`known::bad_fp_on`] ([`known::bad_keys`]), the first word of every line without. A line of a
+/// process that was interrupted ([`known::interrupted`]) keeps none out either way.
+pub(crate) fn bad_listed<'a>(text: &'a str, fingerprint: Option<&str>) -> HashSet<&'a str> {
+    match fingerprint {
+        Some(fingerprint) => known::bad_keys(text, fingerprint),
+        None => text
+            .lines()
+            .filter(|l| !known::interrupted(known::bad_why(l)))
+            .filter_map(|l| l.split(' ').next())
+            .collect(),
+    }
+}
+
+/// The fewest pipelines an earlier run's list (`early-pipelines.txt`) must hold for
+/// `LEONIDA_WARM_AUTO_USED` to warm only those (`LEONIDA_WARM_USED_MIN`). A run that reached the
+/// world leaves 2,000 to 4,000; one that ended at the menu or crashed at the start leaves a few,
+/// and warming only those left every other pipeline to be made while playing (Darner v2026.11.29:
+/// "1 to make" of 60,672, its discussion #3156).
+const USED_LIST_MIN: usize = 1000;
+
+/// `LEONIDA_WARM_AUTO_USED=1` (off by default): a precompile that was not asked for `--used` makes
+/// only the pipelines earlier runs drew with when the list of them holds at least
+/// [`USED_LIST_MIN`] (`LEONIDA_WARM_USED_MIN`), as if `--used` was given: Darner measured 28 to 31
+/// minutes for these (about 7,500 pipelines, early and slow) against 47 for every known one. The
+/// pipelines never drawn with are left to the game, and to the driver's own compiler there. The
+/// launcher's `-PrecompileAll` given by hand turns it off for that start. Off: every known
+/// pipeline, as before.
+///
+/// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner; warm.rs by trustno1-coder, commit f93268c; at commit 75441c1, apps/darner/src/warm.rs `used_pipelines_recorded`,
+/// apps/darner/src/main.rs `preload_used`), GPL-3.0.
+fn auto_used(early_list: &str, switch: Option<&str>) -> bool {
+    if switch.map(str::trim) != Some("1") {
+        return false;
+    }
+    let least = std::env::var("LEONIDA_WARM_USED_MIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(USED_LIST_MIN);
+    let enough = list_holds(early_list, least);
+    if enough {
+        say!("LEONIDA_WARM_AUTO_USED=1: only the pipelines earlier runs drew with (the list holds {least} or more)");
+    } else {
+        say!("LEONIDA_WARM_AUTO_USED=1: the list of pipelines earlier runs drew with holds fewer than {least}: every known pipeline");
+    }
+    enough
+}
+
+/// Whether `list` (a pipeline key to a line) holds at least `at_least` of them (one at least).
+fn list_holds(list: &str, at_least: usize) -> bool {
+    let at_least = at_least.max(1);
+    list.lines().filter(|line| !line.trim().is_empty()).take(at_least).count() >= at_least
+}
+
+/// `LEONIDA_PRELOAD_SCHEDULE=1` (off by default): within the pipelines earlier runs drew with and
+/// within the others, those a pass found slow (`slow-pipelines.txt`, `<key> <ms>`, 1 s or more)
+/// are made first, the longest first, the unknown ones after them in their old order. The
+/// processes take chunks of 40 as they are free, so the last chunks are the quick ones and the
+/// precompile does not end with one process alone on a pipeline of several seconds. Off: by key,
+/// as before.
+///
+/// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner; schedule.rs by Jesper-Andersson, commit a1dde3c; at commit 75441c1, apps/darner/src/warm/schedule.rs, `DARNER_PRELOAD_SCHEDULE`;
+/// its chunks handed out as threads free up are already what this precompile does), GPL-3.0.
+fn schedule_on() -> bool {
+    std::env::var_os("LEONIDA_PRELOAD_SCHEDULE").is_some_and(|v| v == "1")
+}
+
+/// The milliseconds `slow-pipelines.txt` (`text`) holds for each key (the file is appended to by
+/// every pass, so the longest of a key's lines counts). Lines that do not read are left out.
+fn recorded_ms(text: &str) -> std::collections::HashMap<&str, f64> {
+    let mut ms = std::collections::HashMap::new();
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        let (Some(key), Some(value)) = (words.next(), words.next()) else { continue };
+        let Ok(value) = value.parse::<f64>() else { continue };
+        if value.is_finite() {
+            let at = ms.entry(key).or_insert(value);
+            *at = at.max(value);
+        }
+    }
+    ms
+}
+
+/// Puts the items with a recorded time first, the longest first; the others keep their order after
+/// them, and so do items of the same time (the sort is stable). How many have a time.
+fn slow_first<T>(items: &mut [T], ms: impl Fn(&T) -> Option<f64>) -> usize {
+    items.sort_by(|a, b| match (ms(a), ms(b)) {
+        (Some(x), Some(y)) => y.total_cmp(&x),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+    items.iter().take_while(|item| ms(item).is_some()).count()
+}
+
+/// Most passes `LEONIDA_WARM_ROUNDS` may ask for.
+const ROUNDS_MOST: usize = 5;
+
+/// Passes of one precompile over the pipelines a pass left unanswered
+/// (`LEONIDA_WARM_ROUNDS=<n>`, 1 to 5; unset, `0`, `1` or anything else: one pass, as before). A
+/// process that ended before it answered for all of its pipelines (or never started) left them to
+/// the game; they go round again here, until each is answered (made, refused by the driver, or
+/// noted bad) or a pass answers none. Best with `LEONIDA_WARM_START_RETRY=1`.
+///
+/// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner; warm.rs by trustno1-coder, commit f93268c; at commit 75441c1, apps/darner/src/warm.rs `ROUNDS`; its discussion #3217:
+/// "I had to run the precompilation 2-3 times"), GPL-3.0.
+fn rounds_from(value: Option<&str>) -> usize {
+    value.and_then(|v| v.trim().parse::<usize>().ok()).map_or(1, |n| n.clamp(1, ROUNDS_MOST))
+}
+
+/// What follows a pass: [`next_round`].
+#[derive(Debug, PartialEq)]
+enum Round {
+    /// Every pipeline of the pass was answered.
+    Done,
+    /// The pass answered none of those left: another would do the same.
+    Stuck,
+    /// Some were not answered; `todo` holds them.
+    Again,
+}
+
+/// Leaves in `todo` the pipelines of the pass not in `answered`.
+fn next_round(todo: &mut Vec<usize>, answered: &HashSet<usize>) -> Round {
+    let before = todo.len();
+    todo.retain(|n| !answered.contains(n));
+    if todo.is_empty() {
+        Round::Done
+    } else if todo.len() == before {
+        Round::Stuck
+    } else {
+        Round::Again
+    }
+}
+
+/// How a worker's go at a chunk ended.
+#[derive(Debug, PartialEq)]
+enum Drive {
+    /// The chunk is answered (or left as it was, for the next round).
+    Done,
+    /// Too many starts in a row failed: the worker takes no more chunks in this round. Or a
+    /// process of the precompile was interrupted ([`drive`]): no worker starts another.
+    Stop,
+}
+
+/// Has processes (`make`: `rest` -> how many it made, how it ended, the pipeline it had begun) make
+/// `chunk` until none is left, as a warm worker does. `bad(n, why)` is called for the pipeline a
+/// process ended on; `wait` for the pause before a start again. With `retry`
+/// (`LEONIDA_WARM_START_RETRY`) a process that ended before it began a pipeline is no pipeline's
+/// fault; without, the first one left is bad, as before. A process that was interrupted
+/// ([`known::interrupted`]: Ctrl+C, its console closed) is no pipeline's fault either way, not even
+/// of the one it had begun, and the whole precompile is being stopped: `interrupted`, which every
+/// worker shares, is set, and while it is set no process is started, for this chunk or another
+/// worker's. What is left is for the next precompile.
+fn drive(
+    chunk: &[usize],
+    retry: bool,
+    interrupted: &AtomicBool,
+    mut make: impl FnMut(&[usize]) -> (usize, Option<String>, Option<usize>),
+    mut bad: impl FnMut(usize, &str),
+    mut wait: impl FnMut(Duration),
+) -> Drive {
+    let mut rest = chunk;
+    let mut failed_starts = 0;
+    while !rest.is_empty() {
+        if interrupted.load(Ordering::Relaxed) {
+            return Drive::Stop;
+        }
+        let (made, ended, at) = make(rest);
+        rest = &rest[made.min(rest.len())..];
+        // Leonida (this base): a process that did not start ([`not_started`]) is no pipeline's fault, whatever the
+        // retry switch: counted, paused, this worker stops after `STARTS` in a row (as the retry path's `Again`).
+        if let Some(why) = ended.as_deref().filter(|why| why.starts_with(NOT_STARTED)) {
+            failed_starts += 1;
+            if failed_starts >= STARTS {
+                say!(
+                    "a process to make pipelines could not start {STARTS} times ({why}): this worker stops"
+                );
+                return Drive::Stop;
+            }
+            let delay = pause(failed_starts);
+            say!(
+                "a process to make pipelines could not start ({why}); again in {} s",
+                delay.as_secs()
+            );
+            wait(delay);
+            continue;
+        }
+        if let Some(why) = ended.as_deref().filter(|why| known::interrupted(why)) {
+            interrupted.store(true, Ordering::Relaxed);
+            say!(
+                "a process to make pipelines was interrupted ({why}): no pipeline is noted bad, and no process is started after it"
+            );
+            return Drive::Stop;
+        }
+        if retry {
+            match after(rest, ended.is_some(), at) {
+                After::Done => break,
+                After::Blame(i) => {
+                    bad(rest[i], &ended.unwrap_or_default());
+                    rest = &rest[i + 1..];
+                    failed_starts = 0;
+                }
+                After::Again => {
+                    failed_starts = failed_in_a_row(failed_starts, made);
+                    if failed_starts == 0 {
+                        continue;
+                    }
+                    let why = ended.unwrap_or_default();
+                    if failed_starts >= STARTS {
+                        say!("a process to make pipelines ended {STARTS} times before it began one ({why}): this worker stops");
+                        return Drive::Stop;
+                    }
+                    let delay = pause(failed_starts);
+                    say!("a process to make pipelines ended before it began one ({why}); again in {} s", delay.as_secs());
+                    wait(delay);
+                }
+            }
+            continue;
+        }
+        match (ended, rest.split_first()) {
+            (Some(why), Some((&n, after))) => {
+                bad(n, &why);
+                rest = after;
+            }
+            _ => break,
+        }
+    }
+    Drive::Done
+}
+
+/// A step's progress for the launcher's bar (`MANDY_LAUNCHER=1`): `@progress <what> <made> <all> <seconds left>`
+/// (`pipelines`, `shaders`), which the launcher reads and never shows as a line.
+pub(crate) fn progress_line(what: &str, made: usize, all: usize, _secs: f64, left: f64) -> String {
+    format!("@progress {what} {made} {all} {:.0}", left.max(0.0))
+}
+
+/// Whether the launcher started this process (`MANDY_LAUNCHER=1`): its steps then tell their progress as
+/// [`progress_line`]s for its bar instead of a line every thousand.
+pub(crate) fn for_launcher() -> bool {
+    std::env::var_os("MANDY_LAUNCHER").is_some_and(|v| v == "1")
+}
+
+/// When the progress line goes out, and the time left it says. A line goes out at once for the first pipeline,
+/// then at most every 250 ms, and always for the last one. The time left is from the pace of the last 30 s, not
+/// from the start: the slowest pipelines are made first (`pipeline_tags`), and the start's pace made a precompile of
+/// about 25 min read as seven hours.
+pub(crate) struct ProgressClock {
+    /// What the lines count (`pipelines`, `shaders`).
+    what: &'static str,
+    /// When the last line went out (seconds since the start).
+    last: Option<f64>,
+    /// (seconds since the start, pipelines made) at each line of the last 30 s.
+    seen: std::collections::VecDeque<(f64, usize)>,
+}
+
+impl ProgressClock {
+    const EVERY: f64 = 0.25;
+    const WINDOW: f64 = 30.0;
+
+    pub(crate) fn new(what: &'static str) -> Self {
+        Self { what, last: None, seen: std::collections::VecDeque::new() }
+    }
+
+    pub(crate) fn tick(&mut self, made: usize, all: usize, secs: f64) -> Option<String> {
+        if made < all && self.last.is_some_and(|l| secs - l < Self::EVERY) {
+            return None;
+        }
+        self.last = Some(secs);
+        self.seen.push_back((secs, made));
+        while self.seen.len() > 2 && self.seen.front().is_some_and(|&(t, _)| secs - t > Self::WINDOW) {
+            self.seen.pop_front();
+        }
+        let (t0, m0) = self.seen.front().copied().unwrap_or((0.0, 0));
+        let (dt, dm) = if secs - t0 >= 1.0 && made > m0 { (secs - t0, made - m0) } else { (secs, made) };
+        let left = if made == 0 || all <= made || dt <= 0.0 { 0.0 } else { (all - made) as f64 * dt / dm as f64 };
+        Some(progress_line(self.what, made, all, secs, left))
+    }
+}
+
+/// The pipelines folder.
+/// (On this base: the game's own, as `run` takes it (`LEONIDA_PIPELINE_CACHE_DIR`, the title's
+/// `pipeline_cache_dir`, else the cache's `pipelines`), the title's settings found by `LEONIDA_GAME_DIR`.)
+pub(crate) fn folder() -> Result<PathBuf> {
+    crate::run::pipelines_folder()
+}
+
+/// A first run's cache has no pipelines folder yet (the game makes it), and the files below are opened in it.
+fn ensure_folder(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))
+}
+
+pub fn run(
+    jobs: Option<usize>,
+    limit: Option<usize>,
+    again: bool,
+    used: bool,
+    these: Option<String>,
+    store: bool,
+    shaders: &[PathBuf],
+) -> Result<()> {
+    let dir = folder()?;
+    ensure_folder(&dir)?;
+    if let Some(these) = these {
+        return if store { store_these(&dir, &these) } else { make(&dir, &these) };
+    }
+    let began = Instant::now();
+    // `LEONIDA_PIPELINE_RECIPES` (off by default): the shipped recipes the book lacks go into it first, with the
+    // containers found in the player's own files, and are made below as the book's own.
+    crate::recipes::before_warm(&dir, shaders, known::learn_on(), leonida_hle::pipeline_tags::current());
+    // Leonida (this base): the translations are in the cache's `shaders` folder, which the pipelines folder is not
+    // always beside (`LEONIDA_PIPELINE_CACHE_DIR`, the title's `pipeline_cache_dir`).
+    leonida_hle::known_pipelines::use_translations(leonida_core::Config::load()?.cache_subdir("shaders")?);
+    // Leonida (this base): the pipelines folder too, which this device's blobs folder is in (`blobs_kept` below).
+    known::use_library(dir.clone());
+    let fingerprint = known::fingerprint();
+    // Leonida (this base): the marks below are not trusted without blobs in this device's blobs folder (the folder
+    // deleted): every pipeline is looked at again. A precompile interrupted before its store keeps them: the next
+    // makes only what is left, and marks only that. With no blobs folder at all they are trusted, as Mandy's.
+    let again = again_now(again, leonida_gpu::pipeline::precompile::blobs_kept());
+    keep_children_log(&dir);
+    note_interrupted(false);
+    note_planned(false);
+    // Leonida: the driver keeps a cache on disk for each name a process runs under (the launcher's
+    // `leonida_sm.exe` beside `leonida.exe`), so what was made is noted for the name it was made under.
+    let mark = driver_mark(&fingerprint);
+    let done_file = dir.join("warm-done.txt");
+    let bad_file = dir.join("warm-bad.txt");
+    let keys = known::keys(&dir);
+    // `LEONIDA_PIPELINE_LEARN`: the pipelines the game learned (made, never created by the title) are numbered
+    // after the book's ([`known::learned_from`]).
+    let learned_from = if known::learn_on() { known::learned_from(&dir) } else { keys.len() };
+    let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
+    let mut done: HashSet<&str> = HashSet::new();
+    for line in listed.lines() {
+        if let Some((of, key)) = line.split_once(' ')
+            && of == mark
+        {
+            done.insert(key);
+        }
+    }
+    let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
+    // What is written in `warm-bad.txt` below and what is read from it here, under one choice.
+    let bad_fp = known::bad_fp_on().then_some(fingerprint.as_str());
+    let bad = bad_listed(&bad, bad_fp);
+    let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
+    let used = used || auto_used(&early, std::env::var("LEONIDA_WARM_AUTO_USED").ok().as_deref());
+    let early: HashSet<&str> = early.lines().collect();
+    let mut all = planned(&keys, &done, &bad, &early, again, used);
+    // Leonida (this base): the plan went over the book and the learned list as they are ([`was_planned`]).
+    note_planned(true);
+    if leonida_hle::pipeline_tags::on() {
+        // `LEONIDA_PIPELINE_TAGS=1`: the slow ones, those that stuttered, then the most drawn go first; the rest keep
+        // the order above, and the list's keys of other settings come last. Nothing is left out.
+        let ranker = leonida_hle::pipeline_tags::Ranker::of(&dir);
+        let last = ranker.arrange(&keys, &mut all);
+        say!(
+            "LEONIDA_PIPELINE_TAGS: {} keys in the list, settings {:04x}: slow and most drawn first, {last} pipelines of other settings last",
+            ranker.listed(),
+            leonida_hle::pipeline_tags::current()
+        );
+    } else if schedule_on() {
+        let text = std::fs::read_to_string(dir.join("slow-pipelines.txt")).unwrap_or_default();
+        let ms = recorded_ms(&text);
+        let split = all.partition_point(|&n| early.contains(keys[n].as_str()));
+        let (head, tail) = all.split_at_mut(split);
+        let a = slow_first(head, |&n| ms.get(keys[n].as_str()).copied());
+        let b = slow_first(tail, |&n| ms.get(keys[n].as_str()).copied());
+        say!("LEONIDA_PRELOAD_SCHEDULE: {a} early and {b} other pipelines of known time go first, longest first");
+    }
+    let jobs = default_jobs(jobs);
+    // Leonida: the marks above follow the whole translation, so a change of the translator made every pipeline
+    // again, and each new set went into the driver's cache on top of the old ones until it was full. Those not
+    // made for this translation are named by what is in them (`known::names`: translated code, root signature,
+    // state) and those made before under that name are only marked: the driver keeps them by what is in them.
+    // A translator change that touches ten programs makes again the pipelines of those ten. After Darner's
+    // marks by name (TrustNo1/Darner, GPL-3.0); here only the pipelines this translation has not made are
+    // named, so a start with nothing new names nothing. `LEONIDA_WARM_BY_CONTENT=0`: as before.
+    // Leonida (this base): a new driver has no marks (the fingerprint follows the driver), and its blobs folder (one
+    // per card and driver) is empty: no blob to pass a pipeline over for, so every pipeline of the book is compiled
+    // again (Mandy's precompile also made them all again then: its marks followed the driver).
+    let by_content = driver_mark(&known::made_for(&dir));
+    let content_on = !again && std::env::var_os("LEONIDA_WARM_BY_CONTENT").is_none_or(|v| v != "0");
+    let content_done: HashSet<&str> = if content_on { marked(&listed, &by_content) } else { HashSet::new() };
+    // The first time (marks by content not written yet), the pipelines made for this translation are named
+    // too, once, so that a later translation finds them.
+    let backfill: Vec<usize> = if content_on && content_done.is_empty() && !done.is_empty() {
+        (0..keys.len()).filter(|&n| done.contains(keys[n].as_str())).collect()
+    } else {
+        Vec::new()
+    };
+    let mut names = std::collections::HashMap::new();
+    let mut reused = Vec::new();
+    // `LEONIDA_WARM_TWINS`: the pipelines left out for the name of a pipeline made (its twins), by it.
+    let mut twins_of: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+    if content_on && (!all.is_empty() || !backfill.is_empty()) {
+        let naming = Instant::now();
+        let asked: Vec<usize> = all.iter().chain(&backfill).copied().collect();
+        let named = known::names(&dir, &asked, jobs);
+        let unnamed = named.iter().filter(|n| n.is_none()).count();
+        names = asked.iter().copied().zip(named).filter_map(|(n, name)| Some((n, name?))).collect();
+        (all, reused) = by_name(&all, &names, &content_done);
+        if twins_on() {
+            let (kept, twins) = without_twins(&all, &names);
+            if !twins.is_empty() {
+                say!("{} pipelines have the name of one made in this pass (LEONIDA_WARM_TWINS): made once", twins.len());
+            }
+            for (of, twin) in twins {
+                twins_of.entry(of).or_default().push(twin);
+            }
+            all = kept;
+        }
+        let mut out = std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?;
+        for n in &reused {
+            writeln!(out, "{mark} {}", keys[*n])?;
+        }
+        for n in &backfill {
+            if let Some(name) = names.get(n) {
+                writeln!(out, "{by_content} {name}")?;
+            }
+        }
+        say!(
+            "{} pipelines known named in {:.1} s ({unnamed} have no host pipeline here): {} made before by what is in them ({by_content}){}",
+            asked.len(),
+            naming.elapsed().as_secs_f64(),
+            reused.len(),
+            if backfill.is_empty() { String::new() } else { format!(", {} named for later translations", backfill.len()) }
+        );
+    }
+    all.truncate(limit.unwrap_or(usize::MAX));
+    say!(
+        "{} pipelines known, {} made before ({mark}), {} bad; {} to make, {jobs} processes",
+        keys.len(),
+        done.len() + reused.len(),
+        bad.len(),
+        all.len()
+    );
+    if known::learn_on() {
+        let (held, to_make) = learned_counts(keys.len(), learned_from, &all);
+        say!("LEONIDA_PIPELINE_LEARN: {held} pipelines learned in the game are in the list, {to_make} of them to make");
+    }
+    let made_learned = AtomicUsize::new(0);
+    let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
+    let clock = Mutex::new(ProgressClock::new("pipelines"));
+    let for_launcher = for_launcher();
+    let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
+    // (Read back by the runs: these are made beside the others, not before.)
+    let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
+    let bad_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&bad_file)?);
+    let done_all = done_all();
+    // Rounds (`LEONIDA_WARM_ROUNDS`): the pipelines a pass left unanswered go round again.
+    let rounds = rounds_from(std::env::var("LEONIDA_WARM_ROUNDS").ok().as_deref());
+    let answered = Mutex::new(HashSet::<usize>::new());
+    let interrupted = AtomicBool::new(false);
+    let blame = blamer(&keys, &bad_out, bad_fp, &answered, &state);
+    let mut todo = all.clone();
+    for round in 1..=rounds {
+        let chunks: Vec<&[usize]> = todo.chunks(AT_ONCE).collect();
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..jobs.min(chunks.len()) {
+                s.spawn(|| {
+                    'chunks: while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let stop = drive(
+                            chunk,
+                            start_retry_on(),
+                            &interrupted,
+                            |rest| {
+                                child(rest, None, |n, ms, there| {
+                                if ms >= SLOW_MS {
+                                    let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
+                                }
+                                lock(&answered).insert(n);
+                                if there && n >= learned_from {
+                                    made_learned.fetch_add(1, Ordering::Relaxed);
+                                }
+                                let mut state = lock(&state);
+                                state.0.push(ms);
+                                state.1 += usize::from(!there);
+                                let count = state.0.len();
+                                // Started by the launcher: its bar follows every pipeline made (a line as soon as
+                                // one is ready, at most four times a second, and for the last one). In a console:
+                                // a line every 1,000, as before.
+                                let secs = began.elapsed().as_secs_f64();
+                                if let Some(line) = progress_said(count, all.len(), secs, for_launcher, &clock) {
+                                    say!("{line}");
+                                }
+                                drop(state);
+                                if there || done_all {
+                                    let mut out = lock(&done_out);
+                                    let _ = writeln!(out, "{mark} {}", keys[n]);
+                                    if there && let Some(name) = names.get(&n) {
+                                        let _ = writeln!(out, "{by_content} {name}");
+                                    }
+                                    // Its twins are made with it: marked now, so that they stay in `made_now`
+                                    // and go through the blob step with it.
+                                    if there {
+                                        for &t in twins_of.get(&n).into_iter().flatten() {
+                                            let _ = writeln!(out, "{mark} {}", keys[t]);
+                                        }
+                                    }
+                                }
+                                })
+                            },
+                            &blame,
+                            std::thread::sleep,
+                        );
+                        if stop == Drive::Stop {
+                            break 'chunks;
+                        }
+                    }
+                });
+            }
+        });
+        if interrupted.load(Ordering::Relaxed) {
+            say!("the precompile was interrupted: no other round, what is left is for the next precompile");
+            break;
+        }
+        if round == rounds {
+            break;
+        }
+        let before = todo.len();
+        match next_round(&mut todo, &lock(&answered)) {
+            Round::Done => break,
+            Round::Stuck => {
+                say!("{before} pipelines were not made (their processes ended early); the next precompile tries them again");
+                break;
+            }
+            Round::Again => say!(
+                "{} pipelines were not made (their processes ended early); making them again, round {} of {rounds}",
+                todo.len(),
+                round + 1
+            ),
+        }
+    }
+    drop(blame);
+    // Leonida (this base): what the last round left unanswered (its workers stopped, its processes ended early).
+    let answered = answered.into_inner().unwrap_or_else(|e| e.into_inner());
+    let unmade = todo.iter().filter(|&&n| !answered.contains(&n)).count();
+    let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
+    times.sort_by(f64::total_cmp);
+    let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
+    say!(
+        "{} made in {:.0} s ({refused} have no host pipeline, {crashed} ended their process); ms each: median {:.1}, p90 {:.1}, p99 {:.1}, most {:.0}, sum {:.0} s",
+        times.len(),
+        began.elapsed().as_secs_f64(),
+        at(0.5),
+        at(0.9),
+        at(0.99),
+        times.last().copied().unwrap_or(0.0),
+        times.iter().sum::<f64>() / 1e3
+    );
+    if known::learn_on() {
+        say!("LEONIDA_PIPELINE_LEARN: {} made from the list of pipelines learned in the game", made_learned.into_inner());
+    }
+    // An interrupted precompile is being stopped: its store would start a process too ([`drive`]).
+    if interrupted.into_inner() {
+        note_interrupted(true);
+        say!("the pipeline blobs are not kept: the precompile was interrupted, the next one keeps them");
+        return Ok(());
+    }
+    // Leonida: then the pipeline blobs, where the game looks first. Those made for this translation go through
+    // a process of their own that keeps their blobs (one whose blob is kept is passed over); by key.
+    let made_now = std::fs::read_to_string(&done_file).unwrap_or_default();
+    let made_now: HashSet<&str> = made_now
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .filter(|(of, _)| *of == mark)
+        .map(|(_, key)| key)
+        .collect();
+    let mut todo: Vec<usize> = (0..keys.len())
+        .filter(|&n| {
+            let key = keys[n].as_str();
+            into_blobs(made_now.contains(key), bad.contains(key))
+        })
+        .collect();
+    todo.sort_by_key(|&n| &keys[n]);
+    todo.truncate(limit.unwrap_or(usize::MAX));
+    let unkept = store_as_blobs(&dir, &fingerprint, &mark, &keys, &todo);
+    // Leonida (this base): pipelines left unmade or not kept: the first start notes `failed` ([`ended`]).
+    ended(unmade, unkept)
+}
+
+/// The pipelines of `keys` this precompile makes: those not marked made (`done`, unless `again`), not in
+/// `warm-bad.txt` (`bad`), and with `used` only those earlier runs drew with (`early`); those earlier runs drew
+/// with first, the others in no order (by key).
+/// (Leonida, this base: the selection of `run`, as it was, in a function of its own for its test.)
+fn planned(
+    keys: &[String],
+    done: &HashSet<&str>,
+    bad: &HashSet<&str>,
+    early: &HashSet<&str>,
+    again: bool,
+    used: bool,
+) -> Vec<usize> {
+    let mut all: Vec<usize> = (0..keys.len())
+        .filter(|&n| {
+            let key = keys[n].as_str();
+            (again || !done.contains(key)) && !bad.contains(key) && (!used || early.contains(key))
+        })
+        .collect();
+    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    all
+}
+
+/// Leonida (this base): how a precompile that was not interrupted ends: with an error when pipelines it planned are
+/// left unmade (`unmade`: not answered, as when its workers stopped after processes that did not start, or processes
+/// ended before them) or the store did not keep them (`unkept`, [`unkept`]); the first start then notes `failed`, and
+/// the next start tries again, twice at most (Mandy's `due`). A pipeline that ended its process (`warm-bad.txt`) or
+/// has no host pipeline is answered: no other precompile would make it.
+pub(crate) fn ended(unmade: usize, unkept: usize) -> Result<()> {
+    if unmade == 0 && unkept == 0 {
+        return Ok(());
+    }
+    anyhow::bail!("{unmade} planned pipelines were not made and {unkept} were not kept as blobs")
+}
+
+/// Leonida (this base): of the `of` pipelines the store was given, how many it did not keep: none counted when the
+/// device keeps no blobs in a folder (`folder`: false, so nothing is kept by design), nor with
+/// `LEONIDA_WARM_DONE_ALL=1` (`done_all`: pipelines with no host pipeline are marked made then, as Mandy's switch
+/// does, and the store, which keeps only a host pipeline's blob, cannot keep them; its report does not tell them from
+/// one it did not keep); all of them when it did not end well (`ended_well`).
+fn unkept(of: usize, kept: usize, ended_well: bool, folder: bool, done_all: bool) -> usize {
+    match (ended_well, folder && !done_all) {
+        (false, _) => of,
+        (true, true) => of.saturating_sub(kept),
+        (true, false) => 0,
+    }
+}
+
+/// Leonida (this base): whether every pipeline is looked at again: asked (`again`), or no blob is in this device's
+/// blobs folder (`blobs`: `Some(false)`, the marks are not to be trusted then).
+fn again_now(again: bool, blobs: Option<bool>) -> bool {
+    again || blobs == Some(false)
+}
+
+/// Leonida (this base): the processes a precompile starts: `jobs`, else [`processes`] for this PC's logical
+/// processors within the game's memory cap; one at least.
+pub(crate) fn default_jobs(jobs: Option<usize>) -> usize {
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    jobs.unwrap_or_else(|| processes(cores, leonida_gpu::pipeline::precompile::compile_memory_cap()))
+        .max(1)
+}
+
+/// Leonida (this base): the processes (and the store's threads) of a precompile on `cores` logical processors: two
+/// thirds of them, as Mandy had, within `memory_cap` (the compiles the PC's memory lets run at once, the game's own
+/// cap for its workers), one at least.
+fn processes(cores: usize, memory_cap: usize) -> usize {
+    (cores * 2 / 3).min(memory_cap).max(1)
+}
+
+/// Leonida (this base): the marks `warm-done.txt` gets for the pipelines of `there` (numbers in `keys`) under
+/// `mark`, those its text (`done`) holds already left out.
+fn new_marks(done: &str, mark: &str, keys: &[String], there: &[usize]) -> String {
+    let marked: HashSet<&str> = done.lines().filter_map(|l| l.split_once(' ')).filter(|(of, _)| *of == mark).map(|(_, k)| k).collect();
+    there.iter().map(|&n| keys[n].as_str()).filter(|key| !marked.contains(key)).map(|key| format!("{mark} {key}\n")).collect()
+}
+
+/// Leonida (this base): the line said after `count` of `all` pipelines (in `secs`): the launcher's `@progress` line
+/// when started by it (`for_launcher`, at most four a second, [`ProgressClock`]), else a line every 1,000.
+fn progress_said(count: usize, all: usize, secs: f64, for_launcher: bool, clock: &Mutex<ProgressClock>) -> Option<String> {
+    if for_launcher {
+        lock(clock).tick(count, all, secs)
+    } else {
+        count.is_multiple_of(1000).then(|| format!("{count} of {all}, {secs:.0} s"))
+    }
+}
+
+/// What [`run`]'s workers do with the pipeline that ended its process ([`drive`]'s `bad`): said, its line in
+/// `warm-bad.txt` (`out`), answered, counted. (Leonida, this base: in a function of its own for its test.)
+fn blamer<'a, W: Write + Send>(
+    keys: &'a [String],
+    out: &'a Mutex<W>,
+    bad_fp: Option<&'a str>,
+    answered: &'a Mutex<HashSet<usize>>,
+    state: &'a Mutex<(Vec<f64>, usize, usize)>,
+) -> impl Fn(usize, &str) + Sync + 'a {
+    move |n, why| {
+        say!("pipeline {n} {}: {why}", keys[n]);
+        let _ = write_bad(&mut *lock(out), &keys[n], why, bad_fp);
+        lock(answered).insert(n);
+        lock(state).2 += 1;
+    }
+}
+
+/// Leonida (this base): the line `warm-bad.txt` gets for `key` that ended a process (`why`), written to `out`.
+fn write_bad(out: &mut impl Write, key: &str, why: &str, fingerprint: Option<&str>) -> io::Result<()> {
+    writeln!(out, "{}", bad_line(key, why, fingerprint))
+}
+
+/// How many of the `keys` pipelines known were learned in the game (those numbered from `learned_from` on), and
+/// how many of those `todo` holds.
+fn learned_counts(keys: usize, learned_from: usize, todo: &[usize]) -> (usize, usize) {
+    (keys.saturating_sub(learned_from), todo.iter().filter(|&&n| n >= learned_from).count())
+}
+
+/// Leonida: whether a pipeline goes through the blob step: made here, not one that failed, and only one an earlier
+/// run drew with (`early-pipelines.txt`), also when every known one was made above (without `--used`,
+/// -PrecompileAll). Those never drawn with stay in the driver's cache alone: the driver checks an entry of its own
+/// cache against the pipeline asked for and compiles again where they differ, while a stored pipeline is taken as
+/// it was stored. With some 85,000 never-drawn pipelines put in the pipeline library earlier builds kept, the device
+/// was removed (no hang, no page fault, the library file whole) during a burst of their first loads in a new place,
+/// twice (RTX 3060, driver 621.40, 2026-12-01); with them kept out, a run of the same settings stayed up. The cause
+/// inside the driver is not known.
+///
+/// Since 2026-12-09 every pipeline the precompile made goes through the blob step, drawn or not, as the other ports
+/// keep one blob per pipeline made: the precompile's work no longer lives in the driver's own cache alone (whose
+/// default size of 4 GB a few translations fill). The crash above came with the old pipeline library, one file the
+/// game loaded whole; blobs are separate files read one at a time.
+fn into_blobs(made: bool, bad: bool) -> bool {
+    made && !bad
+}
+
+/// Leonida: what `warm-done.txt` notes pipelines made by: the translation's fingerprint, with the
+/// executable's name after it where that is not `leonida` (the driver's cache on disk is the name's;
+/// the launcher's Smooth Motion copy runs as `leonida_sm.exe`). `leonida.exe` keeps the bare
+/// fingerprint the precompile noted before names were.
+pub(crate) fn driver_mark(fingerprint: &str) -> String {
+    let name = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    if name.is_empty() || name.eq_ignore_ascii_case("leonida") {
+        fingerprint.to_owned()
+    } else {
+        format!("{fingerprint}-{name}")
+    }
+}
+
+/// Leonida: what `text` (warm-done.txt) marks done under `mark`: lines `<mark> <key or name>`.
+pub(crate) fn marked<'a>(text: &'a str, mark: &str) -> HashSet<&'a str> {
+    text.lines().filter_map(|line| line.split_once(' ').filter(|(of, _)| *of == mark).map(|(_, what)| what)).collect()
+}
+
+/// Leonida: of `all` (to make), those whose name (`names`) is in `done` by content, and the rest, to make. One
+/// with no name is made, as before.
+fn by_name(
+    all: &[usize],
+    names: &std::collections::HashMap<usize, String>,
+    done: &HashSet<&str>,
+) -> (Vec<usize>, Vec<usize>) {
+    all.iter().copied().partition(|n| !names.get(n).is_some_and(|name| done.contains(name.as_str())))
+}
+
+/// `LEONIDA_WARM_TWINS=1` (off by default): of the pipelines to make that have the same name (the
+/// same translated code, root signature and state, [`known::names`]), only the first is made: the
+/// driver keeps a pipeline by what is in it, so the others would be found in its cache. Only with
+/// the marks by content (`LEONIDA_WARM_BY_CONTENT`, which names them). A twin is marked done
+/// (`warm-done.txt`, by key) as soon as the pipeline it was left out for is made, so that it goes
+/// through the blob step with it.
+///
+/// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner; warm.rs by trustno1-coder, commit f93268c; at commit 75441c1, apps/darner/src/warm.rs `to_make`, `twins`), GPL-3.0.
+fn twins_on() -> bool {
+    std::env::var_os("LEONIDA_WARM_TWINS").is_some_and(|v| v == "1")
+}
+
+/// `all` without the pipelines whose name (`names`) an earlier one of `all` has, and the pairs
+/// (the one kept, the twin left out). One with no name is kept.
+fn without_twins(
+    all: &[usize],
+    names: &std::collections::HashMap<usize, String>,
+) -> (Vec<usize>, Vec<(usize, usize)>) {
+    let mut first: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let (mut kept, mut twins) = (Vec::new(), Vec::new());
+    for &n in all {
+        match names.get(&n).map(|name| *first.entry(name.as_str()).or_insert(n)) {
+            Some(of) if of != n => twins.push((of, n)),
+            _ => kept.push(n),
+        }
+    }
+    (kept, twins)
+}
+
+/// Leonida: whether the precompile keeps the blobs of what it made (`LEONIDA_WARM_LIBRARY`, on unless `0`; the
+/// name is that of the pipeline library earlier builds kept).
+fn blob_store_on() -> bool {
+    std::env::var("LEONIDA_WARM_LIBRARY").map_or(true, |v| v.trim() != "0")
+}
+
+/// Leonida: the pipelines of `todo` go through one process of their own ([`store_these`]) with the
+/// pipeline cache in use: each whose blob is kept under the name the game looks it up by is passed over, the
+/// others are made (from the driver's cache, which the processes before filled, where it still has them) and
+/// their blob kept. Those kept are noted in `warm-done.txt` for this name's driver cache (`mark`), once the
+/// process has ended well.
+///
+/// The precompile left its pipelines to the driver's own cache on disk, and the game's runs did not
+/// take them from it: right after a precompile that had made them, 1,100 to 2,300 pipelines were
+/// "being made" in the first world frames (runs d257, d285, d286, d287), compiled again at a few to
+/// thirty a second with frames of 2 to 10 s (the launcher waits 10 s a frame for a pipeline), and
+/// none of the driver's files was written in the four minutes of d287's compiling.
+///
+/// (Leonida, this base: what it did not keep is returned, [`unkept`].)
+fn store_as_blobs(
+    dir: &Path,
+    fingerprint: &str,
+    mark: &str,
+    keys: &[String],
+    todo: &[usize],
+) -> usize {
+    if !blob_store_on() || todo.is_empty() {
+        return 0;
+    }
+    // A store that ended badly twice for this translation (a driver that fails on one of them) is not tried
+    // again for it: every start would lose that time. One that was interrupted is no failure ([`failed_line`]).
+    // (The file keeps the name earlier builds gave it.)
+    if store_gave_up(dir, fingerprint) {
+        say!("the pipeline blobs are not kept for this translation (their store failed twice)");
+        return 0;
+    }
+    say!("{} pipelines through the pipeline blobs (kept there, or passed over: kept already)", todo.len());
+    let began = Instant::now();
+    let mut there = Vec::new();
+    let mut count = 0;
+    let listed = dir.join("library-todo.txt");
+    let list: Vec<String> = todo.iter().map(usize::to_string).collect();
+    if let Err(e) = std::fs::write(&listed, list.join(",")) {
+        say!("the pipeline blobs were not kept (their list: {e}): the game makes those pipelines itself");
+        return todo.len();
+    }
+    let (_, ended, _) = child(todo, Some(&listed), |n, _, kept| {
+        if kept {
+            there.push(n);
+        }
+        count += 1;
+        if count % 1000 == 0 {
+            say!("{count} of {} through the pipeline blobs, {:.0} s", todo.len(), began.elapsed().as_secs_f64());
+        }
+    });
+    let _ = std::fs::remove_file(&listed);
+    let well = store_ended(dir, fingerprint, mark, keys, &there, ended.as_deref());
+    if well {
+        say!(
+            "{} of {} kept as pipeline blobs, in {:.0} s",
+            there.len(),
+            todo.len(),
+            began.elapsed().as_secs_f64()
+        );
+    }
+    store_unkept(todo.len(), there.len(), well)
+}
+
+/// Leonida (this base): what [`store_as_blobs`] counts as not kept after its process, of the `of` pipelines it gave
+/// it (`kept` kept, `well`: it ended well), [`unkept`]. (In a function of its own for its test.)
+pub(crate) fn store_unkept(of: usize, kept: usize, well: bool) -> usize {
+    // Leonida (this base): the store keeps blobs only when the device has a blobs folder.
+    unkept(of, kept, well, leonida_gpu::pipeline::precompile::blobs_folder(), done_all())
+}
+
+/// After the store process (`ended`: why it ended, if it ended badly): whether it ended well. Then the pipelines it
+/// kept (`there`) are marked (Leonida, this base: only those not marked yet); else a store that failed gets its line
+/// in `library-failed.txt` (not one interrupted, nor one that did not start, [`after_store`]).
+/// (Leonida, this base: in a function of its own for its test.)
+fn store_ended(
+    dir: &Path,
+    fingerprint: &str,
+    mark: &str,
+    keys: &[String],
+    there: &[usize],
+    ended: Option<&str>,
+) -> bool {
+    let Some(why) = ended else {
+        // Kept, and seen by this name's driver cache.
+        let done = std::fs::read_to_string(dir.join("warm-done.txt")).unwrap_or_default();
+        let lines = new_marks(&done, mark, keys, there);
+        let noted = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("warm-done.txt"))
+            .and_then(|mut f| f.write_all(lines.as_bytes()));
+        if let Err(e) = noted {
+            say!("the list of pipelines made could not be written: {e}");
+        }
+        return true;
+    };
+    match after_store(fingerprint, why) {
+        Some(line) => {
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("library-failed.txt"))
+                .and_then(|mut f| writeln!(f, "{line}"));
+            say!(
+                "the pipeline blobs were not all kept ({why}): the game makes those pipelines itself"
+            );
+        }
+        None => say!(
+            "the pipeline blobs were not all kept ({why}: not a failure of the store): the next precompile keeps them"
+        ),
+    }
+    false
+}
+
+/// The failed stores of the translation `fingerprint` that `library-failed.txt` (`text`) notes: lines
+/// `<fingerprint> <why>` ([`failed_line`]) whose `why` is not an interrupt ([`known::interrupted`]). A
+/// bare `<fingerprint>` line, as builds before the reason was written left for every store that ended
+/// badly, interrupted or not, does not count: an interrupt there cannot be told from a failure, and a
+/// store that really fails is noted again, with its reason, twice at most.
+fn store_failures(text: &str, fingerprint: &str) -> usize {
+    text.lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(of, why)| *of == fingerprint && !why.trim().is_empty() && !known::interrupted(why))
+        .count()
+}
+
+/// Leonida (this base): whether the store failed twice for the translation `fingerprint` (`library-failed.txt` in
+/// `dir`, [`store_failures`]): it is not run again for it.
+fn store_gave_up(dir: &Path, fingerprint: &str) -> bool {
+    let failed = std::fs::read_to_string(dir.join("library-failed.txt")).unwrap_or_default();
+    store_failures(&failed, fingerprint) >= 2
+}
+
+/// Leonida (this base): whether a precompile for the translation `fingerprint` keeps no blobs by design: the store
+/// switched off (`LEONIDA_WARM_LIBRARY=0`), or given up for that translation (failed twice, [`store_gave_up`],
+/// `library-failed.txt` in `dir`). The first start's `done` then counts without blobs in this device's folder.
+pub(crate) fn no_blobs_to_keep(dir: &Path, fingerprint: &str) -> bool {
+    !blob_store_on() || store_gave_up(dir, fingerprint)
+}
+
+/// Leonida (this base): [`failed_line`] for a store that ended with `why`; an interrupted one is told to the first
+/// start ([`note_interrupted`]), which then notes neither done nor failed.
+fn after_store(fingerprint: &str, why: &str) -> Option<String> {
+    // A store that did not start is no failure of the store, nor an interrupt.
+    if why.starts_with(NOT_STARTED) {
+        return None;
+    }
+    let line = failed_line(fingerprint, why);
+    if line.is_none() {
+        note_interrupted(true);
+    }
+    line
+}
+
+/// The line `library-failed.txt` gets for a store of the translation `fingerprint` whose process
+/// ended with `why`: `<fingerprint> <why>`, or none when it was interrupted ([`known::interrupted`]:
+/// the precompile was stopped, Ctrl+C or its console closed), which is no failure of the store.
+fn failed_line(fingerprint: &str, why: &str) -> Option<String> {
+    (!known::interrupted(why)).then(|| format!("{fingerprint} {why}"))
+}
+
+/// The store process's set-up ([`store_these`]): as the game has them, before the host device is made, the
+/// pipeline cache, and beside it the list the static samplers' places follow.
+/// (Leonida, this base: in a function of its own, which the identity tests run as the store does.)
+pub(crate) fn store_set_up(dir: &Path) -> Result<()> {
+    let cfg = leonida_core::Config::load()?;
+    known::use_library(dir.to_path_buf());
+    leonida_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
+    Ok(())
+}
+
+/// Leonida (this base): the store process's set-up ([`store_these`]): the precompile's caches for `dir`
+/// ([`store_set_up`]), and its threads: as many as the precompile has processes (what the driver's cache lost is
+/// compiled again here), within the memory's cap ([`default_jobs`]).
+pub(crate) fn store_process_set_up(dir: &Path) -> Result<usize> {
+    store_set_up(dir)?;
+    Ok(default_jobs(None))
+}
+
+/// Leonida: what the process that keeps the pipelines' blobs does ([`store_as_blobs`]).
+fn store_these(dir: &Path, these: &str) -> Result<()> {
+    let these = match these.strip_prefix('@') {
+        Some(file) => std::fs::read_to_string(file).context("--these @file")?,
+        None => these.to_owned(),
+    };
+    let these: Vec<usize> = these.trim().split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
+    let threads = store_process_set_up(dir)?;
+    let mut out = std::io::stdout();
+    known::store(dir, &these, threads, |n, came| {
+        let told = match came {
+            None => writeln!(out, "at {n}"),
+            Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
+        };
+        if told.and_then(|()| out.flush()).is_err() {
+            std::process::exit(1);
+        }
+    });
+    // (A line before the write, which takes a while: whoever waits hears from us.)
+    let _ = writeln!(out, "saving").and_then(|()| out.flush());
+    known::save_library();
+    let _ = out.flush();
+    // Only a process that came this far ends well: one that ended otherwise is a failed store.
+    std::process::exit(0)
+}
+
+/// Whether a pipeline that got no host pipeline in the warm's process is written to
+/// `warm-done.txt` all the same: `LEONIDA_WARM_DONE_ALL=1`, as before; unset or `0` (the
+/// default): only those that have one are done.
+///
+/// One left out by the warm's switches (a skip list, the ray-tracing resolves without the
+/// structure builder) or refused was written down as done, so a later warm under other
+/// switches passed it over for good and the run made it in play, with the driver's
+/// background compile behind it. Asking again costs no compile where it is refused again.
+///
+/// From trustno1-coder/VIctory-NVIDIA 5ed66db (Yorivel; there a cherry-pick of 4f2be38),
+/// GPL-3.0. Its numbers, on an RTX 4090 with ray tracing: about 670 pipelines "being made"
+/// in a run's first minutes and frames of 3 to 10 s while the D3D background threads
+/// compiled. Not measured here.
+fn done_all() -> bool {
+    std::env::var("LEONIDA_WARM_DONE_ALL").is_ok_and(|v| v.trim() == "1")
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Has a process make `these`; how many it made, how it ended if not well, and the pipeline it had
+/// begun and not made (none: it ended between them, or before it began any).
+fn child(
+    these: &[usize],
+    store: Option<&Path>,
+    each: impl FnMut(usize, f64, bool),
+) -> (usize, Option<String>, Option<usize>) {
+    child_of(std::env::current_exe(), these, store, each)
+}
+
+/// [`child`] with the process started from `exe` (Leonida, this base: in a function of its own, so that a test can
+/// give it one that does not start).
+fn child_of(
+    exe: io::Result<PathBuf>,
+    these: &[usize],
+    store: Option<&Path>,
+    each: impl FnMut(usize, f64, bool),
+) -> (usize, Option<String>, Option<usize>) {
+    // (The store's list is in a file: thousands of numbers do not fit a command line.)
+    let list = match store {
+        Some(file) => format!("@{}", file.display()),
+        None => these.iter().map(usize::to_string).collect::<Vec<_>>().join(","),
+    };
+    let spawned = exe.and_then(|exe| {
+        use std::os::windows::process::CommandExt;
+        const IDLE_PRIORITY_CLASS: u32 = 0x40;
+        let mut command = Command::new(exe);
+        command.args(["warm", "--these", &list]);
+        if store.is_some() {
+            command.arg("--store");
+        } else {
+            // (The store is one process the launcher waits for: not idle.)
+            command.creation_flags(IDLE_PRIORITY_CLASS);
+        }
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        // Leonida (this base): in the job that ends it with this process ([`Job`]).
+        spawn_in_job(&mut command)
+    });
+    #[cfg(test)]
+    tests::note_started(&spawned);
+    let process = match spawned {
+        Ok(process) => process,
+        Err(e) => return not_started(e),
+    };
+    let at = AtomicUsize::new(NO_PIPELINE);
+    let (made, ended) = collect_child_at(process, these.len(), silence_limit(store.is_some()), &at, each);
+    (made, ended, Some(at.load(Ordering::Relaxed)).filter(|&n| n != NO_PIPELINE))
+}
+
+/// `at` while the process has begun no pipeline it has not made.
+const NO_PIPELINE: usize = usize::MAX;
+
+/// Leonida (this base): what [`child`] says of a process that did not start (`e`): it made none of its pipelines,
+/// and that is why it ended; [`drive`] blames no pipeline for it. (Mandy's counted it as all made and ended well:
+/// nothing marked, nothing blamed, the next chunk taken at once.)
+fn not_started(e: io::Error) -> (usize, Option<String>, Option<usize>) {
+    (0, Some(format!("{NOT_STARTED}: {e}")), None)
+}
+
+/// How [`not_started`]'s reason begins: [`drive`] blames no pipeline for it, the store notes no failure.
+const NOT_STARTED: &str = "could not start";
+
+/// Leonida (this base): how long a process may say nothing before it counts as hung: a pipeline's limit
+/// ([`LONGEST`]); the store's own (it reads every pipeline it is given before its first line and waits up to 600 s
+/// for the blobs' writer at its end).
+fn silence_limit(store: bool) -> Duration {
+    if store { STORE_SILENCE } else { LONGEST }
+}
+
+/// The store's silence limit ([`silence_limit`]).
+const STORE_SILENCE: Duration = Duration::from_secs(900);
+
+/// Leonida (this base): starts `command` in this process's job ([`job`]), which ends it with this process.
+pub(crate) fn spawn_in_job(command: &mut Command) -> io::Result<Child> {
+    let process = command.spawn()?;
+    if let Some(job) = job()
+        && !job.take(&process)
+    {
+        say!(
+            "a precompile process is not in the job ({}): it may outlive this one",
+            io::Error::last_os_error()
+        );
+    }
+    Ok(process)
+}
+
+/// Leonida (this base): the precompile's processes' log, beside the pipelines ([`keep_children_log`]).
+const CHILDREN_LOG: &str = "warm-children.log";
+
+/// Where the lines the precompile's processes say on stderr go ([`log_child_line`]).
+static CHILDREN: Mutex<Option<std::fs::File>> = Mutex::new(None);
+
+/// Leonida (this base): from now on, what the precompile's processes say on stderr (their log: the store's
+/// "pipeline blobs saved: ..." among it) is kept in `warm-children.log` in `dir`, written anew.
+fn keep_children_log(dir: &Path) {
+    let file = std::fs::File::create(dir.join(CHILDREN_LOG));
+    if let Err(e) = &file {
+        say!("the precompile's processes' log is not kept ({e})");
+    }
+    *lock(&CHILDREN) = file.ok();
+}
+
+/// One line a precompile's process said on stderr, into its log ([`keep_children_log`]).
+fn log_child_line(line: &[u8]) {
+    if let Some(file) = lock(&CHILDREN).as_mut() {
+        let mut whole = line.to_vec();
+        whole.push(b'\n');
+        let _ = file.write_all(&whole);
+    }
+}
+
+/// Leonida (this base): a job whose processes Windows ends when its last handle is closed
+/// (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`). Every process the precompile starts is put in this process's one
+/// ([`job`]), whose handle is never closed nor inherited: when this process ends, however it ends (its console
+/// closed, a crash, the launcher ending it alone), its processes end with it. One hung in the driver's
+/// compiler, which only its watcher here would end, no longer outlives the precompile.
+struct Job(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: a job's handle is a kernel handle, used from any thread.
+unsafe impl Send for Job {}
+// SAFETY: as above.
+unsafe impl Sync for Job {}
+
+impl Job {
+    fn new() -> Option<Job> {
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectExtendedLimitInformation, SetInformationJobObject,
+        };
+        // SAFETY: no attributes (a handle not inherited) and no name.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return None;
+        }
+        let job = Job(handle);
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: the job's handle, and the information of the class given, of its size.
+        let set = unsafe {
+            SetInformationJobObject(
+                job.0,
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        (set != 0).then_some(job)
+    }
+
+    /// Puts `process` in the job: whether it went.
+    fn take(&self, process: &Child) -> bool {
+        // SAFETY: the job's handle and the live process's own.
+        unsafe { windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(self.0, process.as_raw_handle()) != 0 }
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        // SAFETY: the job's own handle, closed once.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+/// This process's job ([`Job`]), made at the first process started; none if Windows refused it (the processes
+/// are then started as before, without one).
+fn job() -> Option<&'static Job> {
+    static JOB: std::sync::OnceLock<Option<Job>> = std::sync::OnceLock::new();
+    JOB.get_or_init(|| {
+        let job = Job::new();
+        if job.is_none() {
+            tracing::warn!("precompile: no job for its processes; one left behind by a crash would go on");
+        }
+        job
+    })
+    .as_ref()
+}
+
+/// Leonida (this base): whether this process's last precompile was interrupted ([`drive`]), for the first
+/// start's note (`first_start::note_after`): such a one is noted neither done nor failed.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn note_interrupted(interrupted: bool) {
+    INTERRUPTED.store(interrupted, Ordering::Relaxed);
+}
+
+/// Leonida (this base, review B F4): whether this process's last precompile ([`run`]) reached its plan: it read the
+/// book and the learned list (the shipped recipes put in first) and chose what to make. One that ended before (the
+/// translation failed, the folder could not be read) went over nothing the game met in play.
+static PLANNED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn note_planned(planned: bool) {
+    PLANNED.store(planned, Ordering::Relaxed);
+}
+
+/// Whether this process's last precompile ([`run`]) reached its plan ([`PLANNED`]).
+pub(crate) fn was_planned() -> bool {
+    PLANNED.load(Ordering::Relaxed)
+}
+
+/// Whether this process's last precompile ([`run`]) was interrupted.
+pub(crate) fn was_interrupted() -> bool {
+    INTERRUPTED.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+fn collect_child(
+    process: Child,
+    total: usize,
+    quiet_limit: Duration,
+    each: impl FnMut(usize, f64, bool),
+) -> (usize, Option<String>) {
+    collect_child_at(process, total, quiet_limit, &AtomicUsize::new(NO_PIPELINE), each)
+}
+
+fn collect_child_at(
+    process: Child,
+    total: usize,
+    quiet_limit: Duration,
+    at: &AtomicUsize,
+    mut each: impl FnMut(usize, f64, bool),
+) -> (usize, Option<String>) {
+    let (progress, reports) = mpsc::channel();
+    std::thread::scope(|scope| {
+        // Keep the watchdog running while a progress callback is writing a receipt or waiting for the log.
+        let watcher = scope.spawn(move || {
+            watch_child(process, total, quiet_limit, at, |n, ms, there| {
+                let _ = progress.send((n, ms, there));
+            })
+        });
+        for (n, ms, there) in reports {
+            each(n, ms, there);
+        }
+        watcher.join().unwrap()
+    })
+}
+
+fn watch_child(
+    mut process: Child,
+    total: usize,
+    quiet_limit: Duration,
+    at: &AtomicUsize,
+    mut report: impl FnMut(usize, f64, bool),
+) -> (usize, Option<String>) {
+    const STACK_OVERFLOW: &str = "compiler process stack overflow";
+    let (Some(out), Some(err)) = (process.stdout.take(), process.stderr.take()) else {
+        return (total, None);
+    };
+    let mut stdout = PipeLines::new(out);
+    let mut stderr = PipeLines::new(err);
+    // Leonida (this base): each line of its stderr kept in the log ([`log_child_line`]).
+    let mut logged_overflow = |line: &[u8]| {
+        log_child_line(line);
+        is_stack_overflow(line)
+    };
+    let heard = Cell::new(Instant::now());
+    let mut made = 0;
+    let mut report_progress = |line: &[u8]| {
+        if let Ok(line) = std::str::from_utf8(line) {
+            heard.set(Instant::now());
+            let mut words = line.trim_end_matches('\r').split(' ');
+            let word = words.next();
+            if word == Some("at") {
+                if let Some(n) = words.next().and_then(|n| n.parse::<usize>().ok()) {
+                    at.store(n, Ordering::Relaxed);
+                }
+            } else if word == Some("made")
+                && let (Some(n), Some(ms), Some(there)) = (words.next(), words.next(), words.next())
+                && let (Ok(n), Ok(ms)) = (n.parse(), ms.parse())
+            {
+                made += 1;
+                at.store(NO_PIPELINE, Ordering::Relaxed);
+                report(n, ms, there == "1");
+            }
+        }
+        false
+    };
+    let why = loop {
+        let status = process.try_wait();
+        let stopped = !matches!(status, Ok(None));
+        stdout.poll(stopped, &mut report_progress);
+        // A helper can share stderr. The direct child's successful exit takes precedence.
+        if matches!(&status, Ok(Some(status)) if status.success()) {
+            return (total, None);
+        }
+        if stderr.poll(stopped, &mut logged_overflow) {
+            // Wine can leave the process alive after the Rust thread reports this diagnostic.
+            break STACK_OVERFLOW.into();
+        }
+        match status {
+            Ok(Some(status)) => return (made, Some(stopped_or(status.to_string()))),
+            Err(error) => break error.to_string(),
+            Ok(None) => {}
+        }
+        if heard.get().elapsed() > quiet_limit {
+            break format!("hung for {} s", quiet_limit.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let _ = process.kill();
+    let status = process.wait();
+    stdout.poll(true, &mut report_progress);
+    if status.is_ok_and(|status| status.success()) {
+        return (total, None);
+    }
+    let why = if stderr.poll(true, &mut logged_overflow) {
+        STACK_OVERFLOW.into()
+    } else {
+        why
+    };
+    (made, Some(stopped_or(why)))
+}
+
+/// The reason a process to make pipelines ended, as an interrupt ([`known::interrupted`]) when the player stopped
+/// the precompile: the launcher writes `LEONIDA_STOP_MARKER` before it ends the process tree with `taskkill /F`,
+/// whose exit code (1) cannot be told from a crash. Without the marker, `why` as it is.
+fn stopped_or(why: String) -> String {
+    let asked = std::env::var_os("LEONIDA_STOP_MARKER").is_some_and(|path| std::path::Path::new(&path).exists());
+    stopped_or_with(why, asked)
+}
+
+fn stopped_or_with(why: String, stop_asked: bool) -> String {
+    if stop_asked { STOPPED_BY_THE_PLAYER.to_owned() } else { why }
+}
+
+/// What an ending the player asked for is noted as: the exit code of an interrupt (STATUS_CONTROL_C_EXIT), which
+/// [`known::interrupted`] recognises everywhere a reason is read.
+const STOPPED_BY_THE_PLAYER: &str = "exit code: 0xc000013a";
+
+fn is_stack_overflow(line: &[u8]) -> bool {
+    let line = line.trim_ascii();
+    line.starts_with(b"thread '") && line.ends_with(b" has overflowed its stack")
+}
+
+/// Line-by-line access to the bytes already in the pipe. A helper can inherit a write
+/// handle and outlive the warm child, so exit is determined by the process handle.
+struct PipeLines<R> {
+    reader: Option<R>,
+    line: Vec<u8>,
+    discarded: bool,
+}
+
+impl<R: Read + AsRawHandle> PipeLines<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            reader: Some(reader),
+            line: Vec::new(),
+            discarded: false,
+        }
+    }
+
+    fn poll(&mut self, stopped: bool, on_line: &mut impl FnMut(&[u8]) -> bool) -> bool {
+        match self.read_available(on_line) {
+            Ok(true) => return true,
+            Ok(false) if !stopped => return false,
+            _ => {}
+        }
+        self.reader = None;
+        let found = !self.discarded && !self.line.is_empty() && on_line(&self.line);
+        self.line.clear();
+        found
+    }
+
+    fn read_available(&mut self, on_line: &mut impl FnMut(&[u8]) -> bool) -> io::Result<bool> {
+        const MAX_LINE: usize = 4096;
+        let Some(reader) = self.reader.as_mut() else {
+            return Ok(false);
+        };
+        let mut bytes = [0; MAX_LINE];
+        let mut remaining = pipe_bytes_available(reader)?;
+        while remaining != 0 {
+            let count = reader.read(&mut bytes[..remaining.min(MAX_LINE)])?;
+            if count == 0 {
+                break;
+            }
+            remaining -= count;
+            for &byte in &bytes[..count] {
+                if byte == b'\n' {
+                    let found = !self.discarded && on_line(&self.line);
+                    self.line.clear();
+                    self.discarded = false;
+                    if found {
+                        return Ok(true);
+                    }
+                } else if self.line.len() < MAX_LINE {
+                    self.line.push(byte);
+                } else {
+                    self.discarded = true;
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn pipe_bytes_available(pipe: &impl AsRawHandle) -> io::Result<usize> {
+    use std::{ffi::c_void, ptr::null_mut};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn PeekNamedPipe(
+            pipe: *mut c_void,
+            buffer: *mut c_void,
+            size: u32,
+            read: *mut u32,
+            available: *mut u32,
+            left: *mut u32,
+        ) -> i32;
+    }
+    let mut available = 0;
+    // SAFETY: the reader owns the pipe for this call. Only `available` requests an output.
+    let ok = unsafe {
+        PeekNamedPipe(pipe.as_raw_handle(), null_mut(), 0, null_mut(), &mut available, null_mut())
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(available as usize)
+}
+
+/// Stack of the thread a warm process does its work on: the shader compiler
+/// below the driver (dxil-spirv under vkd3d-proton) recurses deeper than the
+/// 1 MiB default of the main thread on a few thousand pipelines, even with
+/// a larger `/STACK` (#2621). Only address space is reserved, not memory.
+const MAKE_STACK: usize = 1 << 30;
+
+/// What such a process does.
+fn make(dir: &Path, these: &str) -> Result<()> {
+    let dir = dir.to_path_buf();
+    let these = these.to_owned();
+    let worker = std::thread::Builder::new()
+        .name("warm-make".into())
+        .stack_size(MAKE_STACK)
+        .spawn(move || make_here(&dir, &these))
+        .context("the warm worker thread")?;
+    worker.join().map_err(|_| anyhow::anyhow!("the warm worker thread panicked"))?
+}
+
+/// [`make`], on the thread with the larger stack.
+fn make_here(dir: &Path, these: &str) -> Result<()> {
+    let these: Vec<usize> = these.split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
+    let cfg = leonida_core::Config::load()?;
+    // Each pipeline made here keeps its blob at once, as the game looks it up (the pipeline cache in use, the
+    // static samplers in the game's places), as the other ports keep one blob per pipeline they make: the
+    // precompile's work no longer waits for a second pass that makes every pipeline again for its blob. The store
+    // after the processes passes over those with a blob and writes the lists.
+    known::use_library(dir.to_path_buf());
+    leonida_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
+    let mut out = std::io::stdout();
+    known::make(dir, &these, |n, came| {
+        let told = match came {
+            None => writeln!(out, "at {n}"),
+            Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
+        };
+        if told.and_then(|()| out.flush()).is_err() {
+            // Whoever asked is gone.
+            std::process::exit(1);
+        }
+    });
+    // The blobs this process kept, written before it ends (not the lists: the store writes those).
+    known::flush_blobs();
+    // Without what a run's end does (nothing to save, the host's threads).
+    let _ = out.flush();
+    std::process::exit(0)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    /// The launcher's progress line: made, all and the seconds left, for its bar.
+    #[test]
+    fn the_progress_line_is_for_the_launchers_bar() {
+        assert_eq!(super::progress_line("pipelines", 1000, 4000, 30.0, 90.4), "@progress pipelines 1000 4000 90");
+        assert_eq!(super::progress_line("pipelines", 4000, 4000, 125.0, 0.0), "@progress pipelines 4000 4000 0");
+    }
+
+    /// The line goes out for the first pipeline, then at most every 250 ms and always for the last; the time left
+    /// follows the pace of the last 30 s, not the slow start.
+    #[test]
+    fn the_progress_clock_follows_each_pipeline_and_the_recent_pace() {
+        let mut c = super::ProgressClock::new("pipelines");
+        assert!(c.tick(1, 1000, 1.0).is_some(), "the first one");
+        assert!(c.tick(2, 1000, 1.1).is_none(), "under 250 ms");
+        assert!(c.tick(3, 1000, 1.3).is_some());
+        // A slow start: 10 made in the first 100 s, then 100 a second.
+        let mut c = super::ProgressClock::new("pipelines");
+        c.tick(10, 10_000, 100.0);
+        for s in 1..=40 {
+            c.tick(10 + s * 100, 10_000, 100.0 + s as f64);
+        }
+        let line = c.tick(4_100, 10_000, 141.0).unwrap();
+        // 5,900 left at 100 a second: about a minute, not the 10 minutes the start's pace says.
+        assert!(line.ends_with(" 59") || line.ends_with(" 60"), "{line}");
+        assert!(c.tick(10_000, 10_000, 141.05).is_some(), "the last one always");
+    }
+
+    /// A process the player stopped from the launcher (its marker written before `taskkill /F`) ends as an
+    /// interrupt, whatever its exit code; without the marker its reason stays as it was.
+    #[test]
+    fn a_stop_the_player_asked_for_is_an_interrupt() {
+        let ended = stopped_or_with("exit code: 1".to_owned(), true);
+        assert!(known::interrupted(&ended), "{ended}");
+        assert_eq!(stopped_or_with("exit code: 1".to_owned(), false), "exit code: 1");
+        assert!(!known::interrupted(&stopped_or_with("exit code: 0xc0000005".to_owned(), false)));
+        assert!(failed_line("fp", &ended).is_none(), "no library failure either");
+    }
+
+    use super::*;
+
+    #[test]
+    fn marks_are_read_under_their_own_mark_only() {
+        let text = "aaaa k1
+bbbb n1
+aaaa k2
+bbbb n2
+cccc k3
+";
+        assert_eq!(marked(text, "aaaa"), HashSet::from(["k1", "k2"]));
+        assert_eq!(marked(text, "bbbb"), HashSet::from(["n1", "n2"]));
+        assert!(marked(text, "dddd").is_empty());
+    }
+
+    #[test]
+    fn a_pipeline_made_before_by_its_content_is_not_made_again() {
+        // 1 and 3 have names made before by content, 2 a new name, 4 no host pipeline (no name): made as before.
+        let names = std::collections::HashMap::from([(1, "n1".to_owned()), (2, "new".to_owned()), (3, "n3".to_owned())]);
+        let done = HashSet::from(["n1", "n3"]);
+        let (make, reused) = by_name(&[1, 2, 3, 4], &names, &done);
+        assert_eq!(make, vec![2, 4]);
+        assert_eq!(reused, vec![1, 3]);
+        // Nothing made before by content: all made.
+        let (make, reused) = by_name(&[1, 2, 3, 4], &names, &HashSet::new());
+        assert_eq!(make, vec![1, 2, 3, 4]);
+        assert!(reused.is_empty());
+    }
+
+    /// Every pipeline made goes into the blobs, drawn with or not.
+    #[test]
+    fn every_pipeline_made_goes_into_the_blobs() {
+        assert!(into_blobs(true, false));
+        // One that failed before is left out.
+        assert!(!into_blobs(true, true));
+        // Not made: nothing to keep.
+        assert!(!into_blobs(false, false));
+    }
+
+    #[test]
+    fn a_bad_pipeline_is_out_only_under_the_fingerprint_it_ended_a_process_on() {
+        let (a, b) = ("0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210");
+        let (fp, other) = ("00000000000000aa", "00000000000000bb");
+        let text = format!("{a} fp={fp} crashed
+{b} fp={other} crashed
+{fp} {a}
+not a key
+");
+        let kept = known::bad_keys(&text, fp);
+        assert!(kept.contains(a));
+        assert!(!kept.contains(b));
+        assert_eq!(known::bad_keys(&text, other).into_iter().collect::<Vec<_>>(), [b]);
+        // No fingerprint: out whatever it is, as the lines of older builds and of the game's guard.
+        let plain = format!("{a} exit code: 1
+");
+        assert!(known::bad_keys(&plain, other).contains(a));
+        // A comment or a short word is no key.
+        assert!(known::bad_keys("# {a}
+abc fp=00000000000000aa
+", fp).is_empty());
+    }
+
+    #[test]
+    fn a_worker_waits_and_starts_again_then_stops_after_five_starts_that_made_none() {
+        // Again -> pause -> Again ... -> Stop (the 5th failed start), the pauses 2, 4, 8, 16 s.
+        let (mut calls, mut waits, mut blamed) = (0, Vec::new(), Vec::new());
+        let stop = drive(
+            &[1, 2, 3],
+            true,
+            &AtomicBool::new(false),
+            |_| {
+                calls += 1;
+                (0, Some("exit code: 0xc0000142".into()), None)
+            },
+            |n, _| blamed.push(n),
+            |d| waits.push(d.as_secs()),
+        );
+        assert_eq!(stop, Drive::Stop);
+        assert_eq!(calls, 5);
+        assert_eq!(waits, [2, 4, 8, 16]);
+        assert!(blamed.is_empty());
+    }
+
+    #[test]
+    fn a_worker_that_made_progress_starts_the_count_again_and_blames_the_pipeline_it_was_at() {
+        let mut runs = vec![
+            // Made one, ended between pipelines: progress, no pause.
+            (1, Some("ended".to_owned()), None),
+            // Never began one: a pause.
+            (0, Some("ended".to_owned()), None),
+            // Began 3 and ended on it: bad, and the chunk goes on after it.
+            (0, Some("crash".to_owned()), Some(3)),
+            // The rest is made.
+            (1, None, None),
+        ]
+        .into_iter();
+        let (mut seen, mut waits, mut blamed) = (Vec::new(), Vec::new(), Vec::new());
+        let stop = drive(
+            &[1, 2, 3, 4],
+            true,
+            &AtomicBool::new(false),
+            |rest| {
+                seen.push(rest.to_vec());
+                runs.next().unwrap()
+            },
+            |n, why| blamed.push((n, why.to_owned())),
+            |d| waits.push(d.as_secs()),
+        );
+        assert_eq!(stop, Drive::Done);
+        assert_eq!(seen, [vec![1, 2, 3, 4], vec![2, 3, 4], vec![2, 3, 4], vec![4]]);
+        assert_eq!(waits, [2]);
+        assert_eq!(blamed, [(3, "crash".to_owned())]);
+    }
+
+    #[test]
+    fn without_the_switch_the_first_pipeline_left_is_blamed_whatever_ended_the_process() {
+        let mut blamed = Vec::new();
+        let mut runs = vec![(0, Some("exit code: 0xc0000142".to_owned()), None), (1, None, None)].into_iter();
+        let stop = drive(
+            &[7, 8],
+            false,
+            &AtomicBool::new(false),
+            |_| runs.next().unwrap(),
+            |n, _| blamed.push(n),
+            |_| panic!("no pause"),
+        );
+        assert_eq!(stop, Drive::Done);
+        assert_eq!(blamed, [7]);
+    }
+
+    /// A process that was interrupted (STATUS_CONTROL_C_EXIT: Ctrl+C, its console closed) is no
+    /// pipeline's fault, not even of the one it had begun: none is noted bad, with
+    /// `LEONIDA_WARM_START_RETRY` or without, and the worker takes no more work (what is left is
+    /// for the next precompile).
+    #[test]
+    fn an_interrupted_process_blames_no_pipeline_and_its_worker_stops() {
+        use std::os::windows::process::ExitStatusExt;
+        let interrupted = std::process::ExitStatus::from_raw(0xC000_013A).to_string();
+        for (retry, at) in [(false, Some(7)), (false, None), (true, Some(7)), (true, None)] {
+            let (mut calls, mut blamed) = (0, Vec::new());
+            let stop = drive(
+                &[7, 8, 9],
+                retry,
+                &AtomicBool::new(false),
+                |_| {
+                    calls += 1;
+                    (0, Some(interrupted.clone()), at)
+                },
+                |n, _| blamed.push(n),
+                |_| panic!("no pause: retry {retry}, at {at:?}"),
+            );
+            assert!(blamed.is_empty(), "retry {retry}, at {at:?}: {blamed:?}");
+            assert_eq!(stop, Drive::Stop, "retry {retry}, at {at:?}");
+            assert_eq!(calls, 1, "retry {retry}, at {at:?}");
+        }
+    }
+
+    /// A process the compiler crashed (an access violation) still has the pipeline it was at
+    /// noted bad, with `LEONIDA_WARM_START_RETRY` or without, and the chunk goes on after it.
+    #[test]
+    fn a_crashed_process_still_blames_its_pipeline() {
+        use std::os::windows::process::ExitStatusExt;
+        let crashed = std::process::ExitStatus::from_raw(0xC000_0005).to_string();
+        for retry in [false, true] {
+            let mut blamed = Vec::new();
+            let mut runs = vec![(0, Some(crashed.clone()), Some(7)), (2, None, None)].into_iter();
+            let stop = drive(
+                &[7, 8, 9],
+                retry,
+                &AtomicBool::new(false),
+                |_| runs.next().unwrap(),
+                |n, why| blamed.push((n, why.to_owned())),
+                |_| panic!("no pause"),
+            );
+            assert_eq!(stop, Drive::Done, "retry {retry}");
+            assert_eq!(blamed, [(7, crashed.clone())], "retry {retry}");
+        }
+    }
+
+    /// A process that was interrupted (Ctrl+C, its console closed) means the whole precompile is
+    /// being stopped: its worker tells the others (`interrupted`), and from then on no worker
+    /// starts a process, for a new chunk or for the rest of the one it is at, with
+    /// `LEONIDA_WARM_START_RETRY` or without. What is left is for the next precompile.
+    #[test]
+    fn once_a_process_was_interrupted_no_worker_starts_another() {
+        use std::os::windows::process::ExitStatusExt;
+        let ended = |code: u32| std::process::ExitStatus::from_raw(code).to_string();
+        for retry in [false, true] {
+            // Its own process was interrupted: the other workers are told.
+            let interrupted = AtomicBool::new(false);
+            let stop = drive(
+                &[7, 8, 9],
+                retry,
+                &interrupted,
+                |_| (0, Some(ended(0xC000_013A)), Some(7)),
+                |n, _| panic!("retry {retry}: {n} blamed"),
+                |_| panic!("retry {retry}: a pause"),
+            );
+            assert_eq!(stop, Drive::Stop, "retry {retry}");
+            assert!(interrupted.load(Ordering::Relaxed), "retry {retry}: the others were not told");
+            // Another worker's process was: none is started for a new chunk.
+            let stop = drive(
+                &[10, 11],
+                retry,
+                &interrupted,
+                |_| panic!("retry {retry}: a process was started for a new chunk"),
+                |n, _| panic!("retry {retry}: {n} blamed"),
+                |_| panic!("retry {retry}: a pause"),
+            );
+            assert_eq!(stop, Drive::Stop, "retry {retry}");
+            // Nor for the rest of a chunk: a crash, as another worker's process is interrupted.
+            let interrupted = AtomicBool::new(false);
+            let (mut calls, mut blamed) = (0, Vec::new());
+            let stop = drive(
+                &[7, 8, 9],
+                retry,
+                &interrupted,
+                |_| {
+                    calls += 1;
+                    interrupted.store(true, Ordering::Relaxed);
+                    (0, Some(ended(0xC000_0005)), Some(7))
+                },
+                |n, _| blamed.push(n),
+                |_| panic!("retry {retry}: a pause"),
+            );
+            assert_eq!(stop, Drive::Stop, "retry {retry}");
+            assert_eq!(calls, 1, "retry {retry}: a process was started for the rest of the chunk");
+            // The crash came first: its pipeline is still noted.
+            assert_eq!(blamed, [7], "retry {retry}");
+        }
+    }
+
+    /// A store whose process was interrupted (the precompile stopped by Ctrl+C, its console
+    /// closed) is no failure: `library-failed.txt` gets no line for it. A store that ended badly
+    /// gets its translation's fingerprint and why.
+    #[test]
+    fn an_interrupted_store_is_not_noted_as_failed() {
+        use std::os::windows::process::ExitStatusExt;
+        let fp = "00000000000000aa";
+        let interrupted = std::process::ExitStatus::from_raw(0xC000_013A).to_string();
+        let crashed = std::process::ExitStatus::from_raw(0xC000_0005).to_string();
+        assert_eq!(failed_line(fp, &interrupted), None);
+        assert_eq!(failed_line(fp, &crashed), Some(format!("{fp} {crashed}")));
+        assert_eq!(failed_line(fp, "hung for 180 s"), Some(format!("{fp} hung for 180 s")));
+    }
+
+    /// Only stores of this translation that ended badly count against writing the library: not
+    /// an interrupted one, not another translation's, and not a bare `<fingerprint>` line of an
+    /// older build, which cannot tell an interrupt from a failure.
+    #[test]
+    fn only_real_failures_of_this_translation_stop_the_store() {
+        let (fp, other) = ("00000000000000aa", "00000000000000bb");
+        let text = format!(
+            "{fp} exit code: 0xc0000005\n{fp} EXIT CODE: 0XC000013A\n{fp} exit code: 0xc000013a\n{other} exit code: 0xc0000005\n{fp}\n{fp} hung for 180 s\n"
+        );
+        assert_eq!(store_failures(&text, fp), 2);
+        assert_eq!(store_failures(&text, other), 1);
+        assert_eq!(store_failures(&format!("{fp}\n{fp}\n"), fp), 0);
+        // What is written for two failed stores is read back as two; for interrupts, none.
+        use std::os::windows::process::ExitStatusExt;
+        let ended = |code: u32| std::process::ExitStatus::from_raw(code).to_string();
+        let written = |code: u32| failed_line(fp, &ended(code)).map(|l| l + "\n").unwrap_or_default();
+        assert_eq!(store_failures(&(written(0xC000_0005) + &written(0xC000_0005)), fp), 2);
+        assert_eq!(store_failures(&(written(0xC000_013A) + &written(0xC000_013A)), fp), 0);
+    }
+
+    /// A line of a process that was interrupted keeps no pipeline out of the precompile, with
+    /// `LEONIDA_WARM_BAD_FP` or without; a crash's line does.
+    #[test]
+    fn an_interrupted_line_keeps_no_pipeline_out_of_the_precompile() {
+        let (a, b) = ("0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210");
+        let (c, d) = ("00112233445566778899aabbccddeeff", "ffeeddccbbaa99887766554433221100");
+        let fp = "00000000000000aa";
+        let text = format!(
+            "{a} exit code: 0xc000013a\n{b} exit code: 0xc0000005\n{c} fp={fp} exit code: 0xc000013a\n{d} fp={fp} hung for 180 s\n"
+        );
+        for fingerprint in [None, Some(fp)] {
+            let bad = bad_listed(&text, fingerprint);
+            assert!(!bad.contains(a) && !bad.contains(c), "{fingerprint:?}: {bad:?}");
+            assert!(bad.contains(b) && bad.contains(d), "{fingerprint:?}: {bad:?}");
+        }
+    }
+
+    /// What the precompile writes in `warm-bad.txt` for a process ([`bad_line`]) reads back
+    /// ([`bad_listed`]) as it was meant, with the fingerprint (`LEONIDA_WARM_BAD_FP`) or without:
+    /// the line of an interrupted process keeps nothing out, the line of a crashed one keeps its
+    /// pipeline out.
+    #[test]
+    fn what_the_precompile_writes_for_an_interrupt_keeps_nothing_out_when_read_back() {
+        use std::os::windows::process::ExitStatusExt;
+        let ended = |code: u32| std::process::ExitStatus::from_raw(code).to_string();
+        let (a, b) = ("0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210");
+        for fingerprint in [None, Some("00000000000000aa")] {
+            let text = format!(
+                "{}\n{}\n",
+                bad_line(a, &ended(0xC000_013A), fingerprint),
+                bad_line(b, &ended(0xC000_0005), fingerprint)
+            );
+            let bad = bad_listed(&text, fingerprint);
+            assert!(!bad.contains(a), "{fingerprint:?}: {text}");
+            assert!(bad.contains(b), "{fingerprint:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn pipelines_of_one_name_are_made_once() {
+        let names: std::collections::HashMap<usize, String> =
+            [(1, "a"), (2, "b"), (3, "a"), (5, "b"), (6, "c")].into_iter().map(|(n, s)| (n, s.to_owned())).collect();
+        // 4 has no name: kept, as by_name keeps it.
+        let (kept, twins) = without_twins(&[1, 2, 3, 4, 5, 6], &names);
+        assert_eq!(kept, [1, 2, 4, 6]);
+        assert_eq!(twins, [(1, 3), (2, 5)]);
+        assert_eq!(without_twins(&[], &names), (Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn the_used_list_must_be_long_enough_to_warm_only_it() {
+        let list: String = (0..1000).map(|n| format!("{n:032x}
+")).collect();
+        assert!(list_holds(&list, 1000));
+        assert!(!list_holds(&list, 1001));
+        assert!(!list_holds("", 1));
+        assert!(!list_holds("
+
+  
+", 1));
+        // Never "enough" with a list of none, however small the least: one at least.
+        assert!(!list_holds("", 0));
+        // Off unless the switch says 1: no look at the list.
+        assert!(!auto_used(&list, None));
+        assert!(!auto_used(&list, Some("0")));
+        assert!(auto_used(&list, Some("1")));
+        assert!(!auto_used("a
+b
+", Some("1")));
+    }
+
+    #[test]
+    fn the_slowest_known_pipelines_go_first_and_the_unknown_keep_their_order() {
+        let text = "
+b 1500
+a 4000
+b 2500
+broken
+c nan
+d x
+";
+        let ms = recorded_ms(text);
+        // The longest of a key's lines counts; lines that do not read are left out.
+        assert_eq!(ms.get("b"), Some(&2500.0));
+        assert_eq!(ms.get("a"), Some(&4000.0));
+        assert!(!ms.contains_key("c") && !ms.contains_key("d") && !ms.contains_key("broken"));
+        let mut items = ["x", "b", "y", "a", "z"];
+        let known = slow_first(&mut items, |k| ms.get(k).copied());
+        assert_eq!(known, 2);
+        assert_eq!(items, ["a", "b", "x", "y", "z"]);
+        assert_eq!(slow_first(&mut Vec::<&str>::new(), |_| None), 0);
+    }
+
+    #[test]
+    fn learned_pipelines_are_counted_after_the_book() {
+        assert_eq!(learned_counts(10, 7, &[0, 6, 7, 9]), (3, 2));
+        assert_eq!(learned_counts(10, 10, &[0, 9]), (0, 0), "nothing learned");
+        assert_eq!(learned_counts(0, 0, &[]), (0, 0));
+    }
+
+    #[test]
+    fn rounds_are_one_unless_asked_and_at_most_five() {
+        assert_eq!(rounds_from(None), 1);
+        assert_eq!(rounds_from(Some("")), 1);
+        assert_eq!(rounds_from(Some("0")), 1);
+        assert_eq!(rounds_from(Some("many")), 1);
+        assert_eq!(rounds_from(Some(" 3 ")), 3);
+        assert_eq!(rounds_from(Some("99")), 5);
+    }
+
+    #[test]
+    fn a_round_keeps_what_was_not_answered() {
+        let answered: HashSet<usize> = [1, 3].into_iter().collect();
+        let mut todo = vec![1, 2, 3, 4];
+        assert_eq!(next_round(&mut todo, &answered), Round::Again);
+        assert_eq!(todo, [2, 4]);
+        // Nothing of what is left was answered: another pass would do the same.
+        assert_eq!(next_round(&mut todo, &answered), Round::Stuck);
+        assert_eq!(todo, [2, 4]);
+        let all: HashSet<usize> = [2, 4].into_iter().collect();
+        assert_eq!(next_round(&mut todo, &all), Round::Done);
+        assert!(todo.is_empty());
+    }
+
+    #[test]
+    fn a_process_that_never_began_one_is_no_pipelines_fault() {
+        let rest = [4, 5, 6];
+        assert_eq!(after(&rest, false, Some(5)), After::Done);
+        assert_eq!(after(&[], true, None), After::Done);
+        assert_eq!(after(&rest, true, Some(5)), After::Blame(1));
+        assert_eq!(after(&rest, true, None), After::Again);
+        // A pipeline that is not among those left (made, or another chunk's) is no one's fault.
+        assert_eq!(after(&rest, true, Some(9)), After::Again);
+    }
+
+    #[test]
+    fn failed_starts_count_in_a_row_and_pauses_are_bounded() {
+        assert_eq!(failed_in_a_row(0, 0), 1);
+        assert_eq!(failed_in_a_row(3, 0), 4);
+        assert_eq!(failed_in_a_row(3, 2), 0);
+        assert_eq!(pause(1), Duration::from_secs(2));
+        assert_eq!(pause(3), Duration::from_secs(8));
+        assert_eq!(pause(5), Duration::from_secs(30));
+        assert_eq!(pause(40), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn the_process_that_began_a_pipeline_tells_which() {
+        // The fixture child prints "made 7" then "at 8" and ends badly.
+        let at = AtomicUsize::new(NO_PIPELINE);
+        let process = fixture_command("exit").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let (made, ended) = collect_child_at(process, 2, Duration::from_secs(8), &at, |_, _, _| {});
+        assert_eq!(made, 1);
+        assert!(ended.is_some());
+        assert_eq!(at.load(Ordering::Relaxed), 8);
+    }
+
+    /// A real process that ends with STATUS_CONTROL_C_EXIT, read as the precompile reads its
+    /// processes (`collect_child_at`), blames no pipeline and stops the precompile; one that ends
+    /// with an access violation still blames the pipeline it was at, and the chunk goes on.
+    #[test]
+    fn a_real_interrupted_process_blames_nothing_and_a_crashed_one_its_pipeline() {
+        for (mode, code) in [("interrupt", "0xc000013a"), ("crash", "0xc0000005")] {
+            for retry in [false, true] {
+                let interrupted = AtomicBool::new(false);
+                let (mut started, mut blamed) = (0, Vec::new());
+                let stop = drive(
+                    &[7, 8, 9],
+                    retry,
+                    &interrupted,
+                    |rest| {
+                        started += 1;
+                        if started > 1 {
+                            // After a crash the chunk goes on: here the rest is made.
+                            return (rest.len(), None, None);
+                        }
+                        // The fixture child prints "made 7" then "at 8", and ends with the mode's code.
+                        let at = AtomicUsize::new(NO_PIPELINE);
+                        let process = fixture_command(mode)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::piped())
+                            .spawn()
+                            .unwrap();
+                        let (made, ended) =
+                            collect_child_at(process, rest.len(), Duration::from_secs(8), &at, |_, _, _| {});
+                        (made, ended, Some(at.load(Ordering::Relaxed)).filter(|&n| n != NO_PIPELINE))
+                    },
+                    |n, why| blamed.push((n, why.to_owned())),
+                    |_| panic!("{mode}, retry {retry}: a pause"),
+                );
+                let told = interrupted.load(Ordering::Relaxed);
+                if mode == "interrupt" {
+                    assert_eq!((&stop, started, told), (&Drive::Stop, 1, true), "{mode}, retry {retry}");
+                    assert!(blamed.is_empty(), "{mode}, retry {retry}: {blamed:?}");
+                } else {
+                    assert_eq!((&stop, started, told), (&Drive::Done, 2, false), "{mode}, retry {retry}");
+                    assert_eq!(blamed, [(8, format!("exit code: {code}"))], "{mode}, retry {retry}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn warm_child_fixture() {
+        let Ok(mode) = std::env::var("LEONIDA_TEST_WARM_CHILD") else {
+            return;
+        };
+        if mode == "hold" {
+            std::thread::sleep(Duration::from_secs(8));
+            return;
+        }
+        println!("\nmade 7 2.00 1");
+        println!("at 8");
+        std::io::stdout().flush().unwrap();
+        match mode.as_str() {
+            "overflow" => {
+                io::stderr().write_all(&[b'x'; 8192]).unwrap();
+                eprintln!();
+                eprintln!("thread 'main' (36) has overflowed its stack");
+            }
+            "overflow-exit" => {
+                eprint!("thread 'main' (36) has overflowed its stack");
+                io::stderr().flush().unwrap();
+                std::process::exit(7);
+            }
+            "overflow-partial" => {
+                eprint!("thread 'main' (36) has overflowed its stack");
+                io::stderr().flush().unwrap();
+            }
+            "overflow-success" => {
+                eprintln!("thread 'main' (36) has overflowed its stack");
+                return;
+            }
+            "success" => {
+                eprintln!("compiler status: thread 'main' has overflowed its stack counter");
+                return;
+            }
+            "exit" => std::process::exit(7),
+            // How a process ends that was interrupted (STATUS_CONTROL_C_EXIT), or that crashed.
+            "interrupt" => std::process::exit(0xC000_013A_u32 as i32),
+            "crash" => std::process::exit(0xC000_0005_u32 as i32),
+            "inherited" => {
+                #[expect(
+                    clippy::zombie_processes,
+                    reason = "the fixture must exit while the short-lived helper still owns stderr"
+                )]
+                let _helper = fixture_command("hold")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::inherit())
+                    .spawn()
+                    .unwrap();
+                return;
+            }
+            _ => {}
+        }
+        // Simulate a process whose remaining threads stay alive after the diagnostic.
+        loop {
+            std::thread::park();
+        }
+    }
+
+    fn fixture_command(mode: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "warm::tests::warm_child_fixture", "--nocapture"])
+            .env("LEONIDA_TEST_WARM_CHILD", mode);
+        command
+    }
+
+    fn run_fixture(mode: &str, quiet_limit: Duration) -> (usize, Option<String>) {
+        let process = fixture_command(mode)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut reported = Vec::new();
+        let result = collect_child(process, 2, quiet_limit, |n, ms, there| {
+            reported.push((n, ms, there));
+        });
+        assert_eq!(reported, [(7, 2.0, true)]);
+        result
+    }
+
+    #[test]
+    fn reports_stack_overflow_before_waiting_for_the_timeout() {
+        let quiet_limit = Duration::from_secs(8);
+        let started = Instant::now();
+        assert_eq!(
+            run_fixture("overflow", quiet_limit),
+            (1, Some("compiler process stack overflow".into()))
+        );
+        assert!(started.elapsed() < quiet_limit, "the watchdog had to stop the child");
+    }
+
+    #[test]
+    fn reads_the_final_diagnostic_when_the_child_exits() {
+        assert_eq!(
+            run_fixture("overflow-exit", Duration::from_secs(8)),
+            (1, Some("compiler process stack overflow".into()))
+        );
+    }
+
+    #[test]
+    fn reads_the_final_diagnostic_after_stopping_a_child() {
+        assert_eq!(
+            run_fixture("overflow-partial", Duration::from_secs(2)),
+            (1, Some("compiler process stack overflow".into()))
+        );
+    }
+
+    #[test]
+    fn keeps_a_successful_exit_with_a_matching_stderr_line() {
+        let mut process = fixture_command("overflow-success")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert!(process.wait().unwrap().success());
+        let mut reported = Vec::new();
+        let result = collect_child(process, 2, Duration::from_secs(8), |n, ms, there| {
+            reported.push((n, ms, there));
+        });
+        assert_eq!(reported, [(7, 2.0, true)]);
+        assert_eq!(result, (2, None));
+    }
+
+    #[test]
+    fn silent_child_still_times_out() {
+        assert_eq!(
+            run_fixture("quiet", Duration::from_secs(2)),
+            (1, Some("hung for 2 s".into()))
+        );
+    }
+
+    #[test]
+    fn times_out_while_the_progress_callback_is_waiting() {
+        use std::{ffi::c_void, os::windows::io::AsHandle};
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+        }
+        let process = fixture_command("quiet")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let handle = process.as_handle().try_clone_to_owned().unwrap();
+        let result = collect_child(process, 2, Duration::from_secs(2), |_, _, _| {
+            // SAFETY: the owned process handle remains valid throughout the wait.
+            assert_eq!(unsafe { WaitForSingleObject(handle.as_raw_handle(), 5000) }, 0);
+        });
+        assert_eq!(result, (1, Some("hung for 2 s".into())));
+    }
+
+    #[test]
+    fn keeps_status_for_ordinary_child_exits() {
+        use std::os::windows::process::ExitStatusExt;
+
+        let quiet_limit = Duration::from_secs(8);
+        assert_eq!(run_fixture("success", quiet_limit), (2, None));
+        let expected = std::process::ExitStatus::from_raw(7).to_string();
+        assert_eq!(run_fixture("exit", quiet_limit), (1, Some(expected)));
+    }
+
+    /// Leonida (this base): a process the precompile started ends with the precompile's process, however that
+    /// one ends (a closed console, a crash, a stop of the launcher's): its job ends it when its last handle is
+    /// closed. Here the handle is dropped while the process still holds (8 s); Windows ends it with exit code 0,
+    /// so what tells is that it ends at once.
+    #[test]
+    fn a_process_in_the_job_ends_when_the_job_is_closed() {
+        let job = Job::new().expect("a job");
+        let mut process = fixture_command("hold").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        assert!(job.take(&process), "the process put in the job");
+        assert!(process.try_wait().unwrap().is_none(), "the fixture holds 8 s");
+        let closed = Instant::now();
+        drop(job);
+        while process.try_wait().unwrap().is_none() {
+            assert!(closed.elapsed() < Duration::from_secs(5), "the process outlived its job");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The tests that set or read whether a precompile was interrupted (a process-wide flag) run one at a time.
+    pub(crate) static INTERRUPT_TESTS: Mutex<()> = Mutex::new(());
+
+    /// Leonida (this base): whether the last precompile of this process was interrupted, for the first start's
+    /// note (`first_start::note_after`): set by an interrupt, cleared by the next precompile.
+    #[test]
+    fn an_interrupt_is_told_to_the_first_start() {
+        let _serial = INTERRUPT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        note_interrupted(true);
+        assert!(was_interrupted());
+        note_interrupted(false);
+        assert!(!was_interrupted());
+    }
+
+    /// Leonida (this base): a store that was interrupted is told to the first start too, which then notes neither
+    /// done nor failed; one that failed is noted in `library-failed.txt` and is no interrupt.
+    #[test]
+    fn an_interrupted_store_is_told_to_the_first_start() {
+        let _serial = INTERRUPT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        note_interrupted(false);
+        assert_eq!(after_store("00000000000000aa", "exit code: 0xc0000005"), Some("00000000000000aa exit code: 0xc0000005".to_owned()));
+        assert!(!was_interrupted());
+        assert_eq!(after_store("00000000000000aa", "exit code: 0xc000013a"), None);
+        assert!(was_interrupted());
+        note_interrupted(false);
+    }
+
+    /// Leonida (this base): after the game appended N records to the list (pipelines it learned), the next
+    /// precompile plans exactly those N: the earlier ones keep their keys and their marks.
+    #[test]
+    fn only_the_pipelines_not_made_yet_are_planned() {
+        let keys: Vec<String> = ["k0", "k1", "k2"].map(str::to_owned).to_vec();
+        let done: HashSet<&str> = HashSet::from(["k0", "k1", "k2"]);
+        let none = HashSet::new();
+        assert!(planned(&keys, &done, &none, &none, false, false).is_empty());
+        let learned: Vec<String> = keys.iter().cloned().chain(["k3", "k4", "k5"].map(str::to_owned)).collect();
+        assert_eq!(planned(&learned, &done, &none, &none, false, false), [3, 4, 5]);
+        // `--again`: every one; a pipeline in `warm-bad.txt`: never.
+        assert_eq!(planned(&learned, &done, &none, &none, true, false), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(planned(&learned, &done, &HashSet::from(["k4"]), &none, false, false), [3, 5]);
+    }
+
+    /// Leonida (this base): the marks are not trusted without blobs in this device's blobs folder (deleted): every
+    /// pipeline is looked at again. With blobs there (a precompile interrupted before its store), they are: only what
+    /// is left is planned.
+    #[test]
+    fn the_marks_need_this_devices_blobs() {
+        assert!(!again_now(false, Some(true)));
+        assert!(again_now(false, Some(false)));
+        assert!(again_now(true, Some(true)));
+        let keys: Vec<String> = ["a", "b", "c"].map(str::to_owned).into();
+        let done: HashSet<&str> = ["a", "b"].into();
+        let none = HashSet::new();
+        assert_eq!(
+            planned(
+                &keys,
+                &done,
+                &none,
+                &none,
+                again_now(false, Some(true)),
+                false
+            ),
+            vec![2]
+        );
+    }
+
+    /// Leonida (this base): a precompile that left pipelines unmade, or that the store did not keep, ends with an
+    /// error (the first start notes `failed`); one that made and kept them all ends well. The store's count: none
+    /// without a blobs folder to keep them in, all of them when it did not end well.
+    #[test]
+    fn a_precompile_that_left_pipelines_unmade_or_unkept_ends_with_an_error() {
+        assert!(ended(0, 0).is_ok());
+        assert!(ended(4, 0).is_err(), "workers stopped with pipelines left");
+        assert!(ended(0, 3).is_err(), "the store did not keep them all");
+        assert_eq!(unkept(10, 10, true, true, false), 0);
+        assert_eq!(unkept(10, 7, true, true, false), 3);
+        assert_eq!(
+            unkept(10, 0, true, false, false),
+            0,
+            "no blobs folder to keep them in"
+        );
+        assert_eq!(unkept(10, 4, false, true, false), 10, "it did not end well");
+        assert_eq!(
+            unkept(10, 0, false, false, false),
+            10,
+            "it did not end well"
+        );
+    }
+
+    /// Leonida (this base, review A4 m1): with `LEONIDA_WARM_DONE_ALL=1` a pipeline with no host pipeline is marked
+    /// made, as Mandy's switch does, and goes to the store, which keeps only a host pipeline's blob: what the store
+    /// did not keep then fails no precompile (every first start was noted `failed`, and gave up after two). A store
+    /// that did not end well still counts all of them, and so do pipelines left unmade.
+    #[test]
+    fn with_done_all_what_the_store_did_not_keep_fails_no_precompile() {
+        assert_eq!(
+            unkept(10, 7, true, true, true),
+            0,
+            "pipelines with no host pipeline, marked made by the switch"
+        );
+        assert!(ended(0, unkept(10, 7, true, true, true)).is_ok());
+        assert_eq!(unkept(10, 7, false, true, true), 10, "it did not end well");
+        assert!(
+            ended(2, unkept(10, 10, true, true, true)).is_err(),
+            "pipelines left unmade"
+        );
+        assert_eq!(
+            unkept(10, 7, true, true, false),
+            3,
+            "without the switch, as before"
+        );
+    }
+
+    /// Leonida (this base): with no blobs folder at all (no adapter or driver
+    /// identity) the marks are trusted, as Mandy's always were: nothing is ever kept there, so forcing every pipeline
+    /// again made each precompile compile the whole list.
+    #[test]
+    fn with_no_blobs_folder_the_marks_are_trusted() {
+        assert!(!again_now(false, None));
+        assert!(again_now(true, None));
+        let keys: Vec<String> = ["a", "b", "c"].map(str::to_owned).into();
+        let done: HashSet<&str> = ["a", "b"].into();
+        let none = HashSet::new();
+        assert_eq!(
+            planned(&keys, &done, &none, &none, again_now(false, None), false),
+            vec![2]
+        );
+    }
+
+    /// Leonida (this base): a process that does not start is no pipeline's fault, the retry switch on or off: none is
+    /// blamed (`warm-bad.txt` is left as it is), it is tried again after a pause, and the worker stops after `STARTS`
+    /// in a row (as Mandy: a spawn that failed marked nothing and blamed nothing).
+    #[test]
+    fn a_process_that_does_not_start_blames_no_pipeline() {
+        let dir =
+            std::env::temp_dir().join(format!("leonida-warm-no-start-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad_file = dir.join("warm-bad.txt");
+        std::fs::write(&bad_file, "").unwrap();
+        let keys: Vec<String> = (0..4).map(|n| format!("{n:032}")).collect();
+        let out = Mutex::new(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&bad_file)
+                .unwrap(),
+        );
+        let (answered, state) = (Mutex::new(HashSet::new()), Mutex::new((Vec::new(), 0, 0)));
+        let blame = blamer(&keys, &out, None, &answered, &state);
+        for retry in [false, true] {
+            let (mut tries, mut waits) = (0, 0);
+            let ended = drive(
+                &[1, 2, 3],
+                retry,
+                &AtomicBool::new(false),
+                |_| {
+                    tries += 1;
+                    not_started(io::Error::other("the commit limit is reached"))
+                },
+                &blame,
+                |_| waits += 1,
+            );
+            assert_eq!(ended, Drive::Stop, "retry={retry}");
+            assert_eq!((tries, waits), (STARTS, STARTS - 1), "retry={retry}");
+            assert_eq!(
+                std::fs::read_to_string(&bad_file).unwrap(),
+                "",
+                "retry={retry}: warm-bad.txt unchanged"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Leonida (this base): a pipeline that ended its process is said, written to `warm-bad.txt`, answered and
+    /// counted, as [`run`]'s workers do ([`blamer`]).
+    #[test]
+    fn a_pipeline_that_ended_its_process_goes_into_warm_bad() {
+        let keys: Vec<String> = ["k0", "k1"].map(str::to_owned).into();
+        let out = Mutex::new(Vec::<u8>::new());
+        let (answered, state) = (Mutex::new(HashSet::new()), Mutex::new((Vec::new(), 0, 0)));
+        blamer(&keys, &out, None, &answered, &state)(1, "exit code: 0xc0000005");
+        let written = String::from_utf8(out.into_inner().unwrap()).unwrap();
+        assert!(
+            written.starts_with("k1 ") && written.contains("0xc0000005"),
+            "{written}"
+        );
+        assert!(answered.into_inner().unwrap().contains(&1));
+        assert_eq!(state.into_inner().unwrap().2, 1);
+    }
+
+    /// Leonida (this base): after the store, the pipelines it kept are marked once (a second store adds no line);
+    /// a store that did not start, or was interrupted, writes no `library-failed.txt` line (two of those switch the
+    /// blob step off); one that failed writes one.
+    #[test]
+    fn the_store_marks_once_and_notes_only_its_failures() {
+        let _serial = INTERRUPT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir =
+            std::env::temp_dir().join(format!("leonida-warm-store-end-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let keys: Vec<String> = ["a", "b", "c"].map(str::to_owned).into();
+        assert!(store_ended(&dir, "fp", "m", &keys, &[0, 1], None));
+        assert!(store_ended(&dir, "fp", "m", &keys, &[0, 1, 2], None));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("warm-done.txt")).unwrap(),
+            "m a\nm b\nm c\n"
+        );
+        let failed = dir.join("library-failed.txt");
+        let not_started = not_started(io::Error::other("no such file")).1.unwrap();
+        assert!(!store_ended(
+            &dir,
+            "fp",
+            "m",
+            &keys,
+            &[],
+            Some(&not_started)
+        ));
+        assert!(!store_ended(
+            &dir,
+            "fp",
+            "m",
+            &keys,
+            &[],
+            Some("exit code: 0xc000013a")
+        ));
+        assert!(
+            !failed.exists(),
+            "no failure noted for a store that did not start or was interrupted"
+        );
+        note_interrupted(false);
+        assert!(!store_ended(
+            &dir,
+            "fp",
+            "m",
+            &keys,
+            &[],
+            Some("exit code: 0xc0000005")
+        ));
+        assert_eq!(
+            store_failures(&std::fs::read_to_string(&failed).unwrap(), "fp"),
+            1
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Leonida (this base): with no number asked, the precompile starts [`processes`] for this PC's logical
+    /// processors within the game's memory cap, as the store sets its threads.
+    #[test]
+    fn the_precompile_starts_its_processes_within_the_memory() {
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let cap = leonida_gpu::pipeline::precompile::compile_memory_cap();
+        assert_eq!(default_jobs(None), processes(cores, cap));
+        assert!(default_jobs(None) <= cap.max(1));
+        assert_eq!(default_jobs(Some(3)), 3);
+        assert_eq!(default_jobs(Some(0)), 1);
+    }
+
+    /// The launcher's bar is for a process the launcher started (`MANDY_LAUNCHER=1`), and only for it.
+    #[test]
+    fn the_progress_lines_go_to_the_launcher_only_when_it_started_us() {
+        let _serial = INTERRUPT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let before = std::env::var_os("MANDY_LAUNCHER");
+        // SAFETY: the tests that read this variable hold the lock above.
+        unsafe { std::env::set_var("MANDY_LAUNCHER", "1") };
+        let on = for_launcher();
+        // SAFETY: as above.
+        unsafe { std::env::set_var("MANDY_LAUNCHER", "0") };
+        let zero = for_launcher();
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("MANDY_LAUNCHER") };
+        let unset = for_launcher();
+        if let Some(before) = before {
+            // SAFETY: as above.
+            unsafe { std::env::set_var("MANDY_LAUNCHER", before) };
+        }
+        assert!(on && !zero && !unset, "{on} {zero} {unset}");
+    }
+
+    thread_local! {
+        /// The processes the precompile's call sites started, each with whether it was in this process's job as
+        /// they started it ([`child`], `first_start::start_and_wait`), on this thread.
+        static STARTED_IN_JOB: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Notes whether the process a call site started is in this process's job (`started` is its start).
+    pub(crate) fn note_started(started: &io::Result<Child>) {
+        if let Ok(process) = started {
+            let inside = in_job(process);
+            STARTED_IN_JOB.with(|s| s.borrow_mut().push(inside));
+        }
+    }
+
+    /// What [`note_started`] noted on this thread since the last call.
+    pub(crate) fn started_in_job() -> Vec<bool> {
+        STARTED_IN_JOB.with(|s| std::mem::take(&mut *s.borrow_mut()))
+    }
+
+    /// Whether `process` is in this process's job ([`job`]).
+    fn in_job(process: &Child) -> bool {
+        let Some(job) = job() else { return false };
+        let mut inside = 0;
+        // SAFETY: the process's handle and the job's.
+        let asked = unsafe {
+            windows_sys::Win32::System::JobObjects::IsProcessInJob(
+                process.as_raw_handle(),
+                job.0,
+                &mut inside,
+            )
+        };
+        asked != 0 && inside != 0
+    }
+
+    /// Leonida (this base): the processes that make the pipelines are started in this process's job by [`child`]
+    /// itself. (Here it is this test program, which ends at once on `warm --these`.)
+    #[test]
+    fn the_processes_child_starts_are_in_the_job() {
+        let _ = started_in_job();
+        let _ = child(&[0], None, |_, _, _| {});
+        assert_eq!(started_in_job(), vec![true]);
+    }
+
+    /// Leonida (this base): a store that does not start writes no `library-failed.txt` line (two of those switch the
+    /// blob step off), and is no interrupt.
+    #[test]
+    fn a_store_that_does_not_start_is_no_failure_of_the_store() {
+        let _serial = INTERRUPT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        note_interrupted(false);
+        let why = not_started(io::Error::other("no such file")).1.unwrap();
+        assert_eq!(after_store("00000000000000aa", &why), None);
+        assert!(!was_interrupted());
+    }
+
+    /// Leonida (this base): as many processes as two thirds of the logical processors, as Mandy had, but no more
+    /// than the PC's memory lets compile at once (the game's own cap for its workers), one at least.
+    #[test]
+    fn the_processes_are_two_thirds_of_the_cores_within_the_memory() {
+        assert_eq!(processes(32, 16), 16);
+        assert_eq!(processes(24, 16), 16);
+        assert_eq!(processes(12, 12), 8);
+        assert_eq!(processes(16, 4), 4);
+        assert_eq!(processes(1, 4), 1);
+    }
+
+    /// Leonida (this base): the store marks only the pipelines not marked yet: `warm-done.txt` does not grow by
+    /// every pipeline kept at each start.
+    #[test]
+    fn a_store_marks_only_what_is_not_marked_yet() {
+        let keys: Vec<String> = ["k0", "k1", "k2"].map(str::to_owned).to_vec();
+        let done = "m k0\nother k1\nm k1\n";
+        assert_eq!(new_marks(done, "m", &keys, &[0, 1]), "");
+        assert_eq!(new_marks(done, "m", &keys, &[0, 1, 2]), "m k2\n");
+        assert_eq!(new_marks("", "m", &keys, &[2, 0]), "m k2\nm k0\n");
+    }
+
+    /// Leonida (this base): a console gets a line every 1,000 pipelines; the launcher (`MANDY_LAUNCHER=1`) gets its
+    /// `@progress` lines instead.
+    #[test]
+    fn the_progress_goes_to_the_console_or_to_the_launcher() {
+        let clock = Mutex::new(ProgressClock::new("pipelines"));
+        assert_eq!(progress_said(999, 5000, 12.0, false, &clock), None);
+        assert_eq!(progress_said(990, 5000, 12.0, false, &clock), None);
+        assert_eq!(progress_said(1000, 5000, 12.0, false, &clock).as_deref(), Some("1000 of 5000, 12 s"));
+        let first = progress_said(1, 5000, 1.0, true, &clock).unwrap();
+        assert!(first.starts_with("@progress pipelines 1 5000 "), "{first}");
+        assert!(progress_said(1000, 5000, 12.0, true, &clock).is_some_and(|l| l.starts_with("@progress")));
+    }
+
+    /// Leonida (this base): a pipeline that ended a process is written in `warm-bad.txt`, its key first.
+    #[test]
+    fn a_pipeline_that_ended_a_process_is_written_down() {
+        let mut out = Vec::new();
+        write_bad(&mut out, "0123456789abcdef0123456789abcdef", "exit code: 0xc0000005", None).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "0123456789abcdef0123456789abcdef exit code: 0xc0000005\n");
+    }
+
+    /// Leonida (this base): a process that could not be started made nothing and is no success.
+    #[test]
+    fn a_process_that_does_not_start_made_nothing() {
+        let failed = not_started(io::Error::other("no such file"));
+        assert_eq!(failed.0, 0);
+        assert!(failed.1.is_some_and(|why| why.contains("no such file")));
+    }
+
+    /// Leonida (this base): a process [`child`] cannot start made nothing and says why: its pipelines are not counted
+    /// made (Mandy counted them all made, ended well), and no pipeline is named.
+    #[test]
+    fn a_process_child_cannot_start_made_nothing() {
+        let exe = std::env::temp_dir()
+            .join("leonida-warm-no-such-exe")
+            .join("leonida.exe");
+        let mut told = 0;
+        let (made, ended, at) = child_of(Ok(exe), &[3, 4, 5], None, |_, _, _| told += 1);
+        assert_eq!((made, at, told), (0, None, 0));
+        assert!(ended.is_some_and(|why| why.starts_with(NOT_STARTED)));
+    }
+
+    /// Leonida (this base): the store reads every pipeline it is given and waits for the blobs' writer before its
+    /// last line: its silence limit is its own, not the 180 s of one pipeline.
+    #[test]
+    fn the_store_is_given_longer_than_one_pipeline() {
+        assert_eq!(silence_limit(false), LONGEST);
+        assert!(silence_limit(true) > Duration::from_secs(600), "the writer's wait is 600 s at most");
+    }
+
+    /// Leonida (this base): a process the precompile starts is in this process's job ([`spawn_in_job`]).
+    #[test]
+    fn a_started_process_is_in_the_job() {
+        let mut command = fixture_command("hold");
+        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut process = spawn_in_job(&mut command).unwrap();
+        let job = job().expect("a job");
+        let mut inside = 0;
+        // SAFETY: the live process's handle and the job's.
+        let asked = unsafe {
+            windows_sys::Win32::System::JobObjects::IsProcessInJob(process.as_raw_handle(), job.0, &mut inside)
+        };
+        let _ = process.kill();
+        let _ = process.wait();
+        assert!(asked != 0 && inside != 0, "the process is not in the job");
+    }
+
+    /// Leonida (this base): what the precompile's processes say on stderr goes into their log.
+    #[test]
+    fn the_processes_logs_are_kept() {
+        let dir = std::env::temp_dir().join(format!("leonida-warm-children-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        keep_children_log(&dir);
+        log_child_line(b"pipeline blobs saved: made from their blob 3");
+        let text = std::fs::read_to_string(dir.join(CHILDREN_LOG)).unwrap();
+        assert!(text.contains("pipeline blobs saved: made from their blob 3"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Leonida (this base, review B): a record the store cannot make is answered (`at`, then `made` with no host
+    /// pipeline) as every other one: a crash on a later one is blamed on that one, on the default path and with
+    /// retries.
+    #[test]
+    fn unmakeable_fixture() {
+        if std::env::var_os("LEONIDA_TEST_UNMAKEABLE").is_none() {
+            return;
+        }
+        println!("\nat 7");
+        println!("made 7 0.00 0");
+        println!("at 8");
+        println!("made 8 1.00 1");
+        println!("at 9");
+        std::io::stdout().flush().unwrap();
+        std::process::exit(0xC000_0005_u32 as i32);
+    }
+
+    #[test]
+    fn a_crash_after_a_record_that_cannot_be_made_is_blamed_right() {
+        for retry in [false, true] {
+            let mut blamed = Vec::new();
+            let mut started = 0;
+            drive(
+                &[7, 8, 9],
+                retry,
+                &AtomicBool::new(false),
+                |rest| {
+                    started += 1;
+                    if started > 1 {
+                        return (rest.len(), None, None);
+                    }
+                    let process = Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", "warm::tests::unmakeable_fixture", "--nocapture"])
+                        .env("LEONIDA_TEST_UNMAKEABLE", "1")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                        .unwrap();
+                    let at = AtomicUsize::new(NO_PIPELINE);
+                    let (made, ended) = collect_child_at(process, rest.len(), Duration::from_secs(8), &at, |_, _, _| {});
+                    (made, ended, Some(at.load(Ordering::Relaxed)).filter(|&n| n != NO_PIPELINE))
+                },
+                |n, _| blamed.push(n),
+                |_| {},
+            );
+            assert_eq!(blamed, [9], "retry={retry}");
+        }
+    }
+
+    #[test]
+    fn returns_before_an_inherited_stderr_handle_closes() {
+        let started = Instant::now();
+        assert_eq!(run_fixture("inherited", Duration::from_secs(8)), (2, None));
+        assert!(started.elapsed() < Duration::from_secs(6));
+    }
+
+    #[test]
+    fn ensure_folder_makes_keeps_and_names_the_path() {
+        let root = std::env::temp_dir().join(format!("leonida-warm-folder-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("pipelines");
+
+        // Fresh: made, parents included.
+        ensure_folder(&dir).unwrap();
+        assert!(dir.is_dir());
+        // Already there: left as it is.
+        std::fs::write(dir.join("warm-done.txt"), "x").unwrap();
+        ensure_folder(&dir).unwrap();
+        assert!(dir.join("warm-done.txt").is_file());
+        // A file in the way: the error says which path.
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dir, "").unwrap();
+        let err = format!("{:#}", ensure_folder(&dir).unwrap_err());
+        assert!(err.contains(&format!("creating {}", dir.display())), "{err}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

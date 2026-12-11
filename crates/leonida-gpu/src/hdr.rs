@@ -1,4 +1,4 @@
-//! HDR10 presentation (`leonida_HDR=1`): queries the host display's HDR luminance
+//! HDR10 presentation (`LEONIDA_HDR=1`): queries the host display's HDR luminance
 //! via `IDXGIOutput6::GetDesc1` for `XDisplayTryEnableHdrMode` and configures
 //! the swap chain color space (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
 //!
@@ -18,18 +18,18 @@ use windows::core::Interface;
 
 static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Whether HDR10 output was opted in via `leonida_HDR=1`.
+/// Whether HDR10 output was opted in via `LEONIDA_HDR=1`.
 pub fn hdr_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("leonida_HDR").is_ok_and(|v| asked_on(&v))
+        std::env::var("LEONIDA_HDR").is_ok_and(|v| asked_on(&v))
             || std::env::var("DARNER_HDR").is_ok_and(|v| asked_on(&v))
     })
 }
 
-/// Whether a `leonida_HDR` value asks for HDR10: `1`, the spaces around it
-/// left out (a cmd line's `set leonida_HDR=1 && ...` leaves `1 `, which kept
-/// HDR off with nothing said), as `leonida_HDR_PAPER_WHITE` is read.
+/// Whether a `LEONIDA_HDR` value asks for HDR10: `1`, the spaces around it
+/// left out (a cmd line's `set LEONIDA_HDR=1 && ...` leaves `1 `, which kept
+/// HDR off with nothing said), as `LEONIDA_HDR_PAPER_WHITE` is read.
 fn asked_on(value: &str) -> bool {
     value.trim() == "1"
 }
@@ -40,7 +40,7 @@ mod tests {
 
     #[test]
     fn hdr_is_asked_for_by_1_with_spaces_around_it() {
-        // `set leonida_HDR=1 && leonida.exe ...` in cmd leaves `1 `.
+        // `set LEONIDA_HDR=1 && leonida.exe ...` in cmd leaves `1 `.
         for v in ["1", "1 ", " 1", "\t1\r\n"] {
             assert!(asked_on(v), "{v:?} asks for HDR");
         }
@@ -55,11 +55,11 @@ pub fn hdr_active() -> bool {
     HDR_ACTIVE.load(Ordering::Relaxed)
 }
 
-/// SDR UI paper white brightness in nits on an HDR10 output (`leonida_HDR_PAPER_WHITE`, 80..=500, default 150).
+/// SDR UI paper white brightness in nits on an HDR10 output (`LEONIDA_HDR_PAPER_WHITE`, 80..=500, default 150).
 pub fn paper_white() -> f32 {
     static NITS: OnceLock<f32> = OnceLock::new();
     *NITS.get_or_init(|| {
-        std::env::var("leonida_HDR_PAPER_WHITE")
+        std::env::var("LEONIDA_HDR_PAPER_WHITE")
             .or_else(|_| std::env::var("DARNER_HDR_PAPER_WHITE"))
             .ok()
             .and_then(|s| s.trim().parse::<f32>().ok())
@@ -80,7 +80,7 @@ fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
 }
 
 /// Host display HDR luminance `[min, max, max_full_frame]` in nits when
-/// `leonida_HDR=1` and the Windows display is in HDR mode.
+/// `LEONIDA_HDR=1` and the Windows display is in HDR mode.
 pub fn display_info() -> Option<[f32; 3]> {
     static INFO: OnceLock<Option<[f32; 3]>> = OnceLock::new();
     *INFO.get_or_init(|| {
@@ -105,7 +105,7 @@ pub fn display_info() -> Option<[f32; 3]> {
             );
             return None;
         }
-        let override_max = std::env::var("leonida_HDR_MAX_NITS")
+        let override_max = std::env::var("LEONIDA_HDR_MAX_NITS")
             .or_else(|_| std::env::var("DARNER_HDR_MAX_NITS"))
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
@@ -133,7 +133,7 @@ pub fn display_info() -> Option<[f32; 3]> {
     })
 }
 
-/// Configures the swap chain color space for HDR10 when `leonida_HDR=1` is active
+/// Configures the swap chain color space for HDR10 when `LEONIDA_HDR=1` is active
 /// and the back buffer is 10-bit (`DXGI_FORMAT_R10G10B10A2_UNORM`).
 pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
     let want_hdr = display_info().is_some() && format == DXGI_FORMAT_R10G10B10A2_UNORM;

@@ -8,7 +8,7 @@
 //! on the paths that do not wait.
 //!
 //! A thread of ours ([`start`]) looks at the frame count once a second.
-//! When no frame has begun for `leonida_STALL_S` seconds (20 by default; 0
+//! When no frame has begun for `LEONIDA_STALL_S` seconds (20 by default; 0
 //! turns it off) it says, once per stall, every slot that is not idle: the
 //! thread (its id and name), what it waits for, where, and for how long;
 //! and the state of the locks it can look at without waiting (the guards'
@@ -109,7 +109,7 @@ static SLOT: [Slot; SLOTS] = [const {
 static COARSE: AtomicU64 = AtomicU64::new(0);
 
 /// [`COARSE`], or the clock itself while nothing keeps it (the watching
-/// thread not started, or `leonida_STALL_S=0`).
+/// thread not started, or `LEONIDA_STALL_S=0`).
 fn coarse() -> u64 {
     match COARSE.load(Relaxed) {
         0 => now_ms(),
@@ -238,14 +238,14 @@ pub(crate) fn took(which: usize) {
 }
 
 /// The seconds without a new frame after which the stall is said
-/// (`leonida_STALL_S`, 20 by default; 0: never).
+/// (`LEONIDA_STALL_S`, 20 by default; 0: never).
 fn after_s() -> u64 {
     static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *S.get_or_init(|| parse_stall_s(std::env::var("leonida_STALL_S").ok().as_deref()))
+    *S.get_or_init(|| parse_stall_s(std::env::var("LEONIDA_STALL_S").ok().as_deref()))
 }
 
-/// `leonida_STALL_S`'s value in seconds, 20 when unset or not a number.
-/// Trimmed like the other env numbers: `set leonida_STALL_S=0 && ...` in
+/// `LEONIDA_STALL_S`'s value in seconds, 20 when unset or not a number.
+/// Trimmed like the other env numbers: `set LEONIDA_STALL_S=0 && ...` in
 /// cmd keeps the space, and a padded `0` must still turn the watcher off.
 fn parse_stall_s(value: Option<&str>) -> u64 {
     value.and_then(|v| v.trim().parse().ok()).unwrap_or(20)
@@ -313,9 +313,9 @@ pub(crate) fn stacks_with(dump: fn()) {
 
 /// Every thread's stack, once per run: where each thread waits during a
 /// stall (at a lock of ours, the title's, or in the system). At the second
-/// report of a stall, three times `leonida_STALL_S` without a frame: a
+/// report of a stall, three times `LEONIDA_STALL_S` without a frame: a
 /// title that has stopped for good says nothing else, and no debugger
-/// attaches from outside under Proton. `leonida_STACKS` (diagnostics
+/// attaches from outside under Proton. `LEONIDA_STACKS` (diagnostics
 /// builds) prints them at set times instead.
 fn stacks(why: &str) {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -398,10 +398,10 @@ pub(crate) fn say(why: &str) {
         taker(1),
         locks.2
     );
-    // Into a file of its own first (`stalls.log` in `leonida_DATA_DIR`):
+    // Into a file of its own first (`stalls.log` in `LEONIDA_DATA_DIR`):
     // if what stopped the title is the log itself (a writer that no
     // longer reads the output), the lines below never come out.
-    if let Some(dir) = std::env::var_os("leonida_DATA_DIR") {
+    if let Some(dir) = std::env::var_os("LEONIDA_DATA_DIR") {
         use std::io::Write;
         if let Ok(mut file) =
             std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(&dir).join("stalls.log"))

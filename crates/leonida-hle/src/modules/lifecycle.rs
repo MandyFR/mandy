@@ -289,11 +289,11 @@ fn hook(hwnd: HWND) {
 
 /// Detaches the Windows IME from `hwnd` so CJK input methods (MS Pinyin,
 /// Sogou, etc.) never pop up candidate boxes or intercept WASD/Shift keys
-/// during gameplay. Opt out with `leonida_IME_DETACH=0`.
+/// during gameplay. Opt out with `LEONIDA_IME_DETACH=0`.
 fn detach_ime(hwnd: HWND) {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let enabled = *ENABLED.get_or_init(|| {
-        std::env::var("leonida_IME_DETACH").ok().as_deref().map(str::trim) != Some("0")
+        std::env::var("LEONIDA_IME_DETACH").ok().as_deref().map(str::trim) != Some("0")
     });
     if !enabled || hwnd.is_null() {
         return;
@@ -367,16 +367,10 @@ extern "system" fn window_proc(
     }
 }
 
-static ENDING: AtomicBool = AtomicBool::new(false);
-
-/// Whether final shutdown has started, including the title's suspend callbacks.
-pub fn title_ending() -> bool {
-    ENDING.load(Ordering::Acquire)
-}
-
 /// Suspends the title as the console does when it ends it, runs `then`
 /// (once), then ends the process. Returns at once; later calls do nothing.
 pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
+    static ENDING: AtomicBool = AtomicBool::new(false);
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -407,9 +401,17 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     });
 }
 
+/// Ends the run as the window's close does (`why` goes to the log): the
+/// title suspends, then the pads are released and the compiled pipelines
+/// kept for the next run before the process ends. For a script's
+/// `leonida.exit`.
+pub fn end_run(why: &'static str) {
+    end_title(why, Box::new(|| {}));
+}
+
 /// Set in the environment of a relaunched `leonida`: an inherited handle
 /// of the process it replaces.
-const RELAUNCHED_FROM: &str = "leonida_RELAUNCHED_FROM";
+const RELAUNCHED_FROM: &str = "LEONIDA_RELAUNCHED_FROM";
 
 /// Starts `leonida` again with `args` (after the title has suspended); the
 /// new process waits until this one has ended.
@@ -468,6 +470,8 @@ fn end() {
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     leonida_gpu::pipeline::save_pipeline_cache();
+    // The pipelines the title created since the book was last written (Mandy's).
+    leonida_gpu::pipeline::known::flush_on_exit();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }

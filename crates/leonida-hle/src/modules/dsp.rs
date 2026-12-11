@@ -53,7 +53,7 @@ fn reverb_enabled_value(value: Option<&str>) -> bool {
 fn reverb_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let enabled = reverb_enabled_value(std::env::var("leonida_DSP_REVERB").ok().as_deref());
+        let enabled = reverb_enabled_value(std::env::var("LEONIDA_DSP_REVERB").ok().as_deref());
         if !enabled {
             tracing::info!("audio DSP: CPU convolution reverb disabled; passing dry input through");
         }

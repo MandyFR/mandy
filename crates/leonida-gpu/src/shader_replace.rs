@@ -1,7 +1,7 @@
 //! Our own compiled shaders in place of the translator's output, chosen by
 //! the title program's hash (the binding contract: `shaders/replace/README.md`).
 //!
-//! The folder ([`folder`]) is `leonida_SHADER_REPLACE=<folder>` when that is
+//! The folder ([`folder`]) is `LEONIDA_SHADER_REPLACE=<folder>` when that is
 //! set, else the first that exists of `shader-replace` in the executable's
 //! folder (a distribution's layout), then the build tree's
 //! `target\shader-replace`, where the build compiles the replacements
@@ -180,14 +180,15 @@ static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
 /// Programs replaced without a translation (an interface from the layout and the file).
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
 
-/// What the folder [`open`] read holds, taken just before [`read`]: its path
-/// and every file of it and of its variant folders, by name and bytes
-/// ([`folder_identity`]).
+/// What the folder [`open`] read holds, taken just before [`read`]: every
+/// file of it and of its variant folders, by name and bytes, not where the
+/// folder is ([`folder_identity`]).
 static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 
-/// What identifies the replacements this run uses, for the pipelines' warm
-/// manifest (`pipeline::manifest`): whether they are switched off, whether
-/// and why the folder was not read, and what it holds ([`READ_IDENTITY`]).
+/// What identifies the replacements this run uses, for the first start's id
+/// (`pipeline::precompile::replacements`, which the first start's naming
+/// takes): whether they are switched off, whether and why the folder was not
+/// read, and what it holds ([`READ_IDENTITY`]).
 pub(crate) fn identity() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&[u8::from(switched_off())]);
@@ -207,16 +208,17 @@ pub(crate) fn identity() -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
-/// The folder's path and its files and those of its variant folders
-/// ([`attach_variants`]), each by its path in the folder and its bytes, in
-/// sorted order; a file that does not read counts by its error's kind.
+/// The folder's files and those of its variant folders ([`attach_variants`]),
+/// each by its path in the folder and its bytes, in sorted order; a file that
+/// does not read counts by its error's kind. Leonida (this base): not the
+/// folder's own path: the same files moved elsewhere, or the folder named in
+/// another spelling, name the pipelines' blobs as before.
 fn folder_identity(dir: &Path) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     let mut part = |bytes: &[u8]| {
         hash.update(&(bytes.len() as u64).to_le_bytes());
         hash.update(bytes);
     };
-    part(dir.as_os_str().as_encoded_bytes());
     for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
@@ -284,7 +286,7 @@ pub fn open() -> Result<(), String> {
         .get_or_init(|| {
             if switched_off() {
                 tracing::info!(
-                    "shader replacements: off (leonida_SHADER_REPLACE=0), every shader is the translation's"
+                    "shader replacements: off (LEONIDA_SHADER_REPLACE=0), every shader is the translation's"
                 );
                 return Ok(HashMap::new());
             }
@@ -299,14 +301,14 @@ pub fn open() -> Result<(), String> {
         .map_err(Clone::clone)
 }
 
-/// `leonida_SHADER_REPLACE=0` (or `off`): no replacement is read and every
+/// `LEONIDA_SHADER_REPLACE=0` (or `off`): no replacement is read and every
 /// shader is the translation's, to tell a fault that goes with a
 /// replacement from one that does not without moving the folder.
 fn switched_off() -> bool {
-    std::env::var("leonida_SHADER_REPLACE").is_ok_and(|v| off_value(&v))
+    std::env::var("LEONIDA_SHADER_REPLACE").is_ok_and(|v| off_value(&v))
 }
 
-/// Whether a `leonida_SHADER_REPLACE` value is an off value: `0`, `off` or
+/// Whether a `LEONIDA_SHADER_REPLACE` value is an off value: `0`, `off` or
 /// `none`, in any case, the spaces around it left out. (`OFF` was taken
 /// for a folder of that name, and `leonida run` stopped at the start.)
 fn off_value(value: &str) -> bool {
@@ -314,7 +316,7 @@ fn off_value(value: &str) -> bool {
     ["0", "off", "none"].iter().any(|off| value.eq_ignore_ascii_case(off))
 }
 
-/// The folder a `leonida_SHADER_REPLACE` value names, the spaces around it
+/// The folder a `LEONIDA_SHADER_REPLACE` value names, the spaces around it
 /// left out: a cmd line's `set X=<folder> && ...` keeps the one before
 /// `&&`, no Windows name ends in a space, and the folder with it could not
 /// be read, which stopped `leonida run` at the start. Spaces alone name none
@@ -339,11 +341,11 @@ pub(super) fn missing_wide_variants() -> usize {
         .map_or(0, |files| files.values().filter(|file| file.wide.is_none()).count())
 }
 
-/// The replacements' folder: `leonida_SHADER_REPLACE` when set (and not
+/// The replacements' folder: `LEONIDA_SHADER_REPLACE` when set (and not
 /// [`switched_off`]), else the
 /// first that exists of [`candidates`].
 fn folder() -> Result<PathBuf, String> {
-    if let Some(dir) = std::env::var_os("leonida_SHADER_REPLACE").as_deref().and_then(named_folder) {
+    if let Some(dir) = std::env::var_os("LEONIDA_SHADER_REPLACE").as_deref().and_then(named_folder) {
         return Ok(dir);
     }
     let exe = std::env::current_exe()
@@ -353,7 +355,7 @@ fn folder() -> Result<PathBuf, String> {
     let taken = first_folder(&looked).ok_or_else(|| {
         let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
         format!(
-            "no replacement shaders: none of these folders exists: {} (leonida_SHADER_REPLACE=<folder> names another)",
+            "no replacement shaders: none of these folders exists: {} (LEONIDA_SHADER_REPLACE=<folder> names another)",
             looked.join(", ")
         )
     })?;
@@ -596,7 +598,7 @@ fn nothing_usable(usable: usize, names: &[String]) -> Option<String> {
         )
     } else {
         "no usable replacement in the folder: every program runs as translated, and ray traced shadows and \
-         reflections are missing (leonida_SHADER_REPLACE=0 is the way to run without them on purpose)"
+         reflections are missing (LEONIDA_SHADER_REPLACE=0 is the way to run without them on purpose)"
             .to_owned()
     })
 }
@@ -938,7 +940,7 @@ enum NvidiaShadowPolicy {
 ///   (#249/#230/#520/#750); it automatically selects the `-Od` sidecar (falling back to
 ///   `SkipMissingOd` if `nvidia-od/` is absent).
 /// - Ada/Ampere/Turing (`#1201`) keep the `-O3` replacement so blocky shadows do not regress.
-/// - `leonida_NVIDIA_SHADOW_REPLACE` overrides: `1`/`o3`/`on`, `od`, or `0`/`off`/`skip`.
+/// - `LEONIDA_NVIDIA_SHADOW_REPLACE` overrides: `1`/`o3`/`on`, `od`, or `0`/`off`/`skip`.
 fn nvidia_shadow_policy(
     hash: &str,
     stage: &str,
@@ -993,14 +995,14 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     let base = entry(hash, stage)?;
     let o3_variant = pick_heap_variant(base);
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
-    let env = std::env::var("leonida_NVIDIA_SHADOW_REPLACE").ok();
+    let env = std::env::var("LEONIDA_NVIDIA_SHADOW_REPLACE").ok();
     let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
         let (ver, blackwell) = initialized_nvidia_shadow_info(crate::host::host_cell(), |h| {
             (h.nvidia_driver_version(), h.is_nvidia_blackwell())
         });
         match nvidia_shadow_policy(hash, stage, env.as_deref(), ver, blackwell, od_variant.is_some()) {
             NvidiaShadowPolicy::SkipByOverride => {
-                tracing::warn!(hash, "shader replacement skipped by leonida_NVIDIA_SHADOW_REPLACE override");
+                tracing::warn!(hash, "shader replacement skipped by LEONIDA_NVIDIA_SHADOW_REPLACE override");
                 return None;
             }
             NvidiaShadowPolicy::SkipMissingOd => {
@@ -1008,7 +1010,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
                     tracing::warn!(
                         hash,
                         driver = format_args!("{}.{:02}", version / 100, version % 100),
-                        "shader replacement skipped on NVIDIA Blackwell 616-620 driver (nvidia-od sidecar missing; set leonida_NVIDIA_SHADOW_REPLACE=1 to force)"
+                        "shader replacement skipped on NVIDIA Blackwell 616-620 driver (nvidia-od sidecar missing; set LEONIDA_NVIDIA_SHADOW_REPLACE=1 to force)"
                     );
                 } else {
                     tracing::warn!(hash, "shader replacement skipped (nvidia-od sidecar missing)");
@@ -1033,7 +1035,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
                     tracing::warn!(
                         hash,
                         stage,
-                        "leonida_NVIDIA_SHADOW_REPLACE=od requested, but nvidia-od variant is missing; falling back to default replacement"
+                        "LEONIDA_NVIDIA_SHADOW_REPLACE=od requested, but nvidia-od variant is missing; falling back to default replacement"
                     );
                 }
                 o3_variant?
@@ -1323,9 +1325,9 @@ mod tests {
         let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let root = std::env::temp_dir().join(format!("leonida-shader-replace-others-{}-{unique}", std::process::id()));
         let repo = root.join("repo");
-        let package_bin = root.join("leonida").join("bin");
+        let package_bin = root.join("Leonida").join("bin");
         let packaged = package_bin.join("shader-replace");
-        let sibling = root.join("leonida").join("shader-replace");
+        let sibling = root.join("Leonida").join("shader-replace");
         let built = repo.join("target").join("shader-replace");
         std::fs::create_dir_all(&packaged).unwrap();
         std::fs::create_dir_all(&sibling).unwrap();
@@ -1460,7 +1462,7 @@ mod env_tests {
 
     #[test]
     fn a_named_folder_is_taken_without_the_spaces_around_it() {
-        // `set leonida_SHADER_REPLACE=D:\x && leonida ...` in cmd keeps the space
+        // `set LEONIDA_SHADER_REPLACE=D:\x && leonida ...` in cmd keeps the space
         // before `&&`; Windows names never end in a space.
         assert_eq!(named_folder(OsStr::new(r"D:\leonida\shader-replace ")), Some(PathBuf::from(r"D:\leonida\shader-replace")));
         assert_eq!(named_folder(OsStr::new(r"D:\leonida\shader-replace")), Some(PathBuf::from(r"D:\leonida\shader-replace")));

@@ -24,20 +24,22 @@ mod tests;
 
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
+///
+/// Leonida (this base): its fields `pub(super)`, as Mandy's (the book, `super::known`, writes and reads them).
 pub(crate) struct GraphicsState {
-    blend: D3D12_BLEND_DESC,
-    sample_mask: u32,
-    rasterizer: D3D12_RASTERIZER_DESC,
-    depth: D3D12_DEPTH_STENCIL_DESC,
-    depth_bounds: bool,
+    pub(super) blend: D3D12_BLEND_DESC,
+    pub(super) sample_mask: u32,
+    pub(super) rasterizer: D3D12_RASTERIZER_DESC,
+    pub(super) depth: D3D12_DEPTH_STENCIL_DESC,
+    pub(super) depth_bounds: bool,
     /// Input elements, their names pointing into `names`.
-    inputs: Vec<D3D12_INPUT_ELEMENT_DESC>,
-    names: Vec<CString>,
-    strip_cut: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE,
+    pub(super) inputs: Vec<D3D12_INPUT_ELEMENT_DESC>,
+    pub(super) names: Vec<CString>,
+    pub(super) strip_cut: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE,
     pub(crate) topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE,
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
-    depth_format: DXGI_FORMAT,
-    samples: DXGI_SAMPLE_DESC,
+    pub(super) depth_format: DXGI_FORMAT,
+    pub(super) samples: DXGI_SAMPLE_DESC,
 }
 
 // SAFETY: `inputs`'s `SemanticName` pointers reference the `CString` heap buffers owned by
@@ -257,6 +259,10 @@ impl GraphicsState {
     /// Installs input layout elements directly from owned semantic names and
     /// `[semantic_index, format, input_slot, aligned_byte_offset, input_slot_class, instance_data_step_rate]`
     /// records (matching `read(12, ...)` without an intermediate copy).
+    ///
+    /// Leonida (this base): its reader, beta's list of the title's creations (`created.rs`), went with Mandy's book;
+    /// left for its test.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_input_layout(
         &mut self,
         names: Vec<CString>,
@@ -592,7 +598,7 @@ pub(crate) struct HostPipeline {
 enum Fallback<T> {
     /// Made, with the rectangle geometry stage if the `bool`.
     Made(T, bool),
-    /// Its blob is on disk: not made now (`super::blobs::unless_on_disk`),
+    /// Its blob is on disk: not made now (`super::library::unless_kept`),
     /// and not refused.
     PassedOver,
     /// The host refused it.
@@ -647,7 +653,7 @@ impl HostPipeline {
         let _zone = leonida_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
-        super::blobs::label(format!("{shaders:?}"));
+        super::library::label(format!("{shaders:?}"));
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
             [cs] if cs.stage == "compute" => Some(cs),
@@ -696,10 +702,6 @@ impl HostPipeline {
             translation(s, quad)?;
         }
         let host = host()?;
-        // The adapter does not change for the process: ask DXGI once, not
-        // once per pipeline.
-        static IS_AMD: OnceLock<bool> = OnceLock::new();
-        let is_amd = *IS_AMD.get_or_init(|| host.is_amd());
 
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
@@ -710,24 +712,12 @@ impl HostPipeline {
         let mut bound = Vec::new();
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places = Vec::new();
-        // On AMD, place every stage's user-data root constants ahead of all
-        // root views so hot per-draw constants stay in the first user-data
-        // SGPRs instead of spilling behind another stage's descriptors.
-        let user_data = if constants_first(is_amd) {
-            let wanted = stages
-                .iter()
-                .map(|&(shader, visibility, quad)| Some((translation(shader, quad)?.host.user_data_dwords(), visibility)))
-                .collect::<Option<Vec<_>>>()?;
-            hoist_user_data(&mut params, &wanted)
-        } else {
-            vec![None; stages.len()]
-        };
-        for (k, &(shader, visibility, quad)) in stages.iter().enumerate() {
+        for &(shader, visibility, quad) in &stages {
             let translated = translation(shader, quad)?;
             let t = &translated.host;
             let mut stage = Stage {
                 shader: shader.clone(),
-                user_data: user_data[k],
+                user_data: None,
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
@@ -738,9 +728,19 @@ impl HostPipeline {
                 plan: Plan::of(translated),
             };
             let dwords = t.user_data_dwords();
-            if dwords > 0 && stage.user_data.is_none() {
+            if dwords > 0 {
                 stage.user_data = Some((params.len() as u32, dwords));
-                params.push(user_data_param(dwords, visibility));
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Constants: D3D12_ROOT_CONSTANTS {
+                            ShaderRegister: 0,
+                            RegisterSpace: USER_DATA_SPACE,
+                            Num32BitValues: dwords,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
             }
             for (slots, kind, out) in [
                 (
@@ -812,7 +812,7 @@ impl HostPipeline {
                             Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                                 ShaderRegister: u32::from(slot),
                                 RegisterSpace: ROOT_CBV_SPACE,
-                                Flags: root_descriptor_flags(kind, slot),
+                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
                             },
                         },
                         ShaderVisibility: visibility,
@@ -839,16 +839,7 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        if is_amd {
-            note_root_cost(&params);
-        }
-        let visible: Vec<D3D12_SHADER_VISIBILITY> = stages.iter().map(|&(_, v, _)| v).collect();
-        let deny = if compute.is_some() || !deny_unused_stages(is_amd) {
-            D3D12_ROOT_SIGNATURE_FLAG_NONE
-        } else {
-            denied_stages(&visible)
-        };
-        let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some(), deny) {
+        let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
@@ -876,13 +867,12 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::blobs::name("compute", &root_blob, &[dxil(0)], "");
+            let name = super::library::name("compute", &root_blob, &[dxil(0)], "");
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let made = super::blobs::pipeline(
-                &name,
-                "compute",
+            let made = super::library::pipeline(
+                Some(&name),
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |cached| unsafe {
@@ -891,6 +881,8 @@ impl HostPipeline {
             );
             let pso = match made {
                 Ok(pso) => pso,
+                // Leonida (Mandy's): named only, or passed over for its blob (`super::library::naming`).
+                Err(_) if super::library::naming() => return None,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     host.log_messages();
@@ -940,14 +932,14 @@ impl HostPipeline {
         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
-            let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
+            let name = super::library::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
             let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
                 Ok(pso) => pso,
-                // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
-                Err(_) if super::blobs::passed_over() => return None,
+                // Its blob is on disk, or it is named only: not made now (`super::library::naming`).
+                Err(_) if super::library::naming() => return None,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
                     host.log_messages();
@@ -1022,16 +1014,15 @@ impl HostPipeline {
         // A pipeline with the geometry stage has a name of its own on
         // disk; the others keep theirs.
         let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::blobs::name("graphics rectangles", &root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
-            None => super::blobs::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
+            Some(gs) => super::library::name("graphics rectangles", &root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
+            None => super::library::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
                 return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
             }
-            super::blobs::pipeline(
-                name,
-                "graphics",
+            super::library::pipeline(
+                Some(name),
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |cached| unsafe {
@@ -1050,7 +1041,7 @@ impl HostPipeline {
                 }
                 make(&desc, &name(rect_gs.as_ref().filter(|_| with_gs)))
             },
-            super::blobs::passed_over,
+            super::library::naming,
             || {
                 tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
                 host.log_messages();
@@ -1063,7 +1054,7 @@ impl HostPipeline {
                 }
                 pso
             }
-            // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
+            // Its blob is on disk, or it is named only: not made now (`super::library::naming`).
             Fallback::PassedOver => return None,
             Fallback::Refused(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
@@ -1129,6 +1120,19 @@ impl HostPipeline {
     }
 }
 
+impl HostPipeline {
+    /// Leonida: the library name [`HostPipeline::new`] would give this pipeline (the hash of its translated
+    /// code, root signature and state), found without asking the driver for anything but the root signature;
+    /// `None` where it would have none. After Darner's `HostPipeline::name_of` (TrustNo1/Darner, GPL-3.0).
+    ///
+    /// Leonida (this base): Mandy's, with `quad` for [`HostPipeline::new`] (the quad mask variant).
+    pub(crate) fn name_of(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<String> {
+        super::library::name_only(|| {
+            let _ = HostPipeline::new(shaders, g, quad);
+        })
+    }
+}
+
 /// The host's cached pipeline in `cached` (none: an empty one), as a
 /// description or a stream gives it at creation (`pipeline::blobs`).
 fn cached_pso(cached: Option<&[u8]>) -> D3D12_CACHED_PIPELINE_STATE {
@@ -1156,11 +1160,11 @@ fn with_cached<D>(
 #[repr(C, align(8))]
 struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
 
+// Leonida (this base): no `kind` (beta's blobs counted by kind; Mandy's `library::pipeline` does not).
 fn stream_pipeline<S>(
     device: &ID3D12Device,
     stream: &mut S,
     name: &str,
-    kind: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     /// The stream with a cached pipeline after its subobjects
@@ -1182,9 +1186,8 @@ fn stream_pipeline<S>(
             &cast
         }
     };
-    super::blobs::pipeline(
-        name,
-        kind,
+    super::library::pipeline(
+        Some(name),
         |cached| match cached {
             // SAFETY: the stream holds whole subobjects pointing at live data.
             None => unsafe { device.CreatePipelineState(&desc) },
@@ -1277,13 +1280,13 @@ fn graphics_depth_bounds_pipeline(
     };
     if d.GS.pShaderBytecode.is_null() {
         let mut stream = base;
-        stream_pipeline(device, &mut stream, name, "graphics")
+        stream_pipeline(device, &mut stream, name)
     } else {
         let mut stream = StreamGs {
             base,
             gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, d.GS),
         };
-        stream_pipeline(device, &mut stream, name, "graphics")
+        stream_pipeline(device, &mut stream, name)
     }
 }
 
@@ -1336,7 +1339,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name, "mesh")
+        stream_pipeline(device, &mut stream, name)
     };
     if depth_bounds {
         let mut stream = Stream {
@@ -1355,7 +1358,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name, "mesh")
+        stream_pipeline(device, &mut stream, name)
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }
@@ -1368,175 +1371,12 @@ fn code_slice(t: Option<&Translated>) -> &[u8] {
     t.map_or(&[], |t| &t.host.dxil[..])
 }
 
-/// Root-descriptor flags for a non-tabled root parameter:
-/// - Provably read-only layer metadata root SRVs (`SLOT_STRIDES`, `SLOT_SHIFTS`)
-///   use `DATA_STATIC_WHILE_SET_AT_EXECUTE` (their entries cannot mutate while an
-///   executing command list reads them without racing the descriptor heap itself),
-///   letting drivers (notably AMD `amdxc64`) cache metadata loads in scalar cache
-///   without volatile coherence overhead.
-/// - Title root CBVs (`D3D12_ROOT_PARAMETER_TYPE_CBV`) stay `DATA_VOLATILE`
-///   because 256B-aligned title CBVs can bind GPU-owned `shadow.buffer` memory
-///   written by compute/copies while graphics root CBVs stay bound across `Sent`
-///   deduplication.
-/// - `SLOT_MEMORY` stays `DATA_VOLATILE` because `memory.rs` mutates the shared
-///   CPU-mapped directory buffer concurrently while earlier lists run.
-/// - Title root SRVs, ray-tracing TLAS SRVs (`SLOT_RTAS + k`), and all UAVs
-///   stay `DATA_VOLATILE`.
-fn root_descriptor_flags(
-    kind: D3D12_ROOT_PARAMETER_TYPE,
-    slot: u8,
-) -> D3D12_ROOT_DESCRIPTOR_FLAGS {
-    match kind {
-        D3D12_ROOT_PARAMETER_TYPE_SRV
-            if matches!(
-                slot,
-                leonida_shader::emit::SLOT_STRIDES | leonida_shader::emit::SLOT_SHIFTS
-            ) =>
-        {
-            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
-        }
-        _ => D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
-    }
-}
-
-fn user_data_param(dwords: u32, visibility: D3D12_SHADER_VISIBILITY) -> D3D12_ROOT_PARAMETER1 {
-    D3D12_ROOT_PARAMETER1 {
-        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-        Anonymous: D3D12_ROOT_PARAMETER1_0 {
-            Constants: D3D12_ROOT_CONSTANTS {
-                ShaderRegister: 0,
-                RegisterSpace: USER_DATA_SPACE,
-                Num32BitValues: dwords,
-            },
-        },
-        ShaderVisibility: visibility,
-    }
-}
-
-/// Pushes one user-data root constants parameter per stage of `stages`
-/// (`(dwords, visibility)`, none where `dwords == 0`) onto `params`, before
-/// any root view, and returns each stage's `(root index, dwords)`.
-pub(crate) fn hoist_user_data(
-    params: &mut Vec<D3D12_ROOT_PARAMETER1>,
-    stages: &[(u32, D3D12_SHADER_VISIBILITY)],
-) -> Vec<Option<(u32, u32)>> {
-    stages
-        .iter()
-        .map(|&(dwords, visibility)| {
-            (dwords > 0).then(|| {
-                let at = params.len() as u32;
-                params.push(user_data_param(dwords, visibility));
-                (at, dwords)
-            })
-        })
-        .collect()
-}
-
-/// On AMD (`is_amd()`), place every stage's user-data root constants ahead of
-/// any stage's root views. Temporary A/B kill-switch `leonida_ROOT_CONSTANTS_FIRST=0`
-/// disables this for comparison; remove the env var once RX 9070 XT A/B confirms
-/// the win. Never enabled when `!is_amd`.
-fn constants_first(is_amd: bool) -> bool {
-    static DISABLED: OnceLock<bool> = OnceLock::new();
-    is_amd && !*DISABLED.get_or_init(|| std::env::var_os("leonida_ROOT_CONSTANTS_FIRST").is_some_and(|v| v == "0"))
-}
-
-/// On AMD (`is_amd()`), set `D3D12_ROOT_SIGNATURE_FLAG_DENY_*_SHADER_ROOT_ACCESS`
-/// for graphics stages absent from the pipeline. Temporary A/B kill-switch
-/// `leonida_ROOT_DENY_UNUSED=0` disables this for comparison; remove the env var
-/// once RX 9070 XT A/B confirms the win. Never enabled when `!is_amd`.
-fn deny_unused_stages(is_amd: bool) -> bool {
-    static DISABLED: OnceLock<bool> = OnceLock::new();
-    is_amd && !*DISABLED.get_or_init(|| std::env::var_os("leonida_ROOT_DENY_UNUSED").is_some_and(|v| v == "0"))
-}
-
-/// Root dwords one AMD graphics stage can take before the driver spills the
-/// rest of its root arguments to memory: an estimate of the user-data SGPRs
-/// left after the ones the driver keeps for itself (heap bases, spill table
-/// pointer), not a documented limit. It only drives the debug note in
-/// `note_root_cost`.
-const ROOT_DWORD_BUDGET: u32 = 13;
-
-/// `(total_dwords, max_stage_dwords)` across `params` using D3D12 root cost
-/// rules (constants = `Num32BitValues`, descriptor table = 1, root view = 2).
-pub(crate) fn root_cost(params: &[D3D12_ROOT_PARAMETER1]) -> (u32, u32) {
-    let mut total = 0u32;
-    let mut all = 0u32;
-    let mut vs = 0u32;
-    let mut ms = 0u32;
-    let mut ps = 0u32;
-    for p in params {
-        // SAFETY: `ParameterType` selects the active union field.
-        let cost = unsafe {
-            match p.ParameterType {
-                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => p.Anonymous.Constants.Num32BitValues,
-                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
-                _ => 2,
-            }
-        };
-        total += cost;
-        match p.ShaderVisibility {
-            D3D12_SHADER_VISIBILITY_ALL => all += cost,
-            D3D12_SHADER_VISIBILITY_VERTEX => vs += cost,
-            D3D12_SHADER_VISIBILITY_MESH => ms += cost,
-            D3D12_SHADER_VISIBILITY_PIXEL => ps += cost,
-            // Translated pipelines give geometry, hull, domain and
-            // amplification no root parameter of their own, so the
-            // per-stage maximum leaves them out; they still count in `total`.
-            _ => {}
-        }
-    }
-    let most = all + vs.max(ms).max(ps);
-    (total, most)
-}
-
-fn note_root_cost(params: &[D3D12_ROOT_PARAMETER1]) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static PIPELINES: AtomicU64 = AtomicU64::new(0);
-    static OVER_BUDGET: AtomicU64 = AtomicU64::new(0);
-    let n = PIPELINES.fetch_add(1, Ordering::Relaxed) + 1;
-    let (total, most) = root_cost(params);
-    if most > ROOT_DWORD_BUDGET {
-        let over = OVER_BUDGET.fetch_add(1, Ordering::Relaxed) + 1;
-        if over.is_power_of_two() {
-            tracing::debug!(
-                total_dwords = total,
-                max_stage_dwords = most,
-                budget = ROOT_DWORD_BUDGET,
-                over_budget = over,
-                pipelines = n,
-                "amd root signature exceeds 13-dword user-data budget"
-            );
-        }
-    }
-}
-
-/// The stages a graphics root signature denies root access to: those no
-/// translated pipeline runs (hull, domain, amplification), plus any of vertex,
-/// mesh, and pixel absent from `visible`. Geometry access is kept because
-/// `rect_list_gs` may be attached after the root signature is created.
-pub(crate) fn denied_stages(visible: &[D3D12_SHADER_VISIBILITY]) -> D3D12_ROOT_SIGNATURE_FLAGS {
-    let mut deny = D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS
-        | D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS
-        | D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS;
-    for (stage, flag) in [
-        (D3D12_SHADER_VISIBILITY_VERTEX, D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS),
-        (D3D12_SHADER_VISIBILITY_MESH, D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS),
-        (D3D12_SHADER_VISIBILITY_PIXEL, D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS),
-    ] {
-        if !visible.contains(&stage) {
-            deny |= flag;
-        }
-    }
-    deny
-}
-
-fn root_signature(
+// Leonida (this base): `pub(super)`, as Mandy's (`super::library`'s test makes one).
+pub(super) fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
-    deny: D3D12_ROOT_SIGNATURE_FLAGS,
 ) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
@@ -1553,8 +1393,7 @@ fn root_signature(
                 pStaticSamplers: samplers.as_ptr(),
                 Flags: input
                     | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
-                    | deny,
+                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
             },
         },
     };
@@ -1651,8 +1490,8 @@ mod cache_tests {
             let copies: Vec<Vec<u8>> = code.iter().map(|&c| copied(c)).collect();
             let copies: Vec<&[u8]> = copies.iter().map(|c| &c[..]).collect();
             assert_eq!(
-                super::super::blobs::name(kind, &root, &borrowed, state),
-                super::super::blobs::name(kind, &root, &copies, state),
+                super::super::library::name(kind, &root, &borrowed, state),
+                super::super::library::name(kind, &root, &copies, state),
                 "{kind}"
             );
             let mut with_gs = borrowed.clone();
@@ -1660,8 +1499,8 @@ mod cache_tests {
             let mut copies_gs = copies.clone();
             copies_gs.push(&gs);
             assert_eq!(
-                super::super::blobs::name(kind, &root, &with_gs, state),
-                super::super::blobs::name(kind, &root, &copies_gs, state),
+                super::super::library::name(kind, &root, &with_gs, state),
+                super::super::library::name(kind, &root, &copies_gs, state),
             );
         }
         assert!(code_slice(None).is_empty());

@@ -82,8 +82,9 @@ impl HostPolicy {
     }
 }
 
-/// The host's own `name` from the System32 DLL `dll`: what a title import
-/// of it is bound to when we do not override it.
+/// The host's own `name` from the DLL `dll` (System32's, or the copy of it
+/// the process already holds): what a title import of it is bound to when
+/// we do not override it.
 pub(crate) fn function(dll: &str, name: &str) -> Option<usize> {
     let name = ImportSymbol::Name {
         hint: 0,
@@ -99,7 +100,7 @@ mod imp {
 
     use leonida_pe::ImportSymbol;
     use windows_sys::Win32::System::LibraryLoader::{
-        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExA,
+        GetModuleFileNameW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExA,
     };
 
     /// Module handles by lower-case DLL name (stored as usize: Send + Sync).
@@ -127,7 +128,11 @@ mod imp {
         }
         let name = CString::new(key.as_str()).ok()?;
         // System32 only: never pick up a same-named DLL from the current folder or PATH.
-        // SAFETY: NUL-terminated DLL name; only allow-listed system DLLs get here.
+        // A DLL the process already holds under that name is handed back as it is: the
+        // Visual C++ runtime that leonida.exe imports itself (`msvcp140.dll`,
+        // `vcruntime140.dll`, `vcruntime140_1.dll`) comes from where Windows found it at
+        // start (leonida.exe's folder first).
+        // SAFETY: NUL-terminated DLL name; only allow-listed DLLs get here.
         let handle = unsafe {
             LoadLibraryExA(
                 name.as_ptr().cast(),
@@ -135,6 +140,48 @@ mod imp {
                 LOAD_LIBRARY_SEARCH_SYSTEM32,
             )
         } as usize;
+        if handle != 0 && is_vc_runtime(&key) {
+            tracing::info!(dll = %key, path = %path_of(handle), "title's Visual C++ runtime loaded");
+        }
         (handle != 0).then(|| *cache.entry(key).or_insert(handle))
+    }
+
+    /// The file a loaded module came from.
+    fn path_of(module: usize) -> String {
+        let mut buf = [0u16; 1024];
+        // SAFETY: a loaded module's handle and a buffer of the length given.
+        let n = unsafe { GetModuleFileNameW(module as _, buf.as_mut_ptr(), buf.len() as u32) };
+        String::from_utf16_lossy(&buf[..n as usize])
+    }
+
+    /// The Visual C++ runtime's DLLs (lower-case names), as the allow-list
+    /// above names them: the log says which file each came from.
+    pub(super) fn is_vc_runtime(dll: &str) -> bool {
+        (dll.starts_with("vcruntime140") || dll.starts_with("msvcp140")) && dll.ends_with(".dll")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_vc_runtime_is_named_as_the_allow_list_names_it() {
+        for dll in [
+            "vcruntime140.dll",
+            "vcruntime140_1.dll",
+            "msvcp140.dll",
+            "msvcp140_1.dll",
+            "vcruntime140_threads.dll",
+        ] {
+            assert!(super::imp::is_vc_runtime(dll), "{dll}");
+        }
+        for dll in [
+            "kernel32.dll",
+            "ucrtbase.dll",
+            "dxgi.dll",
+            "vcruntime140.dll.bak",
+            "msvcp120.dll",
+        ] {
+            assert!(!super::imp::is_vc_runtime(dll), "{dll}");
+        }
     }
 }

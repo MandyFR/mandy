@@ -119,7 +119,7 @@ fn parse_without_auto_exposure(value: Option<&str>) -> bool {
 
 fn without_auto_exposure() -> bool {
     *WITHOUT_AUTO_EXPOSURE.get_or_init(|| {
-        parse_without_auto_exposure(std::env::var("leonida_FSR_AUTO_EXPOSURE").ok().as_deref())
+        parse_without_auto_exposure(std::env::var("LEONIDA_FSR_AUTO_EXPOSURE").ok().as_deref())
     })
 }
 
@@ -133,7 +133,7 @@ fn parse_pre_exposure(value: Option<&str>) -> Option<f32> {
 
 fn pre_exposure_override() -> Option<f32> {
     *PRE_EXPOSURE
-        .get_or_init(|| parse_pre_exposure(std::env::var("leonida_FSR_PRE_EXPOSURE").ok().as_deref()))
+        .get_or_init(|| parse_pre_exposure(std::env::var("LEONIDA_FSR_PRE_EXPOSURE").ok().as_deref()))
 }
 
 /// Each runtime's answer ([`ffx::Library`]), at the first ask.
@@ -408,7 +408,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
         ran = true;
-        // Time the dispatch as its own zone in the `leonida_CARD_TIMES` sums.
+        // Time the dispatch as its own zone in the `LEONIDA_CARD_TIMES` sums.
         crate::cardzones::own(list, "layer: upscaler (FSR)");
         let named = title.resources.map(|r| r.resource as This);
         // Each resource stated as the title states it, where that holds

@@ -78,7 +78,7 @@ fn entry(section: &'static str, key: &str, value: impl Into<String>) -> Entry {
 /// Start options of the menu that are an action or what shows right now, not
 /// a value the file keeps (the preset's two options are exported themselves).
 fn not_kept(key: &str) -> bool {
-    matches!(key, "graphics_preset" | "panel_shown")
+    matches!(key, "graphics_preset")
 }
 
 /// What the F10 menu has now, as entries, every excluded key left out.
@@ -88,7 +88,7 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
         let text = o.wanted.map_or("default", |i| o.def.choices[i].text);
         out.push(entry(SETTINGS_SECTION, o.def.key, text));
     }
-    out.push(entry(MENU_SECTION, "style", if menu::classic(s) { "classic" } else { "new" }));
+    out.push(entry(MENU_SECTION, "style", menu::style(s).name()));
     out.push(entry(MENU_SECTION, "see", menu::see(s).to_string()));
     out.push(entry(MENU_SECTION, "text", look::text_name(s)));
     // The console only when it was chosen in the menu: else it follows the host.
@@ -123,8 +123,8 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
 /// The export's text.
 pub(super) fn render(entries: &[Entry]) -> String {
     let mut out = String::from(
-        "; Mandy settings export (F10 menu). Share this file and import it with\n\
-         ; F10 > Import settings (Picture tab; Display tab in the new look).\n\
+        "; Mandy settings export (F1 menu). Share this file and import it with\n\
+         ; F1 > Import settings (Picture tab; Display tab in the new look).\n\
          ; Never in it: folders (pipeline cache), paths, DLLs, device names,\n\
          ; memory budgets. Unknown keys are ignored and invalid values skipped.\n\n",
     );
@@ -183,7 +183,7 @@ pub(super) fn parse(text: &str) -> Result<Vec<Line>, String> {
 /// A value of the menu's own file to set.
 #[derive(Debug, PartialEq)]
 pub(super) enum MenuSet {
-    Style { classic: bool },
+    Style(menu::Style),
     See(u8),
     Text(&'static str),
     Console { series_s: bool },
@@ -260,10 +260,9 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                 },
             },
             MENU_SECTION => match l.key.as_str() {
-                "style" => match l.value.to_ascii_lowercase().as_str() {
-                    "classic" => plan.menu.push(MenuSet::Style { classic: true }),
-                    "new" => plan.menu.push(MenuSet::Style { classic: false }),
-                    _ => bad(&mut plan),
+                "style" => match menu::Style::named(&l.value) {
+                    Some(st) => plan.menu.push(MenuSet::Style(st)),
+                    None => bad(&mut plan),
                 },
                 "see" => match l.value.parse::<u8>().ok().filter(|v| menu::SEES.contains(v)) {
                     Some(v) => plan.menu.push(MenuSet::See(v)),
@@ -359,7 +358,6 @@ fn start_needs_restart(key: &str) -> bool {
 
 fn start_needs_restart_with_haptics(key: &str, haptics_live: bool) -> bool {
     !matches!(key, "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain")
-        && !key.starts_with("panel_")
         && !(key == "ds_haptics" && haptics_live)
 }
 
@@ -390,11 +388,7 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
     }
     for set in std::mem::take(&mut plan.menu) {
         match set {
-            MenuSet::Style { classic } => {
-                if menu::classic(s) != classic {
-                    menu::switch_style(s);
-                }
-            }
+            MenuSet::Style(st) => menu::set_style(s, st),
             MenuSet::See(v) => menu::set_see(s, v),
             MenuSet::Text(name) => menu::set_value(s, "text", (name != look::text_names()[0]).then_some(name)),
             MenuSet::Console { series_s } => {
@@ -425,7 +419,7 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
     let mut controls = std::mem::take(&mut plan.controls);
     if controls.enabled.is_some() && mouse::controls_mode() == mouse::ControlsMode::Pad {
         controls.enabled = None;
-        plan.skipped.push((format!("{CONTROLS_SECTION}.enabled"), "fixed by leonida_CONTROLS=pad".to_owned()));
+        plan.skipped.push((format!("{CONTROLS_SECTION}.enabled"), "fixed by LEONIDA_CONTROLS=pad".to_owned()));
     }
     let controls_count = controls.count();
     // Read before the import changes them: what runs now against what is asked.
@@ -505,23 +499,14 @@ fn strip_verbatim(text: &str) -> String {
 }
 
 /// `text` in at most `width` columns, its end kept (`...` before it).
-/// Columns as the panel counts them: a CJK character takes two, so a path
-/// under a Chinese or Japanese user name still fits its line.
 fn shorten_tail(text: &str, width: usize) -> String {
-    use leonida_core::i18n::{char_width, display_width};
-    if display_width(text) <= width {
+    let n = text.chars().count();
+    if n <= width {
         return text.to_owned();
     }
-    let room = width.saturating_sub(3);
-    let (mut used, mut start) = (0, text.len());
-    for (at, c) in text.char_indices().rev() {
-        used += char_width(c);
-        if used > room {
-            break;
-        }
-        start = at;
-    }
-    format!("...{}", &text[start..])
+    let keep = width.saturating_sub(3);
+    let tail: String = text.chars().skip(n - keep).collect();
+    format!("...{tail}")
 }
 
 /// Where the export is written: beside `settings.ini`.
@@ -677,7 +662,7 @@ fn pick_file(owner: isize, start: Option<&Path>) -> Result<Option<PathBuf>, Stri
             let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
             let options = dialog.GetOptions()?;
             dialog.SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR)?;
-            dialog.SetTitle(w!("Import F10 settings (.ini)"))?;
+            dialog.SetTitle(w!("Import F1 settings (.ini)"))?;
             let types = [
                 COMDLG_FILTERSPEC { pszName: w!("Settings (*.ini)"), pszSpec: w!("*.ini") },
                 COMDLG_FILTERSPEC { pszName: w!("All files"), pszSpec: w!("*.*") },
@@ -766,7 +751,9 @@ mod tests {
         let keys: Vec<&str> = plan.settings.iter().map(|&(i, _)| SETTINGS[i].key).collect();
         assert_eq!(keys, ["gamma", "upscaler"]);
         assert!(plan.settings.iter().all(|&(_, pick)| pick.is_none()), "default stays default");
-        assert_eq!(plan.menu, [MenuSet::Style { classic: false }, MenuSet::See(30), MenuSet::Text("large")]);
+        assert_eq!(plan.menu, [MenuSet::Style(menu::Style::New), MenuSet::See(30), MenuSet::Text("large")]);
+        let cards = render(&[entry(MENU_SECTION, "style", "Cards")]);
+        assert_eq!(super::plan(&parse(&cards).expect("parses")).menu, [MenuSet::Style(menu::Style::Cards)]);
         assert_eq!(plan.starts.len(), 1);
         let (i, v) = plan.starts[0];
         assert_eq!((STARTS[i].key, STARTS[i].values[v].0), ("advisor", "0"));
@@ -871,7 +858,7 @@ mod tests {
         assert!(parse("[leonida-settings]\nversion = 2\n").is_err());
         assert!(parse("[leonida-settings]\nformat = something-else\nversion = 1\n").is_err());
         assert!(parse("[leonida-settings]\nversion = x\n").is_err());
-        assert!(parse("\u{feff}[leonida-SETTINGS]\nVersion = 1\n").is_ok());
+        assert!(parse("\u{feff}[LEONIDA-SETTINGS]\nVersion = 1\n").is_ok());
         assert!(parse("[leonida-settings]\nversion = 1 ; ours\n").is_ok());
     }
 
@@ -939,11 +926,9 @@ mod tests {
     }
 
     #[test]
-    fn panels_and_the_display_mode_do_not_ask_for_a_restart() {
+    fn the_display_mode_and_live_pad_options_do_not_ask_for_a_restart() {
         assert!(!start_needs_restart("display_mode"));
         assert!(!start_needs_restart("ds_trigger_strength"));
-        assert!(!start_needs_restart("panel_shown"));
-        assert!(!start_needs_restart("panel_anything"));
         assert!(!start_needs_restart("ds_lightbar"));
         assert!(!start_needs_restart("haptics_gain"));
         assert!(!start_needs_restart_with_haptics("ds_haptics", true));
@@ -993,29 +978,5 @@ mod tests {
         let s = shorten_tail(r"C:\Users\someone\AppData\Local\Game\leonida-settings-export.ini", 30);
         assert_eq!(s.chars().count(), 30);
         assert!(s.starts_with("...") && s.ends_with("leonida-settings-export.ini"), "{s}");
-    }
-
-    #[test]
-    fn a_path_with_cjk_names_fits_its_columns() {
-        use leonida_core::i18n::display_width;
-        let path = r"C:\Users\张伟\文档\我的游戏\存档\leonida-settings-export.ini";
-        for width in [28, 30, 31, 34, 40] {
-            let s = shorten_tail(path, width);
-            assert!(
-                display_width(&s) <= width,
-                "{s} is {} columns, not {width}",
-                display_width(&s)
-            );
-            assert!(
-                display_width(&s) >= width - 1,
-                "{s} wastes room in {width} columns"
-            );
-            assert!(
-                s.starts_with("...") && s.ends_with("leonida-settings-export.ini"),
-                "{s}"
-            );
-        }
-        // A path that fits in columns is left whole.
-        assert_eq!(shorten_tail(r"C:\张伟\a.ini", 13), r"C:\张伟\a.ini");
     }
 }

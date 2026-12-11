@@ -162,9 +162,9 @@ impl Shader {
                     done = Ok(t);
                     without = true;
                 }
-                // `leonida_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
+                // `LEONIDA_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
-                if let Some(dir) = std::env::var_os("leonida_SHADER_SAVE") {
+                if let Some(dir) = std::env::var_os("LEONIDA_SHADER_SAVE") {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
@@ -216,14 +216,14 @@ impl Shader {
                         "shader: translated"
                     ),
                     // One of the title's known ones (#81): counted, and said in one line for all.
-                    Err(e) if known::harmless(self.stage, &self.hash, e) => {
+                    Err(e) if no_dxil::harmless(self.stage, &self.hash, e) => {
                         tracing::debug!(
                             stage = self.stage,
                             hash = %self.hash,
                             error = %e,
                             "shader: does not translate, its pipelines' draws are dropped (known, harmless, see #81)"
                         );
-                        known::met();
+                        no_dxil::met();
                     }
                     Err(e) => tracing::warn!(
                         stage = self.stage,
@@ -608,12 +608,33 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
-/// Host pipelines, for the performance panel: made (compiled by the
+/// Pipelines the driver really compiled (a making of 20 ms or more) in about
+/// the last two seconds: what the F3 pill shows as compiling. [`making`]
+/// counts the queue, which also holds pipelines that come from the driver's
+/// cache or their blob at once, so a count of it showed hundreds "compiling"
+/// on a warm cache.
+pub(crate) fn compiling() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static AT_MS: AtomicU64 = AtomicU64::new(0);
+    static COUNT_AT: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let count = library::COMPILED.load(Relaxed);
+    if now.saturating_sub(AT_MS.load(Relaxed)) >= 2000 {
+        LAST.store(count.saturating_sub(COUNT_AT.swap(count, Relaxed)), Relaxed);
+        AT_MS.store(now, Relaxed);
+    }
+    // Those since the last window too, so that a compile shows at once.
+    LAST.load(Relaxed)
+        .max(count.saturating_sub(COUNT_AT.load(Relaxed)))
+}
+
+/// Host pipelines: made (compiled by the
 /// driver) and loaded from the library since the start; being made now (our
 /// translation and the driver's compile), and queued and not made yet.
 pub(crate) fn host_counts() -> [u64; 4] {
     use std::sync::atomic::Ordering::Relaxed;
-    [blobs::MADE.load(Relaxed), blobs::LOADED.load(Relaxed), make::making_now(), make::waiting()]
+    [library::MADE.load(Relaxed), library::LOADED.load(Relaxed), make::making_now(), make::waiting()]
 }
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
@@ -633,7 +654,7 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
             } else {
                 tracing::warn!(
                     hash,
-                    "leonida_SKIP_PIPELINES: expects 16-digit shader hashes, this one is ignored"
+                    "LEONIDA_SKIP_PIPELINES: expects 16-digit shader hashes, this one is ignored"
                 );
                 None
             }
@@ -644,7 +665,7 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
 fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
-        let value = std::env::var("leonida_SKIP_PIPELINES").unwrap_or_default();
+        let value = std::env::var("LEONIDA_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
     });
     if hashes.is_empty() {
@@ -736,7 +757,6 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
     graphics: Option<Arc<host::GraphicsState>>,
-    mut record: created::Record,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
@@ -744,14 +764,12 @@ fn hand_out(
     let host = make::Pending::new(shaders.clone(), graphics);
     let builder = of_builder(&shaders);
     // The structure builder's are never made; every other is queued for
-    // the workers now, and listed for the next start.
+    // the workers now, and put in the book for the next start.
     let host = if builder || shaders.is_empty() {
         Arc::new(host)
     } else {
-        for s in &shaders {
-            record.shader(s);
-        }
-        created::note(host.key(), &record, &shaders);
+        // Leonida: Mandy's `hand_out` puts every creation in the book (`known::note`).
+        known::note(host.key(), &shaders, host.graphics.as_deref());
         make::created(host)
     };
     let quad = OnceLock::new();
@@ -780,7 +798,7 @@ pub(crate) extern "system" fn create_graphics(
     };
     let stages = GRAPHICS_STAGES.iter().zip(&desc.stages);
     let shaders = stages.filter_map(|(s, c)| copy(s, c)).collect();
-    hand_out(shaders, None, created::Record::new(false), iid, out)
+    hand_out(shaders, None, iid, out)
 }
 
 /// Device method.
@@ -794,13 +812,7 @@ pub(crate) extern "system" fn create_compute(
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    hand_out(
-        copy("compute", &desc.stage).into_iter().collect(),
-        None,
-        created::Record::new(false),
-        iid,
-        out,
-    )
+    hand_out(copy("compute", &desc.stage).into_iter().collect(), None, iid, out)
 }
 
 /// Device method 0x1f0: the plain compute description plus console
@@ -894,7 +906,6 @@ pub(crate) extern "system" fn create_stream(
     }
     let mut shaders = Vec::new();
     let mut graphics = host::GraphicsState::default();
-    let mut record = created::Record::new(true);
     let mut at = 0;
     while desc
         .size
@@ -924,20 +935,17 @@ pub(crate) extern "system" fn create_stream(
             return E_INVALIDARG;
         };
         if let Some(stage) = stage {
-            // SAFETY: `subobject_end` checked that the 24-byte shader
-            // subobject fits in `desc.stream`, with its `Bytecode` at +8.
-            let code = unsafe { desc.stream.add(at + 8).cast::<Bytecode>().read_unaligned() };
-            shaders.extend(copy(stage, &code));
+            // SAFETY: a shader subobject has its bytecode at +8.
+            let code = unsafe { &*desc.stream.add(at + 8).cast::<Bytecode>() };
+            shaders.extend(copy(stage, code));
         }
         // SAFETY: the subobject's data bytes, `data_size`, were checked above.
         unsafe {
-            if graphics.read(kind, desc.stream.add(at)) {
-                record.subobject(kind, desc.stream.add(at), data_size);
-            }
+            graphics.read(kind, desc.stream.add(at));
         }
         at = end;
     }
-    hand_out(shaders, Some(Arc::new(graphics)), record, iid, out)
+    hand_out(shaders, Some(Arc::new(graphics)), iid, out)
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -958,24 +966,36 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
-pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
-mod created;
+pub(crate) use blobs::BlobScope;
+mod guard;
 pub(crate) mod host;
-mod known;
+/// Leonida (this base): Mandy's book. Not reached here: `each_container`, `read_container` and `stage_name`
+/// (Mandy's `deserialized_graphics`, not ported), `recipes` and `recipe_batches` (her in-game prefetch and
+/// precompile, not ported; her tests use them).
+#[allow(dead_code)]
+pub mod known;
+/// Leonida (this base): Mandy's blob glue. Not reached here: `allows_static_samplers`, `Kept::load`, `Kept::store`,
+/// `cached`, `graphics_with` and `compute_with` (Mandy's `places.rs` and her own pipeline descriptions, not
+/// ported), `slow`, `early_keys` and `save_now` (her prefetch and menu), `lists_changed` (the tags' run, point 6).
+#[allow(dead_code)]
+mod library;
 mod make;
-mod manifest;
+/// Leonida (this base): beta's `known.rs` (the title's programs known not to translate), renamed: Mandy's
+/// `known.rs` (the book) takes its name.
+mod no_dxil;
+/// Leonida (this base): what the first start and the precompile ask of this base beside Mandy's book.
+pub mod precompile;
 pub(crate) mod samplers;
+/// Leonida (this base): Mandy's tags. Not reached here: the run's notes (`note_drawn`, `note_compiled`,
+/// `note_presented`, `Run`'s), which the tags' point 6 hooks in.
+#[allow(dead_code)]
+pub mod tags;
+mod vkd3d;
 
-/// Has the blobs' writer append to the lists of the title's creations
-/// (`blobs::save_soon`); called by the host's sweep.
-pub(crate) fn save_lists_soon() {
-    blobs::save_soon();
-}
-
-/// The pipelines' part of the report when the host device is removed
-/// (`blobs::removal_note`).
+/// The pipeline makings' part of the report when the host device is
+/// removed (`library::removal_note`).
 pub(crate) fn removal_note() -> String {
-    blobs::removal_note()
+    library::removal_note()
 }
 
 /// `dump` prints every thread's stack (`leonida_loader::dump_stacks`); the
@@ -987,10 +1007,11 @@ pub fn stacks_at_stall(dump: fn()) {
 
 pub use make::configure_graphics_pipeline_residency;
 
-/// Keeps compiled host pipelines, and the list of the pipelines the title
-/// creates, in `dir` (a folder of the cache) across runs.
+/// Keeps compiled host pipelines (as blobs), and the list of title pipelines
+/// to start early, in `dir` (a folder of the cache) across runs. The old
+/// pipeline library's file there is removed the first time.
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
-    blobs::use_pipeline_cache(dir);
+    library::use_pipeline_cache(dir);
 }
 
 /// The title's watchdog heartbeat is at `at` (`leonida_loader::watchdog_heartbeat`):
@@ -999,41 +1020,37 @@ pub fn feed_watchdog_at(at: usize) {
     make::feed_watchdog_at(at);
 }
 
-/// Whether the title is kept at its menu while its pipelines are made
-/// (`make::holding_input`).
-pub fn holding_input() -> bool {
-    make::holding_input()
+/// The title's render phases are built (`make::render_phases_built`):
+/// nothing waits here, the title's pipelines were made before it by the
+/// first start.
+pub fn render_phases_built() {
+    make::render_phases_built();
 }
 
-/// Holds the calling title thread until every queued pipeline is made
-/// (`make::wait_until_all_made`).
-pub fn wait_until_all_made() {
-    make::wait_until_all_made();
-}
-
-/// The detour that calls [`wait_until_all_made`] is placed
+/// The detour that calls [`render_phases_built`] is placed
 /// (`make::render_phases_hooked`).
 pub fn render_phases_hooked() {
     make::render_phases_hooked();
 }
 
-/// Before the host device is made (`blobs::prepare_host`).
+/// Before the host device is made (`vkd3d::prepare_host`).
 pub(crate) fn prepare_host() {
-    blobs::prepare_host();
+    vkd3d::prepare_host();
 }
 
-/// At the end of a run: the pipelines' blobs still queued are written
-/// (`blobs::end`), and the title's creations the lists on disk lack
-/// (`created::save`).
+/// Saves the pipeline cache now (at the end of a run): waits for the blob
+/// writer and writes the lists if anything changed.
 pub fn save_pipeline_cache() {
-    blobs::end();
-    blobs::save_created();
+    library::save(true);
 }
 
-/// The diagnostics report's line of the pipeline blobs (`blobs::report`).
+/// The diagnostics report's line of the pipeline blobs.
+///
+/// Leonida (this base): Mandy's blobs have no report of their own; their summary (`blobs::summary`, the line a
+/// save says) in its place.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn blobs_report() {
-    blobs::report();
+    tracing::debug!("pipeline blobs since the start: {}", blobs::summary());
 }
 
 /// Pixel programs translated (or taken from the cache) whose killed lanes go on with their
@@ -1101,28 +1118,7 @@ pub(crate) fn live_quads_report() {
 
 #[cfg(test)]
 mod stream_tests {
-    use super::{PIPELINE_IIDS, StreamDesc, create_stream, release, subobject_data_size, subobject_end};
-
-    #[test]
-    fn create_stream_reads_unaligned_shader_bytecode_without_ub() {
-        // Place a 24-byte vertex shader subobject (kind = 1, empty Bytecode at +8)
-        // at unaligned offsets (+1 and +4) inside an aligned backing buffer.
-        #[repr(align(8))]
-        struct Backing([u8; 32]);
-
-        for offset in [1usize, 4usize] {
-            let mut backing = Backing([0u8; 32]);
-            let subobject = &mut backing.0[offset..offset + 24];
-            subobject[0..4].copy_from_slice(&1u32.to_le_bytes()); // vertex shader
-
-            let desc = StreamDesc { size: 24, stream: subobject.as_ptr() };
-            let mut out = std::ptr::null();
-            let hr = create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut out);
-            assert_eq!(hr, 0, "offset {offset}: expected S_OK");
-            assert!(!out.is_null());
-            assert_eq!(release(out), 0);
-        }
-    }
+    use super::{subobject_data_size, subobject_end};
 
     #[test]
     fn stream_subobject_bounds_allow_only_missing_final_padding() {

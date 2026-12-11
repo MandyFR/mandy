@@ -57,7 +57,7 @@ jobs:
                   'Thanks for reporting! It looks like no log archive was attached yet.',
                   '',
                   'Please run `bin\\leonida.exe zip-logs` (or grab `logs\\play.log` + `data\\<title_id>\\crashes.log`) and drag-and-drop it into a reply here so maintainers can diagnose this.',
-                  'If this is a GPU device-removed error (`0x887A0005` / `0x887A0006` / `-2005270523`), please run once with `leonida_D3D12_DRED=1` and attach that log.',
+                  'If this is a GPU device-removed error (`0x887A0005` / `0x887A0006` / `-2005270523`), please run once with `LEONIDA_D3D12_DRED=1` and attach that log.',
                 ].join('\n'),
               });
             }

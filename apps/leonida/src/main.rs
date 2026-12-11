@@ -7,28 +7,38 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+#[cfg(windows)]
+mod first_start;
+mod game_actions;
 mod header;
 mod heap_events;
 mod hooks;
 mod host_name;
 mod hud_virtual;
 mod inspect;
+#[cfg(test)]
+mod launcher_contract;
 mod mips;
 mod mods;
-#[cfg(windows)]
-mod nvprofile;
+mod out;
+mod player;
 mod pieces;
+#[cfg(windows)]
+mod recipes;
 mod run;
 mod shader;
-mod startup_report;
 mod subrender;
 mod translate;
+#[cfg(windows)]
+mod warm;
 mod ziplogs;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
+#[cfg(windows)]
+use leonida_gpu::nvprofile;
 
 /// The process's allocator: mimalloc v3 (3.3.2, as the `mimalloc` crate
 /// bundles it with its default features), whose per-thread heaps keep the
@@ -73,6 +83,30 @@ struct Cli {
     command: Command,
 }
 
+/// `leonida pipeline-recipes`.
+#[cfg(windows)]
+#[derive(Subcommand)]
+enum RecipesCommand {
+    /// Write the recipes of the pipeline cache folders' books and learned lists, merged, one per key, with the
+    /// tags of their `pipeline-tags.txt`: keys, stages, container hashes, masked rows and graphics states only.
+    Export {
+        /// The file to write (`pipeline-recipes.bin`).
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Pipeline cache folders (`cache-2/pipelines`), one per PC or run.
+        #[arg(required = true)]
+        dirs: Vec<PathBuf>,
+    },
+    /// Count the recipes a player's files can describe (as a new player's start would), writing nothing.
+    Check {
+        /// The recipes file.
+        file: PathBuf,
+        /// The player's `shaders.rpf` or game folder.
+        #[arg(required = true)]
+        shaders: Vec<PathBuf>,
+    },
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
@@ -87,7 +121,7 @@ enum Command {
     },
     /// Aggregate the imports of every PE image under the given paths and
     /// show which ones our runtime covers. Defaults to the game directory
-    /// (`leonida_GAME_DIR`).
+    /// (`LEONIDA_GAME_DIR`).
     Census {
         paths: Vec<PathBuf>,
         /// Do not count host pass-through as covered.
@@ -119,7 +153,7 @@ enum Command {
     /// translator and report what it cannot handle yet.
     Translate {
         paths: Vec<PathBuf>,
-        /// Check emitted DXIL with dxil.dll's validator (`leonida_DXIL`,
+        /// Check emitted DXIL with dxil.dll's validator (`LEONIDA_DXIL`,
         /// else the newest Windows SDK's).
         #[arg(long)]
         validate: bool,
@@ -133,6 +167,10 @@ enum Command {
         #[arg(long)]
         jobs: Option<std::num::NonZeroUsize>,
     },
+    /// Pipeline recipes (`pipeline-recipes.bin`): the descriptions of known pipelines, without their shaders.
+    #[cfg(windows)]
+    #[command(subcommand)]
+    PipelineRecipes(RecipesCommand),
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -145,6 +183,10 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
+        /// A script that ran `leonida first-start` itself just before says so: the first start is not run
+        /// again before the title.
+        #[arg(long)]
+        first_start_tried: bool,
         /// The console model the title sees (device type, memory). Without
         /// it, the one chosen in the settings menu, else Series X.
         #[arg(long, value_enum)]
@@ -165,29 +207,78 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
-    /// Show the paths the environment gives (`leonida_GAME_DIR`,
-    /// `leonida_CACHE_DIR`, `leonida_DATA_DIR`) and check them.
+    /// Translate every shader found (as `translate` finds them) into the
+    /// shader cache, so that no run has to: a few minutes, once per change
+    /// of the translator.
+    Shaders {
+        paths: Vec<PathBuf>,
+        /// Worker threads (default: every logical core).
+        #[arg(long)]
+        jobs: Option<usize>,
+    },
+    /// Make the host pipelines of every pipeline the title ever created
+    /// (runs write them down unless `LEONIDA_PIPELINE_BOOK=0`), so that the
+    /// driver's cache on disk has them before a run needs one: once per change
+    /// of the translator or the driver. Goes on where it was stopped.
+    /// (On this base: and their blobs, which the game looks up first.)
+    #[cfg(windows)]
+    Warm {
+        /// Processes at once (default: two thirds of the logical cores).
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// At most this many pipelines.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Those made before too.
+        #[arg(long)]
+        again: bool,
+        /// Only the pipelines earlier runs drew with.
+        #[arg(long)]
+        used: bool,
+        /// (What the processes it starts are given.)
+        #[arg(long, hide = true)]
+        these: Option<String>,
+        /// (With --these: the process that puts them into the pipeline library.)
+        #[arg(long, hide = true)]
+        store: bool,
+        /// The player's shader archive (`shaders.rpf`) or game folder, where the containers of the pipeline
+        /// recipes are found (`LEONIDA_PIPELINE_RECIPES`, off by default).
+        /// (On this base: the pipelines folder is the one `run` takes for that game, else `LEONIDA_GAME_DIR`'s.)
+        #[arg(long)]
+        shaders: Vec<PathBuf>,
+    },
+    /// The first start with the shipped pipeline list: translates the game's shaders and makes every pipeline of
+    /// the list, once per list (`run` does it by itself before the title; this is the same step alone).
+    #[cfg(windows)]
+    FirstStart {
+        /// The title's executable (its folder holds shaders.rpf).
+        game: PathBuf,
+    },
+    /// Show the paths the environment gives (`LEONIDA_GAME_DIR`,
+    /// `LEONIDA_CACHE_DIR`, `LEONIDA_DATA_DIR`) and check them.
     Config,
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
-    /// Report startup timings from the latest play.log without starting the game.
-    StartupReport {
-        /// Use a specific log instead of looking in the usual logs folders.
-        #[arg(long, value_name = "FILE")]
-        log: Option<PathBuf>,
-    },
-    /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
-    /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
+    /// NVIDIA's shader heap for the game, through a driver profile of Mandy's own ("Mandy (shader
+    /// heap)"): 1 or 2 GiB instead of the driver's 512 MiB, against device losses (0x887A0005) with ray
+    /// tracing. Without an option: what applies now (reads only). Writing needs an administrator prompt.
     #[cfg(windows)]
+    #[command(visible_alias = "nvprofile")]
     NvProfile {
-        /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
-        #[arg(long, value_name = "MB")]
+        /// Set the heap to this many MiB (1024 or 2048) for leonida.exe, leonida_sm.exe and this exe's
+        /// own name.
+        #[arg(long, conflicts_with = "remove")]
         mb: Option<u32>,
-        /// Remove the "leonida (shader heap)" profile (requires Administrator).
-        #[arg(long, conflicts_with_all = ["mb", "exes"])]
+        /// Delete Mandy's profile (and the one an earlier beta made): the driver's own settings apply
+        /// again.
+        #[arg(long)]
         remove: bool,
-        /// Extra executables to check by name or full path; --mb installs by basename.
-        #[arg(long = "exe", value_name = "EXE")]
+        /// Only say whether the heap is 1 GiB or more for leonida.exe and this exe's own name (exit
+        /// code 0), not (1), or no NVIDIA driver (2).
+        #[arg(long, conflicts_with_all = ["mb", "remove"])]
+        check: bool,
+        /// More exe names to set or show, besides leonida.exe, leonida_sm.exe and this exe's own name.
+        #[arg(long = "exe")]
         exes: Vec<String>,
     },
 }
@@ -250,18 +341,23 @@ fn main() -> Result<()> {
             list,
             jobs,
         } => {
-            // `leonida_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
+            // `LEONIDA_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             // there, with the end of the title's slots that follows from it.
-            if let Some(n) = view_limit_from_env(std::env::var("leonida_VIEW_LIMIT").ok().as_deref()) {
+            if let Some(n) = view_limit_from_env(std::env::var("LEONIDA_VIEW_LIMIT").ok().as_deref()) {
                 leonida_hle::translate_as_host(n);
             }
             translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
         }
+        #[cfg(windows)]
+        Command::PipelineRecipes(RecipesCommand::Export { out, dirs }) => recipes::export(&out, &dirs),
+        #[cfg(windows)]
+        Command::PipelineRecipes(RecipesCommand::Check { file, shaders }) => recipes::check(&file, &shaders),
         Command::Run {
             exe,
             unimplemented,
             strict,
             execute,
+            first_start_tried,
             console,
             stream_budget,
             card_budget,
@@ -269,38 +365,36 @@ fn main() -> Result<()> {
         } => {
             // The log's first lines: which leonida this is and what it runs on.
             header::print(&run_options(unimplemented, strict, execute, console, stream_budget, card_budget, title_args.len()));
-            // Save the real executable path, then apply the mod alias before
+            // Save the real profile name, then apply the mod alias before
             // querying the driver. Loading `nvapi64.dll` can pull in a
             // `winmm.dll` proxy beside leonida.exe as its own dependency.
             // A proxy or mod reads the process' name once, in its
-            // `DllMain`, so `leonida_HOST_NAME` (see `host_name::apply`) has to
+            // `DllMain`, so `LEONIDA_HOST_NAME` (see `host_name::apply`) has to
             // be in place by then, or a patch gated on that name stays off.
             #[cfg(windows)]
-            let own = nvprofile::own_path();
-            #[cfg(windows)]
-            let own_exe = own
-                .as_ref()
-                .ok()
-                .map(std::path::PathBuf::from)
-                .or_else(|| std::env::current_exe().ok());
-            #[cfg(not(windows))]
-            let own_exe: Option<std::path::PathBuf> = None;
+            let own = nvprofile::own_name();
             let host = execute.then(host_name::apply);
             #[cfg(windows)]
-            let read = nvprofile::startup_heap(own);
+            let heap = nvprofile::query_heap_mb(&own);
             #[cfg(not(windows))]
-            let read: Option<(Option<u32>, bool)> = None;
-            leonida_hle::settings::shader_heap_is(read.map(|(mb, _)| mb));
+            let heap = None;
+            leonida_hle::settings::shader_heap_is(heap);
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if let Some(host) = host {
-                advisor::check(
-                    read.and_then(|(mb, same_profile)| same_profile.then_some(mb)),
-                    own_exe.as_deref(),
-                );
+                advisor::check(heap);
                 mods::load_all(host);
             }
+            // The first start with the shipped pipeline list makes every pipeline of it before the title, whatever
+            // started this exe (first_start.rs).
+            // (On this base: after the settings menu's choices, which `run` puts in the environment: the first
+            // start's processes then name their blobs and manifest as the game does.)
+            // (On this base: only when the title really starts, `--execute`.)
+            #[cfg(windows)]
+            first_start_before_title(&exe, execute, first_start_tried);
+            #[cfg(not(windows))]
+            let _ = first_start_tried;
             run::run(
                 &exe,
                 unimplemented,
@@ -312,26 +406,142 @@ fn main() -> Result<()> {
                 &title_args,
             )
         }
+        Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
+        #[cfg(windows)]
+        Command::Warm {
+            jobs,
+            limit,
+            again,
+            used,
+            these,
+            store,
+            shaders,
+        } => {
+            // On this base: the game's folder given names the pipelines folder as `run` takes it for that
+            // game (its processes inherit it).
+            if these.is_none()
+                && let Some(game) = shaders.first()
+            {
+                run::precompile_for(&run::title_folder(game));
+            }
+            warm::run(jobs, limit, again, used, these, store, &shaders)
+        }
+        #[cfg(windows)]
+        // On this base: the pipelines folder is the one `run` takes for this executable (`first_start::ensure`).
+        Command::FirstStart { game } => first_start::run(&game),
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
-        Command::StartupReport { log } => startup_report::run(log),
         #[cfg(windows)]
-        Command::NvProfile { mb, remove, exes } => {
-            if remove {
-                nvprofile::remove()
-            } else if let Some(mb) = mb {
-                let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
-                nvprofile::install(mb, &names)
-            } else {
-                nvprofile::status(&exes)
-            }
+        Command::NvProfile {
+            mb,
+            remove,
+            check,
+            exes,
+        } => nv_profile(
+            &Driver,
+            nvprofile::own_name(),
+            mb,
+            remove,
+            check,
+            exes,
+            |code| std::process::exit(code),
+        ),
+    }
+}
+
+/// `run`'s first start before the title ([`first_start::before_title`]): only when the title really starts
+/// (`--execute`), and `--first-start-tried` given on to it. (In a function of its own for its test.)
+#[cfg(windows)]
+fn first_start_before_title(exe: &std::path::Path, execute: bool, first_start_tried: bool) {
+    if execute {
+        first_start::before_title(exe, first_start_tried);
+    }
+}
+
+/// What `leonida nv-profile` asks of NVIDIA's driver settings: Mandy's module ([`Driver`]), or a
+/// fake in the tests.
+#[cfg(windows)]
+trait NvSettings {
+    fn status(&self, exes: &[String]) -> Result<()>;
+    fn check(&self, exes: &[String]) -> Result<bool>;
+    fn install(&self, mb: u32, exes: &[String]) -> Result<()>;
+    fn remove(&self) -> Result<()>;
+}
+
+/// The driver's own settings, through `leonida_gpu::nvprofile`.
+#[cfg(windows)]
+struct Driver;
+
+#[cfg(windows)]
+impl NvSettings for Driver {
+    fn status(&self, exes: &[String]) -> Result<()> {
+        nvprofile::status(exes)
+    }
+
+    fn check(&self, exes: &[String]) -> Result<bool> {
+        nvprofile::check(exes)
+    }
+
+    fn install(&self, mb: u32, exes: &[String]) -> Result<()> {
+        nvprofile::install(mb, exes)
+    }
+
+    fn remove(&self) -> Result<()> {
+        nvprofile::remove()
+    }
+}
+
+/// `leonida nv-profile`, Mandy's dispatch, run as `own` (this exe's file name): `--check` ends the
+/// process through `exit` with [`check_code`], reading only the exes this line runs; the others
+/// return their result, with Mandy's whole list of exe names.
+#[cfg(windows)]
+fn nv_profile(
+    driver: &impl NvSettings,
+    own: String,
+    mb: Option<u32>,
+    remove: bool,
+    check: bool,
+    exes: Vec<String>,
+    exit: impl FnOnce(i32),
+) -> Result<()> {
+    let extra = with_own_name(own, exes);
+    if check {
+        let exes = nvprofile::checked_exe_names(&extra);
+        exit(check_code(driver.check(&exes)));
+        return Ok(());
+    }
+    let exes = nvprofile::exe_names(&extra);
+    match (mb, remove) {
+        (_, true) => driver.remove(),
+        (Some(mb), false) => driver.install(mb, &exes),
+        (None, false) => driver.status(&exes),
+    }
+}
+
+/// `nv-profile --check`'s exit code, which the launcher reads: 0 the heap is 1 GiB or more, 1 it is
+/// not (the driver's 512 MiB), 2 no answer (no NVIDIA driver, or an error).
+#[cfg(windows)]
+fn check_code(answer: Result<bool>) -> i32 {
+    match answer {
+        Ok(true) => 0,
+        Ok(false) => 1,
+        Err(e) => {
+            println!("no answer: {e:#}");
+            2
         }
     }
 }
 
+/// The names `nv-profile` is given besides `leonida.exe` and `leonida_sm.exe`: this exe's own
+/// first, since the start reads the heap by it (`nvprofile::query_heap_mb`), then those of `--exe`.
+#[cfg(windows)]
+fn with_own_name(own: String, exes: Vec<String>) -> Vec<String> {
+    std::iter::once(own).chain(exes).collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{describe_game_dir, parse_budget_mb, title_profile_paths, Cli};
+    use super::{describe_game_dir, parse_budget_mb, Cli};
     use clap::Parser;
 
     #[test]
@@ -363,23 +573,6 @@ mod tests {
         .is_ok());
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn nv_profile_remove_rejects_install_and_executable_arguments() {
-        for args in [["--mb", "1024"], ["--exe", "other.exe"]] {
-            let parsed = Cli::try_parse_from(["leonida", "nv-profile", "--remove", args[0], args[1]]);
-            assert_eq!(
-                parsed.err().unwrap().kind(),
-                clap::error::ErrorKind::ArgumentConflict
-            );
-        }
-        assert!(Cli::try_parse_from(["leonida", "nv-profile", "--remove"]).is_ok());
-        assert!(
-            Cli::try_parse_from(["leonida", "nv-profile", "--mb", "1024", "--exe", "other.exe"])
-                .is_ok()
-        );
-    }
-
     #[test]
     fn config_distinguishes_a_game_file_from_its_directory() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -387,21 +580,317 @@ mod tests {
         assert!(describe_game_dir(Some(&dir.join("Cargo.toml"))).contains("expected a directory"));
     }
 
+    /// `run --execute` starts the first start's process before the title, `--first-start-tried` keeps it from
+    /// starting, and `run` without `--execute` never starts it: from the command line as it is read, through what
+    /// `main` calls. (The process is this test program, which runs no test on `first-start <name>`; the shipped list
+    /// is the source tree's `pipeline-recipes.bin`.)
+    #[cfg(windows)]
     #[test]
-    fn config_resolves_title_specific_save_and_storage_paths() {
-        let data_dir = std::path::PathBuf::from("data");
-        let manifest = "<Game><TitleId>7952987A</TitleId></Game>";
-        let (title_id, profile, saves, storage) =
-            title_profile_paths(&data_dir, manifest).expect("manifest has a title id");
-        assert_eq!(title_id, 0x7952_987A);
-        assert_eq!(profile, data_dir.join("7952987A"));
-        assert_eq!(saves, profile.join("saves"));
-        assert_eq!(storage, profile.join("storage"));
+    fn runs_command_line_decides_whether_the_first_start_starts() {
+        let started = |options: &[&str]| {
+            let args = ["leonida", "run", "no_test_is_named_so"];
+            let cli = Cli::try_parse_from(args.iter().chain(options)).unwrap();
+            let super::Command::Run {
+                exe,
+                execute,
+                first_start_tried,
+                ..
+            } = cli.command
+            else {
+                panic!("{options:?}: not run");
+            };
+            let _ = crate::warm::tests::started_in_job();
+            super::first_start_before_title(&exe, execute, first_start_tried);
+            crate::warm::tests::started_in_job().len()
+        };
+        assert_eq!(started(&["--execute"]), 1, "run --execute");
+        let tried = ["--execute", "--first-start-tried"];
+        assert_eq!(started(&tried), 0, "--first-start-tried");
+        assert_eq!(started(&[]), 0, "without --execute");
+    }
+}
+
+/// `leonida nv-profile` (also `nvprofile`) as Mandy had it, and the exit codes the launcher reads.
+#[cfg(all(test, windows))]
+mod nv_profile_tests {
+    use super::{Cli, Command, NvSettings, check_code, nv_profile, nvprofile, with_own_name};
+    use clap::Parser;
+    use clap::error::ErrorKind;
+    use std::cell::RefCell;
+
+    /// The options `args` (after `leonida`) parse to: `--mb`, `--remove`, `--check`, `--exe`.
+    fn parsed(args: &[&str]) -> Result<(Option<u32>, bool, bool, Vec<String>), ErrorKind> {
+        let cli = Cli::try_parse_from(std::iter::once("leonida").chain(args.iter().copied()))
+            .map_err(|e| e.kind())?;
+        match cli.command {
+            Command::NvProfile {
+                mb,
+                remove,
+                check,
+                exes,
+            } => Ok((mb, remove, check, exes)),
+            _ => panic!("{args:?} is not nv-profile"),
+        }
     }
 
     #[test]
-    fn config_does_not_guess_save_paths_without_a_title_id() {
-        assert!(title_profile_paths(std::path::Path::new("data"), "<Game/>").is_none());
+    fn without_an_option_it_shows_what_applies_under_both_names() {
+        for name in ["nv-profile", "nvprofile"] {
+            assert_eq!(parsed(&[name]), Ok((None, false, false, vec![])), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_launchers_command_lines_parse_under_both_names() {
+        // launcher/src-tauri/src/process.rs: `--check` before PLAY, then `--mb` elevated on its answer 1.
+        for name in ["nv-profile", "nvprofile"] {
+            assert_eq!(parsed(&[name, "--check"]), Ok((None, false, true, vec![])));
+            assert_eq!(
+                parsed(&[name, "--mb", "1024"]),
+                Ok((Some(1024), false, false, vec![]))
+            );
+            assert_eq!(
+                parsed(&[name, "--mb", "2048"]),
+                Ok((Some(2048), false, false, vec![]))
+            );
+            assert_eq!(parsed(&[name, "--remove"]), Ok((None, true, false, vec![])));
+        }
+    }
+
+    #[test]
+    fn beta_s_other_callers_parse() {
+        // The menu's `set_heap` (leonida-hle settings/extra.rs), the advisor and the .bat launcher.
+        assert_eq!(
+            parsed(&[
+                "nv-profile",
+                "--mb",
+                "2048",
+                "--exe",
+                "game_scarlett_master.exe"
+            ]),
+            Ok((
+                Some(2048),
+                false,
+                false,
+                vec!["game_scarlett_master.exe".to_owned()]
+            ))
+        );
+        assert_eq!(
+            parsed(&["nv-profile", "--exe", "a.exe", "--exe", "b"]),
+            Ok((None, false, false, vec!["a.exe".to_owned(), "b".to_owned()]))
+        );
+    }
+
+    #[test]
+    fn check_and_writes_do_not_go_together() {
+        for args in [
+            &["nv-profile", "--check", "--mb", "1024"][..],
+            &["nv-profile", "--check", "--remove"],
+            &["nv-profile", "--mb", "1024", "--remove"],
+        ] {
+            assert_eq!(parsed(args), Err(ErrorKind::ArgumentConflict), "{args:?}");
+        }
+    }
+
+    /// `--cache` (the driver's shader disk cache size) is deliberately not ported: with full pipeline
+    /// blobs, our own blobs serve and the driver's disk cache does not matter.
+    #[test]
+    fn there_is_no_cache_option() {
+        assert_eq!(
+            parsed(&["nv-profile", "--cache"]),
+            Err(ErrorKind::UnknownArgument)
+        );
+    }
+
+    #[test]
+    fn check_answers_with_mandys_exit_codes() {
+        assert_eq!(check_code(Ok(true)), 0, "raised");
+        assert_eq!(check_code(Ok(false)), 1, "the driver's 512 MiB");
+        assert_eq!(
+            check_code(Err(anyhow::anyhow!("no nvapi64.dll"))),
+            2,
+            "no answer"
+        );
+    }
+
+    /// A runtime that does not know the command (or an option) ends with clap's usage error, 2: the
+    /// launcher reads it as no answer, never as a heap to raise.
+    #[test]
+    fn a_usage_error_reads_as_no_answer() {
+        let err = Cli::try_parse_from(["leonida", "nv-profile", "--no-such-option"])
+            .err()
+            .unwrap();
+        assert_eq!(err.exit_code(), check_code(Err(anyhow::anyhow!("usage"))));
+    }
+
+    #[test]
+    fn the_exe_names_take_this_exes_own_name() {
+        let names = |own: &str, extra: &[&str]| {
+            let extra = extra.iter().map(|s| (*s).to_owned()).collect();
+            nvprofile::exe_names(&with_own_name(own.to_owned(), extra))
+        };
+        assert_eq!(names("leonida.exe", &[]), ["leonida.exe", "leonida_sm.exe"]);
+        assert_eq!(
+            names("leonida.exe", &["game_scarlett_master.exe"]),
+            ["leonida.exe", "leonida_sm.exe", "game_scarlett_master.exe"]
+        );
+        // A renamed runtime: the start reads the heap by this exe's own name (`query_heap_mb`).
+        assert_eq!(
+            names("leonida-diag.exe", &["other"]),
+            [
+                "leonida.exe",
+                "leonida_sm.exe",
+                "leonida-diag.exe",
+                "other.exe"
+            ]
+        );
+    }
+
+    /// The driver's settings as the dispatch asks them, faked: `--check`'s answer (`None`: no NVIDIA
+    /// driver, and then every call fails), and the calls made with their exe names.
+    struct FakeDriver {
+        answer: Option<bool>,
+        calls: RefCell<Vec<String>>,
+    }
+
+    impl FakeDriver {
+        fn call(&self, what: String) -> anyhow::Result<()> {
+            self.calls.borrow_mut().push(what);
+            self.answer
+                .map(|_| ())
+                .ok_or_else(|| anyhow::anyhow!("no nvapi64.dll"))
+        }
+    }
+
+    impl NvSettings for FakeDriver {
+        fn status(&self, exes: &[String]) -> anyhow::Result<()> {
+            self.call(format!("status {}", exes.join(",")))
+        }
+
+        fn check(&self, exes: &[String]) -> anyhow::Result<bool> {
+            self.call(format!("check {}", exes.join(",")))?;
+            Ok(self.answer.unwrap_or_default())
+        }
+
+        fn install(&self, mb: u32, exes: &[String]) -> anyhow::Result<()> {
+            self.call(format!("install {mb} {}", exes.join(",")))
+        }
+
+        fn remove(&self) -> anyhow::Result<()> {
+            self.call("remove".to_owned())
+        }
+    }
+
+    /// `leonida nv-profile <args>` through clap and the dispatch, run as `own`: the calls made, the exit
+    /// code it ended with (`--check`), and whether it returned `Ok`.
+    fn dispatch(
+        answer: Option<bool>,
+        own: &str,
+        args: &[&str],
+    ) -> (Vec<String>, Option<i32>, bool) {
+        let args: Vec<&str> = std::iter::once("nv-profile")
+            .chain(args.iter().copied())
+            .collect();
+        let (mb, remove, check, exes) = parsed(&args).expect("nv-profile parses");
+        let driver = FakeDriver {
+            answer,
+            calls: RefCell::default(),
+        };
+        let mut code = None;
+        let done = nv_profile(&driver, own.to_owned(), mb, remove, check, exes, |c| {
+            code = Some(c)
+        });
+        (driver.calls.into_inner(), code, done.is_ok())
+    }
+
+    fn calls(calls: &[&str]) -> Vec<String> {
+        calls.iter().map(|c| (*c).to_owned()).collect()
+    }
+
+    /// What the launcher reads before PLAY: the process ends with `--check`'s code, 0, 1 or 2.
+    #[test]
+    fn check_ends_the_process_with_mandys_codes() {
+        let check = calls(&["check leonida.exe"]);
+        assert_eq!(
+            dispatch(Some(true), "leonida.exe", &["--check"]),
+            (check.clone(), Some(0), true)
+        );
+        assert_eq!(
+            dispatch(Some(false), "leonida.exe", &["--check"]),
+            (check.clone(), Some(1), true)
+        );
+        assert_eq!(
+            dispatch(None, "leonida.exe", &["--check"]),
+            (check, Some(2), true)
+        );
+    }
+
+    /// `--check` reads the exes this line runs: leonida.exe and this exe's own name (and any `--exe`),
+    /// not leonida_sm.exe, which nothing on it starts.
+    #[test]
+    fn check_reads_leonida_and_the_own_name_only() {
+        assert_eq!(
+            dispatch(Some(true), "leonida-diag.exe", &["--check"]).0,
+            calls(&["check leonida.exe,leonida-diag.exe"])
+        );
+        assert_eq!(
+            dispatch(Some(true), "leonida.exe", &["--check", "--exe", "x"]).0,
+            calls(&["check leonida.exe,x.exe"])
+        );
+    }
+
+    /// `--mb` writes Mandy's whole list, with this exe's own name and those of `--exe`.
+    #[test]
+    fn mb_writes_mandys_list_and_the_own_name() {
+        assert_eq!(
+            dispatch(Some(true), "leonida-diag.exe", &["--mb", "1024"]),
+            (
+                calls(&["install 1024 leonida.exe,leonida_sm.exe,leonida-diag.exe"]),
+                None,
+                true
+            )
+        );
+        assert_eq!(
+            dispatch(
+                Some(true),
+                "leonida.exe",
+                &["--mb", "2048", "--exe", "title.exe"]
+            )
+            .0,
+            calls(&["install 2048 leonida.exe,leonida_sm.exe,title.exe"])
+        );
+    }
+
+    #[test]
+    fn remove_removes_and_does_nothing_else() {
+        let remove = (calls(&["remove"]), None, true);
+        assert_eq!(dispatch(Some(true), "leonida.exe", &["--remove"]), remove);
+        assert_eq!(
+            dispatch(Some(true), "leonida.exe", &["--remove", "--exe", "x"]),
+            remove
+        );
+    }
+
+    #[test]
+    fn without_an_option_it_shows_mandys_list() {
+        assert_eq!(
+            dispatch(Some(true), "leonida-diag.exe", &[]),
+            (
+                calls(&["status leonida.exe,leonida_sm.exe,leonida-diag.exe"]),
+                None,
+                true
+            )
+        );
+    }
+
+    /// A refused write ends `leonida` with an error (exit code 1): the launcher's elevated `--mb` reads
+    /// only 0 as done.
+    #[test]
+    fn a_failed_write_or_read_is_an_error() {
+        for args in [&["--mb", "1024"][..], &["--remove"], &[]] {
+            let (_, code, ok) = dispatch(None, "leonida.exe", args);
+            assert_eq!((code, ok), (None, false), "{args:?}");
+        }
     }
 }
 
@@ -465,22 +954,6 @@ fn describe_game_dir(path: Option<&std::path::Path>) -> String {
     }
 }
 
-fn title_profile_paths(
-    data_dir: &Path,
-    manifest: &str,
-) -> Option<(u32, PathBuf, PathBuf, PathBuf)> {
-    let title_id = leonida_hle::runtime::Title::from_manifest(manifest).id;
-    (title_id != 0).then(|| {
-        let profile = data_dir.join(format!("{title_id:08X}"));
-        (
-            title_id,
-            profile.clone(),
-            profile.join("saves"),
-            profile.join("storage"),
-        )
-    })
-}
-
 fn show_config() -> Result<()> {
     let cfg = leonida_core::Config::load()?;
     let game = describe_game_dir(cfg.game_dir.as_deref());
@@ -490,21 +963,6 @@ fn show_config() -> Result<()> {
     println!("game_dir    : {game}");
     println!("cache_dir   : {}", cfg.cache_dir.display());
     println!("data_dir    : {}", cfg.data_dir.display());
-    let title_paths = cfg
-        .game_dir
-        .as_deref()
-        .and_then(|dir| std::fs::read_to_string(dir.join("MicrosoftGame.config")).ok())
-        .and_then(|manifest| title_profile_paths(&cfg.data_dir, &manifest));
-    if let Some((title_id, profile, saves, storage)) = title_paths {
-        println!("title_id    : {title_id:08X}");
-        println!("profile_dir : {}", profile.display());
-        println!("saves_dir   : {}", saves.display());
-        println!("storage_dir : {}", storage.display());
-    } else {
-        println!(
-            "save_paths  : (unresolved; leonida_GAME_DIR must contain MicrosoftGame.config with Game/TitleId)"
-        );
-    }
     for p in cfg.game_dir.iter().chain([&cfg.cache_dir, &cfg.data_dir]) {
         if let Err(e) = leonida_core::ensure_outside_repo(p) {
             println!("POLICY VIOLATION: {e}");
@@ -522,12 +980,12 @@ fn translate_requires_a_positive_worker_count() {
     assert!(Cli::try_parse_from(["leonida", "translate"]).is_ok());
 }
 
-/// Paths given on the command line, or the game directory (`leonida_GAME_DIR`).
+/// Paths given on the command line, or the game directory (`LEONIDA_GAME_DIR`).
 pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     use anyhow::Context;
 
     let paths = if paths.is_empty() {
-        vec![leonida_core::Config::load()?.game_dir.context("no paths given and leonida_GAME_DIR is not set")?]
+        vec![leonida_core::Config::load()?.game_dir.context("no paths given and LEONIDA_GAME_DIR is not set")?]
     } else {
         paths
     };
@@ -547,7 +1005,7 @@ fn scans_report_a_missing_root_even_when_another_exists() {
     assert!(err.to_string().contains(&*missing.to_string_lossy()));
 }
 
-/// Parses the diagnostic null-slot override. Trim shell-added whitespace, as other leonida switches do.
+/// Parses the diagnostic null-slot override. Trim shell-added whitespace, as other LEONIDA switches do.
 fn view_limit_from_env(value: Option<&str>) -> Option<u32> {
     value.and_then(|value| value.trim().parse().ok())
 }

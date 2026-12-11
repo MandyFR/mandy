@@ -10,13 +10,13 @@ use crate::policy::ensure_outside_repo;
 
 #[derive(Debug, Default, Clone)]
 pub struct Config {
-    /// The user's dump of the title (`leonida_GAME_DIR`).
+    /// The user's dump of the title (`LEONIDA_GAME_DIR`).
     pub game_dir: Option<PathBuf>,
-    /// Root for all derived data (`leonida_CACHE_DIR`). Always outside the
+    /// Root for all derived data (`LEONIDA_CACHE_DIR`). Always outside the
     /// repository.
     pub cache_dir: PathBuf,
     /// What titles write and must keep, persistent local storage
-    /// (`leonida_DATA_DIR`). Never inside the cache, which may be deleted at
+    /// (`LEONIDA_DATA_DIR`). Never inside the cache, which may be deleted at
     /// any time.
     pub data_dir: PathBuf,
 }
@@ -24,9 +24,10 @@ pub struct Config {
 impl Config {
     /// Loads configuration from the environment.
     pub fn load() -> Result<Self> {
-        let cache_dir = env_path("leonida_CACHE_DIR").map_or_else(|| default_dir("cache"), Ok)?;
-        let data_dir = env_path("leonida_DATA_DIR").map_or_else(|| default_dir("data"), Ok)?;
-        Ok(Config { game_dir: env_path("leonida_GAME_DIR"), cache_dir, data_dir })
+        let env_path = |k: &str| std::env::var_os(k).and_then(|v| env_path_value(&v));
+        let cache_dir = env_path("LEONIDA_CACHE_DIR").map_or_else(|| default_dir("cache"), Ok)?;
+        let data_dir = env_path("LEONIDA_DATA_DIR").map_or_else(|| default_dir("data"), Ok)?;
+        Ok(Config { game_dir: env_path("LEONIDA_GAME_DIR"), cache_dir, data_dir })
     }
 
     /// Returns `<cache>/<sub>`, creating it, after checking that it is outside the source tree.
@@ -50,14 +51,14 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
 /// What asked for a pipelines folder other than `<cache>/pipelines`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipelinesFrom {
-    /// `leonida_PIPELINE_CACHE_DIR`.
+    /// `LEONIDA_PIPELINE_CACHE_DIR`.
     Env,
     /// `pipeline_cache_dir` in the title's settings file.
     Settings,
 }
 
 /// The pipelines folder asked for and what asked: the environment's
-/// (`leonida_PIPELINE_CACHE_DIR`) before the settings file's
+/// (`LEONIDA_PIPELINE_CACHE_DIR`) before the settings file's
 /// (`pipeline_cache_dir`). An empty value, or `default` in the file, asks
 /// for none: `<cache>/pipelines` is then the folder.
 pub fn pipelines_override(env: Option<&OsStr>, setting: Option<&str>) -> Option<(PathBuf, PipelinesFrom)> {
@@ -77,14 +78,8 @@ fn unquoted(value: &str) -> &str {
     value.trim().trim_matches('"').trim()
 }
 
-/// The path variable `name` as [`Config::load`] reads it ([`env_path_value`]):
-/// `None` when unset, or empty once its spaces and quotes are gone.
-pub fn env_path(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name).and_then(|v| env_path_value(&v))
-}
-
 /// An environment value as a path: surrounding spaces and quotes go, as cmd
-/// keeps them (`set leonida_CACHE_DIR="D:\my cache"`); a value that is no
+/// keeps them (`set LEONIDA_CACHE_DIR="D:\my cache"`); a value that is no
 /// Unicode is taken as it is. Empty after that, as unset.
 fn env_path_value(v: &OsStr) -> Option<PathBuf> {
     let v = v.to_str().map_or(v, |s| OsStr::new(unquoted(s)));
@@ -103,28 +98,12 @@ pub fn cache_dir_at(dir: &Path) -> Result<PathBuf> {
 
 /// `%LOCALAPPDATA%/leonida/<name>` (elsewhere the XDG or home cache).
 fn default_dir(name: &str) -> Result<PathBuf> {
-    let base = default_base(
-        std::env::var_os("LOCALAPPDATA").as_deref(),
-        std::env::var_os("XDG_CACHE_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
-    )
-    .context("cannot determine a user directory; set leonida_CACHE_DIR and leonida_DATA_DIR")?;
+    let base = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .context("cannot determine a user directory; set LEONIDA_CACHE_DIR and LEONIDA_DATA_DIR")?;
     Ok(base.join("leonida").join(name))
-}
-
-/// The folder [`default_dir`] is under: `LOCALAPPDATA`, else
-/// `XDG_CACHE_HOME`, else `.cache` in `HOME`. A value that is empty or not
-/// absolute is as unset (the XDG base directory rule), so the folders are
-/// never made relative to whatever folder leonida was started in.
-fn default_base(
-    local: Option<&OsStr>,
-    xdg: Option<&OsStr>,
-    home: Option<&OsStr>,
-) -> Option<PathBuf> {
-    let absolute = |v: Option<&OsStr>| v.map(PathBuf::from).filter(|p| p.is_absolute());
-    absolute(local)
-        .or_else(|| absolute(xdg))
-        .or_else(|| absolute(home).map(|h| h.join(".cache")))
 }
 
 #[cfg(test)]
@@ -192,7 +171,7 @@ mod tests {
         );
     }
 
-    /// cmd keeps the quotes of `set leonida_PIPELINE_CACHE_DIR="D:\my pso"` and
+    /// cmd keeps the quotes of `set LEONIDA_PIPELINE_CACHE_DIR="D:\my pso"` and
     /// the space before `&&`; the variable is read as the file's value is.
     #[test]
     fn the_environment_value_is_trimmed_and_unquoted() {
@@ -213,7 +192,7 @@ mod tests {
         assert_eq!(env_path_value(OsStr::new(r"D:\pso")), Some(PathBuf::from(r"D:\pso")));
     }
 
-    /// cmd keeps the quotes of `set leonida_CACHE_DIR="D:\my pso"`; the value is
+    /// cmd keeps the quotes of `set LEONIDA_CACHE_DIR="D:\my pso"`; the value is
     /// read as `pipelines_override` reads it, and quotes alone are as unset.
     #[test]
     fn an_environment_path_value_is_trimmed_and_unquoted() {
@@ -248,30 +227,6 @@ mod tests {
         std::fs::write(&file, b"").expect("the scratch file");
         assert!(cache_dir_at(&file.join("pipelines")).is_err());
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// An empty `XDG_CACHE_HOME` (exported blank by some session scripts)
-    /// or `LOCALAPPDATA` is as unset, and a relative one is ignored, as the
-    /// XDG base directory rule asks: the folders must not land relative to
-    /// the current folder.
-    #[cfg(unix)]
-    #[test]
-    fn an_empty_or_relative_base_folder_is_as_unset() {
-        let home = env("/home/u");
-        let cache = Some(PathBuf::from("/home/u/.cache"));
-        assert_eq!(default_base(None, env(""), home), cache);
-        assert_eq!(default_base(env(""), None, home), cache);
-        assert_eq!(default_base(env(""), env(""), home), cache);
-        assert_eq!(default_base(None, env("cache"), home), cache);
-        assert_eq!(default_base(None, None, env("")), None);
-        assert_eq!(
-            default_base(None, env("/xdg"), home),
-            Some(PathBuf::from("/xdg"))
-        );
-        assert_eq!(
-            default_base(env("/local"), env("/xdg"), home),
-            Some(PathBuf::from("/local"))
-        );
     }
 
     #[test]

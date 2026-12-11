@@ -1,6 +1,6 @@
-//! Direct 1:1 mouse camera (`leonida_MOUSE_CAMERA=direct`, default on when MnK is
+//! Direct 1:1 mouse camera (`LEONIDA_MOUSE_CAMERA=direct`, default on when MnK is
 //! active), for build 1.0.2.1 (RVAs from the preferred base `0x140000000`). Set
-//! `leonida_MOUSE_CAMERA=stick` (or `0`/`off`) to restore emulated right-stick
+//! `LEONIDA_MOUSE_CAMERA=stick` (or `0`/`off`) to restore emulated right-stick
 //! camera control (`gameinput::mouse`).
 //!
 //! Ported from Darner (`crates/darner-hle/src/mousehook.rs`, GPL-3.0,
@@ -78,13 +78,13 @@ fn parse_direct_camera(value: Option<&str>) -> bool {
 }
 
 /// Direct 1:1 mouse camera is on by default when mouse and keyboard are active,
-/// unless opted out via `leonida_MOUSE_CAMERA=stick|0|off|false|emulated`.
+/// unless opted out via `LEONIDA_MOUSE_CAMERA=stick|0|off|false|emulated`.
 static WANTED: LazyLock<bool> = LazyLock::new(|| {
-    mouse::mnk_enabled() && parse_direct_camera(std::env::var("leonida_MOUSE_CAMERA").ok().as_deref())
+    mouse::mnk_enabled() && parse_direct_camera(std::env::var("LEONIDA_MOUSE_CAMERA").ok().as_deref())
 });
-/// Radians per count at `sensitivity = 1.0` (`leonida_MOUSE_CAMERA_SENS`).
+/// Radians per count at `sensitivity = 1.0` (`LEONIDA_MOUSE_CAMERA_SENS`).
 static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
-    std::env::var("leonida_MOUSE_CAMERA_SENS")
+    std::env::var("LEONIDA_MOUSE_CAMERA_SENS")
         .ok()
         .and_then(|v| v.trim().parse::<f32>().ok())
         .filter(|v| v.is_finite() && (0.00005..=0.05).contains(v))
@@ -122,7 +122,7 @@ fn bytes(base: usize, rva: usize, n: usize) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts((base + rva) as *const u8, n) }.to_vec()
 }
 
-/// Whether the direct 1:1 mouse camera hook is installed (`leonida_MOUSE_CAMERA=direct`).
+/// Whether the direct 1:1 mouse camera hook is installed (`LEONIDA_MOUSE_CAMERA=direct`).
 pub fn active() -> bool {
     BASE.load(Ordering::Acquire) != 0
 }
@@ -332,7 +332,7 @@ pub fn is_radial_wheel_active() -> bool {
     false
 }
 
-/// Places the look hook when `leonida_MOUSE_CAMERA=direct` and the image is
+/// Places the look hook when `LEONIDA_MOUSE_CAMERA=direct` and the image is
 /// build 1.0.2.1 (its hook's prologue matches).
 ///
 /// # Safety
@@ -363,7 +363,7 @@ pub unsafe fn install(base: usize) {
         Ok(()) => tracing::info!(
             at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
             radians_per_count = *CAMERA_SENS,
-            "mouse camera: direct 1:1 camera hook installed (leonida_MOUSE_CAMERA=direct)"
+            "mouse camera: direct 1:1 camera hook installed (LEONIDA_MOUSE_CAMERA=direct)"
         ),
         Err(e) => {
             BASE.store(0, Ordering::Release);

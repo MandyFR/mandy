@@ -12,9 +12,7 @@
 //! `shaders/replace`, fails the build.
 //!
 //! The compiler is dxc: the one `DXC` names, else on a Windows host the
-//! newest of the Windows Kits, else `dxc` on the path: the file `PATH` (with
-//! `PATHEXT` on Windows) gives for it, as for a bare name in `DXC`
-//! (`build_support/dxc_path.rs`). Flags: `-O3` (dxc's
+//! newest of the Windows Kits, else `dxc` on the path. Flags: `-O3` (dxc's
 //! default, stated); validation on, which also writes the container's hash
 //! (native D3D12 refuses a container without one outside developer mode);
 //! `-Qstrip_reflect` drops the reflection part, which no runtime reads;
@@ -23,9 +21,7 @@
 //! outputs byte-for-byte identical).
 //!
 //! The script runs again when anything under `shaders/` changes, when the
-//! resolved dxc.exe does (with `DXC`, and `PATH` and `PATHEXT` when the
-//! compiler is found by them; one that is no file cannot be watched, and the
-//! build warns), and when the output folder does: a compiled file
+//! resolved dxc.exe does, and when the output folder does: a compiled file
 //! taken out of it (to see a fault go with a replacement) is put back by the
 //! next build. A build that wrote into that folder is therefore followed by
 //! one more run of the script, which writes nothing.
@@ -37,12 +33,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 /// The commit the program is built from, for the first line of its log
-/// (`src/header.rs`): `leonida_COMMIT` where the build sets it (a source
+/// (`src/header.rs`): `LEONIDA_COMMIT` where the build sets it (a source
 /// archive has no repository), else what git says of the checkout, with
 /// `-dirty` when tracked files differ from it. "unknown" without either.
 fn source_commit() {
-    println!("cargo:rerun-if-env-changed=leonida_COMMIT");
-    println!("cargo:rerun-if-env-changed=leonida_BUILD");
+    println!("cargo:rerun-if-env-changed=LEONIDA_COMMIT");
+    println!("cargo:rerun-if-env-changed=LEONIDA_BUILD");
     let git = |args: &[&str]| -> Option<String> {
         let out = Command::new("git").args(args).output().ok()?;
         let text = String::from_utf8(out.stdout).ok()?;
@@ -54,20 +50,18 @@ fn source_commit() {
             println!("cargo:rerun-if-changed={path}");
         }
     }
-    let commit = std::env::var("leonida_COMMIT").ok().filter(|c| !c.trim().is_empty()).or_else(|| {
+    let commit = std::env::var("LEONIDA_COMMIT").ok().filter(|c| !c.trim().is_empty()).or_else(|| {
         let commit = git(&["rev-parse", "--short=12", "HEAD"])?;
         let dirty = Command::new("git").args(["diff", "--quiet", "HEAD"]).status().is_ok_and(|s| !s.success());
         Some(if dirty { format!("{commit}-dirty") } else { commit })
     });
     let commit = commit.unwrap_or_else(|| "unknown".to_owned());
     let commit: String = commit.trim().chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')).collect();
-    println!("cargo:rustc-env=leonida_COMMIT_BUILT={commit}");
+    println!("cargo:rustc-env=LEONIDA_COMMIT_BUILT={commit}");
 }
 
 #[path = "build_support/shader_sources.rs"]
 mod shader_sources;
-#[path = "build_support/dxc_path.rs"]
-mod dxc_path;
 use shader_sources::source_files;
 
 fn main() {
@@ -78,7 +72,7 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
         // A `winmm.dll` proxy beside the program is loaded by `mods::load_all`,
         // not while Windows starts the process: mods that read the host's
-        // name then see `leonida_HOST_NAME` (`src/host_name.rs`).
+        // name then see `LEONIDA_HOST_NAME` (`src/host_name.rs`).
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:winmm.dll");
         // Windows reads `D3D12SDKVersion` when `d3d12.dll` is loaded: on
         // its first use, after `agility::choose` set it in `main`.
@@ -129,16 +123,12 @@ fn shader_inputs(dir: &Path, newest: &mut Option<SystemTime>) {
     }
 }
 
-/// The compiler: a file's path wherever one can be told, so that it is
-/// watched (`replacements`) and the file watched is the file run.
 fn dxc() -> PathBuf {
-    let named = std::env::var_os("DXC").filter(|d| !d.is_empty());
-    if let Some(named) = &named
-        && !dxc_path::is_bare(named)
-    {
+    if let Some(named) = std::env::var_os("DXC").filter(|d| !d.is_empty()) {
         return named.into();
     }
-    if cfg!(windows) && named.is_none() {
+    #[cfg(windows)]
+    {
         let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
         let mut found: Vec<PathBuf> = std::fs::read_dir(kits)
             .into_iter()
@@ -152,16 +142,7 @@ fn dxc() -> PathBuf {
             return newest;
         }
     }
-    // A bare name (`DXC=dxc`, or no `DXC` and no Windows Kits) is looked for
-    // on the path here, not left to the system when dxc is started: cargo
-    // watches files, so only a file found now can be watched, and a path
-    // that changes gives another one.
-    println!("cargo:rerun-if-env-changed=PATH");
-    println!("cargo:rerun-if-env-changed=PATHEXT");
-    let name = named.unwrap_or_else(|| "dxc".into());
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let pathext = cfg!(windows).then(|| std::env::var("PATHEXT").unwrap_or_default());
-    dxc_path::on_path(&name, &path, pathext.as_deref(), Path::is_file).unwrap_or_else(|| name.into())
+    "dxc".into()
 }
 
 /// One file compiled; written beside the output and renamed, so a reader
@@ -180,7 +161,7 @@ fn compile(
     if let Some(size) = heap_size {
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.
-        command.arg(format!("-Dleonida_VIEW_HEAP_SIZE={size}u"));
+        command.arg(format!("-DLEONIDA_VIEW_HEAP_SIZE={size}u"));
     }
     let run = command
         .arg(from)
@@ -199,7 +180,7 @@ fn compile(
 /// `191ecaed66eea3b1`, so the default four workers stay near 1 GB. (#249 is the
 /// driver's compiler at runtime, not dxc.)
 fn parallel_jobs() -> usize {
-    if let Ok(val) = std::env::var("leonida_DXC_JOBS")
+    if let Ok(val) = std::env::var("LEONIDA_DXC_JOBS")
         && let Ok(n) = val.trim().parse::<usize>()
     {
         return n.clamp(1, 16);
@@ -215,22 +196,14 @@ fn replacements() {
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
-    println!("cargo:rerun-if-env-changed=leonida_DXC_JOBS");
+    println!("cargo:rerun-if-env-changed=LEONIDA_DXC_JOBS");
     // The compiler is an input too: a newer dxc can emit different DXIL, and
-    // an output kept from the old one would never be rebuilt. The compiler's
-    // file is watched (`dxc` finds the one a bare name has on the path, and
-    // watches `PATH` then); `DXC` itself is watched above. One that is no
-    // file cannot be watched: say so, since its outputs are not rebuilt when
-    // it is replaced.
+    // an output kept from the old one would never be rebuilt. A resolved
+    // compiler file is watched; `DXC` itself is watched above, and a bare
+    // `dxc` from PATH cannot be watched by cargo.
     let compiler = dxc();
     if compiler.is_file() {
         println!("cargo:rerun-if-changed={}", compiler.display());
-    } else {
-        println!(
-            "cargo:warning=dxc ({}) is not a file found by DXC, the Windows Kits or PATH: the compiler is not \
-             cache-tracked, so replacing it does not rebuild target/shader-replace; name its file in DXC",
-            compiler.display()
-        );
     }
     let mut files = source_files(&sources).unwrap_or_else(|e| {
         panic!(

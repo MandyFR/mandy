@@ -1,10 +1,10 @@
 @echo off
 setlocal
-title leonida - Optional: exclude the pipeline cache from Windows Defender (Run as Administrator)
-set "leonida_ROOT=%~dp0"
-if "%leonida_ROOT:~-1%"=="\" set "leonida_ROOT=%leonida_ROOT:~0,-1%"
-set "PIPELINES=%leonida_ROOT%\cache\pipelines"
-if not "%leonida_PIPELINE_CACHE_DIR%"=="" set "PIPELINES=%leonida_PIPELINE_CACHE_DIR%"
+title Leonida - Optional: exclude the pipeline cache from Windows Defender (Run as Administrator)
+set "LEONIDA_ROOT=%~dp0"
+if "%LEONIDA_ROOT:~-1%"=="\" set "LEONIDA_ROOT=%LEONIDA_ROOT:~0,-1%"
+set "PIPELINES=%LEONIDA_ROOT%\cache\pipelines"
+if not "%LEONIDA_PIPELINE_CACHE_DIR%"=="" set "PIPELINES=%LEONIDA_PIPELINE_CACHE_DIR%"
 
 net session >nul 2>&1
 if errorlevel 1 (

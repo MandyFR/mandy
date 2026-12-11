@@ -1,8 +1,8 @@
 @echo off
 setlocal
-title leonida - Step 2: Fix NVIDIA Shader Heap (Run as Administrator)
-set "leonida_ROOT=%~dp0"
-if "%leonida_ROOT:~-1%"=="\" set "leonida_ROOT=%leonida_ROOT:~0,-1%"
+title Leonida - Step 2: Fix NVIDIA Shader Heap (Run as Administrator)
+set "LEONIDA_ROOT=%~dp0"
+if "%LEONIDA_ROOT:~-1%"=="\" set "LEONIDA_ROOT=%LEONIDA_ROOT:~0,-1%"
 
 net session >nul 2>&1
 if errorlevel 1 (
@@ -31,11 +31,11 @@ if errorlevel 2 (
 )
 
 echo.
-echo Applying NVIDIA profile (%HEAP_MB% MiB) to "%leonida_ROOT%\bin\leonida.exe"...
-"%leonida_ROOT%\bin\leonida.exe" nv-profile --mb %HEAP_MB%
+echo Applying NVIDIA profile (%HEAP_MB% MiB) to "%LEONIDA_ROOT%\bin\leonida.exe"...
+"%LEONIDA_ROOT%\bin\leonida.exe" nv-profile --mb %HEAP_MB%
 echo.
 echo Verifying current status:
-"%leonida_ROOT%\bin\leonida.exe" nv-profile
+"%LEONIDA_ROOT%\bin\leonida.exe" nv-profile
 echo.
 echo Done! Now launch one of the Play .bat files normally (NOT as administrator).
 echo.

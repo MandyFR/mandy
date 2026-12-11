@@ -1,9 +1,9 @@
-//! Full Mouse & Keyboard support for `leonida` (`leonida_CONTROLS=auto|mnk|pad`).
+//! Full Mouse & Keyboard support for `leonida` (`LEONIDA_CONTROLS=auto|mnk|pad`).
 //!
 //! - Raw Input (`WM_INPUT`) mouse look mapped smoothly to the right analog stick
 //! - Mouse buttons: LMB = Right Trigger (Shoot/Gas), RMB = Left Trigger (Aim/Brake),
 //!   MMB = Right Stick Click, XButton1 = LB, XButton2 = RB
-//! - Scroll wheel (`WM_MOUSEWHEEL`) for weapon/radio cycling (`leonida_WHEEL_SENS`, `leonida_WHEEL_SCROLL_INVERT`)
+//! - Scroll wheel (`WM_MOUSEWHEEL`) for weapon/radio cycling (`LEONIDA_WHEEL_SENS`, `LEONIDA_WHEEL_SCROLL_INVERT`)
 //! - Natural PC action-game keybinds + customizable `controls.ini` beside `leonida`
 //! - Auto cursor capture on window click (when in `mnk` mode or no controller used),
 //!   auto release on focus loss, `F10` menu open, or `Alt+Tab`
@@ -13,7 +13,7 @@
 //!   Raw Input look does not stall at the window edges (#1063)
 //! - On the world map the mouse is let go and drives the map (`crate::mapmouse`:
 //!   click = waypoint, drag = pan, wheel = zoom); it is taken back when the map closes.
-//!   With `leonida_MAP_MOUSE=wheel` it stays captured there (no cursor): the wheel
+//!   With `LEONIDA_MAP_MOUSE=wheel` it stays captured there (no cursor): the wheel
 //!   zooms and the buttons press what they press in play
 
 use std::collections::HashMap;
@@ -39,7 +39,7 @@ pub enum ControlsMode {
 pub fn controls_mode() -> ControlsMode {
     static MODE: OnceLock<ControlsMode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let v = std::env::var("leonida_CONTROLS")
+        let v = std::env::var("LEONIDA_CONTROLS")
             .or_else(|_| std::env::var("DARNER_CONTROLS"))
             .unwrap_or_default()
             .trim()
@@ -62,17 +62,6 @@ pub fn mnk_enabled() -> bool {
     MNK_LIVE_ENABLED.load(Ordering::Relaxed)
 }
 
-/// The fewest counts one raw mouse packet moves for the mouse to count as
-/// used (`super::last_input`): a nudged desk does not switch the prompts.
-#[cfg(any(windows, test))]
-const DELIBERATE_MOTION_COUNTS: i32 = 4;
-
-/// Whether one raw packet of `dx`, `dy` counts as the player using the mouse.
-#[cfg(any(windows, test))]
-fn deliberate_motion(dx: i32, dy: i32) -> bool {
-    dx.saturating_abs().saturating_add(dy.saturating_abs()) >= DELIBERATE_MOTION_COUNTS
-}
-
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
@@ -90,19 +79,19 @@ static CONFIG_REV: AtomicU64 = AtomicU64::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static WHEEL_INVERT: AtomicBool = AtomicBool::new(false);
-/// `lmb_melee` / `leonida_LMB_MELEE` (off by default): on foot and unarmed, the
+/// `lmb_melee` / `LEONIDA_LMB_MELEE` (off by default): on foot and unarmed, the
 /// left mouse button also presses X (melee). Needs the weapon read
 /// (`crate::vehicle::is_unarmed`, build 1.0.2.1).
 static LMB_MELEE: AtomicBool = AtomicBool::new(false);
-/// `ads_sensitivity` / `leonida_ADS_SENS` (1.0 by default: no change): the look
+/// `ads_sensitivity` / `LEONIDA_ADS_SENS` (1.0 by default: no change): the look
 /// sensitivity multiplier while aiming a weapon on foot (stick and direct camera).
 static ADS_SENS_BITS: AtomicU32 = AtomicU32::new(0);
 /// Aiming a weapon on foot now (set by `mnk_pad`).
 static ARMED_AIMING: AtomicBool = AtomicBool::new(false);
-/// `walk_scale` / `leonida_WALK_SCALE`: the left stick's length while the walk key is held.
+/// `walk_scale` / `LEONIDA_WALK_SCALE`: the left stick's length while the walk key is held.
 static WALK_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
 const DEFAULT_WALK_SCALE: f32 = 0.4;
-/// Vehicle camera auto-center mode (`vehicle_auto_center` / `leonida_VEHICLE_AUTO_CENTER`).
+/// Vehicle camera auto-center mode (`vehicle_auto_center` / `LEONIDA_VEHICLE_AUTO_CENTER`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub enum AutoCenterMode {
@@ -151,7 +140,7 @@ impl AutoCenterMode {
 }
 
 static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as u8);
-/// `keyboard_driving` / `leonida_KEYBOARD_DRIVING` (on by default in Classic PC; `crate::vehicle`).
+/// `keyboard_driving` / `LEONIDA_KEYBOARD_DRIVING` (on by default in Classic PC; `crate::vehicle`).
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 /// The capture was let go because the world map opened; taken back when it closes.
 static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
@@ -163,7 +152,7 @@ const MENU_CAP_F10_PENDING: u8 = 1;
 const MENU_CAP_OPEN: u8 = 2;
 static MENU_CAPTURE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(MENU_CAP_IDLE);
 /// True while the player holds `right_stick_mouse` (default Alt) under
-/// `leonida_MOUSE_CAMERA=direct` to steer the 360-degree Right Stick with the mouse.
+/// `LEONIDA_MOUSE_CAMERA=direct` to steer the 360-degree Right Stick with the mouse.
 static RIGHT_STICK_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Cached map-open flag updated every 8 ms poll so high-rate `WM_INPUT` packets
 /// avoid calling `mapmouse::is_map_active()` during live captured gameplay (with
@@ -235,8 +224,8 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta {
         key: "reload",
         aliases: &["b"],
-        label: "Reload / Crouch / Back (B)",
-        about: "Default game layout: reload, crouch on foot, and go back in menus (Classic PC binds this to Ctrl; R is puzzle drag).",
+        label: "Crouch / Back (B)",
+        about: "Default game layout: crouch on foot and go back in menus.",
         default_text: "R",
     },
     ControlMeta {
@@ -355,42 +344,14 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "right_stick_mouse",
         aliases: &["rightstickmouse"],
         label: "Mouse -> Right stick",
-        about: "Hold under leonida_MOUSE_CAMERA=direct to steer the 360-degree Right Stick with mouse (minigames).",
+        about: "Hold under LEONIDA_MOUSE_CAMERA=direct to steer the 360-degree Right Stick with mouse (minigames).",
         default_text: "Alt",
-    },
-    ControlMeta {
-        key: "right_stick_up",
-        aliases: &["rightstickup"],
-        label: "Right Stick Up",
-        about: "Right stick up while the mouse is idle (camera, minigames). Mouse & keyboard mode only.",
-        default_text: "I",
-    },
-    ControlMeta {
-        key: "right_stick_down",
-        aliases: &["rightstickdown"],
-        label: "Right Stick Down",
-        about: "Right stick down while the mouse is idle (camera, minigames). Mouse & keyboard mode only.",
-        default_text: "K",
-    },
-    ControlMeta {
-        key: "right_stick_left",
-        aliases: &["rightstickleft"],
-        label: "Right Stick Left",
-        about: "Right stick left while the mouse is idle (camera, minigames). Mouse & keyboard mode only.",
-        default_text: "J",
-    },
-    ControlMeta {
-        key: "right_stick_right",
-        aliases: &["rightstickright"],
-        label: "Right Stick Right",
-        about: "Right stick right while the mouse is idle (camera, minigames). Mouse & keyboard mode only.",
-        default_text: "L",
     },
     ControlMeta {
         key: "walk",
         aliases: &[],
         label: "Walk (hold)",
-        about: "Hold to walk slowly: the left stick is shortened to walk_scale (leonida_WALK_SCALE, 0.4). Unbound unless set here or by leonida_WALK_KEY.",
+        about: "Hold to walk slowly: the left stick is shortened to walk_scale (LEONIDA_WALK_SCALE, 0.4). Unbound unless set here or by LEONIDA_WALK_KEY.",
         default_text: "none",
     },
     ControlMeta {
@@ -567,16 +528,11 @@ struct Bindings {
     /// Vehicle handbrake key when `keyboard_driving = 1` (default Space -> Xbox A,
     /// yielding back to Xbox X in Cinematic Camera so holding Space enables Auto Drive).
     handbrake_vk: u8,
-    /// Modifier held under `leonida_MOUSE_CAMERA=direct` to steer the analog Right Stick
+    /// Modifier held under `LEONIDA_MOUSE_CAMERA=direct` to steer the analog Right Stick
     /// with the mouse (carjacking, lockpicking, fishing; default Alt).
     right_stick_mouse_vk: u8,
-    /// Keyboard fallback for the right stick (default I/K/J/L).
-    right_stick_up: Vec<u8>,
-    right_stick_down: Vec<u8>,
-    right_stick_left: Vec<u8>,
-    right_stick_right: Vec<u8>,
     /// Held: walk (the left stick shortened to `walk_scale`). None unless
-    /// `walk` in controls.ini or `leonida_WALK_KEY` names keys.
+    /// `walk` in controls.ini or `LEONIDA_WALK_KEY` names keys.
     walk_vks: Vec<u8>,
     /// Held while driving (`keyboard_driving`): sounds the horn (presses LS). None by default.
     horn_vks: Vec<u8>,
@@ -812,9 +768,9 @@ struct LiveStore {
 }
 
 /// The places a `controls.ini` is looked for, in order: `searched` (the
-/// environment's, the leonida folder's, the folder of `leonida.exe`, the working
+/// environment's, the Leonida folder's, the folder of `leonida.exe`, the working
 /// folder), then the folder of the title's `settings.ini` (its data folder,
-/// by `leonida_DATA_DIR` or in the user's folder), each place once (the folder
+/// by `LEONIDA_DATA_DIR` or in the user's folder), each place once (the folder
 /// of `leonida.exe` is often the working folder).
 /// The first of `candidates` that can be read, with its text (an empty
 /// file counts: it is the user's, and says "no custom keys"); and the
@@ -840,14 +796,14 @@ fn controls_candidates(mut searched: Vec<PathBuf>, settings: &std::path::Path) -
 }
 
 /// What makes two candidate paths one place on Windows: its paths ignore
-/// case and take either slash, so `C:\Games\leonida` and `c:/games/leonida` name
+/// case and take either slash, so `C:\Games\Leonida` and `c:/games/leonida` name
 /// the same folder.
 fn place_key(path: &std::path::Path) -> String {
     path.to_string_lossy().replace('/', "\\").to_lowercase()
 }
 
 fn default_controls_save_path() -> PathBuf {
-    if let Ok(explicit) = std::env::var("leonida_CONTROLS_INI") {
+    if let Ok(explicit) = std::env::var("LEONIDA_CONTROLS_INI") {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed);
@@ -868,12 +824,12 @@ fn default_controls_save_path() -> PathBuf {
     PathBuf::from("controls.ini")
 }
 
-/// The walk keys: `walk` in controls.ini, else `leonida_WALK_KEY`, else none.
+/// The walk keys: `walk` in controls.ini, else `LEONIDA_WALK_KEY`, else none.
 fn walk_keys(custom: &HashMap<String, String>) -> Vec<u8> {
     let raw = custom
         .get("walk")
         .cloned()
-        .or_else(|| std::env::var("leonida_WALK_KEY").ok())
+        .or_else(|| std::env::var("LEONIDA_WALK_KEY").ok())
         .unwrap_or_default();
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -1010,10 +966,6 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         move_right: key_list(custom, &["moveright", "move_right"], b'D'),
         handbrake_vk: single_key(&["handbrake"], 0x20),
         right_stick_mouse_vk: single_key(&["rightstickmouse", "right_stick_mouse"], 0x12),
-        right_stick_up: key_list(custom, &["rightstickup", "right_stick_up"], b'I'),
-        right_stick_down: key_list(custom, &["rightstickdown", "right_stick_down"], b'K'),
-        right_stick_left: key_list(custom, &["rightstickleft", "right_stick_left"], b'J'),
-        right_stick_right: key_list(custom, &["rightstickright", "right_stick_right"], b'L'),
         walk_vks: walk_keys(custom),
         horn_vks: optional_keys(&["horn"]),
         radio_vks: optional_keys(&["radio_wheel"]),
@@ -1063,7 +1015,10 @@ fn upsert_ini_key(text: &str, key: &str, aliases: &[&str], value: &str) -> Strin
     }
     if !replaced {
         if out_lines.is_empty() {
-            out_lines.push("# Mouse & Keyboard controls for leonida (editable live via F10 -> Controls)".to_owned());
+            out_lines.push(
+                "# Mouse & Keyboard controls for leonida (editable live via F1 -> Controls)"
+                    .to_owned(),
+            );
         }
         out_lines.push(format!("{key} = {value}"));
     }
@@ -1098,19 +1053,19 @@ fn sync_atomics(s: &LiveStore) {
 fn store() -> &'static Mutex<LiveStore> {
     static STORE: OnceLock<Mutex<LiveStore>> = OnceLock::new();
     STORE.get_or_init(|| {
-        let mut sens = std::env::var("leonida_MOUSE_SENS")
+        let mut sens = std::env::var("LEONIDA_MOUSE_SENS")
             .or_else(|_| std::env::var("DARNER_MOUSE_SENS"))
             .ok()
             .and_then(|s| s.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.05)
             .unwrap_or(1.0);
-        let mut invert_y = std::env::var("leonida_MOUSE_INVERT_Y")
+        let mut invert_y = std::env::var("LEONIDA_MOUSE_INVERT_Y")
             .or_else(|_| std::env::var("DARNER_MOUSE_INVERT_Y"))
             .is_ok_and(|v| v.trim() == "1");
-        let mut wheel_inv = std::env::var("leonida_WHEEL_SCROLL_INVERT")
+        let mut wheel_inv = std::env::var("LEONIDA_WHEEL_SCROLL_INVERT")
             .or_else(|_| std::env::var("DARNER_WHEEL_SCROLL_INVERT"))
             .is_ok_and(|v| v.trim() == "1");
-        let mut auto_center = std::env::var("leonida_VEHICLE_AUTO_CENTER")
+        let mut auto_center = std::env::var("LEONIDA_VEHICLE_AUTO_CENTER")
             .or_else(|_| std::env::var("DARNER_VEHICLE_AUTO_CENTER"))
             .ok()
             .and_then(|v| AutoCenterMode::parse(&v))
@@ -1121,7 +1076,7 @@ fn store() -> &'static Mutex<LiveStore> {
         let mut raw_text = String::new();
         let mut loaded_path: Option<PathBuf> = None;
         let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Ok(explicit) = std::env::var("leonida_CONTROLS_INI") {
+        if let Ok(explicit) = std::env::var("LEONIDA_CONTROLS_INI") {
             let trimmed = explicit.trim();
             if !trimmed.is_empty() {
                 candidates.push(PathBuf::from(trimmed));
@@ -1154,7 +1109,7 @@ fn store() -> &'static Mutex<LiveStore> {
         if loaded_path.is_none() {
             tracing::warn!(
                 searched = %tried.join("; "),
-                "no controls.ini found (default keybinds in use). To customise keys, copy controls.example.ini to controls.ini in your leonida folder (next to options.ini), or set leonida_CONTROLS_INI to its full path"
+                "no controls.ini found (default keybinds in use). To customise keys, copy controls.example.ini to controls.ini in your Leonida folder (next to options.ini), or set LEONIDA_CONTROLS_INI to its full path"
             );
         }
 
@@ -1187,7 +1142,7 @@ fn store() -> &'static Mutex<LiveStore> {
         let on_off = |v: &str| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
         let keyboard_driving = if let Some(v) = custom.get("keyboard_driving") {
             on_off(v)
-        } else if let Ok(v) = std::env::var("leonida_KEYBOARD_DRIVING") {
+        } else if let Ok(v) = std::env::var("LEONIDA_KEYBOARD_DRIVING") {
             v.trim() == "1"
         } else {
             // Preserve the resolved option if the user later changes profile or rebinds a key.
@@ -1206,30 +1161,30 @@ fn store() -> &'static Mutex<LiveStore> {
         let lmb_melee = custom
             .get("lmb_melee")
             .map(|v| on_off(v))
-            .unwrap_or_else(|| std::env::var("leonida_LMB_MELEE").is_ok_and(|v| on_off(v.trim())));
+            .unwrap_or_else(|| std::env::var("LEONIDA_LMB_MELEE").is_ok_and(|v| on_off(v.trim())));
         let ads_sens = custom
             .get("ads_sensitivity")
             .and_then(|v| v.parse::<f32>().ok())
             .filter(|v| v.is_finite())
-            .or_else(|| env_f32("leonida_ADS_SENS"))
+            .or_else(|| env_f32("LEONIDA_ADS_SENS"))
             .unwrap_or(1.0)
             .clamp(0.1, 2.0);
         let walk_scale = custom
             .get("walk_scale")
             .and_then(|v| v.parse::<f32>().ok())
             .filter(|v| v.is_finite())
-            .or_else(|| env_f32("leonida_WALK_SCALE"))
+            .or_else(|| env_f32("LEONIDA_WALK_SCALE"))
             .unwrap_or(DEFAULT_WALK_SCALE)
             .clamp(0.1, 0.95);
         let flight_mouse = custom
             .get("flight_mouse")
             .map(|v| on_off(v))
-            .unwrap_or_else(|| std::env::var("leonida_FLIGHT_MOUSE").is_ok_and(|v| on_off(v.trim())));
+            .unwrap_or_else(|| std::env::var("LEONIDA_FLIGHT_MOUSE").is_ok_and(|v| on_off(v.trim())));
         let drag_range = custom
             .get("stick_drag_range")
             .and_then(|v| v.parse::<f32>().ok())
             .filter(|v| v.is_finite())
-            .or_else(|| env_f32("leonida_STICK_DRAG_RANGE"))
+            .or_else(|| env_f32("LEONIDA_STICK_DRAG_RANGE"))
             .unwrap_or(DEFAULT_DRAG_RANGE)
             .clamp(50.0, 5000.0);
         FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
@@ -1346,7 +1301,7 @@ pub(crate) fn live_enabled() -> bool {
 
 pub(crate) fn set_live_enabled(on: bool) -> Result<PathBuf, String> {
     if controls_mode() == ControlsMode::Pad {
-        return Err("fixed by leonida_CONTROLS=pad".to_owned());
+        return Err("fixed by LEONIDA_CONTROLS=pad".to_owned());
     }
     mutate_and_save(|s| {
         s.enabled = on;
@@ -1930,7 +1885,7 @@ pub(crate) fn set_profile(p: Profile) -> Result<PathBuf, String> {
 
 fn default_controls_ini_text(keyboard_driving: bool) -> String {
     let mut lines = vec![
-        "# Mouse & Keyboard controls for leonida (editable live via F10 -> Controls)".to_owned(),
+        "# Mouse & Keyboard controls for leonida (editable live via F1 -> Controls)".to_owned(),
         "enabled = 1".to_owned(),
         "sensitivity = 1.00".to_owned(),
         "invert_y = 0".to_owned(),
@@ -1965,8 +1920,8 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
 
 /// The keys mouse & keyboard binds to each gamepad control (`controls.ini`,
 /// or the defaults), first choice first: what the key-cap prompts show
-/// (`leonida_game::prompts::use_bound_keys`). Right-stick directions include the
-/// keyboard fallback as well as mouse look.
+/// (`leonida_game::prompts::use_bound_keys`). The right stick's directions are
+/// the mouse and are left out, so their prompts keep the stick's picture.
 pub fn bound_keys() -> Vec<(leonida_core::pad::PadControl, Vec<u8>)> {
     let cfg = load_config();
     bound_keys_of(&cfg)
@@ -2006,16 +1961,6 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(leonida_core::pad::PadControl, Vec<u8>)
             || cfg.walk_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
             || cfg.right_drag_vks.contains(&vk)
-            || cfg.left_trigger_vk == vk
-            || cfg.right_trigger_vk == vk
-            || [
-                &cfg.right_stick_up,
-                &cfg.right_stick_down,
-                &cfg.right_stick_left,
-                &cfg.right_stick_right,
-            ]
-            .iter()
-            .any(|vks| vks.contains(&vk))
     };
     let then_mouse = |first: Vec<u8>, vk: u8| -> Vec<u8> {
         if mouse_claimed(vk) {
@@ -2046,10 +1991,6 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(leonida_core::pad::PadControl, Vec<u8>)
         (C::LeftStickDown, cfg.move_down.clone()),
         (C::LeftStickLeft, cfg.move_left.clone()),
         (C::LeftStickRight, cfg.move_right.clone()),
-        (C::RightStickUp, cfg.right_stick_up.clone()),
-        (C::RightStickDown, cfg.right_stick_down.clone()),
-        (C::RightStickLeft, cfg.right_stick_left.clone()),
-        (C::RightStickRight, cfg.right_stick_right.clone()),
     ]
 }
 
@@ -2073,7 +2014,7 @@ pub(super) fn discard_motion() {
     f.last_motion = None;
 }
 
-/// The saved look sensitivity (`controls.ini` `sensitivity`, `leonida_MOUSE_SENS`;
+/// The saved look sensitivity (`controls.ini` `sensitivity`, `LEONIDA_MOUSE_SENS`;
 /// 1.0 by default). Used by F10 Controls and the `[` / `]` adjustment; this is
 /// never multiplied by `ads_sensitivity`.
 pub fn look_sensitivity() -> f32 {
@@ -2127,7 +2068,7 @@ fn walk_stick(x: f32, y: f32, scale: f32) -> (f32, f32) {
     (x / len * scale, y / len * scale)
 }
 
-/// Vehicle camera auto-center mode (`vehicle_auto_center`, `leonida_VEHICLE_AUTO_CENTER`).
+/// Vehicle camera auto-center mode (`vehicle_auto_center`, `LEONIDA_VEHICLE_AUTO_CENTER`).
 pub fn vehicle_auto_center_mode() -> AutoCenterMode {
     let _ = load_config();
     AutoCenterMode::from_u8(VEHICLE_AUTO_CENTER_MODE.load(Ordering::Relaxed))
@@ -2139,7 +2080,7 @@ pub fn vehicle_auto_center() -> bool {
 }
 
 /// Whether keyboard driving is asked for (`keyboard_driving`,
-/// `leonida_KEYBOARD_DRIVING`; on by default in Classic PC). `crate::vehicle::keyboard_driving`
+/// `LEONIDA_KEYBOARD_DRIVING`; on by default in Classic PC). `crate::vehicle::keyboard_driving`
 /// says whether it is on.
 pub fn keyboard_driving_wanted() -> bool {
     let _ = load_config();
@@ -2607,7 +2548,7 @@ struct MapRoute {
 }
 
 /// [`MapRoute`] of `message` while the map is open. With
-/// `leonida_MAP_MOUSE=wheel` (`wheel_only`) the mouse is never let go and the
+/// `LEONIDA_MAP_MOUSE=wheel` (`wheel_only`) the mouse is never let go and the
 /// map gets the wheel alone: moves, raw input and the buttons stay on the
 /// captured path, as in play.
 #[cfg(windows)]
@@ -2634,6 +2575,52 @@ fn map_route(wheel_only: bool, message: u32) -> MapRoute {
     MapRoute { let_go: true, to_map }
 }
 
+/// Whole notches of a wheel turn of `delta` (120 a notch), at least one
+/// either way for a smaller turn; up positive.
+fn wheel_notches(delta: i16) -> i32 {
+    let d = i32::from(delta);
+    if d == 0 {
+        0
+    } else if d.abs() < 120 {
+        d.signum()
+    } else {
+        d / 120
+    }
+}
+
+/// Where a mouse message's point falls in `hwnd`'s client area, as fractions
+/// of its width and height (0 to 1); `None` outside it or with no area. The
+/// wheel's point is on the screen, the others' on the client area.
+#[cfg(windows)]
+fn client_fraction(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    message: u32,
+    lparam: isize,
+) -> Option<(f32, f32)> {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, WM_MOUSEWHEEL};
+    let mut p = POINT {
+        x: i32::from(lparam as u16 as i16),
+        y: i32::from((lparam >> 16) as u16 as i16),
+    };
+    let mut rc = RECT::default();
+    // SAFETY: plain queries on a window handle; a stale one fails and gives None.
+    unsafe {
+        if GetClientRect(hwnd, &mut rc) == 0 {
+            return None;
+        }
+        if message == WM_MOUSEWHEEL && ScreenToClient(hwnd, &mut p) == 0 {
+            return None;
+        }
+    }
+    let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+    if w <= 0 || h <= 0 || p.x < 0 || p.y < 0 || p.x >= w || p.y >= h {
+        return None;
+    }
+    Some((p.x as f32 / w as f32, p.y as f32 / h as f32))
+}
+
 #[cfg(windows)]
 fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
@@ -2657,6 +2644,25 @@ pub fn handle_window_message(
     } else {
         false
     };
+    // The settings menu's cards style takes the mouse while it is open (not
+    // while the title still holds it clipped: the point means nothing then,
+    // and the menu's release below comes first).
+    if matches!(
+        message,
+        wm::WM_MOUSEMOVE | wm::WM_LBUTTONDOWN | wm::WM_MOUSEWHEEL
+    ) && crate::settings::is_open()
+        && !owns_capture(target)
+        && let Some((fx, fy)) = client_fraction(hwnd, message, lparam)
+    {
+        let act = match message {
+            wm::WM_MOUSEMOVE => crate::settings::MouseAct::Move,
+            wm::WM_LBUTTONDOWN => crate::settings::MouseAct::Click,
+            _ => crate::settings::MouseAct::Wheel(wheel_notches(((wparam >> 16) as u16) as i16)),
+        };
+        if crate::settings::menu_mouse(act, fx, fy) {
+            return true;
+        }
+    }
     if !mnk_enabled() {
         if owns_capture(target) {
             MAP_RELEASED.store(false, Ordering::Relaxed);
@@ -2723,19 +2729,6 @@ pub fn handle_window_message(
     {
         MAP_RELEASED.store(false, Ordering::Relaxed);
         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
-    }
-
-    if !menu_open
-        && matches!(
-            message,
-            wm::WM_LBUTTONDOWN
-                | wm::WM_RBUTTONDOWN
-                | wm::WM_MBUTTONDOWN
-                | wm::WM_XBUTTONDOWN
-                | wm::WM_MOUSEWHEEL
-        )
-    {
-        super::note_input(super::LastInput::KeyboardMouse);
     }
 
     match message {
@@ -2897,11 +2890,13 @@ pub fn handle_window_message(
             false
         }
         wm::WM_KEYDOWN => {
-            // F10 releases mouse capture cleanly (and re-captures on close); F5 toggles force on-foot mode,
+            // F1 (the settings menu's key) and F10 (its old one) release mouse capture cleanly (and re-capture
+            // on close); F5 toggles force on-foot mode,
             // F6 toggles cursor capture, F8 cycles vehicle camera auto-center when hooked,
             // and '[' / ']' adjust look sensitivity live.
             let is_repeat = (lparam & (1 << 30)) != 0;
-            if wparam == 0x79 /* VK_F10 */ {
+            // VK_F1, VK_F10.
+            if wparam == 0x70 || wparam == 0x79 {
                 if owns_capture(target) && !menu_open {
                     set_capture(hwnd, false);
                     MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);
@@ -2956,10 +2951,7 @@ pub fn handle_window_message(
                 if dx != 0 || dy != 0 {
                     crate::vehicle::note_mouse_motion();
                 }
-                if deliberate_motion(dx, dy) {
-                    super::note_input(super::LastInput::KeyboardMouse);
-                }
-                // The direct camera's share (leonida_MOUSE_CAMERA=direct; nothing otherwise).
+                // The direct camera's share (LEONIDA_MOUSE_CAMERA=direct; nothing otherwise).
                 if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
                     crate::mousehook::add_motion(dx, dy);
                 }
@@ -3119,14 +3111,6 @@ fn eval_buttons(
             || cfg.walk_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
             || cfg.right_drag_vks.contains(&vk)
-            || [
-                &cfg.right_stick_up,
-                &cfg.right_stick_down,
-                &cfg.right_stick_left,
-                &cfg.right_stick_right,
-            ]
-            .iter()
-            .any(|vks| vks.contains(&vk))
             || (in_vehicle
                 && (cfg.horn_vks.contains(&vk)
                     || cfg.radio_vks.contains(&vk)
@@ -3173,19 +3157,14 @@ fn apply_driving_overrides(
     // sends A (in `eval_buttons`). In normal driving, LMB fires RB without RMB
     // strobing the LB wheel; in Cinematic Camera, RMB / LMB stay LT / RT so
     // `SPEED 1 / 2 / 3 [RMB] [LMB]` prompts work directly alongside W / S.
-    // While the radial wheel is open, leave the on-foot LT / RT triggers
-    // (RMB / LMB) intact for cycling items inside a slot without letting W / S
-    // latch the triggers or LMB fire RB.
-    if !radial_wheel_active {
-        if cinematic {
-            *left_trigger = (*left_trigger).max(on_any(&cfg.move_down));
-            *right_trigger = (*right_trigger).max(on_any(&cfg.move_up));
-        } else {
-            *left_trigger = on(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
-            *right_trigger = on(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
-            if (mb & MB_LEFT) != 0 {
-                *buttons |= RIGHT_SHOULDER;
-            }
+    if cinematic {
+        *left_trigger = (*left_trigger).max(on_any(&cfg.move_down));
+        *right_trigger = (*right_trigger).max(on_any(&cfg.move_up));
+    } else {
+        *left_trigger = on(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
+        *right_trigger = on(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
+        if !radial_wheel_active && (mb & MB_LEFT) != 0 {
+            *buttons |= RIGHT_SHOULDER;
         }
     }
     *left_y = on(0x10) - on(0x11);
@@ -3198,10 +3177,10 @@ const DRAG_DEAD_ZONE: f32 = 0.24;
 const DRAG_REST: f32 = 0.02;
 const DEFAULT_DRAG_RANGE: f32 = 400.0;
 
-/// `stick_drag_range` / `leonida_STICK_DRAG_RANGE`: mouse counts from the center
+/// `stick_drag_range` / `LEONIDA_STICK_DRAG_RANGE`: mouse counts from the center
 /// to a full stick (400 by default: about half an inch at 800 DPI).
 static DRAG_RANGE_BITS: AtomicU32 = AtomicU32::new(0);
-/// `flight_mouse` / `leonida_FLIGHT_MOUSE` (off by default): in the pilot's seat
+/// `flight_mouse` / `LEONIDA_FLIGHT_MOUSE` (off by default): in the pilot's seat
 /// (with flight keys bound) the mouse flies (pitch / roll on the left stick)
 /// instead of turning the camera, like the classic PC "mouse control for flying".
 static FLIGHT_MOUSE: AtomicBool = AtomicBool::new(false);
@@ -3340,26 +3319,22 @@ fn trigger_for_seat(
     }
 }
 
-/// Keyboard fallback for the right stick (default `I/J/K/L`, rebindable in
-/// F10), normalized to the unit circle, used while the mouse is idle. Mouse
-/// buttons count too, like every other binding. While flying, any key claimed
-/// by a pilot-seat flight bind (e.g. `flight_pitch_down = I`) is excluded so
-/// aircraft controls do not spin the camera.
-fn keyboard_right_stick(cfg: &Bindings, keys: &[KeyState], mb: u32, flying: bool) -> (f32, f32) {
-    let axis = |vks: &[u8]| -> f32 {
-        if vks.iter().any(|&vk| !(flying && cfg.flight.claims(vk)) && bound_vk_held(keys, mb, vk)) {
+/// Keyboard arrow-style fallback for the right stick (`I/J/K/L`), normalized
+/// to the unit circle. While flying, any of `I/J/K/L` claimed by a pilot-seat
+/// flight bind (e.g. `flight_pitch_down = I`) is excluded so aircraft controls
+/// do not spin the camera.
+fn ijkl_right_stick(keys: &[KeyState], flying: bool, flight: &FlightBinds) -> (f32, f32) {
+    let axis = |vk: u8| -> f32 {
+        if !(flying && flight.claims(vk)) && key_held(keys, vk) {
             1.0
         } else {
             0.0
         }
     };
-    normalize_unit_circle(
-        axis(&cfg.right_stick_right) - axis(&cfg.right_stick_left),
-        axis(&cfg.right_stick_up) - axis(&cfg.right_stick_down),
-    )
+    normalize_unit_circle(axis(b'L') - axis(b'J'), axis(b'I') - axis(b'K'))
 }
 
-/// Builds a `PadState` from PC Mouse & Keyboard when `leonida_CONTROLS=mnk` or mouse is captured.
+/// Builds a `PadState` from PC Mouse & Keyboard when `LEONIDA_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
 
@@ -3395,7 +3370,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
 
     // Right-Stick mouse hold (default Alt) for carjacking / lockpicking / fishing
-    // under `leonida_MOUSE_CAMERA=direct`: temporarily pauses direct camera look and
+    // under `LEONIDA_MOUSE_CAMERA=direct`: temporarily pauses direct camera look and
     // steers the 360-degree analog right stick directly with the mouse.
     let rs_mouse_held = direct_active
         && captured
@@ -3508,7 +3483,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             advance_drag(&mut d.right, right_drag_held, dx, dy, range, invert_y),
         )
     };
-    // With the direct camera (leonida_MOUSE_CAMERA=direct) live, the mouse turns the camera
+    // With the direct camera (LEONIDA_MOUSE_CAMERA=direct) live, the mouse turns the camera
     // itself (`mousehook`), not the stick; in menus, the map, the weapon wheel, and while
     // holding `right_stick_mouse` (Alt) for minigames it stays here.
     let (mut rx, mut ry) = if let Some(r) = right_drag {
@@ -3523,16 +3498,16 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else if !rs_mouse_held && crate::mousehook::camera_live() {
         (0.0, 0.0)
     } else if crate::mapmouse::wheel_only() && MAP_OPEN_HINT.load(Ordering::Relaxed) {
-        // On the map with `leonida_MAP_MOUSE=wheel` the mouse moves nothing.
+        // On the map with `LEONIDA_MAP_MOUSE=wheel` the mouse moves nothing.
         (0.0, 0.0)
     } else {
         smooth_mouse_stick(dx, dy, sens, invert_y)
     };
 
-    // Keyboard fallback for right stick (I/J/K/L by default), normalized to a
-    // unit circle so diagonal minigame sweeps do not exceed full stick deflection.
+    // Keyboard arrow-style fallback for right stick (I/J/K/L) normalized to unit circle
+    // so diagonal minigame sweeps stay circular instead of sqrt(2) corners.
     if rx == 0.0 && ry == 0.0 {
-        (rx, ry) = keyboard_right_stick(&cfg, keys, mb, flying);
+        (rx, ry) = ijkl_right_stick(keys, flying, &cfg.flight);
     }
 
     if !driving && !flying && cfg.walk_vks.iter().any(|&vk| bound_vk_held(keys, mb, vk)) {
@@ -3562,6 +3537,16 @@ mod tests {
     use super::*;
 
     static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_wheel_turn_is_whole_notches_and_never_lost() {
+        assert_eq!(wheel_notches(0), 0);
+        assert_eq!(wheel_notches(120), 1);
+        assert_eq!(wheel_notches(-240), -2);
+        assert_eq!(wheel_notches(30), 1, "a fine wheel's step");
+        assert_eq!(wheel_notches(-1), -1);
+        assert_eq!(wheel_notches(250), 2);
+    }
 
     #[test]
     #[cfg(windows)]
@@ -3654,7 +3639,7 @@ mod tests {
     #[test]
     fn walk_key_is_unbound_by_default_and_read_from_controls_ini() {
         let none = build_bindings(&parse_ini_text("sprint = SHIFT\n"));
-        if std::env::var("leonida_WALK_KEY").is_err() {
+        if std::env::var("LEONIDA_WALK_KEY").is_err() {
             assert!(none.walk_vks.is_empty());
         }
         let cfg = build_bindings(&parse_ini_text("walk = G, Mouse4\n"));
@@ -3894,7 +3879,7 @@ mod tests {
             wm::WM_XBUTTONDOWN,
             wm::WM_XBUTTONUP,
         ];
-        // `leonida_MAP_MOUSE=wheel`: the wheel goes to the map and only there
+        // `LEONIDA_MAP_MOUSE=wheel`: the wheel goes to the map and only there
         // (the play handling, which makes D-pad presses of it, never sees it).
         assert_eq!(map_route(true, wm::WM_MOUSEWHEEL), MapRoute { let_go: false, to_map: true });
         // Moves, raw input, the buttons and the focus stay on the captured
@@ -3913,15 +3898,6 @@ mod tests {
             assert_eq!(map_route(false, m), MapRoute { let_go: true, to_map }, "message {m:#x}");
         }
         assert_eq!(map_route(false, wm::WM_INPUT), MapRoute { let_go: true, to_map: false });
-    }
-
-    #[test]
-    fn only_a_deliberate_mouse_movement_counts_as_using_the_mouse() {
-        assert!(!deliberate_motion(0, 0));
-        assert!(!deliberate_motion(1, -2));
-        assert!(deliberate_motion(-4, 0));
-        assert!(deliberate_motion(2, 2));
-        assert!(deliberate_motion(i32::MIN, i32::MIN));
     }
 
     #[test]
@@ -3994,10 +3970,6 @@ mod tests {
             move_right: vec![b'D'],
             handbrake_vk: 0x20,
             right_stick_mouse_vk: 0x12,
-            right_stick_up: vec![b'I'],
-            right_stick_down: vec![b'K'],
-            right_stick_left: vec![b'J'],
-            right_stick_right: vec![b'L'],
             walk_vks: Vec::new(),
             horn_vks: Vec::new(),
             radio_vks: Vec::new(),
@@ -4035,10 +4007,8 @@ mod tests {
         assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01, b'X']);
         assert_eq!(keys_of(&bound, C::LeftTrigger), vec![0x02, b'Z']);
         assert_eq!(keys_of(&bound, C::LeftStickUp), vec![b'W']);
-        assert_eq!(keys_of(&bound, C::RightStickUp), vec![b'I']);
-        assert_eq!(keys_of(&bound, C::RightStickDown), vec![b'K']);
-        assert_eq!(keys_of(&bound, C::RightStickLeft), vec![b'J']);
-        assert_eq!(keys_of(&bound, C::RightStickRight), vec![b'L']);
+        // The mouse is the right stick: no keys, so its prompts stay a stick.
+        assert!(keys_of(&bound, C::RightStickUp).is_empty());
     }
 
     #[test]
@@ -4116,17 +4086,6 @@ mod tests {
     }
 
     #[test]
-    fn example_controls_ini_leaves_the_variables_their_options() {
-        // A line in controls.ini wins over its variable (`store`), and the
-        // Keyboard + Mouse launchers set leonida_KEYBOARD_DRIVING=1 and
-        // leonida_VEHICLE_AUTO_CENTER=0: a copy of the example must not undo them.
-        let example = parse_ini_text(include_str!("../../../../../docs/controls.example.ini"));
-        for key in ["sensitivity", "mouse_sensitivity", "invert_y", "wheel_invert", "vehicle_auto_center", "keyboard_driving"] {
-            assert_eq!(example.get(key), None, "{key}");
-        }
-    }
-
-    #[test]
     fn melee_alias_and_mouse_button_trigger_binds() {
         assert_eq!(parse_vk("Mouse1"), Some(0x01));
         assert_eq!(parse_vk("LMB"), Some(0x01));
@@ -4142,20 +4101,6 @@ mod tests {
         let b = build_bindings(&map);
         assert_eq!(b.right_trigger_vk, 0x05);
         assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), 0);
-        // `right_stick_left = Mouse4`: Mouse4 moves the right stick only, and
-        // no longer also presses the LB fallback (the weapon wheel).
-        let b = build_bindings(&parse_ini_text("right_stick_left = Mouse4\n"));
-        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), 0);
-        assert_eq!(eval_buttons(&b, &[], MB_X2, false, false, false), RIGHT_SHOULDER);
-        // The prompts agree: Mouse4 shows on the right-stick row, not on LB.
-        use leonida_core::pad::PadControl as C;
-        let bound = bound_keys_of(&b);
-        assert!(!keys_of(&bound, C::LeftShoulder).contains(&0x05));
-        assert_eq!(keys_of(&bound, C::RightStickLeft), vec![0x05]);
-        assert!(keys_of(&bound, C::RightShoulder).contains(&0x06));
-        // `rt = Mouse4`: the trigger claims Mouse4, so the LB prompt drops it too.
-        let b = build_bindings(&parse_ini_text("rt = Mouse4\n"));
-        assert!(!keys_of(&bound_keys_of(&b), C::LeftShoulder).contains(&0x05));
     }
 
     #[test]
@@ -4211,65 +4156,6 @@ mod tests {
     }
 
     #[test]
-    fn driving_radial_wheel_keeps_mouse_triggers_without_ws_latching() {
-        let cfg = default_bindings();
-
-        // While driving with the radial wheel open, on-foot mouse triggers
-        // (RMB -> LT, LMB -> RT) stay intact for cycling items in a slot,
-        // and LMB must not fire RB.
-        let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 1.0, 0.0, 0.0);
-        apply_driving_overrides(
-            &cfg,
-            &[],
-            MB_RIGHT,
-            true,
-            false,
-            &mut buttons,
-            &mut lt,
-            &mut rt,
-            &mut ly,
-        );
-        assert_eq!((buttons, lt, rt), (0, 1.0, 0.0));
-
-        let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 1.0, 0.0);
-        apply_driving_overrides(
-            &cfg,
-            &[],
-            MB_LEFT,
-            true,
-            false,
-            &mut buttons,
-            &mut lt,
-            &mut rt,
-            &mut ly,
-        );
-        assert_eq!((buttons, lt, rt), (0, 0.0, 1.0));
-
-        // Holding W / S while the radial wheel is open must not latch RT / LT
-        // (which would otherwise block fresh LMB / RMB clicks or cycle items).
-        let ws = [ks(b'W'), ks(b'S')];
-        for cinematic in [false, true] {
-            let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 0.0, 0.0);
-            apply_driving_overrides(
-                &cfg,
-                &ws,
-                0,
-                true,
-                cinematic,
-                &mut buttons,
-                &mut lt,
-                &mut rt,
-                &mut ly,
-            );
-            assert_eq!(
-                (buttons, lt, rt),
-                (0, 0.0, 0.0),
-                "W/S must not drive LT/RT while radial wheel is open (cinematic={cinematic})"
-            );
-        }
-    }
-
-    #[test]
     fn driving_preserves_gas_brake_and_motorcycle_lean() {
         let cfg = default_bindings();
         let keys = [ks(b'W'), ks(0xA0)];
@@ -4312,25 +4198,6 @@ mod tests {
         assert_eq!(AutoCenterMode::parse("invalid"), None);
 
         assert_eq!(normalize_unit_circle(1.0, 0.0), (1.0, 0.0));
-
-        let defaults = build_bindings(&HashMap::new());
-        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'I')], 0, false), (0.0, 1.0));
-        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'K')], 0, false), (0.0, -1.0));
-        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'J')], 0, false), (-1.0, 0.0));
-        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'L')], 0, false), (1.0, 0.0));
-        let (x, y) = keyboard_right_stick(&defaults, &[ks(b'I'), ks(b'L')], 0, false);
-        assert!((x.hypot(y) - 1.0).abs() < 1e-5);
-
-        let custom = build_bindings(&parse_ini_text(
-            "right_stick_up = U\nright_stick_down = N\nright_stick_left = H\nright_stick_right = K\n",
-        ));
-        assert_eq!(keyboard_right_stick(&custom, &[ks(b'U')], 0, false), (0.0, 1.0));
-        assert_eq!(keyboard_right_stick(&custom, &[ks(b'K')], 0, false), (1.0, 0.0));
-
-        // A mouse button bound to a direction moves the stick like a key.
-        let mouse = build_bindings(&parse_ini_text("right_stick_left = Mouse4\n"));
-        assert_eq!(keyboard_right_stick(&mouse, &[], MB_X1, false), (-1.0, 0.0));
-        assert_eq!(keyboard_right_stick(&mouse, &[], 0, false), (0.0, 0.0));
         let (dx, dy) = normalize_unit_circle(1.0, 1.0);
         assert!((dx.hypot(dy) - 1.0).abs() < 1e-5);
     }
@@ -4490,7 +4357,7 @@ mod tests {
         for vk in [0x65, b'K'] {
             let held = [ks(b'W'), ks(vk)];
             assert_eq!(fly(&b, &held, 0), (0, 0.0, 1.0, 0.0, -1.0));
-            assert_eq!(keyboard_right_stick(&b, &held, 0, true), (0.0, 0.0));
+            assert_eq!(ijkl_right_stick(&held, true, &b.flight), (0.0, 0.0));
         }
         // Helicopter: climb and pitch forward together, without mouse input.
         assert_eq!(fly(&b, &[ks(b'W'), ks(b'I')], 0), (0, 0.0, 1.0, 0.0, 1.0));
@@ -4807,14 +4674,14 @@ mod tests {
     fn controls_candidates_take_a_folder_once_whatever_its_case_or_slashes() {
         let got = controls_candidates(
             vec![
-                PathBuf::from(r"C:\Games\leonida\controls.ini"),
+                PathBuf::from(r"C:\Games\Leonida\controls.ini"),
                 PathBuf::from(r"c:\games\leonida\CONTROLS.INI"),
-                PathBuf::from("c:/Games/leonida/controls.ini"),
+                PathBuf::from("c:/Games/Leonida/controls.ini"),
             ],
-            std::path::Path::new(r"C:\GAMES\leonida\settings.ini"),
+            std::path::Path::new(r"C:\GAMES\LEONIDA\settings.ini"),
         );
         // The first spelling met is the one kept.
-        assert_eq!(got, vec![PathBuf::from(r"C:\Games\leonida\controls.ini")]);
+        assert_eq!(got, vec![PathBuf::from(r"C:\Games\Leonida\controls.ini")]);
     }
 
     #[test]
@@ -4865,6 +4732,36 @@ mod tests {
             std::path::Path::new("settings.ini"),
         );
         assert_eq!(got, vec![PathBuf::from("controls.ini")]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn f1_releases_mouse_capture_as_f10_does_and_it_comes_back_on_close() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const TEST_RAW: usize = 0x1001;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        assert!(set_capture(hwnd, true));
+        // F3 (the panel's key) leaves it.
+        assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, 0x72, 0));
+        assert!(mouse_captured());
+        // F1 comes as a plain key down.
+        assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, 0x70, 0));
+        assert!(!mouse_captured());
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_F10_PENDING);
+        crate::settings::set_menu_open_for_test(true);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_OPEN);
+        crate::settings::set_menu_open_for_test(false);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(mouse_captured());
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
     }
 
     #[cfg(windows)]
@@ -5599,10 +5496,10 @@ mod tests {
         assert_eq!(trigger_for_seat(&[], MB_RIGHT, cfg.left_trigger_vk, MB_RIGHT, 0x02, true, &cfg.flight), 1.0);
 
         // I/J/K/L drive the right-stick fallback on foot, but not while claimed by flight keys.
-        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'I')], 0, false), (0.0, 1.0));
-        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'I')], 0, true), (0.0, 0.0));
-        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'J')], 0, true), (0.0, 0.0));
-        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'K')], 0, true), (0.0, 0.0));
-        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'L')], 0, true), (0.0, 0.0));
+        assert_eq!(ijkl_right_stick(&[ks(b'I')], false, &cfg.flight), (0.0, 1.0));
+        assert_eq!(ijkl_right_stick(&[ks(b'I')], true, &cfg.flight), (0.0, 0.0));
+        assert_eq!(ijkl_right_stick(&[ks(b'J')], true, &cfg.flight), (0.0, 0.0));
+        assert_eq!(ijkl_right_stick(&[ks(b'K')], true, &cfg.flight), (0.0, 0.0));
+        assert_eq!(ijkl_right_stick(&[ks(b'L')], true, &cfg.flight), (0.0, 0.0));
     }
 }

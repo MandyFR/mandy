@@ -12,19 +12,19 @@
 
 use std::path::Path;
 
-/// The release this executable was built as (`leonida_BUILD` at compile time),
+/// The release this executable was built as (`LEONIDA_BUILD` at compile time),
 /// or "dev".
 pub fn build_name() -> &'static str {
-    match option_env!("leonida_BUILD") {
+    match option_env!("LEONIDA_BUILD") {
         Some(name) if !name.trim().is_empty() => name.trim(),
         _ => "dev",
     }
 }
 
-/// The source commit `build.rs` found (`leonida_COMMIT`, else git's), or
+/// The source commit `build.rs` found (`LEONIDA_COMMIT`, else git's), or
 /// "unknown".
 pub fn commit() -> &'static str {
-    match option_env!("leonida_COMMIT_BUILT") {
+    match option_env!("LEONIDA_COMMIT_BUILT") {
         Some(commit) if !commit.trim().is_empty() => commit.trim(),
         _ => "unknown",
     }
@@ -50,7 +50,7 @@ fn flavor(build: &str) -> &'static str {
 
 /// `leonida ...`: the build's name, its release line and its commit.
 fn leonida_line(build: &str, commit: &str) -> String {
-    format!("leonida           build {build} ({}), commit {commit}", flavor(build))
+    format!("leonida        build {build} ({}), commit {commit}", flavor(build))
 }
 
 /// `exe ...`: the program's size and SHA-256, to compare with a release's
@@ -381,21 +381,21 @@ mod tests {
             memory: Some((32 << 30, 40 << 30)),
         };
         let env = [
-            ("leonida_PROMPTS".to_owned(), "keys".to_owned()),
+            ("LEONIDA_PROMPTS".to_owned(), "keys".to_owned()),
             ("PATH".to_owned(), r"C:\Windows".to_owned()),
-            ("leonida_DATA_DIR".to_owned(), r"D:\Users\Somebody\leonida\data".to_owned()),
-            ("leonida_CONTROLS".to_owned(), "mnk".to_owned()),
+            ("LEONIDA_DATA_DIR".to_owned(), r"D:\Users\Somebody\Leonida\data".to_owned()),
+            ("LEONIDA_CONTROLS".to_owned(), "mnk".to_owned()),
         ];
         let lines = lines("v1.3.0-amd", "0123456789ab", Some((3, sha256(b"abc"))), &system, "--console series-s --execute", &env);
         assert_eq!(
             lines,
             [
-                "leonida           build v1.3.0-amd (AMD build), commit 0123456789ab",
+                "leonida        build v1.3.0-amd (AMD build), commit 0123456789ab",
                 "exe            leonida.exe 3 bytes, SHA-256 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
                 "os             Windows 10.0 build 26100",
                 "cpu            AMD Ryzen 7 7800X3D 8-Core Processor, 16 logical processors",
                 "memory         32768 MB of RAM; commit limit 40960 MB (RAM and page file)",
-                "launch         --console series-s --execute; leonida_CONTROLS=mnk leonida_DATA_DIR=<path> leonida_PROMPTS=keys",
+                "launch         --console series-s --execute; LEONIDA_CONTROLS=mnk LEONIDA_DATA_DIR=<path> LEONIDA_PROMPTS=keys",
             ]
         );
         // Every line keeps the log's column: a name, then text from column 16.
@@ -431,7 +431,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "leonida           build dev (a development build, not a release), commit unknown",
+                "leonida        build dev (a development build, not a release), commit unknown",
                 "exe            leonida.exe could not be read for its SHA-256",
                 "os             version unknown",
                 "cpu            model unknown",

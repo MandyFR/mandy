@@ -28,6 +28,8 @@ fn host_gpu_failed(what: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     super::gameinput::shutdown();
     leonida_loader::log_crash(&format!("leonida: host GPU failure: {what}"));
+    // The pipelines noted in the last seconds, for the next run (Mandy's).
+    leonida_gpu::pipeline::known::flush_on_gpu_failure();
     const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
     // SAFETY: ends our own process.
     unsafe { TerminateProcess(GetCurrentProcess(), DXGI_ERROR_DEVICE_REMOVED) };
@@ -37,15 +39,29 @@ fn host_gpu_failed(what: &str) -> ! {
 /// Keeps the host's translations of the title's shaders in `dir` (a
 /// folder of the cache) across runs, and its compiled pipelines in
 /// `pipelines` (beside it, `<cache>/pipelines`, unless the user names
-/// another folder: `leonida_PIPELINE_CACHE_DIR`).
+/// another folder: `LEONIDA_PIPELINE_CACHE_DIR`).
 pub fn use_shader_cache(dir: std::path::PathBuf, pipelines: std::path::PathBuf) {
     leonida_gpu::pipeline::use_pipeline_cache(pipelines);
     leonida_gpu::shader_cache::use_shader_cache(dir);
 }
 
+/// Translates `container` into the cache ([`use_shader_cache`]) ahead of
+/// any run: whether it was there already, or why it does not translate.
+pub fn precompile(container: &[u8]) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        leonida_gpu::shader_cache::precompile(container)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = container;
+        Err("no host".into())
+    }
+}
+
 pub use leonida_gpu::pipeline::{
-    configure_graphics_pipeline_residency, render_phases_hooked, save_pipeline_cache, stacks_at_stall,
-    wait_until_all_made,
+    configure_graphics_pipeline_residency, render_phases_built, render_phases_hooked,
+    save_pipeline_cache, stacks_at_stall,
 };
 /// Our own compiled shaders in place of translations, for the run's start and the offline
 /// translator.

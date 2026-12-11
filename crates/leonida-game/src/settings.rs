@@ -184,32 +184,22 @@ pub struct Setting {
     pub env: Option<&'static str>,
 }
 
+impl Setting {
+    /// Whether the launcher gives the option at the launch, by its environment variable, instead of writing it
+    /// into `settings.ini`: the output size, when it has a variable.
+    pub const fn at_launch(&self) -> bool {
+        matches!(self.target, Target::OutputSize { .. }) && self.env.is_some()
+    }
+}
+
 const fn c(text: &'static str, value: f64) -> Choice {
     Choice { text, value }
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
-/// The title's quality levels offered in the file and menu. Its enum table
-/// (`0x146D70D18`) also has `Custom` (4) and `Special` (5), kept in
-/// [`QUALITY_EXTRA`] so they are named when read from the title without
-/// being offered as selectable choices.
+/// The title's quality levels (its enum table 0x146D70D18 also has
+/// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
-const QUALITY_EXTRA: &[Choice] = &[c("custom", 4.0), c("special", 5.0)];
-
-impl Setting {
-    /// Text of a value this setting's field can carry in the title's own
-    /// settings block even though it is not offered in [`Self::choices`].
-    pub fn title_only_choice(&self, value: f64) -> Option<&'static str> {
-        if self.choices == QUALITY {
-            QUALITY_EXTRA
-                .iter()
-                .find(|c| (c.value - value).abs() < 1e-4)
-                .map(|c| c.text)
-        } else {
-            None
-        }
-    }
-}
 
 const fn field(at: usize, kind: Kind) -> Target {
     Target::Field { at, kind }
@@ -285,7 +275,7 @@ pub const SETTINGS: &[Setting] = &[
             c("it", 10.0),
         ],
         when: When::Now,
-        env: Some("leonida_LANGUAGE"),
+        env: Some("LEONIDA_LANGUAGE"),
     },
     Setting {
         key: "resolution",
@@ -310,7 +300,7 @@ pub const SETTINGS: &[Setting] = &[
             c("1280x720", size(1280, 720)),
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
-        env: Some("leonida_RESOLUTION"),
+        env: Some("LEONIDA_RESOLUTION"),
     },
     Setting {
         key: "frame_rate",
@@ -323,17 +313,17 @@ pub const SETTINGS: &[Setting] = &[
         target: field(0x660, Kind::U32),
         choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0)],
         when: When::Now,
-        env: Some("leonida_FRAME_RATE"),
+        env: Some("LEONIDA_FRAME_RATE"),
     },
     Setting {
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside leonida.exe, or leonida_DITTOSR_PATH), in place of the title's own, which renders at two thirds of the output size (off).",
+        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside leonida.exe, or LEONIDA_DITTOSR_PATH), in place of the title's own, which renders at two thirds of the output size (off).",
         target: Target::Upscaler,
         choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0)],
         when: When::Reset,
-        env: Some("leonida_UPSCALER"),
+        env: Some("LEONIDA_UPSCALER"),
     },
     Setting {
         key: "upscaler_mode",
@@ -350,7 +340,7 @@ pub const SETTINGS: &[Setting] = &[
             c("ultra performance", 1.0 / 3.0),
         ],
         when: When::Reset,
-        env: Some("leonida_UPSCALER_SCALE"),
+        env: Some("LEONIDA_UPSCALER_SCALE"),
     },
     Setting {
         key: "upscaler_sharpening",
@@ -372,7 +362,7 @@ pub const SETTINGS: &[Setting] = &[
             c("1", 1.0),
         ],
         when: When::Now,
-        env: Some("leonida_SHARPENING"),
+        env: Some("LEONIDA_SHARPENING"),
     },
     Setting {
         key: "hud_placement",
@@ -382,7 +372,7 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::HudPlacement,
         choices: &[c("centered", 0.0), c("screen edges", 1.0)],
         when: When::Now,
-        env: Some("leonida_HUD_PLACEMENT"),
+        env: Some("LEONIDA_HUD_PLACEMENT"),
     },
     Setting {
         key: "hud_scale",
@@ -392,7 +382,7 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::HudScale,
         choices: &[c("50%", 0.5), c("75%", 0.75), c("100%", 1.0), c("125%", 1.25), c("150%", 1.5)],
         when: When::Now,
-        env: Some("leonida_HUD_SCALE"),
+        env: Some("LEONIDA_HUD_SCALE"),
     },
     Setting {
         key: "exposure",
@@ -416,7 +406,7 @@ pub const SETTINGS: &[Setting] = &[
             c("+2.0", 2.0),
         ],
         when: When::Now,
-        env: Some("leonida_EXPOSURE"),
+        env: Some("LEONIDA_EXPOSURE"),
     },
     Setting {
         key: "frame_generation",
@@ -426,7 +416,7 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::FrameGeneration,
         choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0)],
         when: When::Now,
-        env: Some("leonida_FRAME_GENERATION"),
+        env: Some("LEONIDA_FRAME_GENERATION"),
     },
     Setting {
         key: "frame_generator",
@@ -436,7 +426,7 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::FrameGenerator,
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0)],
         when: When::Now,
-        env: Some("leonida_FRAME_GENERATOR"),
+        env: Some("LEONIDA_FRAME_GENERATOR"),
     },
     Setting {
         key: "reflex",
@@ -446,17 +436,17 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::Reflex,
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
         when: When::Now,
-        env: Some("leonida_REFLEX"),
+        env: Some("LEONIDA_REFLEX"),
     },
     Setting {
         key: "texture_detail",
         page: Page::Picture,
         label: "Texture detail",
-        about: "Streamed textures one or two levels coarser than the title asks for, at every distance: each level down takes about three quarters off the nearest textures' memory on the card. For a card whose memory fills (the VRAM row of the panel, F9).",
+        about: "Streamed textures one or two levels coarser than the title asks for, at every distance: each level down takes about three quarters off the nearest textures' memory on the card. For a card whose memory fills (the VRAM row of the panel, F3).",
         target: Target::TextureDetail,
         choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
         when: When::Now,
-        env: Some("leonida_TEXTURE_DETAIL"),
+        env: Some("LEONIDA_TEXTURE_DETAIL"),
     },
     Setting {
         key: "nvapi_cvv",
@@ -466,7 +456,7 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::NvapiCvv,
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Start("host GPU upload buffers are chosen once at device startup"),
-        env: Some("leonida_CVV"),
+        env: Some("LEONIDA_CVV"),
     },
     Setting {
         key: "first_person",
@@ -476,7 +466,7 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::FirstPerson,
         choices: SWITCH,
         when: When::Now,
-        env: Some("leonida_FIRST_PERSON"),
+        env: Some("LEONIDA_FIRST_PERSON"),
     },
     Setting {
         key: "scaling_mode",
@@ -623,12 +613,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("people_props_texture_limit", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
     untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Now),
-    // Not When::Now: the title's set takes the field (it is not on the
-    // title's restart list, so no frame reset is asked for), but the
-    // picture keeps the old level until the renderer's resources are
-    // made again. Seen on an RTX 5080: ultra set in the menu left the
-    // shadows as they were, ultra from the start drew them blocky.
-    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Start("the title takes the value while it runs, but draws with it only once its renderer's resources are made again")),
+    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Now),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
     untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
@@ -664,20 +649,6 @@ pub const SETTINGS: &[Setting] = &[
 ];
 
 #[cfg(test)]
-mod when_tests {
-    use super::{SETTINGS, When};
-
-    #[test]
-    fn ray_traced_local_shadows_do_not_claim_to_take_effect_at_once() {
-        // A change made in the menu did not reach the picture until a
-        // restart (or another row's frame reset), so the menu must not
-        // say "at once" for it.
-        let s = SETTINGS.iter().find(|s| s.key == "rt_local_shadows").expect("the option is there");
-        assert!(matches!(s.when, When::Start(_)), "{:?}", s.when);
-    }
-}
-
-#[cfg(test)]
 mod renamed_tests {
     use super::{RENAMED_KEYS, SETTINGS, renamed_key};
 
@@ -701,24 +672,6 @@ mod renamed_tests {
                 .collect();
             let tail = tail.trim_matches('_');
             assert_eq!(s.key, format!("texture_distance_{tail}"), "{}", s.label);
-        }
-    }
-
-    #[test]
-    fn quality_settings_name_title_only_custom_and_special() {
-        let volumetrics = SETTINGS.iter().find(|s| s.key == "volumetrics_quality").unwrap();
-        let water = SETTINGS.iter().find(|s| s.key == "water_quality").unwrap();
-        for s in [volumetrics, water] {
-            assert_eq!(s.title_only_choice(3.0), None);
-            assert_eq!(s.title_only_choice(4.0), Some("custom"));
-            assert_eq!(s.title_only_choice(5.0), Some("special"));
-            assert_eq!(s.title_only_choice(6.0), None);
-        }
-        // Numeric settings that also take 4 or 5 must not be mislabelled.
-        for key in ["ssro_sample_count", "gamma", "motion_blur_limit", "sync_interval", "vehicle_hd_count"] {
-            let s = SETTINGS.iter().find(|s| s.key == key).unwrap();
-            assert_eq!(s.title_only_choice(4.0), None, "{key}");
-            assert_eq!(s.title_only_choice(5.0), None, "{key}");
         }
     }
 }

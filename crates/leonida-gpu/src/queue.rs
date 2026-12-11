@@ -1288,6 +1288,9 @@ extern "system" fn present(
     if let Some(hook) = ON_PRESENT.get() {
         hook();
     }
+    // `LEONIDA_AB`: the phase's frame, and the next phase's switches at its start.
+    #[cfg(feature = "diagnostics")]
+    crate::ab::presented(|_, _, _| {});
     // The profiler's frame: from present to present.
     leonida_tracy::frame_mark();
     S_OK
@@ -1927,7 +1930,7 @@ mod tests {
         use std::time::{Duration, Instant};
         const LANDING: Duration = Duration::from_millis(150);
         crate::host::host().expect("a D3D12 device");
-        assert!(crate::host::late(), "flights are settled only with late submission (leonida_GPU_TIMING unset)");
+        assert!(crate::host::late(), "flights are settled only with late submission (LEONIDA_GPU_TIMING unset)");
         crate::host::set_line_landing(true);
         let landed = std::thread::spawn(|| {
             std::thread::sleep(LANDING);

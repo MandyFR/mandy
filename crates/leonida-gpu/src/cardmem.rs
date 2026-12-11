@@ -186,12 +186,6 @@ pub(crate) fn figures() -> Option<Figures> {
     look().0
 }
 
-/// Last available sample for logging. Calling look here could refresh the
-/// budget and reset the allocation counters just to produce a report.
-pub(crate) fn last_figures() -> Option<Figures> {
-    LOOK.try_lock().ok()?.figures
-}
-
 /// The texture detail the player asked for (`leonida_game` `settings.rs`
 /// `Target::TextureDetail`): how many levels below the title's choice every
 /// streamed texture is asked for, 0 to 2. The title's own band choice is
@@ -264,10 +258,10 @@ pub(crate) fn may_place(bytes: u64) -> bool {
 /// title's resources share pages (`crate::poolheap`): on a card whose
 /// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
 /// so a card with room keeps a host copy of its own for each resource.
-/// `leonida_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
+/// `LEONIDA_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
 pub(crate) fn share_pool() -> bool {
     static ASKED: std::sync::LazyLock<Option<bool>> =
-        std::sync::LazyLock::new(|| match std::env::var("leonida_ALIAS_SHARE").as_deref() {
+        std::sync::LazyLock::new(|| match std::env::var("LEONIDA_ALIAS_SHARE").as_deref() {
             Ok("1") => Some(true),
             Ok("0") => Some(false),
             _ => None,

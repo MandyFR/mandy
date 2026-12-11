@@ -43,6 +43,12 @@ pub mod vehicle;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
+
+/// The book of pipelines the precompile before the title makes (`leonida warm`,
+/// `leonida first-start`), and the tags of its keys: Mandy's.
+pub use leonida_gpu::pipeline::known as known_pipelines;
+pub use leonida_gpu::pipeline::tags as pipeline_tags;
+
 pub use leonida_gpu::bvh;
 pub use leonida_gpu::cardmem;
 pub use leonida_gpu::cardzones;
@@ -57,7 +63,6 @@ pub use leonida_gpu::console;
 pub use leonida_gpu::copyback;
 pub use leonida_gpu::descriptor::translate_as_host;
 pub use leonida_gpu::reflex;
-pub use leonida_gpu::{fence::wait_on_address, opt_fence_wait};
 pub use modules::xmem::alias_pool_pages;
 pub use leonida_gpu::title_wc_heap;
 pub use leonida_gpu::wcdemand;

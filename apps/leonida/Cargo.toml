@@ -16,6 +16,8 @@ leonida-shader = { workspace = true, features = ["host"] }
 leonida-game.workspace = true
 # Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
 leonida-gpu.workspace = true
+leonida-lua.workspace = true
+leonida-menu.workspace = true
 mimalloc.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
@@ -25,7 +27,8 @@ clap.workspace = true
 walkdir.workspace = true
 leonida-tracy.workspace = true
 tracing.workspace = true
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }
+# Win32_System_JobObjects, Win32_Security, Win32_System_Threading: the job the precompile's processes are in (`warm.rs`).
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
@@ -41,7 +44,7 @@ diagnostics = [
 # thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
 # release and diag builds.
 tracy = ["leonida-tracy/tracy"]
-# NVIDIA's Aftermath on Windows (`leonida-gpu` `aftermath.rs`, `leonida_AFTERMATH`): built only
+# NVIDIA's Aftermath on Windows (`leonida-gpu` `aftermath.rs`, `LEONIDA_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["leonida-hle/aftermath"]
 

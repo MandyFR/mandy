@@ -23,7 +23,7 @@ jobs:
           exempt-issue-labels: 'pinned,confirmed,in-progress'
           stale-issue-message: >
             Friendly reminder: this issue is still waiting for logs (`bin\leonida.exe zip-logs`,
-            `logs\play.log`, or a `leonida_D3D12_DRED=1` log for GPU hangs). Please drag and drop
+            `logs\play.log`, or a `LEONIDA_D3D12_DRED=1` log for GPU hangs). Please drag and drop
             them here within 5 days or this issue will auto-close as incomplete (you can reopen
             anytime once logs are attached!).
           close-issue-message: >

@@ -26,7 +26,7 @@ use super::menu::{self, BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, 
 /// Where the cursor is in the new look.
 #[derive(Default)]
 pub(super) struct Place {
-    tab: usize,
+    pub(super) tab: usize,
     /// Per tab: the row picked (an index into the tab's rows).
     row: Vec<usize>,
     /// Asking whether to reset the tab's options to their defaults.
@@ -36,6 +36,8 @@ pub(super) struct Place {
     pub(super) choosing: Option<usize>,
     /// The last input came from a pad: its buttons are shown at the foot.
     pub(super) pad: bool,
+    /// What the mouse is over in the cards style (lit there).
+    pub(super) hover: Option<leonida_menu::settings::Spot>,
 }
 
 /// A row of a tab: an option (an index into the state's) or the menu's style.
@@ -61,14 +63,14 @@ pub(super) enum Item {
     KeyboardDriving,
 }
 
-struct Section {
-    title: &'static str,
+pub(super) struct Section {
+    pub(super) title: &'static str,
     items: Vec<Item>,
 }
 
-struct Tab {
-    name: &'static str,
-    sections: Vec<Section>,
+pub(super) struct Tab {
+    pub(super) name: &'static str,
+    pub(super) sections: Vec<Section>,
 }
 
 /// The tested options' places: tab, then its sections and their keys. A
@@ -97,11 +99,6 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.hud",
         &[
             ("look.section.indicators", &["+advisor"]),
-            (
-                "look.section.panels",
-                &["+panel_shown", "+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color"],
-            ),
-            ("look.section.panel_small", &["+panel_small_detail"]),
         ],
     ),
     (
@@ -149,7 +146,7 @@ fn untested_tab(key: &str) -> usize {
 }
 
 /// The tabs with the options there are, every option in one of them.
-fn tabs(s: &State) -> Vec<Tab> {
+pub(super) fn tabs(s: &State) -> Vec<Tab> {
     let find = |key: &str| s.opts.iter().position(|o| o.def.key == key);
     let mut placed = vec![false; s.opts.len()];
     let mut tabs: Vec<Tab> = LAYOUT
@@ -224,7 +221,7 @@ fn tabs(s: &State) -> Vec<Tab> {
     tabs
 }
 
-fn rows(tab: &Tab) -> Vec<Item> {
+pub(super) fn rows(tab: &Tab) -> Vec<Item> {
     tab.sections.iter().flat_map(|s| s.items.iter().copied()).collect()
 }
 
@@ -235,10 +232,10 @@ fn t(key: &str) -> &str {
 /// The new look's share of a press: `act`, the actions pressed or repeating.
 /// How many values a row has and the index of the one it has, in the order
 /// the help lists them; none for a row whose value is not chosen here.
-fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
+pub(super) fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     match *item {
         Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
-        Item::Style => Some((2, usize::from(menu::classic(s)))),
+        Item::Style => Some((menu::Style::ALL.len(), menu::style(s).index())),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
         Item::Heap => {
             let now = super::extra::asked().or(super::extra::heap().flatten());
@@ -253,18 +250,14 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
 }
 
 /// The row given its value `to`, an index as [`values_of`] counts.
-fn set_to(s: &mut State, item: Item, to: usize) {
+pub(super) fn set_to(s: &mut State, item: Item, to: usize) {
     match item {
         Item::Opt(o) => {
             if menu::index(s.opts[o].wanted) != to {
                 menu::change(s, o, menu::pick(to));
             }
         }
-        Item::Style => {
-            if (to == 1) != menu::classic(s) {
-                menu::switch_style(s);
-            }
-        }
+        Item::Style => menu::set_style(s, menu::Style::ALL[to]),
         Item::Text => menu::set_value(s, "text", (to != 0).then_some(TEXTS[to].0)),
         Item::Heap => {
             let mb = super::extra::HEAPS[to];
@@ -287,6 +280,57 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
         Item::Restart | Item::Export | Item::Import => {}
     }
+}
+
+/// The cursor put on row `row` of tab `tab` (a click on its card), out of a
+/// list being chosen from.
+pub(super) fn select(s: &mut State, tab: usize, row: usize) {
+    let n = tabs(s).len();
+    s.menu.look.row.resize(n, 0);
+    if tab < n {
+        s.menu.look.tab = tab;
+        s.menu.look.row[tab] = row;
+    }
+    s.menu.look.choosing = None;
+}
+
+/// Tab `tab` brought up (a click on its name), on the row it was left at.
+pub(super) fn select_tab(s: &mut State, tab: usize) {
+    let row = s.menu.look.row.get(tab).copied().unwrap_or(0);
+    select(s, tab, row);
+}
+
+/// The wheel turned `notches` (up positive): the cursor moves a row a notch,
+/// or a value of the list being chosen from, and stops at either end (where
+/// the keys go round). Whether it moved.
+pub(super) fn wheel(s: &mut State, notches: i32) -> bool {
+    let tabs = tabs(s);
+    let n = tabs.len();
+    if n == 0 || s.menu.look.ask_reset {
+        return false;
+    }
+    s.menu.look.row.resize(n, 0);
+    let tab = s.menu.look.tab.min(n - 1);
+    let list = rows(&tabs[tab]);
+    if list.is_empty() {
+        return false;
+    }
+    let at = s.menu.look.row[tab].min(list.len() - 1);
+    let step = |from: usize, len: usize| {
+        (from as i64 - i64::from(notches)).clamp(0, len as i64 - 1) as usize
+    };
+    let moved = if let Some(k) = s.menu.look.choosing {
+        let len = values_of(s, &list[at]).map_or(1, |(len, _)| len);
+        s.menu.look.choosing = Some(step(k, len));
+        s.menu.look.choosing != Some(k)
+    } else {
+        s.menu.look.row[tab] = step(at, list.len());
+        s.menu.look.row[tab] != at
+    };
+    if moved {
+        s.menu.note = None;
+    }
+    moved
 }
 
 /// The new look's share of a press: `act`, the actions pressed or repeating.
@@ -372,9 +416,10 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 }
             }
             Some(Item::Style) => {
-                if act & RESET == 0 || menu::classic(s) {
-                    menu::switch_style(s);
-                }
+                let now = menu::style(s).index();
+                let n = menu::Style::ALL.len();
+                let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
+                menu::set_style(s, menu::Style::ALL[to]);
             }
             Some(Item::Text) => {
                 let now = TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0);
@@ -458,7 +503,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
 
 /// A row's control at the right of the list.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Control {
+pub(super) enum Control {
     /// Off or on, as a switch.
     Switch(bool),
     /// One of a list: the value, its place ("2 / 5") and both arrows.
@@ -467,7 +512,7 @@ enum Control {
 
 /// A line of the list as it is laid out.
 #[derive(Clone)]
-enum Line {
+pub(super) enum Line {
     Heading(String),
     Row { label: String, value: String, values: Vec<String>, control: Control, dim: bool, pending: bool },
 }
@@ -475,37 +520,37 @@ enum Line {
 /// What the picture shows, read from the state under its lock, so that the
 /// painting (at the present) needs nothing of it.
 #[derive(Clone)]
-struct View {
+pub(super) struct View {
     chinese: bool,
     title: String,
     tabs: Vec<String>,
-    tab: usize,
-    lines: Vec<Line>,
-    picked: usize,
-    help_title: String,
-    help_text: String,
-    options: Vec<(String, bool)>,
+    pub(super) tab: usize,
+    pub(super) lines: Vec<Line>,
+    pub(super) picked: usize,
+    pub(super) help_title: String,
+    pub(super) help_text: String,
+    pub(super) options: Vec<(String, bool)>,
     /// The option the cursor is on while a value is chosen from the list.
     pub(super) choosing: Option<usize>,
-    notes: Vec<String>,
-    foot_note: Option<String>,
-    pad: bool,
-    ask_reset: bool,
+    pub(super) notes: Vec<String>,
+    pub(super) foot_note: Option<String>,
+    pub(super) pad: bool,
+    pub(super) ask_reset: bool,
     see: u8,
     /// The text's own scale (letters and button prompts, not the layout).
     text: f32,
-    words: Words,
+    pub(super) words: Words,
 }
 
 /// The look's own words in the language shown.
 #[derive(Clone)]
-struct Words {
+pub(super) struct Words {
     options: String,
     buttons: [(String, char); 5],
-    reset_title: String,
-    reset_text: String,
-    yes: String,
-    no: String,
+    pub(super) reset_title: String,
+    pub(super) reset_text: String,
+    pub(super) yes: String,
+    pub(super) no: String,
 }
 
 fn upper(text: &str, chinese: bool) -> String {
@@ -542,13 +587,20 @@ fn console_name(series_s: bool) -> &'static str {
     if series_s { "Xbox Series S" } else { "Xbox Series X" }
 }
 
-fn view(s: &State) -> View {
+/// Whether a start option (`super::extra::STARTS`) takes effect at once
+/// rather than at the next start.
+pub(super) fn start_is_live(key: &str) -> bool {
+    matches!(key, "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain")
+        || (key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
+}
+
+pub(super) fn view(s: &State) -> View {
     let chinese = leonida_core::i18n::language().starts_with("zh");
     let tabs = tabs(s);
     let tab = s.menu.look.tab.min(tabs.len() - 1);
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row.get(tab).copied().unwrap_or(0).min(list.len().saturating_sub(1));
-    let style_words = [t("look.menu_style.new").to_owned(), t("look.menu_style.classic").to_owned()];
+    let style_words = menu::Style::ALL.map(|st| t(&format!("look.menu_style.{}", st.name())).to_owned());
     let console_words = [console_name(false).to_owned(), console_name(true).to_owned()];
     let mut lines = Vec::new();
     let mut picked = 0;
@@ -564,7 +616,7 @@ fn view(s: &State) -> View {
             lines.push(match *item {
                 Item::Style => Line::Row {
                     label: t("look.menu_style.label").to_owned(),
-                    value: style_words[usize::from(menu::classic(s))].clone(),
+                    value: style_words[menu::style(s).index()].clone(),
                     values: style_words.to_vec(),
                     control: Control::Choice,
                     dim: false,
@@ -702,7 +754,7 @@ fn view(s: &State) -> View {
         Some(Item::Style) => (
             t("look.menu_style.label").to_owned(),
             t("look.menu_style.about").to_owned(),
-            vec![(style_words[0].clone(), !menu::classic(s)), (style_words[1].clone(), menu::classic(s))],
+            style_words.iter().enumerate().map(|(i, w)| (w.clone(), i == menu::style(s).index())).collect(),
             Vec::new(),
         ),
         Some(Item::Export) => (
@@ -757,16 +809,7 @@ fn view(s: &State) -> View {
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
             let at = super::extra::current(s, i);
-            let mut notes = if matches!(
-                o.key,
-                "display_mode"
-                    | "graphics_preset"
-                    | "ds_trigger_strength"
-                    | "ds_lightbar"
-                    | "haptics_gain"
-            ) || o.key.starts_with("panel_")
-                || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
-            {
+            let mut notes = if start_is_live(o.key) {
                 Vec::new()
             } else {
                 vec![t("look.console.next").to_owned()]
@@ -809,7 +852,7 @@ fn view(s: &State) -> View {
             let short = leonida_core::i18n::text(if layer { "menu.value.default" } else { "menu.value.title" });
             let shown = opt.display_text(None);
             let whose = t(if layer { "look.default.layer_name" } else { "look.default.title_name" });
-            // "Default (leonida): DLSS ...", the value known after a colon.
+            // "Default (Leonida): DLSS ...", the value known after a colon.
             let detail = shown.strip_prefix(short).map(str::trim).and_then(|d| d.strip_prefix('(')).and_then(|d| d.strip_suffix(')'));
             let default_text = match detail {
                 Some(d) if !d.is_empty() => format!("{whose}: {d}"),
@@ -1775,7 +1818,7 @@ mod tests {
         };
         View {
             chinese: false,
-            title: "leonida SETTINGS".into(),
+            title: "LEONIDA SETTINGS".into(),
             tabs: (0..7).map(|i| format!("TAB NUMBER {i}")).collect(),
             tab: 5,
             lines: vec![Line::Heading("H".into()), row("one", Control::Choice), row("two", Control::Switch(true))],
@@ -1813,11 +1856,11 @@ mod tests {
         assert!(px.iter().any(|p| p[3] == 204));
     }
 
-    /// A picture of the look in `leonida_MENU_SHOT` (a .ppm file), to compare with Darner's.
+    /// A picture of the look in `LEONIDA_MENU_SHOT` (a .ppm file), to compare with Darner's.
     #[test]
-    #[ignore = "writes a picture; run with leonida_MENU_SHOT"]
+    #[ignore = "writes a picture; run with LEONIDA_MENU_SHOT"]
     fn look_picture() {
-        let Some(path) = std::env::var_os("leonida_MENU_SHOT") else { return };
+        let Some(path) = std::env::var_os("LEONIDA_MENU_SHOT") else { return };
         let (w, h, px) = paint(&sample(false), 1920, 1080).unwrap();
         let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
         for p in px {

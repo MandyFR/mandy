@@ -190,7 +190,7 @@ pub(super) fn default_text() -> String {
 ; console build has no menu for, and the layer's own options.
 ;
 ; `default` leaves the title's own value (the layer's, for one of the layer's options): with every key at
-; default this file changes nothing. The menu over the game (F10) shows the same options and writes
+; default this file changes nothing. The menu over the game (F1) shows the same options and writes
 ; each change here at once, keeping these comments. An environment variable that sets the same thing
 ; (each option's comment names it) wins over this file. Unknown keys and values not listed are
 ; reported in the log and ignored.
@@ -225,12 +225,12 @@ pub(super) fn default_text() -> String {
          ; Pipeline cache folder. Where compiled pipelines (the driver's blobs) and the lists of the title's\n\
          ; pipelines are kept, in place of the `pipelines` folder of the cache. A path with `;` or `#` in it\n\
          ; cannot be written here (the variable takes any).\n\
-         ; Values: default, a folder's path. Takes effect at the next start. leonida_PIPELINE_CACHE_DIR wins over it.\n\
+         ; Values: default, a folder's path. Takes effect at the next start. LEONIDA_PIPELINE_CACHE_DIR wins over it.\n\
          pipeline_cache_dir = default\n\
          \n\
          ; Keep warmed graphics pipelines resident in system RAM. Enable only on PCs with 64 GB\n\
          ; or more of installed system RAM and sufficient commit headroom.\n\
-         ; Values: default (off), off, on. Takes effect at the next start. leonida_KEEP_GRAPHICS_PIPELINES wins.\n\
+         ; Values: default (off), off, on. Takes effect at the next start. LEONIDA_KEEP_GRAPHICS_PIPELINES wins.\n\
          keep_graphics_pipelines = default\n",
     );
     out

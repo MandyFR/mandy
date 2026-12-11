@@ -1,4 +1,4 @@
-//! The loop report (diagnostics builds, `leonida_LOOP_REPORT=1`): which
+//! The loop report (diagnostics builds, `LEONIDA_LOOP_REPORT=1`): which
 //! translated loops end at the translator's iteration limit and not by
 //! their own test (`leonida_shader::emit::loop_report`).
 //!
@@ -39,7 +39,7 @@ fn made() -> Option<&'static Made> {
         crate::host::name(&buffer, || "loop report".into());
         tracing::debug!(
             slot = leonida_shader::emit::loop_report_slot(),
-            "loop report: translated loops stopped by the iteration limit are named (leonida_LOOP_REPORT)"
+            "loop report: translated loops stopped by the iteration limit are named (LEONIDA_LOOP_REPORT)"
         );
         Some(Made { buffer, data: data as usize })
     })

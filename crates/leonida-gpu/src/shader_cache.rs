@@ -54,7 +54,7 @@ fn build() -> &'static [u8; 32] {
         if limit != leonida_shader::emit::DEFAULT_LOOP_LIMIT {
             tracing::info!(
                 limit,
-                "leonida_SHADER_LOOP_LIMIT: translated loops stop sooner"
+                "LEONIDA_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
         let mut hash = blake3::Hasher::new();
@@ -74,9 +74,6 @@ fn build() -> &'static [u8; 32] {
         // for them then): known once the host is made, as it is now.
         hash.update(&[u8::from(leonida_shader::emit::host_uses_wave32())]);
         hash.update(&leonida_shader::emit::host_float_bits().to_le_bytes());
-        // And whether the host is NVIDIA's, whose graphics stages read user
-        // data at rows the driver cannot know (`leonida_shader::emit::USER_ZERO`).
-        hash.update(&[u8::from(leonida_shader::emit::host_nvidia())]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
@@ -94,11 +91,32 @@ fn build() -> &'static [u8; 32] {
     })
 }
 
+/// What tells one set of translations from another ([`build`]).
+///
+/// Leonida: Mandy's (`shader_cache.rs`, as it was before the fork), on this base's [`build`].
+pub(crate) fn translation() -> [u8; 32] {
+    *build()
+}
+
+/// Puts the translation of `container` into the cache before any title asks
+/// for it (`leonida shaders`): whether it was there already, or why it does
+/// not translate. The host is opened first, as a run does: what the card
+/// can do decides the form of some programs.
+///
+/// Leonida: Mandy's, as it was before the fork.
+pub fn precompile(container: &[u8]) -> Result<bool, String> {
+    let _ = crate::host::host();
+    let misses = MISSES.load(Ordering::Relaxed);
+    host_shader(container)?;
+    // (Counts other threads' misses too: the caller only adds them up.)
+    Ok(MISSES.load(Ordering::Relaxed) == misses)
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| leonida_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, "shader.dxil", translate)
+    translation_of(container, "shader.dxil", translate)
 }
 
 /// The quad mask variant of a pixel program's translation
@@ -106,10 +124,11 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| leonida_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, "shader-quad-mask.dxil", translate)
+    translation_of(container, "shader-quad-mask.dxil", translate)
 }
 
-fn translation(
+// Leonida (this base): named `translation` on beta; renamed, Mandy's [`translation`] takes the name.
+fn translation_of(
     container: &[u8],
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,

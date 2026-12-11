@@ -1,10 +1,10 @@
-//! Skipping the title's Bink movies (`leonida_SKIP_BINK`). The title's own
+//! Skipping the title's Bink movies (`LEONIDA_SKIP_BINK`). The title's own
 //! Bink DLL stays loaded and opens every movie as before, but a movie that is
 //! skipped is put on its last frame before its first one is shown and no
 //! frame of it is decoded, so the title's own end-of-movie check ends it at
 //! once. Off unless asked for: `1` skips the movies that do not loop (logos,
 //! intros), `all` those that loop too (menu backgrounds, which then stay
-//! dark). `leonida_SKIP_INTRO=1` skips only the intro, straight to the menu:
+//! dark). `LEONIDA_SKIP_INTRO=1` skips only the intro, straight to the menu:
 //! the title opens its movies from memory, so no name reaches the DLL, and
 //! the intro is the first movie, skipped only when its size and length are
 //! the intro's ([`INTRO`]); no later movie is skipped.
@@ -52,10 +52,10 @@ const INTRO: (u32, u32, u32) = (3840, 2160, 450);
 /// Whether the first movie has been looked at ([`Mode::Intro`]).
 static FIRST_SEEN: AtomicBool = AtomicBool::new(false);
 
-/// `leonida_SKIP_BINK` (`0`, `1` or `all`), as [`leonida_core::switch::word`]
+/// `LEONIDA_SKIP_BINK` (`0`, `1` or `all`), as [`leonida_core::switch::word`]
 /// reads it.
 fn parse_mode(value: Option<&OsStr>) -> Mode {
-    match leonida_core::switch::word_in("leonida_SKIP_BINK", value, &["0", "1", "all"]) {
+    match leonida_core::switch::word_in("LEONIDA_SKIP_BINK", value, &["0", "1", "all"]) {
         Some("1") => Mode::NotLooping,
         Some("all") => Mode::All,
         _ => Mode::Off,
@@ -122,8 +122,8 @@ static MOVIES: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
 pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
     static FROM_ENV: OnceLock<Mode> = OnceLock::new();
     let mode = *FROM_ENV.get_or_init(|| {
-        let mut mode = parse_mode(std::env::var_os("leonida_SKIP_BINK").as_deref());
-        if mode == Mode::Off && std::env::var("leonida_SKIP_INTRO").is_ok_and(|v| v.trim() == "1") {
+        let mut mode = parse_mode(std::env::var_os("LEONIDA_SKIP_BINK").as_deref());
+        if mode == Mode::Off && std::env::var("LEONIDA_SKIP_INTRO").is_ok_and(|v| v.trim() == "1") {
             mode = Mode::Intro;
         }
         if mode != Mode::Off {
@@ -244,7 +244,7 @@ wrapper!(next_frame, 7, 0);
 wrapper!(goto, 8, 0);
 
 /// Resolves through `inner`, binding the title's Bink exports to the
-/// wrappers above when `leonida_SKIP_BINK` asks for it.
+/// wrappers above when `LEONIDA_SKIP_BINK` asks for it.
 pub struct SkipMovies<'a> {
     pub inner: &'a dyn ImportResolver,
 }

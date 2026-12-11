@@ -1,8 +1,10 @@
-//! Host pipelines are made by workers, from the start on: every pipeline
-//! the list of an earlier run names ([`listed`], `super::created`) and
-//! every one the title creates is queued at once, and the title is kept at
-//! its menu until the queue is empty ([`holding_input`]), with the count
-//! across the top of the picture ([`progress`]). Translating a shader and
+//! Host pipelines are made by workers, beside the title, which keeps its
+//! input: one an earlier run drew or dispatched with when the title creates
+//! it, every other at its first draw or dispatch ([`starts_at_creation`],
+//! [`ready`]). The pipelines
+//! the title ever created (Mandy's book, `super::known`) are made before it, by the
+//! first start (`leonida first-start`): the game finds their blobs, and
+//! compiles only one the book never saw, which it learns for the next start. Translating a shader and
 //! the host driver's compile take from milliseconds to seconds each, and
 //! the title draws with any of its 84,000 pipelines with no word before:
 //! made at the first draw, each held the title's thread for its making
@@ -22,7 +24,7 @@
 //! its SPIR-V in the host's memory for the whole run (11.7 GB resident in
 //! one run, the size of the blobs on disk), for the few thousand a
 //! session draws with. Set `keep_graphics_pipelines = on` or
-//! `leonida_KEEP_GRAPHICS_PIPELINES=1` to retain those pipelines through first use.
+//! `LEONIDA_KEEP_GRAPHICS_PIPELINES=1` to retain those pipelines through first use.
 //!
 //! A compute pipeline is kept from its making on, as the title holds its
 //! own: it creates each of its few thousand before its world. They are the
@@ -30,7 +32,7 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -56,8 +58,8 @@ pub(crate) struct Pending {
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
     warmed: AtomicBool,
-    /// Created by the title during its world's load (after the menu's hold,
-    /// before the render phases): made and kept, since the world draws it
+    /// Created by the title during its world's load (after its first batch
+    /// was made, before the render phases): made and kept, since the world draws it
     /// within seconds ([`created`]).
     world: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
@@ -142,108 +144,82 @@ impl Pending {
     /// choice is made under the queue's lock, where a first ask queues it
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
-    fn make(&self) {
+    pub(super) fn make(&self) {
         if self.made.get().is_some() {
+            return;
+        }
+        // Leonida (Mandy's `make_with`, `super::guard`): a pipeline `warm-bad.txt` lists (the driver's
+        // compiler ended a precompile's process on it, `leonida warm`) is never made by the game.
+        if let Some(why) = super::guard::bad_reason(&self.key) {
+            tracing::warn!(pipeline = %self.key, shaders = ?self.shaders, "{}", super::guard::not_made(&why));
+            NOT_MADE_BAD.fetch_add(1, Ordering::Relaxed);
+            self.refuse();
             return;
         }
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
-            let _ = self.made.set(None);
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
+            self.refuse();
             return;
         }
-        let host = || match &self.base {
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
-            Some(base) => {
-                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
-                if let Some(p) = &made {
-                    tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
-                    #[cfg(feature = "diagnostics")]
-                    crate::draw::quad_variant_made(p.quad_stage);
+        let host = || {
+            // Leonida (Mandy's `Pending::make`): the misses met are this title pipeline's
+            // (`super::library::making_title`), and a long making is noted (`slow-pipelines.txt`).
+            let began = Instant::now();
+            let made = super::library::making_title(&self.key, || match &self.base {
+                None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+                Some(base) => {
+                    let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
+                    if let Some(p) = &made {
+                        tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
+                        #[cfg(feature = "diagnostics")]
+                        crate::draw::quad_variant_made(p.quad_stage);
+                    }
+                    made
                 }
-                made
+            });
+            // (A pipeline passed over makes nothing: no time to note.)
+            if !super::library::naming() {
+                super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
             }
+            made
         };
         // A graphics pipeline nothing has asked for is made only for its
         // blob (released below), so not at all when its blob is there
-        // already (`super::blobs::unless_on_disk`): at a start after the
+        // already (`super::library::unless_kept`): at a start after the
         // first, the listed ones were all read and created from their blobs
-        // and released again, 102,687 in 43 to 47 s of the menu's hold
+        // and released again, 102,687 in 43 to 47 s (the menu's hold then)
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
         // In resident mode an existing blob must still become a live D3D12
         // object during warmup, including for a quad-mask variant. Graphics
-        // pipelines that draws asked for in earlier runs (`drawn-pipelines.txt`)
+        // pipelines that draws asked for in earlier runs (`early-pipelines.txt`)
         // are also kept resident unless opted out or Windows commit headroom is low.
         let compute = self.computes();
         let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
-        // Loading draw history for the first time can publish a commit pause.
-        let commit_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
         // A quad mask variant is kept once made, under the same commit
-        // guard as the drawn ones: the runs list a few hundred
-        // (`super::created::note_quad`) and make them while the title is
+        // guard as the drawn ones: the runs learn a few hundred
+        // (`super::known::learn`) and make them while the title is
         // held; released there, each was made again at its first draw, and
         // drawn whole with its base pipeline until then ([`ready`]), which
         // shows (dithered clouds flickering).
-        let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), commit_low);
-        // One the title created during its world's load (`leonida_KEEP_WORLD_LOAD`)
+        let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+        // One the title created during its world's load (`LEONIDA_KEEP_WORLD_LOAD`)
         // is made and kept too, as if a draw had asked for it, under the same
         // commit guard as the drawn ones and the quad mask variants.
-        let world = !compute && kept_under_commit_guard(self.world.load(Ordering::Relaxed), commit_low);
-        let always_keep = compute || keep_graphics_pipelines();
-        let guarded = keep_drawn || keep_quad || world;
-        let keep_resident = always_keep || kept_under_commit_guard(guarded, commit_low);
+        let world = !compute
+            && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+        let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
         let warming = self.needs_blob_only(keep_resident);
-        // A pipeline made only for its blob, whose blob the warm manifest
-        // names and is on disk, is passed over without being described
-        // (`super::manifest`): no translation, no root signature.
-        let expected = if warming { super::manifest::expected(&self.key) } else { None };
-        let decision = super::manifest::warm_decision(
-            super::manifest::mode(),
-            warming,
-            expected.is_some(),
-            expected.as_deref().is_some_and(super::blobs::on_disk),
-        );
-        let skip = decision == super::manifest::Warm::Skip;
         let warmed = warm_or_make(
-            skip,
-            || {
-                forget_described();
-                let (made, passed) = super::blobs::unless_on_disk(warming, host);
-                let name = super::blobs::take_last_name();
-                let checked = match (decision, expected.as_deref()) {
-                    (super::manifest::Warm::Verify, Some(expected)) => {
-                        super::manifest::verified(&self.key, expected, name.as_deref())
-                    }
-                    _ => true,
-                };
-                if made.is_some() || passed {
-                    super::manifest::note(&self.key, name, super::samplers::take_run_own());
-                } else if !checked {
-                    super::manifest::forget(&self.key);
-                }
-                (made, passed)
-            },
+            // Leonida (Mandy's `make_with`): one made only for its blob is passed over when its blob is kept
+            // (`super::library::unless_kept`).
+            || if warming { super::library::unless_kept(host) } else { (host(), false) },
             || self.release_if_unasked(keep_resident),
-            || {
-                forget_described();
-                let made = host();
-                if made.is_some() {
-                    let name = super::blobs::take_last_name();
-                    super::manifest::note(&self.key, name, super::samplers::take_run_own());
-                }
-                made
-            },
+            host,
         );
         // Passed over and released: only now is it not made.
-        let (passed_over, skipped) = passed_over_counted(skip, warmed.is_none());
-        if passed_over {
-            super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
-        }
-        if skipped {
-            super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
+        if warmed.is_none() {
+            PASSED_OVER.fetch_add(1, Ordering::Relaxed);
         }
         let Some(made) = warmed else {
             let (lock, done) = &DONE;
@@ -251,17 +227,25 @@ impl Pending {
             done.notify_all();
             return;
         };
-        // A worker or the progress thread can pause retention while the driver builds.
-        // A draw that asked meanwhile still wins under the queue lock in release_if_unasked.
-        let keep_finished = always_keep
-            || (made.is_some()
-                && retain_built_graphics(guarded, &GUARDED_BUILDS, &DRAWN_COMMIT_LOW, refresh_drawn_commit_guard));
-        if made.is_none() || !self.release_if_unasked(keep_finished) {
-            if world && keep_finished && made.is_some() {
+        // Leonida (Mandy's `Pending::make`): made here and now in the game, one the title never created is learned
+        // for the next precompile (`super::known::learn`; the book's own are not). On this base the game makes
+        // only one kind the title never created: a quad mask variant (Mandy's masked twin), with its base's state.
+        let (graphics, quad) = self.learned_as();
+        if made.is_some()
+            && super::known::learn_on()
+            && super::known::learn(&self.key, &self.shaders, graphics, quad)
+        {
+            LEARNED.fetch_add(1, Ordering::Relaxed);
+        }
+        if made.is_none() || !self.release_if_unasked(keep_resident) {
+            if world && made.is_some() {
                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
             }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
-            kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+            let prev = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+            if (keep_drawn || keep_quad || world) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+                refresh_drawn_commit_guard();
+            }
             let _ = self.made.set(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
@@ -303,21 +287,25 @@ impl Pending {
         !keep_resident && self.asked.load(Ordering::Relaxed) == u64::MAX
     }
 
+    /// Ends it with no host pipeline, its waiters woken.
+    fn refuse(&self) {
+        let _ = self.made.set(None);
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+    }
+
     /// Whether it is a compute pipeline.
     fn computes(&self) -> bool {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
     }
 
-    /// What the host driver compiles for it, one key per shader ([`Queue::pop`]):
-    /// the shared container (never freed), and the low bit for a quad mask
-    /// variant's pixel stage, which is a program of its own.
-    fn stage_keys(&self) -> impl Iterator<Item = usize> + '_ {
-        let quad = self.base.is_some();
-        self.shaders
-            .iter()
-            .map(move |s| Arc::as_ptr(s) as usize | usize::from(quad && s.stage == "pixel"))
+    /// Leonida (this base): how the game learns it once made ([`Pending::make`], Mandy's `known::learn`): the state it
+    /// was made with (a quad mask variant's is its base's, which it has none of its own) and whether it is a quad mask
+    /// variant (Mandy's masked twin).
+    fn learned_as(&self) -> (Option<&GraphicsState>, bool) {
+        (self.base.as_ref().map_or(self.graphics.as_deref(), |base| base.graphics.as_deref()), self.base.is_some())
     }
-
 
     /// Whether what a draw or dispatch with it would have written can be
     /// lost for good when it is dropped ([`wait_lasting`]): a dispatch's
@@ -435,7 +423,6 @@ const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
 const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
 const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 
-static GUARDED_BUILDS: AtomicU64 = AtomicU64::new(0);
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
 static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
 
@@ -448,33 +435,16 @@ fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
 fn keep_drawn_pipelines_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        // The same reading as the preload run's own check (`preload_asked`),
-        // so `leonida_PRELOAD=0 ` (cmd keeps the space) is a normal run here too.
-        let preload = preload_asked(std::env::var("leonida_PRELOAD").ok().as_deref());
-        !preload && parse_keep_drawn_pipelines(std::env::var("leonida_KEEP_DRAWN_PIPELINES").ok().as_deref())
+        parse_keep_drawn_pipelines(
+            std::env::var("LEONIDA_KEEP_DRAWN_PIPELINES")
+                .ok()
+                .as_deref(),
+        )
     })
 }
 
 fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
     headroom_bytes < DRAWN_LOW_COMMIT_HEADROOM_BYTES
-}
-
-/// Count only candidates subject to the commit guard. An ordinary draw on every
-/// stride boundary of the overall graphics counter used to suppress every sample.
-fn retain_built_graphics(
-    guarded: bool,
-    builds: &AtomicU64,
-    low: &AtomicBool,
-    refresh: impl FnOnce(),
-) -> bool {
-    if !guarded || low.load(Ordering::Relaxed) {
-        return false;
-    }
-    let previous = builds.fetch_add(1, Ordering::Relaxed);
-    if previous % DRAWN_COMMIT_CHECK_STRIDE == DRAWN_COMMIT_CHECK_STRIDE - 1 {
-        refresh();
-    }
-    !low.load(Ordering::Relaxed)
 }
 
 fn refresh_drawn_commit_guard() {
@@ -497,39 +467,35 @@ fn refresh_drawn_commit_guard() {
     }
 }
 
+/// Whether a draw or dispatch asked for `key` in an earlier run (or this one).
+///
+/// Leonida: Mandy's early list (`super::library::listed`, `early-pipelines.txt`) in place of beta's
+/// `drawn-pipelines.txt`; its count is said when it is read ("title pipelines to start early").
 fn drawn_before(key: &str) -> bool {
-    static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
-    DRAWN
-        .get_or_init(|| {
-            refresh_drawn_commit_guard();
-            let drawn = super::created::drawn();
-            tracing::info!(
-                count = drawn.len(),
-                "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (leonida_KEEP_DRAWN_PIPELINES=0 to disable)"
-            );
-            drawn
-        })
-        .contains(key)
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(refresh_drawn_commit_guard);
+    super::library::listed(key)
 }
 
 /// The host pipeline [`Pending::make`] ends with for a pipeline, or `None`
 /// if it was passed over for its blob and released ([`Pending::release_if_unasked`]).
 ///
-/// `skip`: the warm manifest passes it over (`super::manifest::Warm::Skip`)
-/// without describing it; otherwise `describe` makes it, loads it or passes
-/// it over for its blob on disk (`super::blobs::unless_on_disk`), returning
-/// what it made and whether it passed it over. Passed over either way, it is
-/// released only if nothing asked for it meanwhile: the warming decision was
-/// taken before (`Pending::needs_blob_only`), and a draw that asked since
-/// then, under the queue's lock, makes `release` refuse, so the pipeline is
-/// made here (`host`) rather than left unmade for a draw waiting for it.
+/// `describe` makes it, loads it or passes it over for its blob
+/// (`super::library::unless_kept`), returning what it made and whether it
+/// passed it over. Passed over, it is released only if nothing asked for it
+/// meanwhile: the warming decision was taken before (`Pending::needs_blob_only`),
+/// and a draw that asked since then, under the queue's lock, makes `release`
+/// refuse, so the pipeline is made here (`host`) rather than left unmade for a
+/// draw waiting for it.
+///
+/// Leonida (this base): beta's warm manifest, which passed a pipeline over without describing it, went with
+/// Mandy's blobs; only the path without it is left.
 fn warm_or_make<T>(
-    skip: bool,
     describe: impl FnOnce() -> (Option<T>, bool),
     release: impl FnOnce() -> bool,
     host: impl FnOnce() -> Option<T>,
 ) -> Option<Option<T>> {
-    let (made, passed) = if skip { (None, true) } else { describe() };
+    let (made, passed) = describe();
     if !passed {
         return Some(made);
     }
@@ -539,21 +505,15 @@ fn warm_or_make<T>(
     Some(host())
 }
 
-/// Which counters a pipeline [`warm_or_make`] passed over adds to:
-/// `super::blobs::PASSED_OVER`, and `super::manifest::SKIPPED` when the warm
-/// manifest passed it over (`skip`). Neither unless it was `released`: one a
-/// draw asked for meanwhile is made after all, and is counted as made.
-fn passed_over_counted(skip: bool, released: bool) -> (bool, bool) {
-    (released, released && skip)
-}
+/// Graphics pipelines made only for their blob and passed over, their blob kept
+/// (`super::library::unless_kept`), and released: counted once released, so one
+/// a draw asked for meanwhile, and that is made after all, is not counted.
+///
+/// Leonida (this base): beta's `blobs::PASSED_OVER`, here (Mandy's `make.rs` keeps its own count).
+static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 
-/// Forgets what this thread's last description left for the warm manifest
-/// (`super::blobs::take_last_name`, `super::samplers::take_run_own`), before
-/// [`Pending::make`] describes a pipeline: what it notes is that pipeline's.
-fn forget_described() {
-    let _ = super::blobs::take_last_name();
-    let _ = super::samplers::take_run_own();
-}
+/// Pipelines learned in the game this run (`super::known::learn`): quad mask variants.
+static LEARNED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a quad mask variant is kept resident once made: yes, unless the
 /// Windows commit headroom fell below the drawn-pipeline floor
@@ -566,7 +526,7 @@ fn keeps_quad_variant(is_quad_variant: bool, commit_low: bool) -> bool {
 /// Whether a pipeline `wanted` resident is kept: not while the Windows
 /// commit headroom is below the drawn-pipeline floor
 /// ([`refresh_drawn_commit_guard`]). The one guard of the quad mask variants
-/// ([`keeps_quad_variant`]) and of the world's load (`leonida_KEEP_WORLD_LOAD`,
+/// ([`keeps_quad_variant`]) and of the world's load (`LEONIDA_KEEP_WORLD_LOAD`,
 /// [`world_load_may_mark`]).
 fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
     wanted && !commit_low
@@ -665,14 +625,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     {
-        if let Some(base) = &p.base {
-            // The next start makes the variant with its pipeline ([`listed`]).
-            super::created::note_quad(&base.key);
-        }
-        if !p.computes() {
-            // The next start keeps it resident once made ([`drawn_before`]).
-            super::created::note_drawn(&p.key);
-        }
+        // The next start makes it at its creation ([`starts_at_creation`]), a graphics one kept resident once
+        // made ([`drawn_before`]). Leonida: Mandy's early list (`super::library::note_used`), which notes
+        // dispatches too. A quad mask variant made here is learned for the next precompile ([`Pending::make`]).
+        let _ = super::library::note_used(&p.key);
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
@@ -721,7 +677,7 @@ enum BudgetedWait {
 }
 
 /// A quad mask variant that is not lasting is never waited for unless
-/// `leonida_QUAD_VARIANT_WAIT=1` ([`quad_variant_waits`]), with or without a
+/// `LEONIDA_QUAD_VARIANT_WAIT=1` ([`quad_variant_waits`]), with or without a
 /// wait budget: its draw has the base pipeline meanwhile
 /// (`draw::State::quad_pipeline`). A lasting one (its pixel program bakes
 /// into a target kept across frames) keeps the default wait: drawn whole
@@ -747,7 +703,7 @@ fn budgeted_wait(
 }
 
 /// Whether a draw waits for its quad mask variant (`Pending::quad_of`)
-/// being made, `leonida_QUAD_VARIANT_WAIT=1` (the earlier behaviour). By
+/// being made, `LEONIDA_QUAD_VARIANT_WAIT=1` (the earlier behaviour). By
 /// default it does not: a variant not made yet is made on the thread that
 /// waits for it, the title's, a graphics compile of up to 2.7 s in one run
 /// at sea with the whole frame held. Drawn with its base pipeline meanwhile,
@@ -756,9 +712,9 @@ fn budgeted_wait(
 fn quad_variant_waits() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("leonida_QUAD_VARIANT_WAIT").as_deref() == Ok("1");
+        let on = std::env::var("LEONIDA_QUAD_VARIANT_WAIT").as_deref() == Ok("1");
         if on {
-            tracing::info!("pipelines: draws wait for their quad mask variant being made (leonida_QUAD_VARIANT_WAIT)");
+            tracing::info!("pipelines: draws wait for their quad mask variant being made (LEONIDA_QUAD_VARIANT_WAIT)");
         }
         on
     })
@@ -769,16 +725,16 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
-/// Opt-in per-frame wait budget (`leonida_PIPELINE_WAIT_MS=<ms>`) for
+/// Opt-in per-frame wait budget (`LEONIDA_PIPELINE_WAIT_MS=<ms>`) for
 /// non-lasting graphics pipelines. Unset or 0 keeps the default wait path.
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let budget = parse_wait_budget(std::env::var("leonida_PIPELINE_WAIT_MS").ok().as_deref());
+        let budget = parse_wait_budget(std::env::var("LEONIDA_PIPELINE_WAIT_MS").ok().as_deref());
         if let Some(d) = budget {
             tracing::info!(
                 budget_ms = d.as_millis() as u64,
-                "pipelines: graphics pipelines use opt-in per-frame wait budget (leonida_PIPELINE_WAIT_MS)"
+                "pipelines: graphics pipelines use opt-in per-frame wait budget (LEONIDA_PIPELINE_WAIT_MS)"
             );
         }
         budget
@@ -823,7 +779,7 @@ pub(crate) fn feed_watchdog_at(at: usize) {
 
 /// Whether the watchdog is fed for the whole run and not only while a title
 /// thread waits for a pipeline: with GPU-based validation on
-/// (`leonida_D3D12_GBV` with the debug layer; [`crate::host::d3d12_gbv_on`]). Validation
+/// (`LEONIDA_D3D12_GBV` with the debug layer; [`crate::host::d3d12_gbv_on`]). Validation
 /// patches every shader, a pipeline's first use then takes a third of a
 /// second to a second with no title thread in [`wait_for`], and the
 /// world's first frame outlasts the watchdog's 30 seconds (one run
@@ -858,7 +814,7 @@ static EPISODE: Mutex<Option<Episode>> = Mutex::new(None);
 
 /// Library loads and compiles so far.
 fn made_so_far() -> u64 {
-    super::blobs::MADE.load(Ordering::Relaxed) + super::blobs::LOADED.load(Ordering::Relaxed)
+    super::library::MADE.load(Ordering::Relaxed) + super::library::LOADED.load(Ordering::Relaxed)
 }
 
 /// Episodes under a second, and their milliseconds (said in the
@@ -938,13 +894,13 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     }
     let waited = started.elapsed();
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
-    if long_in_play(waited, holding_input()) {
+    if long_in_play(waited) {
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.
         static SAID: AtomicU64 = AtomicU64::new(0);
         let nth = SAID.fetch_add(1, Ordering::Relaxed) + 1;
         if nth <= 16 || nth.is_power_of_two() {
-            let (from_blob, compiled) = super::blobs::in_play_counts();
+            let (from_blob, compiled) = in_play_counts();
             tracing::info!(
                 ms = waited.as_millis() as u64,
                 made_by_this_thread = here,
@@ -983,11 +939,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
 /// A wait for a pipeline long enough to be seen as a hitch.
 const LONG_WAIT: Duration = Duration::from_millis(250);
 
-/// Whether a wait of `waited` is said in the log ([`wait_for`]): a long one
-/// once the title has its input (while it is held at its menu every draw
-/// waits for the pipelines being made, and the count across the top says so).
-fn long_in_play(waited: Duration, holding: bool) -> bool {
-    !holding && waited >= LONG_WAIT
+/// Whether a wait of `waited` is said in the log ([`wait_for`]): a long one.
+fn long_in_play(waited: Duration) -> bool {
+    waited >= LONG_WAIT
 }
 
 /// Ends the episode if no wait is under way and the last ended a second
@@ -1001,7 +955,7 @@ fn end_episode() {
     }
     let took = ended.duration_since(e.began);
     if took >= Duration::from_secs(1) {
-        let (from_blob, compiled) = super::blobs::in_play_counts();
+        let (from_blob, compiled) = in_play_counts();
         tracing::debug!(
             frames_begun_meanwhile = crate::frame::current().saturating_sub(e.frame),
             first_frame = e.frame,
@@ -1082,7 +1036,6 @@ fn feeder() {
                 if at != 0
                     && (WAITING.load(Ordering::Relaxed) != 0
                         || IN_WAIT.load(Ordering::Relaxed) != 0
-                        || AT_PHASES.load(Ordering::Relaxed)
                         || feeds_always())
                 {
                     // SAFETY: the heartbeat of this build of the title
@@ -1175,14 +1128,61 @@ fn claim(p: &Pending) -> bool {
 /// title threads made the last ones of world entry, and the "all
 /// made" line after it never came).
 ///
-/// Its creation is counted towards the in-play split
-/// ([`super::blobs::in_play`]).
+/// Its creation is counted towards the in-play split ([`in_play_counts`]).
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
-    super::blobs::in_play(|| p.make());
+    let _ = super::library::take_last_came();
+    let began = Instant::now();
+    p.make();
+    note_in_play(super::library::take_last_came(), began.elapsed());
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     finished();
+}
+
+/// In-play creations of one kind (from its blob or made without one): how many, their total and longest time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct InPlay {
+    pub(crate) n: u64,
+    pub(crate) total_ms: f64,
+    pub(crate) longest_ms: f64,
+}
+
+/// The pipelines title threads that waited for them made ([`make_here`]): from their blob, and made without one;
+/// each how many, the microseconds in all and the longest.
+static IN_PLAY: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
+
+/// Counts a making of [`make_here`] that took `took`, as Mandy's `super::library::take_last_came` says it came
+/// (1: from its blob, 2: made without one; 0: not by name, not counted).
+///
+/// Leonida (this base): beta's in-play split (`blobs::in_play`), from Mandy's library. The time is the whole
+/// making (translation, root signature and the driver's creation), where beta's was the driver's call alone.
+fn note_in_play(came: u8, took: Duration) {
+    note_in_play_in(&IN_PLAY, came, took);
+}
+
+/// [`note_in_play`] into the counts `split` (its test has its own).
+fn note_in_play_in(split: &[[AtomicU64; 3]; 2], came: u8, took: Duration) {
+    let Some(counts) = split.get(usize::from(came).wrapping_sub(1)) else { return };
+    let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
+    counts[0].fetch_add(1, Ordering::Relaxed);
+    counts[1].fetch_add(us, Ordering::Relaxed);
+    counts[2].fetch_max(us, Ordering::Relaxed);
+}
+
+/// The in-play creations from their blob and made without one ([`note_in_play`]).
+fn in_play_counts() -> (InPlay, InPlay) {
+    in_play_of(&IN_PLAY)
+}
+
+/// [`in_play_counts`] of the counts `split`.
+fn in_play_of(split: &[[AtomicU64; 3]; 2]) -> (InPlay, InPlay) {
+    let one = |c: &[AtomicU64; 3]| InPlay {
+        n: c[0].load(Ordering::Relaxed),
+        total_ms: c[1].load(Ordering::Relaxed) as f64 / 1e3,
+        longest_ms: c[2].load(Ordering::Relaxed) as f64 / 1e3,
+    };
+    (one(&split[0]), one(&split[1]))
 }
 
 /// Pipelines made by the title's threads that waited for them ([`claim`]).
@@ -1305,7 +1305,7 @@ fn until_made(p: &Pending, left: Duration) {
 }
 
 /// The key of the quad mask variant of the pipeline with `key`.
-fn quad_key(key: &str) -> String {
+pub(super) fn quad_key(key: &str) -> String {
     blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned()
 }
 
@@ -1321,7 +1321,7 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
 }
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
-/// shaders is skipped (`leonida_SKIP_PIPELINES`).
+/// shaders is skipped (`LEONIDA_SKIP_PIPELINES`).
 fn queue(p: &Arc<Pending>) {
     // One made and released already has its blob: its first draw makes it,
     // unless the title created it during its world's load: a blob on disk
@@ -1340,15 +1340,22 @@ fn queue_skips_warmed(warmed: bool, world: bool) -> bool {
     warmed && !world
 }
 
-/// At the title's creation of a pipeline: the one with its key, queued for
-/// the workers. The first creation starts the listed ones ([`listed`]).
+/// At the title's creation of a pipeline: the one with its key, started only
+/// when an earlier run drew or dispatched with it ([`starts_at_creation`]).
+/// The first creation starts the progress thread ([`first_creation`]).
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
-    static LISTED: std::sync::Once = std::sync::Once::new();
-    LISTED.call_once(listed);
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(first_creation);
+    on_creation(p)
+}
+
+/// Leonida (this base): [`created`] after its first call's set-up ([`first_creation`]: the progress
+/// thread), which its test does without.
+fn on_creation(p: Pending) -> Arc<Pending> {
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    // The world's load (after the menu's hold, before the render phases):
-    // kept once made (`leonida_KEEP_WORLD_LOAD=1`, opt-in). Otherwise these
+    // The world's load (after the first batch was made, before the render phases):
+    // kept once made (`LEONIDA_KEEP_WORLD_LOAD=1`, opt-in). Otherwise these
     // are made and let go with nothing asking, and the world's first frames
     // make them again at their draws (139 in the first second of one run, a
     // 1.6 s frame).
@@ -1356,24 +1363,31 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         && !p.computes()
         && in_world_load(
             PHASES_HOOKED.load(Ordering::Relaxed),
-            HOLD.load(Ordering::Relaxed),
             PHASES_DONE.load(Ordering::Relaxed),
-            HOLD_ENDED_MS.load(Ordering::Relaxed),
+            BATCH_MADE_MS.load(Ordering::Relaxed),
             crate::host::now_ms(),
         )
         && world_load_admits(&p)
     {
         p.world.store(true, Ordering::Relaxed);
     }
-    queue(&p);
-    // `leonida_QUAD_PREWARM`: a creation before the render phases (the menu's
+    // Leonida (Mandy's `early_start`): a compute one an earlier run dispatched with, a graphics one an earlier
+    // run drew with and kept resident (`keep_drawn_pipeline`, under the commit guard).
+    // Leonida: Mandy's `library::wanted_early` for a compute one (with `LEONIDA_EARLY_ALL=1`, every one), and
+    // a graphics one Mandy's early list holds kept resident ([`keep_drawn_pipeline`]); counted as Mandy's
+    // (`super::library::EARLY`).
+    if starts_early(&p) {
+        super::library::EARLY.fetch_add(1, Ordering::Relaxed);
+        queue(&p);
+    }
+    // `LEONIDA_QUAD_PREWARM`: a creation before the render phases (the menu's
     // set, the world's load) has its quad mask variant queued with it, so
-    // that the hold and the load make both, and keep it (`keeps_quad_variant`,
+    // that the workers make both, and keep it (`keeps_quad_variant`,
     // under the commit guard). Without it, on a start with no list of
     // variants (a new install) each variant's first draw finds none: drawn
     // whole with its base pipeline until the workers have made it
     // (`BudgetedWait::SkipQuadVariant`, the dithered fade-in flickering), or
-    // made on the draw thread with `leonida_QUAD_VARIANT_WAIT=1`. `shared` and
+    // made on the draw thread with `LEONIDA_QUAD_VARIANT_WAIT=1`. `shared` and
     // the queue hand back the one already queued or made, so a variant is
     // never queued twice.
     if quad_prewarm()
@@ -1388,6 +1402,27 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         }
     }
     p
+}
+
+/// Leonida: whether the title's creation of `p` starts it ([`on_creation`]): a compute one by Mandy's
+/// `library::wanted_early` (in her early list, or every one with `LEONIDA_EARLY_ALL=1`), a graphics one by
+/// [`keep_drawn_pipeline`], or one the world's load keeps ([`starts_at_creation`]).
+fn starts_early(p: &Pending) -> bool {
+    let used = if p.computes() {
+        super::library::wanted_early(&p.key)
+    } else {
+        keep_drawn_pipeline(&p.key)
+    };
+    starts_at_creation(used, p.world.load(Ordering::Relaxed))
+}
+
+/// Leonida (Mandy's `make::early_start` with `library::wanted_early`, by default): whether the title's creation
+/// of a pipeline starts it: one an earlier run drew or dispatched with (`used`: `early-pipelines.txt`), made
+/// from its blob and kept, or one the world's load keeps (`world`, `LEONIDA_KEEP_WORLD_LOAD=1`). Every other
+/// is made from its blob at its first draw or dispatch ([`ready`]): nothing is made in the background for
+/// being created, as the first start (`leonida first-start`) made every pipeline of the list before the title.
+fn starts_at_creation(used: bool, world: bool) -> bool {
+    used || world
 }
 
 /// Pipelines made and kept because the title created them during its
@@ -1424,7 +1459,7 @@ fn world_load_may_mark(marked: u64, commit_low: bool) -> bool {
     kept_under_commit_guard(marked < WORLD_LOAD_MAX, commit_low)
 }
 
-/// Whether `leonida_KEEP_WORLD_LOAD` keeps the pipelines made for the world's
+/// Whether `LEONIDA_KEEP_WORLD_LOAD` keeps the pipelines made for the world's
 /// load: opt-in, only when it is `1`.
 fn parse_keep_world_load(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
@@ -1432,26 +1467,28 @@ fn parse_keep_world_load(value: Option<&str>) -> bool {
 
 fn keep_world_load() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_keep_world_load(std::env::var("leonida_KEEP_WORLD_LOAD").ok().as_deref()))
+    *ON.get_or_init(|| parse_keep_world_load(std::env::var("LEONIDA_KEEP_WORLD_LOAD").ok().as_deref()))
 }
 
 /// The detour of the title's render-phase build is placed
-/// ([`render_phases_hooked`]): only then does [`wait_until_all_made`] run,
+/// ([`render_phases_hooked`]): only then is [`render_phases_built`] called,
 /// so only then can [`PHASES_DONE`] close the world-load window.
 static PHASES_HOOKED: AtomicBool = AtomicBool::new(false);
 
-/// When (host ms) the menu's hold ended; 0 while it has not.
-static HOLD_ENDED_MS: AtomicU64 = AtomicU64::new(0);
+/// When (host ms) the title's first batch of pipelines was made
+/// ([`progress`]); 0 while it is not.
+static BATCH_MADE_MS: AtomicU64 = AtomicU64::new(0);
 
-/// The longest the world-load window stays open after the hold, in case the
-/// render phases are never built (a title left at its menu).
+/// The longest the world-load window stays open after the first batch was
+/// made, in case the render phases are never built (a title left at its
+/// menu).
 const WORLD_LOAD_WINDOW_MS: u64 = 600_000;
 
-/// The menu's hold ended: opens the world-load window ([`in_world_load`]).
-/// The clock is read only with `leonida_KEEP_WORLD_LOAD=1`.
-fn note_hold_ended() {
+/// The title's first batch is made: opens the world-load window
+/// ([`in_world_load`]). The clock is read only with `LEONIDA_KEEP_WORLD_LOAD=1`.
+fn note_batch_made() {
     if keep_world_load() {
-        HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
+        BATCH_MADE_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
     }
 }
 
@@ -1461,93 +1498,30 @@ pub(crate) fn render_phases_hooked() {
 }
 
 /// Whether a creation now falls in the world's load: the render-phase
-/// detour is placed, the hold is over, the phases are not built yet, and
-/// the hold ended less than [`WORLD_LOAD_WINDOW_MS`] ago. Without the
-/// detour nothing would close the window, so it never opens.
-fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64, now_ms: u64) -> bool {
-    hooked && !hold && !phases_done && hold_ended_ms != 0 && now_ms.saturating_sub(hold_ended_ms) < WORLD_LOAD_WINDOW_MS
+/// detour is placed, the title's first batch is made, the phases are not
+/// built yet, and the batch was made less than [`WORLD_LOAD_WINDOW_MS`]
+/// ago. Without the detour nothing would close the window, so it never
+/// opens.
+fn in_world_load(hooked: bool, phases_done: bool, batch_made_ms: u64, now_ms: u64) -> bool {
+    hooked
+        && !phases_done
+        && batch_made_ms != 0
+        && now_ms.saturating_sub(batch_made_ms) < WORLD_LOAD_WINDOW_MS
 }
 
-/// Queues every pipeline the list of earlier runs names
-/// (`super::created`), on a thread of its own, and starts the progress
-/// ([`progress`]). The title creates its first pipelines in its first
-/// seconds, before its menu; from then the workers have the whole set, the
-/// second batch included, which the title itself creates only when its
-/// world loads.
+/// The title's first creation of a pipeline: the thread that says when the
+/// title's first batch is made starts ([`progress`]). Nothing else is
+/// queued: the pipelines the title ever created were made before it by the
+/// first start (`leonida first-start`), and each is made from its blob at
+/// its first draw or dispatch, or at its creation when an earlier run used
+/// it ([`starts_at_creation`]).
 ///
-/// Prewarm quad mask variants ([`Pending::quad_of`]) only for pipeline
-/// keys a previous draw requested. Many pipelines share render targets
-/// with fading draws but never use the mask. A first request for a new
-/// variant is handled by [`ready`], including its usual cache lookup.
-/// `leonida_QUAD_PREWARM=1` ([`quad_prewarm`]) adds the variant of every
-/// pipeline that can take the mask.
-fn listed() {
-    HOLD.store(true, Ordering::Relaxed);
-    let spawned = std::thread::Builder::new().name("leonida-pipelines-listed".into()).spawn(|| {
-        let began = Instant::now();
-        // Before any listed pipeline is queued: those it names are then
-        // passed over undescribed (`Pending::make`).
-        super::manifest::load();
-        let with_variant = super::created::quads();
-        let [mut queued, mut variants] = [0u64; 2];
-        // What is read here is also what the first save of the list needs
-        // of the files (`super::created::seed`), so that the blobs' writer
-        // does not read and key them again; only when both read whole.
-        let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
-            let p = shared(pending);
-            queue(&p);
-            queued += 1;
-            // `leonida_QUAD_PREWARM=1`: also every pipeline that can take the
-            // quad sample mask (the title's dithered fade-in), not only those
-            // an earlier run's draw asked a variant of. An unseen variant is
-            // not ready at its first fade-in draw: since v1.2.1 that draw is
-            // drawn whole with the base pipeline until the workers have made
-            // it (by default), or waits for it to be compiled on the draw
-            // thread, 0.3-1.8 s each (83 of one run's 93 in-play compiles),
-            // with `leonida_QUAD_VARIANT_WAIT=1`. Prewarmed, it is made here and
-            // kept (`keeps_quad_variant`), so it is ready. Guessing is why it
-            // is opt-in: #109 narrowed the startup prewarm to the variants
-            // used before, as guessed ones caused real creations on warm
-            // starts. `takes_quad_mask` keeps the guess to pipelines that can
-            // take the mask at all.
-            if let Some(g) = p.graphics.as_deref()
-                && (with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
-            {
-                queue(&shared(Pending::quad_of(&p)));
-                variants += 1;
-            }
-            p
-        }));
-        let without_shader = match read {
-            Some(Ok(read)) => {
-                let n = read.without_shader;
-                super::created::seed(read);
-                n
-            }
-            Some(Err(e)) => {
-                tracing::warn!(error = %e, "pipelines: the listed creations could not be read");
-                0
-            }
-            None => 0,
-        };
-        tracing::info!(
-            listed = queued + without_shader,
-            queued,
-            quad_mask_variants = variants,
-            without_a_stored_shader = without_shader,
-            ms = began.elapsed().as_millis() as u64,
-            "pipelines: those of the title's creations in earlier runs are queued"
-        );
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
-    });
-    if let Err(e) = spawned {
-        tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
-    }
+/// Leonida (this base): beta's warm manifest, which this loaded, went with Mandy's blobs.
+fn first_creation() {
     progress();
 }
 
-/// `leonida_QUAD_PREWARM=1`: [`listed`] and [`created`] also prewarm the quad
+/// `LEONIDA_QUAD_PREWARM=1`: [`created`] also prewarms the quad
 /// mask variant of every pipeline that can take the mask
 /// (`GraphicsState::takes_quad_mask`), not only those a draw asked for in an
 /// earlier run. Opt-in: upstream's #109 narrowed the startup prewarm to
@@ -1558,90 +1532,58 @@ fn listed() {
 fn quad_prewarm() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_quad_prewarm(std::env::var("leonida_QUAD_PREWARM").ok().as_deref());
+        let on = parse_quad_prewarm(std::env::var("LEONIDA_QUAD_PREWARM").ok().as_deref());
         if on {
-            tracing::info!("pipelines (leonida_QUAD_PREWARM): quad mask variants of every depth-tested triangle pipeline are prewarmed");
+            tracing::info!("pipelines (LEONIDA_QUAD_PREWARM): quad mask variants of every depth-tested triangle pipeline are prewarmed");
         }
         on
     })
 }
 
-/// The value of `leonida_QUAD_PREWARM`: on only for `1`.
+/// The value of `LEONIDA_QUAD_PREWARM`: on only for `1`.
 fn parse_quad_prewarm(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
 }
 
 /// Quad mask variants queued with their pipeline's creation before the
-/// render phases (`leonida_QUAD_PREWARM`).
+/// render phases (`LEONIDA_QUAD_PREWARM`).
 static QUAD_AT_CREATION: AtomicU64 = AtomicU64::new(0);
 
-/// Whether [`listed`] has queued all it had.
-static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
+/// How long the workers' queue stays empty before the title's first batch
+/// counts as made ([`progress`]): the menu's own first batch is created
+/// within 4 s of the first creation, far faster than the workers make it,
+/// so a queue that long empty has no more coming then.
+const BATCH_EMPTY: Duration = Duration::from_secs(3);
 
-/// Whether the title is kept at its menu ([`holding_input`]).
-static HOLD: AtomicBool = AtomicBool::new(false);
-
-/// Whether the title gets no input yet: from its first creation of a
-/// pipeline until the workers' queue has been empty for [`HOLD_EMPTY`]
-/// with the listed pipelines queued. The title's menu shows and its world
-/// does not start; the menu's own first batch is created within 4 s of
-/// the first creation (58,003 graphics pipelines), far
-/// faster than the workers make it, so a queue that long empty has no
-/// more coming before a button is pressed. Held once: the pipelines the title creates
-/// later (the second batch of a first run, with no list; tens in play)
-/// are made beside the title.
-pub fn holding_input() -> bool {
-    HOLD.load(Ordering::Relaxed)
-}
-
-const HOLD_EMPTY: Duration = Duration::from_secs(3);
-
-/// The title's render phases are built ([`wait_until_all_made`] returned):
-/// its creations from then are in play.
+/// The title's render phases are built ([`render_phases_built`]): its
+/// creations from then are in play.
 static PHASES_DONE: AtomicBool = AtomicBool::new(false);
 
-/// Whether the title stands in [`wait_until_all_made`] (its watchdog is
-/// fed meanwhile, [`feeder`]).
-static AT_PHASES: AtomicBool = AtomicBool::new(false);
-
-/// Returns when no pipeline is queued or being made: called on the
-/// title's thread where the title itself waits for all its pipeline jobs,
-/// at the end of the routine that builds its render phases
-/// (`frame_render_phases_create`).
-/// That routine's constructors create the
-/// title's second batch, some 23,500 pipelines, after the start is
-/// pressed, and then wait with no limit for the console's compiles; here
-/// a creation returns at once, so that wait is over at once and the world
-/// started 23 s later with the batch still being made. In a run whose
-/// list named the batch ([`listed`]) the queue is empty by then, and this
-/// returns at once; in a first run the title stands on its loading screen
-/// until the batch is made, the count at the top ([`progress`]).
-pub fn wait_until_all_made() {
-    let began = Instant::now();
-    let waiting = WAITING.load(Ordering::Relaxed);
-    feeder();
-    AT_PHASES.store(true, Ordering::Relaxed);
-    while WAITING.load(Ordering::Relaxed) > 0 {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    AT_PHASES.store(false, Ordering::Relaxed);
+/// Called on the title's thread at the end of the routine that builds its
+/// render phases (`frame_render_phases_create`): its creations from then
+/// are in play (the world-load window closes, `LEONIDA_KEEP_WORLD_LOAD`;
+/// `LEONIDA_QUAD_PREWARM` stops). Nothing waits here: the title's
+/// pipelines were made before it by the first start.
+pub fn render_phases_built() {
     PHASES_DONE.store(true, Ordering::Relaxed);
     tracing::info!(
-        queued_at_its_start = waiting,
-        ms = began.elapsed().as_millis() as u64,
-        "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
+        queued_now = WAITING.load(Ordering::Relaxed),
+        "pipelines: the title's render phases are built"
     );
     if keep_world_load() {
         tracing::info!(
             world_load_kept = WORLD_LOAD_KEPT.load(Ordering::Relaxed),
             world_load_marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed),
-            "pipelines (leonida_KEEP_WORLD_LOAD): the world's load is over"
+            "pipelines (LEONIDA_KEEP_WORLD_LOAD): the world's load is over"
         );
     }
 }
 
 /// Pipelines made of those ever queued (by workers and by title threads).
 static FINISHED: AtomicU64 = AtomicU64::new(0);
+
+/// Pipelines not made because `warm-bad.txt` lists them ([`Pending::make`]).
+static NOT_MADE_BAD: AtomicU64 = AtomicU64::new(0);
 
 /// One left the queue made.
 fn finished() {
@@ -1651,21 +1593,21 @@ fn finished() {
     }
 }
 
-/// Starts the thread that shows the queue's progress across the top of
-/// the picture while pipelines are being made, a bar and "made / of" for
-/// the batch since the queue was last empty (while the title is held, and
-/// later for a batch of [`SHOWN_FROM`] or more), and that ends the hold.
+/// Leonida (this base, review A M1): what a pipeline worker does after each pipeline it made, after [`finished`]: the
+/// lists beside the blobs written when their time has come (Mandy's `library::save(false)`, which her workers called
+/// after a pipeline). Not the host's sweep: that runs on the thread that submits the title's work.
+pub(super) fn save_after_making() {
+    super::library::save(false);
+}
+
+/// Starts the thread that says when the title's first batch of pipelines
+/// is made (the queue empty for [`BATCH_EMPTY`] after the first creation),
+/// which opens the world-load window ([`note_batch_made`]), and that
+/// samples Windows commit for the guard of the resident pipelines.
 fn progress() {
-    /// A batch smaller than this after the hold is not shown: a handful
-    /// made in play would flash the bar.
-    const SHOWN_FROM: u64 = 10;
     let spawned = std::thread::Builder::new().name("leonida-pipelines-progress".into()).spawn(|| {
-        // What was finished when the batch began, and since when the queue is empty.
-        let mut batch_from = FINISHED.load(Ordering::Relaxed);
-        let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
-        let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
-        let mut shown: Option<(u64, u64, bool)> = None;
+        let mut said = false;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
         loop {
@@ -1687,100 +1629,52 @@ fn progress() {
                     }
                 }
             }
-            let waiting = WAITING.load(Ordering::Relaxed);
-            let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
-            let of = made + waiting;
-            let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(batch_made_from);
-            let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
-            let loading_cache = loaded > 0 && loaded >= compiled;
-            let hold = HOLD.load(Ordering::Relaxed);
-            if waiting == 0 {
-                let since = *empty_since.get_or_insert_with(Instant::now);
-                if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
-                    note_hold_ended();
-                    HOLD.store(false, Ordering::Relaxed);
-                    let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
-                    // The `_s` times are thread-seconds summed over every
-                    // thread since the start, as in the "host pipelines: all
-                    // made" line: they run past the wall time with workers
-                    // side by side.
-                    let secs = |ns: &AtomicU64| ns.load(Ordering::Relaxed) as f64 / 1e9;
-                    tracing::info!(
-                        made,
-                        resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
-                        loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
-                        skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
-                        created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
-                        manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
-                        translating_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[0])),
-                        waiting_for_translations_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[1])),
-                        workers_making_s = format_args!("{:.1}", secs(&WORKER_NS[1])),
-                        pipeline_queue_peak = HOLD_PEAK.load(Ordering::Relaxed),
-                        blob_writer_queue_peak = super::blobs::queue_peak(),
-                        shader_cache_hits,
-                        shader_cache_misses,
-                        worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
-                        "pipelines: every queued one is made, the title gets its input"
-                    );
-                    if quad_prewarm() {
-                        tracing::info!(
-                            quad_variants_at_creation = QUAD_AT_CREATION.load(Ordering::Relaxed),
-                            "pipelines (leonida_QUAD_PREWARM): quad mask variants queued with their pipeline's creation"
-                        );
-                    }
-                    if preload_asked(std::env::var("leonida_PRELOAD").ok().as_deref()) {
-                        preload_done(made);
-                    }
-                }
-                if !HOLD.load(Ordering::Relaxed) {
-                    batch_from = FINISHED.load(Ordering::Relaxed);
-                    batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
-                    batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
-                    if shown.take().is_some() {
-                        crate::overlay::hide_top();
-                    }
-                    continue;
-                }
-            } else {
-                empty_since = None;
+            if said {
+                continue;
             }
-            if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
-                shown = Some((made, of, loading_cache));
-                crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
+            if WAITING.load(Ordering::Relaxed) > 0 {
+                empty_since = None;
+                continue;
+            }
+            let since = *empty_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= BATCH_EMPTY {
+                said = true;
+                note_batch_made();
+                let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
+                // The `_s` times are thread-seconds summed over every
+                // thread since the start, as in the "host pipelines: all
+                // made" line: they run past the wall time with workers
+                // side by side.
+                let secs = |ns: &AtomicU64| ns.load(Ordering::Relaxed) as f64 / 1e9;
+                tracing::info!(
+                    made = FINISHED.load(Ordering::Relaxed),
+                    resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+                    loaded_with_blob = super::library::LOADED.load(Ordering::Relaxed),
+                    skipped_with_blob = PASSED_OVER.load(Ordering::Relaxed),
+                    created_without_blob = super::library::MADE.load(Ordering::Relaxed),
+                    translating_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[0])),
+                    waiting_for_translations_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[1])),
+                    workers_making_s = format_args!("{:.1}", secs(&WORKER_NS[1])),
+                    pipeline_queue_peak = BATCH_PEAK.load(Ordering::Relaxed),
+                    not_made_warm_bad = NOT_MADE_BAD.load(Ordering::Relaxed),
+                    shader_cache_hits,
+                    shader_cache_misses,
+                    worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
+                    "pipelines: every queued one is made"
+                );
+                if quad_prewarm() {
+                    tracing::info!(
+                        quad_variants_at_creation = QUAD_AT_CREATION.load(Ordering::Relaxed),
+                        "pipelines (LEONIDA_QUAD_PREWARM): quad mask variants queued with their pipeline's creation"
+                    );
+                }
             }
         }
     });
     if let Err(e) = spawned {
-        tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
-        note_hold_ended();
-        HOLD.store(false, Ordering::Relaxed);
+        tracing::warn!(error = %e, "pipelines: no thread to say when the first batch is made");
+        note_batch_made();
     }
-}
-
-/// The progress panel: the count, and a bar under it, the panel widened
-/// for a title longer than the English one ([`crate::overlay::Panel::fit`]).
-fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Panel {
-    use crate::overlay::{Band, Panel, Row, Span, Tone};
-    const COLUMNS: u16 = 40;
-    let key = if loading_cache { "overlay.loading_pipelines" } else { "overlay.compiling_pipelines" };
-    let title = leonida_core::i18n::text(key);
-    let count = format!("{made} / {of}");
-    let count_w = leonida_core::i18n::display_width(&count) as u16;
-    let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
-    Panel {
-        columns: COLUMNS,
-        rows: vec![
-            Row {
-                band: Band::Plain,
-                spans: vec![
-                    Span { column: 0, text: title.into(), tone: Tone::Text },
-                    Span { column: COLUMNS.saturating_sub(count_w), text: count, tone: Tone::Value },
-                ],
-            },
-            Row { band: Band::Meter { parts: vec![(filled, [120, 170, 255])], mark: None, thick: 4 }, spans: Vec::new() },
-        ],
-    }
-    .fit(COLUMNS)
 }
 
 /// Title pipelines created (with shaders): graphics and mesh, compute.
@@ -1863,12 +1757,6 @@ const QUEUED: u8 = 1;
 const REQUESTED: u8 = 2;
 const MAKING: u8 = 3;
 
-/// How far into the graphics lane [`Queue::pop`] looks for a pipeline
-/// whose new shaders no other worker is compiling: a material's variants
-/// run to more than 64 in the world's load (a model of the queue over its
-/// 22,882 pipelines left 441 such starts at 64, 4 at 256).
-const GRAPHICS_SCAN: usize = 256;
-
 struct Queue {
     /// Compute pipelines, made ahead of the graphics variants: the slowest
     /// to make start with every worker free, not as the last few. (Each
@@ -1877,12 +1765,6 @@ struct Queue {
     compute_queued: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
-    /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
-    /// first pipeline with one has the driver compile it.
-    started: BTreeSet<usize>,
-    /// Of those, the ones the first pipeline is still being made with, and
-    /// by which worker: until that worker pops again ([`Queue::done`]).
-    compiling: Vec<(usize, usize)>,
 }
 
 impl Queue {
@@ -1891,14 +1773,7 @@ impl Queue {
             compute_queued: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
-            started: BTreeSet::new(),
-            compiling: Vec::new(),
         }
-    }
-
-    /// Worker `worker` made what it popped last (or leaves).
-    fn done(&mut self, worker: usize) {
-        self.compiling.retain(|&(w, _)| w != worker);
     }
 
     /// Queues a pipeline, or puts a queued one among those asked for.
@@ -1922,7 +1797,6 @@ impl Queue {
     /// The next pipeline for worker `worker` to make, marked as being made
     /// by it ([`Pending::maker`]) under the queue's lock.
     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
-        self.done(worker);
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
@@ -1932,48 +1806,13 @@ impl Queue {
                 std::iter::from_fn(|| self.compute_queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             })
-            .or_else(|| self.pop_graphics())?;
-        for key in p.stage_keys() {
-            if self.started.insert(key) {
-                self.compiling.push((worker, key));
-            }
-        }
+            .or_else(|| {
+                std::iter::from_fn(|| self.queued.pop_front())
+                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+            })?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
         p.maker.store(worker_id(worker), Ordering::Release);
         Some(p)
-    }
-
-    /// The first queued graphics pipeline none of whose shaders another
-    /// worker is compiling for the first time, within [`GRAPHICS_SCAN`] of
-    /// the front; else the front one. The host driver compiles each new
-    /// shader at the pipeline it first comes with and reuses it whatever
-    /// the partner or state (NVIDIA, cold cache: 5.0 s for a pipeline with
-    /// a new mesh and pixel shader, 37 ms with both compiled), and the title
-    /// creates a material's variants one after another. Taken in order, 12
-    /// workers started 5,943 of the world load's 22,882 pipelines while one
-    /// of their shaders was being compiled elsewhere, and the driver compiled
-    /// it again: 8,354 s of process time; 7 such starts and 7,164 s (-14 %)
-    /// with this (2,000 of them: 1,151-1,177 s against 856-907 s).
-    /// Only the order changes, never what is made.
-    fn pop_graphics(&mut self) -> Option<Arc<Pending>> {
-        // A queued entry can have been asked for since, and claimed.
-        while self.queued.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
-            self.queued.pop_front();
-        }
-        let compiling = &self.compiling;
-        let at = if compiling.is_empty() {
-            0
-        } else {
-            self.queued
-                .iter()
-                .take(GRAPHICS_SCAN)
-                .position(|p| {
-                    p.queue_state.load(Ordering::Relaxed) == QUEUED
-                        && !p.stage_keys().any(|k| compiling.iter().any(|&(_, c)| c == k))
-                })
-                .unwrap_or(0)
-        };
-        self.queued.remove(at)
     }
 }
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
@@ -1998,7 +1837,9 @@ fn start(p: &Arc<Pending>, priority: u8) {
         if new {
             let waiting = WAITING.fetch_add(1, Ordering::Relaxed) + 1;
             PEAK.fetch_max(waiting, Ordering::Relaxed);
-            HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
+            if BATCH_MADE_MS.load(Ordering::Relaxed) == 0 {
+                BATCH_PEAK.fetch_max(waiting, Ordering::Relaxed);
+            }
         }
         AVAILABLE.notify_one();
     }
@@ -2017,8 +1858,7 @@ fn next(worker: usize) -> Arc<Pending> {
 /// How many workers make pipelines: three quarters of the logical
 /// processors, 2 to 24. A worker is busy for the whole of a compile (the
 /// driver's compiler runs on the calling thread), and the whole set is
-/// made while the title stands at its menu ([`holding_input`]), where it
-/// has little to do itself. On a 32-thread PC (16 cores) the
+/// made while the title loads, beside it. On a 32-thread PC (16 cores) the
 /// driver's compiles run side by side, at a cost each: the 176 compute
 /// pipelines over 0.2 s that one run made one or two at a time took 344 s
 /// there, 427 s with eight in flight (1.24 times as long each)
@@ -2027,17 +1867,15 @@ fn next(worker: usize) -> Arc<Pending> {
 /// 24 / 2.06 = 11.7 compiles' worth at once. Offline, 32 threads made the
 /// 83,579 listed pipelines anew in 253 s.
 ///
-/// Fewer on a PC with less memory ([`default_workers_for`]), and more
-/// while the title is held at its menu ([`hold_workers_for`]): the second
-/// count, of which those past the first leave when the hold ends.
-/// `leonida_PRELOAD_THREADS` (or `leonida_PRELOAD_CPU`) sets one count for both:
+/// Fewer on a PC with less memory ([`default_workers_for`]).
+/// `LEONIDA_PRELOAD_THREADS` (or `LEONIDA_PRELOAD_CPU`) sets the count:
 /// `low`, `medium`, `high`, `max` or a number.
-fn worker_count() -> (usize, usize) {
+fn worker_count() -> usize {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
     let default = default_workers_for(logical, ram_gib);
-    let env_val = std::env::var("leonida_PRELOAD_THREADS")
-        .or_else(|_| std::env::var("leonida_PRELOAD_CPU"))
+    let env_val = std::env::var("LEONIDA_PRELOAD_THREADS")
+        .or_else(|_| std::env::var("LEONIDA_PRELOAD_CPU"))
         .ok();
     let asked = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("low") => Some((logical / 4).max(1)),
@@ -2047,12 +1885,9 @@ fn worker_count() -> (usize, usize) {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
     };
-    let (workers, while_held) = match asked {
-        Some(n) => (n, n),
-        None => (default, hold_workers_for(logical, ram_gib)),
-    };
-    tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
-    (workers, while_held)
+    let workers = asked.unwrap_or(default);
+    tracing::info!(workers, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
+    workers
 }
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
@@ -2083,6 +1918,13 @@ fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
     cpu_target.min(memory_cap(ram_gib)).max(2)
 }
 
+/// The most compiles this PC's memory lets run at once ([`memory_cap`] of
+/// its installed memory): the precompile before the title caps its
+/// processes by it (`super::precompile::compile_memory_cap`).
+pub(super) fn compile_memory_cap() -> usize {
+    memory_cap(total_ram_gib())
+}
+
 /// The most workers a PC's memory lets compile at once.
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     // (A PC sold with n GiB reports a little under it: 31 for 32.)
@@ -2096,30 +1938,16 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
     }
 }
 
-/// How many workers make pipelines while the title is held at its menu
-/// ([`holding_input`]): one for each logical processor, up to 24 and to what
-/// the memory lets ([`memory_cap`]). The title draws its menu and nothing
-/// else then, and the workers stay below its threads' priority.
-fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
-}
-
-/// Whether worker `index` leaves: one of those only the hold has
-/// ([`hold_workers_for`]), once the hold is over.
-fn leaves(index: usize, steady: usize, holding: bool) -> bool {
-    index >= steady && !holding
-}
-
 /// The pipeline workers' stack size, if not the default (2 MiB).
 ///
 /// The host driver compiles on these threads: under Wine, vkd3d-proton's
 /// DXIL to SPIR-V translation recurses deep enough to pass 2 MiB on some of
 /// the title's programs (taken from the Darner fork, `0a7cc751e`).
-/// `leonida_WORKER_STACK_MB=<n>` sets it (`0`: the default); unset, 64 MiB
+/// `LEONIDA_WORKER_STACK_MB=<n>` sets it (`0`: the default); unset, 64 MiB
 /// under Wine, the default elsewhere. Reserved, not committed: it costs
 /// address space, not memory.
 fn worker_stack() -> Option<usize> {
-    let mb = std::env::var("leonida_WORKER_STACK_MB").ok().and_then(|v| v.trim().parse::<usize>().ok());
+    let mb = std::env::var("LEONIDA_WORKER_STACK_MB").ok().and_then(|v| v.trim().parse::<usize>().ok());
     match mb {
         Some(0) => None,
         Some(mb) => Some(mb.min(1024) << 20),
@@ -2132,8 +1960,7 @@ fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
-        let (steady, while_held) = worker_count();
-        for i in 0..while_held {
+        for i in 0..worker_count() {
             let mut builder = std::thread::Builder::new().name(format!("leonida-pipelines-{i}"));
             if let Some(stack) = worker_stack() {
                 builder = builder.stack_size(stack);
@@ -2149,11 +1976,6 @@ fn workers() -> bool {
                     };
                     let mut raised: Option<bool> = None;
                     loop {
-                        if leaves(i, steady, holding_input()) {
-                            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
-                            WORKERS.fetch_sub(1, Ordering::Relaxed);
-                            return;
-                        }
                         let asked = Instant::now();
                         let p = next(i);
                         // A draw asked for it before this worker took it: a
@@ -2165,12 +1987,10 @@ fn workers() -> bool {
                         if boost_on_pop(lock, mark, &p, || set_own_thread_priority(true)) {
                             BOOSTS.fetch_add(1, Ordering::Relaxed);
                         }
-                        // Below the title's own threads (loading, recording),
-                        // but not while it is held at its menu, where it has
-                        // little to do ([`raise_in_hold`]); not over a raise
-                        // a waiter made meanwhile ([`set_own_priority`]).
-                        let want = raised_now(holding_input(), raise_in_hold());
-                        raised = set_own_priority(lock, mark, raised, want, |normal| {
+                        // Below the title's own threads (loading, recording);
+                        // not over a raise a waiter made meanwhile
+                        // ([`set_own_priority`]).
+                        raised = set_own_priority(lock, mark, raised, false, |normal| {
                             set_own_thread_priority(normal);
                         });
                         let began = Instant::now();
@@ -2189,6 +2009,7 @@ fn workers() -> bool {
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
                         finished();
+                        save_after_making();
                     }
                 });
             if let Err(e) = spawned {
@@ -2200,29 +2021,6 @@ fn workers() -> bool {
         }
         running
     })
-}
-
-/// Whether the workers run at normal priority while the title is held at
-/// its menu ([`holding_input`]), and below normal only from then on.
-/// `leonida_PIPELINE_HOLD_PRIORITY=normal|below`.
-fn raise_in_hold() -> bool {
-    static RAISE: OnceLock<bool> = OnceLock::new();
-    *RAISE.get_or_init(|| parse_raise_in_hold(std::env::var("leonida_PIPELINE_HOLD_PRIORITY").ok().as_deref()))
-}
-
-fn parse_raise_in_hold(value: Option<&str>) -> bool {
-    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("normal" | "1") => true,
-        Some("below" | "below_normal" | "0") => false,
-        _ => RAISE_IN_HOLD_DEFAULT,
-    }
-}
-
-const RAISE_IN_HOLD_DEFAULT: bool = false;
-
-/// Whether a worker runs at normal priority for the pipeline it makes next.
-fn raised_now(holding: bool, raise_in_hold: bool) -> bool {
-    holding && raise_in_hold
 }
 
 /// Workers a waiting thread can raise ([`boost_maker`]); any past these
@@ -2350,7 +2148,7 @@ fn raise_marked(
     false
 }
 
-/// A worker's priority as it knows it (`raised`, [`raised_now`]) after a
+/// A worker's priority as it knows it (`raised`) after a
 /// pipeline: forgotten if a waiter raised it meanwhile (`mark`), so the
 /// worker sets it again before its next pipeline. Waiters only raise; only
 /// the worker lowers itself. Its lock (`lock`) is taken only when
@@ -2461,16 +2259,16 @@ static WORKER_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The most pipelines waiting at once since the workers last ran out.
 static PEAK: AtomicU64 = AtomicU64::new(0);
 
-/// The most pipelines waiting at once since the start: never reset, unlike
-/// [`PEAK`] ([`say_drained`]); said when the hold ends ([`progress`]).
-static HOLD_PEAK: AtomicU64 = AtomicU64::new(0);
+/// The most pipelines waiting at once until the title's first batch was
+/// made, unlike [`PEAK`] ([`say_drained`]); said then ([`progress`]).
+static BATCH_PEAK: AtomicU64 = AtomicU64::new(0);
 
 /// The workers ran out of work: the "host pipelines: all made" line, after
 /// a batch of 10 or more.
 fn say_drained() {
-    use super::blobs::{LOADED, MADE};
+    use super::library::{LOADED, MADE};
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
-        let (from_blob, compiled) = super::blobs::in_play_counts();
+        let (from_blob, compiled) = in_play_counts();
         tracing::debug!(
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
@@ -2486,7 +2284,7 @@ fn say_drained() {
             kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
-            not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+            not_made_blob_on_disk = PASSED_OVER.load(Ordering::Relaxed),
             lasting_waits_kept = KEPT[0].load(Ordering::Relaxed),
             lasting_waits_lost = KEPT[1].load(Ordering::Relaxed),
             lasting_wait_ms = KEPT_MS.load(Ordering::Relaxed),
@@ -2506,12 +2304,42 @@ fn say_drained() {
     }
 }
 
+/// Whether the precompilation holds the title (the pipeline saves are spaced out and wait longer for the blob
+/// writer, `super::library::save`).
+///
+/// Leonida (this base): never: Mandy's in-game precompile (`LEONIDA_PRECOMPILE_ALL`) is not ported; the book is
+/// made before the title, in processes of their own (`leonida warm`).
+pub(crate) fn precompiling() -> bool {
+    false
+}
+
+/// The run's line on the pipelines kept, released and learned (`LEONIDA_PIPELINE_LEARN`), with the process's
+/// resident memory: said at each save that waits for the blobs' writer (the end of the run, the end of a
+/// precompile's store), `super::library::save`.
+///
+/// Leonida (this base): Mandy's said her own counters of pipelines let go and made again
+/// (`LEONIDA_PIPELINE_RELEASE`, `LEONIDA_PIPELINE_LET_GO_WARMED`), which this base does not have; this one says
+/// this base's: graphics pipelines kept for draws, compute ones, graphics ones released once made for their
+/// blob, those passed over for their blob, and the quad mask variants learned this run.
+pub(super) fn release_line() {
+    tracing::info!(
+        learn = super::known::learn_on(),
+        kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+        kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
+        released_unasked = RELEASED.load(Ordering::Relaxed),
+        passed_over_blob_on_disk = PASSED_OVER.load(Ordering::Relaxed),
+        learned_quad_this_run = LEARNED.load(Ordering::Relaxed),
+        resident_gb = format_args!("{:.1}", crate::host::private_resident() as f64 / 1e9),
+        "pipelines kept, released and learned (LEONIDA_PIPELINE_LEARN)"
+    );
+}
+
 /// Breakable-glass alpha prepass pixel shader that crashes AMD's `amdxc64`
 /// shader compiler on RX 9060 XT / 9070 XT (RDNA 3/4). Skipped automatically
-/// on AMD GPUs unless `leonida_AMD_GLASS_PREPASS=1`.
+/// on AMD GPUs unless `LEONIDA_AMD_GLASS_PREPASS=1`.
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
 
-/// Parses `leonida_LEAVE_OUT` hashes (with an optional `0x` prefix) and invalid entries.
+/// Parses `LEONIDA_LEAVE_OUT` hashes (with an optional `0x` prefix) and invalid entries.
 fn parse_leave_out(value: Option<&str>) -> (Vec<String>, Vec<String>) {
     let mut hashes = Vec::new();
     let mut invalid = Vec::new();
@@ -2536,17 +2364,17 @@ fn parse_leave_out(value: Option<&str>) -> (Vec<String>, Vec<String>) {
     (hashes, invalid)
 }
 
-/// Shader hashes whose pipelines are skipped via `leonida_LEAVE_OUT=<hash>[,...]`.
+/// Shader hashes whose pipelines are skipped via `LEONIDA_LEAVE_OUT=<hash>[,...]`.
 fn leave_out() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     HASHES.get_or_init(|| {
-        let value = std::env::var("leonida_LEAVE_OUT").ok();
+        let value = std::env::var("LEONIDA_LEAVE_OUT").ok();
         let (hashes, invalid) = parse_leave_out(value.as_deref());
         if !invalid.is_empty() {
             tracing::warn!(
                 invalid = ?invalid,
                 valid = hashes.len(),
-                "leonida_LEAVE_OUT ignored invalid shader hash entries"
+                "LEONIDA_LEAVE_OUT ignored invalid shader hash entries"
             );
         }
         hashes
@@ -2555,7 +2383,7 @@ fn leave_out() -> &'static [String] {
 
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
-    if *KEEP.get_or_init(|| std::env::var_os("leonida_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
+    if *KEEP.get_or_init(|| std::env::var_os("LEONIDA_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
         return false;
     }
     static IS_AMD: OnceLock<bool> = OnceLock::new();
@@ -2565,53 +2393,12 @@ fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
-        return Some("named in leonida_LEAVE_OUT");
+        return Some("named in LEONIDA_LEAVE_OUT");
     }
     if amd_glass_left_out(shaders) {
-        return Some("AMD amdxc64 breakable-glass prepass crash workaround (leonida_AMD_GLASS_PREPASS=1 keeps it)");
+        return Some("AMD amdxc64 breakable-glass prepass crash workaround (LEONIDA_AMD_GLASS_PREPASS=1 keeps it)");
     }
     None
-}
-
-/// `leonida_PRELOAD=1` (off unless set): the run only makes the pipelines the
-/// list of earlier runs names, then leaves before any input, once the
-/// list and the blobs are on disk; the next start finds them all and its
-/// hold at the menu is short. `leonida_PRELOAD_FLUSH_S` (default 120): how long
-/// it waits at most for the blob writer before leaving.
-fn preload_done(made: u64) {
-    super::blobs::save_created();
-    // The blobs are written by their own thread: until it has none left.
-    let limit = Duration::from_secs(flush_limit_s(std::env::var("leonida_PRELOAD_FLUSH_S").ok().as_deref()));
-    let began = Instant::now();
-    while !flushed(super::blobs::queued_writes(), began.elapsed(), limit) {
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let not_written = super::blobs::queued_writes();
-    tracing::info!(made, blobs_not_written = not_written, "pipelines: preload done, leaving");
-    std::process::exit(0);
-}
-
-const PRELOAD_FLUSH_S: u64 = 120;
-
-/// Whether `leonida_PRELOAD`'s value asks for a preload run, which leaves
-/// before any input: only `1` (or `on`, `true`, `yes`), case and
-/// surrounding whitespace ignored. Anything else, empty and `0 ` (cmd
-/// keeps the space in `set leonida_PRELOAD=0 && ...`) among them, is a
-/// normal run.
-fn preload_asked(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-}
-
-/// `leonida_PRELOAD_FLUSH_S`'s value in seconds, [`PRELOAD_FLUSH_S`] when unset or not a number.
-fn flush_limit_s(value: Option<&str>) -> u64 {
-    value.and_then(|s| s.trim().parse().ok()).unwrap_or(PRELOAD_FLUSH_S)
-}
-
-/// Whether a preload run leaves: the blob writer has none queued (and had
-/// a moment to be handed the last), or `limit` has passed. With a fixed
-/// wait of 10 s a run of 12 workers left 5,722 of 74,632 blobs unwritten.
-fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
-    waited >= limit || (queued == 0 && waited >= Duration::from_secs(1).min(limit))
 }
 
 #[cfg(test)]
@@ -2636,19 +2423,28 @@ mod tests {
 
     #[test]
     fn world_load_window_needs_the_detour_and_closes() {
-        let ended = 10_000;
-        // Open: detour placed, hold over, phases not built, within the window.
-        assert!(in_world_load(true, false, false, ended, ended + 5_000));
+        let made = 10_000;
+        // Open: detour placed, first batch made, phases not built, within the window.
+        assert!(in_world_load(true, false, made, made + 5_000));
         // No detour (no hook for this build, or not placed): never opens.
-        assert!(!in_world_load(false, false, false, ended, ended + 5_000));
-        // Still at the menu's hold, or the hold never ended.
-        assert!(!in_world_load(true, true, false, ended, ended + 5_000));
-        assert!(!in_world_load(true, false, false, 0, 5_000));
+        assert!(!in_world_load(false, false, made, made + 5_000));
+        // The first batch not made yet.
+        assert!(!in_world_load(true, false, 0, 5_000));
         // The render phases are built: closed.
-        assert!(!in_world_load(true, false, true, ended, ended + 5_000));
+        assert!(!in_world_load(true, true, made, made + 5_000));
         // Past the time limit: closed.
-        assert!(in_world_load(true, false, false, ended, ended + WORLD_LOAD_WINDOW_MS - 1));
-        assert!(!in_world_load(true, false, false, ended, ended + WORLD_LOAD_WINDOW_MS));
+        assert!(in_world_load(
+            true,
+            false,
+            made,
+            made + WORLD_LOAD_WINDOW_MS - 1
+        ));
+        assert!(!in_world_load(
+            true,
+            false,
+            made,
+            made + WORLD_LOAD_WINDOW_MS
+        ));
     }
 
     #[test]
@@ -2689,26 +2485,6 @@ mod tests {
             assert!(pipeline.warmed.load(Ordering::Relaxed));
             assert_eq!(pipeline.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
         }
-    }
-
-    #[test]
-    fn preload_runs_only_when_asked_for() {
-        assert!(!preload_asked(None));
-        // `set leonida_PRELOAD=0 && leonida ...` in cmd keeps the space before `&&`.
-        for off in ["0", "0 ", " 0", "", " ", "off", "OFF", "false", "no"] {
-            assert!(!preload_asked(Some(off)), "{off:?}");
-        }
-        for on in ["1", " 1 ", "on", "True", "yes"] {
-            assert!(preload_asked(Some(on)), "{on:?}");
-        }
-    }
-
-    #[test]
-    fn flush_limit_reads_a_padded_number() {
-        assert_eq!(flush_limit_s(None), PRELOAD_FLUSH_S);
-        assert_eq!(flush_limit_s(Some("30")), 30);
-        assert_eq!(flush_limit_s(Some("30 ")), 30);
-        assert_eq!(flush_limit_s(Some("soon")), PRELOAD_FLUSH_S);
     }
 
     #[test]
@@ -2783,56 +2559,6 @@ mod tests {
         assert_eq!(v1.queue_state.load(Ordering::Relaxed), MAKING);
     }
 
-    fn shader(stage: &'static str, name: &str) -> Arc<Shader> {
-        Arc::new(Shader {
-            stage,
-            hash: name.to_owned(),
-            container: Default::default(),
-            translated: OnceLock::new(),
-            quad: OnceLock::new(),
-        })
-    }
-
-    /// What worker `worker` pops, by its shaders' names.
-    fn took(queue: &mut Queue, worker: usize) -> String {
-        let p = queue.pop(worker).expect("a pipeline queued");
-        p.shaders.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>().join("+")
-    }
-
-    #[test]
-    fn graphics_lane_passes_over_a_shader_another_worker_compiles_first() {
-        let [m1, m2, m3, m4] = ["m1", "m2", "m3", "m4"].map(|n| shader("mesh", n));
-        let [pa, pb, pc, pd, pe, pf, pg] = ["pa", "pb", "pc", "pd", "pe", "pf", "pg"].map(|n| shader("pixel", n));
-        let of = |m: &Arc<Shader>, p: &Arc<Shader>| Arc::new(Pending::new(vec![m.clone(), p.clone()], None));
-        let mut queue = Queue::new();
-        let [a1, a2, b1, c1] = [of(&m1, &pa), of(&m1, &pb), of(&m2, &pc), of(&m3, &pd)];
-        for p in [&a1, &a2, &b1, &c1] {
-            queue.push(p, QUEUED);
-        }
-        assert_eq!(took(&mut queue, 0), "m1+pa");
-        // m1 is being compiled by worker 0: a2 waits, not compiled twice.
-        assert_eq!(took(&mut queue, 1), "m2+pc");
-        // One asked for by a draw goes first all the same.
-        let asked = of(&m1, &pe);
-        queue.push(&asked, REQUESTED);
-        assert_eq!(took(&mut queue, 2), "m1+pe");
-        // Worker 0 made a1: m1 is compiled, a2 is next again, in order.
-        assert_eq!(took(&mut queue, 0), "m1+pb");
-        assert_eq!(took(&mut queue, 1), "m3+pd");
-        // With none to pass to, the front one is made anyway.
-        let [e1, e2] = [of(&m4, &pf), of(&m4, &pg)];
-        queue.push(&e1, QUEUED);
-        queue.push(&e2, QUEUED);
-        assert_eq!(took(&mut queue, 0), "m4+pf");
-        assert_eq!(took(&mut queue, 1), "m4+pg");
-        assert!(queue.pop(2).is_none());
-        // A quad mask variant shares its base's mesh program, not its pixel one.
-        let quad = Pending::quad_of(&a1);
-        let [base, variant] = [a1.stage_keys().collect::<Vec<_>>(), quad.stage_keys().collect::<Vec<_>>()];
-        assert_eq!(base[0], variant[0]);
-        assert_ne!(base[1], variant[1]);
-    }
-
     #[test]
     fn queue_passes_over_one_a_title_thread_claimed() {
         let mut queue = Queue::new();
@@ -2844,86 +2570,143 @@ mod tests {
     }
 
     #[test]
-    fn hold_priority_switch_parses() {
-        assert!(parse_raise_in_hold(Some("normal")));
-        assert!(parse_raise_in_hold(Some(" 1 ")));
-        assert!(!parse_raise_in_hold(Some("Below")));
-        assert!(!parse_raise_in_hold(Some(" 0 ")));
-        // The default is below normal on every host: `normal` is opt-in only.
-        // Literals, not `RAISE_IN_HOLD_DEFAULT`, so flipping the default fails.
-        assert!(!parse_raise_in_hold(None));
-        assert!(!parse_raise_in_hold(Some("")));
-        assert!(!parse_raise_in_hold(Some("other")));
-        assert!(!raised_now(true, parse_raise_in_hold(None)));
-    }
-
-    #[test]
-    fn the_hold_has_a_worker_for_each_processor_within_the_memory_and_the_extra_leave_after() {
-        assert_eq!(hold_workers_for(12, Some(31)), 12);
-        assert_eq!(hold_workers_for(12, Some(15)), 4);
-        assert_eq!(hold_workers_for(12, Some(23)), 6);
-        assert_eq!(hold_workers_for(16, Some(31)), 12);
-        assert_eq!(hold_workers_for(32, Some(63)), 16);
-        assert_eq!(hold_workers_for(64, Some(255)), 24);
-        assert_eq!(hold_workers_for(1, None), 2);
-        for (logical, ram) in [(1, None), (4, Some(7)), (12, Some(31)), (32, Some(127)), (128, Some(15))] {
-            assert!(hold_workers_for(logical, ram) >= default_workers_for(logical, ram), "{logical} {ram:?}");
-        }
-        // Workers 0..9 stay; 9..12 leave once the hold is over, not before.
-        assert!(!leaves(8, 9, false));
-        assert!(!leaves(9, 9, true));
-        assert!(leaves(9, 9, false));
-        assert!(leaves(11, 9, false));
-    }
-
-    #[test]
-    fn a_preload_run_leaves_when_the_writer_has_none_queued_or_at_its_limit() {
-        let s = Duration::from_secs;
-        assert!(!flushed(5, s(0), s(120)));
-        assert!(!flushed(5, s(119), s(120)));
-        assert!(flushed(5, s(120), s(120)));
-        // Not in its first second: the last blobs may not be queued yet.
-        assert!(!flushed(0, Duration::from_millis(500), s(120)));
-        assert!(flushed(0, s(1), s(120)));
-        assert!(flushed(0, s(0), s(0)));
-    }
-
-    #[test]
     fn a_wait_is_said_only_when_long_and_in_play() {
-        assert!(long_in_play(LONG_WAIT, false));
-        assert!(long_in_play(Duration::from_secs(5), false));
-        assert!(!long_in_play(LONG_WAIT - Duration::from_millis(1), false));
-        assert!(!long_in_play(Duration::from_secs(5), true));
+        assert!(long_in_play(LONG_WAIT));
+        assert!(long_in_play(Duration::from_secs(5)));
+        assert!(!long_in_play(LONG_WAIT - Duration::from_millis(1)));
     }
 
+    /// Mandy's (`make.rs`, as it was before the fork; review B F2): a draw's first ask for a pipeline puts it in the
+    /// early list ([`ready`], `library::note_used`), so the next launch starts it at its creation
+    /// (`library::wanted_early`), though no worker has made it yet.
     #[test]
-    fn workers_are_raised_only_while_the_title_is_held_and_only_if_asked() {
-        assert!(raised_now(true, true));
-        assert!(!raised_now(false, true));
-        assert!(!raised_now(true, false));
-        assert!(!raised_now(false, false));
+    fn pending_pipeline_is_recorded_for_the_next_launch() {
+        let mut p = Pending::new(Vec::new(), None);
+        p.key = "pending-pipeline-test".to_owned();
+        // Simulate a worker that has taken the job but cannot finish it yet.
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        let p = Arc::new(p);
+
+        assert!(!super::super::library::wanted_early(&p.key));
+        assert!(ready(&p).is_none());
+        assert!(p.made.get().is_none());
+        assert!(super::super::library::wanted_early(&p.key));
     }
 
+    /// Leonida (this base, review B F2): the title's creation of a compute pipeline starts it ([`on_creation`]) when
+    /// Mandy's early list holds its key, and not otherwise ([`starts_early`]).
     #[test]
-    fn guarded_pipeline_completions_sample_even_with_interleaved_demand_and_honor_a_pause() {
-        let builds = AtomicU64::new(0);
-        let low = AtomicBool::new(false);
-        // Guarded builds take the odd slots, ordinary draws all even slots.
-        // The last guarded completion samples low headroom before retaining its PSO.
-        for i in 1..=DRAWN_COMMIT_CHECK_STRIDE {
-            let keep = retain_built_graphics(true, &builds, &low, || low.store(true, Ordering::Relaxed));
-            assert_eq!(keep, i < DRAWN_COMMIT_CHECK_STRIDE);
-            assert!(!retain_built_graphics(false, &builds, &low, || panic!("ordinary draw sampled")));
+    fn a_compute_creation_in_the_early_list_starts_at_once() {
+        let compute = |key: &str| {
+            let mut p = Pending::new(vec![super::super::shader("compute", b"early start compute stand-in")], None);
+            p.key = key.to_owned();
+            p
+        };
+        let (listed, unlisted) = ("0123456789abcdef0123456789abce01", "0123456789abcdef0123456789abce02");
+        let _ = super::super::library::note_used(listed);
+        assert!(starts_early(&compute(listed)), "in the early list");
+        if std::env::var_os("LEONIDA_EARLY_ALL").is_none() {
+            assert!(!starts_early(&compute(unlisted)), "not in it");
         }
-        assert_eq!(builds.load(Ordering::Relaxed), DRAWN_COMMIT_CHECK_STRIDE);
+    }
 
-        // A second speculative build already in flight sees the pause at completion.
-        let keep = retain_built_graphics(true, &builds, &low, || panic!("already paused"));
-        let unasked = pending("pixel", "background");
-        assert!(unasked.release_if_unasked(keep));
-        let demanded = pending("pixel", "a draw asked during the build");
-        demanded.asked.store(1, Ordering::Relaxed);
-        assert!(!demanded.release_if_unasked(keep));
+    /// Leonida (this base, review B F2): a quad mask variant made in the game is learned as one (Mandy's masked twin),
+    /// with its base's state; a pipeline the title created, with its own state and as none.
+    #[test]
+    fn a_quad_variant_is_learned_as_one_with_its_bases_state() {
+        let g = GraphicsState { sample_mask: 7, ..Default::default() };
+        let shaders = vec![super::super::shader("vertex", b"learned vertex"), super::super::shader("pixel", b"learned pixel")];
+        let base = Arc::new(Pending::new(shaders, Some(Arc::new(g))));
+        let (state, quad) = base.learned_as();
+        assert!(!quad);
+        assert_eq!(state.map(|g| g.sample_mask), Some(7));
+        let variant = Pending::quad_of(&base);
+        assert!(variant.graphics.is_none(), "a variant has no state of its own");
+        let (state, quad) = variant.learned_as();
+        assert!(quad, "learned as a quad mask variant");
+        assert_eq!(state.map(|g| g.sample_mask), Some(7), "with its base's state");
+    }
+
+    /// Leonida (this base, review B F2; beta's `in_play_splits_creations_from_their_blob_and_compiled`): the title's
+    /// threads' makings are counted as Mandy's library says they came: 1 from their blob, 2 made without one; 0
+    /// (not by name) is not counted. Each kind keeps its count, its total and its longest.
+    #[test]
+    fn in_play_makings_are_split_by_how_they_came() {
+        let split: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
+        note_in_play_in(&split, 1, Duration::from_millis(5));
+        note_in_play_in(&split, 2, Duration::from_millis(7));
+        note_in_play_in(&split, 2, Duration::from_millis(9));
+        note_in_play_in(&split, 0, Duration::from_millis(50));
+        let (blob, compiled) = in_play_of(&split);
+        assert_eq!(blob, InPlay { n: 1, total_ms: 5.0, longest_ms: 5.0 });
+        assert_eq!(compiled, InPlay { n: 2, total_ms: 16.0, longest_ms: 9.0 });
+    }
+
+    /// Leonida (Mandy's `Pending::make_with`, `super::guard`): a pipeline `warm-bad.txt` lists (the driver's
+    /// compiler ended a precompile's process on it) is never made by the game: refused before anything is
+    /// described or built, and counted.
+    #[test]
+    fn a_pipeline_in_warm_bad_is_never_made() {
+        let mut p = Pending::new(Vec::new(), None);
+        p.key = "0123456789abcdef0123456789abcd01".to_owned();
+        super::super::guard::bad_keys(|keys| {
+            keys.insert(p.key.clone(), "exit code: 0xc0000005".to_owned())
+        });
+        let before = NOT_MADE_BAD.load(Ordering::Relaxed);
+        p.make();
+        assert!(matches!(p.made.get(), Some(None)), "no host pipeline for it");
+        assert_eq!(
+            NOT_MADE_BAD.load(Ordering::Relaxed),
+            before + 1,
+            "refused for warm-bad.txt"
+        );
+    }
+
+    /// Leonida (Mandy's `early_start`): the title's creation starts a pipeline only when an earlier run drew or
+    /// dispatched with it, or the world's load keeps it (`LEONIDA_KEEP_WORLD_LOAD=1`); every other is made from its
+    /// blob at its first draw or dispatch.
+    #[test]
+    fn a_creation_starts_only_what_an_earlier_run_used() {
+        assert!(!starts_at_creation(false, false));
+        assert!(starts_at_creation(true, false));
+        assert!(starts_at_creation(false, true));
+    }
+
+    /// Leonida (Mandy's `early_start`): a pipeline no earlier run drew with is not queued by its creation: nothing
+    /// is made in the background for being created. (Without the first creation's threads, [`on_creation`].)
+    #[test]
+    fn a_created_pipeline_no_run_used_is_not_queued() {
+        let shader = Arc::new(Shader {
+            stage: "vertex",
+            hash: "created-never-drawn-0001".to_owned(),
+            container: Default::default(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+        });
+        let waiting = WAITING.load(Ordering::Relaxed);
+        let p = on_creation(Pending::new(vec![shader], None));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert!(p.made.get().is_none());
+        assert_eq!(WAITING.load(Ordering::Relaxed), waiting);
+    }
+
+    /// Leonida (Mandy's `early_start`): a compute pipeline no earlier run dispatched with is not queued by its
+    /// creation either (one dispatched with is, `drawn_before`). (Without the first creation's threads.)
+    #[test]
+    fn a_created_compute_pipeline_no_run_dispatched_with_is_not_queued() {
+        let shader = Arc::new(Shader {
+            stage: "compute",
+            hash: "created-never-dispatched-0001".to_owned(),
+            container: Default::default(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+        });
+        let waiting = WAITING.load(Ordering::Relaxed);
+        let p = on_creation(Pending::new(vec![shader], None));
+        assert!(p.computes());
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert!(p.made.get().is_none());
+        assert_eq!(WAITING.load(Ordering::Relaxed), waiting);
     }
 
     #[test]
@@ -2945,7 +2728,7 @@ mod tests {
     #[test]
     fn quad_mask_variants_skip_wait_budget_while_normal_pipelines_keep_dropped_once_guard() {
         let b = Some(Duration::from_millis(8));
-        // With leonida_QUAD_VARIANT_WAIT=1, an unset budget keeps the default path.
+        // With LEONIDA_QUAD_VARIANT_WAIT=1, an unset budget keeps the default path.
         for lasting in [false, true] {
             for is_quad in [false, true] {
                 for dropped_once in [false, true] {
@@ -3379,42 +3162,16 @@ mod tests {
         assert_eq!(boosted[1].load(Ordering::SeqCst), BOOST_NONE);
     }
 
-    /// The warm manifest passes a pipeline over for its blob (`warming`
-    /// decided while nothing had asked for it); a draw that asks before it is
-    /// released makes the release refuse, and the pipeline is made, not left
-    /// unmade for the draw waiting for it.
+    /// A pipeline passed over for its blob (`warming` decided while nothing had asked for it,
+    /// `super::library::unless_kept`); a draw that asks before it is released makes the release refuse,
+    /// and the pipeline is made, not left unmade for the draw waiting for it.
+    ///
+    /// Leonida (this base): beta's warm manifest went with Mandy's blobs; its cases here went with it.
     #[test]
-    fn a_pipeline_the_manifest_passes_over_is_made_if_a_draw_asks_meanwhile() {
-        let p = pending("pixel", "warm");
-        let warming = p.needs_blob_only(false);
-        assert!(warming);
-        let skip = super::super::manifest::warm_decision(super::super::manifest::Mode::On, warming, true, true)
-            == super::super::manifest::Warm::Skip;
-        assert!(skip);
-        // A draw asks after the decision ([`ready`]).
-        p.asked.store(3, Ordering::Relaxed);
-        let made = warm_or_make(
-            skip,
-            || panic!("passed over undescribed"),
-            || p.release_if_unasked(false),
-            || Some("host pipeline"),
-        );
-        assert_eq!(made, Some(Some("host pipeline")));
-        assert!(!p.warmed.load(Ordering::Relaxed), "not released");
-
-        // Nothing asked: released, nothing made.
-        let q = pending("pixel", "warm unasked");
-        let made = warm_or_make(true, || panic!("undescribed"), || q.release_if_unasked(false), || -> Option<&str> {
-            panic!("not made")
-        });
-        assert_eq!(made, None);
-        assert!(q.warmed.load(Ordering::Relaxed));
-        assert_eq!(q.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
-
-        // Passed over for its blob on disk without the manifest: the same.
+    fn a_pipeline_passed_over_is_made_if_a_draw_asks_meanwhile() {
         let r = pending("pixel", "on disk");
+        assert!(r.needs_blob_only(false));
         let made = warm_or_make(
-            false,
             || {
                 r.asked.store(4, Ordering::Relaxed);
                 (None, true)
@@ -3423,47 +3180,35 @@ mod tests {
             || Some("host pipeline"),
         );
         assert_eq!(made, Some(Some("host pipeline")));
+        assert!(!r.warmed.load(Ordering::Relaxed), "not released");
+
+        // Nothing asked: released, nothing made.
+        let q = pending("pixel", "on disk unasked");
+        let made = warm_or_make(|| (None, true), || q.release_if_unasked(false), || -> Option<&str> {
+            panic!("not made")
+        });
+        assert_eq!(made, None);
+        assert!(q.warmed.load(Ordering::Relaxed));
+        assert_eq!(q.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+
         // Made or refused without being passed over: as described.
-        assert_eq!(warm_or_make(false, || (Some(1), false), || panic!("no release"), || panic!("no remake")), Some(Some(1)));
-        assert_eq!(warm_or_make(false, || (None::<u8>, false), || panic!("no release"), || panic!("no remake")), Some(None));
+        assert_eq!(warm_or_make(|| (Some(1), false), || panic!("no release"), || panic!("no remake")), Some(Some(1)));
+        assert_eq!(warm_or_make(|| (None::<u8>, false), || panic!("no release"), || panic!("no remake")), Some(None));
     }
 
-    /// A pipeline passed over counts as passed over (and as skipped by the
-    /// manifest, if it was) only once released: refused because a draw asked
-    /// meanwhile, it is made after all and counted by neither.
+    /// One kept resident (the world's load, `LEONIDA_KEEP_WORLD_LOAD`, or any
+    /// other reason) is not made only for its blob, so it is never passed over
+    /// unless the commit guard clears retention.
+    ///
+    /// Leonida (this base): beta's warm manifest's decision went with Mandy's blobs; the rest is as it was.
     #[test]
-    fn a_pipeline_passed_over_is_counted_only_once_released() {
-        for (skip, released, expected) in [
-            (true, true, (true, true)),
-            (false, true, (true, false)),
-            (true, false, (false, false)),
-            (false, false, (false, false)),
-        ] {
-            assert_eq!(passed_over_counted(skip, released), expected, "skip={skip} released={released}");
-        }
-        // Refused, then made: `warm_or_make` returns what it made, so
-        // `Pending::make` never reaches the count.
-        let p = pending("pixel", "refused then made");
-        p.asked.store(1, Ordering::Relaxed);
-        assert_eq!(warm_or_make(true, || panic!("undescribed"), || p.release_if_unasked(false), || Some(1)), Some(Some(1)));
-    }
-
-    /// One kept resident (the world's load, `leonida_KEEP_WORLD_LOAD`, or any
-    /// other reason) is not made only for its blob, so the manifest never
-    /// passes it over unless the commit guard clears retention.
-    #[test]
-    fn a_kept_pipeline_is_never_passed_over_by_the_manifest() {
-        use super::super::manifest::{Mode, Warm, warm_decision};
+    fn a_kept_pipeline_is_never_made_for_its_blob_alone() {
         let p = pending("pixel", "world load");
         p.world.store(true, Ordering::Relaxed);
         let kept = kept_under_commit_guard(p.world.load(Ordering::Relaxed), false);
         assert!(!p.needs_blob_only(kept));
-        for mode in [Mode::Off, Mode::On, Mode::Verify] {
-            assert_eq!(warm_decision(mode, p.needs_blob_only(kept), true, true), Warm::Normal, "{mode:?}");
-        }
         let under_pressure = kept_under_commit_guard(p.world.load(Ordering::Relaxed), true);
         assert!(p.needs_blob_only(under_pressure));
-        assert_eq!(warm_decision(Mode::On, p.needs_blob_only(under_pressure), true, true), Warm::Skip);
     }
 
     #[test]

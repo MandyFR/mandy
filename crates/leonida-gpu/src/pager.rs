@@ -1166,24 +1166,29 @@ fn refusals_line(
 const STARVED_REFUSALS: u64 = 10_000;
 
 /// Whether the refusals `r` of one line show the budget asked for at launch
-/// ([`BUDGET_ASKED`]) keeping the pool full. Not from the use: a period of
-/// millions had more than a MB free. A budget the user did not set never is.
+/// ([`BUDGET_ASKED`]) keeping the pool full. Judged by the count, not the
+/// pool's use: a period with millions of refusals still had more than a MB
+/// free. A budget the user did not set never is.
 fn starved_by_asked_budget(r: Refused, from: u8) -> bool {
     from == BUDGET_ASKED && r.budget >= STARVED_REFUSALS
 }
 
 /// The WARN line, said once, of the refusals `r` said `since` the last under
 /// a `budget` (bytes) asked for at launch ([`starved_by_asked_budget`]).
+/// A pool kept full this way also holds the title's scripted prestreams,
+/// and its own streaming deadlock check then ends the run (`0x80000003`
+/// at title+0x2279daa).
 fn starved_line(r: Refused, since: Option<std::time::Duration>, budget: u64) -> String {
     let since = since.map_or_else(
         || "since the start".to_owned(),
         |d| format!("in the last {} s", d.as_secs()),
     );
     format!(
-        "streamed memory: the title's budget of {} MB was asked for at launch, and {} streamed loads were \
-         refused for it {since}; the title asks for them again, so streamed models and textures stay \
-         lower-detail or missing. If the card has the memory, raise the Streaming budget (stream_budget \
-         in the settings menu, or --stream-budget) or leave it at default",
+        "streamed memory: the title's budget of {} MB was asked for at launch, and {} streamed loads were \r
+         refused for it {since}; the title asks for them again, so streamed models and textures stay \r
+         lower-detail or missing, and a scripted streaming wait can end the run (0x80000003 at +0x2279daa). \r
+         If the card has the memory, raise the streaming budget (stream_budget in options.ini or the \r
+         settings menu, or --stream-budget) or leave it at default",
         budget >> 20,
         r.budget,
     )
@@ -1236,8 +1241,7 @@ pub(crate) fn line(frames: f64) {
     if let Some((r, since)) = said {
         let (used, budget) = title_use();
         let from = BUDGET_FROM.load(Relaxed);
-        let words = budget_from(from);
-        tracing::info!("{}", refusals_line(r, since, used, budget, words));
+        tracing::info!("{}", refusals_line(r, since, used, budget, budget_from(from)));
         if starved_by_asked_budget(r, from) && !STARVED_SAID.swap(true, Relaxed) {
             tracing::warn!("{}", starved_line(r, since, budget));
         }
@@ -1431,8 +1435,8 @@ mod tests {
 
     #[test]
     fn only_an_asked_budget_refusing_thousands_a_period_warns() {
-        // The reporter's period (#4320): 28,034,417 refusals under 2600 MB
-        // asked for at launch.
+        // A reported period: 28,034,417 refusals under 2600 MB asked for at
+        // launch, beneath a title pool of 3977 MB.
         let storm = refused(28_034_417, 4_842_576_000_000, 0, 0);
         assert!(starved_by_asked_budget(storm, BUDGET_ASKED));
         // The user set nothing: the title's own budget, or the automatic one.
@@ -1453,6 +1457,9 @@ mod tests {
         assert!(line.contains("in the last 60 s"), "{line}");
         assert!(line.contains("stream_budget"), "{line}");
         assert!(line.contains("--stream-budget"), "{line}");
+        assert!(line.contains("+0x2279daa"), "{line}");
+        let first = starved_line(storm, None, 2600 << 20);
+        assert!(first.contains("since the start"), "{first}");
     }
 
     #[test]

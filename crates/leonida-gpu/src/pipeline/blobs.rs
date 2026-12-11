@@ -1,1007 +1,939 @@
-//! Compiled host pipelines kept on disk, one cached blob each.
+// Mandy's `crates/leonida-gpu/src/pipeline/blobs.rs`, as it was before the fork (tag avant-fork-0912).
+//! Compiled host pipelines kept on disk one file each: the driver's own blob
+//! of a pipeline (`ID3D12PipelineState::GetCachedBlob`), handed back to the
+//! driver when the same pipeline is made again (`CachedPSO`, a
+//! `D3D12_CACHED_PIPELINE_STATE`). This store is where the named host
+//! pipelines are kept ([`super::library`] names them). A first run with no
+//! blob folder yet fills it (the writer makes the folders).
 //!
-//! Each host pipeline's own cache, `GetCachedBlob`, is kept in a file of
-//! its own, named by a hash of all that its host description holds
-//! ([`name`]: kind, root signature, the translated shaders' code, which
-//! changes when a translation does, and the graphics state), and handed
-//! back at creation as `D3D12_CACHED_PIPELINE_STATE`. A pipeline is
-//! written once, when it is made, and nothing written is written again.
+//! Why: the D3D12 pipeline library earlier builds kept them in was one file
+//! written whole at every save (1.3 GB and more), so it was not written
+//! while the title ran once it was large, and a run that ended badly lost
+//! every pipeline it compiled; its mapped pages read as zeros after a
+//! replace took three runs' devices (72, 73, 82). A blob is written once, by itself,
+//! shortly after its pipeline is made, and nothing written is written again
+//! unless the driver refused it. The driver's own cache on disk (DXCache) is
+//! left as it is, beside this one.
 //!
-//! The host's pipeline library, which this replaced, is written whole at
-//! every save: 5.35 GB with the pipelines of earlier translations in it,
-//! over 79 s under Proton, and a run that ended before a save did lost all
-//! it had compiled (two runs compiled the same 2,500 one after
-//! the other).
-//!
-//! - An entry's name is split into its first two hex digits and the rest.
-//!   Native Windows uses a directory for the adapter, driver and PIX mode,
-//!   or keeps blobs in process if that identity is unavailable.
-//!   Each file has a header of ours (a tag, the blob's length and a hash
-//!   of it), then the host's blob. A file that is short, of another tag or
-//!   whose hash does not match is counted as damaged and taken as absent.
-//! - Entries are written once, by one writer thread below normal priority
-//!   fed by a channel, to a temporary name and renamed when complete: a
-//!   file under an entry's name is always whole. The one lock shared with
-//!   creation is the map of blobs still queued, held for a lookup, an
-//!   insert or a removal and never over a disk call. What the queue holds
-//!   when the process is killed is lost and compiled again by the next run.
-//! - The host refuses a blob of another adapter, driver or vkd3d-proton
-//!   build (`D3D12_ERROR_ADAPTER_NOT_FOUND`, `D3D12_ERROR_DRIVER_VERSION_MISMATCH`,
-//!   also for a blob it finds damaged) or of another description
-//!   (`E_INVALIDARG`): vkd3d-proton's `d3d12_cached_pipeline_state_validate`.
-//!   The pipeline is then created without it, the code counted, and the
-//!   entry replaced.
-//!   Under vkd3d-proton each such host has a folder of its own
-//!   ([`vkd3d_host`]), so only a blob it finds damaged is refused there.
-//! - Under vkd3d-proton a pipeline made without a library has a
-//!   `VkPipelineCache` of its own, and its blob holds that cache's data and
-//!   the pipeline's SPIR-V, while vkd3d-proton keeps no cache of its own
-//!   ([`prepare_host`]); with its own cache a blob holds no driver data.
-//! - The list of the title's creations (`created`) is appended to by the
-//!   writer (at most every 20 s, from the sweep), and at the end.
+//! - Names: [`super::library::name`], static samplers
+//!   included: on NVIDIA a pipeline with static samplers is kept only under
+//!   a name that holds their places, or not at all ([`super::places`]). A
+//!   blob is handed back as it was stored ([`super::library::allows_static_samplers`]).
+//! - Files: under the cache folder, in a folder for the card and the driver
+//!   ([`BlobScope::folder`]), then a folder for the name's first two hex
+//!   digits, then `<name>.pso`. Each file is [`TAG`], the blob's length (u64,
+//!   little-endian) and the first 16 bytes of its blake3 hash, then the
+//!   blob. A file cut short, of another tag, length or hash is damaged: it is
+//!   taken as absent and written again.
+//! - The driver refuses a blob of another adapter or driver
+//!   (`D3D12_ERROR_ADAPTER_NOT_FOUND`, `D3D12_ERROR_DRIVER_VERSION_MISMATCH`)
+//!   or of another description (`E_INVALIDARG`): the pipeline is then made
+//!   without it and its file replaced. The folder per card and driver keeps
+//!   that rare: a driver update starts a new folder.
+//! - One writer thread, below normal priority, fed by a channel, writes each
+//!   file to a temporary name beside it and renames it: a file under a
+//!   pipeline's name is always whole. Until it is written a blob stays in a
+//!   map ([`Store`]) so a second making in the same run finds it; the map's
+//!   lock is held for a lookup, an insert or a removal, never over the disk.
+//!   What the writer has not written when the process is killed is made
+//!   again by the next run; a save waits for the writer ([`flush`]).
+//! - What waits for the writer is bounded ([`QUEUED_MOST`] bytes): past it a
+//!   blob is not kept this run (counted), and the creating thread does not
+//!   wait. A temporary file of another process (one that ended while
+//!   writing) is removed when the store opens.
+//! - Each blob written adds a line to [`INDEX`] in its folder: its name, a
+//!   hash of its kind and shaders ([`super::library::shape`]) and the
+//!   process. The end of a run tells from it how many of the run's misses
+//!   have the same kind and shaders kept by an earlier run under another
+//!   name (a name that moved between runs, or the same shaders in another
+//!   state).
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Graphics::Direct3D12::*;
-
-#[cfg(test)]
-#[path = "blobs/hardware_test.rs"]
-mod hardware_test;
-#[cfg(test)]
-#[path = "blobs/tests.rs"]
-mod tests;
-
-/// The cache's folder for pipelines: driver blob directories under it, the
-/// lists of the title's creations (`super::created`) beside them.
-static DIR: OnceLock<PathBuf> = OnceLock::new();
-
-/// Keeps compiled pipelines and the lists of the title's creations in
-/// `dir` from now on.
-pub fn use_pipeline_cache(dir: PathBuf) {
-    let _ = DIR.set(dir);
-}
-
-/// The folder they are kept in, if any.
-pub(crate) fn dir() -> Option<&'static PathBuf> {
-    DIR.get()
-}
-
-/// The persistent properties of the device used to create native blobs.
-#[derive(Clone, Copy)]
-pub(crate) struct WindowsIdentity {
-    pub(crate) adapter: [u8; 32],
+/// The card and driver a blob was made by: blobs of each are kept in a folder
+/// of their own ([`crate::host::Host::pipeline_identity`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BlobScope {
+    pub(crate) description: String,
+    pub(crate) vendor: u32,
+    pub(crate) device: u32,
+    pub(crate) subsystem: u32,
+    pub(crate) revision: u32,
+    /// The driver's version as the system counts it (`CheckInterfaceSupport`).
     pub(crate) driver: u64,
-    pub(crate) pix: bool,
 }
 
-static WINDOWS_IDENTITY: OnceLock<Option<WindowsIdentity>> = OnceLock::new();
-
-/// Called once the native device and its capture mode have been selected.
-pub(crate) fn set_windows_identity(identity: Option<WindowsIdentity>) {
-    let _ = WINDOWS_IDENTITY.set(identity);
-}
-
-enum Scope<'a> {
-    NativeWindows(Option<WindowsIdentity>),
-    Wine { pix: bool, vkd3d: Option<&'a str> },
-}
-
-type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
-
-struct Store {
-    entries: Option<PathBuf>,
-    /// Entries awaiting the writer, or retained for this process when the
-    /// native device's identity could not be established.
-    pending: Arc<Pending>,
-    /// What `pending` retains for this process, with no `entries`
-    /// ([`retain`]): untouched while there is a writer. Always locked after
-    /// `pending`.
-    retained: Mutex<Retained>,
-    /// The most bytes `retained` holds ([`retain`]): [`retained_cap_now`]
-    /// for the run's store, given outright by tests so that none of them
-    /// depends on `leonida_PIPELINE_BLOBS_MEMORY_MB` in the environment.
-    retained_cap: u64,
-}
-
-/// The blobs retained in process with no folder for them ([`retain`]):
-/// their names oldest first with their sizes, and the sum of those.
-#[derive(Default)]
-struct Retained {
-    order: VecDeque<(String, usize)>,
-    bytes: u64,
-}
-
-/// What [`retain`] holds at most when `leonida_PIPELINE_BLOBS_MEMORY_MB` is not set.
-const RETAINED_MB_DEFAULT: u64 = 1024;
-
-/// What the blobs retained in process may take, in bytes
-/// (`leonida_PIPELINE_BLOBS_MEMORY_MB`, [`RETAINED_MB_DEFAULT`] if unset or
-/// not a number; 0 retains none). Unbounded, a run of 94,000 pipelines
-/// kept 4.9 GB of blobs it would mostly never read again.
-fn retained_cap(value: Option<&str>) -> u64 {
-    value
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(RETAINED_MB_DEFAULT)
-        .saturating_mul(1 << 20)
-}
-
-fn retained_cap_now() -> u64 {
-    static CAP: OnceLock<u64> = OnceLock::new();
-    *CAP.get_or_init(|| retained_cap(std::env::var("leonida_PIPELINE_BLOBS_MEMORY_MB").ok().as_deref()))
-}
-
-/// Retains `blob` under `name` in `map` for this process, the oldest
-/// evicted first to keep at most `cap` bytes of blobs; one already under
-/// `name` (a refused blob replaced) leaves first, so each name is counted
-/// once. A blob larger than `cap` is not retained (and with `cap` 0 none
-/// is): it is made again when asked for.
-fn retain(map: &mut HashMap<String, Arc<[u8]>>, retained: &mut Retained, name: &str, blob: Arc<[u8]>, cap: u64) {
-    if map.remove(name).is_some()
-        && let Some(at) = retained.order.iter().position(|(n, _)| n == name)
-        && let Some((_, len)) = retained.order.remove(at)
-    {
-        retained.bytes -= len as u64;
-    }
-    let len = blob.len();
-    if cap == 0 || len as u64 > cap {
-        return;
-    }
-    map.insert(name.to_owned(), blob);
-    retained.order.push_back((name.to_owned(), len));
-    retained.bytes += len as u64;
-    while retained.bytes > cap {
-        let Some((oldest, len)) = retained.order.pop_front() else { break };
-        map.remove(&oldest);
-        retained.bytes -= len as u64;
-    }
-}
-
-impl Store {
-    fn new(root: &Path, scope: Scope<'_>, retained_cap: u64) -> Self {
-        let entries = match scope {
-            Scope::NativeWindows(Some(identity)) => {
-                let adapter = blake3::Hash::from_bytes(identity.adapter);
-                let mode = if identity.pix { "pix" } else { "plain" };
-                Some(root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}", identity.driver)))
-            }
-            Scope::NativeWindows(None) => None,
-            Scope::Wine { pix: true, .. } => Some(root.join("blobs-pix")),
-            Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
-            Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
-        };
-        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
-    }
-
-    fn on_disk(&self, name: &str) -> bool {
-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
-            return true;
+impl BlobScope {
+    /// `blobs-<vendor>-<device>-<driver>-<hash>`: the ids and the driver's
+    /// version to be read by a person, and a hash of all of it (the
+    /// description, subsystem and revision included) to tell apart two cards
+    /// of one model and make.
+    pub(crate) fn folder(&self) -> String {
+        let mut h = blake3::Hasher::new();
+        h.update(self.description.as_bytes());
+        for word in [self.vendor, self.device, self.subsystem, self.revision] {
+            h.update(&word.to_le_bytes());
         }
-        self.entries.as_ref().is_some_and(|dir| {
-            std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
-        })
+        h.update(&self.driver.to_le_bytes());
+        let hash = &h.finalize().to_hex()[..12];
+        format!("blobs-{:04x}-{:04x}-{:016x}-{hash}", self.vendor, self.device, self.driver)
     }
 }
 
-fn store() -> Option<&'static Store> {
-    static STORE: OnceLock<Store> = OnceLock::new();
-    let dir = DIR.get()?;
-    if !blobs_on() {
-        return None;
-    }
-    let native = if crate::host::on_wine() { None } else { Some(WINDOWS_IDENTITY.get()?) };
-    Some(STORE.get_or_init(|| {
-        let scope = match native {
-            Some(identity) => Scope::NativeWindows(*identity),
-            None => {
-                let pix = crate::pix::capturing();
-                let vkd3d = if pix { None } else { vkd3d_host() };
-                Scope::Wine { pix, vkd3d }
-            }
-        };
-        let store = Store::new(dir, scope, retained_cap_now());
-        if let Some(entries) = &store.entries {
-            tracing::debug!(folder = %entries.display(), "pipeline blobs: scoped entries");
-        } else {
-            tracing::warn!("pipeline blobs: the native adapter or driver identity is unavailable, blobs are kept in this process");
-        }
-        store
-    }))
+/// The first bytes of every blob file.
+const TAG: [u8; 8] = *b"LEONPSO1";
+/// The bytes before the blob: [`TAG`], its length, the start of its hash.
+const HEAD: usize = 8 + 8 + 16;
+
+/// A blob file's bytes: the head, then `blob`.
+fn file_bytes(blob: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(HEAD + blob.len());
+    bytes.extend_from_slice(&TAG);
+    bytes.extend_from_slice(&(blob.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(&blake3::hash(blob).as_bytes()[..16]);
+    bytes.extend_from_slice(blob);
+    bytes
 }
 
-/// Whether compiled pipelines are kept on disk and loaded from there
-/// (`leonida_PIPELINE_BLOBS=0` turns that off). Off, every pipeline is made
-/// without a blob and none is kept, while the lists of the title's
-/// creations are still read and written. Under Wine with Mesa RADV on
-/// RDNA2, pipelines made from their blobs drew corrupted geometry and hung
-/// the GPU where the same pipelines made anew did not (#732).
-fn blobs_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = blobs_switch(std::env::var("leonida_PIPELINE_BLOBS").ok().as_deref());
-        if !on {
-            tracing::info!("pipeline blobs: off (leonida_PIPELINE_BLOBS=0), every pipeline is made anew");
-        }
-        on
-    })
+/// The blob in a file's `bytes`; `None` when the file is damaged.
+fn blob_in(bytes: &[u8]) -> Option<&[u8]> {
+    let (head, blob) = bytes.split_at_checked(HEAD)?;
+    let len = u64::from_le_bytes(head[8..16].try_into().ok()?);
+    (head[..8] == TAG && len == blob.len() as u64 && !blob.is_empty() && head[16..] == blake3::hash(blob).as_bytes()[..16])
+        .then_some(blob)
 }
 
-/// `leonida_PIPELINE_BLOBS`: `0` or `off` turns the blobs off; unset or any
-/// other value keeps them.
-fn blobs_switch(value: Option<&str>) -> bool {
-    !value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+/// The file in a blob folder that lists the blobs written there: one line
+/// each, `<name> <shape> <process>`.
+pub(super) const INDEX: &str = "names.txt";
+
+/// The bytes of blobs waiting for the writer, at most: past it a blob is not
+/// kept this run.
+const QUEUED_MOST: u64 = 256 << 20;
+
+/// The file of the pipeline named `name` under `dir`.
+fn file_of(dir: &Path, name: &str) -> PathBuf {
+    let fan = name.get(..2).unwrap_or("__");
+    dir.join(fan).join(format!("{name}.pso"))
 }
 
-/// Under vkd3d-proton, what it takes a cached blob by, as 16 hex digits:
-/// a hash of the blob header's version, vendor and device, its build, its
-/// shader interface key and the driver's cache UUID
-/// (`struct vkd3d_pipeline_blob`, `d3d12_cached_pipeline_state_validate`:
-/// a blob that differs in one of them is refused), read from the blob of
-/// a pipeline of our own (`crate::indirect::own_pipeline`). `None` on
-/// Windows, where a blob's layout is the driver's own, and if that
-/// pipeline or its blob is not to be had.
-///
-/// The entries of each such host are in a folder of their own, so a run
-/// of one neither is refused the other's nor writes its own over them:
-/// the interface key differs by `VKD3D_CONFIG` (`fault`,
-/// `descriptor_qa_checks`) and by the extensions left to vkd3d-proton
-/// (`VKD3D_DISABLE_EXTENSIONS`), the UUID by driver version. In one folder,
-/// 818 compute pipelines of one run were refused the blobs an earlier run
-/// of another interface key had written under their names, and compiled
-/// for 5 s each at the load.
-fn vkd3d_host() -> Option<&'static str> {
-    static HOST: OnceLock<Option<String>> = OnceLock::new();
-    HOST.get_or_init(|| {
-        if !crate::host::on_wine() {
-            return None;
-        }
-        let Some(pso) = crate::indirect::own_pipeline() else {
-            tracing::warn!("pipeline blobs: no pipeline of ours to read the host from, the entries are in `blobs`");
-            return None;
-        };
-        // SAFETY: a live pipeline; the header is copied out before the blob is let go.
-        let header = unsafe { pso.GetCachedBlob() }.ok().and_then(|blob| {
-            // SAFETY: the blob's own bytes, alive until it is released.
-            let bytes =
-                unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
-            // Version, vendor, device (12 bytes), a checksum of the
-            // contents (4), then build, interface key and UUID (32).
-            (bytes.len() >= 48).then(|| [&bytes[..12], &bytes[16..48]].concat())
-        });
-        let Some(header) = header else {
-            tracing::warn!("pipeline blobs: no cached blob of our own pipeline to read the host from, the entries are in `blobs`");
-            return None;
-        };
-        // FNV-1a, 64 bits.
-        let hash = header.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
-        let word = |at: usize| u64::from_le_bytes(header[at..at + 8].try_into().unwrap_or_default());
-        let host = format!("{hash:016x}");
-        tracing::info!(
-            folder = %format!("blobs-{host}"),
-            build = %format!("{:x}", word(12)),
-            interface_key = %format!("{:x}", word(20)),
-            cache_uuid = %header[28..44].iter().map(|b| format!("{b:02x}")).collect::<String>(),
-            "pipeline blobs: this host's entries (vkd3d-proton's build, its shader interface key and the driver's cache UUID)"
-        );
-        Some(host)
-    })
-    .as_deref()
-}
-
-/// Appends the title's creations the list on disk lacks
-/// (`super::created::save`), and says so.
-pub(crate) fn save_created() {
-    match super::created::save() {
-        Some(Ok((new, listed))) if new > 0 => {
-            tracing::debug!(new, listed, "pipeline creations: listed for the next start")
-        }
-        Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
-        _ => {}
-    }
-    match super::manifest::flush() {
-        Some(Ok(entries)) => tracing::debug!(entries, "pipeline warm manifest: saved for the next start"),
-        Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
-        None => {}
-    }
-}
-
-/// The option of vkd3d-proton's `VKD3D_CONFIG` that has it keep compiled
-/// pipelines in the application's library.
-const APP_CACHE: &str = "pipeline_library_app_cache";
-
-/// Called before the host device is made: under Wine (vkd3d-proton), with
-/// pipelines kept on disk, asks vkd3d-proton to keep no cache of its own,
-/// so that a pipeline's cached blob holds what it is made from.
-///
-/// vkd3d-proton keeps a shader cache of its own (`vkd3d-proton.cache` in
-/// the working folder) and then gives the application a library of names
-/// only: it enforces `global_pipeline_cache` (`device_workarounds.c`,
-/// "shader_cache is used, global_pipeline_cache is enforced"), with which
-/// `CreatePipelineLibrary` stores neither the SPIR-V nor the driver's
-/// compiled pipeline (`d3d12_device_CreatePipelineLibrary`). Its own cache
-/// on an NVIDIA card holds shader module identifiers only (2,407 entries of
-/// 200 bytes in one), which answer only while the driver's cache
-/// still has the pipeline; else the DXIL is converted and compiled again.
-/// Measured offline under Proton on the RTX 5090 with the driver's cache
-/// off, 11 compute pipelines, made by one process and loaded by the next:
-/// as before, a library of 1,816 bytes and every load as slow as a compile
-/// (1.7-2.6 s for the 300 KB programs); with this option, 4.2 MB and each
-/// load 1-23 ms. A pipeline made without a library then has a
-/// `VkPipelineCache` of its own, and its cached blob holds that cache's
-/// data and the pipeline's SPIR-V (`vkd3d_serialize_pipeline_state`).
-/// vkd3d-proton reads `VKD3D_CONFIG` once, when the first
-/// device is made, from this process's environment.
-pub(crate) fn prepare_host() {
-    if DIR.get().is_none() || !crate::host::on_wine() {
-        return;
-    }
-    let config = std::env::var("VKD3D_CONFIG").unwrap_or_default();
-    if config.split([',', ';']).any(|o| o.trim() == APP_CACHE) {
-        return;
-    }
-    let config = if config.trim().is_empty() { APP_CACHE.to_owned() } else { format!("{config},{APP_CACHE}") };
-    // SAFETY: on Windows the standard library sets the variable under its
-    // own lock with SetEnvironmentVariableW, which is safe to call while
-    // other threads run; nothing holds a pointer into the environment.
-    unsafe { std::env::set_var("VKD3D_CONFIG", &config) };
-    tracing::info!(
-        config,
-        "vkd3d-proton: keeps compiled pipelines in their cached blobs, not in a cache of its own"
-    );
-}
-
-/// Host pipelines made, and created from their blobs, since the start.
-pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
-pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
-
-/// The pipeline creations running now: thread, what (load, make), the
-/// pipeline, and since when (`crate::host::now_us`).
-static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new());
-
-thread_local! {
-    /// The pipeline this thread is making (its shaders), for [`CALLS`].
-    static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-}
-
-/// Names the pipeline this thread makes next: its shaders.
-pub(crate) fn label(text: String) {
-    LABEL.with(|l| *l.borrow_mut() = text);
-}
-
-/// The pipeline this thread is making ([`label`]).
-fn label_now() -> String {
-    LABEL.with(|l| l.borrow().clone())
-}
-
-/// A creation of this thread, listed in [`CALLS`] until dropped.
-struct Call(u32, u64, #[allow(dead_code)] leonida_tracy::Zone);
-
-fn call(what: &'static str, name: &str) -> Call {
-    let (thread, since) = (crate::host::thread_id(), crate::host::now_us());
-    let label = LABEL.with(|l| l.borrow().clone());
-    let zone = leonida_tracy::Zone::at(match what {
-        "load" => leonida_tracy::location!("pipeline: load"),
-        _ => leonida_tracy::location!("pipeline: create"),
-    });
-    zone.text(format_args!("{label}"));
-    CALLS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((thread, what, format!("{name} {label}"), since));
-    Call(thread, since, zone)
-}
-
-impl Drop for Call {
-    fn drop(&mut self) {
-        CALLS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|c| (c.0, c.3) != (self.0, self.1));
-    }
-}
-
-/// For the report when the host device is removed: the pipeline creations
-/// running at that moment.
-pub(crate) fn removal_note() -> String {
-    use std::fmt::Write;
-    let now = crate::host::now_us();
-    let mut text = String::from("pipelines: ");
-    let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
-    if calls.is_empty() {
-        text.push_str("no creation running");
-    }
-    for (i, (thread, what, name, since)) in calls.iter().enumerate() {
-        let _ = write!(
-            text,
-            "{}{what} of {name} running for {:.1} ms on thread {thread}",
-            if i == 0 { "" } else { ", " },
-            now.saturating_sub(*since) as f64 / 1000.0
-        );
-    }
-    text
-}
-
-/// A pipeline's name on disk: the hash of what its host
-/// description holds.
-pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
-    let mut h = blake3::Hasher::new();
-    for part in [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]) {
-        h.update(&(part.len() as u64).to_le_bytes());
-        h.update(part);
-    }
-    h.finalize().to_hex()[..32].to_owned()
-}
-
-/// The entry's file for the pipeline named `name` ([`name`], 32 hex
-/// digits).
-fn path_of(dir: &Path, name: &str) -> PathBuf {
-    let split = name.len().min(2);
-    dir.join(&name[..split]).join(&name[split..])
-}
-
-/// An entry's header: [`TAG`], the blob's length (u64, little-endian) and
-/// the first 16 bytes of its blake3 hash; the blob follows.
-const TAG: &[u8; 8] = b"VICBLOB1";
-const HEADER: usize = 8 + 8 + 16;
-
-fn header(blob: &[u8]) -> [u8; HEADER] {
-    let mut header = [0u8; HEADER];
-    header[..8].copy_from_slice(TAG);
-    header[8..16].copy_from_slice(&(blob.len() as u64).to_le_bytes());
-    header[16..].copy_from_slice(&blake3::hash(blob).as_bytes()[..16]);
-    header
-}
-
-thread_local! {
-    /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
-    /// and whether [`pipeline`] passed one over because it had one.
-    static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
-    /// This thread is making a pipeline a title thread waited for
-    /// ([`in_play`]).
-    static IN_PLAY_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The name of the pipeline [`pipeline`] was last asked for on this
-    /// thread ([`take_last_name`]).
-    static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-}
-
-/// The name on disk of the pipeline [`pipeline`] was last asked for on this
-/// thread, made, loaded or passed over, taken (so `None` until it is asked
-/// for another): what `super::manifest` keeps against a title pipeline's key.
-pub(crate) fn take_last_name() -> Option<String> {
-    LAST_NAME.with(|name| name.borrow_mut().take())
-}
-
-/// The folder this run's blobs are kept in: `None` with the blobs off
-/// ([`blobs_on`]), without a cache folder, or with blobs kept in process.
-pub(crate) fn entries_dir() -> Option<&'static Path> {
-    store()?.entries.as_deref()
-}
-
-/// Whether the blob named `name` is queued for the writer or on disk
-/// ([`Store::on_disk`]): what [`unless_on_disk`] passes a pipeline over for.
-pub(crate) fn on_disk(name: &str) -> bool {
-    store().is_some_and(|store| store.on_disk(name))
-}
-
-/// `make`'s result and whether it was passed over: with `warming`, a
-/// graphics or mesh pipeline [`pipeline`] is asked for on this thread
-/// meanwhile is not created if its entry is on disk or queued for the
-/// writer ([`Store::on_disk`]); `make` then sees the creation fail, and says
-/// nothing of it ([`passed_over`]). For a pipeline made at the menu for
-/// its blob alone (`super::make`): at a start after the first, every one.
-pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool) {
-    WARMING.set((warming, false));
-    let made = make();
-    let (_, passed) = WARMING.replace((false, false));
-    (made, passed)
-}
-
-/// Whether [`pipeline`] passed over the creation it was last asked for on
-/// this thread ([`unless_on_disk`]): not a failure, and not to be tried
-/// another way.
-pub(crate) fn passed_over() -> bool {
-    WARMING.get().1
-}
-
-/// Runs `f` counting the pipelines it creates as in play: made by a title
-/// thread that waited for them ([`super::make::wait_for`]).
-pub(crate) fn in_play<R>(f: impl FnOnce() -> R) -> R {
-    /// Puts the thread's earlier state back, also if `f` unwinds.
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            IN_PLAY_NOW.with(|now| now.set(self.0));
-        }
-    }
-    let _restore = Restore(IN_PLAY_NOW.with(|now| now.replace(true)));
-    f()
-}
-
-/// Counts a creation towards the in-play split when this thread is in
-/// [`in_play`]: with its blob or compiled without one, and the time in the
-/// driver's creation call.
-fn note_in_play(from_blob: bool, driver: Duration) {
-    if !IN_PLAY_NOW.with(std::cell::Cell::get) {
-        return;
-    }
-    let counts = if from_blob {
-        &COUNTS.in_play_from_blob
-    } else {
-        &COUNTS.in_play_compiled
-    };
-    counts.add(driver);
-}
-
-/// What [`read`] found for a pipeline.
-enum Found {
-    /// The host's blob.
+/// What [`Store::read`] found under a name.
+pub(super) enum Found {
     Blob(Arc<[u8]>),
-    /// No entry.
     Absent,
-    /// An entry that is short, of another tag or whose hash does not match.
+    /// A file that is not whole ([`blob_in`]), or could not be read.
     Damaged,
 }
 
-/// The entry named `name`: still in the writer's queue, or on disk.
-fn read(store: &Store, name: &str) -> Found {
-    if let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
-        return Found::Blob(blob.clone());
-    }
-    let Some(dir) = &store.entries else { return Found::Absent };
-    let _zone = leonida_tracy::zone!("pipeline blob: read");
-    let began = Instant::now();
-    let bytes = std::fs::read(path_of(dir, name));
-    let found = match bytes {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
-        Err(_) => Found::Damaged,
-        Ok(bytes) => {
-            let whole = bytes.len() > HEADER
-                && &bytes[..8] == TAG
-                && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
-                && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
-            if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
-        }
-    };
-    COUNTS.read.add(began.elapsed());
-    found
+type Waiting = Mutex<HashMap<String, Arc<[u8]>>>;
+
+/// The blobs of one card and driver.
+pub(crate) struct Store {
+    /// Their folder; `None`: kept in this process only (no cache folder, or
+    /// the card or driver is not known).
+    dir: Option<PathBuf>,
+    /// Blobs not written yet (all of them without a folder), by name.
+    waiting: Arc<Waiting>,
 }
 
-/// A time measured many times: how many, the total and the longest, in
-/// microseconds.
-struct Timed([AtomicU64; 3]);
+impl Store {
+    pub(super) fn new(dir: Option<PathBuf>) -> Store {
+        Store { dir, waiting: Arc::default() }
+    }
+
+    fn waiting(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<[u8]>>> {
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether a blob is kept under `name`: waiting, or a file there. The
+    /// file is not read (a damaged one counts): for `leonida warm`, which
+    /// passes over what is kept.
+    pub(super) fn has(&self, name: &str) -> bool {
+        self.waiting().contains_key(name)
+            || self.dir.as_ref().is_some_and(|dir| {
+                std::fs::metadata(file_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEAD as u64)
+            })
+    }
+
+    /// The blob kept under `name`.
+    pub(super) fn read(&self, name: &str) -> Found {
+        if let Some(blob) = self.waiting().get(name) {
+            return Found::Blob(blob.clone());
+        }
+        let Some(dir) = &self.dir else { return Found::Absent };
+        let began = Instant::now();
+        let found = match std::fs::read(file_of(dir, name)) {
+            Ok(bytes) => blob_in(&bytes).map_or(Found::Damaged, |blob| Found::Blob(Arc::from(blob))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
+            Err(_) => Found::Damaged,
+        };
+        STATS.read.add(began.elapsed());
+        found
+    }
+
+    /// Keeps `blob` under `name`: waiting in the map, and handed to the
+    /// writer if there is a folder. `replace`: the file there was refused by
+    /// the driver or damaged, and is written over; otherwise a file there is
+    /// left as it is. `shape`: for [`INDEX`]. False if it is not kept: the
+    /// writer has [`QUEUED_MOST`] bytes waiting already (counted).
+    pub(super) fn keep(&self, name: &str, blob: Arc<[u8]>, replace: bool, shape: Option<[u8; 16]>) -> bool {
+        let mut waiting = self.waiting();
+        if !replace && waiting.contains_key(name) {
+            return true;
+        }
+        let Some(dir) = &self.dir else {
+            waiting.insert(name.to_owned(), blob);
+            return true;
+        };
+        let len = blob.len() as u64;
+        if STATS.queued_bytes.fetch_add(len, Ordering::Relaxed) + len > QUEUED_MOST {
+            STATS.queued_bytes.fetch_sub(len, Ordering::Relaxed);
+            if STATS.not_kept.fetch_add(1, Ordering::Relaxed) == 0 {
+                tracing::warn!(most_mb = QUEUED_MOST >> 20, "pipeline blobs: the writer is behind: blobs are not kept this run until it catches up (counted in the summary)");
+            }
+            return false;
+        }
+        waiting.insert(name.to_owned(), blob.clone());
+        let queued = STATS.queued.fetch_add(1, Ordering::Relaxed) + 1;
+        STATS.queued_most.fetch_max(queued, Ordering::Relaxed);
+        let job = Job { dir: dir.clone(), name: name.to_owned(), blob, replace, shape, waiting: self.waiting.clone() };
+        if !send(job) {
+            waiting.remove(name);
+            STATS.queued.fetch_sub(1, Ordering::Relaxed);
+            STATS.queued_bytes.fetch_sub(len, Ordering::Relaxed);
+        }
+        true
+    }
+
+    /// Of the misses' `(shape, name)`, how many have a blob of the same shape
+    /// written by an earlier run ([`INDEX`]) under another name, and the first
+    /// such pair (the miss's name, the other). `None` without a folder or an
+    /// index.
+    pub(super) fn kept_elsewhere(&self, misses: &[([u8; 16], String)]) -> Option<(usize, Option<(String, String)>)> {
+        let text = std::fs::read_to_string(self.dir.as_ref()?.join(INDEX)).ok()?;
+        Some(elsewhere(&text, &std::process::id().to_string(), misses))
+    }
+}
+
+/// Of `misses`, how many have their shape under another name in the index
+/// `text` on a line of another process than `me`, and the first such pair.
+fn elsewhere(text: &str, me: &str, misses: &[([u8; 16], String)]) -> (usize, Option<(String, String)>) {
+    let mut earlier: HashMap<&str, Vec<&str>> = HashMap::new();
+    for line in text.lines() {
+        let mut words = line.split(' ');
+        if let (Some(name), Some(shape), Some(of)) = (words.next(), words.next(), words.next())
+            && of != me
+        {
+            earlier.entry(shape).or_default().push(name);
+        }
+    }
+    let mut first = None;
+    let n = misses
+        .iter()
+        .filter(|(shape, name)| {
+            let other = earlier.get(hex(shape).as_str()).and_then(|names| names.iter().find(|n| **n != name.as_str()));
+            if let Some(other) = other
+                && first.is_none()
+            {
+                first = Some((name.clone(), (*other).to_owned()));
+            }
+            other.is_some()
+        })
+        .count();
+    (n, first)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Removes under `dir` the temporary files ([`write`]) of other processes:
+/// left by a run that ended while writing.
+fn remove_temporaries(dir: &Path) {
+    let mine = format!(".tmp-{}", std::process::id());
+    let Ok(fans) = std::fs::read_dir(dir) else { return };
+    let mut removed = 0u32;
+    for fan in fans.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
+        let Ok(files) = std::fs::read_dir(fan.path()) else { continue };
+        for file in files.flatten() {
+            let name = file.file_name();
+            let name = name.to_string_lossy();
+            if name.contains(".pso.tmp-") && !name.ends_with(&mine) && std::fs::remove_file(file.path()).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    if removed > 0 {
+        tracing::info!(removed, "pipeline blobs: temporary files of earlier runs removed");
+    }
+}
+
+/// Removes the blob folders beside `current` that the same card (same vendor and device in the name,
+/// [`BlobScope::folder`]) left under an earlier driver: the driver's version is in the folder's name, so after an
+/// update nothing reads them again (up to a gigabyte each). Another card's folders (another vendor or device) are
+/// left. One line `info` with what was freed, one `warn` per folder that could not be removed. Gives the bytes freed.
+fn remove_stale_folders(current: &Path) -> u64 {
+    let (Some(cache), Some(name)) = (current.parent(), current.file_name().and_then(|n| n.to_str())) else { return 0 };
+    let Some(mine) = folder_parts(name) else { return 0 };
+    let Ok(entries) = std::fs::read_dir(cache) else { return 0 };
+    let (mut freed, mut removed) = (0u64, 0usize);
+    for entry in entries.flatten() {
+        let other = entry.file_name();
+        let Some(other) = other.to_str() else { continue };
+        // Only a folder of the full form, of the same vendor and device, under another driver: Windows keeps one
+        // driver per vendor, so another driver's folder is an earlier one. A folder of the same driver with another
+        // hash is a second card of this model (another make, an external one): it is left.
+        let stale = folder_parts(other).is_some_and(|(vendor, device, driver)| {
+            vendor == mine.0 && device == mine.1 && driver != mine.2
+        });
+        if other == name || !stale || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let bytes = folder_bytes(&entry.path());
+        match std::fs::remove_dir_all(entry.path()) {
+            Ok(()) => {
+                freed += bytes;
+                removed += 1;
+            }
+            // Another instance started at the same time removed it first.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(error = %e, folder = other, mb = bytes >> 20, "pipeline blobs: an earlier driver's blob folder could not be removed (nothing reads it any more)"),
+        }
+    }
+    if removed > 0 {
+        tracing::info!(folders = removed, freed_mb = freed >> 20, "pipeline blobs: earlier drivers' blob folders of this card removed");
+    }
+    freed
+}
+
+/// The vendor, device and driver of a blob folder's name of the full form [`BlobScope::folder`] writes
+/// (`blobs-<4 hex>-<4 hex>-<16 hex>-<12 hex>`); `None` for any other name (a copy made by hand, a file).
+fn folder_parts(name: &str) -> Option<(&str, &str, &str)> {
+    let hex = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let mut parts = name.split('-');
+    let (Some("blobs"), Some(vendor), Some(device), Some(driver), Some(hash), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    (hex(vendor, 4) && hex(device, 4) && hex(driver, 16) && hex(hash, 12)).then_some((vendor, device, driver))
+}
+
+fn folder_bytes(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| match e.file_type() {
+                    Ok(t) if t.is_dir() => folder_bytes(&e.path()),
+                    Ok(_) => e.metadata().map_or(0, |m| m.len()),
+                    Err(_) => 0,
+                })
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+/// This run's store: `None` while there is no host device.
+pub(super) fn store() -> Option<&'static Store> {
+    static STORE: OnceLock<Option<Store>> = OnceLock::new();
+    STORE
+        .get_or_init(|| {
+            let host = crate::host::host()?;
+            let dir = super::library::folder().and_then(|cache| {
+                let Some(scope) = host.pipeline_identity() else {
+                    tracing::warn!("pipeline blobs: the card or its driver's version is not known: blobs are kept in this run only");
+                    return None;
+                };
+                Some(cache.join(scope.folder()))
+            });
+            match &dir {
+                Some(dir) => {
+                    tracing::info!(folder = %dir.display(), "pipeline blobs: host pipelines are kept as blobs");
+                    let dir = dir.clone();
+                    let _ = std::thread::Builder::new().name("leonida-pipeline-blobs-tidy".into()).spawn(move || {
+                        remove_temporaries(&dir);
+                        remove_stale_folders(&dir);
+                    });
+                }
+                None => tracing::info!("pipeline blobs: no cache folder: blobs are kept in this run only"),
+            }
+            Some(Store::new(dir))
+        })
+        .as_ref()
+}
+
+/// A blob for the writer.
+struct Job {
+    dir: PathBuf,
+    name: String,
+    blob: Arc<[u8]>,
+    replace: bool,
+    shape: Option<[u8; 16]>,
+    waiting: Arc<Waiting>,
+}
+
+/// Hands `job` to the writer, started the first time; false if there is
+/// none.
+fn send(job: Job) -> bool {
+    static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
+    let writer = WRITER.get_or_init(|| {
+        let (to, jobs) = std::sync::mpsc::channel::<Job>();
+        let spawned = std::thread::Builder::new().name("leonida-pipeline-blobs".into()).spawn(move || {
+            // Below the title's threads and the pipeline workers.
+            // SAFETY: a plain call on this thread.
+            unsafe {
+                use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            for job in jobs {
+                if write(&job.dir, &job.name, &job.blob, job.replace)
+                    && let Some(shape) = job.shape
+                {
+                    index(&job.dir, &job.name, &shape);
+                }
+                {
+                    let mut waiting = job.waiting.lock().unwrap_or_else(|e| e.into_inner());
+                    // Unless a later blob took the name meanwhile (a replace).
+                    if waiting.get(&job.name).is_some_and(|b| Arc::ptr_eq(b, &job.blob)) {
+                        waiting.remove(&job.name);
+                    }
+                }
+                STATS.queued_bytes.fetch_sub(job.blob.len() as u64, Ordering::Relaxed);
+                STATS.queued.fetch_sub(1, Ordering::Relaxed);
+            }
+        });
+        match spawned {
+            Ok(_) => Some(Mutex::new(to)),
+            Err(e) => {
+                tracing::warn!(error = %e, "pipeline blobs: no writer thread: blobs are kept in this run only");
+                None
+            }
+        }
+    });
+    writer.as_ref().is_some_and(|to| to.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
+}
+
+/// Writes the blob file of `name` under `dir` (on the writer's thread): to a
+/// temporary file, renamed over the name when whole. A file there already
+/// is kept unless `replace`. Whether a file was written.
+fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) -> bool {
+    let path = file_of(dir, name);
+    if !replace && path.is_file() {
+        STATS.there.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    let began = Instant::now();
+    let mut tmp = path.clone().into_os_string();
+    tmp.push(format!(".tmp-{}", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let bytes = file_bytes(blob);
+    let written = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&tmp, &bytes))
+        .and_then(|()| std::fs::rename(&tmp, &path));
+    STATS.write.add(began.elapsed());
+    match written {
+        Ok(()) => {
+            STATS.written.fetch_add(1, Ordering::Relaxed);
+            STATS.written_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            true
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            if STATS.write_failed.fetch_add(1, Ordering::Relaxed) == 0 {
+                tracing::warn!(error = %e, file = %path.display(), "pipeline blobs: a blob was not written (the next run makes that pipeline again)");
+            }
+            false
+        }
+    }
+}
+
+/// Adds the line of the blob `name` of `shape` to [`INDEX`] under `dir` (on
+/// the writer's thread): whole, at the file's end.
+fn index(dir: &Path, name: &str, shape: &[u8; 16]) {
+    use std::io::Write;
+    let line = format!("{name} {} {}\n", hex(shape), std::process::id());
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(INDEX))
+        .and_then(|mut file| file.write_all(line.as_bytes()));
+}
+
+/// Waits until the writer has written all it was given, `most` at most;
+/// whether it has.
+pub(crate) fn flush(most: Duration) -> bool {
+    let began = Instant::now();
+    loop {
+        if STATS.queued.load(Ordering::Relaxed) == 0 {
+            return true;
+        }
+        if began.elapsed() >= most {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Times of something done many times: how many, their sum and the longest,
+/// in microseconds.
+pub(super) struct Timed([AtomicU64; 3]);
 
 impl Timed {
     const fn new() -> Timed {
         Timed([const { AtomicU64::new(0) }; 3])
     }
 
-    fn add(&self, took: Duration) {
-        let us = took.as_micros() as u64;
-        self.0[0].fetch_add(1, Relaxed);
-        self.0[1].fetch_add(us, Relaxed);
-        self.0[2].fetch_max(us, Relaxed);
+    pub(super) fn add(&self, took: Duration) {
+        let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
+        self.0[0].fetch_add(1, Ordering::Relaxed);
+        self.0[1].fetch_add(us, Ordering::Relaxed);
+        self.0[2].fetch_max(us, Ordering::Relaxed);
     }
 
-    fn n(&self) -> u64 {
-        self.0[0].load(Relaxed)
-    }
-
-    /// "<n> in <total> ms, longest <longest> ms".
     fn text(&self) -> String {
-        let ms = |i: usize| self.0[i].load(Relaxed) as f64 / 1e3;
-        format!("{} in {:.1} ms, longest {:.1} ms", self.n(), ms(1), ms(2))
+        let n = self.0[0].load(Ordering::Relaxed);
+        let ms = |i: usize| self.0[i].load(Ordering::Relaxed) as f64 / 1e3;
+        let mean = if n == 0 { 0.0 } else { ms(1) / n as f64 };
+        format!("{n} in {:.1} ms (mean {mean:.1}, longest {:.1})", ms(1), ms(2))
     }
 }
 
-/// The kinds of pipeline [`pipeline`] is given.
-const KINDS: [&str; 3] = ["compute", "graphics", "mesh"];
-
-struct Counts {
-    /// Pipelines whose entry was not on disk, was damaged, or was refused
-    /// by the host (and created without it).
-    absent: AtomicU64,
-    damaged: AtomicU64,
-    /// Entries written, and their bytes (header included); writes that
-    /// failed; `GetCachedBlob` calls that failed.
+/// What the store did since the start.
+pub(super) struct Stats {
+    /// Pipelines made from their blob, and made without one: no blob, a
+    /// damaged file, or a blob the driver refused (the codes in `refused`).
+    pub(super) with_blob: Timed,
+    pub(super) without: Timed,
+    pub(super) absent: AtomicU64,
+    pub(super) damaged: AtomicU64,
+    /// Pipelines the driver gave no blob for.
+    pub(super) no_blob: AtomicU64,
+    /// Pipelines `leonida warm` passed over: their blob is kept.
+    pub(super) passed_over: AtomicU64,
+    /// Files written, their bytes, writes that failed, and blobs whose file
+    /// was there already.
     written: AtomicU64,
     written_bytes: AtomicU64,
     write_failed: AtomicU64,
-    blob_failed: AtomicU64,
-    /// Entries in the writer's queue now, and the most at once.
-    queue: AtomicU64,
-    queue_peak: AtomicU64,
-    write: Timed,
-    get_blob: Timed,
+    there: AtomicU64,
+    /// Blobs given to the writer and not written yet, the most at once, their
+    /// bytes, and blobs not kept because of those ([`QUEUED_MOST`]).
+    queued: AtomicU64,
+    queued_most: AtomicU64,
+    queued_bytes: AtomicU64,
+    not_kept: AtomicU64,
     read: Timed,
-    /// Creation by kind ([`KINDS`]): with a blob (accepted), and without.
-    with_blob: [Timed; 3],
-    without: [Timed; 3],
-    /// Creation by a title thread that waited for it ([`in_play`]): with its
-    /// blob, and compiled without one.
-    in_play_from_blob: Timed,
-    in_play_compiled: Timed,
-    /// The bytes of the blobs pipelines were created with, by kind: what a
-    /// pipeline kept alive holds on the host's side is about its blob.
-    blob_bytes: [AtomicU64; 3],
+    write: Timed,
+    pub(super) get_blob: Timed,
 }
 
-static COUNTS: Counts = Counts {
+pub(super) static STATS: Stats = Stats {
+    with_blob: Timed::new(),
+    without: Timed::new(),
     absent: AtomicU64::new(0),
     damaged: AtomicU64::new(0),
+    no_blob: AtomicU64::new(0),
+    passed_over: AtomicU64::new(0),
     written: AtomicU64::new(0),
     written_bytes: AtomicU64::new(0),
     write_failed: AtomicU64::new(0),
-    blob_failed: AtomicU64::new(0),
-    queue: AtomicU64::new(0),
-    queue_peak: AtomicU64::new(0),
+    there: AtomicU64::new(0),
+    queued: AtomicU64::new(0),
+    queued_most: AtomicU64::new(0),
+    queued_bytes: AtomicU64::new(0),
+    not_kept: AtomicU64::new(0),
+    read: Timed::new(),
     write: Timed::new(),
     get_blob: Timed::new(),
-    read: Timed::new(),
-    with_blob: [const { Timed::new() }; 3],
-    without: [const { Timed::new() }; 3],
-    in_play_from_blob: Timed::new(),
-    in_play_compiled: Timed::new(),
-    blob_bytes: [const { AtomicU64::new(0) }; 3],
 };
 
-/// In-play creations of one kind (with a blob or compiled without one), with
-/// the time in the driver's creation call.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct InPlay {
-    pub(crate) n: u64,
-    pub(crate) total_ms: f64,
-    pub(crate) longest_ms: f64,
-}
+/// Blobs the driver refused, by result code.
+static REFUSED: Mutex<Vec<(i32, u64)>> = Mutex::new(Vec::new());
 
-/// In-play creations from their blob and compiled without one ([`in_play`]).
-pub(crate) fn in_play_counts() -> (InPlay, InPlay) {
-    let one = |timed: &Timed| InPlay {
-        n: timed.n(),
-        total_ms: timed.0[1].load(Relaxed) as f64 / 1e3,
-        longest_ms: timed.0[2].load(Relaxed) as f64 / 1e3,
-    };
-    (one(&COUNTS.in_play_from_blob), one(&COUNTS.in_play_compiled))
-}
-
-/// Blobs the host refused at creation, by result code.
-static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
-
-/// Pipelines not created because their entry was there ([`unless_on_disk`])
-/// and nothing asked for them: counted by `super::make` once released, so one
-/// a draw asked for meanwhile, and that is made after all, is not counted.
-pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
-
-/// The pipeline named `name`, of `kind`: by `create` with its cached blob
-/// if there is one, else (or if the host refuses it) by `create(None)`,
-/// its blob then queued for the writer. Returned at once in every case.
-pub(crate) fn pipeline(
-    name: &str,
-    kind: &str,
-    create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
-) -> windows::core::Result<ID3D12PipelineState> {
-    pipeline_in(store(), name, kind, create, cached_blob)
-}
-
-fn pipeline_in<T>(
-    store: Option<&Store>,
-    name: &str,
-    kind: &str,
-    create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
-    cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
-) -> windows::core::Result<T> {
-    LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
-    if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
-        WARMING.set((true, true));
-        return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
+pub(super) fn note_refused(code: windows::core::HRESULT) -> bool {
+    let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    let first = refused.is_empty();
+    match refused.iter_mut().find(|(c, _)| *c == code.0) {
+        Some((_, n)) => *n += 1,
+        None => refused.push((code.0, 1)),
     }
-    let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
-    let began = Instant::now();
-    let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
+    first
+}
+
+/// The bytes written since the start.
+pub(super) fn written_bytes() -> u64 {
+    STATS.written_bytes.load(Ordering::Relaxed)
+}
+
+/// The summary line's text: what the store did since the start.
+pub(super) fn summary() -> String {
+    let refused = {
+        let refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+        let n: u64 = refused.iter().map(|(_, n)| n).sum();
+        let codes: Vec<String> = refused.iter().map(|(code, n)| format!("{n} with {:#010x}", *code as u32)).collect();
+        if codes.is_empty() { "0".to_owned() } else { format!("{n} ({})", codes.join(", ")) }
+    };
+    let n = |a: &AtomicU64| a.load(Ordering::Relaxed);
+    format!(
+        "made from their blob {}; made without {} (no blob {}, damaged {}, refused by the driver {refused}); \
+         no blob from the driver {}; passed over (kept) {}; written {} ({:.1} MB; {} there already, {} failed), \
+         waiting {} (at most {}; not kept, the writer behind: {}); reads {}; writes {}; GetCachedBlob {}",
+        STATS.with_blob.text(),
+        STATS.without.text(),
+        n(&STATS.absent),
+        n(&STATS.damaged),
+        n(&STATS.no_blob),
+        n(&STATS.passed_over),
+        n(&STATS.written),
+        n(&STATS.written_bytes) as f64 / 1e6,
+        n(&STATS.there),
+        n(&STATS.write_failed),
+        n(&STATS.queued),
+        n(&STATS.queued_most),
+        n(&STATS.not_kept),
+        STATS.read.text(),
+        STATS.write.text(),
+        STATS.get_blob.text(),
+    )
+}
+
+/// How [`make`] got its pipeline.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Came {
+    /// Made from its blob.
+    FromBlob,
+    /// Made without one (`why` not); `kept`: its blob is in the store now;
+    /// `took`: the making without the blob alone (not the read, nor a
+    /// making the driver refused the blob for, nor `GetCachedBlob`).
+    Made { why: &'static str, kept: bool, took: Duration },
+}
+
+/// The pipeline named `name`: made by `create` from its blob if `store` has
+/// one, else (or if the driver refuses the blob) by `create(None)`, its blob
+/// (`blob_of`) then kept (`shape` for [`INDEX`]). Generic over the pipeline
+/// for the tests.
+pub(super) fn make<T>(
+    store: &Store,
+    name: &str,
+    shape: Option<[u8; 16]>,
+    create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
+    blob_of: impl FnOnce(&T) -> windows::core::Result<Vec<u8>>,
+) -> windows::core::Result<(T, Came)> {
+    let (why, replace) = match store.read(name) {
         Found::Blob(blob) => {
-            let created = Instant::now();
-            let made = {
-                let _call = call("load", name);
-                create(Some(&blob))
-            };
-            match made {
-                Ok(pso) => {
-                    let driver = created.elapsed();
-                    COUNTS.with_blob[kind].add(driver);
-                    note_in_play(true, driver);
-                    COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
-                    LOADED.fetch_add(1, Relaxed);
-                    crate::host::trail(|| {
-                        format!(
-                            "pipeline blobs: created {} from its blob in {:.1} ms",
-                            label_now(),
-                            began.elapsed().as_secs_f64() * 1e3
-                        )
-                    });
-                    return Ok(pso);
+            let began = Instant::now();
+            match create(Some(&blob)) {
+                Ok(made) => {
+                    STATS.with_blob.add(began.elapsed());
+                    return Ok((made, Came::FromBlob));
                 }
                 Err(e) => {
-                    let first = {
-                        let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
-                        let first = refused.is_empty();
-                        *refused.entry(e.code().0).or_default() += 1;
-                        first
-                    };
-                    if first {
-                        tracing::debug!(
-                            error = %e,
-                            "pipeline blobs: the host refused a cached blob (another driver, adapter or vkd3d-proton \
-                             build, or a damaged blob), the pipeline is made without it and its entry replaced; the \
-                             counts line has them by code"
-                        );
+                    if note_refused(e.code()) {
+                        tracing::info!(error = %e, "pipeline blobs: the driver refused a blob (another driver or card, or another description): its pipeline is made without it and the blob replaced; the summary line counts them by code");
                     }
-                    (format!("its blob refused: {e}"), true)
+                    ("its blob was refused", true)
                 }
             }
         }
         Found::Absent => {
-            COUNTS.absent.fetch_add(1, Relaxed);
-            ("no blob".to_owned(), false)
+            STATS.absent.fetch_add(1, Ordering::Relaxed);
+            ("no blob", false)
         }
         Found::Damaged => {
-            COUNTS.damaged.fetch_add(1, Relaxed);
-            ("its blob damaged".to_owned(), true)
+            STATS.damaged.fetch_add(1, Ordering::Relaxed);
+            ("its blob was damaged", true)
         }
     };
-    let created = Instant::now();
-    let pso = {
-        let _call = call("make", name);
-        create(None)?
-    };
-    let driver = created.elapsed();
-    COUNTS.without[kind].add(driver);
-    note_in_play(false, driver);
-    MADE.fetch_add(1, Relaxed);
-    crate::host::trail(|| {
-        format!(
-            "pipeline blobs: made {} in {:.1} ms ({found})",
-            label_now(),
-            began.elapsed().as_secs_f64() * 1e3
-        )
-    });
-    let Some(store) = store else { return Ok(pso) };
+    let began = Instant::now();
+    let made = create(None)?;
+    let took = began.elapsed();
+    STATS.without.add(took);
     let asked = Instant::now();
-    let getting = leonida_tracy::zone!("pipeline blob: get from the host");
-    let blob = cached_blob(&pso);
-    drop(getting);
-    COUNTS.get_blob.add(asked.elapsed());
-    match blob {
-        Ok(blob) if !blob.is_empty() => keep(store, name, blob, replace),
+    let blob = blob_of(&made);
+    STATS.get_blob.add(asked.elapsed());
+    let kept = match blob {
+        Ok(blob) if !blob.is_empty() => store.keep(name, Arc::from(blob), replace, shape),
         Ok(_) => {
-            COUNTS.blob_failed.fetch_add(1, Relaxed);
+            STATS.no_blob.fetch_add(1, Ordering::Relaxed);
+            false
         }
         Err(e) => {
-            if COUNTS.blob_failed.fetch_add(1, Relaxed) == 0 {
-                tracing::warn!(error = %e, "pipeline blobs: the host gave none for a pipeline, it is compiled again by the next run");
+            if STATS.no_blob.fetch_add(1, Ordering::Relaxed) == 0 {
+                tracing::warn!(error = %e, "pipeline blobs: the driver gave no blob for a pipeline: the next run makes it again");
             }
+            false
         }
-    }
-    Ok(pso)
-}
-
-fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
-    // SAFETY: a live pipeline; the blob is copied out before it is released.
-    let blob = unsafe { pso.GetCachedBlob()? };
-    let size = unsafe { blob.GetBufferSize() };
-    if size == 0 {
-        return Ok(Arc::from([]));
-    }
-    // SAFETY: the nonempty blob owns these bytes until it is released.
-    let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), size) };
-    Ok(Arc::from(bytes))
-}
-
-/// What the writer is given.
-enum Job {
-    /// An entry: written unless one is there already, or over it
-    /// (`replace`: the one there was refused or damaged).
-    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
-    /// The list of the title's creations, and the counts' line after it.
-    Created,
-}
-
-/// Publishes the blob for this process and, when scoped, for later runs;
-/// with no folder for them, retained in process within a cap ([`retain`]).
-fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
-    let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(dir) = &store.entries else {
-        let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
-        retain(&mut pending, &mut retained, name, blob, store.retained_cap);
-        return;
     };
-    pending.insert(name.to_owned(), blob.clone());
-    COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
-    if !send(Job::Entry {
-        dir: dir.clone(),
-        pending: store.pending.clone(),
-        name: name.to_owned(),
-        blob,
-        replace,
-    }) {
-        pending.remove(name);
-        COUNTS.queue.fetch_sub(1, Relaxed);
+    Ok((made, Came::Made { why, kept, took }))
+}
+
+/// The driver's blob of `pso`, copied out.
+pub(super) fn blob_of(pso: &windows::Win32::Graphics::Direct3D12::ID3D12PipelineState) -> windows::core::Result<Vec<u8>> {
+    // SAFETY: a live pipeline; the blob's bytes are copied before it is let go.
+    unsafe {
+        let blob = pso.GetCachedBlob()?;
+        let (at, len) = (blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        Ok(if at.is_null() || len == 0 { Vec::new() } else { std::slice::from_raw_parts(at, len).to_vec() })
     }
 }
 
-/// The entries given to the writer and not written yet.
-pub(crate) fn queued_writes() -> u64 {
-    COUNTS.queue.load(Relaxed)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use windows::Win32::Foundation::E_INVALIDARG;
 
-/// The most entries given to the writer and not written yet at once, since
-/// the start.
-pub(crate) fn queue_peak() -> u64 {
-    COUNTS.queue_peak.load(Relaxed)
-}
+    const NAME: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
 
-/// Removes a completed job's blob if a later job has not replaced it.
-fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
-    let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
-    if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
-        pending.remove(name);
+    #[test]
+    fn a_file_reads_back_as_its_blob() {
+        let blob = b"a blob of the driver's".repeat(40);
+        let bytes = file_bytes(&blob);
+        assert_eq!(bytes.len(), HEAD + blob.len());
+        assert_eq!(&bytes[..8], &TAG);
+        assert_eq!(blob_in(&bytes), Some(&blob[..]));
     }
-    COUNTS.queue.fetch_sub(1, Relaxed);
-}
 
-/// Sends `job` to the writer, started on first use; whether it went.
-fn send(job: Job) -> bool {
-    static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
-    let writer = WRITER.get_or_init(|| {
-        let (sender, jobs) = channel::<Job>();
-        let spawned = std::thread::Builder::new().name("leonida-pipeline-blobs".into()).spawn(move || {
-            // Below the title's threads and ours that it waits for.
-            // SAFETY: a plain call on our own thread.
-            unsafe {
-                use windows::Win32::System::Threading::*;
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            }
-            for job in jobs {
-                match job {
-                    Job::Entry { dir, pending, name, blob, replace } => {
-                        write(&dir, &name, &blob, replace);
-                        forget(&pending, &name, &blob);
-                    }
-                    Job::Created => {
-                        save_created();
-                        say("a save of the list");
-                    }
-                }
-            }
-        });
-        match spawned {
-            Ok(_) => Some(Mutex::new(sender)),
-            Err(e) => {
-                tracing::warn!(error = %e, "pipeline blobs: no thread to write them, pipelines are not kept");
-                None
+    #[test]
+    fn a_damaged_file_is_no_blob() {
+        let blob = b"a blob of the driver's".repeat(40);
+        let good = file_bytes(&blob);
+        // Cut short, in the head and in the blob.
+        assert_eq!(blob_in(&good[..HEAD - 1]), None);
+        assert_eq!(blob_in(&good[..good.len() - 1]), None);
+        // Another tag.
+        let mut tag = good.clone();
+        tag[0] ^= 1;
+        assert_eq!(blob_in(&tag), None);
+        // A byte of the blob changed.
+        let mut changed = good.clone();
+        changed[HEAD + 5] ^= 0x40;
+        assert_eq!(blob_in(&changed), None);
+        // A longer length than the blob.
+        let mut long = good.clone();
+        long[8] = long[8].wrapping_add(1);
+        assert_eq!(blob_in(&long), None);
+        // A head and no blob.
+        assert_eq!(blob_in(&file_bytes(&[])), None);
+        // On disk: damaged, and a missing file is absent.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(Some(dir.path().to_owned()));
+        assert!(matches!(store.read(NAME), Found::Absent));
+        let path = file_of(dir.path(), NAME);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &changed).unwrap();
+        assert!(matches!(store.read(NAME), Found::Damaged));
+        std::fs::write(&path, &good).unwrap();
+        assert!(matches!(store.read(NAME), Found::Blob(b) if *b == blob[..]));
+    }
+
+    #[test]
+    fn an_earlier_drivers_folder_of_this_card_is_removed_and_others_stay() {
+        let cache = tempfile::tempdir().unwrap();
+        let current = cache.path().join("blobs-10de-2820-002000000010085c-2167387de750");
+        let old = cache.path().join("blobs-10de-2820-002000000010080a-0123456789ab");
+        // A second card of the same model and driver (another make): its own live folder.
+        let twin = cache.path().join("blobs-10de-2820-002000000010085c-cccccccccccc");
+        let other_card = cache.path().join("blobs-10de-2786-002000000010080a-aaaaaaaaaaaa");
+        let other_vendor = cache.path().join("blobs-1002-2820-002000000010080a-bbbbbbbbbbbb");
+        let hand_copy = cache.path().join("blobs-10de-2820-002000000010080a-0123456789ab - Copy");
+        for dir in [&current, &old, &twin, &other_card, &other_vendor, &hand_copy] {
+            std::fs::create_dir_all(dir.join("0f")).unwrap();
+            std::fs::write(dir.join("0f").join("x.pso"), vec![1u8; 4_096]).unwrap();
+        }
+        assert_eq!(super::remove_stale_folders(&current), 4_096);
+        assert!(!old.exists());
+        for kept in [&current, &twin, &other_card, &other_vendor, &hand_copy] {
+            assert!(kept.join("0f").join("x.pso").exists(), "{} must stay", kept.display());
+        }
+        assert_eq!(super::remove_stale_folders(&current), 0);
+        assert_eq!(super::folder_parts("names.txt"), None);
+        assert_eq!(super::folder_parts("blobs-10de-2820-not-hex"), None);
+    }
+
+    #[test]
+    fn folders_differ_by_card_and_driver() {
+        let a = BlobScope {
+            description: "NVIDIA GeForce RTX 4070".into(),
+            vendor: 0x10de,
+            device: 0x2786,
+            subsystem: 0x1234,
+            revision: 0xa1,
+            driver: 0x0020_0010_0016_3b52,
+        };
+        assert_eq!(a.folder(), a.clone().folder());
+        assert!(a.folder().starts_with("blobs-10de-2786-0020001000163b52-"));
+        assert_ne!(a.folder(), BlobScope { driver: a.driver + 1, ..a.clone() }.folder());
+        assert_ne!(a.folder(), BlobScope { subsystem: 1, ..a.clone() }.folder());
+        assert_ne!(a.folder(), BlobScope { description: "another".into(), ..a.clone() }.folder());
+        assert_eq!(file_of(Path::new("x"), NAME), Path::new("x").join("0f").join(format!("{NAME}.pso")));
+    }
+
+    /// Waits until the file of `name` under `dir` holds `blob`.
+    fn written(dir: &Path, name: &str, blob: &[u8]) {
+        let began = Instant::now();
+        while std::fs::read(file_of(dir, name)).ok().as_deref() != Some(&file_bytes(blob)[..]) {
+            assert!(began.elapsed() < Duration::from_secs(10), "the blob of {name} was not written");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn the_writer_renames_a_whole_file_and_keeps_what_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(Some(dir.path().to_owned()));
+        assert!(store.keep(NAME, Arc::from(&b"first"[..]), false, None));
+        written(dir.path(), NAME, b"first");
+        assert!(store.has(NAME));
+        // No temporary file is left beside it.
+        let beside: Vec<_> = std::fs::read_dir(file_of(dir.path(), NAME).parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(beside, [std::ffi::OsStr::new(&format!("{NAME}.pso"))]);
+        // Not written over unless asked.
+        let began = Instant::now();
+        while store.waiting().contains_key(NAME) {
+            assert!(began.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        store.keep(NAME, Arc::from(&b"second"[..]), false, None);
+        assert!(flush(Duration::from_secs(10)));
+        assert_eq!(std::fs::read(file_of(dir.path(), NAME)).unwrap(), file_bytes(b"first"));
+        store.keep(NAME, Arc::from(&b"third"[..]), true, None);
+        written(dir.path(), NAME, b"third");
+    }
+
+    #[test]
+    fn a_blob_waiting_for_the_writer_is_found() {
+        // No folder: the blob only ever waits.
+        let store = Store::new(None);
+        assert!(!store.has(NAME));
+        store.keep(NAME, Arc::from(&b"kept"[..]), false, None);
+        assert!(store.has(NAME));
+        assert!(matches!(store.read(NAME), Found::Blob(b) if &*b == b"kept"));
+    }
+
+    /// A driver for [`make`]: accepts the blob `own` only, and gives it.
+    struct Driver(RefCell<Vec<&'static str>>);
+
+    impl Driver {
+        fn make(&self, store: &Store, own: &'static [u8]) -> Came {
+            let (made, came) = make(
+                store,
+                NAME,
+                None,
+                |blob| {
+                    self.0.borrow_mut().push(match blob {
+                        Some(b) if b == own => "from blob",
+                        Some(_) => return Err(E_INVALIDARG.into()),
+                        None => "compiled",
+                    });
+                    Ok(own)
+                },
+                |made| Ok(made.to_vec()),
+            )
+            .unwrap();
+            assert_eq!(made, own);
+            // The time of the making is not compared.
+            match came {
+                Came::Made { why, kept, .. } => Came::Made { why, kept, took: Duration::ZERO },
+                came => came,
             }
         }
-    });
-    writer
-        .as_ref()
-        .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
-}
 
-/// Writes the entry named `name` (the writer's thread): to a temporary
-/// name beside it, renamed over it when whole.
-fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
-    let _zone = leonida_tracy::zone!("pipeline blob: write");
-    let path = path_of(dir, name);
-    if !replace && path.is_file() {
-        return;
-    }
-    let began = Instant::now();
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let written = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| {
-            use std::io::Write;
-            let mut file = std::fs::File::create(&tmp)?;
-            file.write_all(&header(blob))?;
-            file.write_all(blob)
-        })
-        .and_then(|()| std::fs::rename(&tmp, &path));
-    COUNTS.write.add(began.elapsed());
-    match written {
-        Ok(()) => {
-            COUNTS.written.fetch_add(1, Relaxed);
-            COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
-                tracing::warn!(error = %e, path = %path.display(), "pipeline blobs: an entry was not written");
-            }
+        fn calls(&self) -> Vec<&'static str> {
+            self.0.take()
         }
     }
-}
 
-/// Called once a second by the host's sweep: at most
-/// every 20 s, when the title created pipelines the list lacks or
-/// entries were written since the last time, the writer appends to the
-/// list and says the counts.
-pub(crate) fn save_soon() {
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    static WRITTEN: AtomicU64 = AtomicU64::new(0);
-    let now = crate::host::now_ms();
-    if now < LAST.load(Relaxed) + 20_000 {
-        return;
+    #[test]
+    fn a_pipeline_is_made_once_then_from_its_blob_and_a_refused_one_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let driver = Driver(RefCell::new(Vec::new()));
+        let store = Store::new(Some(dir.path().to_owned()));
+        assert_eq!(driver.make(&store, b"driver A"), Came::Made { why: "no blob", kept: true, took: Duration::ZERO });
+        // Found while it waits, or on disk.
+        assert_eq!(driver.make(&store, b"driver A"), Came::FromBlob);
+        assert_eq!(driver.calls(), ["compiled", "from blob"]);
+        written(dir.path(), NAME, b"driver A");
+        // The next run, from the file.
+        let store = Store::new(Some(dir.path().to_owned()));
+        assert_eq!(driver.make(&store, b"driver A"), Came::FromBlob);
+        assert_eq!(driver.calls(), ["from blob"]);
+        // Another driver refuses it: made, and the file replaced.
+        let store = Store::new(Some(dir.path().to_owned()));
+        assert_eq!(driver.make(&store, b"driver B"), Came::Made { why: "its blob was refused", kept: true, took: Duration::ZERO });
+        assert_eq!(driver.calls(), ["compiled"]);
+        written(dir.path(), NAME, b"driver B");
+        // A damaged file: made, and written again.
+        let path = file_of(dir.path(), NAME);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[HEAD] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        let store = Store::new(Some(dir.path().to_owned()));
+        assert_eq!(driver.make(&store, b"driver B"), Came::Made { why: "its blob was damaged", kept: true, took: Duration::ZERO });
+        written(dir.path(), NAME, b"driver B");
+        let store = Store::new(Some(dir.path().to_owned()));
+        assert_eq!(driver.make(&store, b"driver B"), Came::FromBlob);
     }
-    let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
-        return;
+
+    #[test]
+    fn misses_kept_by_an_earlier_run_under_another_name_are_counted() {
+        let shape = |n: u8| [n; 16];
+        let text = format!(
+            "aaaa {} 100\nbbbb {} 100\ncccc {} 200\nnot a line\n",
+            hex(&shape(1)),
+            hex(&shape(2)),
+            hex(&shape(3))
+        );
+        let misses = [
+            // Kept before under another name.
+            (shape(1), "zzzz".to_owned()),
+            // Kept before under its own name (written again, not moved).
+            (shape(2), "bbbb".to_owned()),
+            // Written by this process (200): not earlier.
+            (shape(3), "yyyy".to_owned()),
+            // Never kept.
+            (shape(4), "xxxx".to_owned()),
+        ];
+        let (n, first) = elsewhere(&text, "200", &misses);
+        assert_eq!(n, 1);
+        assert_eq!(first, Some(("zzzz".to_owned(), "aaaa".to_owned())));
     }
-    LAST.store(now, Relaxed);
-    WRITTEN.store(written, Relaxed);
-    send(Job::Created);
-}
 
-/// At the end (`end_title`): waits up to 2 s for the
-/// writer's queue to be written, then says the counts.
-pub(crate) fn end() {
-    let began = Instant::now();
-    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
-        std::thread::sleep(Duration::from_millis(10));
+    #[test]
+    fn the_writer_lists_what_it_wrote_and_temporaries_of_others_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(Some(dir.path().to_owned()));
+        assert!(store.keep(NAME, Arc::from(&b"listed"[..]), false, Some([7; 16])));
+        written(dir.path(), NAME, b"listed");
+        assert!(flush(Duration::from_secs(10)));
+        let began = Instant::now();
+        let line = format!("{NAME} {} {}", hex(&[7; 16]), std::process::id());
+        while !std::fs::read_to_string(dir.path().join(INDEX)).unwrap_or_default().contains(&line) {
+            assert!(began.elapsed() < Duration::from_secs(10), "no line in the index");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // This process's line is not an earlier run's.
+        let misses = [([7; 16], "another".to_owned())];
+        assert_eq!(store.kept_elsewhere(&misses).map(|(n, _)| n), Some(0));
+        let fan = file_of(dir.path(), NAME).parent().unwrap().to_owned();
+        let theirs = fan.join(format!("{NAME}.pso.tmp-1"));
+        let mine = fan.join(format!("{NAME}.pso.tmp-{}", std::process::id()));
+        std::fs::write(&theirs, b"cut").unwrap();
+        std::fs::write(&mine, b"mine").unwrap();
+        remove_temporaries(dir.path());
+        assert!(!theirs.exists());
+        assert!(mine.exists());
+        assert!(file_of(dir.path(), NAME).is_file());
     }
-    say("the end");
-}
-
-/// The counts' line, said `at` a save of the list, the end, or the
-/// diagnostics report.
-fn say(at: &str) {
-    let refused = {
-        let refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
-        let n: u64 = refused.values().sum();
-        let codes: Vec<String> = refused.iter().map(|(code, n)| format!("{n} with {:#x}", *code as u32)).collect();
-        if codes.is_empty() { "0".to_owned() } else { format!("{n} ({})", codes.join(", ")) }
-    };
-    let by_kind = |timed: &[Timed; 3]| {
-        KINDS.iter().zip(timed).map(|(kind, t)| format!("{kind} {}", t.text())).collect::<Vec<_>>().join("; ")
-    };
-    let blob_mb = KINDS
-        .iter()
-        .zip(&COUNTS.blob_bytes)
-        .map(|(kind, b)| format!("{kind} {:.0}", b.load(Relaxed) as f64 / 1e6))
-        .collect::<Vec<_>>()
-        .join("; ");
-    let loaded: u64 = COUNTS.with_blob.iter().map(Timed::n).sum();
-    let made: u64 = COUNTS.without.iter().map(Timed::n).sum();
-    tracing::debug!(
-        at,
-        loaded_with_blob = loaded,
-        made_without = made,
-        no_entry = COUNTS.absent.load(Relaxed),
-        damaged = COUNTS.damaged.load(Relaxed),
-        refused = %refused,
-        written = COUNTS.written.load(Relaxed),
-        written_mb = format_args!("{:.1}", COUNTS.written_bytes.load(Relaxed) as f64 / 1e6),
-        write_failed = COUNTS.write_failed.load(Relaxed),
-        no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
-        queue_now = COUNTS.queue.load(Relaxed),
-        queue_peak = COUNTS.queue_peak.load(Relaxed),
-        writes = %COUNTS.write.text(),
-        get_cached_blob = %COUNTS.get_blob.text(),
-        reads = %COUNTS.read.text(),
-        create_with_blob = %by_kind(&COUNTS.with_blob),
-        create_without = %by_kind(&COUNTS.without),
-        blob_mb = %blob_mb,
-        "pipeline blobs since the start: pipelines created with their blob and made without one (no entry \
-         on disk, a damaged entry, or a blob the host refused, by result code), entries written by the writer \
-         thread and their MB, its queue now and at most, and the times: writes, GetCachedBlob, reads, creation \
-         with a blob and without by kind, and the MB of the blobs created with by kind"
-    );
-}
-
-/// The diagnostics report's line (`copystat`).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn report() {
-    say("the diagnostics report");
 }

@@ -1,4 +1,5 @@
-//! The settings menu over the game: toggled with F10, driven by a pad's
+//! The settings menu over the game: toggled with F1 (or F10, or RB with the
+//! d-pad's Right on a pad), driven by a pad's
 //! d-pad or left stick, A and B and the shoulders, or by the keyboard's
 //! arrows, Enter, Escape, Tab and the page keys (`crate::modules::gameinput`
 //! gives the buttons held at each of its polls). While it is open, and
@@ -155,7 +156,8 @@ pub(super) struct Menu {
     edit: Option<usize>,
     /// While waiting for the user to press a key to rebind.
     rebind: Option<Rebind>,
-    /// Ignore navigation keys until the bound key is released after a rebind finishes.
+    /// Ignore navigation keys until the bound key is released after a rebind finishes,
+    /// or until what opened the menu is let go.
     rebind_swallow: Option<Swallow>,
     /// After the import's file dialog closed: `(started, until)` — the menu and
     /// title get no input until every key has been up for `DIALOG_RELEASE`,
@@ -178,6 +180,9 @@ pub(super) struct Menu {
     values: Option<std::collections::BTreeMap<String, String>>,
     /// Where the cursor is in the new look.
     pub(super) look: super::look::Place,
+    /// Clicks and wheel turns the window took for the cards, made at the
+    /// next poll (where the keys act).
+    mouse: Vec<(MouseAct, super::cards::Pointed)>,
 }
 
 /// The menu's own file as it stands: read once, then as changed.
@@ -207,9 +212,48 @@ pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     }
 }
 
-/// Whether the classic panel is shown: it is unless the menu file asks for the new look.
+/// The menu's styles, in the order the style row lists them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Style {
+    /// The new look, painted here.
+    New,
+    /// The classic text panel.
+    Classic,
+    /// The cards, painted by leonida-menu.
+    Cards,
+}
+
+impl Style {
+    pub(super) const ALL: [Style; 3] = [Style::New, Style::Cards, Style::Classic];
+
+    /// Its name in the menu file and in the shared settings.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Style::New => "new",
+            Style::Classic => "classic",
+            Style::Cards => "cards",
+        }
+    }
+
+    /// The style a name stands for, any case.
+    pub(super) fn named(name: &str) -> Option<Style> {
+        Style::ALL.into_iter().find(|st| st.name().eq_ignore_ascii_case(name))
+    }
+
+    /// Its place in [`Style::ALL`].
+    pub(super) fn index(self) -> usize {
+        Style::ALL.iter().position(|&st| st == self).unwrap_or(0)
+    }
+}
+
+/// The style the menu file asks for: the classic panel unless it names another.
+pub(super) fn style(s: &State) -> Style {
+    value(s, "style").as_deref().and_then(Style::named).unwrap_or(Style::Classic)
+}
+
+/// Whether the classic panel is the style chosen.
 pub(super) fn classic(s: &State) -> bool {
-    value(s, "style").as_deref() != Some("new")
+    style(s) == Style::Classic
 }
 
 /// The console chosen for the next start (true: Series S).
@@ -248,10 +292,80 @@ pub(super) fn switch_console(s: &mut State) {
     println!("settings       menu: console at the next start -> {}", if to { "Series S" } else { "Series X" });
 }
 
-/// The other style, kept in its file.
-pub(super) fn switch_style(s: &mut State) {
-    let to = !classic(s);
-    set_value(s, "style", Some(if to { "classic" } else { "new" }));
+/// What the mouse did over the game's window, for the menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseAct {
+    Move,
+    Click,
+    /// The wheel turned: notches, up positive.
+    Wheel(i32),
+}
+
+/// The mouse at (`fx`, `fy`), fractions of the window's client area (0 to
+/// 1), while the menu is open in the cards style: true if the menu took it
+/// (the title is then not to get it). From the window's procedure: a move
+/// only lights what it is over; a click or a wheel turn is made at the next
+/// poll, as a key is (a change can wait on the system, as the heap's
+/// elevation does, and the window must keep answering).
+pub fn mouse(act: MouseAct, fx: f32, fy: f32) -> bool {
+    let mut guard = super::state();
+    let Some(s) = guard.as_mut() else {
+        return false;
+    };
+    if !s.menu.open || style(s) != Style::Cards {
+        return false;
+    }
+    let Some(at) = super::cards::point(fx, fy) else {
+        return false;
+    };
+    match act {
+        MouseAct::Move => {
+            if super::cards::apply(s, act, &at).1 {
+                show(s);
+            }
+            false
+        }
+        MouseAct::Click if at.off(s) => false,
+        _ => {
+            // Not kept while the menu answers no key either (the import's
+            // file dialog and the wait after it, a rebind); a few at most.
+            let busy =
+                share::picking() || s.menu.dialog_release.is_some() || s.menu.rebind.is_some();
+            if !busy && s.menu.mouse.len() < MOUSE_QUEUED_MAX {
+                s.menu.mouse.push((act, at));
+            }
+            true
+        }
+    }
+}
+
+/// The keys that open and close the menu: F1, and F10 (its old key). Not
+/// taken for a binding.
+const MENU_KEYS: [u8; 2] = [0x70, 0x79];
+
+/// The most clicks and wheel turns kept between two polls.
+const MOUSE_QUEUED_MAX: usize = 8;
+
+/// The clicks and wheel turns taken since the last poll, made.
+fn mouse_queued(s: &mut State) {
+    let queued = std::mem::take(&mut s.menu.mouse);
+    if queued.is_empty() || !s.menu.open || style(s) != Style::Cards {
+        return;
+    }
+    let mut changed = false;
+    for (act, at) in &queued {
+        changed |= super::cards::apply(s, *act, at).1;
+    }
+    if changed {
+        show(s);
+    }
+}
+
+/// The style `to`, kept in its file.
+pub(super) fn set_style(s: &mut State, to: Style) {
+    if style(s) != to {
+        set_value(s, "style", Some(to.name()));
+    }
 }
 
 /// The options of a settings page (`TAB_PICTURE` or `TAB_UNTESTED`), by index.
@@ -415,9 +529,9 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
                 raw_vks
                     .iter()
                     .copied()
-                    .find(|&vk| vk != 0x79 && !is_modifier(vk))
+                    .find(|&vk| !MENU_KEYS.contains(&vk) && !is_modifier(vk))
             })
-            .or_else(|| raw_vks.iter().copied().find(|&vk| vk != 0x79));
+            .or_else(|| raw_vks.iter().copied().find(|&vk| !MENU_KEYS.contains(&vk)));
         if let Some(vk) = key_vk {
             s.menu.rebind = None;
             mouse::set_capturing_rebind(false);
@@ -479,6 +593,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
     }
 
+    mouse_queued(s);
     let pressed = held & !s.menu.held;
     s.menu.held = held;
     if pressed & FIRST_PERSON != 0
@@ -497,6 +612,19 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             s.menu.open = true;
             super::set_menu_open(true);
             s.menu.swallow = None;
+            // The pad's chord and the menu's key that opened it act only
+            // once let go: RB with Right let go one before the other is
+            // then neither the next tab nor a change of the row. (Other
+            // buttons held then, A for a sprint, do not hold the menu up.)
+            let keys: Vec<u8> = raw_vks
+                .iter()
+                .copied()
+                .filter(|vk| MENU_KEYS.contains(vk))
+                .collect();
+            let chord = pad_buttons & crate::modules::gameinput::MENU_CHORD_BUTTONS;
+            s.menu.rebind_swallow = Some(Swallow::start(TOGGLE, chord, &keys, now));
+            s.menu.look.hover = None;
+            s.menu.mouse.clear();
             show(s);
         }
         return true;
@@ -553,6 +681,7 @@ pub(super) fn close(s: &mut State) {
         &s.menu.last_vks,
         Instant::now(),
     ));
+    super::cards::retire();
     overlay::hide();
 }
 
@@ -582,7 +711,7 @@ fn act_on(s: &mut State, act: u32) {
     let Some(&o) = list.get(at) else { return };
     s.menu.note = None;
     if o == STYLE_ROW && act & CONFIRM != 0 {
-        switch_style(s);
+        set_style(s, Style::New);
         return;
     }
     if o == EXPORT_ROW && act & CONFIRM != 0 {
@@ -844,7 +973,7 @@ fn act_on_controls(s: &mut State, act: u32) {
         match cur {
             ControlRow::Enabled if mouse::controls_mode() == mouse::ControlsMode::Pad => {
                 s.menu.note = Some(
-                    "Fixed by leonida_CONTROLS=pad in the environment: not changed here.".to_owned(),
+                    "Fixed by LEONIDA_CONTROLS=pad in the environment: not changed here.".to_owned(),
                 );
             }
             ControlRow::Bind(control_idx) => {
@@ -999,17 +1128,13 @@ pub(super) fn setting_about(def: &leonida_game::settings::Setting) -> &str {
     leonida_core::i18n::lookup(&key).unwrap_or(def.about)
 }
 
-/// The tabs' names, as message keys. The Controls tab shares its name with
-/// the new look's (`look.tab.controls`), which every locale translates.
-const PAGE_NAMES: [&str; 3] = [
-    "menu.page.picture",
-    "look.tab.controls",
-    "menu.page.untested",
-];
-
 fn title_row(page: usize) -> Row {
     let mut title = vec![span(1, leonida_core::i18n::text("menu.title"), Tone::Heading)];
-    let page_names = PAGE_NAMES.map(leonida_core::i18n::text);
+    let page_names = [
+        leonida_core::i18n::text("menu.page.picture"),
+        leonida_core::i18n::lookup("menu.page.controls").unwrap_or("Controls"),
+        leonida_core::i18n::text("menu.page.untested"),
+    ];
     let tabs_width: u16 = page_names
         .iter()
         .map(|name| leonida_core::i18n::display_width(name) as u16 + 4)
@@ -1046,7 +1171,7 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
             } else {
                 "now"
             },
-            "Enable PC mouse & keyboard input (controllers still work; leonida_CONTROLS=pad locks off).",
+            "Enable PC mouse & keyboard input (controllers still work; LEONIDA_CONTROLS=pad locks off).",
         ),
         ControlRow::Sensitivity => (
             "Mouse sensitivity",
@@ -1224,7 +1349,7 @@ fn show_controls(s: &State) {
     } else if s.menu.edit.is_some() {
         "Left/Right choose   A/Enter set   B/Esc cancel"
     } else {
-        "Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F10 hide"
+        "Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F1 hide"
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
     overlay::show(Panel {
@@ -1233,13 +1358,21 @@ fn show_controls(s: &State) {
     });
 }
 
-/// The menu as it stands, shown from the next present: the new look, or
-/// the classic panel if it is chosen or the new look cannot be painted.
+/// The menu as it stands, shown from the next present: the style chosen, or
+/// the classic panel if it is chosen or the other cannot be painted.
 fn show(s: &State) {
-    if !classic(s) && super::look::show(s) {
-        return;
+    let shown = match style(s) {
+        Style::New => {
+            super::cards::retire();
+            super::look::show(s)
+        }
+        Style::Cards => super::cards::show(s),
+        Style::Classic => false,
+    };
+    if !shown {
+        super::cards::retire();
+        show_classic(s);
     }
-    show_classic(s);
 }
 
 /// The classic panel for the menu as it stands.
@@ -1399,21 +1532,6 @@ fn show_classic(s: &State) {
 }
 
 #[cfg(test)]
-mod page_name_tests {
-    use super::PAGE_NAMES;
-
-    #[test]
-    fn every_tab_name_is_a_message_the_locales_have() {
-        for key in PAGE_NAMES {
-            assert!(
-                leonida_core::i18n::lookup(key).is_some(),
-                "{key} is in no locale"
-            );
-        }
-    }
-}
-
-#[cfg(test)]
 mod release_tests {
     use super::*;
 
@@ -1521,6 +1639,9 @@ mod swallow_tests {
 mod dialog_cap_tests {
     use super::*;
 
+    /// The tests here install the one state: one at a time.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn install(menu: Menu) {
         *super::super::state() = Some(super::super::State {
             path: std::path::PathBuf::new(),
@@ -1544,6 +1665,7 @@ mod dialog_cap_tests {
     /// a new press.
     #[test]
     fn a_key_still_held_when_the_dialog_wait_hits_its_cap_does_not_fire() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         for (action, vks) in [(TOGGLE, &[0x79u8][..]), (CONFIRM, &[0x0Du8][..])] {
             let mut menu = Menu::default();
             let now = Instant::now();
@@ -1559,5 +1681,44 @@ mod dialog_cap_tests {
             assert!(!s.menu.open, "a held key opened the menu: {action:#x}");
             assert!(s.menu.dialog_release.is_none());
         }
+    }
+
+    /// Opened with RB and the d-pad's Right (a pad's chord), Right let go
+    /// first: RB still down is not the next tab, until both are let go.
+    #[test]
+    fn what_opened_the_menu_acts_only_once_let_go() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        const RB_RIGHT: u32 = 0x800 | 0x200;
+        install(Menu::default());
+        input_with_state(TOGGLE, RB_RIGHT, &[]);
+        input_with_state(NEXT_PAGE, 0x800, &[]);
+        input_with_state(NEXT_PAGE, 0x800, &[]);
+        let s = take_state();
+        assert!(s.menu.open, "opened");
+        assert_eq!(s.menu.page, 0, "RB let go last turned no page");
+        assert!(s.menu.rebind_swallow.is_some(), "RB still down");
+        // Both let go, then RB again: the next tab.
+        install(s.menu);
+        input_with_state(0, 0, &[]);
+        input_with_state(NEXT_PAGE, 0x800, &[]);
+        let s = take_state();
+        assert!(s.menu.rebind_swallow.is_none());
+        assert_eq!(s.menu.page, 1, "a fresh RB turns the page");
+        // F1 that opened it: Enter pressed while F1 is still down waits too.
+        install(Menu::default());
+        input_with_state(TOGGLE, 0, &[0x70]);
+        input_with_state(TOGGLE | CONFIRM, 0, &[0x70, 0x0D]);
+        let s = take_state();
+        assert!(s.menu.open && s.menu.rebind_swallow.is_some());
+        // A held for a sprint while the chord opens it: once the chord is
+        // let go, the menu answers though A is still down.
+        install(Menu::default());
+        input_with_state(TOGGLE | CONFIRM, RB_RIGHT | 0x4, &[]);
+        input_with_state(CONFIRM, 0x4, &[]);
+        let s = take_state();
+        assert!(
+            s.menu.open && s.menu.rebind_swallow.is_none(),
+            "A does not hold it up"
+        );
     }
 }

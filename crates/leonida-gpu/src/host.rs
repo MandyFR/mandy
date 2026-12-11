@@ -9,10 +9,6 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Devices::Display::{
-    DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
-    DisplayConfigGetDeviceInfo,
-};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -25,7 +21,6 @@ use windows::core::{Interface, PCWSTR, w};
 
 use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
-use crate::pipeline::{WindowsIdentity, set_windows_identity};
 
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
@@ -113,7 +108,7 @@ pub(crate) struct Host {
     /// The size of a render target descriptor, for the slots of the
     /// threads' own view heaps ([`TargetViews`]; the depth heap has one).
     rtv_size: u32,
-    /// With `leonida_D3D12_DEBUG` on: the debug layer's messages.
+    /// With `LEONIDA_D3D12_DEBUG` on: the debug layer's messages.
     messages: Option<ID3D12InfoQueue>,
     presenter: Mutex<Option<Presenter>>,
     /// Per-host-queue stack of open PIX `BeginEvent` scopes tagged by
@@ -641,7 +636,7 @@ struct GenSpans {
     spans: Spans,
 }
 
-// Adapted from CNF-leonida (72dadfb). Prove that each destination is written
+// Adapted from an earlier port (72dadfb). Prove that each destination is written
 // in ascending, disjoint spans. Different buffers may be interleaved.
 // Bound the scan's per-item work and keep the existing planner for all
 // other cases, including empty and overflowing spans.
@@ -887,7 +882,7 @@ mod oversized_generation_tests {
             ),
             "{said}"
         );
-        assert!(said.contains("leonida_RESOLUTION=2560x1440"), "{said}");
+        assert!(said.contains("LEONIDA_RESOLUTION=2560x1440"), "{said}");
         // 4K in a 1080p window: three quarters.
         assert!(close(
             downscaled((3840, 2160), (1920, 1080)).unwrap().2,
@@ -1047,7 +1042,6 @@ mod copy_runs_tests {
 pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-    crate::record_stats::report(frames, &c[..2 * COPY_CLASSES]);
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
         return;
     }
@@ -1055,7 +1049,7 @@ pub(crate) fn copy_line(frames: f64) {
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let class = |k: CopyClass| (n(c[2 * k as usize]), mb(c[2 * k as usize + 1]));
     let [h, o, t, w] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces].map(class);
-    // With `leonida_CARD_TIMES` an INFO line: what the copy queue carries over the bus each frame.
+    // With `LEONIDA_CARD_TIMES` an INFO line: what the copy queue carries over the bus each frame.
     macro_rules! copy_say {
         ($($t:tt)*) => {
             if crate::cardzones::times() { tracing::info!($($t)*) } else { tracing::debug!($($t)*) }
@@ -1179,17 +1173,17 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
 }
 
 /// The least free physical RAM, in MiB, for making new host copies
-/// (`leonida_HOST_RAM_FLOOR_MB`, default 768; `0` turns the gate off).
+/// (`LEONIDA_HOST_RAM_FLOOR_MB`, default 768; `0` turns the gate off).
 /// Ported from Kelvaroq's 0091 host RAM floor: a run there died
 /// `E_OUTOFMEMORY` with commit still showing 1,682 MB free but only
 /// 147 MB of RAM resident — commit charge is not the resource that ran
 /// out.
 fn host_ram_floor_mb() -> u64 {
     static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *FLOOR.get_or_init(|| host_ram_floor_from(std::env::var("leonida_HOST_RAM_FLOOR_MB").ok().as_deref()))
+    *FLOOR.get_or_init(|| host_ram_floor_from(std::env::var("LEONIDA_HOST_RAM_FLOOR_MB").ok().as_deref()))
 }
 
-/// `leonida_HOST_RAM_FLOOR_MB`'s value: the megabyte count it parses to
+/// `LEONIDA_HOST_RAM_FLOOR_MB`'s value: the megabyte count it parses to
 /// (default 768, junk reads as the default).
 fn host_ram_floor_from(value: Option<&str>) -> u64 {
     value
@@ -1280,11 +1274,18 @@ fn sweep() {
     {
         return;
     }
-    crate::pipeline::save_lists_soon();
+    // (The lists beside the pipeline blobs are saved by the pipeline workers, after a making: not on this thread,
+    // which submits the title's work.)
     crate::shadow::let_go_idle();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+}
+
+/// [`sweep`] now, for a test of what it does (its once-a-second gate holds as in the game).
+#[cfg(test)]
+pub(crate) fn sweep_now() {
+    sweep();
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -1297,28 +1298,28 @@ pub(crate) fn started() -> u64 {
     STARTED.load(Ordering::Acquire)
 }
 
-/// `leonida_D3D12_DEBUG`: whether the D3D12 debug layer is asked for. Read once
+/// `LEONIDA_D3D12_DEBUG`: whether the D3D12 debug layer is asked for. Read once
 /// per run, so device creation and the pipeline watchdog see one answer.
 pub(crate) fn d3d12_debug_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| leonida_core::switch::on("leonida_D3D12_DEBUG"))
+    *ON.get_or_init(|| leonida_core::switch::on("LEONIDA_D3D12_DEBUG"))
 }
 
-/// `leonida_D3D12_GBV`: whether GPU-based validation is asked for, which acts
+/// `LEONIDA_D3D12_GBV`: whether GPU-based validation is asked for, which acts
 /// only with the debug layer on ([`d3d12_debug_on`]). Read once per run.
 pub(crate) fn d3d12_gbv_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| d3d12_debug_on() && leonida_core::switch::on("leonida_D3D12_GBV"))
+    *ON.get_or_init(|| d3d12_debug_on() && leonida_core::switch::on("LEONIDA_D3D12_GBV"))
 }
 
-/// `leonida_NOTE_BUFFERS=1`: whether host objects of 1 MiB or more are
+/// `LEONIDA_NOTE_BUFFERS=1`: whether host objects of 1 MiB or more are
 /// logged as they are made and as they go ([`note_buffer`], [`note_texture`]).
 fn notes_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("leonida_NOTE_BUFFERS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_NOTE_BUFFERS").is_some_and(|v| v == "1"))
 }
 
-/// `leonida_NOTE_BUFFERS=1`: a log line for each host buffer of 1 MiB or
+/// `LEONIDA_NOTE_BUFFERS=1`: a log line for each host buffer of 1 MiB or
 /// more as it is made (what it is for, its size, its address on the card),
 /// and one as the host destroys it ([`Gone`]), to name the objects whose
 /// memory a fault report's address lay in: the report lists every range
@@ -1333,7 +1334,7 @@ pub(crate) fn note_buffer(what: &'static str, buffer: &ID3D12Resource, size: u64
     Gone::attach(buffer, what, format!("size={size} at={at:#x}"));
 }
 
-/// `leonida_NOTE_BUFFERS=1`: as [`note_buffer`], for a host texture of 1 MiB
+/// `LEONIDA_NOTE_BUFFERS=1`: as [`note_buffer`], for a host texture of 1 MiB
 /// or more (by the host's allocation size). D3D12 gives a texture no address
 /// on the card: the fault report names its range by the image's size, levels
 /// and format, so its line gives those.
@@ -1762,7 +1763,7 @@ fn bury(finished: u64) {
 }
 
 /// Immediately offloads an already-settled release-only object to `leonida-reaper`
-/// when `leonida_OPT_RELEASE_HELD` is active and within budget; else drops inline.
+/// when `LEONIDA_OPT_RELEASE_HELD` is active and within budget; else drops inline.
 pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
     if crate::perf_flags::opt_release_held()
         && bytes <= REAPER_BYTE_BUDGET
@@ -1908,13 +1909,12 @@ pub(crate) fn removal_context() -> String {
         _ => "copying back what a submission wrote",
     };
     let mut text = format!(
-        "the submitting thread was {phase}{card}, of {} lists, for {:.1} ms; {}; retirement requests since startup {} immediate and {} deferred; retirement entries queued for numbered submissions now {}; submissions started {} finished {}",
+        "the submitting thread was {phase}{card}, of {} lists, for {:.1} ms; {}; objects let go at once {} and after a running submission {}; submissions started {} finished {}",
         SUBMITTING[1].load(Ordering::Relaxed),
         ms(SUBMITTING[2].load(Ordering::Relaxed)),
         crate::pipeline::removal_note(),
         RETIREMENTS[0].load(Ordering::Relaxed),
         RETIREMENTS[1].load(Ordering::Relaxed),
-        RETIRED_QUEUED.load(Ordering::Relaxed),
         STARTED.load(Ordering::Relaxed),
         FINISHED.load(Ordering::Relaxed),
     );
@@ -1960,7 +1960,7 @@ static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
 /// frame-rate line.
-static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
+pub(crate) static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
 /// The card's clock, for the frame line of every run, in microseconds since
@@ -1977,7 +1977,12 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// per queue waits for the newest signal on it and notes the moment the
 /// card reached it with nothing newer sent; the next send to that queue
 /// ends that queue's idle stretch.
-static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+pub(crate) static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// Leonida: the card's idle microseconds since the start, as [`CARD_CLOCK_US`]'s first and never
+/// reset: `crate::ab` reads the card's idle and busy time a frame of each phase from it (where the
+/// frame stands at the submitting thread, a change on the card shows there and not in the frame).
+pub(crate) static CARD_IDLE_TOTAL_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
@@ -1996,7 +2001,7 @@ fn working(on: bool) -> bool {
 }
 
 /// [`WORKING`] as of now: microseconds worked so far.
-fn worked() -> u64 {
+pub(crate) fn worked() -> u64 {
     let since = WORKING[1].load(Ordering::Relaxed);
     let now = if since != 0 { (now_us() + 1).saturating_sub(since) } else { 0 };
     WORKING[0].load(Ordering::Relaxed) + now
@@ -2314,15 +2319,15 @@ pub(crate) static ALIVE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync:
 /// makes at its start).
 pub(crate) static LISTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// The process's private bytes: its committed private memory
-/// (`PagefileUsage` of the short form of the counters), one counter read
-/// with no walk of the working set. Around the making of lists, and the
-/// performance panel's Commit row, made on the frame's path: there
-/// [`private_resident`] cost a walk of every page of the working set (the
-/// system counts `PrivateWorkingSetSize` so), several ms at 30 GB and more,
-/// a late present then an early one each time the panel was made (every
-/// 250 ms).
-pub(crate) fn private_bytes() -> u64 {
+/// The process's memory in bytes: in physical memory (its working set), and
+/// its private bytes, its committed private memory (`PagefileUsage` of the
+/// short form of the counters); one read with no walk of the working set.
+/// Around the making of lists, and F3's panel (`crate::overlay::panel`),
+/// gathered on the frame's path: there [`private_resident`] cost a walk of
+/// every page of the working set (the system counts `PrivateWorkingSetSize`
+/// so), several ms at 30 GB and more, a late present then an early one each
+/// time the panel was made.
+pub(crate) fn process_memory() -> (u64, u64) {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS {
@@ -2331,12 +2336,12 @@ pub(crate) fn private_bytes() -> u64 {
     };
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    c.PagefileUsage as u64
+    (c.WorkingSetSize as u64, c.PagefileUsage as u64)
 }
 
 /// The process's private memory that is in the PC's physical memory (the
 /// memory lines of the log; a walk of the working set, so off the frame's
-/// path: [`private_bytes`]). The private bytes are not that on
+/// path: [`process_memory`]). The private bytes are not that on
 /// Windows: they count every page committed, touched or not, and whatever
 /// else the system charges to the process's commit. Windows reports the
 /// private working set in the longer form of the counters
@@ -2428,7 +2433,7 @@ pub(crate) fn frame_thread() {
 }
 
 /// Ends the run on a host GPU failure: what failed, the removal reason and
-/// the debug layer's first error, if any (`leonida_D3D12_DEBUG=1` names
+/// the debug layer's first error, if any (`LEONIDA_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     let mut text = what.to_string();
@@ -2449,7 +2454,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
             None if host.messages.is_none() => text.push_str(
-                "; no debug layer messages (leonida_D3D12_DEBUG=1, where the D3D12 has the layer; \
+                "; no debug layer messages (LEONIDA_D3D12_DEBUG=1, where the D3D12 has the layer; \
                  vkd3d-proton has none, and reports a fault in its own log with VKD3D_CONFIG=fault and \
                  VKD3D_DEBUG=err)",
             ),
@@ -2662,7 +2667,7 @@ fn shader_caps_refusal(missing_barycentrics: bool, missing_mesh_shaders: bool, w
 
 /// Stops the run on a host device missing `SV_Barycentrics` or mesh shaders
 /// (SM 6.6), before `require_ray_queries` runs so cards without these
-/// capabilities are not told `leonida_ALLOW_NO_RT=1` can bypass them.
+/// capabilities are not told `LEONIDA_ALLOW_NO_RT=1` can bypass them.
 fn require_shader_caps(device: &ID3D12Device) {
     let barycentrics = barycentrics_supported(device);
     let mesh_shaders = mesh_shaders_supported(device);
@@ -2789,7 +2794,7 @@ fn shader_caps_refusal_names_missing_caps_and_cards() {
             ] {
                 assert!(msg.contains(part), "{part:?} in {msg}");
             }
-            assert!(!msg.contains("leonida_ALLOW_NO_RT"), "{msg}");
+            assert!(!msg.contains("LEONIDA_ALLOW_NO_RT"), "{msg}");
             assert!(!msg.contains("nodxr"), "{msg}");
             assert!(!msg.to_ascii_lowercase().contains("dxr"), "{msg}");
             if wine {
@@ -2812,7 +2817,7 @@ enum RayQueries {
     Partial,
     /// The tier could not be read: the run goes on, host ray tracing off.
     Unknown,
-    /// No ray tracing, run anyway (`leonida_ALLOW_NO_RT`).
+    /// No ray tracing, run anyway (`LEONIDA_ALLOW_NO_RT`).
     AllowedWithout,
     /// No ray tracing: the run stops before the title stalls or crashes in
     /// its first 3D scene.
@@ -2821,7 +2826,7 @@ enum RayQueries {
 
 /// The verdict for a device whose ray-tracing tier (`D3D12_RAYTRACING_TIER`,
 /// e.g. 11 for 1.1) is `tier` (`None`: the query failed), given
-/// `leonida_ALLOW_NO_RT`.
+/// `LEONIDA_ALLOW_NO_RT`.
 fn ray_queries(tier: Option<i32>, allow_without: bool) -> RayQueries {
     match tier {
         None => RayQueries::Unknown,
@@ -2849,7 +2854,7 @@ pub(crate) fn tier_text(tier: i32) -> String {
 }
 
 /// Where the GPUs leonida supports are listed.
-const SUPPORTED_GPUS: &str = "https://github.com/Mandy/leonida/blob/main/docs/troubleshooting-and-crashes.md";
+const SUPPORTED_GPUS: &str = "https://git.leonida.now/leonida/mandy/blob/main/docs/troubleshooting-and-crashes.md";
 
 /// Under Wine/Proton the tier is vkd3d-proton's answer, which settings can
 /// lower on a capable card.
@@ -2863,7 +2868,7 @@ fn ray_queries_refusal(tier: i32, wine: bool) -> String {
         "host device: unsupported GPU: it reports no DirectX ray tracing (DXR tier {}), and leonida needs DXR \
          (tier 1.1 for full lighting); without it the title stalls or crashes once it reaches its first 3D scene. \
          This is a missing GPU capability, not a lost device. GPUs below DXR 1.1 (GTX 10- and 16-series, \
-         RX 5000 / RDNA 1, many integrated GPUs) are not supported: {SUPPORTED_GPUS}. leonida_ALLOW_NO_RT=1 starts \
+         RX 5000 / RDNA 1, many integrated GPUs) are not supported: {SUPPORTED_GPUS}. LEONIDA_ALLOW_NO_RT=1 starts \
          the title anyway, with host ray tracing off.{}",
         tier_text(tier),
         if wine { WINE_TIER } else { "" }
@@ -2880,14 +2885,14 @@ fn ray_queries_partial(wine: bool) -> String {
 }
 
 /// Stops the run on a host device with no ray tracing, unless
-/// `leonida_ALLOW_NO_RT` allows it: the title's ray-traced work would otherwise
+/// `LEONIDA_ALLOW_NO_RT` allows it: the title's ray-traced work would otherwise
 /// be dropped and the title led into a stall or crash. Warns at tier 1.0 or
 /// when the tier can't be read. `create()` has one caller, `host()`, which
 /// runs this; leonida_shader's `Host` makes its own device and is not checked.
 fn require_ray_queries(device: &ID3D12Device) {
     let tier = raytracing_tier(device);
     let wine = on_wine();
-    match ray_queries(tier, leonida_core::switch::on("leonida_ALLOW_NO_RT")) {
+    match ray_queries(tier, leonida_core::switch::on("LEONIDA_ALLOW_NO_RT")) {
         RayQueries::Supported => {}
         RayQueries::Partial => tracing::warn!("{}", ray_queries_partial(wine)),
         RayQueries::Unknown => {
@@ -2895,7 +2900,7 @@ fn require_ray_queries(device: &ID3D12Device) {
         }
         RayQueries::AllowedWithout => tracing::warn!(
             tier = %tier_text(tier.unwrap_or(0)),
-            "host device: no DXR, run anyway (leonida_ALLOW_NO_RT): host ray tracing is off and its work is \
+            "host device: no DXR, run anyway (LEONIDA_ALLOW_NO_RT): host ray tracing is off and its work is \
              dropped; expect stalls or a crash in 3D scenes"
         ),
         RayQueries::Refused => {
@@ -2932,7 +2937,7 @@ fn only_a_device_without_ray_tracing_is_refused() {
 #[test]
 fn the_refusal_names_the_tier_the_cards_and_the_way_round() {
     let native = ray_queries_refusal(D3D12_RAYTRACING_TIER_NOT_SUPPORTED.0, false);
-    for part in ["DXR tier 0.0", "tier 1.1", "RX 5000", "leonida_ALLOW_NO_RT=1", "not a lost device", SUPPORTED_GPUS] {
+    for part in ["DXR tier 0.0", "tier 1.1", "RX 5000", "LEONIDA_ALLOW_NO_RT=1", "not a lost device", SUPPORTED_GPUS] {
         assert!(native.contains(part), "{part:?} in {native}");
     }
     assert!(!native.contains("vkd3d"), "{native}");
@@ -2946,142 +2951,6 @@ fn tiers_are_written_as_their_version() {
     assert_eq!(tier_text(D3D12_RAYTRACING_TIER_1_1.0), "1.1");
     assert_eq!(tier_text(D3D12_RAYTRACING_TIER_1_0.0), "1.0");
     assert_eq!(tier_text(0), "0.0");
-}
-
-/// Native driver blob compatibility for the adapter selected by D3D12.
-pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3, pix: bool) -> Option<WindowsIdentity> {
-    // SAFETY: the live adapter fills a descriptor with value fields.
-    let desc = unsafe { adapter.GetDesc1() }.ok()?;
-    // The LUID addresses this adapter in the current boot. Windows returns a
-    // device interface path, which identifies the instance across boots.
-    let mut name = DISPLAYCONFIG_ADAPTER_NAME {
-        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
-            size: size_of::<DISPLAYCONFIG_ADAPTER_NAME>() as u32,
-            adapterId: desc.AdapterLuid,
-            id: 0,
-        },
-        ..Default::default()
-    };
-    // SAFETY: the header starts a writable packet of its declared size.
-    let status = unsafe { DisplayConfigGetDeviceInfo((&raw mut name).cast()) };
-    let display_path = (status == 0).then_some(name.adapterDevicePath.as_slice());
-    let (identity_name, used_description) = adapter_identity_name(&desc, display_path);
-    if used_description {
-        tracing::debug!(
-            status,
-            "host adapter: using DXGI description for native pipeline identity"
-        );
-    }
-    // SAFETY: DXGI accepts this IID to report the selected adapter's driver
-    // package version, shared by its D3D9, D3D11 and D3D12 UMDs since WDDM 2.3.
-    let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
-        .inspect_err(|error| tracing::debug!(%error, "host adapter: no driver package version"))
-        .ok()? as u64;
-    adapter_identity(&desc, &identity_name, driver, pix)
-}
-
-// A display-less adapter still has a stable DXGI description. Prefix it so
-// it cannot collide with a display path; the identity also hashes its PCI IDs.
-fn adapter_identity_name(
-    desc: &DXGI_ADAPTER_DESC1,
-    display_path: Option<&[u16]>,
-) -> (Vec<u16>, bool) {
-    if let Some(path) = display_path
-        && let Some(end) = path.iter().position(|&unit| unit == 0).filter(|&end| end != 0)
-    {
-        return (path[..=end].to_vec(), false);
-    }
-    let mut name: Vec<u16> = "desc:".encode_utf16().collect();
-    name.extend(
-        desc.Description
-            .iter()
-            .copied()
-            .take_while(|&unit| unit != 0),
-    );
-    name.push(0);
-    (name, true)
-}
-
-fn adapter_identity(desc: &DXGI_ADAPTER_DESC1, name: &[u16], driver: u64, pix: bool) -> Option<WindowsIdentity> {
-    if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32 != 0
-        || desc.VendorId == 0
-        || desc.DeviceId == 0
-        || driver == 0
-    {
-        return None;
-    }
-    let end = name.iter().position(|&unit| unit == 0).filter(|&end| end != 0)?;
-    let mut hash = blake3::Hasher::new();
-    for id in [desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision] {
-        hash.update(&id.to_le_bytes());
-    }
-    for &unit in &name[..end] {
-        let unit = u8::try_from(unit).map_or(unit, |ascii| u16::from(ascii.to_ascii_lowercase()));
-        hash.update(&unit.to_le_bytes());
-    }
-    Some(WindowsIdentity { adapter: *hash.finalize().as_bytes(), driver, pix })
-}
-
-#[cfg(test)]
-#[test]
-fn windows_pipeline_identity_uses_device_instance_across_luid_changes() {
-    let mut desc = DXGI_ADAPTER_DESC1 { VendorId: 1, DeviceId: 2, ..Default::default() };
-    let a = adapter_identity(&desc, &[65, 0], 1, false).unwrap();
-    desc.AdapterLuid.LowPart = 3;
-    desc.AdapterLuid.HighPart = 4;
-    let restarted = adapter_identity(&desc, &[65, 0], 1, false).unwrap();
-    let recased = adapter_identity(&desc, &[97, 0], 1, false).unwrap();
-    let other_adapter = adapter_identity(&desc, &[66, 0], 1, false).unwrap();
-    assert_eq!(a.adapter, restarted.adapter);
-    assert_eq!(a.adapter, recased.adapter);
-    assert_ne!(a.adapter, other_adapter.adapter);
-    assert!(adapter_identity(&desc, &[0], 1, false).is_none());
-    assert!(adapter_identity(&desc, &[65], 1, false).is_none());
-    assert!(adapter_identity(&desc, &[65, 0], 0, false).is_none());
-}
-
-#[cfg(test)]
-#[test]
-fn headless_adapters_are_named_by_their_description() {
-    let mut desc = DXGI_ADAPTER_DESC1 {
-        VendorId: 0x10de,
-        DeviceId: 0x1f0b,
-        ..Default::default()
-    };
-    desc.Description[..4].copy_from_slice(&[78, 86, 73, 0]);
-
-    let (fallback, used_description) = adapter_identity_name(&desc, None);
-    let expected: Vec<u16> = "desc:NVI".encode_utf16().chain([0]).collect();
-    assert!(used_description);
-    assert_eq!(fallback, expected);
-    let (empty_path, used_description) = adapter_identity_name(&desc, Some(&[0, 0]));
-    assert!(used_description);
-    assert_eq!(empty_path, fallback);
-    let (unterminated_path, used_description) = adapter_identity_name(&desc, Some(&[65]));
-    assert!(used_description);
-    assert_eq!(unterminated_path, fallback);
-    let path = [65, 0];
-    let (display_name, used_description) = adapter_identity_name(&desc, Some(&path));
-    assert!(!used_description);
-    assert_eq!(display_name, path);
-
-    let identity = adapter_identity(&desc, &fallback, 1, false).unwrap();
-    desc.AdapterLuid.LowPart = 3;
-    desc.AdapterLuid.HighPart = 4;
-    let (restarted_name, _) = adapter_identity_name(&desc, None);
-    let restarted = adapter_identity(&desc, &restarted_name, 1, false).unwrap();
-    assert_eq!(identity.adapter, restarted.adapter);
-
-    desc.Description[0] = 110;
-    let (recased_name, _) = adapter_identity_name(&desc, None);
-    let recased = adapter_identity(&desc, &recased_name, 1, false).unwrap();
-    assert_eq!(identity.adapter, recased.adapter);
-
-    let other = DXGI_ADAPTER_DESC1 { VendorId: 0x10de, DeviceId: 0x1f02, ..desc };
-    let (other_name, _) = adapter_identity_name(&other, None);
-    let other_identity = adapter_identity(&other, &other_name, 1, false).unwrap();
-    assert_ne!(identity.adapter, other_identity.adapter);
 }
 
 fn create() -> windows::core::Result<Host> {
@@ -3103,15 +2972,15 @@ fn create() -> windows::core::Result<Host> {
                 Ok(()) => match &layer {
                     Some(l) => {
                         l.EnableDebugLayer();
-                        tracing::info!("D3D12 debug layer: on (leonida_D3D12_DEBUG)");
+                        tracing::info!("D3D12 debug layer: on (LEONIDA_D3D12_DEBUG)");
                     }
                     None => tracing::warn!(
-                        "D3D12 debug layer: not available, no interface (leonida_D3D12_DEBUG)"
+                        "D3D12 debug layer: not available, no interface (LEONIDA_D3D12_DEBUG)"
                     ),
                 },
-                Err(e) => tracing::warn!(error = %e, "D3D12 debug layer: not available (leonida_D3D12_DEBUG)"),
+                Err(e) => tracing::warn!(error = %e, "D3D12 debug layer: not available (LEONIDA_D3D12_DEBUG)"),
             }
-            // GPU-based validation (`leonida_D3D12_GBV`): out-of-range
+            // GPU-based validation (`LEONIDA_D3D12_GBV`): out-of-range
             // descriptor heap indices and the like become messages naming
             // the command instead of page faults. Without state tracking
             // (directly indexed textures are not transitioned).
@@ -3120,10 +2989,10 @@ fn create() -> windows::core::Result<Host> {
             {
                 if let Ok(d1) = l.cast::<ID3D12Debug1>() {
                     d1.SetEnableGPUBasedValidation(true);
-                    tracing::info!("D3D12 debug layer: GPU-based validation on (leonida_D3D12_GBV)");
+                    tracing::info!("D3D12 debug layer: GPU-based validation on (LEONIDA_D3D12_GBV)");
                 } else {
                     tracing::warn!(
-                        "D3D12 debug layer: GPU-based validation not available (leonida_D3D12_GBV)"
+                        "D3D12 debug layer: GPU-based validation not available (LEONIDA_D3D12_GBV)"
                     );
                 }
                 if let Ok(d2) = l.cast::<ID3D12Debug2>() {
@@ -3142,17 +3011,17 @@ fn create() -> windows::core::Result<Host> {
             {
                 dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-                tracing::info!("device-removed data on (leonida_D3D12_DRED): breadcrumbs and page faults");
+                tracing::info!("device-removed data on (LEONIDA_D3D12_DRED): breadcrumbs and page faults");
             } else {
-                tracing::warn!("device-removed data asked (leonida_D3D12_DRED) but this D3D12 gave no settings for it");
+                tracing::warn!("device-removed data asked (LEONIDA_D3D12_DRED) but this D3D12 gave no settings for it");
             }
         }
-        // Streamline, only on explicit opt-in (`leonida_FG_BACKEND=streamline`):
+        // Streamline, only on explicit opt-in (`LEONIDA_FG_BACKEND=streamline`):
         // loaded before the device. Unset, nothing of it is loaded or run.
         if crate::slfg::backend_streamline() {
             crate::slfg::init();
         }
-        tracing::info!(build = build_name(), "Mandy (github.com/Mandy/leonida): leonida build {}", build_name());
+        tracing::info!(build = build_name(), "Mandy (git.leonida.now/leonida/mandy): leonida build {}", build_name());
         let native = !on_wine();
         // PIX can also launch this process with the GPU capturer already loaded.
         let pix = native
@@ -3211,9 +3080,6 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        // NVIDIA's graphics stages read user data at rows the driver cannot know
-        // (`leonida_shader::emit::USER_ZERO`), whichever way the device was chosen;
-        // `leonida_HOST_FLOAT` only acts there too.
         let nvidia = adapter
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
@@ -3222,11 +3088,8 @@ fn create() -> windows::core::Result<Host> {
         if nvidia && leonida_shader::emit::host_float_bits() != 0 {
             tracing::info!(
                 bits = leonida_shader::emit::host_float_bits(),
-                "NVIDIA float forms enabled (leonida_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
+                "NVIDIA float forms enabled (LEONIDA_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
             );
-        }
-        if native {
-            set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
         say_card(adapter.as_ref());
         tracing::info!("host device: D3D12 device made");
@@ -3547,11 +3410,6 @@ pub(crate) struct HostList {
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
     card_reads: Mutex<Vec<(usize, usize, usize)>>,
-    /// Whether this list recorded ray-tracing traversal reads (`rt::structure`
-    /// or `rt::heap_structures`) or acceleration-structure/positions writes
-    /// (`rt::record_jobs` or `rt::copied`), for cross-queue ordering in [`Touch`].
-    rt_read: std::sync::atomic::AtomicBool,
-    rt_write: std::sync::atomic::AtomicBool,
     /// What the title's list holds that this host list does not show, as
     /// [`Repeat`] bits; set when a submission takes it ([`HostList::mark`]).
     repeat: std::sync::atomic::AtomicU8,
@@ -3590,7 +3448,7 @@ pub(crate) struct HostList {
     notes: Mutex<Vec<Note>>,
     /// Open PIX `BeginEvent` depth currently recorded into `list` (for balanced `close`).
     pix_depth: std::sync::atomic::AtomicU32,
-    /// With `leonida_GPU_TIMING`: a GPU timestamp before each noted command
+    /// With `LEONIDA_GPU_TIMING`: a GPU timestamp before each noted command
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
@@ -3598,6 +3456,9 @@ pub(crate) struct HostList {
     /// (`crate::barriers::Marks`).
     #[cfg(feature = "diagnostics")]
     barrier_marks: Mutex<crate::barriers::Marks>,
+    /// Diagnostics: first-use ledger for this list (texture first use).
+    #[cfg(feature = "diagnostics")]
+    first_use: Mutex<crate::texture_first_use::Recording>,
 }
 
 /// An allocator and a closed list of their own (the card copies' lists,
@@ -3997,28 +3858,6 @@ fn record_plane_pass(
     }
 }
 
-/// The subresources of a depth plane of `mips` by `slices` that a twin
-/// copy of `sub` (a barrier's range, as the title gave it) names: an
-/// index, every one for `u32::MAX`, or each mip and slice of a range. A
-/// range's count may be `u32::MAX` (all that remain), so its end is
-/// clamped to the shape, not added past it, as in `HostTexture::stated`;
-/// an index or range outside the shape names none.
-fn twin_copy_indices(sub: [u32; 6], mips: u32, slices: u32) -> Vec<u32> {
-    let Some(count) = mips.checked_mul(slices) else {
-        return Vec::new();
-    };
-    if sub[1] == 0 {
-        return match sub[0] {
-            u32::MAX => (0..count).collect(),
-            index if index < count => vec![index],
-            _ => Vec::new(),
-        };
-    }
-    let mip_end = sub[0].saturating_add(sub[1]).min(mips);
-    let slice_end = sub[2].saturating_add(sub[3]).min(slices);
-    (sub[2]..slice_end).flat_map(|slice| (sub[0]..mip_end).map(move |mip| mip + slice * mips)).collect()
-}
-
 /// Records into `list` the copy of the subresources `sub` (a barrier's
 /// range) of depth texture `depth` into its colour twin (`colour`) or of
 /// the twin's into the depth texture, each side where a copy may read or
@@ -4063,9 +3902,14 @@ fn record_twin_copy(
         unsafe {
             if whole {
                 list.CopyResource(to, from);
+            } else if sub[1] == 0 {
+                list.CopyTextureRegion(&subresource(to, sub[0]), 0, 0, 0, &subresource(from, sub[0]), None);
             } else {
-                for index in twin_copy_indices(sub, mips, slices) {
-                    list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &subresource(from, index), None);
+                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
+                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
+                        let index = mip + slice * mips;
+                        list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &subresource(from, index), None);
+                    }
                 }
             }
         }
@@ -4112,54 +3956,7 @@ fn record_twin_copy(
     }
 }
 
-#[cfg(test)]
-mod twin_copy_indices_tests {
-    use super::twin_copy_indices;
-
-    /// What the copy named before the range was clamped, for a range whose
-    /// sums do not overflow.
-    fn unclamped(sub: [u32; 6], mips: u32, slices: u32) -> Vec<u32> {
-        let mut indices = Vec::new();
-        for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
-            for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
-                indices.push(mip + slice * mips);
-            }
-        }
-        indices
-    }
-
-    #[test]
-    fn a_range_inside_the_shape_names_what_it_named_before() {
-        for sub in [[0, 1, 0, 1, 0, 1], [1, 2, 0, 3, 0, 1], [0, 4, 2, 1, 0, 1], [2, 5, 1, 9, 0, 1]] {
-            assert_eq!(twin_copy_indices(sub, 4, 3), unclamped(sub, 4, 3), "{sub:?}");
-        }
-        assert_eq!(twin_copy_indices([1, 2, 1, 2, 0, 1], 4, 3), [5, 6, 9, 10]);
-    }
-
-    #[test]
-    fn all_that_remain_after_a_first_mip_or_slice_is_clamped_to_the_shape() {
-        assert_eq!(twin_copy_indices([1, u32::MAX, 0, 1, 0, 1], 4, 3), [1, 2, 3]);
-        assert_eq!(twin_copy_indices([0, 1, 1, u32::MAX, 0, 1], 4, 3), [4, 8]);
-        assert_eq!(twin_copy_indices([3, u32::MAX, 2, u32::MAX, 0, 1], 4, 3), [11]);
-    }
-
-    #[test]
-    fn an_index_names_itself_inside_the_shape_and_none_outside_it() {
-        assert_eq!(twin_copy_indices([11, 0, 0, 0, 0, 0], 4, 3), [11]);
-        assert!(twin_copy_indices([12, 0, 0, 0, 0, 0], 4, 3).is_empty());
-        assert_eq!(twin_copy_indices([u32::MAX, 0, 0, 0, 0, 0], 2, 2), [0, 1, 2, 3]);
-    }
-
-    #[test]
-    fn a_range_starting_past_the_shape_or_of_no_slices_names_none() {
-        assert!(twin_copy_indices([4, 1, 0, 1, 0, 1], 4, 3).is_empty());
-        assert!(twin_copy_indices([0, 1, 3, 1, 0, 1], 4, 3).is_empty());
-        assert!(twin_copy_indices([0, 1, 0, 0, 0, 1], 4, 3).is_empty());
-        assert!(twin_copy_indices([0, 1, 0, 1, 0, 1], u32::MAX, u32::MAX).is_empty());
-    }
-}
-
-/// Whether device-removed data is on (`leonida_D3D12_DRED`, in every
+/// Whether device-removed data is on (`LEONIDA_D3D12_DRED`, in every
 /// build): the runtime keeps each list's commands by kind and how far the
 /// card came in it, and names what a faulting address lies in. A diagnostics
 /// build notes every command for it ([`HostList::note_op`]); a build
@@ -4168,7 +3965,7 @@ mod twin_copy_indices_tests {
 /// the card stood in.
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| leonida_core::switch::on("leonida_D3D12_DRED"))
+    *ON.get_or_init(|| leonida_core::switch::on("LEONIDA_D3D12_DRED"))
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -4186,14 +3983,14 @@ static BUDGET_SPENT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::ato
 /// all.
 static CLAMP_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// `leonida_GPU_TIMING`: whether the timing run is on. In every build a
+/// `LEONIDA_GPU_TIMING`: whether the timing run is on. In every build a
 /// queue's submissions then wait for the card one by one ([`late`] is off).
 /// In a diagnostics build each list of a submission also runs and is timed
 /// on its own, slow ones logged with their commands (the commands are noted
-/// with `leonida_D3D12_DRED` on). Read once per run.
+/// with `LEONIDA_D3D12_DRED` on). Read once per run.
 fn timing_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| leonida_core::switch::on("leonida_GPU_TIMING"))
+    *ON.get_or_init(|| leonida_core::switch::on("LEONIDA_GPU_TIMING"))
 }
 
 /// [`timing_on`] for the other modules.
@@ -4238,7 +4035,7 @@ pub(crate) fn heap_kind(resource: &ID3D12Resource) -> String {
 /// Whether host objects are named: with device-removed data on, whose
 /// report names the allocations a page fault hit; with NVIDIA's Aftermath
 /// on (`crate::aftermath`, a build with the `aftermath` feature), whose dump names the resource a faulting
-/// address lay in, alive or destroyed; or with `leonida_NAME_OBJECTS` on
+/// address lay in, alive or destroyed; or with `LEONIDA_NAME_OBJECTS` on
 /// (in every build), for a report taken outside the program: the same dump
 /// through Nsight's crash-dump monitor (under vkd3d-proton the names reach
 /// the driver only with `debug_utils` in `VKD3D_CONFIG`).
@@ -4253,7 +4050,7 @@ fn aftermath_wanted() -> bool {
 pub(crate) fn names_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        dred_on() || aftermath_wanted() || leonida_core::switch::on("leonida_NAME_OBJECTS")
+        dred_on() || aftermath_wanted() || leonida_core::switch::on("LEONIDA_NAME_OBJECTS")
     })
 }
 
@@ -5173,7 +4970,7 @@ impl Drop for Deferred {
 }
 
 /// Whether a queue's submissions go to the card without a wait for each:
-/// always but in the timing run (`leonida_GPU_TIMING`, [`timing_on`]), which
+/// always but in the timing run (`LEONIDA_GPU_TIMING`, [`timing_on`]), which
 /// waits for every list on its own, in a build without diagnostics too.
 ///
 /// Every submission was prepared, sent, waited for and copied back before
@@ -5735,10 +5532,6 @@ struct Touch {
     card: FastSet<usize>,
     /// The host copies the fills of [`fill_late`] read in the preludes.
     fills: FastSet<usize>,
-    /// Whether any list in this submission read or wrote host ray-tracing
-    /// acceleration structures / positions pools.
-    rt_read: bool,
-    rt_write: bool,
     /// The value of its host queue's fence signalled last before its
     /// lists: its marks (the signals behind its groups,
     /// [`Host::send_groups`]) and its fence are above it, and no other
@@ -5757,8 +5550,6 @@ impl Touch {
             to.entry(shadow).or_default().push((from, end));
         };
         for list in runs {
-            t.rt_read |= list.rt_read.load(Ordering::Relaxed);
-            t.rt_write |= list.rt_write.load(Ordering::Relaxed);
             for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
             }
@@ -5881,11 +5672,6 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
         }
     }
     if !a.card.is_empty() && !b.card.is_empty() {
-        s.order = true;
-    }
-    // Order cross-queue ray-tracing structure/positions writes against any RT
-    // read or write on the other queue (non-RT compute still overlaps freely).
-    if (a.rt_write && (b.rt_read || b.rt_write)) || (b.rt_write && a.rt_read) {
         s.order = true;
     }
     s.held = a.held.iter().any(|k| b.names(*k)) || b.held.iter().any(|k| a.names(*k));
@@ -7987,13 +7773,13 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
-        let before = private_bytes();
+        let before = process_memory().1;
         let list = self.make_list(open);
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         // (May shrink while a list is made, on another thread's account:
         // added as it is, the sum is what counts.)
         #[cfg(feature = "diagnostics")]
-        LISTS[2].fetch_add(private_bytes().wrapping_sub(before), Ordering::Relaxed);
+        LISTS[2].fetch_add(process_memory().1.wrapping_sub(before), Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         {
             use crate::copystat::{C, add};
@@ -8094,8 +7880,6 @@ impl Host {
                 indirect_args: Mutex::default(),
                 card_constants: Mutex::default(),
                 card_reads: Mutex::default(),
-                rt_read: std::sync::atomic::AtomicBool::new(false),
-                rt_write: std::sync::atomic::AtomicBool::new(false),
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 card_fills: Mutex::default(),
@@ -8112,6 +7896,8 @@ impl Host {
                 stamps: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
                 barrier_marks: Mutex::default(),
+                #[cfg(feature = "diagnostics")]
+                first_use: Mutex::default(),
             })
         }
     }
@@ -8232,7 +8018,7 @@ impl Host {
     /// behind every compute flight the card may still run: the layer copies
     /// it back behind its writers, and no rule of the title's read so far
     /// orders a CPU write into it against that.
-    /// Unified path (`leonida_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
+    /// Unified path (`LEONIDA_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
     /// `small_send` (non-readback), and `heapfeed` copies into a single
     /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
     fn small_and_heap_send(&self, number: u64) {
@@ -8510,7 +8296,6 @@ impl Host {
 
     pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
         let _zone = leonida_tracy::zone!("copy_send");
-        crate::record_stats::requested(copies.len());
         if copies.is_empty() {
             return;
         }
@@ -8825,9 +8610,11 @@ impl Host {
             self.card_sent(crate::queues::GRAPHICS);
         }
         // Until this submission has finished (it is counted started).
-        retire_unique_upload_buffers(
-            drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
-        );
+        for upload in drained.uploads {
+            if let Some(buffer) = upload.buffer() {
+                retire(buffer);
+            }
+        }
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
         }
@@ -8979,14 +8766,17 @@ impl Host {
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
-        retire_unique_upload_buffers(buffers);
+        for buffer in buffers {
+            retire(buffer);
+        }
         drop(seen);
         drop(ops);
-        let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
-        let slots = crate::texevents::slots_showing_batch(&handles);
-        crate::mips::remade(slots.len() as u64);
-        for slot in slots {
-            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+        for (handle, _) in shows {
+            let slots = crate::texevents::slots_showing(handle);
+            crate::mips::remade(slots.len() as u64);
+            for slot in slots {
+                crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+            }
         }
     }
 
@@ -8996,7 +8786,8 @@ impl Host {
     /// lists submitted so far left it in to the copy destination layout
     /// where those do not hold a copy's write (`crate::barriers::bracket`),
     /// copies every upload in event order, and takes it back.
-    fn object_send(&self, number: u64) {
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+    fn object_send(&self, number: u64, submitted: &mut [u64; 2]) {
         let _zone = leonida_tracy::zone!("object_send");
         let uploads = crate::texevents::take_objects();
         if uploads.is_empty() {
@@ -9053,6 +8844,22 @@ impl Host {
         if let Err(e) = sent {
             fail(format_args!("the texture events' uploads into texture objects could not be sent ({e})"));
         }
+        #[cfg(feature = "diagnostics")]
+        if uploads.iter().any(|u| u.host.first_use_id != 0) {
+            if let Ok(fence) = self.signal(submitted, crate::queues::GRAPHICS) {
+                crate::texture_first_use::submitted(
+                    crate::queues::GRAPHICS,
+                    fence,
+                    uploads.iter().filter_map(|u| {
+                        use crate::texture_first_use::Event;
+                        let texture = u.host.first_use_id;
+                        (texture != 0).then_some(if u.full { Event::Upload { texture } } else { Event::Invalidate { texture } })
+                    }),
+                );
+            } else {
+                crate::texture_first_use::lost();
+            }
+        }
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
@@ -9077,7 +8884,9 @@ impl Host {
         let _ = unsafe { self.queues[queue].Signal(&clock.fences[queue], state.sent[queue]) };
         if state.idle[queue].take().is_some() {
             if let Some((since, worked_then)) = state.none.take() {
-                CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let idle = since.elapsed().as_micros() as u64;
+                CARD_CLOCK_US[0].fetch_add(idle, Ordering::Relaxed);
+                CARD_IDLE_TOTAL_US.fetch_add(idle, Ordering::Relaxed);
                 CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
             }
             clock_both(&mut state);
@@ -10337,7 +10146,7 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
-        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2]);
+        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2], None);
     }
 
     /// Host queue `queue` runs nothing sent to it from here on before the
@@ -10840,7 +10649,7 @@ impl Host {
         late_threads();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, true, false, queue, after)
+            self.submit(&runs, true, false, queue, after, None)
         };
         let Some((submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -10926,7 +10735,26 @@ impl Host {
     /// them finishes before the present copy runs. The caller keeps the
     /// list and does not reset it before the submission whose number comes
     /// back has finished ([`FINISHED`]).
-    fn execute_own(&self, list: &HostList, textures: impl IntoIterator<Item = usize>) -> u64 {
+    fn execute_present_copy(&self, copy: &HostList) -> [u64; 2] {
+        let mut marks = [0; 2];
+        let _ = self.submit(&[copy], false, false, crate::queues::GRAPHICS, [0; 2], Some(&mut marks));
+        marks
+    }
+
+    fn present_compute_cutoff(&self, submitted: &[u64; 2]) -> u64 {
+        #[cfg(feature = "diagnostics")]
+        if crate::texture_first_use::enabled() {
+            // SAFETY: this is this host's private compute queue fence.
+            let completed = unsafe { self.fences[crate::queues::COMPUTE].GetCompletedValue() };
+            if completed != u64::MAX {
+                return submitted[crate::queues::COMPUTE].min(completed);
+            }
+        }
+        let _ = submitted;
+        0
+    }
+
+    fn execute_own(&self, list: &HostList, textures: impl IntoIterator<Item = usize>) -> (u64, [u64; 2]) {
         late_threads();
         self.sweep(true);
         let active = enter_submit_guard();
@@ -10935,8 +10763,11 @@ impl Host {
         submitting(1, 1);
         let number = active.advance_started();
         crate::queues::submitted(crate::queues::GRAPHICS);
-        self.object_send(number);
+        self.object_send(number, &mut submitted);
         let from = submitted[crate::queues::GRAPHICS];
+        let real = list.list.cast().ok();
+        let copy_sent = real.is_some();
+        let compute_before = self.present_compute_cutoff(&submitted);
         let mut touch = Touch { from, ..Touch::default() };
         if self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0 {
             for key in textures {
@@ -10945,13 +10776,15 @@ impl Host {
             self.graphics_lists(&touch, 0);
         }
         let fence = crate::submitzones::host(|| {
-            self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[list.list.cast().ok()])
+            self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[real])
         });
         self.card_sent(crate::queues::GRAPHICS);
         let fence = match fence {
             Ok(fence) => fence,
             Err(e) => fail(format_args!("the present's copy could not be sent and followed by a signal ({e})")),
         };
+        let graphics_copy_signal = if copy_sent { fence } else { 0 };
+        let copy_marks = [graphics_copy_signal, compute_before];
         let layers = crate::cardzones::layers_sent(1, crate::queues::GRAPHICS);
         let sent_at = crate::cardzones::sent_at();
         submitting(0, 0);
@@ -10978,7 +10811,7 @@ impl Host {
         LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
         drop(submitted);
-        number
+        (number, copy_marks)
     }
 
     /// Runs [`sweep`] outside `self.submitted.lock()` before a submission starts:
@@ -11034,6 +10867,7 @@ impl Host {
         own: bool,
         queue: usize,
         after: [u64; 2],
+        capture: Option<&mut [u64; 2]>,
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
@@ -11122,7 +10956,7 @@ impl Host {
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
-        self.object_send(this_submission);
+        self.object_send(this_submission, &mut submitted);
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -11229,6 +11063,23 @@ impl Host {
         let mut ends: Vec<usize> = Vec::new();
         let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
+        #[cfg(feature = "diagnostics")]
+        let mut first_use_lists: Vec<&HostList> = Vec::new();
+        #[cfg(feature = "diagnostics")]
+        let first_use_events = |lists: &[&HostList]| -> Option<Vec<crate::texture_first_use::Event>> {
+            let mut combined = Vec::new();
+            for list in lists {
+                let recording = list.first_use.lock().unwrap_or_else(|e| e.into_inner());
+                match recording.snapshot() {
+                    Some(mut events) => combined.append(&mut events),
+                    None => {
+                        crate::texture_first_use::lost();
+                        return None;
+                    }
+                }
+            }
+            Some(combined)
+        };
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
@@ -11294,7 +11145,12 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
-                lists.push(list.list.cast().ok());
+                let real = list.list.cast().ok();
+                #[cfg(feature = "diagnostics")]
+                if real.is_some() && crate::texture_first_use::enabled() {
+                    first_use_lists.push(list);
+                }
+                lists.push(real);
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
@@ -11481,7 +11337,15 @@ impl Host {
             self.card_sent(queue);
             crate::submitzones::to(crate::submitzones::Place::After);
             let (marks, fence) = match signalled {
-                Ok(sent) => sent,
+                Ok(sent) => {
+                    #[cfg(feature = "diagnostics")]
+                    if crate::texture_first_use::enabled() {
+                        if let Some(events) = first_use_events(&first_use_lists) {
+                            crate::texture_first_use::submitted(queue, sent.1, events);
+                        }
+                    }
+                    sent
+                }
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
             let mut closed: Vec<Closed> = Vec::new();
@@ -11535,7 +11399,7 @@ impl Host {
             working(was_working);
             return Some((submitted, sent));
         }
-        // Diagnostics: each list on its own, timed (`leonida_GPU_TIMING`).
+        // Diagnostics: each list on its own, timed (`LEONIDA_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
         let groups: Vec<&[Option<ID3D12CommandList>]> = if timing_on() {
             firsts
@@ -11553,6 +11417,7 @@ impl Host {
         crate::vmcalls::set(crate::vmcalls::Phase::Card);
         // Behind every copy the copy queue was sent so far, as above.
         self.behind_copies(crate::queues::GRAPHICS);
+        let mut copy_capture = capture.map(|out| (out, self.present_compute_cutoff(&submitted)));
         for (i, group) in groups.iter().enumerate() {
             let _zone = leonida_tracy::zone!("synchronous submission: run and wait");
             let started = std::time::Instant::now();
@@ -11564,6 +11429,11 @@ impl Host {
                 });
                 match waited {
                     Ok(()) => {
+                        if let Some((out, compute_before)) = &mut copy_capture
+                            && group.iter().any(Option::is_some)
+                        {
+                            **out = [submitted[crate::queues::GRAPHICS], *compute_before];
+                        }
                         working(false);
                         #[cfg(feature = "diagnostics")]
                         let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
@@ -11637,6 +11507,12 @@ impl Host {
                 }
             }
             let _ = (i, started);
+        }
+        #[cfg(feature = "diagnostics")]
+        if crate::texture_first_use::enabled() {
+            if let Some(events) = first_use_events(&first_use_lists) {
+                crate::texture_first_use::submitted(crate::queues::GRAPHICS, submitted[crate::queues::GRAPHICS], events);
+            }
         }
         let _ = &firsts;
         crate::cardzones::layers_unread();
@@ -11734,7 +11610,7 @@ impl Host {
         None
     }
 
-    /// With `leonida_D3D12_DRED`: the faulting address and the allocations
+    /// With `LEONIDA_D3D12_DRED`: the faulting address and the allocations
     /// it lies in (by the names we give them) or the title memory copy just
     /// below it; for each list that did not finish, the command it stopped
     /// at and what the draws and dispatches in flight there run (the whole
@@ -11796,7 +11672,7 @@ impl Host {
                 // (0x887A0004), which reads like the removal's reason: it is not.
                 Err(_) if !dred_on() => {
                     text.push_str(
-                        "; no breadcrumbs: device-removed data is off (leonida_D3D12_DRED=1 records the command \
+                        "; no breadcrumbs: device-removed data is off (LEONIDA_D3D12_DRED=1 records the command \
                          each list stopped at and the faulting address)",
                     );
                     return text;
@@ -12170,6 +12046,33 @@ impl HostList {
         }
     }
 
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn first_use_begin(&self) {
+        let enabled = crate::texture_first_use::enabled();
+        if !enabled {
+            return;
+        }
+        self.first_use.lock().unwrap_or_else(|e| e.into_inner()).begin();
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn first_use_candidate(&self, id: u64) {
+        let enabled = crate::texture_first_use::enabled();
+        if !enabled {
+            return;
+        }
+        self.first_use.lock().unwrap_or_else(|e| e.into_inner()).candidate(id);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn first_use_end(&self, ok: bool) {
+        let enabled = crate::texture_first_use::enabled();
+        if !enabled {
+            return;
+        }
+        self.first_use.lock().unwrap_or_else(|e| e.into_inner()).end(ok);
+    }
+
     /// What the list kept for its last recording goes. Only after the
     /// list's last submission finished.
     fn clear(&self) {
@@ -12184,6 +12087,10 @@ impl HostList {
         }
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
+        #[cfg(feature = "diagnostics")]
+        if crate::texture_first_use::enabled() {
+            self.first_use.lock().unwrap_or_else(|e| e.into_inner()).reset();
+        }
         crate::query::reset(self);
         self.zones.reset();
         self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -12196,8 +12103,6 @@ impl HostList {
         self.pass_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.rt_read.store(false, Ordering::Relaxed);
-        self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -12214,20 +12119,6 @@ impl HostList {
             // scratch memory any more, and the next list to ask takes it.
             give_chunks(std::mem::take(&mut scratch.chunks));
         }
-    }
-
-    /// Notes that this list recorded a ray-tracing traversal read so cross-queue
-    /// submissions carrying RT structure/positions writes are ordered against it.
-    pub(crate) fn note_rt_read(&self) {
-        self.rt_read.store(true, Ordering::Relaxed);
-        self.dirty.store(true, Ordering::Relaxed);
-    }
-
-    /// Notes that this list recorded a ray-tracing structure/positions write so
-    /// cross-queue submissions carrying RT reads or writes are ordered against it.
-    pub(crate) fn note_rt_write(&self) {
-        self.rt_write.store(true, Ordering::Relaxed);
-        self.dirty.store(true, Ordering::Relaxed);
     }
 
     /// A command of the title's about to be recorded uses title texture
@@ -12261,6 +12152,10 @@ impl HostList {
         // (By what the title asks: unordered access to a depth texture,
         // which its host copy's flags do not allow, writes its twin.)
         let write = wanted & WRITE_STATES != 0;
+        #[cfg(feature = "diagnostics")]
+        if legal & WRITE_STATES != 0 && copy.first_use_id != 0 {
+            self.first_use.lock().unwrap_or_else(|e| e.into_inner()).invalidate(copy.first_use_id);
+        }
         let class = use_class(wanted);
         let (before, _new) = {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
@@ -12633,7 +12528,7 @@ impl HostList {
     }
 
     /// Records a title PIX `SetMarker` with UTF-16LE NUL-terminated `name`.
-    /// Under `leonida_D3D12_DRED`, keeps `notes` (and timestamp stamps) aligned
+    /// Under `LEONIDA_D3D12_DRED`, keeps `notes` (and timestamp stamps) aligned
     /// with D3D12's `D3D12_AUTO_BREADCRUMB_OP_SETMARKER` breadcrumb history.
     pub(crate) fn pix_set_marker(&self, name: &str) {
         let notes = dred_on().then(|| self.notes.lock().unwrap_or_else(|e| e.into_inner()));
@@ -13825,7 +13720,7 @@ struct Gathered {
     to: usize,
     /// The ranges to bring up to date exactly (`Step::Exact`).
     exact: Vec<(usize, usize)>,
-    /// With `leonida_ASK_WHY=1`: the plain refreshes (address, bytes, who
+    /// With `LEONIDA_ASK_WHY=1`: the plain refreshes (address, bytes, who
     /// asked) and the exact ones (`crate::askwhy`), in order.
     #[cfg(feature = "diagnostics")]
     members: Vec<(usize, usize, Ask)>,
@@ -14196,7 +14091,7 @@ fn flights_of(line: &Line) -> Vec<&Flight> {
 /// pipelines (the title's programs it binds, and of the layer's own passes
 /// the host ray-tracing builds and position copies) and, for the
 /// first `noted` flights in a diagnostics build, the commands it noted
-/// (`leonida_D3D12_DRED`). `what` heads every line; `error` says them as
+/// (`LEONIDA_D3D12_DRED`). `what` heads every line; `error` says them as
 /// errors, else as warnings.
 fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
     macro_rules! say {
@@ -14378,10 +14273,43 @@ pub(crate) fn on_wine() -> bool {
     })
 }
 
+/// The Lua mods' checked read of title memory (`leonida.memory`): false
+/// where a page of the range is not readable.
+fn lua_read(address: usize, out: &mut [u8]) -> bool {
+    read_into(address as *const u8, out)
+}
+
+/// The Lua mods' checked write into title memory: false where a page of the
+/// range is not mapped or not writable. The kernel writes nothing on such a
+/// page, but the pages before it may already be written (a partial copy);
+/// under Wine a read of our own process does the same check.
+fn lua_write(address: usize, data: &[u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if data.is_empty() {
+        return true;
+    }
+    let mut done = 0;
+    if on_wine() {
+        // SAFETY: the source is ours; Wine checks the destination first.
+        return unsafe {
+            ReadProcessMemory(GetCurrentProcess(), data.as_ptr().cast(), address as _, data.len(), &mut done)
+                != 0
+        };
+    }
+    // SAFETY: the source is ours; the kernel checks the destination and
+    // writes nothing it cannot.
+    unsafe { NtWriteVirtualMemory(GetCurrentProcess(), address as _, data.as_ptr().cast(), data.len(), &mut done) >= 0 }
+}
+
+/// Lends the Lua mods the checked reads and writes above (once).
+pub(crate) fn lend_lua_memory() {
+    leonida_lua::set_memory_host(leonida_lua::MemoryHost { read: lua_read, write: lua_write });
+}
+
 /// Copies host memory into title memory after a submission (what shaders
-/// wrote), leaving pages that are not mapped alone. Whether every byte was
-/// written: if not, a 4 KiB piece or more was not (others may have been).
-pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) -> bool {
+/// wrote), leaving pages that are not mapped alone.
+pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // Under Wine, writes into our own process (`NtWriteVirtualMemory`,
@@ -14415,20 +14343,17 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) -> bool {
     // (timed with `crate::vmcalls` in diagnostics builds)
     let write = |at: usize, n: usize| crate::vmcalls::timed(|| write(at, n), |_| crate::vmcalls::Vm::Write);
     if len == 0 || write(dst as usize, len) {
-        return true;
+        return;
     }
-    let mut all = true;
     for_pieces(dst as usize, len, 64 << 10, |at, n| {
         if !write(at, n) {
             for_pieces(at, n, 4 << 10, |at, n| {
                 if !write(at, n) {
-                    all = false;
                     crate::shadow::race(7, || format!("our write into title memory at {at:#x}+{n:#x} failed"));
                 }
             });
         }
     });
-    all
 }
 
 /// Calls `f` with the pieces of `[start, start + len)` cut at multiples of
@@ -14642,7 +14567,7 @@ fn downscaled(output: (u32, u32), client: (u32, u32)) -> Option<(f64, f64, f64)>
 fn oversized_generation_warning(output: (u32, u32), client: (u32, u32)) -> Option<String> {
     let (kw, kh, surplus) = downscaled(output, client)?;
     Some(format!(
-        "frame generation is making {}x{} frames shown in a {}x{} window, which scales them down (to {:.0}% of their width and {:.0}% of their height): {:.0}% of each generated frame's pixels are made beyond what the window shows, and generating them can lower the frame rate instead of raising it. Set the output to the window's size: leonida_RESOLUTION={}x{} or the F10 Resolution row (#2445)",
+        "frame generation is making {}x{} frames shown in a {}x{} window, which scales them down (to {:.0}% of their width and {:.0}% of their height): {:.0}% of each generated frame's pixels are made beyond what the window shows, and generating them can lower the frame rate instead of raising it. Set the output to the window's size: LEONIDA_RESOLUTION={}x{} or the F1 Resolution row (#2445)",
         output.0,
         output.1,
         client.0,
@@ -14895,6 +14820,17 @@ struct Meter {
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
+    /// The frame times' distribution and what stalls frames, logged with the
+    /// line every five seconds (`crate::overlay::frametime`; F3's panel shows
+    /// the last).
+    stalls: crate::overlay::frametime::Meter,
+}
+
+/// Host pipelines made so far: compiled by the driver and loaded from the
+/// library.
+fn pipelines_made() -> u64 {
+    let [made, loaded, ..] = crate::pipeline::host_counts();
+    made + loaded
 }
 
 impl Meter {
@@ -14911,6 +14847,7 @@ impl Meter {
             intervals: Vec::new(),
             caption: None,
             plots: Plots::new(),
+            stalls: crate::overlay::frametime::Meter::new(pipelines_made()),
         }
     }
 
@@ -14965,15 +14902,24 @@ impl Meter {
         self.frames += 1;
         self.line_frames += 1;
         self.plots.frame();
-        crate::overlay::perf::frame();
-        crate::cardzones::frame();
+        self.stalls.presented(now);
         let elapsed = now.saturating_duration_since(self.since);
-        if elapsed < std::time::Duration::from_secs(1) {
+        let line = elapsed >= std::time::Duration::from_secs(1);
+        // The logged report comes with a line at most every 5 s; it also takes
+        // the diagnostics' counters (`copystat::log`) back to 0. It must stay the
+        // condition of the block below that calls it: F3's panel is told by it.
+        let logged_report =
+            line && now.saturating_duration_since(self.logged) >= std::time::Duration::from_secs(5);
+        // (Before the line below takes the counters F3's panel reads back to 0.)
+        crate::overlay::perf::frame(line, logged_report);
+        crate::cardzones::frame();
+        if !line {
             return;
         }
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
+        crate::overlay::pill::rate(fps);
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (now, 0, drawn);
@@ -15079,7 +15025,6 @@ impl Meter {
             [cpu, gpu, copy_ms, copy_mb, back_ms, back_mb, draws, dropped, indirect],
             busy,
         );
-        crate::overlay::perf::second(busy, copy_mb);
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
@@ -15141,12 +15086,14 @@ impl Meter {
         // Over the same frames as the counts above.
         #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
-        if now.saturating_duration_since(self.logged) >= std::time::Duration::from_secs(5) {
+        // (F3's panel counts on `copystat::log` running here only then.)
+        if logged_report {
             self.logged = now;
             // Counts taken only here span the frames since the last logged
             // line, not the last second's `frames`.
             let line_frames = std::mem::take(&mut self.line_frames) as f64;
             self.intervals_line();
+            self.stalls.line(crate::pipeline::making(), pipelines_made());
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]
@@ -15331,10 +15278,10 @@ impl Meter {
 }
 
 /// The release this executable was built as, for the window's caption and the log: what
-/// `leonida_BUILD` said when it was compiled (a release build sets it, as `v1.2.4-amd`), or
+/// `LEONIDA_BUILD` said when it was compiled (a release build sets it, as `v1.2.4-amd`), or
 /// "dev" for any other build.
 pub fn build_name() -> &'static str {
-    match option_env!("leonida_BUILD") {
+    match option_env!("LEONIDA_BUILD") {
         Some(name) if !name.trim().is_empty() => name.trim(),
         _ => "dev",
     }
@@ -15531,7 +15478,7 @@ mod meter_tests {
     }
 
     /// Set, to the test's name, in the process [`alone`] starts.
-    const ALONE: &str = "leonida_METER_TEST_ALONE";
+    const ALONE: &str = "LEONIDA_METER_TEST_ALONE";
 
     /// Runs `body` as the only test of a process of its own: the test
     /// binary started again for the test `name` of this module, so that no
@@ -15740,7 +15687,7 @@ mod meter_tests {
 
     /// Set in the process [`a_debug_second_leaves_the_host_uncreated`]
     /// starts again for itself.
-    const UNCREATED_CHILD: &str = "leonida_METER_TEST_UNCREATED_CHILD";
+    const UNCREATED_CHILD: &str = "LEONIDA_METER_TEST_UNCREATED_CHILD";
 
     /// A logged second at debug level, with the card's times asked for,
     /// creates no host device: its lines read the card's figures only from
@@ -15762,7 +15709,7 @@ mod meter_tests {
             // The second was logged at debug level, with the card's times.
             let lines = texts(&lines.lock().unwrap());
             line(&lines, "indirect mesh dispatches: ");
-            line(&lines, "the card's time by what ran (leonida_CARD_TIMES), ");
+            line(&lines, "the card's time by what ran (LEONIDA_CARD_TIMES), ");
             assert!(budget.starts_with("; the card's budget: "), "{budget}");
             assert!(
                 HOST.get().is_none(),
@@ -15777,7 +15724,7 @@ mod meter_tests {
                 "--test-threads=1",
             ])
             .env(UNCREATED_CHILD, "1")
-            .env("leonida_CARD_TIMES", "1")
+            .env("LEONIDA_CARD_TIMES", "1")
             .output()
             .expect("the test binary started again");
         let said = format!(
@@ -16241,12 +16188,10 @@ mod execute_own_retirement_tests {
         retire_release(64, FlagOnDrop(retired_release.clone()));
         assert!(!retired.load(Ordering::SeqCst));
         assert!(!retired_release.load(Ordering::SeqCst));
-        assert!(removal_context().contains("retirement entries queued for numbered submissions now 0;"));
 
         // Advancing `STARTED` to 11 drains pending items and stamps them 11.
         assert_eq!(guard.advance_started(), 11);
         assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 0);
-        assert!(removal_context().contains("retirement entries queued for numbered submissions now 2;"));
 
         // `bury(10)` must keep items stamped for submission 11; `bury(11)` drops them.
         bury(10);
@@ -16257,7 +16202,6 @@ mod execute_own_retirement_tests {
         bury(11);
         assert!(retired.load(Ordering::SeqCst));
         assert!(wait_for_flag(&retired_release));
-        assert!(removal_context().contains("retirement entries queued for numbered submissions now 0;"));
 
         // Unwind inside guarded scope releases pending items without stranding when idle.
         let unwound = Arc::new(AtomicBool::new(false));
@@ -17396,6 +17340,16 @@ impl Host {
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
+        // The Lua mods are told a frame is presented (one load with
+        // LEONIDA_LUA=0; never waits for them).
+        leonida_lua::tick();
+        // The trainer menu (F4): its picture handed to the overlay when it
+        // changed, before leonida's frame generation may take the present.
+        crate::overlay::trainer::present(height);
+        // Leonida: for the A/B phase lines, when each frame is handed over to be shown (before
+        // frame generation's present and ours alike).
+        #[cfg(feature = "diagnostics")]
+        crate::ab::shown();
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; leonida's own stays out.
         let streamline = crate::slfg::live();
@@ -17495,25 +17449,26 @@ impl Host {
             }
             crate::cardzones::layer_close(list);
             copy.close();
-            let flown = match slot {
+            let (flown, _copy_marks) = match slot {
                 Some(i) => {
                     let textures = std::iter::once(std::ptr::from_ref(shown) as usize)
                         .chain(over.iter().map(|plane| std::ptr::from_ref(plane.0) as usize));
-                    let flown = self.execute_own(copy, textures);
+                    let (flown, copy_marks) = self.execute_own(copy, textures);
                     p.ahead[i].1 = flown;
-                    flown
+                    (flown, copy_marks)
                 }
                 None => {
-                    self.execute(&[copy]);
-                    0
+                    let copy_marks = self.execute_present_copy(copy);
+                    (0, copy_marks)
                 }
             };
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
-            if let Some(panel) = overlay {
-                // Until the list that copies from it has run.
-                retire(panel);
-            }
+            let overlay_ack = overlay.and_then(|recorded| {
+                // Until the list that copies from them has run.
+                retire(recorded.keep);
+                recorded.ack
+            });
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
@@ -17523,7 +17478,15 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
-                presented(p.swap_chain.Present(0, present_flags()));
+                let result = p.swap_chain.Present(0, present_flags());
+                #[cfg(feature = "diagnostics")]
+                if _copy_marks[0] != 0 && crate::texture_first_use::enabled() {
+                    let cutoffs = _copy_marks;
+                    let completed = self.fences.each_ref().map(|f| f.GetCompletedValue());
+                    crate::texture_first_use::presented(frame, result.0 == 0, cutoffs, completed);
+                }
+                presented(result);
+                crate::overlay::acknowledge(result, overlay_ack);
                 if streamline {
                     crate::slfg::after_present();
                 }
@@ -17563,7 +17526,7 @@ impl Host {
                     std::mem::size_of::<windows::core::BOOL>() as u32,
                 )
             });
-            let no_tearing = std::env::var("leonida_NO_TEARING")
+            let no_tearing = std::env::var("LEONIDA_NO_TEARING")
                 .ok()
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
             // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
@@ -17659,10 +17622,10 @@ impl Host {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
-            // Apply startup display mode (`leonida_DISPLAY_MODE=borderless|fullscreen|windowed`)
+            // Apply startup display mode (`LEONIDA_DISPLAY_MODE=borderless|fullscreen|windowed`)
             // asynchronously via PostMessageW to the window thread so we never deadlock the
             // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
-            let display_mode = std::env::var("leonida_DISPLAY_MODE")
+            let display_mode = std::env::var("LEONIDA_DISPLAY_MODE")
                 .or_else(|_| std::env::var("DARNER_DISPLAY_MODE"))
                 .unwrap_or_default()
                 .trim()
@@ -17692,6 +17655,9 @@ impl Host {
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
+            // The Lua mods' thread starts with the first presenter (nothing with LEONIDA_LUA=0).
+            lend_lua_memory();
+            leonida_lua::start();
             Ok(Presenter {
                 swap_chain,
                 width,
@@ -17798,7 +17764,6 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
 /// said once for each result, since a swap chain that shows nothing says
 /// why only there.
 pub(crate) fn presented(result: windows::core::HRESULT) {
-    crate::overlay::perf::presented();
     if result.0 == 0 {
         return;
     }
@@ -17848,6 +17813,16 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
 }
 
 impl Host {
+    /// The card's name and its own memory in bytes, as DXGI describes the
+    /// adapter (for the F3 panel, `crate::overlay::panel`).
+    pub(crate) fn adapter_name(&self) -> Option<(String, u64)> {
+        // SAFETY: a plain descriptor query on a live adapter.
+        let desc = unsafe { self.adapter.as_ref()?.GetDesc1() }.ok()?;
+        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..len]).trim().to_owned();
+        (!name.is_empty()).then_some((name, desc.DedicatedVideoMemory as u64))
+    }
+
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
     /// PC's memory shared with the card (where the system moves what does
@@ -18111,7 +18086,7 @@ impl Host {
 
     /// [`Host::card_mapped_buffer`], with `uav` one shaders may also write
     /// (unordered access). Uses `D3D12_HEAP_TYPE_GPU_UPLOAD` when advertised,
-    /// or opt-in NVAPI CPU-visible VRAM (`nvapi_cvv = on` / `leonida_CVV=1`) on
+    /// or opt-in NVAPI CPU-visible VRAM (`nvapi_cvv = on` / `LEONIDA_CVV=1`) on
     /// discrete NVIDIA cards whose BAR1 exceeds 256 MiB (e.g. RTX 20 Turing
     /// with expanded BAR1 or Windows 10 / pre-24H2 RTX 30/40/50 with ReBAR).
     pub(crate) fn card_mapped_buffer_as(
@@ -18429,7 +18404,7 @@ impl Host {
 
 /// For adapters without device-removed data (the software one): the last
 /// commands each list of the failed submission noted (with
-/// `leonida_D3D12_DRED`).
+/// `LEONIDA_D3D12_DRED`).
 fn last_notes(runs: &[&HostList]) -> String {
     let mut text = String::new();
     for (i, r) in runs.iter().enumerate() {
@@ -18743,10 +18718,10 @@ static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
 /// monitor ([`Borderless::stays_short`]).
 #[derive(Clone, Copy)]
 struct Borderless {
-    /// `leonida_BORDERLESS_EXACT`: always cover the whole monitor.
+    /// `LEONIDA_BORDERLESS_EXACT`: always cover the whole monitor.
     exact: bool,
-    /// A swap chain bigger than the monitor, or `leonida_NO_TEARING` /
-    /// `leonida_BORDERLESS_COMPOSED`.
+    /// A swap chain bigger than the monitor, or `LEONIDA_NO_TEARING` /
+    /// `LEONIDA_BORDERLESS_COMPOSED`.
     composed: bool,
     /// Running under Wine ([`on_wine`]).
     wine: bool,
@@ -18802,9 +18777,9 @@ fn switch_borderless(hwnd: HWND) {
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
         let m = monitor.rcMonitor;
         // Only trim 1px off borderless height when the swap chain exceeds the monitor's
-        // dimensions (or opted in via leonida_NO_TEARING=1 / leonida_BORDERLESS_COMPOSED=1),
+        // dimensions (or opted in via LEONIDA_NO_TEARING=1 / LEONIDA_BORDERLESS_COMPOSED=1),
         // keeping full monitor height for normal native-resolution / G-SYNC setups
-        // (avoids Windows 11 taskbar auto-hide regressions). Opt out with leonida_BORDERLESS_EXACT=1.
+        // (avoids Windows 11 taskbar auto-hide regressions). Opt out with LEONIDA_BORDERLESS_EXACT=1.
         // Never under Wine, where the trim stops the window counting as full-screen
         // ([`Borderless::stays_short`]); the three switches are then ignored.
         let env_on = |name: &str| {
@@ -18813,10 +18788,10 @@ fn switch_borderless(hwnd: HWND) {
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
         };
         let composed = OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed)
-            || env_on("leonida_NO_TEARING")
-            || env_on("leonida_BORDERLESS_COMPOSED");
+            || env_on("LEONIDA_NO_TEARING")
+            || env_on("LEONIDA_BORDERLESS_COMPOSED");
         let short = Borderless {
-            exact: env_on("leonida_BORDERLESS_EXACT"),
+            exact: env_on("LEONIDA_BORDERLESS_EXACT"),
             composed,
             wine: on_wine(),
         }
@@ -19168,28 +19143,6 @@ mod lazy_touch_and_submit_tests {
         );
     }
 
-    #[test]
-    fn meet_orders_cross_queue_rt_writes_without_serializing_non_rt_work() {
-        let none = Touch::default();
-        let read = Touch { rt_read: true, ..Touch::default() };
-        let write = Touch { rt_write: true, ..Touch::default() };
-        let both = Touch { rt_read: true, rt_write: true, ..Touch::default() };
-
-        // RT write meets RT read or RT write in either direction.
-        assert!(meet(&write, &read).order);
-        assert!(meet(&read, &write).order);
-        assert!(meet(&write, &write).order);
-        assert!(meet(&both, &read).order);
-        assert!(meet(&read, &both).order);
-
-        // Concurrent RT reads and non-RT compute still overlap freely.
-        assert!(!meet(&read, &read).order);
-        assert!(!meet(&write, &none).order);
-        assert!(!meet(&none, &write).order);
-        assert!(!meet(&read, &none).order);
-        assert!(!meet(&none, &none).order);
-    }
-
     fn linear_push_declared(out: &mut Vec<(usize, Vec<(usize, usize)>)>, key: usize, range: (usize, usize)) {
         match out.iter_mut().find(|(k, _)| *k == key) {
             Some((_, ranges)) => {
@@ -19292,11 +19245,11 @@ pub(crate) mod wait_test_support;
 mod switch_tests {
     /// Set in the process [`child`] starts, to what that process expects
     /// the switches to read as: `on` or `off`.
-    const EXPECT: &str = "leonida_SWITCH_TEST_EXPECT";
+    const EXPECT: &str = "LEONIDA_SWITCH_TEST_EXPECT";
 
     /// The switches under test: read once per process, so each value is
     /// tried in a process of its own.
-    const SWITCHES: [&str; 2] = ["leonida_D3D12_DRED", "leonida_NAME_OBJECTS"];
+    const SWITCHES: [&str; 2] = ["LEONIDA_D3D12_DRED", "LEONIDA_NAME_OBJECTS"];
 
     /// Starts this test binary again for this test, with every switch set to
     /// `value`, and returns what it printed if it passed.
@@ -19334,12 +19287,12 @@ mod switch_tests {
     fn set_switches_read_by_their_words() {
         match std::env::var(EXPECT).as_deref() {
             Ok("on") => {
-                assert!(super::dred_on(), "leonida_D3D12_DRED");
-                assert!(super::names_on(), "leonida_NAME_OBJECTS");
+                assert!(super::dred_on(), "LEONIDA_D3D12_DRED");
+                assert!(super::names_on(), "LEONIDA_NAME_OBJECTS");
             }
             Ok("off") => {
-                assert!(!super::dred_on(), "leonida_D3D12_DRED");
-                assert!(!super::names_on(), "leonida_NAME_OBJECTS");
+                assert!(!super::dred_on(), "LEONIDA_D3D12_DRED");
+                assert!(!super::names_on(), "LEONIDA_NAME_OBJECTS");
             }
             Ok(other) => panic!("{EXPECT} is {other:?}"),
             Err(_) => {
@@ -19359,10 +19312,10 @@ mod switch_tests {
 #[cfg(test)]
 mod timing_switch_tests {
     /// Set in the process [`child`] starts, to what that process expects
-    /// `leonida_GPU_TIMING` to read as: `on` or `off`.
-    const EXPECT: &str = "leonida_SWITCH_TEST_EXPECT";
+    /// `LEONIDA_GPU_TIMING` to read as: `on` or `off`.
+    const EXPECT: &str = "LEONIDA_SWITCH_TEST_EXPECT";
 
-    /// Starts this test binary again for this test, with `leonida_GPU_TIMING`
+    /// Starts this test binary again for this test, with `LEONIDA_GPU_TIMING`
     /// set to `value` (the switch is read once per process, so each value is
     /// tried in a process of its own), and returns what it printed if it
     /// did not pass.
@@ -19374,7 +19327,7 @@ mod timing_switch_tests {
                 "--test-threads=1",
             ])
             .env(EXPECT, expect)
-            .env("leonida_GPU_TIMING", value)
+            .env("LEONIDA_GPU_TIMING", value)
             .output()
             .expect("the test binary started again");
         let said = format!(
@@ -19390,7 +19343,7 @@ mod timing_switch_tests {
         }
     }
 
-    /// `leonida_GPU_TIMING=0`, `off`, `false`, `no` and an empty value leave
+    /// `LEONIDA_GPU_TIMING=0`, `off`, `false`, `no` and an empty value leave
     /// late submission on, as unset does, where they once turned it off in
     /// every build; `1` and `on` turn it off.
     #[test]
@@ -19662,8 +19615,6 @@ pub(crate) mod pix_test_support {
             indirect_args: Mutex::default(),
             card_constants: Mutex::default(),
             card_reads: Mutex::default(),
-            rt_read: std::sync::atomic::AtomicBool::new(false),
-            rt_write: std::sync::atomic::AtomicBool::new(false),
             repeat: std::sync::atomic::AtomicU8::new(0),
             hudless: std::sync::atomic::AtomicU64::new(0),
             card_fills: Mutex::default(),
@@ -19680,6 +19631,8 @@ pub(crate) mod pix_test_support {
             stamps: OnceLock::new(),
             #[cfg(feature = "diagnostics")]
             barrier_marks: Mutex::default(),
+            #[cfg(feature = "diagnostics")]
+            first_use: Mutex::default(),
         };
         (host_list, MockListLog { ops, failures })
     }
@@ -19754,6 +19707,50 @@ pub(crate) mod pix_test_support {
     }
 }
 
+/// Leonida: Mandy's `Host::driver`, `Host::adapter_vendor_id` and `Host::pipeline_identity` (`host.rs`, as it was
+/// before the fork), which the book (`pipeline::known`) and the pipeline blobs (`pipeline::blobs`,
+/// `pipeline::library`) read. (Her `Host::adapter_name` is not added: this base has its own, for the F3 panel.)
+impl Host {
+    /// The driver's version, as the system counts it (0: not known).
+    pub(crate) fn driver(&self) -> i64 {
+        let adapter = self.adapter.as_ref();
+        // SAFETY: a plain query.
+        adapter.map_or(0, |a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0))
+    }
+
+    /// PCI vendor ID of the adapter running the host device.
+    ///
+    /// Leonida (this base): read by Mandy's `library::allows_static_samplers`, whose callers (`places.rs`) are not
+    /// on this base.
+    #[allow(dead_code)]
+    pub(crate) fn adapter_vendor_id(&self) -> Option<u32> {
+        // SAFETY: a plain query on the adapter kept with this device.
+        unsafe { self.adapter.as_ref()?.GetDesc1() }.ok().map(|desc| desc.VendorId)
+    }
+
+    /// Leonida: the card and driver the pipeline blobs are filed under (`pipeline::blobs`): the adapter's
+    /// description and its vendor, device, subsystem and revision ids, and the driver's version as the system
+    /// counts it ([`Host::driver`]). Not the LUID: it changes at every boot. `None` when the adapter or the
+    /// driver's version is not known.
+    pub(crate) fn pipeline_identity(&self) -> Option<crate::pipeline::BlobScope> {
+        // SAFETY: a plain query on the adapter kept with this device.
+        let desc = unsafe { self.adapter.as_ref()?.GetDesc1() }.ok()?;
+        let driver = self.driver();
+        if driver == 0 {
+            return None;
+        }
+        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        Some(crate::pipeline::BlobScope {
+            description: String::from_utf16_lossy(&desc.Description[..len]),
+            vendor: desc.VendorId,
+            device: desc.DeviceId,
+            subsystem: desc.SubSysId,
+            revision: desc.Revision,
+            driver: driver as u64,
+        })
+    }
+}
+
 #[cfg(test)]
 mod nvidia_driver_version_tests {
     use super::Host;
@@ -19821,64 +19818,6 @@ mod fault_address_tests {
     }
 }
 
-/// Deduplicates upload buffers by key and sums each unique buffer's width once.
-fn dedup_buffers_by_key<T>(
-    buffers: impl IntoIterator<Item = T>,
-    mut key_of: impl FnMut(&T) -> usize,
-    mut bytes_of: impl FnMut(&T) -> usize,
-) -> (Vec<T>, usize) {
-    let mut seen = FastSet::default();
-    let mut unique = Vec::new();
-    let mut total_bytes = 0usize;
-    for buffer in buffers {
-        if seen.insert(key_of(&buffer)) {
-            total_bytes = total_bytes.saturating_add(bytes_of(&buffer));
-            unique.push(buffer);
-        }
-    }
-    (unique, total_bytes)
-}
-
-/// Deduplicates upload `ID3D12Resource` handles by raw COM pointer and retires
-/// them in one `retire_release` batch weighted by unique buffer bytes.
-fn retire_unique_upload_buffers(buffers: impl IntoIterator<Item = ID3D12Resource>) {
-    let (unique, bytes) = dedup_buffers_by_key(
-        buffers,
-        |b| b.as_raw() as usize,
-        |b| {
-            // SAFETY: live D3D12 buffer resource.
-            usize::try_from(unsafe { b.GetDesc() }.Width).unwrap_or(usize::MAX)
-        },
-    );
-    if !unique.is_empty() {
-        retire_release(bytes, unique);
-    }
-}
-
-#[cfg(test)]
-mod mips_retire_batch_tests {
-    use super::dedup_buffers_by_key;
-
-    #[test]
-    fn deduplicates_upload_buffers_and_counts_unique_bytes_once() {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        struct Buf {
-            ptr: usize,
-            bytes: usize,
-        }
-
-        let arena_a = Buf { ptr: 0x1000, bytes: 32 << 20 };
-        let own_b = Buf { ptr: 0x2000, bytes: 12 << 20 };
-        let arena_c = Buf { ptr: 0x3000, bytes: 32 << 20 };
-
-        let input = [arena_a, arena_a, own_b, arena_a, arena_c, own_b];
-        let (unique, total_bytes) = dedup_buffers_by_key(input, |b| b.ptr, |b| b.bytes);
-
-        assert_eq!(unique, vec![arena_a, own_b, arena_c]);
-        assert_eq!(total_bytes, (32 + 12 + 32) << 20);
-
-        let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
-        assert!(empty.is_empty());
-        assert_eq!(empty_bytes, 0);
-    }
-}
+#[cfg(all(test, feature = "diagnostics"))]
+#[path = "texture_first_use/gpu_fixture.rs"]
+mod first_use_gpu_fixture;

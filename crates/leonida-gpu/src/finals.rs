@@ -978,8 +978,8 @@ pub(crate) mod counts {
     }
 }
 
-/// The class's check switch (`leonida_STREAMED_FINAL_CHECK=1`,
-/// `leonida_WCHEAP_FINAL_CHECK=1`): whether the title's bytes of final
+/// The class's check switch (`LEONIDA_STREAMED_FINAL_CHECK=1`,
+/// `LEONIDA_WCHEAP_FINAL_CHECK=1`): whether the title's bytes of final
 /// ranges stay what their first copy took.
 #[cfg(feature = "diagnostics")]
 pub(crate) mod check {
@@ -993,13 +993,13 @@ pub(crate) mod check {
         *ON[class as usize].get_or_init(|| {
             let (variable, words) = match class {
                 Class::Streamed => (
-                    "leonida_STREAMED_FINAL_CHECK",
-                    "streamed chunks checked (leonida_STREAMED_FINAL_CHECK=1): each final range's title bytes are \
+                    "LEONIDA_STREAMED_FINAL_CHECK",
+                    "streamed chunks checked (LEONIDA_STREAMED_FINAL_CHECK=1): each final range's title bytes are \
                      checksummed at its first copy and again, once a frame, whenever a copy of it is passed over",
                 ),
                 Class::WcHeap => (
-                    "leonida_WCHEAP_FINAL_CHECK",
-                    "write-combined heap checked (leonida_WCHEAP_FINAL_CHECK=1): each final range's title bytes are \
+                    "LEONIDA_WCHEAP_FINAL_CHECK",
+                    "write-combined heap checked (LEONIDA_WCHEAP_FINAL_CHECK=1): each final range's title bytes are \
                      checksummed at its first copy and again, once a frame, whenever a copy of it is passed over; no \
                      lock of the title's is open on a final range, so a change is a write outside every lock seen",
                 ),
@@ -1107,7 +1107,7 @@ pub(crate) mod check {
                     generation = f.generation,
                     ranges_so_far = n,
                     "streamed chunks: a final range's title bytes changed after its placement \
-                     (leonida_STREAMED_FINAL_CHECK; said once per range)"
+                     (LEONIDA_STREAMED_FINAL_CHECK; said once per range)"
                 ),
                 Class::WcHeap => tracing::warn!(
                     address = format_args!("{:#x}", f.start),
@@ -1119,7 +1119,7 @@ pub(crate) mod check {
                     found_at = found,
                     ranges_so_far = n,
                     "write-combined heap: a final range's title bytes changed with no lock of the title's open on it \
-                     (leonida_WCHEAP_FINAL_CHECK; said once per range)"
+                     (LEONIDA_WCHEAP_FINAL_CHECK; said once per range)"
                 ),
             }
         }

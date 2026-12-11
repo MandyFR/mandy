@@ -1,4 +1,4 @@
-//! DualSense haptics (`leonida_DS_HAPTICS`, default on when a PlayStation
+//! DualSense haptics (`LEONIDA_DS_HAPTICS`, default on when a PlayStation
 //! controller is detected; `0` disables): the PS5 build's haptic sounds,
 //! played on the controller's actuators. Ported from lobomfz/VIctory-xmem#273
 //! (`crates/victory-loader/src/haptics.rs`, f9b5585), Windows only.
@@ -25,7 +25,7 @@
 //! audio to the controller) and +20 dB on the PS5 (`Haptics_PS5_Gain`); the
 //! Xbox build applies neither. The default is +8 dB: in play the group peaks
 //! around -5 dBFS, so +14 clips the loudest events, and +8 felt right on a
-//! wired pad. `leonida_HAPTICS_GAIN_DB` overrides it. `leonida_HAPTICS_LOG=1`
+//! wired pad. `LEONIDA_HAPTICS_GAIN_DB` overrides it. `LEONIDA_HAPTICS_LOG=1`
 //! logs the group's state once and the levels and frame counts every few
 //! seconds.
 
@@ -196,29 +196,13 @@ fn interleave(frames: &[[f32; 2]], gain: f32, channels: usize, out: &mut [f32]) 
     }
 }
 
-/// The actuator gain's range in dB, for the variable and the F10 row alike.
-const GAIN_DB_RANGE: std::ops::RangeInclusive<f32> = -24.0..=24.0;
-
-/// The linear actuator gain for `db`, clamped to [`GAIN_DB_RANGE`]; `None`
-/// for NaN or an infinity.
-fn linear_gain(db: f32) -> Option<f32> {
-    db.is_finite().then(|| 10f32.powf(db.clamp(*GAIN_DB_RANGE.start(), *GAIN_DB_RANGE.end()) / 20.0))
-}
-
-/// The start gain from `leonida_HAPTICS_GAIN_DB`'s text: [`DEFAULT_GAIN_DB`]
-/// when it is unset or not a number, and clamped like the F10 row, so a
-/// value such as `40` cannot turn every effect into a clipped full-strength
-/// buzz.
-fn gain_from_text(text: Option<&str>) -> f32 {
-    let db = text.and_then(|v| v.trim().parse::<f32>().ok()).filter(|db| db.is_finite());
-    if let Some(db) = db.filter(|db| !GAIN_DB_RANGE.contains(db)) {
-        tracing::warn!(db, "leonida_HAPTICS_GAIN_DB is outside -24..+24 dB; clamped");
-    }
-    db.and_then(linear_gain).unwrap_or_else(|| 10f32.powf(DEFAULT_GAIN_DB / 20.0))
-}
-
 fn gain_from_env() -> f32 {
-    gain_from_text(std::env::var("leonida_HAPTICS_GAIN_DB").ok().as_deref())
+    let db = std::env::var("LEONIDA_HAPTICS_GAIN_DB")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|db| db.is_finite())
+        .unwrap_or(DEFAULT_GAIN_DB);
+    10f32.powf(db / 20.0)
 }
 
 /// The `PadHaptics` group, once the title has made it.
@@ -295,7 +279,7 @@ unsafe fn take(group: usize) {
 }
 
 /// Starts the WASAPI player thread and enables ring capture once (at startup
-/// when a PlayStation pad is present or `leonida_DS_HAPTICS=1`, or later when a
+/// when a PlayStation pad is present or `LEONIDA_DS_HAPTICS=1`, or later when a
 /// PlayStation pad connects after launch).
 #[cfg(windows)]
 fn start_player() {
@@ -319,7 +303,7 @@ fn start_player() {
             20.0 * f32::from_bits(GAIN.load(Ordering::Relaxed)).log10()
         ),
         log = LOG.load(Ordering::Relaxed),
-        "haptics: the PadHaptics submix goes to the DualSense's actuators (leonida_DS_HAPTICS, leonida_HAPTICS_GAIN_DB, leonida_HAPTICS_LOG)"
+        "haptics: the PadHaptics submix goes to the DualSense's actuators (LEONIDA_DS_HAPTICS, LEONIDA_HAPTICS_GAIN_DB, LEONIDA_HAPTICS_LOG)"
     );
 }
 
@@ -371,9 +355,11 @@ pub(super) fn on_playstation_connected() {
 
 /// Updates the USB actuator gain live in dB (clamped to `-24..=24` dB).
 pub(super) fn set_gain_db(db: f32) {
-    if let Some(linear) = linear_gain(db) {
-        GAIN.store(linear.to_bits(), Ordering::Relaxed);
+    if !db.is_finite() {
+        return;
     }
+    let linear = 10f32.powf(db.clamp(-24.0, 24.0) / 20.0);
+    GAIN.store(linear.to_bits(), Ordering::Relaxed);
 }
 
 /// Whether the PadHaptics mixer hook is installed (so live toggling is available).
@@ -451,7 +437,7 @@ pub(super) fn reset_for_test() {
 
 /// Puts the hook in front of the mixer's output step and starts the player
 /// when enabled (on by default when a PlayStation controller is detected or
-/// connects later; `leonida_DS_HAPTICS=0` disables it).
+/// connects later; `LEONIDA_DS_HAPTICS=0` disables it).
 ///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and nothing of it runs yet.
@@ -460,19 +446,19 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect,
     };
-    let setting = parse_haptics_setting(std::env::var("leonida_DS_HAPTICS").ok().as_deref());
+    let setting = parse_haptics_setting(std::env::var("LEONIDA_DS_HAPTICS").ok().as_deref());
     match setting {
         HapticsSetting::Off => {
-            tracing::debug!("haptics: disabled by leonida_DS_HAPTICS=0");
+            tracing::debug!("haptics: disabled by LEONIDA_DS_HAPTICS=0");
             return;
         }
         HapticsSetting::Auto if super::playstation::mode() == super::playstation::Mode::Off => {
-            tracing::debug!("haptics: skipped because leonida_DUALSENSE=0");
+            tracing::debug!("haptics: skipped because LEONIDA_DUALSENSE=0");
             return;
         }
         HapticsSetting::Auto | HapticsSetting::ForceOn => {}
     }
-    LOG.store(super::playstation::env_flag("leonida_HAPTICS_LOG"), Ordering::Relaxed);
+    LOG.store(super::playstation::env_flag("LEONIDA_HAPTICS_LOG"), Ordering::Relaxed);
     if OUTPUT_STEP + OUTPUT_PROLOGUE.len() > size {
         return;
     }
@@ -541,7 +527,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         start_player();
     } else {
         tracing::info!(
-            "haptics: mixer hook ready in standby (will start automatically when a PlayStation pad connects; leonida_DS_HAPTICS=0 disables)"
+            "haptics: mixer hook ready in standby (will start automatically when a PlayStation pad connects; LEONIDA_DS_HAPTICS=0 disables)"
         );
     }
 }
@@ -815,7 +801,7 @@ mod player {
     }
 }
 
-/// Hooks the mixer when `leonida_DS_HAPTICS` is on (default on when a PlayStation
+/// Hooks the mixer when `LEONIDA_DS_HAPTICS` is on (default on when a PlayStation
 /// controller is detected; `0` disables), once, in the main image.
 #[cfg(windows)]
 pub(super) fn install() {
@@ -932,7 +918,7 @@ mod tests {
         assert_eq!(parse_haptics_setting(Some("")), HapticsSetting::Auto);
         assert_eq!(parse_haptics_setting(Some("   ")), HapticsSetting::Auto);
         assert_eq!(parse_haptics_setting(Some("0")), HapticsSetting::Off);
-        // Windows cmd `set leonida_DS_HAPTICS=0 && ...` leaves a trailing space.
+        // Windows cmd `set LEONIDA_DS_HAPTICS=0 && ...` leaves a trailing space.
         assert_eq!(parse_haptics_setting(Some("0 ")), HapticsSetting::Off);
         assert_eq!(parse_haptics_setting(Some(" off ")), HapticsSetting::Off);
         assert_eq!(parse_haptics_setting(Some("FALSE")), HapticsSetting::Off);
@@ -956,18 +942,5 @@ mod tests {
         set_gain_db(f32::NAN);
         set_gain_db(f32::INFINITY);
         assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - min_scale).abs() < 1e-5);
-    }
-
-    #[test]
-    fn the_start_gain_is_clamped_like_the_live_one() {
-        let db = |db: f32| 10f32.powf(db / 20.0);
-        let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
-        assert!(close(gain_from_text(Some("40")), db(24.0)));
-        assert!(close(gain_from_text(Some("-100")), db(-24.0)));
-        assert!(close(gain_from_text(Some(" 8 ")), db(8.0)));
-        assert!(close(gain_from_text(Some("0")), 1.0));
-        for junk in [None, Some(""), Some("x"), Some("NaN"), Some("inf")] {
-            assert!(close(gain_from_text(junk), db(DEFAULT_GAIN_DB)), "{junk:?}");
-        }
     }
 }

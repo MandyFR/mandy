@@ -364,18 +364,18 @@ fn parse_sleep_enabled(value: Option<&str>) -> bool {
     !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
-/// Whether [`tick_begin`] invokes the driver's pre-tick sleep (`leonida_REFLEX_SLEEP`,
-/// default `1`). Setting `leonida_REFLEX_SLEEP=0` keeps Reflex initialized and all
+/// Whether [`tick_begin`] invokes the driver's pre-tick sleep (`LEONIDA_REFLEX_SLEEP`,
+/// default `1`). Setting `LEONIDA_REFLEX_SLEEP=0` keeps Reflex initialized and all
 /// Streamline PCL frame markers active (required by DLSS Frame Generation) while
 /// allowing one queued frame ahead so copy-queue work can overlap with graphics
 /// work instead of waiting behind the pre-tick sleep.
 fn sleep_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_sleep_enabled(std::env::var("leonida_REFLEX_SLEEP").ok().as_deref());
+        let on = parse_sleep_enabled(std::env::var("LEONIDA_REFLEX_SLEEP").ok().as_deref());
         if !on {
             tracing::info!(
-                "Reflex: pre-tick CPU sleep disabled (leonida_REFLEX_SLEEP=0); Streamline Reflex & PCL markers remain active for frame generation"
+                "Reflex: pre-tick CPU sleep disabled (LEONIDA_REFLEX_SLEEP=0); Streamline Reflex & PCL markers remain active for frame generation"
             );
         }
         on
@@ -499,7 +499,7 @@ pub(crate) fn present_end(frame: u64) {
 /// The log's lines of what was counted since the last, while the mode is
 /// on, right after the frame line (`crate::host`'s meter): the sleeps for a
 /// release build too, indented as that line's continuation, where there
-/// were any (none with `leonida_REFLEX_SLEEP=0` or without a game tick).
+/// were any (none with `LEONIDA_REFLEX_SLEEP=0` or without a game tick).
 pub(crate) fn line() {
     // Taken while the mode is off too: sleeps from before it went off are
     // not of the time since the last line once it is on again.

@@ -36,17 +36,9 @@ pub fn run(
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = leonida_hle::runtime::Title::from_manifest(&manifest);
-    let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
-    let keep = leonida_hle::settings::layer_value(&settings, "keep_graphics_pipelines");
-    let keep_env = std::env::var_os("leonida_KEEP_GRAPHICS_PIPELINES");
-    leonida_hle::modules::d3d12x::configure_graphics_pipeline_residency(keep_graphics_pipelines(
-        keep_env.as_deref(),
-        keep.as_deref(),
-    ));
+    let settings = settings_path(&cfg, title_dir);
+    use_caches(&cfg, &settings)?;
     let images = cfg.cache_subdir("images")?;
-    leonida_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
-    // Our replacement shaders, before the title starts.
-    leonida_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.
     leonida_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
     // Keep an owner in this scope until the watchdog guard has joined its worker.
@@ -64,6 +56,10 @@ pub fn run(
     drop(prepared);
     leonida_hle::runtime::set_main_image(image.base());
     leonida_hle::runtime::set_image_path(image.base(), exe);
+    // Where the Lua mods' memory scan looks (`LEONIDA_LUA=0`: nothing reads it).
+    leonida_lua::set_image(image.base(), image.info().size_of_image as usize);
+    // `leonida.teleport` and the player's position for the mods (player.rs).
+    crate::player::install(image.base(), image.info().size_of_image as usize);
     leonida_hle::modules::kernel::set_title_args(exe, title_args);
     println!(
         "mapped at      {:#x} (preferred {:#x})",
@@ -114,7 +110,7 @@ pub fn run(
         dlls: &dlls,
     };
     // The title's Bink exports go through the movie skipper when
-    // leonida_SKIP_BINK / leonida_SKIP_INTRO ask for it (bound as before otherwise).
+    // LEONIDA_SKIP_BINK / LEONIDA_SKIP_INTRO ask for it (bound as before otherwise).
     let with_dlls = leonida_hle::modules::bink::SkipMovies { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
@@ -140,59 +136,36 @@ pub fn run(
 
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
     // and PC Keyboard key-cap prompts:
-    //   leonida_PROMPTS=auto (default):
-    //     leonida_CONTROLS=auto: follow the last device used, prompts already on
-    //       screen included (key caps after a key or the mouse; PlayStation
-    //       symbols after a DualSense/DS4; stock Xbox prompts after another
-    //       pad). Until anything is used, as below.
-    //     otherwise, chosen once at start:
-    //       leonida_CONTROLS=mnk                      -> keyboard key caps
-    //       a DualSense/DS4 pad is connected       -> PlayStation prompts
-    //       leonida_CONTROLS=pad, or an XInput pad    -> stock Xbox prompts
-    //       no controller at all                   -> keyboard key caps
-    //   leonida_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
-    //   leonida_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
-    //   leonida_PROMPTS=xbox: keep stock Xbox prompts
+    //   LEONIDA_PROMPTS=auto (default), chosen once at start:
+    //     LEONIDA_CONTROLS=mnk                      -> keyboard key caps
+    //     a DualSense/DS4 pad is connected       -> PlayStation prompts
+    //     LEONIDA_CONTROLS=pad, or an XInput pad    -> stock Xbox prompts
+    //     no controller at all                   -> keyboard key caps
+    //   LEONIDA_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
+    //   LEONIDA_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
+    //   LEONIDA_PROMPTS=xbox: keep stock Xbox prompts
     {
-        use leonida_game::prompts::Style;
-        let asked = prompts_asked(std::env::var_os("leonida_PROMPTS").as_deref());
-        let at_start = match asked {
+        let style = match prompts_asked(std::env::var_os("LEONIDA_PROMPTS").as_deref()) {
             PromptsAsked::Auto => auto_prompt_style(),
             PromptsAsked::Xbox => None,
             PromptsAsked::Forced(style) => Some(style),
         };
-        let live = asked == PromptsAsked::Auto
-            && leonida_hle::modules::gameinput::mouse::controls_mode()
-                == leonida_hle::modules::gameinput::mouse::ControlsMode::Auto;
-        let plan: Option<(Vec<Style>, leonida_game::prompts::hook::Pick, &str)> = if live {
-            Some((
-                vec![Style::KeyCaps, Style::PlayStation],
-                Box::new(move || {
-                    follow_last_input(leonida_hle::modules::gameinput::last_input(), at_start)
-                }),
-                "Following the last device used",
-            ))
-        } else {
-            at_start.map(|style| {
-                let label = match style {
-                    Style::PlayStation => "PlayStation symbols",
-                    Style::KeyCaps => "Keyboard key caps",
-                };
-                let pick: leonida_game::prompts::hook::Pick = Box::new(move || Some(style));
-                (vec![style], pick, label)
-            })
-        };
-        if let Some((styles, pick, label)) = plan {
-            if styles.contains(&Style::KeyCaps)
+        if let Some(style) = style {
+            let label = match style {
+                leonida_game::prompts::Style::PlayStation => "PlayStation symbols",
+                leonida_game::prompts::Style::KeyCaps => "Keyboard key caps",
+            };
+            
+            if style == leonida_game::prompts::Style::KeyCaps
                 && leonida_hle::modules::gameinput::mouse::mnk_enabled()
             {
                 leonida_game::prompts::use_bound_keys(
                     leonida_hle::modules::gameinput::mouse::bound_keys(),
                 );
             }
-
+            
             if let Some(b) = build {
-                match unsafe { leonida_game::prompts::hook::install(&image, b.key_prompts, styles, pick) } {
+                match unsafe { leonida_game::prompts::hook::install(&image, b.key_prompts, style) } {
                     Ok(()) => println!("prompts        {label}: hook placed"),
                     Err(refused) => println!("prompts        {label}: {refused}"),
                 }
@@ -252,7 +225,6 @@ pub fn run(
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
-    crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::spatial_audio_init(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
@@ -267,6 +239,10 @@ pub fn run(
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
+    // The game actions (`LEONIDA_GAME_ACTIONS=1`, game_actions.rs): the title's cheat update, once a
+    // frame, goes through the runtime, which runs there what the Lua mods (and the trainer) ask.
+    // SAFETY: the image stays mapped, and nothing of it has run yet.
+    let _ = unsafe { crate::game_actions::install(image.base(), image.info()) };
     dlss(&hash, &image)?;
     if leonida_hle::modules::d3d12x::virtual_hud()
         && let Some(mode) = leonida_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
@@ -291,7 +267,7 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
-    // Direct 1:1 mouse camera (`leonida_MOUSE_CAMERA=direct`), before the title runs.
+    // Direct 1:1 mouse camera (`LEONIDA_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { leonida_hle::mousehook::install(image.base()) };
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
@@ -322,18 +298,110 @@ pub fn run(
     Ok(())
 }
 
-/// The folder compiled pipelines are kept in: `leonida_PIPELINE_CACHE_DIR`,
+/// The title's caches as the game uses them, set before the title starts:
+/// the graphics pipelines' residency, the shader translations and the
+/// compiled pipelines' folder, our replacement shaders. The translations'
+/// fingerprint and the blobs' names follow them; the precompile's processes
+/// set up the same (`first_start` test `the_game_and_the_precompile_have_one_fingerprint`).
+pub(crate) fn use_caches(cfg: &leonida_core::Config, settings: &Path) -> Result<()> {
+    let keep = leonida_hle::settings::layer_value(settings, "keep_graphics_pipelines");
+    let keep_env = std::env::var_os("LEONIDA_KEEP_GRAPHICS_PIPELINES");
+    leonida_hle::modules::d3d12x::configure_graphics_pipeline_residency(keep_graphics_pipelines(
+        keep_env.as_deref(),
+        keep.as_deref(),
+    ));
+    leonida_hle::modules::d3d12x::use_shader_cache(
+        cfg.cache_subdir("shaders")?,
+        pipelines_dir(cfg, settings)?,
+    );
+    // Our replacement shaders, before the title starts.
+    leonida_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+    Ok(())
+}
+
+/// The title's settings file: `settings.ini` in the data folder's folder of
+/// the title's id, from the package's `MicrosoftGame.config` in `title_dir`
+/// (id 0 without one).
+pub(crate) fn settings_path(cfg: &leonida_core::Config, title_dir: &Path) -> std::path::PathBuf {
+    let manifest =
+        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    let title = leonida_hle::runtime::Title::from_manifest(&manifest);
+    cfg.data_dir
+        .join(format!("{:08X}", title.id))
+        .join("settings.ini")
+}
+
+/// `LEONIDA_PRECOMPILE_TITLE`: the title's folder the precompile before the
+/// title works for, set by `leonida first-start <exe>` (and `leonida warm
+/// --shaders <the game's folder>`) for itself and the processes it starts
+/// ([`precompile_for`]). Runtime-only: no blob's name follows it.
+const PRECOMPILE_TITLE: &str = "LEONIDA_PRECOMPILE_TITLE";
+
+/// The title's folder of `game`: the title's executable or a file beside it
+/// (`shaders.rpf`), or the folder itself.
+pub(crate) fn title_folder(game: &Path) -> std::path::PathBuf {
+    if game.is_dir() {
+        game.to_path_buf()
+    } else {
+        game.parent().map_or_else(|| ".".into(), Path::to_path_buf)
+    }
+}
+
+/// The title's folder the precompile's pipelines folder follows: the one it
+/// was given (`asked`, [`PRECOMPILE_TITLE`]), else `LEONIDA_GAME_DIR`, else
+/// the current folder.
+fn precompile_title(
+    asked: Option<&std::ffi::OsStr>,
+    game_dir: Option<&Path>,
+) -> std::path::PathBuf {
+    asked
+        .filter(|asked| !asked.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| game_dir.map(Path::to_path_buf))
+        .unwrap_or_else(|| ".".into())
+}
+
+/// The precompile works for the title in `title` (its folder), in this
+/// process and those it starts ([`PRECOMPILE_TITLE`]).
+pub(crate) fn precompile_for(title: &Path) {
+    // SAFETY: set before the precompile starts a thread or a process; nothing reads the environment meanwhile.
+    unsafe { std::env::set_var(PRECOMPILE_TITLE, title) };
+}
+
+/// The folder compiled pipelines are kept in for the precompile's title
+/// ([`precompile_title`]), as `run` takes it for that title's executable.
+pub(crate) fn pipelines_folder() -> Result<std::path::PathBuf> {
+    let cfg = leonida_core::Config::load()?;
+    let title = precompile_title(
+        std::env::var_os(PRECOMPILE_TITLE).as_deref(),
+        cfg.game_dir.as_deref(),
+    );
+    pipelines_folder_for(&cfg, &title)
+}
+
+/// The folder compiled pipelines are kept in for the title in `title` (its
+/// folder), as `run` takes it for its executable there ([`pipelines_dir`]):
+/// `LEONIDA_PIPELINE_CACHE_DIR`, else `pipeline_cache_dir` of that title's
+/// settings file, else the cache's `pipelines`.
+pub(crate) fn pipelines_folder_for(
+    cfg: &leonida_core::Config,
+    title: &Path,
+) -> Result<std::path::PathBuf> {
+    pipelines_dir(cfg, &settings_path(cfg, title))
+}
+
+/// The folder compiled pipelines are kept in: `LEONIDA_PIPELINE_CACHE_DIR`,
 /// else `pipeline_cache_dir` of the title's settings file (read here, before
 /// the title starts), else the cache's `pipelines`. A folder asked for that
 /// is inside the source tree or cannot be made is said once, and the
 /// cache's is used.
-fn pipelines_dir(cfg: &leonida_core::Config, settings: &Path) -> Result<std::path::PathBuf> {
+pub(crate) fn pipelines_dir(cfg: &leonida_core::Config, settings: &Path) -> Result<std::path::PathBuf> {
     use leonida_core::config::{PipelinesFrom, cache_dir_at, pipelines_override};
     let setting = leonida_hle::settings::layer_value(settings, "pipeline_cache_dir");
-    let env = std::env::var_os("leonida_PIPELINE_CACHE_DIR");
+    let env = std::env::var_os("LEONIDA_PIPELINE_CACHE_DIR");
     if let Some((dir, from)) = pipelines_override(env.as_deref(), setting.as_deref()) {
         let by = match from {
-            PipelinesFrom::Env => "leonida_PIPELINE_CACHE_DIR".to_owned(),
+            PipelinesFrom::Env => "LEONIDA_PIPELINE_CACHE_DIR".to_owned(),
             PipelinesFrom::Settings => format!("pipeline_cache_dir in {}", settings.display()),
         };
         match cache_dir_at(&dir) {
@@ -342,7 +410,7 @@ fn pipelines_dir(cfg: &leonida_core::Config, settings: &Path) -> Result<std::pat
                 println!(
                     "pipelines      kept in {} (from {by}){}",
                     dir.display(),
-                    if fixed { "; fixed by the environment: pipeline_cache_dir (leonida_PIPELINE_CACHE_DIR)" } else { "" }
+                    if fixed { "; fixed by the environment: pipeline_cache_dir (LEONIDA_PIPELINE_CACHE_DIR)" } else { "" }
                 );
                 return Ok(dir);
             }
@@ -355,9 +423,9 @@ fn pipelines_dir(cfg: &leonida_core::Config, settings: &Path) -> Result<std::pat
     cfg.cache_subdir("pipelines")
 }
 
-/// Whether warmed graphics pipelines stay resident: `leonida_KEEP_GRAPHICS_PIPELINES`
+/// Whether warmed graphics pipelines stay resident: `LEONIDA_KEEP_GRAPHICS_PIPELINES`
 /// when set, else `keep_graphics_pipelines` in settings.ini. The variable is read
-/// trimmed, as `leonida_PRELOAD` is: cmd's `set leonida_KEEP_GRAPHICS_PIPELINES=1 && ...`
+/// trimmed: cmd's `set LEONIDA_KEEP_GRAPHICS_PIPELINES=1 && ...`
 /// leaves `1 `, which was read as off with no word. Any value but `0` or `1` is
 /// still off, and is now said.
 fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>) -> bool {
@@ -370,10 +438,82 @@ fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>)
         _ => {
             tracing::warn!(
                 value = ?value,
-                "leonida_KEEP_GRAPHICS_PIPELINES: not 0 or 1, graphics pipelines are not kept resident"
+                "LEONIDA_KEEP_GRAPHICS_PIPELINES: not 0 or 1, graphics pipelines are not kept resident"
             );
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod precompile_folder_tests {
+    use std::path::Path;
+
+    use super::{pipelines_folder_for, precompile_title, title_folder};
+
+    /// The precompile works for the title it was given (`LEONIDA_PRECOMPILE_TITLE`, set by `leonida first-start
+    /// <exe>`), not `LEONIDA_GAME_DIR` nor the current folder; without one given, `LEONIDA_GAME_DIR`.
+    #[test]
+    fn the_precompile_works_for_the_title_it_was_given() {
+        let (given, game_dir) = (Path::new("D:\\games\\title"), Path::new("E:\\other"));
+        assert_eq!(
+            precompile_title(Some(given.as_os_str()), Some(game_dir)),
+            given
+        );
+        assert_eq!(precompile_title(None, Some(game_dir)), game_dir);
+        assert_eq!(
+            precompile_title(Some("".as_ref()), Some(game_dir)),
+            game_dir
+        );
+        assert_eq!(precompile_title(None, None), Path::new("."));
+        // An executable or `shaders.rpf` names its folder; a folder, itself.
+        let dir = std::env::temp_dir();
+        assert_eq!(title_folder(&dir.join("title.exe")), dir);
+        assert_eq!(title_folder(&dir.join("shaders.rpf")), dir);
+        assert_eq!(title_folder(&dir), dir);
+    }
+
+    /// The precompile's pipelines folder is the one `run` takes for the same executable: `pipeline_cache_dir`
+    /// of that title's settings file, whatever `LEONIDA_GAME_DIR` names.
+    #[test]
+    fn the_pipelines_folder_follows_the_titles_settings() {
+        if std::env::var_os("LEONIDA_PIPELINE_CACHE_DIR").is_some() {
+            eprintln!(
+                "skipped: LEONIDA_PIPELINE_CACHE_DIR is set, it names the folder before the settings do"
+            );
+            return;
+        }
+        let root =
+            std::env::temp_dir().join(format!("leonida-precompile-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (title, other, chosen) = (
+            root.join("title"),
+            root.join("other"),
+            root.join("chosen pipelines"),
+        );
+        for dir in [&title, &other, &root.join("data").join("1234ABCD")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        // The title's manifest gives its id: its settings are in `data\1234ABCD`.
+        std::fs::write(
+            title.join("MicrosoftGame.config"),
+            "<Game><TitleId>1234ABCD</TitleId></Game>",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("data").join("1234ABCD").join("settings.ini"),
+            format!("[layer]\npipeline_cache_dir = {}\n", chosen.display()),
+        )
+        .unwrap();
+        let cfg = leonida_core::Config {
+            game_dir: Some(other.clone()),
+            cache_dir: root.join("cache"),
+            data_dir: root.join("data"),
+        };
+        let folder = pipelines_folder_for(&cfg, &title_folder(&title.join("title.exe"))).unwrap();
+        assert_eq!(folder, std::path::absolute(&chosen).unwrap());
+        assert_ne!(folder, cfg.cache_dir.join("pipelines"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
@@ -444,7 +584,7 @@ fn bvh_builder(image: &leonida_loader::LoadedImage, hash: &str) -> Result<()> {
     Ok(())
 }
 
-/// Unless `leonida_UPSCALER=off` (or `0`): the title's FidelityFX upscaler is answered
+/// Unless `LEONIDA_UPSCALER=off` (or `0`): the title's FidelityFX upscaler is answered
 /// by DLSS, FSR or DittoSR (`leonida_gpu::dlss`, `leonida_gpu::fsr`): the four
 /// FidelityFX imports go to the layer and the title's upscaler pick is
 /// detoured to the FidelityFX path. Everything is checked first (the build's
@@ -516,7 +656,7 @@ fn dlss(hash: &str, image: &leonida_loader::LoadedImage) -> Result<()> {
     // never called.
     for (symbol, entry) in imports {
         image.hook_import(DLL, symbol, entry)?;
-        tracing::debug!("hook: {symbol} (leonida_UPSCALER)");
+        tracing::debug!("hook: {symbol} (LEONIDA_UPSCALER)");
     }
     if crate::hooks::upscaler_mode(image.base(), &mode) {
         // Frame generation goes by the upscaler dispatch's inputs.
@@ -746,7 +886,7 @@ mod loader_lock_tests {
     }
 }
 
-/// What `leonida_PROMPTS` asks for.
+/// What `LEONIDA_PROMPTS` asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PromptsAsked {
     /// `auto`, and unset, empty or unknown: chosen at start.
@@ -757,7 +897,7 @@ enum PromptsAsked {
     Forced(leonida_game::prompts::Style),
 }
 
-/// `leonida_PROMPTS`, as [`leonida_core::switch::word`] reads it.
+/// `LEONIDA_PROMPTS`, as [`leonida_core::switch::word`] reads it.
 fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
     use leonida_game::prompts::Style;
     let words = [
@@ -771,7 +911,7 @@ fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
         "kb",
         "xbox",
     ];
-    match leonida_core::switch::word_in("leonida_PROMPTS", value, &words) {
+    match leonida_core::switch::word_in("LEONIDA_PROMPTS", value, &words) {
         Some("xbox") => PromptsAsked::Xbox,
         Some("playstation" | "ps" | "dualsense") => PromptsAsked::Forced(Style::PlayStation),
         Some("keys" | "keycaps" | "keyboard" | "kb") => PromptsAsked::Forced(Style::KeyCaps),
@@ -779,8 +919,8 @@ fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
     }
 }
 
-/// The prompt style `leonida_PROMPTS=auto` picks, once at start: key caps when
-/// mouse & keyboard is asked for (`leonida_CONTROLS=mnk`) or no controller is
+/// The prompt style `LEONIDA_PROMPTS=auto` picks, once at start: key caps when
+/// mouse & keyboard is asked for (`LEONIDA_CONTROLS=mnk`) or no controller is
 /// connected, PlayStation symbols for a DualSense/DS4, else the stock Xbox
 /// prompts (`None`).
 fn auto_prompt_style() -> Option<leonida_game::prompts::Style> {
@@ -802,29 +942,9 @@ fn auto_prompt_style() -> Option<leonida_game::prompts::Style> {
             Some(leonida_game::prompts::Style::PlayStation) => "PlayStation",
             None => "Xbox",
         },
-        "prompts: leonida_PROMPTS=auto picked the button style"
+        "prompts: LEONIDA_PROMPTS=auto picked the button style"
     );
     style
-}
-
-/// What `leonida_PROMPTS=auto` shows under `leonida_CONTROLS=auto` for the last
-/// device used: key caps for the keyboard and mouse, PlayStation symbols for
-/// a native DualSense/DS4, and for another pad (XInput or SDL, which do not
-/// say what it is) PlayStation symbols when a PlayStation pad was there at
-/// start, else the stock Xbox prompts (`None`). `at_start` until anything is
-/// used.
-fn follow_last_input(
-    last: Option<leonida_hle::modules::gameinput::LastInput>,
-    at_start: Option<leonida_game::prompts::Style>,
-) -> Option<leonida_game::prompts::Style> {
-    use leonida_game::prompts::Style;
-    use leonida_hle::modules::gameinput::LastInput;
-    match last {
-        None => at_start,
-        Some(LastInput::KeyboardMouse) => Some(Style::KeyCaps),
-        Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
-        Some(LastInput::Pad) => (at_start == Some(Style::PlayStation)).then_some(Style::PlayStation),
-    }
 }
 
 /// [`auto_prompt_style`]'s choice; the pad checks are asked only when needed
@@ -849,8 +969,7 @@ fn pick_prompt_style(
 
 #[cfg(test)]
 mod prompt_style_tests {
-    use super::{PromptsAsked, follow_last_input, pick_prompt_style, prompts_asked};
-    use leonida_hle::modules::gameinput::LastInput;
+    use super::{PromptsAsked, pick_prompt_style, prompts_asked};
     use leonida_game::prompts::Style;
     use leonida_hle::modules::gameinput::mouse::ControlsMode;
     use std::ffi::OsStr;
@@ -895,30 +1014,6 @@ mod prompt_style_tests {
     }
 
     #[test]
-    fn auto_prompts_follow_the_last_device_used() {
-        for at_start in [None, Some(Style::KeyCaps), Some(Style::PlayStation)] {
-            assert_eq!(follow_last_input(None, at_start), at_start, "nothing used yet");
-            assert_eq!(
-                follow_last_input(Some(LastInput::KeyboardMouse), at_start),
-                Some(Style::KeyCaps),
-                "{at_start:?}"
-            );
-            assert_eq!(
-                follow_last_input(Some(LastInput::PlayStationPad), at_start),
-                Some(Style::PlayStation),
-                "{at_start:?}"
-            );
-        }
-        // Started on key caps with no pad, then picked up an Xbox pad.
-        assert_eq!(follow_last_input(Some(LastInput::Pad), Some(Style::KeyCaps)), None);
-        assert_eq!(follow_last_input(Some(LastInput::Pad), None), None);
-        assert_eq!(
-            follow_last_input(Some(LastInput::Pad), Some(Style::PlayStation)),
-            Some(Style::PlayStation)
-        );
-    }
-
-    #[test]
     fn no_controller_shows_key_caps() {
         assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || false), Some(Style::KeyCaps));
     }
@@ -936,7 +1031,7 @@ mod prompt_style_tests {
 
 /// The start options chosen in the settings menu (its own file beside the
 /// title's settings file, `leonida_hle::settings`): each variable the
-/// environment does not set (or sets blank) is set from it, each budget the command line
+/// environment does not set is set from it, each budget the command line
 /// does not give is taken from it. Run before the advisor, mods and title.
 pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
     let Ok(cfg) = leonida_core::Config::load() else { return (stream, card) };
@@ -946,30 +1041,30 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| leonida_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
-        ("controls", "leonida_CONTROLS", |v| match v {
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 12] = [
+        ("controls", "LEONIDA_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
             _ => None,
         }),
-        ("prompts", "leonida_PROMPTS", |v| match v {
+        ("prompts", "LEONIDA_PROMPTS", |v| match v {
             "xbox" => Some("xbox"),
             "playstation" => Some("playstation"),
             "keys" => Some("keys"),
             _ => None,
         }),
-        ("ds_triggers", "leonida_DS_TRIGGERS", |v| match v {
+        ("ds_triggers", "LEONIDA_DS_TRIGGERS", |v| match v {
             "0" => Some("0"),
             "1" => Some("1"),
             _ => None,
         }),
-        ("ds_trigger_strength", "leonida_DS_TRIGGER_STRENGTH", |v| match v {
+        ("ds_trigger_strength", "LEONIDA_DS_TRIGGER_STRENGTH", |v| match v {
             "medium" => Some("medium"),
             "weak" => Some("weak"),
             "off" => Some("off"),
             _ => None,
         }),
-        ("ds_lightbar", "leonida_DS_LIGHTBAR", |v| match v {
+        ("ds_lightbar", "LEONIDA_DS_LIGHTBAR", |v| match v {
             "off" => Some("off"),
             "blue" => Some("blue"),
             "red" => Some("red"),
@@ -978,12 +1073,12 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "white" => Some("white"),
             _ => None,
         }),
-        ("ds_haptics", "leonida_DS_HAPTICS", |v| match v {
+        ("ds_haptics", "LEONIDA_DS_HAPTICS", |v| match v {
             "0" => Some("0"),
             "1" => Some("1"),
             _ => None,
         }),
-        ("haptics_gain", "leonida_HAPTICS_GAIN_DB", |v| match v {
+        ("haptics_gain", "LEONIDA_HAPTICS_GAIN_DB", |v| match v {
             "0" => Some("0"),
             "4" => Some("4"),
             "6" => Some("6"),
@@ -993,58 +1088,14 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "14" => Some("14"),
             _ => None,
         }),
-        ("mfg_unlocker", "leonida_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
-        ("fg_backend", "leonida_FG_BACKEND", |v| (v == "streamline").then_some("streamline")),
-        ("perf_overlay", "leonida_PERF_OVERLAY", |v| match v {
-            "mini" => Some("mini"),
-            "1" | "medium" => Some("medium"),
-            _ => None,
-        }),
-        ("advisor", "leonida_NO_ADVISOR", |v| (v == "0").then_some("1")),
-        ("stretch", "leonida_STRETCH", |v| (v == "1").then_some("1")),
-        ("display_mode", "leonida_DISPLAY_MODE", |v| (v == "borderless").then_some("borderless")),
-        ("panel_corner", "leonida_PANEL_CORNER", |v| match v {
-            "top-right" => Some("top-right"),
-            "bottom-left" => Some("bottom-left"),
-            "bottom-right" => Some("bottom-right"),
-            _ => None,
-        }),
-        ("panel_opacity", "leonida_PANEL_OPACITY", |v| match v {
-            "0" => Some("0"),
-            "25" => Some("25"),
-            "75" => Some("75"),
-            "100" => Some("100"),
-            _ => None,
-        }),
-        ("panel_small_detail", "leonida_PANEL_SMALL_DETAIL", |v| (v == "0").then_some("0")),
-        ("panel_scale", "leonida_PANEL_SCALE", |v| match v {
-            "50" => Some("50"),
-            "60" => Some("60"),
-            "70" => Some("70"),
-            "80" => Some("80"),
-            "90" => Some("90"),
-            "110" => Some("110"),
-            "120" => Some("120"),
-            "130" => Some("130"),
-            "140" => Some("140"),
-            "150" => Some("150"),
-            _ => None,
-        }),
-        ("panel_color", "leonida_PANEL_COLOR", |v| match v {
-            "plum" => Some("plum"),
-            "graphite" => Some("graphite"),
-            "navy" => Some("navy"),
-            "petrol" => Some("petrol"),
-            "forest" => Some("forest"),
-            "wine" => Some("wine"),
-            "violet" => Some("violet"),
-            "brown" => Some("brown"),
-            "midnight" => Some("midnight"),
-            _ => None,
-        }),
+        ("mfg_unlocker", "LEONIDA_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
+        ("fg_backend", "LEONIDA_FG_BACKEND", |v| (v == "streamline").then_some("streamline")),
+        ("advisor", "LEONIDA_NO_ADVISOR", |v| (v == "0").then_some("1")),
+        ("stretch", "LEONIDA_STRETCH", |v| (v == "1").then_some("1")),
+        ("display_mode", "LEONIDA_DISPLAY_MODE", |v| (v == "borderless").then_some("borderless")),
     ];
     for (key, var, to) in vars {
-        if leonida_hle::settings::env_chooses(std::env::var_os(var).as_deref()) {
+        if std::env::var_os(var).is_some() {
             continue;
         }
         if let Some(to) = value(key).as_deref().and_then(to) {
@@ -1057,7 +1108,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let budget = |key: &str| value(key).and_then(|v| crate::parse_budget_mb(&v).ok());
     (stream.or_else(|| budget("stream_budget")), card.or_else(|| budget("card_budget")))
 }
-/// `leonida_TITLE_WATCHDOG=0`: the title's watchdog is told to quit. It ends
+/// `LEONIDA_TITLE_WATCHDOG=0`: the title's watchdog is told to quit. It ends
 /// the process when its heartbeat has not changed for 30 one-second ticks,
 /// by writing to address 0 (`+0x23cf683`, which reads as a crash); leonida
 /// feeds the heartbeat while a draw waits for its pipeline, but a stall
@@ -1084,16 +1135,16 @@ impl Drop for QuietTitleWatchdog {
 }
 
 fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) -> Option<QuietTitleWatchdog> {
-    if !std::env::var("leonida_TITLE_WATCHDOG").is_ok_and(|v| v.trim() == "0") {
+    if !std::env::var("LEONIDA_TITLE_WATCHDOG").is_ok_and(|v| v.trim() == "0") {
         return None;
     }
     let Some(flag) = leonida_loader::watchdog_quit_flag(base, hash) else {
         eprintln!(
-            "leonida_TITLE_WATCHDOG=0: the title's watchdog is not where it is in 1.0.2.1; left alone"
+            "LEONIDA_TITLE_WATCHDOG=0: the title's watchdog is not where it is in 1.0.2.1; left alone"
         );
         return None;
     };
-    eprintln!("leonida_TITLE_WATCHDOG=0: the title's 30 s watchdog is told to quit");
+    eprintln!("LEONIDA_TITLE_WATCHDOG=0: the title's 30 s watchdog is told to quit");
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let worker_stop = std::sync::Arc::clone(&stop);
     let worker = std::thread::Builder::new()
@@ -1114,7 +1165,7 @@ fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) -> Option<QuietTitleWa
         }),
         Err(error) => {
             eprintln!(
-                "leonida_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}"
+                "LEONIDA_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}"
             );
             None
         }

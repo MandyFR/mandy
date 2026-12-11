@@ -297,7 +297,7 @@ const WALKERS: [(&str, &str); 13] = [
     ("f607780aa8e502d0", "IrradianceCache_ShadowTrace_WithFar"),
 ];
 
-/// In the timing run (`leonida_GPU_TIMING`): the card's time of each program that walks
+/// In the timing run (`LEONIDA_GPU_TIMING`): the card's time of each program that walks
 /// structures (diagnostics). `by`: the commands' time by what they ran (`copystat.rs`): count,
 /// microseconds, the longest.
 #[cfg(feature = "diagnostics")]

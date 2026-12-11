@@ -2,7 +2,6 @@
 //! with the user's own profile path and common profile paths redacted in
 //! text entries.
 
-use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -316,7 +315,7 @@ fn crc32(data: &[u8]) -> u32 {
 /// UTF-8 with the bytes that are not UTF-8 replaced, so no file is left out of
 /// the zip for its encoding. A UTF-16 file cut off after an odd byte ends
 /// in U+FFFD for it.
-pub(crate) fn decode_text(bytes: &[u8]) -> String {
+fn decode_text(bytes: &[u8]) -> String {
     let utf16 = |rest: &[u8], word: fn([u8; 2]) -> u16| {
         let words = rest.chunks_exact(2).map(|c| word([c[0], c[1]]));
         let mut text: String = char::decode_utf16(words)
@@ -516,17 +515,14 @@ fn write_zip_unique_with(
     }
 }
 /// The controls file leonida reads, the first of its places that is a file,
-/// in the order `gameinput::mouse` tries them: `leonida_CONTROLS_INI`
+/// in the order `gameinput::mouse` tries them: `LEONIDA_CONTROLS_INI`
 /// (`explicit`, trimmed), `<root>\controls.ini`,
-/// `<root>\data\7952987A\controls.ini`, `<bin>\controls.ini`, the working
-/// folder's (`cwd`), then the folder of the title's `settings.ini`
-/// (`settings_dir`: `<data>\7952987A` of the data folder leonida uses).
+/// `<root>\data\7952987A\controls.ini`, `<bin>\controls.ini`, then the working folder's (`cwd`).
 fn controls_file(
     explicit: Option<&str>,
     root: &Path,
     bin_dir: &Path,
     cwd: Option<&Path>,
-    settings_dir: Option<&Path>,
 ) -> Option<PathBuf> {
     let explicit = explicit.map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from);
     explicit
@@ -537,13 +533,12 @@ fn controls_file(
             bin_dir.join("controls.ini"),
         ])
         .chain(cwd.map(|d| d.join("controls.ini")))
-        .chain(settings_dir.map(|d| d.join("controls.ini")))
         .find(|p| p.is_file())
 }
 
 /// The data folders to take each title's `crashes.log` and `settings.ini`
 /// from, with the folder name they get in the zip: the one leonida uses
-/// (`configured`, `leonida_core::Config`'s: `leonida_DATA_DIR`, else the user's
+/// (`configured`, `leonida_core::Config`'s: `LEONIDA_DATA_DIR`, else the user's
 /// folder) as `data`, and without the variable (`env_set`) the folder beside
 /// leonida as well, which the launchers point the variable at.
 fn data_dirs(configured: Option<PathBuf>, env_set: bool, root: &Path) -> Vec<(&'static str, PathBuf)> {
@@ -563,26 +558,28 @@ fn is_log_text(path: &Path) -> bool {
 
 /// The text files the layer keeps beside its compiled pipelines, which a
 /// report on pipelines compiled again or drawn wrong needs and which are in
-/// no logs folder: the static samplers' order (Wine) and the pipelines
-/// lists.
-const PIPELINE_NOTES: [&str; 3] = ["static-samplers.txt", "quad-pipelines.txt", "drawn-pipelines.txt"];
+/// no logs folder: Mandy's lists (the early list, the slow list), the
+/// precompile's bad list, the first start's note, the recipes not found,
+/// the store's failures and the tags.
+const PIPELINE_NOTES: [&str; 7] = [
+    "early-pipelines.txt",
+    "slow-pipelines.txt",
+    "warm-bad.txt",
+    "recipes-done.txt",
+    "recipes-missing.txt",
+    "library-failed.txt",
+    "pipeline-tags.txt",
+];
 /// The largest of them taken: they are lists of names, a few hundred KB.
 const PIPELINE_NOTE_MAX: u64 = 8 << 20;
 
-/// The pipelines folders to look in, the one in use first: the folder
-/// `leonida run` takes, `leonida_PIPELINE_CACHE_DIR` (`env`) else
-/// `pipeline_cache_dir` of the title's settings file (`setting`), read as
-/// run reads them (`leonida_core::config::pipelines_override`); then
-/// `pipelines` under the cache leonida uses (`cache`), and under the `cache`
-/// folder beside leonida, which the launchers name.
-fn pipeline_dirs(
-    env: Option<&OsStr>,
-    setting: Option<&str>,
-    cache: Option<&Path>,
-    root: &Path,
-) -> Vec<PathBuf> {
+/// The pipelines folders to look in, the one in use first:
+/// `LEONIDA_PIPELINE_CACHE_DIR` (`explicit`), `pipelines` under the cache
+/// leonida uses (`cache`), and under the `cache` folder beside leonida, which the
+/// launchers name.
+fn pipeline_dirs(explicit: Option<&str>, cache: Option<&Path>, root: &Path) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    let explicit = leonida_core::config::pipelines_override(env, setting).map(|(dir, _)| dir);
+    let explicit = explicit.map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from);
     for dir in explicit
         .into_iter()
         .chain(cache.map(|c| c.join("pipelines")))
@@ -642,20 +639,14 @@ pub fn run() -> Result<()> {
             add_file(name.to_owned(), &path);
         }
     }
-    // The data folder leonida uses, and whether `leonida_DATA_DIR` names it, read
-    // as leonida reads the variable (spaces and quotes trimmed, empty = unset).
-    let configured = leonida_core::Config::load().ok().map(|c| c.data_dir);
-    let env_set = leonida_core::config::env_path("leonida_DATA_DIR").is_some();
-    let explicit = std::env::var("leonida_CONTROLS_INI").ok();
-    let cwd = std::env::current_dir().ok();
-    let settings_dir = configured.as_ref().map(|d| d.join("7952987A"));
-    if let Some(controls) =
-        controls_file(explicit.as_deref(), root, bin_dir, cwd.as_deref(), settings_dir.as_deref())
-    {
+    let explicit = std::env::var("LEONIDA_CONTROLS_INI").ok();
+    if let Some(controls) = controls_file(explicit.as_deref(), root, bin_dir, std::env::current_dir().ok().as_deref()) {
         add_file("controls.ini".to_owned(), &controls);
     }
 
     // 3. data\*\crashes.log & settings.ini
+    let configured = leonida_core::Config::load().ok().map(|c| c.data_dir);
+    let env_set = std::env::var_os("LEONIDA_DATA_DIR").is_some_and(|v| !v.is_empty());
     for (prefix, data_dir) in data_dirs(configured, env_set, root) {
         if let Ok(rd) = fs::read_dir(&data_dir) {
             for ent in rd.flatten() {
@@ -675,14 +666,8 @@ pub fn run() -> Result<()> {
 
     // 4. the text files beside the compiled pipelines
     let cache = leonida_core::Config::load().ok().map(|c| c.cache_dir);
-    let env = std::env::var_os("leonida_PIPELINE_CACHE_DIR");
-    let setting = settings_dir
-        .as_ref()
-        .and_then(|d| leonida_hle::settings::layer_value(&d.join("settings.ini"), "pipeline_cache_dir"));
-    add_pipeline_notes(
-        &mut entries,
-        &pipeline_dirs(env.as_deref(), setting.as_deref(), cache.as_deref(), root),
-    );
+    let explicit = std::env::var("LEONIDA_PIPELINE_CACHE_DIR").ok();
+    add_pipeline_notes(&mut entries, &pipeline_dirs(explicit.as_deref(), cache.as_deref(), root));
 
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -969,7 +954,7 @@ mod encoding_tests {
     /// out before: `fs::read_to_string` refused it and nothing said so.
     #[test]
     fn a_utf16_play_log_is_included_and_redacted() {
-        let text = r"INFO mods: C:\Users\Example Name\leonida\bin\leonida.exe".to_owned()
+        let text = r"INFO mods: C:\Users\Example Name\Leonida\bin\leonida.exe".to_owned()
             + "\r\nERROR device removed\r\n";
         let mut bytes = vec![0xFF, 0xFE];
         bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
@@ -984,7 +969,7 @@ mod encoding_tests {
         let got = String::from_utf8(entries[0].1.clone()).expect("UTF-8 in the zip");
         assert_eq!(
             got,
-            r"INFO mods: C:\Users\<user>\leonida\bin\leonida.exe".to_owned()
+            r"INFO mods: C:\Users\<user>\Leonida\bin\leonida.exe".to_owned()
                 + "\r\nERROR device removed\r\n"
         );
     }
@@ -1028,7 +1013,7 @@ mod place_tests {
         dir
     }
 
-    /// The controls file leonida loads, in leonida's order: `leonida_CONTROLS_INI`,
+    /// The controls file leonida loads, in leonida's order: `LEONIDA_CONTROLS_INI`,
     /// beside the folder of `bin`, the title's data folder there, then `bin`.
     #[test]
     fn the_controls_file_is_the_one_leonida_reads() {
@@ -1037,58 +1022,35 @@ mod place_tests {
         let title = root.join("data").join("7952987A");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::create_dir_all(&title).unwrap();
-        assert_eq!(controls_file(None, &root, &bin, None, None), None);
+        assert_eq!(controls_file(None, &root, &bin, None), None);
         // The working folder comes last, as in the game's loader.
         let cwd = root.join("cwd");
         std::fs::create_dir_all(&cwd).unwrap();
         std::fs::write(cwd.join("controls.ini"), "w").unwrap();
-        assert_eq!(controls_file(None, &root, &bin, Some(&cwd), None), Some(cwd.join("controls.ini")));
+        assert_eq!(controls_file(None, &root, &bin, Some(&cwd)), Some(cwd.join("controls.ini")));
         std::fs::write(bin.join("controls.ini"), "a").unwrap();
-        assert_eq!(controls_file(None, &root, &bin, None, None), Some(bin.join("controls.ini")));
-        assert_eq!(controls_file(None, &root, &bin, Some(&cwd), None), Some(bin.join("controls.ini")));
+        assert_eq!(controls_file(None, &root, &bin, None), Some(bin.join("controls.ini")));
+        assert_eq!(controls_file(None, &root, &bin, Some(&cwd)), Some(bin.join("controls.ini")));
         std::fs::write(title.join("controls.ini"), "b").unwrap();
-        assert_eq!(controls_file(None, &root, &bin, None, None), Some(title.join("controls.ini")));
+        assert_eq!(controls_file(None, &root, &bin, None), Some(title.join("controls.ini")));
         std::fs::write(root.join("controls.ini"), "c").unwrap();
-        assert_eq!(controls_file(None, &root, &bin, None, None), Some(root.join("controls.ini")));
+        assert_eq!(controls_file(None, &root, &bin, None), Some(root.join("controls.ini")));
         let elsewhere = root.join("mine.ini");
         std::fs::write(&elsewhere, "d").unwrap();
         let given = format!(" {} ", elsewhere.display());
-        assert_eq!(controls_file(Some(&given), &root, &bin, None, None), Some(elsewhere.clone()));
+        assert_eq!(controls_file(Some(&given), &root, &bin, None), Some(elsewhere.clone()));
         // A path given that is not there: leonida goes on to its own places.
         let missing = root.join("missing.ini").display().to_string();
-        assert_eq!(
-            controls_file(Some(&missing), &root, &bin, None, None),
-            Some(root.join("controls.ini"))
-        );
-        // The folder of the title's settings.ini comes after them all, as in the
-        // game's loader: a file there is the one taken when no other place has one.
-        let data = root.join("user-data").join("7952987A");
-        std::fs::create_dir_all(&data).unwrap();
-        std::fs::write(data.join("controls.ini"), "e").unwrap();
-        assert_eq!(
-            controls_file(None, &root, &bin, None, Some(&data)),
-            Some(root.join("controls.ini"))
-        );
-        for p in [root.join("controls.ini"), title.join("controls.ini"), bin.join("controls.ini")] {
-            std::fs::remove_file(p).unwrap();
-        }
-        assert_eq!(
-            controls_file(None, &root, &bin, None, Some(&data)),
-            Some(data.join("controls.ini"))
-        );
-        assert_eq!(
-            controls_file(None, &root, &bin, Some(&cwd), Some(&data)),
-            Some(cwd.join("controls.ini"))
-        );
+        assert_eq!(controls_file(Some(&missing), &root, &bin, None), Some(root.join("controls.ini")));
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Without `leonida_DATA_DIR` leonida keeps its data in the user's folder
+    /// Without `LEONIDA_DATA_DIR` leonida keeps its data in the user's folder
     /// (`leonida_core::Config`): that one is taken, and the folder beside leonida
     /// too, as the launchers use it. With the variable, that folder only.
     #[test]
     fn the_data_folders_are_the_ones_leonida_writes() {
-        let root = Path::new("L:/leonida");
+        let root = Path::new("L:/Leonida");
         let user = PathBuf::from("U:/AppData/Local/leonida/data");
         assert_eq!(
             data_dirs(Some(user.clone()), false, root),
@@ -1105,7 +1067,6 @@ mod place_tests {
 #[cfg(test)]
 mod contents_tests {
     use super::{PIPELINE_NOTES, add_logs, add_pipeline_notes, pipeline_dirs};
-    use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
 
     fn scratch(name: &str) -> PathBuf {
@@ -1137,42 +1098,20 @@ mod contents_tests {
     #[test]
     fn the_pipelines_folder_in_use_is_looked_in_first() {
         let root = Path::new("root");
-        let env = |v: &'static str| Some(OsStr::new(v));
         assert_eq!(
-            pipeline_dirs(env(" elsewhere "), None, Some(Path::new("cache")), root),
+            pipeline_dirs(Some(" elsewhere "), Some(Path::new("cache")), root),
             [PathBuf::from("elsewhere"), Path::new("cache").join("pipelines"), root.join("cache").join("pipelines")]
         );
         assert_eq!(
-            pipeline_dirs(env(""), None, Some(&root.join("cache")), root),
+            pipeline_dirs(Some(""), Some(&root.join("cache")), root),
             [root.join("cache").join("pipelines")]
         );
-        assert_eq!(
-            pipeline_dirs(None, None, None, root),
-            [root.join("cache").join("pipelines")]
-        );
+        assert_eq!(pipeline_dirs(None, None, root), [root.join("cache").join("pipelines")]);
     }
 
-    /// The folder `leonida run` keeps pipelines in comes first however it was
-    /// named: a quoted variable (cmd keeps the quotes of
-    /// `set leonida_PIPELINE_CACHE_DIR="D:\my pso"`), or the settings file's
-    /// `pipeline_cache_dir` when the variable is
-    /// unset or blank; the variable wins over the file, `default` names none.
-    #[test]
-    fn the_pipelines_folder_is_the_one_run_uses() {
-        let root = Path::new("root");
-        let first = |env: Option<&str>, setting: Option<&str>| {
-            pipeline_dirs(env.map(OsStr::new), setting, None, root).remove(0)
-        };
-        assert_eq!(first(Some("\"D:\\my pso\" "), None), PathBuf::from(r"D:\my pso"));
-        assert_eq!(first(None, Some(r"E:\pso")), PathBuf::from(r"E:\pso"));
-        assert_eq!(first(Some(" "), Some(r"E:\pso")), PathBuf::from(r"E:\pso"));
-        assert_eq!(first(Some(r"D:\env"), Some(r"E:\pso")), PathBuf::from(r"D:\env"));
-        assert_eq!(first(None, Some("default")), root.join("cache").join("pipelines"));
-    }
-
-    /// `static-samplers.txt` and the pipelines lists are taken from the
-    /// first folder that has each, redacted like every text; the compiled
-    /// pipelines beside them are not.
+    /// The pipelines' text lists (Mandy's: the early list, the slow list, the precompile's bad list, the first
+    /// start's note, the recipes not found, the store's failures, the tags) are taken from the first folder that has
+    /// each, redacted like every text; the book, the compiled pipelines and beta's old lists beside them are not.
     #[test]
     fn the_notes_beside_the_pipelines_are_taken_and_nothing_else_there() {
         let root = scratch("notes");
@@ -1180,20 +1119,32 @@ mod contents_tests {
         for dir in [&first, &second] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        std::fs::write(second.join("static-samplers.txt"), "second").unwrap();
-        std::fs::write(first.join("quad-pipelines.txt"), r"C:\Users\Example Name\x").unwrap();
-        std::fs::write(second.join("quad-pipelines.txt"), "not this one").unwrap();
-        std::fs::write(first.join("created-pipelines.bin"), [0u8; 8]).unwrap();
+        std::fs::write(second.join("early-pipelines.txt"), "second").unwrap();
+        std::fs::write(first.join("warm-bad.txt"), r"C:\Users\Example Name\x").unwrap();
+        std::fs::write(second.join("warm-bad.txt"), "not this one").unwrap();
+        std::fs::write(first.join("known-pipelines.bin"), [0u8; 8]).unwrap();
+        std::fs::write(first.join("drawn-pipelines.txt"), "beta's").unwrap();
         let mut entries = Vec::new();
         add_pipeline_notes(&mut entries, &[first, second, root.join("missing")]);
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(
             entries,
             [
-                ("cache/pipelines/static-samplers.txt".to_owned(), b"second".to_vec()),
-                ("cache/pipelines/quad-pipelines.txt".to_owned(), br"C:\Users\<user>\x".to_vec()),
+                ("cache/pipelines/early-pipelines.txt".to_owned(), b"second".to_vec()),
+                ("cache/pipelines/warm-bad.txt".to_owned(), br"C:\Users\<user>\x".to_vec()),
             ]
         );
-        assert!(PIPELINE_NOTES.contains(&"static-samplers.txt"));
+        assert_eq!(
+            PIPELINE_NOTES.as_slice(),
+            [
+                "early-pipelines.txt",
+                "slow-pipelines.txt",
+                "warm-bad.txt",
+                "recipes-done.txt",
+                "recipes-missing.txt",
+                "library-failed.txt",
+                "pipeline-tags.txt",
+            ]
+        );
     }
 }

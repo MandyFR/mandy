@@ -6,7 +6,7 @@ import subprocess
 import sys
 from collections import Counter, defaultdict
 
-REPO = "Mandy/leonida"
+REPO = "mandy/leonida"
 MARKER = "<!-- leonida-related-prs -->"
 HUB_LIMIT = 8
 BIG_PR_FILES = 40
@@ -31,23 +31,14 @@ query($owner: String!, $name: String!, $cursor: String) {
 }
 """
 
-REF_WORDS = (
-    r"fix(?:e[sd])?|close[sd]?|resolve[sd]?|supersede[sd]?|replace[sd]?|"
-    r"duplicate of|follow[- ]up (?:to|of)|stacked on|depends on|based on"
+REF_RE = re.compile(
+    r"\b(?:fix(?:e[sd])?|close[sd]?|resolve[sd]?|supersede[sd]?|replace[sd]?|"
+    r"duplicate of|follow[- ]up (?:to|of)|stacked on|depends on|based on)\s*:?\s*"
+    r"(?:PR\s*)?#(\d+)",
+    re.IGNORECASE,
 )
-SUPERSEDES_WORDS = r"supersede[sd]?|replace[sd]?"
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
-
-
-def number_re(words, repo=REPO):
-    """`<word> #N`, and the forms GitHub links the same way: `owner/repo#N` and the PR's or issue's URL. The
-    number may be written as code (`` `#N` ``) or as a Markdown link (`[#N](...)`), as in "Depends on: `#1663`"."""
-    target = rf"(?:#|(?:https?://github\.com/)?{re.escape(repo)}(?:#|/(?:pull|issues)/))"
-    return re.compile(rf"\b(?:{words})\s*:?\s*(?:PR\s*)?[`\[]?{target}(\d+)\b", re.IGNORECASE)
-
-
-REF_RE = number_re(REF_WORDS)
-SUPERSEDES_RE = number_re(SUPERSEDES_WORDS)
+SUPERSEDES_RE = re.compile(r"\b(?:supersede[sd]?|replace[sd]?)\s*:?\s*(?:PR\s*)?#(\d+)", re.IGNORECASE)
 
 
 def gh(*args, stdin=None):
@@ -103,14 +94,12 @@ def text(pr):
     return pr["title"] + "\n" + HTML_COMMENT_RE.sub("", pr["body"])
 
 
-def refs(pr, repo=REPO):
-    pattern = REF_RE if repo == REPO else number_re(REF_WORDS, repo)
-    return {int(n) for n in pattern.findall(text(pr))} - {pr["number"]}
+def refs(pr):
+    return {int(n) for n in REF_RE.findall(text(pr))} - {pr["number"]}
 
 
-def supersedes(pr, repo=REPO):
-    pattern = SUPERSEDES_RE if repo == REPO else number_re(SUPERSEDES_WORDS, repo)
-    return {int(n) for n in pattern.findall(text(pr))} - {pr["number"]}
+def supersedes(pr):
+    return {int(n) for n in SUPERSEDES_RE.findall(text(pr))} - {pr["number"]}
 
 
 def owners_by(prs, keys):
@@ -128,7 +117,7 @@ def pairs(numbers):
             yield a, b
 
 
-def find_links(prs, hub_limit=HUB_LIMIT, ref_limit=REF_LIMIT, big_pr_files=BIG_PR_FILES, repo=REPO):
+def find_links(prs, hub_limit=HUB_LIMIT, ref_limit=REF_LIMIT, big_pr_files=BIG_PR_FILES):
     by_number = {p["number"]: p for p in prs}
     base = {p["number"]: p["base"] for p in prs}
     links = defaultdict(lambda: {"files": set(), "refs": set(), "stack": False, "supersedes": False})
@@ -146,7 +135,7 @@ def find_links(prs, hub_limit=HUB_LIMIT, ref_limit=REF_LIMIT, big_pr_files=BIG_P
             for a, b in pairs(owners):
                 link(a, b)["files"].add(path)
 
-    for r, owners in owners_by(prs, lambda p: refs(p, repo)).items():
+    for r, owners in owners_by(prs, refs).items():
         if len(owners) <= ref_limit:
             for a, b in pairs(owners | ({r} if r in by_number else set())):
                 link(a, b)["refs"].add(r)
@@ -156,7 +145,7 @@ def find_links(prs, hub_limit=HUB_LIMIT, ref_limit=REF_LIMIT, big_pr_files=BIG_P
             link(a, b)["stack"] = True
 
     for p in prs:
-        for target in supersedes(p, repo) & set(by_number):
+        for target in supersedes(p) & set(by_number):
             link(*sorted((p["number"], target)))["supersedes"] = True
     return {(a, b): info for (a, b), info in links.items() if base[a] == base[b]}
 
@@ -346,7 +335,7 @@ def main(argv=None):
         with open(args.save_json, "w", encoding="utf-8") as f:
             json.dump(prs, f)
 
-    links = find_links(prs, repo=args.repo)
+    links = find_links(prs)
 
     if args.pr:
         pr = next((p for p in prs if p["number"] == args.pr), None)

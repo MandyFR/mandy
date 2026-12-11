@@ -167,7 +167,7 @@ def make_summary(tag: str = "run", **overrides) -> dict:
         "tag": tag,
         "leonida": r"C:\Users\Alice\builds\leonida.exe",
         "console": "series-s",
-        "env": {"leonida_DATA_DIR": r"D:\leonida-measure\data", "leonida_UPSCALER": "dlss"},
+        "env": {"LEONIDA_DATA_DIR": r"D:\leonida-measure\data", "LEONIDA_UPSCALER": "dlss"},
         "extra_args": "",
         "measure_sec": 300,
         "presentmon_version": None,

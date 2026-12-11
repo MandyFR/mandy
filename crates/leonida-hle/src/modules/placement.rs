@@ -9,7 +9,7 @@
 //! better ones, and a host has kinds: cores with a larger shared cache, or
 //! cores of a faster class.
 //!
-//! `leonida_CORES` says what is done:
+//! `LEONIDA_CORES` says what is done:
 //! - `fast`, the default: the threads that run the title are bound to the
 //!   host's better cores ([`better`]), with the layer's threads that do a
 //!   frame's work beside them, and the title's masks are not passed on: the
@@ -229,7 +229,7 @@ fn better() -> Option<u64> {
     Some(if under & fast != 0 { under & fast } else { fast })
 }
 
-/// What `leonida_CORES` asks for (the module's text).
+/// What `LEONIDA_CORES` asks for (the module's text).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
     Fast,
@@ -241,18 +241,18 @@ enum Mode {
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = parse_mode(std::env::var_os("leonida_CORES").as_deref());
+        let mode = parse_mode(std::env::var_os("LEONIDA_CORES").as_deref());
         if mode == Mode::Free {
-            tracing::info!("thread placement: leonida_CORES=free; nothing is bound");
+            tracing::info!("thread placement: LEONIDA_CORES=free; nothing is bound");
         }
         mode
     })
 }
 
-/// `leonida_CORES` (`fast`, `title` or `free`), as [`leonida_core::switch::word`]
+/// `LEONIDA_CORES` (`fast`, `title` or `free`), as [`leonida_core::switch::word`]
 /// reads it: anything else is [`Mode::Fast`].
 fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
-    match leonida_core::switch::word_in("leonida_CORES", value, &["fast", "title", "free"]) {
+    match leonida_core::switch::word_in("LEONIDA_CORES", value, &["fast", "title", "free"]) {
         Some("title") => Mode::Title,
         Some("free") => Mode::Free,
         _ => Mode::Fast,

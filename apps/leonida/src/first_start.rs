@@ -1,0 +1,1623 @@
+//! Leonida: the first start with the shipped pipeline list (`pipeline-recipes.bin`) makes every pipeline of it
+//! before the game, whatever started `leonida.exe` (the launcher, a play script or the exe alone): the shaders of the
+//! player's own archive are translated, the recipes go into the player's book and every pipeline is made, then the
+//! title runs. Nothing skips it. Once it has ended well for this list, `recipes-done.txt` in
+//! the cache's pipelines folder notes the list, and later starts go on as before (the play scripts' precompile makes only
+//! what is missing). One the player closed or that was cut short (a crash, the PC off) is taken up again at the next
+//! start, whatever the number of times. One that failed twice for the same list with an error (a driver that cannot
+//! make the pipelines) is not tried a third time: the game starts, and says so.
+//!
+//! RTX 4070, empty cache (2026-12-09): about 33 min, then 23.6 frames a second against 12.8 and no pipeline made in
+//! the game.
+//!
+//! (On this base: the note follows the shipped list, this PC's translation and driver (the book's `fingerprint`),
+//! and, not Mandy's, the source that names the blobs besides the translation (`precompile::naming`: a build that
+//! names them otherwise, its translation unchanged, would leave them to be compiled in the game) and the replacement
+//! shaders in use (`precompile::replacements`: a package update that changes only them, likewise); with no blobs
+//! folder, the list alone, and counts as done only while this device's blobs are on
+//! disk ([`due_now`]): a new translation or driver makes the first start due again (a new driver has a blobs folder
+//! of its own, empty, and the whole list is compiled again: Mandy's precompile also made it again then, its marks
+//! followed the driver), and so do pipelines the game met while playing that no precompile has made yet
+//! ([`met_due`]). A precompile that left pipelines unmade or not kept is noted `failed`. `run` starts the step at
+//! every start with a shipped list; its own process finds whether it is due.)
+
+use std::path::{Path, PathBuf};
+
+use crate::out::say;
+
+/// The shipped list's file name.
+const LIST: &str = "pipeline-recipes.bin";
+/// The note of lists made (`done <id>`) and of attempts that failed (`failed <id>`), one a line.
+const MARK: &str = "recipes-done.txt";
+/// Failed attempts for one list after which the game starts without it.
+const TRIES: usize = 2;
+
+/// What a start does with the list `id` given the note's text.
+#[derive(Debug, PartialEq, Eq)]
+enum Due {
+    /// Made for this list already.
+    Done,
+    /// To make now.
+    Make,
+    /// Failed `TRIES` times for this list: the game starts without it.
+    GaveUp,
+}
+
+/// Each attempt writes `started <id>` before it begins, `done <id>` once it ended well and `failed <id>` when the
+/// precompile returned an error. Only `failed` counts towards giving up: an attempt the player closed (the window,
+/// the launcher's Stop) leaves its `started` alone and is simply made again, so closing it twice never lets the game
+/// start without the list (it did: two closes on a 4070, 2026-12-09).
+fn due(note: &str, id: &str) -> Due {
+    let mut tried = 0;
+    for line in note.lines() {
+        match line.split_once(' ') {
+            Some(("done", x)) if x.trim() == id => return Due::Done,
+            Some(("failed", x)) if x.trim() == id => tried += 1,
+            _ => {}
+        }
+    }
+    if tried >= TRIES { Due::GaveUp } else { Due::Make }
+}
+
+/// The shipped list: beside the exe, or in the source tree's `d3d12` folder a built exe sits two folders below
+/// (`d3d12\target\release\leonida.exe`).
+fn shipped() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    // Leonida (this base): and the source tree this build was made from (the list is at its root): this base is
+    // built with `--target x86_64-pc-windows-msvc`, whose exe sits three folders below the tree, or in a target
+    // folder elsewhere (`CARGO_TARGET_DIR`).
+    let tree = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join(LIST);
+    let found = shipped_in(dir, &tree);
+    if found.is_none() {
+        tracing::info!(beside = %dir.display(), "no shipped pipeline list ({LIST}) beside the exe or in its source tree: the first start's precompile does not apply");
+    }
+    found
+}
+
+/// Leonida (this base): [`shipped`]'s look, for the exe's folder `dir` and the source tree's list `tree`: beside the
+/// exe first (a package's `bin`), then two folders up, then the tree.
+fn shipped_in(dir: &Path, tree: &Path) -> Option<PathBuf> {
+    let near = [dir.join(LIST), dir.join("..").join("..").join(LIST), tree.to_path_buf()];
+    near.iter().find(|p| p.is_file()).cloned()
+}
+
+/// The pipelines folder the game keeps for `game` (its executable), as `run` takes it (on this base:
+/// `crate::run::pipelines_folder_for`).
+fn pipelines_of(game: &Path) -> Option<PathBuf> {
+    let cfg = leonida_core::Config::load().ok()?;
+    crate::run::pipelines_folder_for(&cfg, &crate::run::title_folder(game)).ok()
+}
+
+/// In the cache's pipelines folder, beside the book it records: a second install with a cache of its own makes the
+/// list too.
+fn note_path(game: &Path) -> Option<PathBuf> {
+    Some(pipelines_of(game)?.join(MARK))
+}
+
+fn list_id(file: &Path) -> Option<String> {
+    let bytes = std::fs::read(file).ok()?;
+    Some(blake3::hash(&bytes).to_hex().to_string())
+}
+
+fn note(path: &Path, line: &str) {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// Before the title: makes the shipped list's pipelines when this list has not been made here yet (see the module).
+/// `game` is the title's executable; its folder holds `shaders.rpf`.
+pub(crate) fn ensure(game: &Path) {
+    let Some(list) = shipped() else { return };
+    ensure_with(game, &list, &mut Real);
+}
+
+/// Leonida (this base): what the first start does, step by step, apart from its notes, its lock and its settings
+/// ([`ensure_with`]): the product's ([`Real`]), or a test's, which sees the lock, the order and the folder each step
+/// runs with.
+pub(crate) trait Steps {
+    /// After the precompile's set-up for `pipelines`: the translation's and driver's fingerprint (the book's), which
+    /// the note's id follows.
+    fn identity(&mut self, pipelines: &Path) -> anyhow::Result<String>;
+    /// Leonida (this base, not Mandy's): the hash of the source that names the blobs besides the translation
+    /// (`leonida_gpu::pipeline::precompile::naming`) and of the replacement shaders in use (`replacements`, asked after
+    /// the identity), which the note's id also follows.
+    fn naming(&mut self) -> String;
+    /// After the identity: whether this device keeps pipeline blobs in a folder (none with no adapter or driver
+    /// identity: then nothing made is kept for a later start).
+    fn blobs_folder(&mut self) -> bool;
+    /// Whether what was made for this fingerprint (`identity`) in `pipelines` is kept: this device's blobs folder
+    /// holds blobs, or none is to be kept ([`crate::warm::no_blobs_to_keep`]).
+    fn kept(&mut self, pipelines: &Path, identity: &str) -> bool;
+    /// The shaders of `from` translated, then the pipelines made (`leonida warm`, which puts the shipped list into
+    /// the book first: `LEONIDA_PIPELINE_RECIPES`, [`warm_env`]).
+    fn make(&mut self, from: PathBuf) -> anyhow::Result<()>;
+}
+
+/// The first start's own steps.
+struct Real;
+
+impl Steps for Real {
+    fn identity(&mut self, pipelines: &Path) -> anyhow::Result<String> {
+        // The book's fingerprint (the translation, the driver), set up as the store sets it up.
+        crate::warm::store_set_up(pipelines)?;
+        Ok(leonida_hle::known_pipelines::fingerprint())
+    }
+
+    fn naming(&mut self) -> String {
+        // (After the identity, whose set-up opened the replacement shaders as the game opens them.)
+        use leonida_gpu::pipeline::precompile::{naming, replacements};
+        format!("{}{}", naming(), replacements())
+    }
+
+    fn blobs_folder(&mut self) -> bool {
+        leonida_gpu::pipeline::precompile::blobs_folder()
+    }
+
+    fn kept(&mut self, pipelines: &Path, identity: &str) -> bool {
+        // (Asked first: no device needed for it.)
+        crate::warm::no_blobs_to_keep(pipelines, identity)
+            || leonida_gpu::pipeline::precompile::blobs_kept() == Some(true)
+    }
+
+    fn make(&mut self, from: PathBuf) -> anyhow::Result<()> {
+        crate::translate::precompile(vec![from.clone()], None)
+            .and_then(|()| crate::warm::run(None, None, false, false, None, false, &[from]))
+    }
+}
+
+/// [`ensure`] for the shipped list `list`, its steps done by `steps`.
+fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
+    let began = std::time::Instant::now();
+    // Leonida (this base): the game's folder its pipelines folder follows, for this process and its processes, before
+    // anything reads it.
+    step_env(game);
+    let (Some(list_hash), Some(path)) = (list_id(list), note_path(game)) else {
+        return;
+    };
+    let Some(pipelines) = path.parent().map(Path::to_path_buf) else {
+        return;
+    };
+    // Leonida (this base): one first start at a time on this folder; the note is read once it is ours.
+    let _held = folder_lock(&pipelines, true);
+    // Leonida (this base): the list is made for this translation and driver: the note's id also follows the book's
+    // fingerprint, and (not Mandy's, review A M2) the source that names the blobs besides the translation and the
+    // replacement shaders.
+    let identity = match steps.identity(&pipelines) {
+        Ok(identity) => identity,
+        Err(e) => {
+            say!(
+                "The pipeline list's precompile could not be set up ({e:#}); the game starts without it."
+            );
+            return;
+        }
+    };
+    // Leonida (this base): with no blobs folder nothing made is kept for a later start: the note's id is the list's
+    // alone, as Mandy's, and the list is made once.
+    let blobs = steps.blobs_folder();
+    let id = if blobs {
+        format!("{list_hash}-{identity}-{}", steps.naming())
+    } else {
+        list_hash.clone()
+    };
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let due = due_now(&text, &id, || !blobs || steps.kept(&pipelines, &identity));
+    // Leonida (this base): the list made, pipelines the game met since that no precompile made make it due.
+    let met = if due == Due::Done { met_due(&pipelines, &text, &id, &identity) } else { None };
+    match (due, met) {
+        (Due::Done, None) => {
+            say!("{NOTHING_DUE} ({} ms)", began.elapsed().as_millis());
+            return;
+        }
+        (Due::GaveUp, _) => {
+            say!("The pipeline list's precompile failed twice on this PC: the game starts without it (some pipelines are made while playing).");
+            return;
+        }
+        (Due::Done, Some(n)) => say!("{MET_DUE}: {n}"),
+        (Due::Make, _) if made_for_another_build(&text, &list_hash) => say!("{MADE_AGAIN}"),
+        (Due::Make, _) => say!("First start with this pipeline list: every pipeline is made now, before the game (about 30 min on an RTX 4070). It is done once."),
+    }
+    let folder = game.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let archive = folder.join("shaders.rpf");
+    let from = if archive.is_file() { archive } else { folder };
+    // Read by the warm-up's recipes step; set before it starts its workers.
+    warm_env(list);
+    // Before anything: a crash or a closed window leaves this line alone, which does not count as a failed attempt
+    // ([`due`]): that start is made again at the next one.
+    note(&path, &format!("started {id}"));
+    crate::warm::note_planned(false);
+    let made = steps.make(from);
+    note_end(&path, &id, made);
+    // Leonida (this base): once it reached its plan, unless it was stopped, this precompile went over the book and the
+    // learned list as they are now (the recipes put into the book included): a pipeline met in play it could not make
+    // makes no later start due until the game meets another ([`met_due`]). One that failed before its plan (review B
+    // F4) went over nothing: what the game met stays due.
+    if !crate::warm::was_interrupted() && crate::warm::was_planned() {
+        let (book, learned) = met_sizes(&pipelines);
+        note(&path, &format!("seen {id} {book} {learned}"));
+    }
+}
+
+/// Leonida (this base): the book (Mandy's `known-pipelines.bin`: the pipelines the title created, `known::note`) and
+/// the pipelines the game learned while playing (`learned-pipelines.bin`, `known::learn`), in the pipelines folder.
+const BOOK: &str = "known-pipelines.bin";
+const LEARNED: &str = "learned-pipelines.bin";
+
+/// Leonida (this base): what a start with the list made says when pipelines the game met while playing are to be
+/// made ([`met_due`]), then `: <their count>`. It begins with `pipelines:`, the lines of the step beta's launcher is
+/// to show as they are under PLAY.
+const MET_DUE: &str = "pipelines: the game met pipelines while playing that are not made yet";
+
+/// Leonida (this base): the bytes of the book and of the learned list in `pipelines` (0 for one not there; the
+/// learned list's 0 without `LEONIDA_PIPELINE_LEARN`, as the warm-up then leaves it out).
+fn met_sizes(pipelines: &Path) -> (u64, u64) {
+    let size = |name: &str| std::fs::metadata(pipelines.join(name)).map_or(0, |m| m.len());
+    let learned = if leonida_hle::known_pipelines::learn_on() { size(LEARNED) } else { 0 };
+    (size(BOOK), learned)
+}
+
+/// Leonida (this base): how many pipelines the game met while playing since the last precompile of the list `id`
+/// (the records the book and the learned list gained past the bytes that precompile saw, `seen <id> <book>
+/// <learned>` in the note; all of them without that line) that no precompile has made for this fingerprint: no
+/// `<mark> <key>` line in `warm-done.txt` under the precompile's mark (`warm::driver_mark`) and none in
+/// `warm-bad.txt`. `None` when there is none: one a precompile went over and could not make makes no later start
+/// due until the game meets another. Cheap when nothing was met: the two files' sizes alone, the files read only
+/// once one changed size (a list shorter than seen is counted from its start).
+fn met_due(pipelines: &Path, note: &str, id: &str, fingerprint: &str) -> Option<usize> {
+    let (book, learned) = met_sizes(pipelines);
+    let (seen_book, seen_learned) = seen_noted(note, id).unwrap_or((0, 0));
+    if book == seen_book && learned == seen_learned {
+        return None;
+    }
+    let mut keys = Vec::new();
+    for (name, bytes, seen) in [(BOOK, book, seen_book), (LEARNED, learned, seen_learned)] {
+        // A list shorter than the precompile saw it (its torn end cut by the game, or written again) is counted from
+        // its start (review A m4).
+        let from = if bytes < seen { 0 } else { seen };
+        if bytes != seen {
+            keys.extend(keys_from(&std::fs::read(pipelines.join(name)).unwrap_or_default(), from));
+        }
+    }
+    let done = std::fs::read_to_string(pipelines.join("warm-done.txt")).unwrap_or_default();
+    let done = crate::warm::marked(&done, &crate::warm::driver_mark(fingerprint));
+    let bad = std::fs::read_to_string(pipelines.join("warm-bad.txt")).unwrap_or_default();
+    let bad_fp = leonida_hle::known_pipelines::bad_fp_on().then_some(fingerprint);
+    let bad = crate::warm::bad_listed(&bad, bad_fp);
+    let unmade = keys
+        .iter()
+        .filter(|key| !done.contains(key.as_str()) && !bad.contains(key.as_str()))
+        .count();
+    (unmade > 0).then_some(unmade)
+}
+
+/// Leonida (this base): the bytes of the book and of the learned list the last precompile of the list `id` went
+/// over, as the note says (`seen <id> <book> <learned>`, the last such line).
+fn seen_noted(note: &str, id: &str) -> Option<(u64, u64)> {
+    note.lines()
+        .filter_map(|line| {
+            let mut words = line.strip_prefix("seen ")?.split_whitespace();
+            (words.next()? == id).then_some(())?;
+            Some((words.next()?.parse().ok()?, words.next()?.parse().ok()?))
+        })
+        .next_back()
+}
+
+/// Leonida (this base): the key of each record of a book's or learned list's bytes that begins at or after byte
+/// `from` (Mandy's format, as `known::keys` reads it: a `u32` length, then the record, which begins with its 16-byte
+/// key), in hex; a cut last record is left out.
+fn keys_from(bytes: &[u8], from: u64) -> Vec<String> {
+    let (mut keys, mut at) = (Vec::new(), 0);
+    while let Some(len) = bytes.get(at..at + 4) {
+        let len = u32::from_le_bytes([len[0], len[1], len[2], len[3]]) as usize;
+        let Some(record) = bytes.get(at + 4..at + 4 + len) else { break };
+        if at as u64 >= from
+            && let Some(key) = record.get(..16)
+        {
+            keys.push(key.iter().map(|b| format!("{b:02x}")).collect());
+        }
+        at += 4 + len;
+    }
+    keys
+}
+
+/// The note after the precompile of the list `id` ended with `made` (Leonida, this base: in a function of its own
+/// for its test): `done`, `failed`, or nothing when it was interrupted ([`note_after`]).
+fn note_end(path: &Path, id: &str, made: anyhow::Result<()>) {
+    match (note_after(&made, crate::warm::was_interrupted()), made) {
+        (Some(_), Ok(())) => {
+            note(path, &format!("done {id}"));
+            say!("The pipeline list is made: later starts make only what is missing.");
+        }
+        (Some(_), Err(e)) => {
+            note(path, &format!("failed {id}"));
+            say!("The pipeline list's precompile failed ({e:#}); the next start tries again.");
+        }
+        (None, _) => say!("The pipeline list's precompile was stopped: the next start goes on."),
+    }
+}
+
+/// Leonida (this base): [`due`] for the list's precompile for this translation, driver and blob naming (`id`: the
+/// list's hash, the book's fingerprint, the naming's hash and the replacement shaders' digest): done only while what
+/// was made is kept (`kept`, looked at only then: this device's blobs on disk, or none to keep). With the blobs folder
+/// deleted the list is made again whole. Another translation's id (or naming, or set of replacement shaders) is
+/// another: every listed pipeline is looked at again, and only one whose blob is not there is compiled. A new
+/// driver's id is another too, and its blobs folder (one per card and driver) is empty: the whole list is compiled
+/// again.
+fn due_now(note: &str, id: &str, kept: impl FnOnce() -> bool) -> Due {
+    match due(note, id) {
+        Due::Done if !kept() => Due::Make,
+        due => due,
+    }
+}
+
+/// Leonida (this base): what a start says when nothing is due, with the milliseconds its check took (`pipelines: ... (N
+/// ms)`). It begins with `pipelines:`, the lines of the step beta's launcher is to show as they are under PLAY.
+const NOTHING_DUE: &str = "pipelines: the list was made before, nothing to make";
+
+/// Leonida (this base): what the step says when the list was made here before ([`made_for_another_build`]). It begins
+/// as the first start's lines beta's launcher shows under PLAY (`launcher/src-tauri/src/process.rs`,
+/// `first_start_note`).
+const MADE_AGAIN: &str = "The pipeline list's precompile runs again (made here for another translation, driver, naming of the pipeline blobs or set of replacement shaders, or its blobs are gone): the list is gone over before the game, and only a pipeline without its blob is compiled.";
+
+/// Leonida (this base): whether the note says the list `list_hash` was made here before (for another translation or
+/// driver, or for this one, its blobs gone since).
+fn made_for_another_build(note: &str, list_hash: &str) -> bool {
+    let made = format!("{list_hash}-");
+    note.lines().any(|l| {
+        l.strip_prefix("done ")
+            .is_some_and(|id| id.starts_with(&made))
+    })
+}
+
+/// What `ensure` puts in the environment for the warm-up, before it starts its workers: the shipped list `list`,
+/// which its recipes step puts into the book (`recipes::before_warm`).
+fn warm_env(list: &Path) {
+    // SAFETY: no other thread reads the environment during this step (the title has not started).
+    unsafe {
+        std::env::set_var("LEONIDA_PIPELINE_RECIPES", list);
+        std::env::set_var("LEONIDA_WARM_AUTO_USED", "0");
+    }
+}
+
+/// Leonida (this base): what `leonida first-start <game>` puts in its environment before the step ([`ensure_with`]),
+/// for itself and its processes: the game's folder its pipelines folder follows (`LEONIDA_PRECOMPILE_TITLE`,
+/// runtime-only).
+fn step_env(game: &Path) {
+    crate::run::precompile_for(&crate::run::title_folder(game));
+}
+
+/// Leonida (this base): the lock file that keeps one first start at a time on a pipelines folder.
+const LOCK: &str = "first-start.lock";
+
+/// Leonida (this base): the folder `dir`'s lock ([`LOCK`]), held while the returned file is open (opened shared with
+/// no one; Windows closes it with the process, however it ends): a second first start on it (one a stopped launcher
+/// left, or two players' starts) waits for the first (`wait`), or gets `None` (`!wait`) while it is held. `None` too
+/// when the lock file cannot be made.
+fn folder_lock(dir: &Path, wait: bool) -> Option<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    /// Windows' ERROR_SHARING_VIOLATION: the file is open in another first start.
+    const HELD: i32 = 32;
+    let _ = std::fs::create_dir_all(dir);
+    let open = || {
+        std::fs::OpenOptions::new().create(true).write(true).truncate(false).share_mode(0).open(dir.join(LOCK))
+    };
+    match open() {
+        Ok(file) => Some(file),
+        Err(e) if e.raw_os_error() == Some(HELD) && wait => {
+            say!("Another first start is making this folder's pipelines: this one waits for it.");
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                match open() {
+                    Ok(file) => return Some(file),
+                    Err(e) if e.raw_os_error() == Some(HELD) => {}
+                    Err(_) => return None,
+                }
+            }
+        }
+        Err(_) => None,
+    }
+}
+
+/// What the note gets after a precompile that ended with `made`: `done`, `failed`, or nothing when it was
+/// interrupted (the player's stop, Ctrl+C): that attempt leaves its `started` line alone ([`due`]).
+fn note_after(made: &anyhow::Result<()>, interrupted: bool) -> Option<&'static str> {
+    match (interrupted, made) {
+        (true, _) => None,
+        (false, Ok(())) => Some("done"),
+        (false, Err(_)) => Some("failed"),
+    }
+}
+
+/// `leonida first-start <game exe>`: the step itself, in a process of its own.
+pub(crate) fn run(game: &Path) -> anyhow::Result<()> {
+    ensure(game);
+    Ok(())
+}
+
+/// Before the title in `run`: when the list is due, `leonida first-start` makes it in a child process and this
+/// one waits. (On this base the child is started at each start with a shipped list, and finds whether it is due.)
+/// The title's process keeps its address space as the title wants it (the libraries the precompile
+/// loads would otherwise take addresses the title's image wants).
+pub(crate) fn before_title(game: &Path, tried: bool) {
+    before_title_with(game, tried, shipped);
+}
+
+/// [`before_title`] with the shipped list found by `list`.
+fn before_title_with(game: &Path, tried: bool, list: impl FnOnce() -> Option<PathBuf>) {
+    // A play script that ran `leonida first-start` just before says so: one attempt a start.
+    // (On this base on `run`'s command line, `--first-start-tried`: Mandy's `LEONIDA_FIRST_START_TRIED` is not read,
+    // as one left in the player's environment, which a `.bat` launcher inherits, skipped the step at every start.)
+    if tried {
+        return;
+    }
+    // (On this base: whether the list is due depends on this build's identity, which needs the device: the step's
+    // own process decides, at once when everything is there, `ensure`.)
+    if list().is_none() {
+        return;
+    }
+    start_and_wait(game);
+}
+
+/// `leonida first-start <game>` in a process of its own, waited for.
+fn start_and_wait(game: &Path) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    // Its lines go where this run's go: from the launcher (through the play script, which runs this same step
+    // first and shows its progress in the launcher's output) they are in the launcher, never in a window of their own.
+    let mut child = std::process::Command::new(exe);
+    child.arg("first-start").arg(game);
+    // Leonida (this base): in the job that ends it, and its processes, with this one: a launcher that ends only
+    // this process (beta's Stop) ends the whole first start.
+    let started = crate::warm::spawn_in_job(&mut child);
+    #[cfg(test)]
+    crate::warm::tests::note_started(&started);
+    match started.and_then(|mut child| child.wait()) {
+        Ok(_) => {}
+        Err(e) => say!("The pipeline list's precompile could not be started ({e}); the game starts without it."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_list_is_made_once_and_given_up_after_two_failures() {
+        assert_eq!(due("", "a"), Due::Make);
+        assert_eq!(due("done b\n", "a"), Due::Make, "another list");
+        assert_eq!(due("failed a\n", "a"), Due::Make);
+        assert_eq!(due("failed a\nfailed a\n", "a"), Due::GaveUp);
+        assert_eq!(due("failed a\nfailed b\n", "a"), Due::Make);
+        assert_eq!(due("failed a\ndone a\n", "a"), Due::Done);
+        assert_eq!(due("done a\r\n", "a"), Due::Done, "a line ending of Windows");
+        assert_eq!(due("nonsense\n", "a"), Due::Make);
+        // An attempt that crashed or was closed leaves only its `started` line.
+        assert_eq!(due("started a\n", "a"), Due::Make);
+        assert_eq!(due("started a\nstarted a\n", "a"), Due::Make, "closed twice: made again");
+        assert_eq!(due("started a\nstarted a\nstarted a\nfailed a\n", "a"), Due::Make, "one error");
+        assert_eq!(due("started a\nfailed a\nstarted a\nfailed a\n", "a"), Due::GaveUp, "two errors");
+        assert_eq!(due("started a\ndone a\n", "a"), Due::Done);
+        assert_eq!(due("started b\nstarted b\n", "a"), Due::Make, "another list's attempts");
+    }
+
+    /// A precompile the player stopped (or one whose processes were interrupted) is noted neither `done` nor
+    /// `failed`: the next start makes it again, and a stop never counts towards giving up. It used to be noted
+    /// `done` when the interrupt hit only the workers (the warm-up then returned well).
+    #[test]
+    fn an_interrupted_precompile_is_noted_neither_done_nor_failed() {
+        let well: anyhow::Result<()> = Ok(());
+        let badly: anyhow::Result<()> = Err(anyhow::anyhow!("no folder"));
+        assert_eq!(note_after(&well, false), Some("done"));
+        assert_eq!(note_after(&well, true), None);
+        assert_eq!(note_after(&badly, false), Some("failed"));
+        assert_eq!(note_after(&badly, true), None);
+    }
+
+    /// Leonida (this base): the list is made again for a translation or a driver whose blobs are not there yet (the
+    /// note's id follows the book's fingerprint), and when this device's blobs are gone; a list made for this
+    /// fingerprint with its blobs on disk is passed over at once, the blobs' look not even taken while not done.
+    #[test]
+    fn a_new_translation_or_driver_makes_the_list_again() {
+        let note = "started L-a\ndone L-a\n";
+        assert_eq!(
+            due_now(note, "L-a", || true),
+            Due::Done,
+            "this fingerprint, its blobs there"
+        );
+        assert_eq!(
+            due_now(note, "L-b", || true),
+            Due::Make,
+            "another translation or driver"
+        );
+        assert_eq!(
+            due_now(note, "L-a", || false),
+            Due::Make,
+            "this fingerprint's blobs gone"
+        );
+        assert_eq!(due_now("", "L-a", || panic!("not looked at")), Due::Make);
+        assert_eq!(
+            due_now("failed L-a\nfailed L-a\n", "L-a", || panic!(
+                "not looked at"
+            )),
+            Due::GaveUp
+        );
+        assert!(made_for_another_build(note, "L"));
+        assert!(!made_for_another_build("", "L"));
+    }
+
+    /// Leonida (this base): the first start's process is started in this process's job, by the call `before_title`
+    /// makes: a launcher that ends `run` ends it and its processes. (Here it is this test program, which runs no test
+    /// on `first-start <name>`.)
+    #[test]
+    fn the_first_start_is_started_in_the_job() {
+        let _ = crate::warm::tests::started_in_job();
+        start_and_wait(Path::new("no_test_is_named_so"));
+        assert_eq!(crate::warm::tests::started_in_job(), vec![true]);
+    }
+
+    /// Leonida (this base): the first start's steps, as `ensure` runs them (in a process of its own: it sets the
+    /// first start's settings): each under the folder's lock, in the pipelines folder of the game given (not
+    /// `LEONIDA_GAME_DIR`'s); the pipelines made with the shipped list given to the warm-up
+    /// (`LEONIDA_PIPELINE_RECIPES`, Mandy's); nothing but the identity and the blobs' look when the list is made for
+    /// this fingerprint and naming; all of it again for another translation or driver, and (review A M2) for a build
+    /// that names the blobs otherwise, its translation unchanged.
+    #[test]
+    fn the_first_start_locks_then_makes_with_the_shipped_list_for_each_fingerprint_and_naming() {
+        let root = sides_root("steps");
+        let said = side(&root, "steps", "steps", &[]);
+        let _ = std::fs::remove_dir_all(&root);
+        let (steps, note) = said.split_once('#').unwrap();
+        let made = "identity+locked+folder,make+locked+recipes";
+        assert_eq!(steps, format!("{made}|identity+locked+folder,kept|{made}|{made}"));
+        assert_eq!(
+            note,
+            "started L-B1-N1;done L-B1-N1;seen L-B1-N1 0 0;started L-B2-N1;done L-B2-N1;seen L-B2-N1 0 0;\
+             started L-B2-N2;done L-B2-N2;seen L-B2-N2 0 0"
+        );
+    }
+
+    /// Leonida (this base): a start that finds nothing due says so in one line, `pipelines: ... (N ms)` (the lines of
+    /// the step beta's launcher is to show as they are under PLAY begin with `pipelines:`): the next start of the same
+    /// build and naming (the second of four) says it, the starts that make the list do not.
+    #[test]
+    fn a_start_with_nothing_to_make_says_so() {
+        let root = sides_root("nothing-due");
+        let text = side_output(&root, "steps", "steps", &[]);
+        let _ = std::fs::remove_dir_all(&root);
+        let said: Vec<&str> = text
+            .lines()
+            .filter(|l| l.starts_with("pipelines: the list was made before, nothing to make ("))
+            .collect();
+        assert_eq!(said.len(), 1, "{text}");
+        let ms = said[0]
+            .strip_prefix("pipelines: the list was made before, nothing to make (")
+            .and_then(|rest| rest.strip_suffix(" ms)"));
+        assert!(
+            ms.is_some_and(|ms| ms.parse::<u64>().is_ok()),
+            "{}",
+            said[0]
+        );
+    }
+
+    /// Leonida (this base): a start that makes the list says the first start's line when the list was never made
+    /// here, and the line for a list made again when it was made for another translation or naming of the blobs (the
+    /// third and fourth of four starts): beta's launcher shows both under PLAY.
+    #[test]
+    fn a_start_says_whether_the_list_was_made_here_before() {
+        let root = sides_root("lines");
+        let text = side_output(&root, "steps", "steps", &[]);
+        let _ = std::fs::remove_dir_all(&root);
+        let said: Vec<&str> = text
+            .lines()
+            .filter(|l| {
+                l.starts_with("First start with this pipeline list") || l.starts_with(MADE_AGAIN)
+            })
+            .collect();
+        assert_eq!(said.len(), 3, "{text}");
+        assert!(
+            said[0].starts_with("First start with this pipeline list"),
+            "{text}"
+        );
+        assert_eq!(said[1..], [MADE_AGAIN, MADE_AGAIN]);
+    }
+
+    /// Leonida (this base): the store process makes the pipelines it is given on as many threads as the precompile
+    /// has processes, within the PC's memory ([`crate::warm::default_jobs`]), as its set-up returns them.
+    #[test]
+    fn the_store_takes_as_many_threads_as_the_precompile_has_processes() {
+        let root = sides_root("store-threads");
+        let said = side(&root, "store-threads", "threads", &[]);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(said, crate::warm::default_jobs(None).to_string());
+    }
+
+    /// Leonida (this base): only `run`'s own `--first-start-tried` keeps it from starting the first start before the
+    /// title: a `LEONIDA_FIRST_START_TRIED` left in the environment (a `.bat` launcher inherits the player's) skipped
+    /// it at every start.
+    #[test]
+    fn only_runs_own_flag_skips_the_first_start() {
+        let root = sides_root("tried");
+        let said = side(
+            &root,
+            "before-title",
+            "started",
+            &[("LEONIDA_FIRST_START_TRIED", "1")],
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(said, "1 0", "processes started without, then with the flag");
+    }
+
+    /// Leonida (this base): a list made for this fingerprint counts as kept, though no blob of it is on disk, when none
+    /// is to be kept: the store switched off (`LEONIDA_WARM_LIBRARY=0`), or given up for this fingerprint (failed
+    /// twice, `library-failed.txt`). It ran again at every start. One failure of the store, or neither, keeps the
+    /// blobs' look.
+    #[test]
+    fn with_no_blobs_to_keep_a_made_list_is_kept() {
+        let root = sides_root("kept");
+        let dir = root.join("kept");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fingerprint = "00000000000000aa";
+        let kept = |extra: &[(&str, &str)]| side(&root, "kept", "kept", extra);
+        let nothing_set = kept(&[]);
+        let store_off = kept(&[("LEONIDA_WARM_LIBRARY", "0")]);
+        let failed = dir.join("library-failed.txt");
+        std::fs::write(&failed, format!("{fingerprint} exit code: 0xc0000005\n")).unwrap();
+        let failed_once = kept(&[]);
+        std::fs::write(
+            &failed,
+            format!("{fingerprint} exit code: 0xc0000005\n{fingerprint} exit code: 0xc0000005\n"),
+        )
+        .unwrap();
+        let gave_up = kept(&[]);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(nothing_set, "0 -");
+        assert_eq!(failed_once, "0 -");
+        assert_eq!(store_off, "1 1");
+        assert_eq!(gave_up, "1 1");
+    }
+
+    /// Leonida (this base): with no blobs folder the store keeps nothing, by design: as `warm::store_as_blobs` counts
+    /// after its process, a store that ended well leaves none unkept, so the precompile fails no first start (each
+    /// would be noted `failed`, and the list given up after two); one that did not end well still leaves all of them.
+    /// With this device's blobs folder (the store set up as `warm::run` sets up its folder), what it did not keep
+    /// counts. (Beta's test of this count had the warm manifest switched off; this base has no manifest, and the store
+    /// keeps nothing by design only with no blobs folder: the device is asked, so it needs one.)
+    #[test]
+    #[ignore = "needs a D3D12 device: cargo test -p leonida with_no_blobs_folder_what_the_store_did_not_keep_fails_no_precompile -- --ignored"]
+    fn with_no_blobs_folder_what_the_store_did_not_keep_fails_no_precompile() {
+        let root = sides_root("store-count");
+        let said = side(&root, "store-count", "unkept", &[("LEONIDA_WARM_DONE_ALL", "0")]);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            said, "0 10 10 10",
+            "of 10 given, none kept: with no blobs folder, after a store that ended well, then one that did not; then the \
+             same with this device's blobs folder"
+        );
+    }
+
+    /// Leonida (this base): with no blobs folder (no adapter or driver identity) nothing the first start makes is kept
+    /// for a later start, so no blob is ever on disk: the list is made once, as Mandy's (`done <list>`, the list's
+    /// hash alone), and the next start asks nothing but the identity (not the blobs' look, which never holds there).
+    /// It ran again at every start.
+    #[test]
+    fn with_no_blobs_folder_the_list_is_made_once() {
+        let root = sides_root("no-blobs");
+        let said = side(&root, "no-blobs", "steps", &[]);
+        let _ = std::fs::remove_dir_all(&root);
+        let (steps, note) = said.split_once('#').unwrap();
+        assert_eq!(
+            steps,
+            "identity+locked+folder,make+locked+recipes|identity+locked+folder"
+        );
+        assert_eq!(note, "started L;done L;seen L 0 0");
+    }
+
+    /// Leonida (this base): a start whose note holds two failures for this list, fingerprint and naming (`failed <id>`
+    /// twice) gives up, as `ensure` runs it: nothing asked but the identity (no pipelines made, the blobs' look not
+    /// taken), nothing noted, and the "failed twice" line said, not the line of a start with nothing to make.
+    #[test]
+    fn a_start_after_two_failures_makes_nothing_and_says_so() {
+        let root = sides_root("gave-up");
+        let text = side_output(&root, "gave-up", "steps", &[]);
+        let _ = std::fs::remove_dir_all(&root);
+        let said = text
+            .lines()
+            .find_map(|l| l.strip_prefix("steps "))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert_eq!(
+            said.trim(),
+            "identity+locked+folder#failed L-B1-N1;failed L-B1-N1",
+            "{text}"
+        );
+        let gave_up = text
+            .lines()
+            .filter(|l| l.starts_with("The pipeline list's precompile failed twice on this PC"))
+            .count();
+        assert_eq!(gave_up, 1, "{text}");
+        assert!(!text.lines().any(|l| l.starts_with(NOTHING_DUE)), "{text}");
+    }
+
+    /// A first start's steps that note what they are asked, and how ([`ensure_with`]).
+    struct Noted {
+        /// What the identity is.
+        identity: &'static str,
+        /// What the naming hash is.
+        naming: &'static str,
+        /// Whether the device keeps blobs in a folder; blobs are on disk once asked only with one.
+        blobs: bool,
+        /// The steps asked, each with `+locked` when the folder's lock was held, `+folder` when the precompile's
+        /// folder was the one given.
+        asked: Vec<String>,
+    }
+
+    impl Noted {
+        fn note(&mut self, step: &str, pipelines: &Path, folder: bool) {
+            let mut line = step.to_owned();
+            if folder_lock(pipelines, false).is_none() {
+                line.push_str("+locked");
+            }
+            if folder && crate::warm::folder().ok().as_deref() == Some(pipelines) {
+                line.push_str("+folder");
+            }
+            self.asked.push(line);
+        }
+    }
+
+    impl Steps for Noted {
+        fn identity(&mut self, pipelines: &Path) -> anyhow::Result<String> {
+            self.note("identity", pipelines, true);
+            Ok(self.identity.to_owned())
+        }
+        fn naming(&mut self) -> String {
+            self.naming.to_owned()
+        }
+        fn blobs_folder(&mut self) -> bool {
+            self.blobs
+        }
+        fn kept(&mut self, _pipelines: &Path, _identity: &str) -> bool {
+            self.asked.push("kept".to_owned());
+            self.blobs
+        }
+        fn make(&mut self, _from: PathBuf) -> anyhow::Result<()> {
+            let pipelines = crate::warm::folder()?;
+            self.note("make", &pipelines, false);
+            // As the warm-up does once it chose what to make.
+            crate::warm::note_planned(true);
+            // The warm-up is given the shipped list (`LEONIDA_PIPELINE_RECIPES`, [`warm_env`]).
+            if std::env::var_os("LEONIDA_PIPELINE_RECIPES").is_some_and(|list| Path::new(&list).ends_with("list.bin")) {
+                self.asked.last_mut().expect("noted").push_str("+recipes");
+            }
+            Ok(())
+        }
+    }
+
+    /// One record of a book or a learned list of key `key` (16 times the byte): its length, then the record (here
+    /// its key and no shader: only the key is read, [`keys_from`]).
+    fn record(key: u8) -> Vec<u8> {
+        let mut record = vec![key; 16];
+        record.extend([0, 0]);
+        let mut entry = (record.len() as u32).to_le_bytes().to_vec();
+        entry.extend(record);
+        entry
+    }
+
+    /// Appends the records of `keys` to the list `name` in `dir`, as the game does while playing.
+    fn meet(dir: &Path, name: &str, keys: &[u8]) {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(name)).unwrap();
+        for &key in keys {
+            f.write_all(&record(key)).unwrap();
+        }
+    }
+
+    /// A pipelines folder of its own for a test of [`met_due`].
+    fn met_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("leonida-first-start-met-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Leonida (this base): a pipeline the game learned while playing that no precompile made for this fingerprint
+    /// makes a start with the list made due; with its mark (`warm-done.txt`), or kept out by `warm-bad.txt`, it does
+    /// not; one a precompile went over and could not make makes no later start due until the game learns another.
+    #[test]
+    fn a_learned_pipeline_not_made_yet_makes_the_start_due() {
+        let dir = met_dir("learned");
+        let (fp, key) = ("00000000000000aa", "ab".repeat(16));
+        assert_eq!(met_due(&dir, "", "L-x", fp), None, "nothing learned");
+        meet(&dir, LEARNED, &[0xab]);
+        assert_eq!(met_due(&dir, "", "L-x", fp), Some(1), "learned, not made");
+        let done = dir.join("warm-done.txt");
+        std::fs::write(&done, format!("{} {key}\n", crate::warm::driver_mark(fp))).unwrap();
+        assert_eq!(met_due(&dir, "", "L-x", fp), None, "made for this fingerprint");
+        assert_eq!(met_due(&dir, "", "L-x", "00000000000000bb"), Some(1), "made for another one only");
+        std::fs::remove_file(&done).unwrap();
+        std::fs::write(dir.join("warm-bad.txt"), format!("{key} exit code: 0xc0000005\n")).unwrap();
+        assert_eq!(met_due(&dir, "", "L-x", fp), None, "kept out by warm-bad.txt");
+        std::fs::remove_file(dir.join("warm-bad.txt")).unwrap();
+        let (book, learned) = met_sizes(&dir);
+        let seen = format!("seen L-x {book} {learned}\n");
+        assert_eq!(met_due(&dir, &seen, "L-x", fp), None, "gone over already");
+        assert_eq!(met_due(&dir, &format!("seen L-y {book} {learned}\n"), "L-x", fp), Some(1), "another list's");
+        meet(&dir, LEARNED, &[0xcd]);
+        assert_eq!(met_due(&dir, &seen, "L-x", fp), Some(1), "learned another since");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Leonida (this base): a pipeline the title created while playing that the book did not hold (a record the book
+    /// gained since the last precompile) and that no precompile made for this fingerprint makes a start with the list
+    /// made due; with its mark it does not; the book's records that precompile went over do not count again.
+    #[test]
+    fn a_pipeline_the_book_gained_in_play_makes_the_start_due() {
+        let dir = met_dir("book");
+        let fp = "00000000000000aa";
+        let mark = crate::warm::driver_mark(fp);
+        meet(&dir, BOOK, &[0x01, 0x02]);
+        std::fs::write(dir.join("warm-done.txt"), format!("{mark} {}\n{mark} {}\n", "01".repeat(16), "02".repeat(16))).unwrap();
+        let (book, learned) = met_sizes(&dir);
+        let seen = format!("started L-x\ndone L-x\nseen L-x {book} {learned}\n");
+        assert_eq!(met_due(&dir, &seen, "L-x", fp), None, "the book as the precompile saw it");
+        meet(&dir, BOOK, &[0x03]);
+        assert_eq!(met_due(&dir, &seen, "L-x", fp), Some(1), "the title created one in play");
+        std::fs::write(dir.join("warm-done.txt"), format!("{mark} {}\n", "03".repeat(16))).unwrap();
+        assert_eq!(met_due(&dir, &seen, "L-x", fp), None, "made since");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Leonida (this base, review A m4): a list shorter than the precompile saw it (its torn end cut by the game, or
+    /// the file deleted and written again) is counted from its start: a pipeline in it no precompile made makes the
+    /// start due, though the file did not grow past the bytes the note holds.
+    #[test]
+    fn a_list_shorter_than_seen_is_counted_from_its_start() {
+        let dir = met_dir("shorter");
+        let fp = "00000000000000aa";
+        let mark = crate::warm::driver_mark(fp);
+        meet(&dir, BOOK, &[0x01, 0x02]);
+        std::fs::write(dir.join("warm-done.txt"), format!("{mark} {}\n{mark} {}\n", "01".repeat(16), "02".repeat(16))).unwrap();
+        let (book, learned) = met_sizes(&dir);
+        let seen = format!("seen L-x {book} {learned}\n");
+        assert_eq!(met_due(&dir, &seen, "L-x", fp), None, "as the precompile saw it");
+        std::fs::remove_file(dir.join(BOOK)).unwrap();
+        meet(&dir, BOOK, &[0x04]);
+        assert_eq!(met_due(&dir, &seen, "L-x", fp), Some(1), "written again, shorter");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Leonida (this base): a start after a session that met pipelines (one the title created, one the game learned)
+    /// makes them before the game, as `ensure` runs (the list made before, its blobs there): the start says so, and
+    /// makes; the start after it, with nothing met since, makes nothing.
+    #[test]
+    fn a_start_after_a_session_that_met_pipelines_makes_them() {
+        let root = sides_root("met");
+        let text = side_output(&root, "met", "met", &[]);
+        let _ = std::fs::remove_dir_all(&root);
+        let said = text.lines().find_map(|l| l.strip_prefix("met ")).unwrap_or_else(|| panic!("{text}"));
+        let (steps, note) = said.trim().split_once('#').unwrap();
+        let made = "identity+locked+folder,make+locked+recipes";
+        assert_eq!(steps, format!("{made}|identity+locked+folder,kept,make+locked+recipes|identity+locked+folder,kept"));
+        assert_eq!(note, "started L-B1-N1;done L-B1-N1;seen L-B1-N1 0 0;started L-B1-N1;done L-B1-N1;seen L-B1-N1 22 22");
+        assert_eq!(text.lines().filter(|l| *l == format!("{MET_DUE}: 2")).count(), 1, "{text}");
+    }
+
+    /// Leonida (this base): the line said when the list is made again begins as the first start's lines beta's
+    /// launcher shows under PLAY.
+    #[test]
+    fn the_line_for_a_list_made_again_is_one_the_launcher_shows() {
+        assert!(MADE_AGAIN.starts_with("The pipeline list's precompile"), "{MADE_AGAIN}");
+    }
+
+    /// Leonida (this base): one first start at a time on a pipelines folder: while one holds the folder's lock, a
+    /// second gets none (it waits for it, `ensure`); once let go, the next one gets it.
+    #[test]
+    fn two_first_starts_do_not_run_at_once_on_one_folder() {
+        let dir = std::env::temp_dir().join(format!("leonida-first-start-lock-{}", std::process::id()));
+        let held = folder_lock(&dir, false).expect("the first one locks");
+        assert!(folder_lock(&dir, false).is_none(), "a second one while it is held");
+        drop(held);
+        assert!(folder_lock(&dir, false).is_some(), "once let go");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Leonida (this base): after an interrupted precompile the note gets neither `done` nor `failed`, as
+    /// `ensure` writes it ([`note_end`]); after one that ended well, `done`.
+    #[test]
+    fn the_note_after_an_interrupt_holds_no_end() {
+        let _serial = crate::warm::tests::INTERRUPT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("leonida-first-start-note-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(MARK);
+        crate::warm::note_interrupted(true);
+        note_end(&path, "a", Ok(()));
+        assert_eq!(std::fs::read_to_string(&path).unwrap_or_default(), "");
+        crate::warm::note_interrupted(false);
+        note_end(&path, "a", Ok(()));
+        note_end(&path, "b", Err(anyhow::anyhow!("no folder")));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "done a\nfailed b\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Leonida (this base): a precompile that left pipelines unmade or not kept by the store is noted `failed`, not
+    /// `done`: the next start tries again, and after two such ends for this list and build the game starts without
+    /// it (Mandy's `due`, `TRIES = 2`). It was noted `done`, and that held for this build.
+    #[test]
+    fn a_precompile_that_left_pipelines_unmade_is_tried_again_twice() {
+        let _serial = crate::warm::tests::INTERRUPT_TESTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::warm::note_interrupted(false);
+        let dir =
+            std::env::temp_dir().join(format!("leonida-first-start-unmade-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(MARK);
+        let read = || std::fs::read_to_string(&path).unwrap_or_default();
+        note_end(&path, "a", crate::warm::ended(4, 0));
+        assert_eq!(
+            due(&read(), "a"),
+            Due::Make,
+            "workers stopped with 4 pipelines unmade"
+        );
+        note_end(&path, "a", crate::warm::ended(0, 3));
+        assert_eq!(
+            due(&read(), "a"),
+            Due::GaveUp,
+            "then 3 the store did not keep"
+        );
+        note_end(&path, "b", crate::warm::ended(0, 0));
+        assert_eq!(due(&read(), "b"), Due::Done);
+        assert_eq!(read(), "failed a\nfailed a\ndone b\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The game's and the precompile's store process in processes of their own, as the identity tests run them:
+    /// `mode` is `game` or `step`, `what` `env` (the settings the identity takes in, no device) or `identity` (the
+    /// book's fingerprint each has, with a device). Its line's value.
+    fn side(root: &Path, mode: &str, what: &str, extra: &[(&str, &str)]) -> String {
+        let text = side_output(root, mode, what, extra);
+        let found = text
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{what} ")));
+        found
+            .unwrap_or_else(|| panic!("{mode}: no {what} line in {text}"))
+            .trim()
+            .to_owned()
+    }
+
+    /// What a side ([`side`]) wrote on its standard output, whole.
+    fn side_output(root: &Path, mode: &str, what: &str, extra: &[(&str, &str)]) -> String {
+        let (cache, data, game) = (root.join("cache"), root.join("data"), root.join("game d\u{e9}"));
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "first_start::tests::identity_fixture", "--nocapture"])
+            .env("FIRST_START_TEST_SIDE", mode)
+            .env("FIRST_START_TEST_WHAT", what)
+            .env("LEONIDA_CACHE_DIR", &cache)
+            .env("LEONIDA_DATA_DIR", &data)
+            .env("LEONIDA_GAME_DIR", &game)
+            .env("LEONIDA_SHADER_REPLACE", root.join("shader-replace"))
+            .env_remove("LEONIDA_PIPELINE_CACHE_DIR")
+            .env_remove("LEONIDA_PANEL_COLOR")
+            .env_remove("LEONIDA_FIRST_START_TRIED")
+            .env_remove("LEONIDA_WARM_AUTO_USED")
+            .env_remove("LEONIDA_STOP_MARKER")
+            .env_remove("LEONIDA_PRECOMPILE_TITLE")
+            .env_remove("LEONIDA_PIPELINE_RECIPES")
+            .env_remove("LEONIDA_WARM_LIBRARY");
+        for (key, value) in extra {
+            command.env(key, value);
+        }
+        let out = command.output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success(), "{mode}: {text}\n{}", String::from_utf8_lossy(&out.stderr));
+        text
+    }
+
+    /// A folder for the sides ([`side`]): the cache, the data with a choice of the settings menu (no title manifest:
+    /// the title's id is 0), the game's folder, and an empty replacement shaders' folder (`leonida.exe` has one).
+    fn sides_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("leonida-identity-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in ["cache", "data\\00000000", "game d\u{e9}", "shader-replace"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("data").join("00000000").join("menu_style.ini"), "panel_color=petrol\n").unwrap();
+        // The game the first start is given: not `LEONIDA_GAME_DIR`'s, with an id and a pipelines folder of its own.
+        std::fs::create_dir_all(root.join("title")).unwrap();
+        std::fs::create_dir_all(root.join("data").join("1234ABCD")).unwrap();
+        std::fs::write(
+            root.join("title").join("MicrosoftGame.config"),
+            "<Game><TitleId>1234ABCD</TitleId></Game>",
+        )
+        .unwrap();
+        let chosen = root.join("chosen pipelines");
+        std::fs::write(
+            root.join("data").join("1234ABCD").join("settings.ini"),
+            format!("[layer]\npipeline_cache_dir = {}\n", chosen.display()),
+        )
+        .unwrap();
+        std::fs::write(root.join("list.bin"), b"a shipped list").unwrap();
+        root
+    }
+
+    /// What only the precompile's processes have: the launcher's stop marker and `MANDY_LAUNCHER` (with
+    /// `ensure`'s and the dispatch's own settings, which the step side sets as they do).
+    fn step_extra(root: &Path) -> Vec<(&'static str, String)> {
+        vec![("LEONIDA_STOP_MARKER", root.join("stop.flag").display().to_string()), ("MANDY_LAUNCHER", "1".to_owned())]
+    }
+
+    /// Leonida (this base, review B F4 and F2): the `seen` line is written only after a precompile that reached its
+    /// plan and was not stopped: one that failed before it chose anything (the translation failed) went over nothing
+    /// the game met, and one that was stopped did not finish; the pipelines met are then still due at the next start.
+    #[test]
+    fn seen_is_noted_only_after_a_plan_that_ran_to_its_end() {
+        let root = sides_root("ends");
+        let said = side(&root, "ends", "ends", &[]);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(said, "started L-B1-N1;failed L-B1-N1;started L-B1-N1;started L-B1-N1;done L-B1-N1;seen L-B1-N1 0 0");
+    }
+
+    /// Leonida (this base, review B F2): the shipped list is looked for beside the exe first (a package's `bin`),
+    /// then two folders up, then in the source tree the build was made from.
+    #[test]
+    fn the_shipped_list_is_looked_for_beside_the_exe_first() {
+        let root = std::env::temp_dir().join(format!("leonida-first-start-shipped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (bin, tree) = (root.join("pkg").join("a").join("bin"), root.join("tree").join(LIST));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(tree.parent().unwrap()).unwrap();
+        assert_eq!(shipped_in(&bin, &tree), None);
+        std::fs::write(&tree, b"tree").unwrap();
+        assert_eq!(shipped_in(&bin, &tree), Some(tree.clone()));
+        let up = bin.join("..").join("..").join(LIST);
+        std::fs::write(&up, b"up").unwrap();
+        assert_eq!(shipped_in(&bin, &tree), Some(up));
+        std::fs::write(bin.join(LIST), b"beside").unwrap();
+        assert_eq!(shipped_in(&bin, &tree), Some(bin.join(LIST)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Leonida (this base, review B F2): the warm-up the first start runs puts the shipped recipes into the book first
+    /// (`recipes::before_warm`, `LEONIDA_PIPELINE_RECIPES`): here a recipe whose container the player's files lack is
+    /// noted as missing (`recipes-missing.txt`) in the pipelines folder.
+    #[test]
+    fn the_warm_up_puts_the_shipped_recipes_into_the_book_first() {
+        let root = sides_root("seeding");
+        let mut record = vec![0x5a; 16];
+        record.extend([1, 5]);
+        record.extend([0x33; 32]);
+        record.push(0);
+        let entry = [vec![0u8], 0u16.to_le_bytes().to_vec(), record].concat();
+        let mut file = leonida_hle::known_pipelines::recipes::MAGIC.to_vec();
+        file.extend((entry.len() as u32).to_le_bytes());
+        file.extend(&entry);
+        let recipes = root.join("recipes.bin");
+        std::fs::write(&recipes, file).unwrap();
+        std::fs::create_dir_all(root.join("no shaders")).unwrap();
+        let said = side(&root, "seeding", "missing", &[("LEONIDA_PIPELINE_RECIPES", recipes.to_str().unwrap())]);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(said, "5a".repeat(16));
+    }
+
+    /// Leonida (this base): a setting that neither the translation nor the blobs' names read (a launcher's or a
+    /// benchmark's: `LEONIDA_BENCH_MAX_MINUTES`, `LEONIDA_MODS`, `LEONIDA_LANGUAGE`, or one added later) changed alone
+    /// between two starts makes nothing again: the note's id is the list's hash, the book's fingerprint (the
+    /// translation, which takes in only the translator's own switches, `leonida_shader::SWITCHES`, and the host; the
+    /// driver), the naming hash (source files) and the replacement shaders' digest (the files of the folder
+    /// `LEONIDA_SHADER_REPLACE` names or the exe's, or that it is `0`), none of which reads the environment otherwise.
+    /// Each start is a process of its own with the id's parts as the product computes them ([`Real`]'s identity and
+    /// naming; the blobs taken as kept). A translation switch changed alone does make it again: the check can fail.
+    /// (Beta's warm manifest held every `LEONIDA_` variable but a deny-list, and such a variable re-ran the first start:
+    /// on an RTX 4070 the second start made all 93,562 pipelines again, Oreo, 2026-12-10; #3693 then gave the manifest
+    /// an allowlist.)
+    #[test]
+    fn a_setting_the_translation_does_not_read_makes_nothing_again() {
+        let starts = |tag: &str, name: &str, values: [&str; 2]| {
+            let root = sides_root(tag);
+            let said: Vec<String> = values.iter().map(|v| side(&root, "real-id", "made", &[(name, v)])).collect();
+            let _ = std::fs::remove_dir_all(&root);
+            said
+        };
+        for (n, (name, a, b)) in [
+            ("LEONIDA_BENCH_MAX_MINUTES", "5", "9"),
+            ("LEONIDA_MODS", "1", "0"),
+            ("LEONIDA_LANGUAGE", "en", "fr"),
+            ("LEONIDA_SOMETHING_NEW", "0", "1"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(starts(&format!("unread-{n}"), name, [a, b]), ["make", "nothing"], "{name} changed alone");
+        }
+        assert_eq!(
+            starts("switch", leonida_shader::SWITCHES[0], ["0", "1"]),
+            ["make", "make"],
+            "a translation switch changed alone"
+        );
+    }
+
+    /// Leonida (this base, the owner's choice after review): the replacement shaders (the `shader-replace` files, which
+    /// a package update changes) are part of the note's id by what they hold, not by where they are: the same files
+    /// make nothing again; other bytes in a file, a second file, a file in a variant folder (`heap-2097152`) and other
+    /// bytes in each make the list again (the replaced pipelines' blobs are named from their code: they are made before
+    /// the title, not in the game), and so does switching them off; the same files in a folder moved elsewhere, or
+    /// named in another spelling, make nothing. The book's fingerprint, which the precompile's marks follow, stays the
+    /// same throughout: a replacement update makes only the renamed blobs, not the whole list. Each start is a process
+    /// of its own with the id's parts as the product computes them ([`Real`]'s identity and naming; the blobs taken as
+    /// kept); the reader refuses these bytes with a warning, and the folder's files count all the same.
+    #[test]
+    fn a_change_of_the_replacement_shaders_makes_the_list_again() {
+        let root = sides_root("replacements");
+        let (folder, moved) = (root.join("shader-replace"), root.join("moved shader-replace"));
+        let put = |name: &str, bytes: &[u8]| {
+            let file = folder.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, bytes).unwrap();
+        };
+        // A start: whether it made the list, and the book's fingerprint it took.
+        let start = |extra: &[(&str, &str)]| {
+            let text = side_output(&root, "real-id", "made", extra);
+            let line = |what: &str| {
+                let found = text.lines().find_map(|l| l.strip_prefix(what));
+                found.unwrap_or_else(|| panic!("no {what}line in {text}")).trim().to_owned()
+            };
+            (line("made "), line("fingerprint "))
+        };
+        let (first, second, variant) = (
+            "0000000000000001.compute.dxil",
+            "0000000000000002.compute.dxil",
+            "heap-2097152/0000000000000001.compute.dxil",
+        );
+        let mut starts: Vec<(&str, String, String)> = Vec::new();
+        let mut run = |what: &'static str, extra: &[(&str, &str)]| {
+            let (made, fingerprint) = start(extra);
+            starts.push((what, made, fingerprint));
+        };
+        put(first, b"one");
+        run("first", &[]);
+        run("the same files", &[]);
+        put(first, b"two");
+        run("other bytes", &[]);
+        put(second, b"a");
+        run("a second file", &[]);
+        put(second, b"b");
+        run("other bytes in the second file", &[]);
+        put(variant, b"a");
+        run("a file in a variant folder", &[]);
+        put(variant, b"b");
+        run("other bytes in the variant folder's file", &[]);
+        std::fs::rename(&folder, &moved).unwrap();
+        let elsewhere = moved.display().to_string();
+        run("the same files moved elsewhere", &[("LEONIDA_SHADER_REPLACE", elsewhere.as_str())]);
+        let spelled = format!("{}/", elsewhere.replace('\\', "/"));
+        run("the same folder spelled otherwise", &[("LEONIDA_SHADER_REPLACE", spelled.as_str())]);
+        run("switched off", &[("LEONIDA_SHADER_REPLACE", "0")]);
+        let _ = std::fs::remove_dir_all(&root);
+        let said: Vec<(&str, &str)> = starts.iter().map(|(what, made, _)| (*what, made.as_str())).collect();
+        assert_eq!(
+            said,
+            [
+                ("first", "make"),
+                ("the same files", "nothing"),
+                ("other bytes", "make"),
+                ("a second file", "make"),
+                ("other bytes in the second file", "make"),
+                ("a file in a variant folder", "make"),
+                ("other bytes in the variant folder's file", "make"),
+                ("the same files moved elsewhere", "nothing"),
+                ("the same folder spelled otherwise", "nothing"),
+                ("switched off", "make"),
+            ]
+        );
+        assert!(
+            starts.iter().all(|(_, _, fingerprint)| *fingerprint == starts[0].2),
+            "the replacement shaders changed the book's fingerprint, which the precompile's marks follow: {starts:?}"
+        );
+    }
+
+    /// Leonida (this base): the settings the translation takes in (`leonida_shader::SWITCHES`, which the book's
+    /// fingerprint and every blob name follow) are the same in the game (the menu's choices in its environment, a
+    /// `LEONIDA_FIRST_START_TRIED` left in it) and in the precompile's store process (the dispatch's and `ensure`'s
+    /// settings, the store's own set-up), each set up by the functions the product runs, and whatever other variable
+    /// the translation does not read one side has; a translation setting on one side splits them. No device: in every
+    /// test run.
+    #[test]
+    fn the_game_and_the_precompile_take_the_same_settings() {
+        let root = sides_root("env");
+        let extra = step_extra(&root);
+        let step: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let in_game = side(&root, "game", "env", &[("LEONIDA_FIRST_START_TRIED", "1")]);
+        let in_step = side(&root, "step", "env", &step);
+        let unrelated = [&step[..], &[("LEONIDA_BENCH_MAX_MINUTES", "5"), ("LEONIDA_IDENTITY_TEST_SETTING", "1")]].concat();
+        let unrelated_setting = side(&root, "step", "env", &unrelated);
+        let other = [&step[..], &[(leonida_shader::SWITCHES[0], "1")]].concat();
+        let other_setting = side(&root, "step", "env", &other);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(in_step, in_game, "the precompile's translations would be another's than the game's");
+        assert_eq!(unrelated_setting, in_game, "a variable the translation does not read split them");
+        assert_ne!(other_setting, in_game, "a translation setting changes them: the check can fail");
+    }
+
+    /// Leonida (this base): the game and the precompile's store process have one fingerprint (the book's: the
+    /// translation and the driver), which the note's id and the marks follow, or the game's translations are
+    /// another's and its pipelines' blob names too (hard requirement). Each side runs the set-up the product runs (the
+    /// game's `run::use_caches`; the store's `warm::store_set_up` after the dispatch's `step_env`), the host device
+    /// first. A precompile process with another variable the translation does not read has the same; one with another
+    /// translation setting has another: the check can fail.
+    #[test]
+    #[ignore = "needs a D3D12 device: cargo test -p leonida the_game_and_the_precompile_have_one_fingerprint -- --ignored"]
+    fn the_game_and_the_precompile_have_one_fingerprint() {
+        let root = sides_root("device");
+        let extra = step_extra(&root);
+        let step: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let in_game = side(&root, "game", "identity", &[("LEONIDA_FIRST_START_TRIED", "1")]);
+        let in_step = side(&root, "step", "identity", &step);
+        let unrelated = [&step[..], &[("LEONIDA_BENCH_MAX_MINUTES", "5"), ("LEONIDA_MODS", "benchmark")]].concat();
+        let unrelated_setting = side(&root, "step", "identity", &unrelated);
+        let other = [&step[..], &[(leonida_shader::SWITCHES[0], "1")]].concat();
+        let other_setting = side(&root, "step", "identity", &other);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(in_step, in_game, "the precompile's translations would be another's than the game's");
+        assert_eq!(unrelated_setting, in_game, "a variable the translation does not read changed the fingerprint");
+        assert_ne!(other_setting, in_game, "a translation setting changes the fingerprint: the check can fail");
+    }
+
+    /// Leonida (this base): a precompile (`leonida warm`, as the first start runs it) that left planned pipelines
+    /// unmade, or that its store did not keep, ends with an error that counts them: the first start then notes
+    /// `failed`. Two pipelines in the book; each process ends before it begins one (it is this test program, which runs
+    /// no test on `warm --these`; the retry switch on, so none is blamed, and about 30 s of pauses a side). None made
+    /// before: 2 unmade, and the store is given none. Both marked made before: this device's blobs folder holds no blob,
+    /// so the marks are not trusted and both are made again (2 unmade); the store is given both (they are marked) and
+    /// its process ends badly: 2 unkept. (Beta's test had the blobs off, which trusted the marks, so only the store ran
+    /// there; this base keeps blobs always: `LEONIDA_PIPELINE_BLOBS` is not read.)
+    #[test]
+    #[ignore = "needs a D3D12 device: cargo test -p leonida a_precompile_counts_what_it_left_unmade_or_unkept -- --ignored"]
+    fn a_precompile_counts_what_it_left_unmade_or_unkept() {
+        let settings = [
+            ("LEONIDA_WARM_BY_CONTENT", "0"),
+            ("LEONIDA_WARM_ROUNDS", "1"),
+            ("LEONIDA_WARM_DONE_ALL", "0"),
+            ("LEONIDA_WARM_START_RETRY", "1"),
+        ];
+        let (first, second) = (sides_root("warm-unmade"), sides_root("warm-unkept"));
+        let unmade = side(&first, "warm-run", "unmade", &settings);
+        let unkept = side(&second, "warm-run", "unkept", &settings);
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&second);
+        assert_eq!(
+            unmade,
+            "2 planned pipelines were not made and 0 were not kept as blobs"
+        );
+        assert_eq!(
+            unkept,
+            "2 planned pipelines were not made and 2 were not kept as blobs"
+        );
+    }
+
+    /// The first start's steps up to its store process's set-up: the identity as [`Real`] has it (with a device), and
+    /// in place of the pipelines made, the store process's set-up (`warm::store_these`'s).
+    struct UpToTheStore {
+        identity: Option<String>,
+        with_device: bool,
+        /// With the device: whether the first start's own step ([`Real`]) counted the list kept before the store
+        /// (no blob on disk yet).
+        kept_before: Option<bool>,
+    }
+
+    impl Steps for UpToTheStore {
+        fn identity(&mut self, pipelines: &Path) -> anyhow::Result<String> {
+            if !self.with_device {
+                crate::warm::store_set_up(pipelines)?;
+                return Ok("none".to_owned());
+            }
+            let identity = Real.identity(pipelines)?;
+            self.identity = Some(identity.clone());
+            self.kept_before = Some(Real.kept(pipelines, &identity));
+            Ok(identity)
+        }
+        fn naming(&mut self) -> String {
+            Real.naming()
+        }
+        fn blobs_folder(&mut self) -> bool {
+            !self.with_device || Real.blobs_folder()
+        }
+        fn kept(&mut self, _pipelines: &Path, _identity: &str) -> bool {
+            false
+        }
+        fn make(&mut self, _from: PathBuf) -> anyhow::Result<()> {
+            crate::warm::store_process_set_up(&crate::warm::folder()?)?;
+            Ok(())
+        }
+    }
+
+    /// A side of the identity tests ([`side`]), in a process of its own: prints `<what> <value>`.
+    #[test]
+    fn identity_fixture() {
+        // (Not `LEONIDA_` variables: those are the game's settings.)
+        let (Ok(mode), Ok(what)) = (std::env::var("FIRST_START_TEST_SIDE"), std::env::var("FIRST_START_TEST_WHAT")) else {
+            return;
+        };
+        // As `main` does first in every `leonida.exe` process: the D3D12 runtime asked for, and the log (on stderr:
+        // the test shows it when a side fails).
+        crate::agility::choose();
+        leonida_core::logging::init();
+        let game_dir = PathBuf::from(std::env::var_os("LEONIDA_GAME_DIR").unwrap());
+        let root = game_dir.parent().unwrap().to_path_buf();
+        if mode == "before-title" {
+            // `run`'s call before the title with a shipped list, without and with its `--first-start-tried`: the
+            // processes it started.
+            let (game, list) = (Path::new("no_test_is_named_so"), root.join("list.bin"));
+            let _ = crate::warm::tests::started_in_job();
+            before_title_with(game, false, || Some(list.clone()));
+            let without = crate::warm::tests::started_in_job().len();
+            before_title_with(game, true, || Some(list.clone()));
+            let with = crate::warm::tests::started_in_job().len();
+            println!("{what} {without} {with}");
+            return;
+        }
+        if mode == "store-threads" {
+            // The store process's set-up as `warm --these --store` runs it: its threads.
+            let threads = crate::warm::store_process_set_up(&root.join("kept")).unwrap();
+            println!("{what} {threads}");
+            return;
+        }
+        if mode == "kept" {
+            // Whether a made list counts as kept with no blobs to keep, and then whether the first start's own step
+            // says so (only then: otherwise it asks the device).
+            let (dir, fingerprint) = (root.join("kept"), "00000000000000aa");
+            let none = crate::warm::no_blobs_to_keep(&dir, fingerprint);
+            let real = if none {
+                u8::from(Real.kept(&dir, fingerprint)).to_string()
+            } else {
+                "-".to_owned()
+            };
+            println!("{what} {} {real}", u8::from(none));
+            return;
+        }
+        if mode == "store-count" {
+            // What the store did not keep as `warm::store_as_blobs` counts it: of 10 given, none kept, after a store
+            // that ended well, then after one that did not; first with no blobs folder (the device made, no pipelines
+            // folder set up yet), then after the set-up `warm::run` makes for its folder (this device's blobs folder
+            // follows it).
+            let count = || format!("{} {}", crate::warm::store_unkept(10, 0, true), crate::warm::store_unkept(10, 0, false));
+            let no_folder = count();
+            crate::warm::store_set_up(&root.join("kept")).unwrap();
+            println!("{what} {no_folder} {}", count());
+            return;
+        }
+        if mode == "gave-up" {
+            // `ensure` with noted steps, the note holding two failures for this list, fingerprint and naming.
+            let (game, list) = (root.join("title").join("title.exe"), root.join("list.bin"));
+            let hash = list_id(&list).unwrap();
+            let path = note_path(&game).unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("failed {hash}-B1-N1\nfailed {hash}-B1-N1\n")).unwrap();
+            let mut steps = Noted {
+                identity: "B1",
+                naming: "N1",
+                blobs: true,
+                asked: Vec::new(),
+            };
+            ensure_with(&game, &list, &mut steps);
+            let note = std::fs::read_to_string(&path).unwrap().replace(&hash, "L");
+            println!(
+                "{what} {}#{}",
+                steps.asked.join(","),
+                note.lines().collect::<Vec<_>>().join(";")
+            );
+            return;
+        }
+        if mode == "warm-run" {
+            // `leonida warm` as the first start runs it (`warm::run`, with a device) on two pipelines in the book of
+            // the title given (records of their key alone: nothing is described, `LEONIDA_WARM_BY_CONTENT=0`): none
+            // made before (`unmade`), or both marked made under this build's mark (`unkept`). How it ends.
+            let game = root.join("title").join("title.exe");
+            step_env(&game);
+            let dir = crate::warm::folder().unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            meet(&dir, BOOK, &[0x11, 0x22]);
+            let keys = leonida_hle::known_pipelines::keys(&dir);
+            assert_eq!(keys.len(), 2, "the two pipelines in the book");
+            if what == "unkept" {
+                crate::warm::store_set_up(&dir).unwrap();
+                let fingerprint = leonida_hle::known_pipelines::fingerprint();
+                let mark = crate::warm::driver_mark(&fingerprint);
+                let marks: String = keys.iter().map(|key| format!("{mark} {key}\n")).collect();
+                std::fs::write(dir.join("warm-done.txt"), marks).unwrap();
+            }
+            let ended = crate::warm::run(None, None, false, false, None, false, &[]);
+            println!(
+                "{what} {}",
+                ended.map_or_else(|e| format!("{e:#}"), |()| "ok".to_owned())
+            );
+            return;
+        }
+        if mode == "ends" {
+            // `ensure` three times for one id: a precompile that failed before its plan, one stopped after it, one
+            // that ended well: the note.
+            struct Ends(u8);
+            impl Steps for Ends {
+                fn identity(&mut self, _pipelines: &Path) -> anyhow::Result<String> {
+                    Ok("B1".to_owned())
+                }
+                fn naming(&mut self) -> String {
+                    "N1".to_owned()
+                }
+                fn blobs_folder(&mut self) -> bool {
+                    true
+                }
+                fn kept(&mut self, _pipelines: &Path, _identity: &str) -> bool {
+                    true
+                }
+                fn make(&mut self, _from: PathBuf) -> anyhow::Result<()> {
+                    match self.0 {
+                        0 => anyhow::bail!("the translation failed"),
+                        1 => {
+                            crate::warm::note_planned(true);
+                            crate::warm::note_interrupted(true);
+                            Ok(())
+                        }
+                        _ => {
+                            crate::warm::note_interrupted(false);
+                            crate::warm::note_planned(true);
+                            Ok(())
+                        }
+                    }
+                }
+            }
+            let (game, list) = (root.join("title").join("title.exe"), root.join("list.bin"));
+            for end in 0..3 {
+                ensure_with(&game, &list, &mut Ends(end));
+            }
+            let note = std::fs::read_to_string(note_path(&game).unwrap()).unwrap();
+            let note = note.replace(&list_id(&list).unwrap(), "L").lines().collect::<Vec<_>>().join(";");
+            println!("{what} {note}");
+            return;
+        }
+        if mode == "seeding" {
+            // The warm-up as the first start runs it, the shipped recipes given (`LEONIDA_PIPELINE_RECIPES`) and an
+            // empty folder for the player's files: the keys noted missing in the pipelines folder.
+            let _ = crate::warm::run(None, None, false, false, None, false, &[root.join("no shaders")]);
+            let missing = std::fs::read_to_string(crate::warm::folder().unwrap().join("recipes-missing.txt")).unwrap_or_default();
+            println!("{what} {}", missing.trim());
+            return;
+        }
+        if mode == "real-id" {
+            // `ensure` with the id's parts as the product computes them ([`Real`]: the book's fingerprint after the
+            // store's set-up, the naming hash), the blobs taken as kept: whether this start made the list, and (a
+            // second line) the book's fingerprint it took, which the precompile's marks follow.
+            struct RealId(bool, String);
+            impl Steps for RealId {
+                fn identity(&mut self, pipelines: &Path) -> anyhow::Result<String> {
+                    let identity = Real.identity(pipelines)?;
+                    self.1.clone_from(&identity);
+                    Ok(identity)
+                }
+                fn naming(&mut self) -> String {
+                    Real.naming()
+                }
+                fn blobs_folder(&mut self) -> bool {
+                    true
+                }
+                fn kept(&mut self, _pipelines: &Path, _identity: &str) -> bool {
+                    true
+                }
+                fn make(&mut self, _from: PathBuf) -> anyhow::Result<()> {
+                    self.0 = true;
+                    crate::warm::note_planned(true);
+                    Ok(())
+                }
+            }
+            let mut steps = RealId(false, String::new());
+            ensure_with(&root.join("title").join("title.exe"), &root.join("list.bin"), &mut steps);
+            println!("{what} {}", if steps.0 { "make" } else { "nothing" });
+            println!("fingerprint {}", steps.1);
+            return;
+        }
+        if mode == "met" {
+            // `ensure` with noted steps, three times for one fingerprint: a first start; after a session that met a
+            // pipeline the title created and one the game learned; the next start.
+            let (game, list) = (root.join("title").join("title.exe"), root.join("list.bin"));
+            let pipelines = note_path(&game).unwrap().parent().unwrap().to_path_buf();
+            let mut runs = Vec::new();
+            for start in 0..3 {
+                if start == 1 {
+                    meet(&pipelines, BOOK, &[0xab]);
+                    meet(&pipelines, LEARNED, &[0xcd]);
+                }
+                let mut steps = Noted { identity: "B1", naming: "N1", blobs: true, asked: Vec::new() };
+                ensure_with(&game, &list, &mut steps);
+                runs.push(steps.asked.join(","));
+            }
+            let note = std::fs::read_to_string(note_path(&game).unwrap()).unwrap();
+            let note = note.replace(&list_id(&list).unwrap(), "L").lines().collect::<Vec<_>>().join(";");
+            println!("{what} {}#{note}", runs.join("|"));
+            return;
+        }
+        if mode == "steps" || mode == "no-blobs" {
+            // `ensure` with noted steps, four times: a first start, the next start, another translation's, a build that
+            // names the blobs otherwise. With no blobs folder (`no-blobs`), twice: a first start, the next start of a
+            // build that names them otherwise (nothing is kept to rename).
+            let (game, list) = (root.join("title").join("title.exe"), root.join("list.bin"));
+            let blobs = mode == "steps";
+            let identities: &[(&'static str, &'static str)] = if blobs {
+                &[("B1", "N1"), ("B1", "N1"), ("B2", "N1"), ("B2", "N2")]
+            } else {
+                &[("B0", "N1"), ("B0", "N2")]
+            };
+            let mut runs = Vec::new();
+            for &(identity, naming) in identities {
+                let mut steps = Noted {
+                    identity,
+                    naming,
+                    blobs,
+                    asked: Vec::new(),
+                };
+                ensure_with(&game, &list, &mut steps);
+                runs.push(steps.asked.join(","));
+            }
+            let note = std::fs::read_to_string(note_path(&game).unwrap()).unwrap();
+            let note = note
+                .replace(&list_id(&list).unwrap(), "L")
+                .lines()
+                .collect::<Vec<_>>()
+                .join(";");
+            println!("{what} {}#{note}", runs.join("|"));
+            return;
+        }
+        let game = game_dir.join("title.exe");
+        let cfg = leonida_core::Config::load().unwrap();
+        match mode.as_str() {
+            "game" => {
+                // `leonida run`'s order: the menu's choices, then the caches.
+                let _ = crate::run::menu_choices(&game, None, None);
+                let settings = crate::run::settings_path(&cfg, game.parent().unwrap());
+                crate::run::use_caches(&cfg, &settings).unwrap();
+            }
+            "step" => {
+                // `leonida first-start <game>`: `ensure` as it runs, up to its store process's set-up (where the
+                // pipelines are made, the store process starts with this process's settings).
+                let mut steps = UpToTheStore {
+                    identity: None,
+                    with_device: what == "identity",
+                    kept_before: None,
+                };
+                ensure_with(&game, &root.join("list.bin"), &mut steps);
+                if steps.with_device {
+                    // Done counts only while this device's blobs are on disk: none is yet.
+                    assert_eq!(steps.kept_before, Some(false), "a list made with no blob on disk counted kept");
+                }
+                if let Some(identity) = steps.identity {
+                    // The note's id follows the fingerprint the store has.
+                    let store = leonida_hle::known_pipelines::fingerprint();
+                    assert_eq!(store, identity, "the note's {identity}, the store's {store}");
+                }
+            }
+            _ => panic!("{mode}"),
+        }
+        match what.as_str() {
+            "env" => println!("env {}", translation_settings()),
+            "identity" => println!("identity {}", leonida_hle::known_pipelines::fingerprint()),
+            _ => panic!("{what}"),
+        }
+    }
+
+    /// The settings the translation takes in, as the translation's build hashes them (`leonida_shader::SWITCHES`,
+    /// `shader_cache::build`), in hex.
+    fn translation_settings() -> String {
+        let mut h = blake3::Hasher::new();
+        for name in leonida_shader::SWITCHES {
+            h.update(name.as_bytes());
+            h.update(b"=");
+            if let Some(value) = std::env::var_os(name) {
+                h.update(value.as_encoded_bytes());
+            }
+            h.update(&[0]);
+        }
+        h.finalize().to_hex()[..16].to_owned()
+    }
+}

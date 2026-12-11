@@ -87,7 +87,7 @@ pub(crate) fn for_kind(kind: u32) -> usize {
     if kind == 2 && !one() { COMPUTE } else { GRAPHICS }
 }
 
-/// `leonida_ONE_QUEUE=1`: the title's compute queues' submissions run on
+/// `LEONIDA_ONE_QUEUE=1`: the title's compute queues' submissions run on
 /// the graphics host queue too, in the order they are submitted, to tell
 /// whether a fault needs the two queues.
 fn parse_one_queue(value: Option<&str>) -> bool {
@@ -97,9 +97,9 @@ fn parse_one_queue(value: Option<&str>) -> bool {
 fn one() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_one_queue(std::env::var("leonida_ONE_QUEUE").ok().as_deref());
+        let on = parse_one_queue(std::env::var("LEONIDA_ONE_QUEUE").ok().as_deref());
         if on {
-            tracing::info!("host queues: one (leonida_ONE_QUEUE=1); the title's compute queues' submissions run on the graphics host queue");
+            tracing::info!("host queues: one (LEONIDA_ONE_QUEUE=1); the title's compute queues' submissions run on the graphics host queue");
         }
         on
     })

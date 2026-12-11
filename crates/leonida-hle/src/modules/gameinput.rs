@@ -4,7 +4,7 @@
 //! while none is connected, the keyboard drives one
 //! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
 //! too. A poll thread turns host state into readings (a new one per change)
-//! and runs device callbacks on connect and disconnect. `leonida_INPUT_SCRIPT`
+//! and runs device callbacks on connect and disconnect. `LEONIDA_INPUT_SCRIPT`
 //! plays a script of presses on host slot 0 (`script`).
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
@@ -30,6 +30,8 @@ mod taps;
 mod playstation;
 mod ps5_trigger;
 mod script;
+/// `LEONIDA_INPUT_RECORD` / `LEONIDA_INPUT_REPLAY`: the pads taped and played back.
+mod tape;
 mod sdl;
 mod stats;
 #[cfg(any(windows, test))]
@@ -41,7 +43,7 @@ pub fn playstation_pad_present() -> bool {
 }
 
 /// Whether PlayStation capacitive touchpad world-map navigation should keep
-/// the `mapmouse` camera hooks installed even under `leonida_CONTROLS=pad`.
+/// the `mapmouse` camera hooks installed even under `LEONIDA_CONTROLS=pad`.
 pub(crate) fn playstation_touchpad_map_enabled() -> bool {
     playstation::touchpad_map_enabled()
 }
@@ -198,6 +200,10 @@ const LEFT_SHOULDER: u32 = 0x400;
 const RIGHT_SHOULDER: u32 = 0x800;
 const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
+/// The pad buttons of the chords that open and close the settings menu (RB
+/// with Right, View + Menu, LB + RB + View): kept from acting until let go
+/// once the menu opened (`crate::settings`), unlike the others held then.
+pub(crate) const MENU_CHORD_BUTTONS: u32 = RIGHT_SHOULDER | RIGHT | VIEW | MENU | LEFT_SHOULDER;
 
 /// Devices: host pad slots, the keyboard's stand-in pad, the keyboard.
 const PADS: usize = 4;
@@ -249,58 +255,6 @@ impl PadState {
                 .iter()
                 .any(|v| v.abs() > 0.25)
     }
-}
-
-/// The kind of device the player used last, for prompts that follow it
-/// (`leonida_PROMPTS=auto`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LastInput {
-    /// A key, a mouse button or a mouse movement.
-    KeyboardMouse,
-    /// A host pad read through XInput or SDL, which do not say what it is.
-    Pad,
-    /// A DualSense or DualShock 4 read over native HID.
-    PlayStationPad,
-}
-
-/// [`LastInput`] as a number; 0 until anything is used.
-static LAST_INPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-impl LastInput {
-    const fn code(self) -> u8 {
-        match self {
-            Self::KeyboardMouse => 1,
-            Self::Pad => 2,
-            Self::PlayStationPad => 3,
-        }
-    }
-
-    const fn from_code(code: u8) -> Option<Self> {
-        match code {
-            1 => Some(Self::KeyboardMouse),
-            2 => Some(Self::Pad),
-            3 => Some(Self::PlayStationPad),
-            _ => None,
-        }
-    }
-}
-
-fn note_input(input: LastInput) {
-    LAST_INPUT.store(input.code(), Ordering::Relaxed);
-}
-
-/// The kind of device the player used last; `None` until any is used.
-pub fn last_input() -> Option<LastInput> {
-    LastInput::from_code(LAST_INPUT.load(Ordering::Relaxed))
-}
-
-#[cfg(test)]
-#[test]
-fn each_last_device_kind_reads_back_and_nothing_used_reads_as_none() {
-    for input in [LastInput::Pad, LastInput::KeyboardMouse, LastInput::PlayStationPad] {
-        assert_eq!(LastInput::from_code(input.code()), Some(input));
-    }
-    assert_eq!(LastInput::from_code(0), None);
 }
 
 /// A pad of the host's (not the script, not the keyboard) has pressed
@@ -403,9 +357,6 @@ impl Packets {
             self.down[slot] = down;
         }
         ACTIVITY.observe(slot, pad, now());
-        if pad.pressed() {
-            note_input(LastInput::Pad);
-        }
         if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
             tracing::debug!(slot, "input: first activity on a host pad");
@@ -469,6 +420,36 @@ fn fallback(keys: &[KeyState]) -> PadState {
     }
 }
 
+/// A script's push on the right stick (`leonida.look`, the Lua mods), the
+/// two axes' bits; zero is none.
+static SCRIPTED_LOOK: AtomicU64 = AtomicU64::new(0);
+
+/// Sets the script's push on the right stick, each axis in -1..=1 (what is
+/// not a number is 0); `(0, 0)` ends it.
+pub fn set_scripted_look(x: f32, y: f32) {
+    let axis = |v: f32| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
+    let bits = u64::from(axis(x).to_bits()) | (u64::from(axis(y).to_bits()) << 32);
+    SCRIPTED_LOOK.store(bits, Ordering::Relaxed);
+}
+
+/// The script's push, none while the title's input is blocked.
+fn scripted_look(blocked: bool) -> (f32, f32) {
+    if blocked {
+        return (0.0, 0.0);
+    }
+    let bits = SCRIPTED_LOOK.load(Ordering::Relaxed);
+    (f32::from_bits(bits as u32), f32::from_bits((bits >> 32) as u32))
+}
+
+/// A pad with a script's push added to its right stick.
+fn with_look(mut pad: PadState, (x, y): (f32, f32)) -> PadState {
+    if x != 0.0 || y != 0.0 {
+        pad.right_x = (pad.right_x + x).clamp(-1.0, 1.0);
+        pad.right_y = (pad.right_y + y).clamp(-1.0, 1.0);
+    }
+    pad
+}
+
 /// A pad with the keyboard's stand-in state on top: its buttons added, and
 /// a trigger or stick the keys drive taking the keys' value while held.
 fn with_keys(pad: PadState, keys: &PadState) -> PadState {
@@ -484,51 +465,27 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
-/// The performance panel's key, F9 (`leonida_gpu::overlay::perf`): each
+/// The performance panel's key, F3 (`leonida_gpu::overlay::perf`): each
 /// press shows the next size or hides the panel.
 /// The title is not given the key.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
-    const F9: u8 = 0x78;
+    const F3: u8 = 0x72;
     // (The panel also reads the key itself now and then, for when the title does not poll.)
-    leonida_gpu::overlay::perf::key(keys.iter().any(|k| k.virtual_key == F9));
-    keys.retain(|k| k.virtual_key != F9);
+    leonida_gpu::overlay::perf::key(keys.iter().any(|k| k.virtual_key == F3));
+    keys.retain(|k| k.virtual_key != F3);
     keys
 }
 
-/// The diagnostics keys: F7 (frame capture), F8 (pass recorder).
-#[cfg(any(test, feature = "diagnostics"))]
-const RECORD_KEYS: [u8; 2] = [0x76, 0x77];
-
-/// The keys left once the diagnostics keys in use (`taken`, in the order
-/// of [`RECORD_KEYS`]) are taken out.
-#[cfg(any(test, feature = "diagnostics"))]
-fn without_record_keys(mut keys: Vec<KeyState>, taken: [bool; 2]) -> Vec<KeyState> {
-    keys.retain(|k| !RECORD_KEYS.iter().zip(taken).any(|(&key, taken)| taken && k.virtual_key == key));
-    keys
-}
-
-/// Which diagnostics keys are in use, in the order of [`RECORD_KEYS`]:
-/// F7 while frames are captured, F8 while the pass recorder is on.
-#[cfg(any(test, feature = "diagnostics"))]
-fn record_keys_taken() -> [bool; 2] {
-    #[cfg(feature = "diagnostics")]
-    let recorder = leonida_gpu::passrec::on();
-    #[cfg(not(feature = "diagnostics"))]
-    let recorder = false;
-    [leonida_gpu::capture::on(), recorder]
-}
-
-/// Diagnostics: F7, while frames are captured (`leonida_CAPTURE`,
-/// `leonida_gpu::capture::on`), captures the next frame with its targets
+/// Diagnostics: F7 captures the next frame with its targets
 /// (`leonida_gpu::capture::key`); F8, while the pass recorder is on
 /// (`leonida_gpu::passrec`), starts or stops its continuous recording. The
-/// title and the settings menu are not given a key taken here; a key not
-/// in use stays theirs (F7 also switches the first-person view).
+/// title is not given a key taken here.
 #[cfg(feature = "diagnostics")]
-fn record_keys(keys: Vec<KeyState>) -> Vec<KeyState> {
+fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    const KEYS: [u8; 2] = [0x76, 0x77];
     static HELD: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
-    let taken = record_keys_taken();
-    for (i, key) in RECORD_KEYS.into_iter().enumerate() {
+    let taken = [true, leonida_gpu::passrec::on()];
+    for (i, key) in KEYS.into_iter().enumerate() {
         if !taken[i] {
             continue;
         }
@@ -541,7 +498,8 @@ fn record_keys(keys: Vec<KeyState>) -> Vec<KeyState> {
             }
         }
     }
-    without_record_keys(keys, taken)
+    keys.retain(|k| !KEYS.iter().zip(taken).any(|(&key, taken)| taken && k.virtual_key == key));
+    keys
 }
 
 /// Extracts the settings-menu action bitmask, digital gamepad button bitmask
@@ -549,10 +507,11 @@ fn record_keys(keys: Vec<KeyState>) -> Vec<KeyState> {
 /// a single poll.
 fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, u32, Vec<u8>) {
     use crate::settings as menu;
-    // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down,
-    // Q and E (the tabs of the new look), Space and F (back to the default:
-    // the row, the tab).
-    const KEYS: [(u8, u32); 15] = [
+    // Virtual keys: F1 (and F10, its old key), F7, the arrows, Enter, Escape,
+    // Tab, Page Up, Page Down, Q and E (the tabs of the new look), Space and F
+    // (back to the default: the row, the tab).
+    const KEYS: [(u8, u32); 16] = [
+        (0x70, menu::TOGGLE),
         (0x79, menu::TOGGLE),
         (0x76, menu::FIRST_PERSON),
         (0x26, menu::UP),
@@ -586,7 +545,13 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
     for pad in pads.iter().flatten() {
-        // Controller toggle for the F10 settings menu (Issue #32):
+        // RB with the d-pad's Right opens and closes the menu, alone: neither
+        // the next tab nor Right.
+        if pad.buttons & (RIGHT_SHOULDER | RIGHT) == RIGHT_SHOULDER | RIGHT {
+            held |= menu::TOGGLE;
+            continue;
+        }
+        // Controller toggle for the settings menu (Issue #32) as well:
         // View + Menu (Back+Start / Create+Options) or LB + RB + View.
         const CHORD_VIEW_MENU: u32 = VIEW | MENU;
         const CHORD_BUMPERS_VIEW: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | VIEW;
@@ -619,6 +584,65 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
         menu::from_pad(pad_pressed && keys.is_empty());
     }
     menu::input_with_state(held, pad_buttons, &raw_vks)
+}
+
+#[cfg(test)]
+#[test]
+fn the_menu_opens_on_f1_its_old_f10_and_rb_with_right_alone() {
+    use crate::settings as menu;
+    let key = |vk| KeyState {
+        scan_code: 0,
+        code_point: 0,
+        virtual_key: vk,
+        dead_key: false,
+    };
+    let pad = |buttons| {
+        [
+            Some(PadState {
+                buttons,
+                ..Default::default()
+            }),
+            None,
+            None,
+            None,
+        ]
+    };
+    assert_eq!(
+        menu_poll_state(&[None; PADS], &[key(0x70)]).0,
+        menu::TOGGLE,
+        "F1"
+    );
+    assert_eq!(
+        menu_poll_state(&[None; PADS], &[key(0x79)]).0,
+        menu::TOGGLE,
+        "F10"
+    );
+    assert_eq!(
+        menu_poll_state(&[None; PADS], &[key(0x72)]).0,
+        0,
+        "F3 is the panel's"
+    );
+    assert_eq!(
+        menu_poll_state(&[None; PADS], &[key(0x78)]).0,
+        0,
+        "F9 is nobody's"
+    );
+    let (held, buttons, _) = menu_poll_state(&pad(RIGHT_SHOULDER | RIGHT), &[]);
+    assert_eq!(
+        (held, buttons),
+        (menu::TOGGLE, RIGHT_SHOULDER | RIGHT),
+        "neither the next tab nor Right"
+    );
+    assert_eq!(
+        menu_poll_state(&pad(RIGHT_SHOULDER), &[]).0,
+        menu::NEXT_PAGE
+    );
+    assert_eq!(menu_poll_state(&pad(RIGHT), &[]).0, menu::RIGHT);
+    assert_eq!(
+        menu_poll_state(&pad(VIEW | MENU), &[]).0,
+        menu::TOGGLE,
+        "the old chord stays"
+    );
 }
 
 #[cfg(test)]
@@ -701,33 +725,6 @@ fn menu_poll_state_boundary_between_analog_drift_and_digital_close_button() {
     assert!(!sw_chord.active(ch, cb, &cv, t0 + menu::SWALLOW_MAX));
 }
 
-#[cfg(test)]
-#[test]
-fn f7_switches_first_person_unless_frame_capture_is_on() {
-    use crate::settings as menu;
-    let key = |virtual_key| KeyState { virtual_key, ..Default::default() };
-    let first_person = |keys: Vec<KeyState>| menu_poll_state(&[None; PADS], &keys).0 & menu::FIRST_PERSON;
-    // No capture folder, recorder off: F7 and F8 are left alone, and F7
-    // reaches the first-person switch.
-    let kept = without_record_keys(vec![key(0x76), key(0x77), key(b'W')], [false, false]);
-    assert_eq!(kept.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), [0x76, 0x77, b'W']);
-    assert_eq!(first_person(kept), menu::FIRST_PERSON);
-    // Capturing: F7 is the capture key's alone.
-    let kept = without_record_keys(vec![key(0x76), key(0x77), key(b'W')], [true, false]);
-    assert_eq!(kept.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), [0x77, b'W']);
-    assert_eq!(first_person(kept), 0);
-    // Recorder on: only F8 is taken.
-    let kept = without_record_keys(vec![key(0x76), key(0x77)], [false, true]);
-    assert_eq!(kept.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), [0x76]);
-    // What record_keys takes: F7 only with a capture folder, so with
-    // leonida_CAPTURE unset (as in CI) F7 reaches the first-person switch.
-    let capturing = std::env::var_os("leonida_CAPTURE").is_some();
-    assert_eq!(record_keys_taken()[0], capturing);
-    if !capturing {
-        assert_eq!(first_person(without_record_keys(vec![key(0x76)], record_keys_taken())), menu::FIRST_PERSON);
-    }
-}
-
 #[repr(C)]
 struct Table<const N: usize>([*const (); N]);
 // SAFETY: function addresses only.
@@ -785,7 +782,7 @@ fn kind(index: usize) -> u32 {
 impl Device {
     fn new(index: usize) -> Device {
         let mut id = [0; 32];
-        id[..4].copy_from_slice(b"leonida");
+        id[..7].copy_from_slice(b"leonida");
         id[31] = index as u8 + 1;
         let info = DeviceInfo {
             size: size_of::<DeviceInfo>() as u32,
@@ -1038,14 +1035,12 @@ impl Hub {
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            // `leonida_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
+            // `LEONIDA_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
             let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
             let held_by_trainer = menu_share::exchange(all_buttons);
-            if held_by_trainer != 0 {
-                for pad in pads.iter_mut().flatten() {
-                    pad.buttons &= !held_by_trainer;
-                }
-            }
+            // And the buttons Leonida's trainer menu (F4) reads while it is open, whatever reads the pads
+            // (XInput, SDL3 or a script).
+            hold_buttons(&mut pads, held_by_trainer | host::our_buttons(leonida_menu::withheld_pad()));
             let typed = Instant::now();
             let keys = source.keys();
             stats::poll_host(wait, typed.elapsed());
@@ -1055,8 +1050,8 @@ impl Hub {
         let keys = record_keys(keys);
         let keys = perf_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
-        // the settings overlay or pipeline prewarm owns input.
-        let blocked = menu_input(&pads, &keys) || leonida_gpu::pipeline::holding_input();
+        // the settings overlay owns input.
+        let blocked = menu_input(&pads, &keys);
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);
@@ -1111,9 +1106,6 @@ impl State {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
         }
-        if !keys.is_empty() {
-            note_input(LastInput::KeyboardMouse);
-        }
         let any_pad = pads.iter().any(Option::is_some);
         let mapped = !blocked && maps_keys();
         if std::mem::replace(&mut self.mapped, mapped) != mapped {
@@ -1131,7 +1123,7 @@ impl State {
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
             let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
-            let pad = pad.map(|p| with_keys(p, &keys));
+            let pad = pad.map(|p| with_look(with_keys(p, &keys), scripted_look(blocked)));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
@@ -1199,7 +1191,11 @@ fn host() -> Box<dyn Source> {
     }
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
+static HUB: LazyLock<&'static Hub> = LazyLock::new(|| {
+    // While the F1 settings menu is open the trainer (F4) reads neither keys nor pad, and keeps none from it.
+    leonida_menu::knobs::provide_keyboard_elsewhere(crate::settings::menu_open);
+    Hub::start(tape::wrap(script::wrap(host())))
+});
 
 type This = *const Object;
 type Out = *mut *const c_void;
@@ -1781,6 +1777,33 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
+/// `held` kept from every pad the title reads.
+fn hold_buttons(pads: &mut [Option<PadState>; PADS], held: u32) {
+    if held != 0 {
+        for pad in pads.iter_mut().flatten() {
+            pad.buttons &= !held;
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_buttons_the_trainer_reads_are_kept_from_every_pad() {
+    use leonida_menu::input::PAD_MENU;
+    let all = PadState { buttons: host::our_buttons(u16::MAX), ..PadState::default() };
+    let mut pads: [Option<PadState>; PADS] = std::array::from_fn(|slot| (slot != 1).then_some(all));
+    hold_buttons(&mut pads, host::our_buttons(PAD_MENU));
+    let menu = host::our_buttons(PAD_MENU);
+    assert_eq!(menu.count_ones(), 6, "the d-pad, A and B");
+    for pad in pads.iter().flatten() {
+        assert_eq!(pad.buttons & menu, 0, "none of the menu's buttons");
+        assert_eq!(pad.buttons, all.buttons & !menu, "every other button");
+    }
+    assert!(pads[1].is_none());
+    // XInput's bits and ours map both ways.
+    assert_eq!(host::xinput_buttons(host::our_buttons(PAD_MENU)), PAD_MENU);
+}
+
 /// Host input: XInput pads, the keyboard while our process has focus.
 mod host {
     use std::time::{Duration, Instant};
@@ -1861,6 +1884,11 @@ mod host {
         }
     }
 
+    /// XInput's button bits as ours.
+    pub(super) fn our_buttons(buttons: u16) -> u32 {
+        BUTTONS.iter().filter(|(host, _)| buttons & host != 0).fold(0, |all, (_, bit)| all | bit)
+    }
+
     /// Our button bits as XInput's.
     pub(super) fn xinput_buttons(buttons: u32) -> u16 {
         BUTTONS.iter().filter(|(_, bit)| buttons & bit != 0).fold(0, |all, (host, _)| all | host)
@@ -1929,9 +1957,6 @@ mod host {
             if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
                 ps_slot(slot, ps_id);
                 ACTIVITY.observe(slot, &ps_pad, now());
-                if ps_pad.pressed() {
-                    note_input(LastInput::PlayStationPad);
-                }
                 return Some(ps_pad);
             }
             ps_slot(slot, u64::MAX);
@@ -1976,17 +2001,28 @@ mod host {
         }
     }
 
-    /// Keys held down while our process has focus, none without it.
+    /// Keys held down while our process has focus, none without it, and the
+    /// keys the Lua mods hold for the title (`leonida.hold_keys`), with or
+    /// without focus.
     pub(super) fn keys() -> Vec<KeyState> {
-        if !focused() {
-            return Vec::new();
+        let mut held: Vec<u8> = if focused() {
+            // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
+            (0x08..=0xFE_u8)
+                .filter(|vk| !(0x10..=0x12).contains(vk))
+                // The keys the trainer menu (F4) reads, while it is open.
+                .filter(|&vk| !leonida_menu::withheld_key(vk))
+                // SAFETY: plain queries.
+                .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for vk in leonida_menu::knobs::injected_keys() {
+            if !held.contains(&vk) {
+                held.push(vk);
+            }
         }
-        // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
-        let held = (0x08..=0xFE_u8)
-            .filter(|vk| !(0x10..=0x12).contains(vk))
-            // SAFETY: plain queries.
-            .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
-        key_states(held)
+        key_states(held.into_iter())
     }
 
     #[cfg(test)]
@@ -2029,7 +2065,7 @@ mod host {
 
 }
 
-/// `leonida_TRAINER=1` (off by default): a page shared with a mod menu running inside the title
+/// `LEONIDA_TRAINER=1` (off by default): a page shared with a mod menu running inside the title
 /// (the Z-ROX trainer). We publish the host pads' buttons there, and while the menu says it is
 /// open, the buttons that drive it (D-pad, A, B, LB, RB) are held back from the title, so they
 /// move the menu and not the game. The menu writes a heartbeat; one that stops (the menu gone)
@@ -2073,7 +2109,7 @@ mod menu_share {
         let page = unsafe { &*(at as *const Page) };
         page.version.store(1, Ordering::Relaxed);
         page.magic.store(MAGIC, Ordering::Release);
-        tracing::info!("trainer menu page mapped (leonida_TRAINER=1)");
+        tracing::info!("trainer menu page mapped (LEONIDA_TRAINER=1)");
         Some(page)
     }
 

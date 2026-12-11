@@ -347,6 +347,12 @@ fn fsr_version() -> String {
     })
 }
 
+/// The version AMD's runtime named for the last FSR frame generation context
+/// made (the F3 pill's badge); none before one was made.
+pub(crate) fn fsr_runs() -> Option<String> {
+    held(&FSR_RUNS).clone()
+}
+
 /// What was asked for.
 fn asked() -> u32 {
     ASKED.load(Relaxed)
@@ -487,14 +493,14 @@ fn available_dlss() -> Result<u32, String> {
 }
 
 /// Where NGX looks for the model `nvngx_dlssg.dll`, as a message says it:
-/// `folder_named` is whether `leonida_DLSS_PATH` names a model folder
+/// `folder_named` is whether `LEONIDA_DLSS_PATH` names a model folder
 /// (`crate::dlss::model_folder`); without one NGX has the program's own.
 fn models_place(folder_named: bool) -> &'static str {
     let named = folder_named;
     if named {
-        "the model folder leonida_DLSS_PATH"
+        "the model folder LEONIDA_DLSS_PATH"
     } else {
-        "leonida.exe's folder, as leonida_DLSS_PATH names no model folder"
+        "leonida.exe's folder, as LEONIDA_DLSS_PATH names no model folder"
     }
 }
 
@@ -695,7 +701,7 @@ mod dlssg_version_tests {
         );
         assert!(
             note.ends_with(
-                "in the model folder leonida_DLSS_PATH; the nvngx_dlssg.dll loaded is version 310.2.1.0"
+                "in the model folder LEONIDA_DLSS_PATH; the nvngx_dlssg.dll loaded is version 310.2.1.0"
             ),
             "{note}"
         );
@@ -707,19 +713,19 @@ mod dlssg_version_tests {
             count_note(None, false, || "its version is not known".to_owned()).expect("a note");
         assert!(
             note.ends_with(
-                "nvngx_dlssg.dll in leonida.exe's folder, as leonida_DLSS_PATH names no model folder; its version is not known"
+                "nvngx_dlssg.dll in leonida.exe's folder, as LEONIDA_DLSS_PATH names no model folder; its version is not known"
             ),
             "{note}"
         );
-        assert!(!note.contains("the model folder leonida_DLSS_PATH"), "{note}");
+        assert!(!note.contains("the model folder LEONIDA_DLSS_PATH"), "{note}");
     }
 
     #[test]
     fn the_models_place_is_the_folder_named_or_the_programs_own() {
-        assert_eq!(models_place(true), "the model folder leonida_DLSS_PATH");
+        assert_eq!(models_place(true), "the model folder LEONIDA_DLSS_PATH");
         assert_eq!(
             models_place(false),
-            "leonida.exe's folder, as leonida_DLSS_PATH names no model folder"
+            "leonida.exe's folder, as LEONIDA_DLSS_PATH names no model folder"
         );
     }
 
@@ -1484,19 +1490,22 @@ impl Presenting {
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
         });
-        if let Some(panel) = panel {
+        let overlay_ack = panel.and_then(|recorded| {
             // Until that list has run (or at once, if it did not).
-            self.retire(Box::new(panel));
-        }
+            self.retire(Box::new(recorded.keep));
+            recorded.ack
+        });
         if ran {
-            self.present();
+            self.present(overlay_ack);
         }
     }
 
-    fn present(&self) {
+    fn present(&self, ack: Option<crate::overlay::PresentAck>) {
         let _zone = leonida_tracy::zone!("frame generation: swap chain Present");
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
+        let result = unsafe { self.swap_chain.Present(0, crate::host::present_flags()) };
+        crate::host::presented(result);
+        crate::overlay::acknowledge(result, ack);
         PRESENTED.fetch_add(1, Relaxed);
     }
 
@@ -1685,6 +1694,10 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
             render = format_args!("{}x{}", render[0], render[1]),
             "DLSS frame generation: the feature could not be made; the title's frames are presented as they are"
         );
+        // A refusal for any size or format would come back for every later
+        // picture: DLSS is given up for the run, so that FSR takes over where
+        // no generator is named (LEONIDA_FRAME_GENERATOR, the layer's menu),
+        // and with one named the menu says why there is none.
         if refused_at_any_size(result) {
             give_up(
                 Generator::Dlss,
@@ -1701,6 +1714,12 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
         return None;
     }
     Some(NgxFeature { handle: handle as usize, params: params as usize })
+}
+
+/// Whether FSR generating now is FSR taking over from DLSS: no generator was
+/// named (`asked` 0, see [`ASKED_GENERATOR`]) and DLSS was given up.
+fn takes_over_from_dlss(asked: u32, generator: Generator, dlss_gave_up: bool) -> bool {
+    asked == 0 && generator == Generator::Fsr && dlss_gave_up
 }
 
 /// Whether NGX's `result` for making the frame generation feature says this
@@ -1885,7 +1904,7 @@ fn to_try(
     (generator == Generator::Dlss).then(|| {
         format!(
             "another version of nvngx_dlssg.dll in {} ({}), or another generator: \
-             leonida_FRAME_GENERATOR=fsr, mvfg or ditto, or the layer's menu (with none named, FSR takes over where it \
+             LEONIDA_FRAME_GENERATOR=fsr, mvfg or ditto, or the layer's menu (with none named, FSR takes over where it \
              can)",
             models_place(folder_named),
             dlssg_version()
@@ -1897,8 +1916,18 @@ fn to_try(
 mod give_up_tests {
     use super::{
         FAILURES_TO_GIVE_UP, Generator, failures_in_a_row, give_up_line, gives_up,
-        refused_at_any_size, result_text, to_try,
+        refused_at_any_size, result_text, takes_over_from_dlss, to_try,
     };
+
+    #[test]
+    fn fsr_takes_over_only_where_none_is_named_and_dlss_was_given_up() {
+        assert!(takes_over_from_dlss(0, Generator::Fsr, true));
+        // DLSS still there, or FSR named, or DLSS named: no take-over.
+        assert!(!takes_over_from_dlss(0, Generator::Fsr, false));
+        assert!(!takes_over_from_dlss(2, Generator::Fsr, true));
+        assert!(!takes_over_from_dlss(1, Generator::Dlss, true));
+        assert!(!takes_over_from_dlss(0, Generator::Dlss, true));
+    }
 
     #[test]
     fn dlss_is_given_up_only_where_ngx_refuses_the_feature_at_any_size() {
@@ -1916,6 +1945,16 @@ mod give_up_tests {
         for result in [0x1, 0xBAD0_0000, 0xBAD0_0005, 0xBAD0_000D, 0xBAD0_000E] {
             assert!(!refused_at_any_size(result), "{}", result_text(result));
         }
+    }
+
+    #[test]
+    fn a_refusal_at_any_size_says_fsr_may_take_over_only_where_none_is_named() {
+        let why = "NGX would not make the feature (0xbad00001 (FeatureNotSupported: a reason))";
+        let auto = give_up_line(Generator::Dlss, why, false, None);
+        assert!(auto.starts_with("DLSS frame generation is off for the rest of the run: NGX would not make"));
+        assert!(auto.ends_with("the other generator takes over where it can"), "{auto}");
+        let named = give_up_line(Generator::Dlss, why, true, None);
+        assert!(named.ends_with("the title's frames are presented as they are"), "{named}");
     }
 
     #[test]
@@ -1943,7 +1982,7 @@ mod give_up_tests {
         .expect("advice");
         assert!(
             said.starts_with(
-                "another version of nvngx_dlssg.dll in the model folder leonida_DLSS_PATH (the nvngx_dlssg.dll loaded \
+                "another version of nvngx_dlssg.dll in the model folder LEONIDA_DLSS_PATH (the nvngx_dlssg.dll loaded \
                  is version 310.2.1.0), or another generator"
             ),
             "{said}"
@@ -1953,7 +1992,7 @@ mod give_up_tests {
             "{said}"
         );
         assert!(
-            said.contains("leonida_FRAME_GENERATOR=fsr, mvfg or ditto"),
+            said.contains("LEONIDA_FRAME_GENERATOR=fsr, mvfg or ditto"),
             "{said}"
         );
     }
@@ -1966,7 +2005,7 @@ mod give_up_tests {
         .expect("advice");
         assert!(
             said.starts_with(
-                "another version of nvngx_dlssg.dll in leonida.exe's folder, as leonida_DLSS_PATH names no model folder (its \
+                "another version of nvngx_dlssg.dll in leonida.exe's folder, as LEONIDA_DLSS_PATH names no model folder (its \
                  version is not known), or another generator"
             ),
             "{said}"
@@ -2075,6 +2114,17 @@ fn switch(
     }
     GENERATED_EACH.store(wanted, Relaxed);
     RUNNING.store(generator.index() as u32 + 1, Relaxed);
+    let dlss_gave_up = GAVE_UP[Generator::Dlss.index()].get();
+    if takes_over_from_dlss(ASKED_GENERATOR.load(Relaxed), generator, dlss_gave_up.is_some()) {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                "frame generation: FSR takes over from DLSS, given up for the run ({}); \
+                 LEONIDA_FRAME_GENERATOR=dlss keeps DLSS only",
+                dlss_gave_up.map_or("", String::as_str)
+            );
+        }
+    }
     tracing::info!(
         generated_each = wanted,
         "{} frame generation: on, {wanted} generated to each frame of the title ({}x)",
@@ -2445,11 +2495,11 @@ pub(crate) fn before_resize() {
 }
 
 /// Whether the steps between shown pictures start when the card has made
-/// the first generated one (`leonida_FG_PACE_MADE`, on unless `0`) or at the
+/// the first generated one (`LEONIDA_FG_PACE_MADE`, on unless `0`) or at the
 /// title's present, as before.
 fn pace_from_made() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("leonida_FG_PACE_MADE").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("LEONIDA_FG_PACE_MADE").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Clamps a measured title frame step before smoothing into `Presenting::interval`.
@@ -2622,15 +2672,15 @@ struct StreamlineCamera {
 /// before had no usable frame, `Some(None)` when its frame had no camera.
 static SL_EARLIER: Mutex<Option<Option<View>>> = Mutex::new(None);
 
-/// `leonida_SLFG_NO_CAMERA=1`: Streamline's frame generation is given identity
+/// `LEONIDA_SLFG_NO_CAMERA=1`: Streamline's frame generation is given identity
 /// clip-to-clip transforms and a camera at the origin, as from #590 to
 /// v1.3.0-rc.1, whatever the title's camera is.
 fn streamline_without_camera() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = leonida_core::switch::on("leonida_SLFG_NO_CAMERA");
+        let on = leonida_core::switch::on("LEONIDA_SLFG_NO_CAMERA");
         if on {
-            tracing::info!("Streamline: the title's camera is not given to frame generation (leonida_SLFG_NO_CAMERA)");
+            tracing::info!("Streamline: the title's camera is not given to frame generation (LEONIDA_SLFG_NO_CAMERA)");
         }
         on
     })

@@ -15,6 +15,9 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+/// `LEONIDA_AB`: switches that change while the title runs, each phase's frame times logged.
+#[cfg(all(windows, feature = "diagnostics"))]
+mod ab;
 mod submitzones;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
@@ -76,7 +79,6 @@ pub mod descriptor;
 pub mod device;
 mod draw;
 mod perf_flags;
-pub use perf_flags::opt_fence_wait;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
@@ -93,6 +95,8 @@ mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
+#[cfg(windows)]
+pub mod nvprofile;
 pub mod object;
 pub mod overlay;
 mod output_mode;
@@ -101,7 +105,6 @@ mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
-mod record_stats;
 pub mod reflex;
 pub mod regions;
 mod residency;
@@ -214,4 +217,6 @@ pub use watch::{
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
 
+#[cfg(feature = "diagnostics")]
+mod texture_first_use;
 pub mod hud_layout;

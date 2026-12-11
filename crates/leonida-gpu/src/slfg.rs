@@ -3,7 +3,7 @@
 //! its Linux/NVIDIA fork "ultimate"), where it is the path that shows
 //! generated frames under Proton.
 //!
-//! `leonida_FG_BACKEND` picks the backend of DLSS frame generation:
+//! `LEONIDA_FG_BACKEND` picks the backend of DLSS frame generation:
 //!
 //! - `streamline` (opt-in, never the default): Streamline's `sl.interposer.dll`
 //!   and its plugins (`sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`,
@@ -19,24 +19,24 @@
 //! - `ngx` (the default, on Windows and under Wine alike): leonida's own path, NGX's frame generation
 //!   evaluated by the layer and paced by its own thread ([`crate::dlssfg`]).
 //!
-//! `leonida_STREAMLINE_DIR` names the folder; without it the first of
+//! `LEONIDA_STREAMLINE_DIR` names the folder; without it the first of
 //! `<exe>\streamline` and `<exe>\dlss` that
-//! holds `sl.interposer.dll`. `leonida_STREAMLINE_VERIFY=0` skips the
-//! signature check of the interposer. `leonida_STREAMLINE_LOG=<folder>`:
-//! Streamline's own verbose log there. `leonida_SL_BUFFERS` (2..8, default 4):
+//! holds `sl.interposer.dll`. `LEONIDA_STREAMLINE_VERIFY=0` skips the
+//! signature check of the interposer. `LEONIDA_STREAMLINE_LOG=<folder>`:
+//! Streamline's own verbose log there. `LEONIDA_SL_BUFFERS` (2..8, default 4):
 //! back buffers of the swap chain while Streamline owns it.
 //!
 //! How many frames are generated follows the layer's frame generation
 //! setting (its menu: 2x to 6x), within what DLSS-G says this card gives.
 //! Anything missing leaves our plain present as it was, with a warning.
 //!
-//! With MFG Unlocker asked for (`leonida_MFG_UNLOCKER`), `leonida_FG_BACKEND` not
+//! With MFG Unlocker asked for (`LEONIDA_MFG_UNLOCKER`), `LEONIDA_FG_BACKEND` not
 //! set and Streamline's files found ([`find_runtime`]), `leonida run` picks
 //! this backend itself ([`prefer`]): the unlocker lets DLSS frame generation
 //! through only once Streamline has started (`slInit`, `slSetD3DDevice`),
 //! and refuses every creation on the `ngx` path (`0xBAD00001`).
 //!
-//! Without `leonida_FG_BACKEND=streamline` (or that pick) nothing of this module runs:
+//! Without `LEONIDA_FG_BACKEND=streamline` (or that pick) nothing of this module runs:
 //! [`init`] is not called, nothing is loaded, and every hook in
 //! `crate::host`, `crate::dlssfg` and `crate::reflex` sees it as off.
 
@@ -71,32 +71,32 @@ macro_rules! once {
 }
 
 /// Whether DLSS frame generation goes through Streamline: only with
-/// `leonida_FG_BACKEND=streamline` (or `sl`), or when `leonida run` picked it for
+/// `LEONIDA_FG_BACKEND=streamline` (or `sl`), or when `leonida run` picked it for
 /// MFG Unlocker ([`prefer`]). Else leonida's own NGX path, on Windows and
 /// under Wine alike.
 pub fn backend_streamline() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = asks_streamline(std::env::var_os("leonida_FG_BACKEND").as_deref());
+        let on = asks_streamline(std::env::var_os("LEONIDA_FG_BACKEND").as_deref());
         if on {
-            tracing::info!("frame generation: Streamline backend asked for (leonida_FG_BACKEND=streamline)");
+            tracing::info!("frame generation: Streamline backend asked for (LEONIDA_FG_BACKEND=streamline)");
         }
         on || PREFERRED.load(Acquire)
     })
 }
 
-/// `leonida_FG_BACKEND` names Streamline (`streamline` or `sl`), as
+/// `LEONIDA_FG_BACKEND` names Streamline (`streamline` or `sl`), as
 /// [`leonida_core::switch::word`] reads it.
 fn asks_streamline(value: Option<&std::ffi::OsStr>) -> bool {
     let backends = ["ngx", "streamline", "sl"];
-    let backend = leonida_core::switch::word_in("leonida_FG_BACKEND", value, &backends);
+    let backend = leonida_core::switch::word_in("LEONIDA_FG_BACKEND", value, &backends);
     matches!(backend, Some("streamline" | "sl"))
 }
 
 /// [`prefer`] was called.
 static PREFERRED: AtomicBool = AtomicBool::new(false);
 
-/// Picks the Streamline backend without `leonida_FG_BACKEND`: `leonida run` does
+/// Picks the Streamline backend without `LEONIDA_FG_BACKEND`: `leonida run` does
 /// when MFG Unlocker is asked for, the variable is not set and
 /// [`find_runtime`] found Streamline (the unlocker lets DLSS frame
 /// generation through only after Streamline's start). Call before the host
@@ -191,14 +191,14 @@ pub(crate) fn reflex_ready() -> bool {
 pub(crate) fn buffers() -> u32 {
     static N: OnceLock<u32> = OnceLock::new();
     *N.get_or_init(|| {
-        std::env::var("leonida_SL_BUFFERS").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (2..=8).contains(n)).unwrap_or(4)
+        std::env::var("LEONIDA_SL_BUFFERS").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (2..=8).contains(n)).unwrap_or(4)
     })
 }
 
-/// The folder Streamline is loaded from: `leonida_STREAMLINE_DIR`, else the
+/// The folder Streamline is loaded from: `LEONIDA_STREAMLINE_DIR`, else the
 /// first of the usual places that holds the interposer.
 pub fn dir() -> Option<PathBuf> {
-    if let Some(v) = std::env::var_os("leonida_STREAMLINE_DIR").filter(|v| !v.is_empty()) {
+    if let Some(v) = std::env::var_os("LEONIDA_STREAMLINE_DIR").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(v));
     }
     usual_dirs().into_iter().find(|d| d.join(INTERPOSER).is_file())
@@ -211,7 +211,7 @@ fn usual_dirs() -> Vec<PathBuf> {
         candidates.push(exe_dir.join("streamline"));
         candidates.push(exe_dir.join("dlss"));
     }
-    if let Some(dlss) = std::env::var_os("leonida_DLSS_PATH").filter(|v| !v.is_empty()) {
+    if let Some(dlss) = std::env::var_os("LEONIDA_DLSS_PATH").filter(|v| !v.is_empty()) {
         candidates.push(PathBuf::from(dlss));
     }
     candidates
@@ -234,7 +234,7 @@ pub struct MissingFile {
 /// verified here: [`init`] does both.
 pub fn find_runtime() -> Result<PathBuf, MissingFile> {
     let Some(dir) = dir().filter(|d| d.join(INTERPOSER).is_file()) else {
-        let searched = match std::env::var_os("leonida_STREAMLINE_DIR").filter(|v| !v.is_empty()) {
+        let searched = match std::env::var_os("LEONIDA_STREAMLINE_DIR").filter(|v| !v.is_empty()) {
             Some(v) => vec![PathBuf::from(v)],
             None => usual_dirs(),
         };
@@ -259,7 +259,7 @@ pub(crate) fn init() {
         match load_and_init() {
             Ok(()) => {}
             Err(why) => {
-                tracing::warn!("Streamline frame generation (leonida_FG_BACKEND=streamline): {why}; leonida's own present stays");
+                tracing::warn!("Streamline frame generation (LEONIDA_FG_BACKEND=streamline): {why}; leonida's own present stays");
                 let _ = WHY_NOT.set(why);
             }
         }
@@ -268,14 +268,14 @@ pub(crate) fn init() {
 
 fn load_and_init() -> Result<(), String> {
     let dir = dir().ok_or_else(|| {
-        format!("no {INTERPOSER} found (leonida_STREAMLINE_DIR, <exe>\\streamline, <exe>\\dlss)")
+        format!("no {INTERPOSER} found (LEONIDA_STREAMLINE_DIR, <exe>\\streamline, <exe>\\dlss)")
     })?;
     let path = std::path::absolute(dir.join(INTERPOSER)).map_err(|e| e.to_string())?;
     if !path.is_file() {
         return Err(format!("no {INTERPOSER} in {}", dir.display()));
     }
-    if std::env::var("leonida_STREAMLINE_VERIFY").is_ok_and(|v| v.trim() == "0") {
-        tracing::warn!("Streamline: the interposer's signature is not checked (leonida_STREAMLINE_VERIFY=0)");
+    if std::env::var("LEONIDA_STREAMLINE_VERIFY").is_ok_and(|v| v.trim() == "0") {
+        tracing::warn!("Streamline: the interposer's signature is not checked (LEONIDA_STREAMLINE_VERIFY=0)");
     } else {
         verify_signature(&path)?;
     }
@@ -286,7 +286,7 @@ fn load_and_init() -> Result<(), String> {
     let search_dirs = plugin_search_paths(&dir, dlss_dir.as_deref());
     let wide_dirs: Vec<Vec<u16>> = search_dirs.iter().map(|p| wide(p)).collect();
     let paths: Vec<*const u16> = wide_dirs.iter().map(|w| w.as_ptr()).collect();
-    let log_dir = std::env::var_os("leonida_STREAMLINE_LOG").filter(|v| !v.is_empty() && v != "0").map(PathBuf::from);
+    let log_dir = std::env::var_os("LEONIDA_STREAMLINE_LOG").filter(|v| !v.is_empty() && v != "0").map(PathBuf::from);
     let log_wide = log_dir.as_deref().map(wide);
     let features = [abi::FEATURE_DLSS_G, abi::FEATURE_REFLEX, abi::FEATURE_PCL];
     let preferences = abi::Preferences {
@@ -453,7 +453,7 @@ fn wide(path: &Path) -> Vec<u16> {
 
 /// Plugin and NGX feature search folders passed to `slInit`: Streamline's own
 /// folder always comes first (so Streamline loads its plugins from there),
-/// followed by the DLSS model folder (`leonida_DLSS_PATH` / `<exe>\dlss`) when
+/// followed by the DLSS model folder (`LEONIDA_DLSS_PATH` / `<exe>\dlss`) when
 /// distinct. Streamline's `sl.common` forwards all `paths_to_plugins` entries
 /// to `NVSDK_NGX_FeatureCommonInfo::PathListInfo` on `slSetD3DDevice`, so
 /// omitting the DLSS folder causes leonida's subsequent NGX DLSS Super Resolution
@@ -514,7 +514,7 @@ fn verify_signature(path: &Path) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "{} is not validly signed ({:#x}; leonida_STREAMLINE_VERIFY=0 skips the check)",
+            "{} is not validly signed ({:#x}; LEONIDA_STREAMLINE_VERIFY=0 skips the check)",
             path.display(),
             code as u32
         ))
@@ -1142,8 +1142,8 @@ mod tests {
 
     #[test]
     fn plugin_search_paths_includes_distinct_dlss_folder_second() {
-        let sl = Path::new(r"C:\leonida\bin\streamline");
-        let dlss = Path::new(r"C:\leonida\bin\dlss");
+        let sl = Path::new(r"C:\Leonida\bin\streamline");
+        let dlss = Path::new(r"C:\Leonida\bin\dlss");
         let paths = plugin_search_paths(sl, Some(dlss));
         assert_eq!(paths.len(), 2);
         assert!(same_path(&paths[0], sl));
@@ -1152,7 +1152,7 @@ mod tests {
 
     #[test]
     fn plugin_search_paths_deduplicates_same_folder_and_omits_none() {
-        let sl = Path::new(r"C:\leonida\bin\streamline");
+        let sl = Path::new(r"C:\Leonida\bin\streamline");
         let sl_variant = Path::new(r"c:/leonida/bin/streamline/");
         assert_eq!(plugin_search_paths(sl, Some(sl_variant)).len(), 1);
         assert_eq!(plugin_search_paths(sl, None).len(), 1);

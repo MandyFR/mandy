@@ -1,6 +1,6 @@
 //! Where the card's time goes: as zones in the profiler (builds that are
 //! its client, `leonida_tracy::ON`), and in any build with
-//! `leonida_CARD_TIMES` set as sums by what ran, printed with the frame
+//! `LEONIDA_CARD_TIMES` set as sums by what ran, printed with the frame
 //! line ([`report`]). Nothing otherwise.
 //!
 //! A host list recorded while a profiler is connected, or with the sums
@@ -63,7 +63,7 @@
 //! NVIDIA driver. What the copy queue costs the host queues is in the time
 //! their submissions stand behind a wait for it ([`behind`]).
 //!
-//! The sums (`leonida_CARD_TIMES`, [`times`]): each stretch between two
+//! The sums (`LEONIDA_CARD_TIMES`, [`times`]): each stretch between two
 //! timestamps is added to its mark's name when the list lands, by queue, and
 //! the frame line is followed by the heaviest forty. Dispatches go under
 //! their program, and with the sums on so do draws, under their pipeline's
@@ -120,12 +120,11 @@ pub(crate) const START: &str = "list start, before a draw or dispatch";
 /// hold otherwise.
 pub(crate) const AFTER_UPSCALER: &str = "the title's work behind its upscaler dispatch";
 
-/// Whether the card's time is summed by what ran (`leonida_CARD_TIMES` on, in
-/// the switch words of `leonida_core::switch`: `set leonida_CARD_TIMES=0 && ...`
-/// stores `"0 "`, which is off).
+/// Whether the card's time is summed by what ran (`LEONIDA_CARD_TIMES`
+/// set and not 0).
 pub(crate) fn times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| leonida_core::switch::on("leonida_CARD_TIMES"))
+    *ON.get_or_init(|| std::env::var("LEONIDA_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
 
 /// Whether lists take timestamps at all in this run.
@@ -938,7 +937,7 @@ fn between(queue: usize, late: u64) -> Gaps {
     gaps
 }
 
-/// With `leonida_CARD_TIMES`, behind the frame line: the card's time since
+/// With `LEONIDA_CARD_TIMES`, behind the frame line: the card's time since
 /// the last report by what ran, over the frames presented since. Per queue the sum of all
 /// stretches a frame and the marks full lists did not take; then the
 /// heaviest forty kinds of both queues with their milliseconds a frame,
@@ -1034,7 +1033,7 @@ pub(crate) fn report() {
     last_stage.sort_by(|a, b| b.1.total_cmp(&a.1));
     let draws: Vec<String> = last_stage.iter().take(30).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
     tracing::info!(
-        "the card's time by what ran (leonida_CARD_TIMES), per frame over {frames:.0} frames: graphics queue {:.2} ms in {} kinds, compute \
+        "the card's time by what ran (LEONIDA_CARD_TIMES), per frame over {frames:.0} frames: graphics queue {:.2} ms in {} kinds, compute \
          queue {:.2} ms in {} kinds, {:.1} marks not taken (list full); the heaviest as ms a frame (stretches a \
          frame, the longest stretch in ms): {}; the draws of all pipelines by their last stage's program (the pixel \
          program where there is one), the heaviest thirty of {} as ms a frame: {}",
@@ -1052,7 +1051,7 @@ pub(crate) fn report() {
     crate::descriptor::stage::ways::report(frames);
     if !stood.is_empty() {
         tracing::info!(
-            "the time submissions stood sent and not begun (leonida_CARD_TIMES), per frame over {frames:.0} frames, by the \
+            "the time submissions stood sent and not begun (LEONIDA_CARD_TIMES), per frame over {frames:.0} frames, by the \
              waits put on their queue ahead of them: {}",
             stood.join("; ")
         );
@@ -1079,13 +1078,13 @@ pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, 
 }
 
 /// A program's name in a mark: the name the names file gives its hash
-/// (`leonida_SHADER_NAMES`: a file of lines `hash<TAB>name`, read once),
+/// (`LEONIDA_SHADER_NAMES`: a file of lines `hash<TAB>name`, read once),
 /// else its stage and hash. With the sums on, the stage and hash follow a
 /// name: the sums are read to find a program by.
 pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
     static NAMES: OnceLock<std::collections::HashMap<String, String>> = OnceLock::new();
     let names = NAMES.get_or_init(|| {
-        let text = std::env::var_os("leonida_SHADER_NAMES").and_then(|path| std::fs::read_to_string(path).ok());
+        let text = std::env::var_os("LEONIDA_SHADER_NAMES").and_then(|path| std::fs::read_to_string(path).ok());
         text.iter()
             .flat_map(|t| t.lines())
             .filter_map(|line| {
@@ -1196,13 +1195,13 @@ mod owner_landed_tests {
 
     /// With a D3D12 device and the sums on (the switch is read once, so it
     /// is set for the whole process):
-    /// `leonida_CARD_TIMES=1 <leonida-gpu test binary> --ignored owner_landed`.
+    /// `LEONIDA_CARD_TIMES=1 <leonida-gpu test binary> --ignored owner_landed`.
     /// Without the switch nothing is taken and there is nothing to check.
     #[test]
-    #[ignore = "requires a D3D12 device and leonida_CARD_TIMES=1"]
+    #[ignore = "requires a D3D12 device and LEONIDA_CARD_TIMES=1"]
     fn a_list_its_owner_lands_is_summed_stretch_by_stretch_under_its_names() {
         if !times() {
-            eprintln!("skipped: leonida_CARD_TIMES is not set, so no list takes timestamps");
+            eprintln!("skipped: LEONIDA_CARD_TIMES is not set, so no list takes timestamps");
             return;
         }
         let host = crate::host::host().expect("a D3D12 device");

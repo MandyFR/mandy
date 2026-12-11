@@ -1,6 +1,6 @@
-//! Panels of text the layer draws over the frame it presents: the settings
-//! menu (`leonida_hle::settings`) in the middle, the performance panel
-//! ([`perf`]) in the top left corner, and the pipelines' progress
+//! Panels the layer draws over the frame it presents: the settings menu
+//! (`leonida_hle::settings`) in the middle, what F3 shows ([`perf`]: the fps
+//! pill or the full panel) in the top left corner, and the pipelines' progress
 //! (`crate::pipeline`) in the middle of the top, each shown and hidden on
 //! its own.
 //! Drawn on the host side, at the output size, after the title's frame is
@@ -14,10 +14,13 @@
 //! shown, the present reads one flag and nothing else is done; nothing runs
 //! on the recording threads.
 
+mod facts;
 mod font;
+pub(crate) mod frametime;
+pub(crate) mod panel;
 pub mod perf;
-mod painted;
-pub mod panels;
+pub(crate) mod pill;
+pub(crate) mod trainer;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -36,8 +39,6 @@ pub enum Tone {
     Now,
     /// "Takes effect at the next start".
     Later,
-    /// A colour of its own (the performance panel's memory pools).
-    Rgb([u8; 3]),
 }
 
 /// What a row is, which sets its height and its background.
@@ -50,14 +51,6 @@ pub enum Band {
     Selected,
     /// A thin row with a line across.
     Rule,
-    /// A bar graph across the row, oldest bar first, the newest against
-    /// the right margin: each bar's height (255 the row's) and colour.
-    /// Its spans are not drawn.
-    Bars(Vec<(u8, Tone)>),
-    /// A row of two lines' height whose first span is drawn at twice the
-    /// size (each of its characters takes two columns); the other spans
-    /// stand on its baseline.
-    Head,
     /// A thin bar across the row, `thick` pixels high before scaling, a
     /// pixel below the row's top: a dim track, the parts laid on it from
     /// the left (each's length in 65,535ths of the track, and its colour),
@@ -101,16 +94,13 @@ impl Panel {
     /// The panels lay their values against a width their English labels fit
     /// in; translated labels run longer ("não nomeada por nenhum pool" is 27
     /// columns of a 30-column panel), and a fixed width drew them under their
-    /// values. A head row's first span takes two columns a character.
+    /// values.
     pub fn fit(mut self, least: u16) -> Self {
         let edge = self.columns;
-        let width = |row: &Row, i: usize| {
-            let big = if row.band == Band::Head && i == 0 { 2 } else { 1 };
-            leonida_core::i18n::display_width(&row.spans[i].text) as u16 * big
-        };
+        let width = |row: &Row, i: usize| leonida_core::i18n::display_width(&row.spans[i].text) as u16;
         let mut wanted = edge.max(least);
         for row in &self.rows {
-            if matches!(row.band, Band::Bars(_) | Band::Meter { .. } | Band::Rule) {
+            if matches!(row.band, Band::Meter { .. } | Band::Rule) {
                 continue;
             }
             let mut spans: Vec<(u16, u16)> =
@@ -143,16 +133,17 @@ impl Panel {
 }
 
 /// A place a panel is drawn at, each with a panel of its own: the middle
-/// of the output (the menu's, [`show`]), its top left corner
-/// ([`show_in_corner`]) and the middle of its top ([`show_at_top`]).
+/// of the output (the menu's, [`show`]) and its top left corner
+/// ([`show_painted_in_corner`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Middle = 0,
     Corner = 1,
-    Top = 2,
+    /// The trainer menu (F4), against the right side ([`trainer`]).
+    Right = 2,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Right];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -166,11 +157,20 @@ struct Slot {
 /// solid each pixel is over the frame), or none if it does not fit.
 pub type Painter = std::sync::Arc<dyn Fn(u32, u32) -> Option<(u32, u32, Vec<[u8; 4]>)> + Send + Sync>;
 
+/// Called for a recorded picture only once its Present returned S_OK.
+pub type PresentAck = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+/// A middle painter with the input map for the exact pixels it produced.
+pub type TrackedPainter = std::sync::Arc<
+    dyn Fn(u32, u32) -> Option<(u32, u32, Vec<[u8; 4]>, PresentAck)> + Send + Sync
+>;
+
 /// What a place shows: a panel of text, or a picture painted by its owner.
 #[derive(Clone)]
 enum Content {
     Panel(Panel),
     Painted(Painter),
+    Tracked(TrackedPainter),
 }
 
 static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
@@ -212,6 +212,19 @@ pub fn show_painted(painter: Painter) {
     put_content(Place::Middle, Content::Painted(painter));
 }
 
+/// Shows an interactive picture in the middle. Rendering alone does not publish input.
+pub fn show_tracked(painter: TrackedPainter) {
+    put_content(Place::Middle, Content::Tracked(painter));
+}
+
+pub(crate) fn acknowledge(result: windows::core::HRESULT, ack: Option<PresentAck>) {
+    if result == windows::Win32::Foundation::S_OK
+        && let Some(ack) = ack
+    {
+        ack();
+    }
+}
+
 /// Shows no panel in the middle from the next present on.
 pub fn hide() {
     take_away(Place::Middle);
@@ -222,26 +235,35 @@ pub(crate) fn show_painted_in_corner(painter: Painter) {
     put_content(Place::Corner, Content::Painted(painter));
 }
 
-/// Shows `panel` in the top left corner from the next present on, in place
-/// of the one shown there.
-pub(crate) fn show_in_corner(panel: Panel) {
-    put(Place::Corner, panel);
-}
-
 /// Shows no panel in the corner from the next present on.
 pub(crate) fn hide_corner() {
     take_away(Place::Corner);
 }
 
-/// Shows `panel` in the middle of the top from the next present on, in
-/// place of the one shown there.
-pub(crate) fn show_at_top(panel: Panel) {
-    put(Place::Top, panel);
+/// Shows against the right side, from the next present on, the picture
+/// `painter` paints (the trainer menu's).
+pub(crate) fn show_painted_at_right(painter: Painter) {
+    put_content(Place::Right, Content::Painted(painter));
 }
 
-/// Shows no panel at the top from the next present on.
-pub(crate) fn hide_top() {
-    take_away(Place::Top);
+/// Shows nothing against the right side from the next present on.
+pub(crate) fn hide_right() {
+    take_away(Place::Right);
+}
+
+/// The distance from the output's edges of what F3 shows in the corner, on an
+/// output `height` lines high: the pill's or the panel's own.
+fn corner_margin(height: u32) -> u32 {
+    match perf::size() {
+        perf::Size::Medium => panel::margin(height),
+        _ => pill::margin(height),
+    }
+}
+
+/// Where a box `(w, h)` goes in an output `(width, height)`: in the upper
+/// left corner, `margin` from its edges (at the edge where it does not fit).
+fn corner_at((w, h): (u32, u32), (width, height): (u32, u32), margin: u32) -> (u32, u32) {
+    (margin.min(width.saturating_sub(w)), margin.min(height.saturating_sub(h)))
 }
 
 /// Whether a panel is to be drawn.
@@ -306,7 +328,6 @@ fn tone(tone: Tone) -> [u8; 3] {
         Tone::Fixed => [228, 182, 100],
         Tone::Now => [132, 204, 148],
         Tone::Later => [212, 170, 112],
-        Tone::Rgb(colour) => colour,
     }
 }
 
@@ -314,7 +335,6 @@ fn row_height(band: &Band, look: &Look) -> u32 {
     match band {
         Band::Title => TITLE_H,
         Band::Rule => RULE_H,
-        Band::Bars(_) | Band::Head => 2 * look.row,
         Band::Meter { thick, .. } => u32::from(*thick) + 3,
         Band::Plain | Band::Selected => look.row,
     }
@@ -381,9 +401,9 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         fill(width - one, 0, width, height, BORDER);
     }
     let mut y = top(panel, &look);
-    // Text, drawn once the bands are down: column, top before scaling, the
-    // glyphs' size (1, or 2 for a head row's first span), text, colour.
-    let mut texts: Vec<(u32, u32, u32, &str, [u8; 3])> = Vec::new();
+    // Text, drawn once the bands are down: column, top before scaling,
+    // text, colour.
+    let mut texts: Vec<(u32, u32, &str, [u8; 3])> = Vec::new();
     for row in &panel.rows {
         let rh = row_height(&row.band, &look);
         let (y0, y1) = (px(y), px(y + rh));
@@ -393,22 +413,6 @@ fn raster(panel: &Panel, look: Look) -> Picture {
             Band::Rule => {
                 let line = px(y + rh / 2);
                 fill(px(look.margin), line, width - px(look.margin), line + one, RULE);
-            }
-            Band::Bars(bars) => {
-                // A baseline, and the bars standing on it in slots of three
-                // (two of bar, one of gap) before scaling.
-                let (left, right) = (look.margin, w - look.margin);
-                let base = y + rh - 1;
-                fill(px(left), px(base), px(right), y1, RULE);
-                let shown = bars.len().min(((right - left) / 3) as usize);
-                let mut x = right - shown as u32 * 3;
-                for &(tall, tone_of) in &bars[bars.len() - shown..] {
-                    let bar = (u32::from(tall) * (rh - 2) / 255).max(u32::from(tall > 0));
-                    fill(px(x), px(base - bar), px(x + 2), px(base), tone(tone_of));
-                    x += 3;
-                }
-                y += rh;
-                continue;
             }
             Band::Meter { parts, mark, thick } => {
                 let (left, right) = (px(look.margin), px(w - look.margin));
@@ -429,28 +433,20 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 y += rh;
                 continue;
             }
-            Band::Plain | Band::Head => {}
+            Band::Plain => {}
         }
-        // Glyphs sit in the middle of their row. In a head row the first
-        // span's are twice the size and the others stand on its baseline (a
-        // glyph's is 14 of its 18 rows down).
-        let head = row.band == Band::Head;
-        let first = y + rh.saturating_sub(GLYPH_H * if head { 2 } else { 1 }) / 2;
-        for (n, span) in row.spans.iter().enumerate() {
-            let (big, at) = match (head, n) {
-                (true, 0) => (2, first),
-                (true, _) => (1, first + 14),
-                (false, _) => (1, first),
-            };
-            texts.push((u32::from(span.column), at, big, span.text.as_str(), tone(span.tone)));
+        // Glyphs sit in the middle of their row.
+        let first = y + rh.saturating_sub(GLYPH_H) / 2;
+        for span in &row.spans {
+            texts.push((u32::from(span.column), first, span.text.as_str(), tone(span.tone)));
         }
         y += rh;
     }
     let is_zh_tw = leonida_core::i18n::language() == "zh-TW";
-    for (column, top, big, text, colour) in texts {
+    for (column, top, text, colour) in texts {
         let mut col = column;
         for c in text.chars() {
-            let cw = leonida_core::i18n::char_width(c) as u32 * big;
+            let cw = leonida_core::i18n::char_width(c) as u32;
             if col + cw > u32::from(panel.columns) {
                 break;
             }
@@ -460,12 +456,12 @@ fn raster(panel: &Panel, look: Look) -> Picture {
             }
             if c.is_ascii() {
                 let glyph = font::glyph(c);
-                let left = look.margin + col * CELL_W + big;
+                let left = look.margin + col * CELL_W + 1;
                 // The picture's pixels for one of the glyph's.
-                let k = look.scale * big as f32;
+                let k = look.scale;
                 let (x0, y0) = (px(left), px(top));
-                let x1 = px(left + glyph[0].len() as u32 * big).min(width);
-                let y1 = px(top + GLYPH_H * big).min(height);
+                let x1 = px(left + glyph[0].len() as u32).min(width);
+                let y1 = px(top + GLYPH_H).min(height);
                 for y in y0..y1 {
                     let (v0, v1) = ((y - y0) as f32 / k, (y + 1 - y0) as f32 / k);
                     for x in x0..x1 {
@@ -493,7 +489,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 let left = look.margin + col * CELL_W;
                 let (x0, y0) = (px(left), px(top));
                 let cell_w_px = px(cw * CELL_W).max(1);
-                let cell_h_px = px(GLYPH_H * big).max(1);
+                let cell_h_px = px(GLYPH_H).max(1);
                 if let Some(mask) = font::rasterize_unicode(c, cell_w_px, cell_h_px, is_zh_tw) {
                     let x1 = (x0 + cell_w_px).min(width);
                     let y1 = (y0 + cell_h_px).min(height);
@@ -613,7 +609,7 @@ fn picture(
     output: (u32, u32),
     squeeze_by: (f32, f32),
     draw: impl FnOnce(&Panel) -> Option<(Picture, u32)>,
-) -> Option<(u64, Picture, u32)> {
+) -> Option<(u64, Picture, u32, Option<PresentAck>)> {
     let (number, panel) = {
         let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
         let (number, panel) = panel.as_ref()?;
@@ -622,21 +618,26 @@ fn picture(
         }
         (*number, panel.clone())
     };
-    match panel {
+    let (width, height, pixels, ack) = match panel {
         Content::Panel(panel) => {
             let (picture, inset) = draw(&panel)?;
-            Some((number, picture, inset))
+            return Some((number, picture, inset, None));
         }
         Content::Painted(paint) => {
-            let (width, height, pixels) = paint(output.0, output.1)?;
-            if width == 0 || height == 0 || pixels.len() != (width * height) as usize {
-                return None;
-            }
-            let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
-            let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
-            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
+            let (w, h, pixels) = paint(output.0, output.1)?;
+            (w, h, pixels, None)
         }
+        Content::Tracked(paint) => {
+            let (w, h, pixels, ack) = paint(output.0, output.1)?;
+            (w, h, pixels, Some(ack))
+        }
+    };
+    if width == 0 || height == 0 || pixels.len() != width.checked_mul(height)? as usize {
+        return None;
     }
+    let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
+    let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
+    Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0, ack))
 }
 
 /// `picture` made `fx` as wide and `fy` as high, each pixel the mean of what it covers:
@@ -701,6 +702,14 @@ fn squeeze(picture: Picture, fx: f32, fy: f32) -> Picture {
         None => resample(&picture.pixels, (w, h), (nw, nh)),
     };
     Picture { width: nw as u32, height: nh as u32, pixels, rgba }
+}
+
+/// How much narrower and lower than an output `width` x `height` a painted
+/// picture is shown, 1.0 each when the window has the output's shape: what a
+/// point of the window goes back through to fall on the picture.
+pub fn painted_squeeze(width: u32, height: u32) -> (f32, f32) {
+    let sq = squeeze_of(width, height);
+    (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0)
 }
 
 /// How much narrower (or lower) a panel is drawn on an output `width` x `height`, so that
@@ -778,22 +787,23 @@ float4 shade(float4 at : SV_Position) : SV_Target {
     // SAFETY: as above.
     unsafe impl Sync for Pass {}
 
-    fn pass(host: &Host) -> Option<&'static Pass> {
-        static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-        PASS.get_or_init(|| {
-            let made = || -> windows::core::Result<Pass> {
-                let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-                let ps = crate::host::compile(SOURCE, s!("shade"), s!("ps_5_1"))?;
-                // SAFETY: the root signature is inside the pixel shader.
-                let root: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, &ps[..])? };
-                Ok(Pass { root, vs, ps, made: Mutex::default() })
-            };
-            made().inspect_err(|e| tracing::warn!(error = %e, "overlay: no blend pass, the menu is drawn solid")).ok()
-        })
-        .as_ref()
+    fn make_pass(device: &ID3D12Device) -> windows::core::Result<Pass> {
+        let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
+        let ps = crate::host::compile(SOURCE, s!("shade"), s!("ps_5_1"))?;
+        // SAFETY: the root signature is inside the pixel shader.
+        let root = unsafe { device.CreateRootSignature(0, &ps[..])? };
+        Ok(Pass { root, vs, ps, made: Mutex::default() })
     }
 
-    fn pipeline(host: &Host, pass: &Pass, format: DXGI_FORMAT) -> Option<ID3D12PipelineState> {
+    fn pass(host: &Host) -> Option<&'static Pass> {
+        static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+        PASS.get_or_init(|| make_pass(&host.device)
+            .inspect_err(|e| tracing::warn!(error = %e, "overlay: no blend pass, the menu is drawn solid"))
+            .ok())
+            .as_ref()
+    }
+
+    fn pipeline(device: &ID3D12Device, pass: &Pass, format: DXGI_FORMAT) -> Option<ID3D12PipelineState> {
         let mut made = pass.made.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, p)) = made.iter().find(|m| m.0 == format.0) {
             return p.clone();
@@ -833,7 +843,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 ..Default::default()
             };
-            host.device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc)
+            device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc)
         }
         .inspect_err(|e| tracing::warn!(error = %e, format = format.0, "overlay: no blend pipeline for this format"))
         .ok();
@@ -848,7 +858,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
 
     /// Whether a picture can be blended over a back buffer of `format`.
     pub(super) fn ready(host: &Host, format: DXGI_FORMAT) -> bool {
-        takes(format) && pass(host).is_some_and(|p| pipeline(host, p, format).is_some())
+        takes(format) && pass(host).is_some_and(|p| pipeline(&host.device, p, format).is_some())
     }
 
     /// Records `picture` (RGBA rows `pitch` bytes apart, `size` pixels)
@@ -869,11 +879,28 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             return false;
         }
         let Some(pass) = pass(host) else { return false };
-        let Some(pipeline) = pipeline(host, pass, format) else { return false };
+        let Some(pipeline) = pipeline(&host.device, pass, format) else { return false };
         let rtv = host.rtv(0, Some(back), None);
         let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
         let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active());
         let words = [at.0, at.1, pitch, linear, size.0.max(1), size.1.max(1), pq, crate::hdr::paper_white().to_bits()];
+        record_draw(list, back, picture, rtv, pass, &pipeline, (width, height), words);
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_draw(
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        picture: &ID3D12Resource,
+        rtv: D3D12_CPU_DESCRIPTOR_HANDLE,
+        pass: &Pass,
+        pipeline: &ID3D12PipelineState,
+        (width, height): (u32, u32),
+        words: [u32; 8],
+    ) {
+        let at = (words[0], words[1]);
+        let size = (words[4], words[5]);
         let rect = RECT {
             left: at.0 as i32,
             top: at.1 as i32,
@@ -884,7 +911,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         unsafe {
             list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
             list.SetGraphicsRootSignature(&pass.root);
-            list.SetPipelineState(&pipeline);
+            list.SetPipelineState(pipeline);
             list.SetGraphicsRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
             list.SetGraphicsRootShaderResourceView(1, picture.GetGPUVirtualAddress());
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
@@ -901,9 +928,30 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             list.DrawInstanced(3, 1, 0, 0);
             list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
         }
-        true
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_offscreen(
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        upload: &ID3D12Resource,
+        rtv: D3D12_CPU_DESCRIPTOR_HANDLE,
+        output: (u32, u32),
+        at: (u32, u32),
+        size: (u32, u32),
+    ) -> (ID3D12RootSignature, ID3D12PipelineState) {
+        let pass = make_pass(device).expect("compile the production overlay blend shader");
+        let pso = pipeline(device, &pass, DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
+        let words = [at.0, at.1, size.0 * 4, 0, size.0, size.1, 0, 0];
+        record_draw(list, back, upload, rtv, &pass, &pso, output, words);
+        (pass.root, pso)
     }
 }
+
+#[cfg(test)]
+mod hardware;
 
 /// The copy of the drawn panel into the back buffer (D3D12).
 mod copy {
@@ -912,7 +960,7 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of};
+    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, corner_at, corner_margin, encode, picture, raster, scale, size, squeeze, squeeze_of};
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -927,6 +975,12 @@ mod copy {
         inset: u32,
         /// The buffer holds RGBA blended over the frame, not a texture copied.
         blend: bool,
+        ack: Option<super::PresentAck>,
+    }
+
+    pub(crate) struct Recorded {
+        pub(crate) keep: Vec<ID3D12Resource>,
+        pub(crate) ack: Option<super::PresentAck>,
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
@@ -969,14 +1023,20 @@ mod copy {
         format: DXGI_FORMAT,
         width: u32,
         height: u32,
-    ) -> Option<Vec<ID3D12Resource>> {
+    ) -> Option<Recorded> {
         let texel = texel(format)?;
-        let buffers: Vec<ID3D12Resource> = PLACES
-            .iter()
-            .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
-            .collect();
-        (!buffers.is_empty()).then_some(buffers)
+        let mut recorded = Recorded { keep: Vec::new(), ack: None };
+        for place in PLACES {
+            if SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire)
+                && let Some((buffer, ack)) = record_one(host, list, back, format, texel, width, height, place)
+            {
+                recorded.keep.push(buffer);
+                if place == Place::Middle {
+                    recorded.ack = ack;
+                }
+            }
+        }
+        (!recorded.keep.is_empty()).then_some(recorded)
     }
 
     /// [`record`] for the panel at `place`.
@@ -990,14 +1050,14 @@ mod copy {
         width: u32,
         height: u32,
         place: Place,
-    ) -> Option<ID3D12Resource> {
+    ) -> Option<(ID3D12Resource, Option<super::PresentAck>)> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let sq = squeeze_of(width, height);
         let output = (width, height, format.0, sq);
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false });
+        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false, ack: None });
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
         let draw = |panel: &Panel| {
             let (picture, inset) = match place {
@@ -1006,7 +1066,7 @@ mod copy {
                     (s > 0).then_some(())?;
                     (raster(panel, Look::menu(s)), 0)
                 }
-                Place::Corner | Place::Top => {
+                Place::Corner | Place::Right => {
                     let look = Look::corner(corner_scale(height));
                     let (w, h) = size(panel, &look);
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
@@ -1015,7 +1075,7 @@ mod copy {
             };
             Some((squeeze(picture, fx, fy), inset))
         };
-        if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
+        if let Some((number, picture, inset, ack)) = picture(place, d.number, (width, height), (fx, fy), draw) {
             if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
                 let pitch = u64::from(picture.width) * 4;
                 let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
@@ -1035,7 +1095,9 @@ mod copy {
                 d.number = number;
                 d.inset = 0;
                 d.blend = true;
-                return blended(host, list, back, format, width, height, d, place);
+                d.ack = ack;
+                return blended(host, list, back, format, width, height, d, place)
+                    .map(|buffer| (buffer, d.ack.clone()));
             }
             d.blend = false;
             let pitch = (picture.width as u64 * texel.bytes() as u64)
@@ -1057,9 +1119,11 @@ mod copy {
             d.buffer = Some((resource, footprint));
             d.number = number;
             d.inset = inset;
+            d.ack = ack;
         }
         if d.blend {
-            return blended(host, list, back, format, width, height, d, place);
+            return blended(host, list, back, format, width, height, d, place)
+                .map(|buffer| (buffer, d.ack.clone()));
         }
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
@@ -1069,8 +1133,8 @@ mod copy {
         }
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
-            Place::Top => ((width - f.Width) / 2, inset),
+            Place::Corner => corner_at((f.Width, f.Height), (width, height), inset),
+            Place::Right => super::trainer::place(super::trainer::scale(height), (f.Width, f.Height), (width, height)),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1088,7 +1152,7 @@ mod copy {
         // holds the footprint at (x, y); the caller keeps the buffer until
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some(buffer.clone())
+        Some((buffer.clone(), d.ack.clone()))
     }
 
     /// The painted picture in `d`, blended over the middle of the output.
@@ -1108,7 +1172,8 @@ mod copy {
             return None;
         }
         let at = match place {
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
+            Place::Corner => corner_at((f.Width, f.Height), (width, height), corner_margin(height)),
+            Place::Right => super::trainer::place(super::trainer::scale(height), (f.Width, f.Height), (width, height)),
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
@@ -1161,24 +1226,39 @@ mod tests {
     }
 
     #[test]
+    fn f3s_picture_stands_in_the_upper_left_corner_at_its_margin() {
+        assert_eq!(super::corner_at((300, 100), (1920, 1080), 28), (28, 28));
+        // At the edge where it does not fit with the margin.
+        assert_eq!(super::corner_at((1900, 1070), (1920, 1080), 28), (20, 10));
+        assert_eq!(super::corner_at((2000, 1200), (1920, 1080), 28), (0, 0));
+    }
+
+    #[test]
     fn the_width_does_not_fall_under_the_least_asked() {
         let panel = Panel { columns: 30, rows: vec![row(&[(0, "RAM"), (24, "6.3 GB")])] }.fit(33);
         assert_eq!(panel.columns, 33);
         assert_eq!(columns(&panel.rows[0]), [0, 27]);
     }
+}
+
+#[cfg(test)]
+mod acknowledgement_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use windows::Win32::Foundation::{E_FAIL, S_FALSE, S_OK};
 
     #[test]
-    fn a_head_rows_large_figure_counts_twice() {
-        let head = Row {
-            band: Band::Head,
-            spans: vec![
-                Span { column: 0, text: "144".into(), tone: Tone::Heading },
-                Span { column: 7, text: "(288)".into(), tone: Tone::Text },
-                Span { column: 13, text: "fps".into(), tone: Tone::Dim },
-                Span { column: 23, text: "6.9 ms".into(), tone: Tone::Value },
-            ],
+    fn only_a_successful_visible_present_publishes_the_recorded_map() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let ack: PresentAck = {
+            let hits = hits.clone();
+            Arc::new(move || { hits.fetch_add(1, Ordering::Relaxed); })
         };
-        let panel = Panel { columns: 29, rows: vec![head] }.fit(0);
-        assert_eq!(panel.columns, 29);
+        acknowledge(E_FAIL, Some(ack.clone()));
+        acknowledge(S_FALSE, Some(ack.clone()));
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+        acknowledge(S_OK, Some(ack));
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
     }
 }

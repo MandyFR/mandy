@@ -2,134 +2,7 @@
 //! the build is `leonida_game::hooks`, the detours are the loader's, and
 //! what a hook learns goes to the graphics side.
 
-use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-
-static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
-static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
-static FALLBACKS: AtomicU64 = AtomicU64::new(0);
-static FAST_HITS: AtomicU64 = AtomicU64::new(0);
-static SPIN_HITS: AtomicU64 = AtomicU64::new(0);
-static WAKE_HITS: AtomicU64 = AtomicU64::new(0);
-static TIMEOUT_HITS: AtomicU64 = AtomicU64::new(0);
-static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
-
-/// Installs the native fence wait on the supported retail build unless disabled via leonida_OPT_FENCE_WAIT=0.
-pub fn fence_wait(blake3_hex: &str, base: usize) {
-    if !leonida_hle::opt_fence_wait() {
-        return;
-    }
-    let Some(hook) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.fence_wait) else {
-        tracing::debug!("hook: fence wait is unavailable for this build");
-        return;
-    };
-    DEFAULT_COMPARE.store(base + hook.default_compare, Ordering::Relaxed);
-    let f = hook.wait;
-    // SAFETY: this build's entry and signature are known, and the title
-    // has not started yet.
-    match unsafe {
-        leonida_loader::detour(
-            base + f.rva, f.entry, f.rip_relative, fence_wait_detour as *const () as usize, &FENCE_WAIT_ORIG,
-        )
-    } {
-        Ok(()) => tracing::info!("hook: installed title fence wait"),
-        Err(error) => tracing::warn!(%error, "hook: could not install title fence wait"),
-    }
-}
-
-#[repr(C)]
-struct FenceDesc {
-    context: usize,
-    compare: usize,
-}
-
-/// Safety-net `WaitOnAddress` timeout in `fence_wait_detour`. `fence::set()`
-/// wakes waiters immediately via `WakeByAddressAll`, so this ceiling only
-/// bounds recovery from an unexpected missed wake; 25 ms avoids 1 ms OS timer
-/// wakeups on every 16-35 ms GPU-bound frame.
-const FENCE_WAIT_TIMEOUT_MS: u32 = 25;
-
-fn fence_reached(observed: u64, expected: u64) -> bool {
-    observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
-}
-
-extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *const FenceDesc, mode: u8) {
-    let fallback = || {
-        FALLBACKS.fetch_add(1, Ordering::Relaxed);
-        type Original = extern "system" fn(*const c_void, u64, *const FenceDesc, u8);
-        // SAFETY: the installed detour saved the original with this ABI.
-        let original: Original = unsafe { std::mem::transmute(FENCE_WAIT_ORIG.load(Ordering::Acquire)) };
-        original(obj, expected, desc, mode);
-    };
-    if obj.is_null() || desc.is_null() {
-        return fallback();
-    }
-    // SAFETY: the title passes a live descriptor for this call.
-    let desc = unsafe { &*desc };
-    if desc.context != 0 || desc.compare != DEFAULT_COMPARE.load(Ordering::Relaxed) {
-        return fallback();
-    }
-    type Address = extern "system" fn(*const c_void) -> u64;
-    // SAFETY: the title's live fence object has an address method at slot 12.
-    let get_address: Address = unsafe {
-        let vtable = *obj.cast::<*const usize>();
-        std::mem::transmute(*vtable.add(0x60 / size_of::<usize>()))
-    };
-    let addr = get_address(obj);
-    if addr == 0 || addr & 7 != 0 {
-        return fallback();
-    }
-    // SAFETY: the fence owns this aligned qword throughout the call.
-    let value = unsafe { &*(addr as *const AtomicU64) };
-    let mut observed = value.load(Ordering::Acquire);
-    if observed == u64::MAX {
-        return fallback();
-    }
-    if fence_reached(observed, expected) {
-        FAST_HITS.fetch_add(1, Ordering::Relaxed);
-        return;
-    }
-    for _ in 0..64 {
-        std::hint::spin_loop();
-        observed = value.load(Ordering::Acquire);
-        if observed == u64::MAX {
-            return fallback();
-        }
-        if fence_reached(observed, expected) {
-            SPIN_HITS.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-    }
-    loop {
-        // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
-        let woken = unsafe {
-            leonida_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, FENCE_WAIT_TIMEOUT_MS)
-        };
-        observed = value.load(Ordering::Acquire);
-        if observed == u64::MAX {
-            return fallback();
-        }
-        if fence_reached(observed, expected) {
-            let hit = if woken { &WAKE_HITS } else { &TIMEOUT_HITS };
-            let hits = hit.fetch_add(1, Ordering::Relaxed) + 1;
-            if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits.is_multiple_of(4096) {
-                tracing::info!(
-                    fast_hits = FAST_HITS.load(Ordering::Relaxed),
-                    spin_hits = SPIN_HITS.load(Ordering::Relaxed),
-                    wake_hits = WAKE_HITS.load(Ordering::Relaxed),
-                    timeout_hits = TIMEOUT_HITS.load(Ordering::Relaxed),
-                    timeouts = TIMEOUTS.load(Ordering::Relaxed),
-                    fallbacks = FALLBACKS.load(Ordering::Relaxed),
-                    "hook: title fence wait counters"
-                );
-            }
-            return;
-        }
-        if !woken {
-            TIMEOUTS.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-}
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Patches the title's constant buffer uploads in the image at `base` to
 /// allocate on 256 bytes of the transient pool, if it is a build we have
@@ -168,26 +41,19 @@ pub fn constant_uploads(blake3_hex: &str, base: usize) {
 
 /// Whether the title is in its mode without an audio output, as the last
 /// [`audio_output_mode`] saw it.
-static AUDIO_NO_OUTPUT: AtomicBool = AtomicBool::new(false);
-
-fn should_report_audio_change(last: &AtomicBool, no_output: bool, ending: bool) -> bool {
-    let was = last.swap(no_output, Ordering::Relaxed);
-    was != no_output && !ending
-}
+static AUDIO_NO_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Entered at `aud_engine_set_no_output_q(engine, on)`: says when the title
 /// gives up on an audio output, and when it has one again after that.
 unsafe extern "C" fn audio_output_mode(regs: *mut leonida_loader::callhook::Regs) {
     // SAFETY: the thunk passes its saved registers.
     let on = unsafe { (*regs).rdx } & 0xFF != 0;
-    if !should_report_audio_change(&AUDIO_NO_OUTPUT, on, leonida_hle::modules::lifecycle::title_ending()) {
-        return;
-    }
-    if on {
+    let was = AUDIO_NO_OUTPUT.swap(on, Ordering::Relaxed);
+    if on && !was {
         tracing::warn!(
             "audio: the title found no audio output it could use and runs without sound (it may stay silent until the playback device changes or the game restarts)"
         );
-    } else {
+    } else if !on && was {
         tracing::info!("audio: the title has an output again");
     }
 }
@@ -475,13 +341,42 @@ mod ui_pool_tests {
     }
 }
 
+#[cfg(test)]
+mod alias_pool_tests {
+    use super::ALIAS_PAGES;
+
+    #[test]
+    fn alias_pool_count_survives_the_titles_32_bit_shift() {
+        // The page allocation does `mov ecx, count; shl ecx, 16` and then
+        // asks for `(bytes + 0xFFFF) >> 16` pages: the count must come back.
+        let bytes = ALIAS_PAGES.checked_mul(1 << 16).expect("count fits the title's 32-bit bytes");
+        assert_eq!((u64::from(bytes) + 0xFFFF) >> 16, u64::from(ALIAS_PAGES));
+        // The most bytes of aliased resources at one step seen on Series X
+        // at 3840x2160 with every quality option at ultra (the placer's rax
+        // at its break, +0x2473E88).
+        assert!(u64::from(ALIAS_PAGES) << 16 >= 0x975D_0000);
+    }
+
+    #[test]
+    fn alias_pool_page_table_fits_one_near_block() {
+        // The page table moved near the image holds eight bytes a page.
+        assert!(ALIAS_PAGES as usize * 8 <= 512 << 10);
+    }
+}
+
 /// The write-combined heap's size given to the title in place of the
 /// console's: the most its allocator's u32 offsets hold, on the heap's
 /// 2 MiB pages.
 const WC_HEAP: u64 = 0xF000_0000;
-/// The alias pool's pages given to the title in place of the console's
-/// (2 GiB): the title turns the count into bytes in 32 bits.
-const ALIAS_PAGES: u32 = 0x8000;
+/// The alias pool's pages given to the title in place of the console's:
+/// the most the title's count holds, since its page allocation turns the
+/// count into bytes with a 32-bit `shl 16` (4 GiB less one page). The
+/// pages are a reserved section never committed (`leonida_hle`
+/// `alias_pool_pages`), so the count costs addresses, not memory. 2 GiB
+/// (0x8000) was not enough on Series X at 3840x2160 with every quality
+/// option at ultra: the placer (title+0x2473E20) wanted 0x975D0000 bytes
+/// and broke at title+0x2473E88 (`0x80000003`) on every start.
+const ALIAS_PAGES: u32 = 0xFFFF;
 
 /// `xmem_extheap_alloc_vfn` and `xmem_extheap_free_vfn` as they were.
 static WC_HEAP_ALLOC: AtomicUsize = AtomicUsize::new(0);
@@ -642,7 +537,8 @@ pub fn capacities(blake3_hex: &str, base: usize) {
     if pages > 0 {
         leonida_hle::alias_pool_pages(ALIAS_PAGES as usize);
     }
-    tracing::debug!(
+    // At info: the one line that tells which pool a crash at title+0x2473e88 had.
+    tracing::info!(
         "hook: alias pool of {ALIAS_PAGES:#x} pages ({} MiB) in {pages} of {} console models' counts, its page table moved to {table:#x}",
         ALIAS_PAGES as usize >> 4,
         c.alias_pages.len()
@@ -1366,24 +1262,26 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
 static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
 
 /// In place of `frame_render_phases_create()`: the function, which ends
-/// with the title's own wait for all its pipeline jobs, then the layer's
-/// wait for the host pipelines of what it created
-/// (`leonida_gpu::pipeline`, `make::wait_until_all_made`).
+/// with the title's own wait for all its pipeline jobs, then the layer is
+/// told the render phases are built (`leonida_gpu::pipeline`,
+/// `make::render_phases_built`; nothing waits there).
 extern "system" fn phases_created() -> u64 {
     // SAFETY: the function as it was; it takes no argument.
     let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
     let result = original();
-    leonida_hle::modules::d3d12x::wait_until_all_made();
+    leonida_hle::modules::d3d12x::render_phases_built();
     result
 }
 
 /// Detours the routine that builds the title's render phases in the image
-/// at `base`, if it is a build we have it for: the title then waits there
-/// for the host pipelines too, and its world does not start before they
-/// are made. Call before the title runs.
+/// at `base`, if it is a build we have it for: the layer then knows when
+/// the title's world is loaded (`LEONIDA_KEEP_WORLD_LOAD`,
+/// `LEONIDA_QUAD_PREWARM`). Call before the title runs.
 pub fn render_phases_create(blake3_hex: &str, base: usize) {
-    const WITHOUT: &str = "a first run's world starts while its pipelines are still being made";
-    let Some(f) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases_create) else {
+    const WITHOUT: &str =
+        "the end of the world's load is not known (LEONIDA_KEEP_WORLD_LOAD, LEONIDA_QUAD_PREWARM)";
+    let Some(f) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases_create)
+    else {
         tracing::warn!("hook: none for this build (frame_render_phases_create): {WITHOUT}");
         return;
     };
@@ -1392,7 +1290,10 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
     match unsafe { leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, phases_created as *const () as usize, &PHASES_CREATE) } {
         Ok(()) => {
             leonida_hle::modules::d3d12x::render_phases_hooked();
-            tracing::debug!("hook: frame_render_phases_create at title+{:#x} (held until every pipeline is made)", f.rva)
+            tracing::debug!(
+                "hook: frame_render_phases_create at title+{:#x} (render phases built)",
+                f.rva
+            )
         }
         Err(e) => tracing::warn!("hook: frame_render_phases_create at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
     }
@@ -2114,7 +2015,7 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
 
 /// Detours only `frame_upscaler_pick_mode` in the image at `base` so that
 /// Series S falls back from FidelityFX (7) to the title's own TAA2 (6)
-/// when no PC upscaler is active (`leonida_UPSCALER=off` or none ready).
+/// when no PC upscaler is active (`LEONIDA_UPSCALER=off` or none ready).
 pub fn upscaler_mode_pick_only(base: usize, mode: &leonida_game::hooks::UpscalerMode) -> bool {
     if PICK_MODE.load(Ordering::Acquire) != 0 {
         return true;
@@ -2140,7 +2041,7 @@ pub fn upscaler_mode_pick_only(base: usize, mode: &leonida_game::hooks::Upscaler
 }
 
 /// Detours the title's upscaler pick in the image at `base` so that the
-/// FidelityFX path is taken (`leonida_UPSCALER`), and that path's render size;
+/// FidelityFX path is taken (`LEONIDA_UPSCALER`), and that path's render size;
 /// false if not placed, which leaves the pick as it was. Call before the
 /// title runs.
 pub fn upscaler_mode(base: usize, mode: &leonida_game::hooks::UpscalerMode) -> bool {
@@ -2152,7 +2053,7 @@ pub fn upscaler_mode(base: usize, mode: &leonida_game::hooks::UpscalerMode) -> b
     // `base`, and no title code runs yet.
     match unsafe { leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &FSR_RENDER_SIZE) } {
         Ok(()) => tracing::debug!(
-            "hook: frame_upscaler_fsr_render_size at title+{:#x} (leonida_UPSCALER): the settings' part of the output size",
+            "hook: frame_upscaler_fsr_render_size at title+{:#x} (LEONIDA_UPSCALER): the settings' part of the output size",
             f.rva
         ),
         Err(e) => {
@@ -2168,7 +2069,7 @@ pub fn upscaler_mode(base: usize, mode: &leonida_game::hooks::UpscalerMode) -> b
     match unsafe { leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) } {
         Ok(()) => {
             tracing::debug!(
-                "hook: frame_upscaler_pick_mode at title+{:#x} (leonida_UPSCALER): the FidelityFX path, answered by DLSS or FSR",
+                "hook: frame_upscaler_pick_mode at title+{:#x} (LEONIDA_UPSCALER): the FidelityFX path, answered by DLSS or FSR",
                 f.rva
             );
             // The frame reset last: a change of the settings while the
@@ -2180,7 +2081,7 @@ pub fn upscaler_mode(base: usize, mode: &leonida_game::hooks::UpscalerMode) -> b
                 Ok(()) => {
                     leonida_hle::dlss::reset_hooked(base + mode.reset_request);
                     tracing::debug!(
-                        "hook: frame_reset_cb_output_render_size at title+{:#x} (leonida_UPSCALER): the settings' \
+                        "hook: frame_reset_cb_output_render_size at title+{:#x} (LEONIDA_UPSCALER): the settings' \
                          upscaler and render size taken at the title's frame reset",
                         f.rva
                     );
@@ -2481,7 +2382,7 @@ pub fn rain_height_range(blake3_hex: &str, base: usize) {
 /// Detours the title's settings apply and its settings manager's update
 /// in the image at `base`, if it is a build we have them for: the layer's
 /// settings (the settings file and the menu, `leonida_hle::settings`,
-/// among them the frame-rate cap of `leonida_FRAME_RATE`) reach the title
+/// among them the frame-rate cap of `LEONIDA_FRAME_RATE`) reach the title
 /// at its own points. Call before the title runs, after the settings are
 /// loaded.
 pub fn settings(blake3_hex: &str, base: usize) {
@@ -3055,37 +2956,7 @@ pub fn speech(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{FENCE_WAIT_TIMEOUT_MS, fence_reached, map_upscaler_mode, should_report_audio_change};
-    use std::sync::atomic::AtomicBool;
-
-    #[test]
-    fn fence_wait_uses_the_titles_wrapping_comparison() {
-        assert!(fence_reached(42, 42));
-        assert!(!fence_reached(41, 42));
-        assert!(fence_reached(1, u64::MAX - 1));
-        assert!(!fence_reached(0x0080_0000_0000_0000, 0));
-    }
-
-    #[test]
-    fn fence_wait_timeout_avoids_1ms_timer_polling_and_stays_bounded() {
-        const {
-            assert!(FENCE_WAIT_TIMEOUT_MS >= 16);
-            assert!(FENCE_WAIT_TIMEOUT_MS <= 100);
-        }
-    }
-
-    #[test]
-    fn audio_output_changes_during_play_are_reported_once_and_shutdown_is_quiet() {
-        let no_output = AtomicBool::new(false);
-        assert!(!should_report_audio_change(&no_output, false, false));
-        assert!(should_report_audio_change(&no_output, true, false));
-        assert!(!should_report_audio_change(&no_output, true, false));
-        assert!(should_report_audio_change(&no_output, false, false));
-        assert!(!should_report_audio_change(&no_output, true, true));
-
-        let already_silent = AtomicBool::new(true);
-        assert!(!should_report_audio_change(&already_silent, false, true));
-    }
+    use super::map_upscaler_mode;
 
     #[test]
     fn map_upscaler_mode_handles_series_s_fallback_and_pc_upscaler() {

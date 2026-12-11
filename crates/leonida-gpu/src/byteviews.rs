@@ -21,7 +21,7 @@
 //! it every buffer view is made that way; where it has not (vkd3d-proton),
 //! by element as before.
 //!
-//! `leonida_BYTE_VIEWS=0` makes every buffer view by element, as on a device
+//! `LEONIDA_BYTE_VIEWS=0` makes every buffer view by element, as on a device
 //! without them, so a device removal that goes with this path can be told
 //! from one that does not (a view ending past 4 GiB is then refused again).
 
@@ -70,9 +70,9 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
     static BY_OFFSET: OnceLock<Option<ByOffset>> = OnceLock::new();
     BY_OFFSET
         .get_or_init(|| {
-            if std::env::var("leonida_BYTE_VIEWS").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
+            if std::env::var("LEONIDA_BYTE_VIEWS").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
                 tracing::info!(
-                    "buffer views by byte offset: off (leonida_BYTE_VIEWS=0), every buffer view is made by element"
+                    "buffer views by byte offset: off (LEONIDA_BYTE_VIEWS=0), every buffer view is made by element"
                 );
                 return None;
             }

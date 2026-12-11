@@ -1,6 +1,6 @@
 //! The mouse on the title's world map (build 1.0.2.1; RVAs from the
 //! preferred base `0x140000000`), with mouse and keyboard on (not
-//! `leonida_CONTROLS=pad`; `leonida_MAP_MOUSE=0` turns this part off).
+//! `LEONIDA_CONTROLS=pad`; `LEONIDA_MAP_MOUSE=0` turns this part off).
 //!
 //! Ported from Darner (`crates/darner-hle/src/mousehook.rs` and
 //! `modules/gameinput.rs`, GPL-3.0, TrustNo1, git.gtahub.st/trustno1/Darner,
@@ -13,13 +13,13 @@
 //! - a left click (no drag) presses A: a waypoint where the cursor is, or
 //!   the blip under it;
 //! - left or middle drag pans the map 1:1 under the cursor
-//!   (`leonida_MAP_DRAG_SENS`, default 2.5; `leonida_MAP_DRAG_INVERT=1`);
-//! - the wheel zooms around the cursor (`leonida_MAP_WHEEL_INVERT=1` turns
+//!   (`LEONIDA_MAP_DRAG_SENS`, default 2.5; `LEONIDA_MAP_DRAG_INVERT=1`);
+//! - the wheel zooms around the cursor (`LEONIDA_MAP_WHEEL_INVERT=1` turns
 //!   it around); in an interior, wheel down leaves the interior view;
 //! - a middle click presses X, a right click B (back), the side buttons LB
 //!   and RB.
 //!
-//! `leonida_MAP_MOUSE=wheel` keeps only the wheel: the mouse is not let go, no
+//! `LEONIDA_MAP_MOUSE=wheel` keeps only the wheel: the mouse is not let go, no
 //! cursor shows, moving the mouse does nothing on the map, the map is moved
 //! with the keys, and each wheel notch zooms as a trigger press does. The
 //! buttons keep their pad buttons, as in play (LMB / RMB: the triggers).
@@ -104,7 +104,7 @@ fn var_is(name: &str, value: &str) -> bool {
     std::env::var(name).is_ok_and(|v| v.trim() == value)
 }
 
-/// What the mouse does on the world map (`leonida_MAP_MOUSE`).
+/// What the mouse does on the world map (`LEONIDA_MAP_MOUSE`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MapMouse {
     /// `0`: nothing; the map is left to the keys.
@@ -126,7 +126,7 @@ fn map_mouse(value: Option<&str>) -> MapMouse {
 }
 
 static MODE: LazyLock<MapMouse> =
-    LazyLock::new(|| map_mouse(std::env::var("leonida_MAP_MOUSE").ok().as_deref()));
+    LazyLock::new(|| map_mouse(std::env::var("LEONIDA_MAP_MOUSE").ok().as_deref()));
 /// Whether mouse cursor/clicks/drag/wheel drive the world map.
 static ON: LazyLock<bool> =
     LazyLock::new(|| crate::modules::gameinput::mouse::mnk_enabled() && *MODE != MapMouse::Off);
@@ -139,15 +139,15 @@ static HOOKS_ON: LazyLock<bool> = LazyLock::new(|| {
 /// Virtual pixel scale used only when `RAYCAST_OK` is false for touchpad pan fallback.
 const TOUCHPAD_MAP_PX: f32 = 1280.0;
 
-/// Whether the map takes only the wheel (`leonida_MAP_MOUSE=wheel`): the mouse
+/// Whether the map takes only the wheel (`LEONIDA_MAP_MOUSE=wheel`): the mouse
 /// is not let go when the map opens.
 pub(crate) fn wheel_only() -> bool {
     *ON && *MODE == MapMouse::Wheel
 }
-static WHEEL_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("leonida_MAP_WHEEL_INVERT", "1"));
-static DRAG_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("leonida_MAP_DRAG_INVERT", "1"));
+static WHEEL_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("LEONIDA_MAP_WHEEL_INVERT", "1"));
+static DRAG_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("LEONIDA_MAP_DRAG_INVERT", "1"));
 static DRAG_SENS: LazyLock<f32> = LazyLock::new(|| {
-    std::env::var("leonida_MAP_DRAG_SENS")
+    std::env::var("LEONIDA_MAP_DRAG_SENS")
         .ok()
         .and_then(|v| v.trim().parse::<f32>().ok())
         .filter(|v| v.is_finite())
@@ -973,14 +973,14 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
 }
 
 /// A `WM_MOUSEWHEEL`'s turn (its `wparam`'s high word: 120 a notch, up
-/// positive), the other way round with `invert` (`leonida_MAP_WHEEL_INVERT=1`).
+/// positive), the other way round with `invert` (`LEONIDA_MAP_WHEEL_INVERT=1`).
 fn wheel_delta(wparam: usize, invert: bool) -> i32 {
     let delta = i32::from(((wparam >> 16) & 0xffff) as i16);
     if invert { -delta } else { delta }
 }
 
 /// The trigger a wheel turn presses where the wheel zooms by presses (no zoom
-/// call, or `leonida_MAP_MOUSE=wheel`): the right one (in) up, the left one
+/// call, or `LEONIDA_MAP_MOUSE=wheel`): the right one (in) up, the left one
 /// (out) down; one press a message, however many notches it holds.
 fn wheel_press(delta: i32) -> Option<Press> {
     match delta.signum() {
@@ -1152,7 +1152,7 @@ mod tests {
         // Several notches in one message, and part of one (a fine wheel).
         assert_eq!(wheel_delta(wparam(360), false), 360);
         assert_eq!(wheel_delta(wparam(-30), false), -30);
-        // `leonida_MAP_WHEEL_INVERT=1` turns them round.
+        // `LEONIDA_MAP_WHEEL_INVERT=1` turns them round.
         assert_eq!(wheel_delta(wparam(120), true), -120);
         assert_eq!(wheel_delta(wparam(-240), true), 240);
         // Up presses the right trigger (in), down the left one (out; in an
