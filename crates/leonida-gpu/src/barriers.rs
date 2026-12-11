@@ -797,6 +797,14 @@ impl Read {
         self.kept.truncate(write);
     }
 
+    /// [`Self::coalesce_globals`] when `on` (`LEONIDA_OPT_BARRIER_COALESCE`);
+    /// off, every global barrier is kept as it was.
+    fn coalesce_globals_if(&mut self, on: bool) {
+        if on {
+            self.coalesce_globals();
+        }
+    }
+
     /// One texture entry of a group, as a barrier on the texture's host
     /// texture (made now if it is not: the module's notes), with what it
     /// says to the list and to the texture's twin.
@@ -1086,7 +1094,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
-        read.coalesce_globals();
+        read.coalesce_globals_if(crate::perf_flags::opt_barrier_coalesce());
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1462,6 +1470,27 @@ mod coalesce_tests {
         let mut read = Read { kept: vec![g; 32], ..Default::default() };
         read.coalesce_globals();
         assert_eq!(read.kept, vec![g]);
+    }
+
+    #[test]
+    fn switch_off_keeps_every_global_barrier_and_on_dedups() {
+        let g = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let narrow = Global {
+            sync: [SYNC_COPY, SYNC_COPY],
+            access: [ACCESS_COPY_DEST, ACCESS_COPY_SOURCE],
+        };
+        let before = vec![g, g, narrow, FULL, g];
+
+        let mut off = Read { kept: before.clone(), ..Default::default() };
+        off.coalesce_globals_if(false);
+        assert_eq!(off.kept, before);
+
+        let mut on = Read { kept: before, ..Default::default() };
+        on.coalesce_globals_if(true);
+        assert_eq!(on.kept, vec![FULL]);
     }
 
     #[test]
