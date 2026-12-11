@@ -2582,6 +2582,24 @@ fn buffer_format_support(format: DXGI_FORMAT) -> D3D12_FORMAT_SUPPORT1 {
     })
 }
 
+/// Bytes a typed buffer view reaches past the last element the title gave
+/// it, within its host copy ([`elements_inside`] still bounds it there; owned
+/// copies are whole 64 KiB). The console does not stop a typed access at the
+/// view's last element: some compute passes append more blocks than the view
+/// declares and read them back by group. Entries landing past the view were
+/// dropped on the host (and read back as zeros), so their blocks were never
+/// rebuilt and kept stale data from two frames before: visible squares in the
+/// sky while the camera turns. The slack keeps those reads inside the copy.
+const VIEW_SLACK: u64 = 4096;
+
+/// `count` elements of `element` bytes, and [`VIEW_SLACK`] bytes more.
+fn with_slack(count: u32, element: u64) -> u32 {
+    if element == 0 || count == 0 {
+        return count;
+    }
+    count.saturating_add(u32::try_from(VIEW_SLACK / element).unwrap_or(0))
+}
+
 /// How many of `count` elements of `element` bytes from `first` on lie in
 /// `width` bytes: the console lets a view reach past its buffer's end, the
 /// host refuses one (and the slot was left null: every read of it zero). A
@@ -3110,6 +3128,9 @@ fn buffer_srv_on(
     }
     let width = on_grid.as_ref().map_or_else(|| shadow.host_shape().0, |g| g.1);
     let unit = if window.is_some() { 4 } else { element };
+    if window.is_none() {
+        buffer.NumElements = with_slack(buffer.NumElements, unit);
+    }
     buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
@@ -3237,6 +3258,9 @@ fn buffer_uav(
     buffer.CounterOffsetInBytes = 0;
     let width = shadow.host_shape().0;
     let unit = if window.is_some() { 4 } else { element };
+    if window.is_none() {
+        buffer.NumElements = with_slack(buffer.NumElements, unit);
+    }
     buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
@@ -4359,6 +4383,18 @@ fn give_back<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_views_reach_the_ray_tile_lists_overflow_within_their_copy() {
+        // The fog's two-class ray-tile list: 7200 R32 entries, 80 written past them.
+        let count = with_slack(7200, 4);
+        assert!(count >= 7280);
+        // Still bounded by the host copy: a 64 KiB owned copy, and a copy of the view's size.
+        assert_eq!(elements_inside(0, count, 4, 1 << 16), count);
+        assert_eq!(elements_inside(0, count, 4, 28800), 7200);
+        // An empty view stays empty.
+        assert_eq!(with_slack(0, 4), 0);
+    }
 
     #[test]
     fn only_a_view_the_title_made_empty_has_no_elements_on_the_host() {
