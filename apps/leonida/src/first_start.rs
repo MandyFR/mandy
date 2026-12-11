@@ -1011,10 +1011,42 @@ mod tests {
         for (key, value) in extra {
             command.env(key, value);
         }
-        let out = command.output().unwrap();
+        let out = output_retried(&mut command).unwrap_or_else(|e| panic!("{mode}: the test program did not start: {e}"));
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         assert!(out.status.success(), "{mode}: {text}\n{}", String::from_utf8_lossy(&out.stderr));
         text
+    }
+
+    /// `command`'s output, started again (up to 5 times, 200 ms apart) when Windows refuses to start the test program
+    /// for a moment: access denied (5) or a sharing violation (32), as when something else has the freshly built exe
+    /// open (an antivirus scan). Seen once in the full suite on an RTX 5090 box (`output().unwrap()` panicked, the test
+    /// itself not run); never alone.
+    fn output_retried(command: &mut std::process::Command) -> std::io::Result<std::process::Output> {
+        let mut tries = 0;
+        loop {
+            match command.output() {
+                Err(e) if tries < 4 && transient_start_error(&e) => {
+                    tries += 1;
+                    eprintln!("the test program did not start ({e}); again, try {}", tries + 1);
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Whether Windows refused to start a program for a moment ([`output_retried`]).
+    fn transient_start_error(e: &std::io::Error) -> bool {
+        matches!(e.raw_os_error(), Some(5 | 32))
+    }
+
+    #[test]
+    fn a_program_refused_for_a_moment_is_started_again() {
+        assert!(transient_start_error(&std::io::Error::from_raw_os_error(32)));
+        assert!(transient_start_error(&std::io::Error::from_raw_os_error(5)));
+        assert!(!transient_start_error(&std::io::Error::from_raw_os_error(2)), "not found: no retry");
+        let mut missing = std::process::Command::new("no_program_is_named_so_9f2c.exe");
+        assert!(output_retried(&mut missing).is_err());
     }
 
     /// A folder for the sides ([`side`]): the cache, the data with a choice of the settings menu (no title manifest:
