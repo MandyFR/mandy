@@ -17,10 +17,8 @@ const TELEPORT: usize = 7;
 const MISC: usize = 8;
 const SETTINGS: usize = 9;
 const MENU: usize = 10;
-/// Traffic, pedestrians, police, gravity.
-const WORLD: usize = MENU + 1;
 /// The vehicles found by name: its items are [`search`]'s answer for what is typed.
-pub const SEARCH: usize = WORLD + 1;
+pub const SEARCH: usize = MENU + 1;
 /// The title's own nine vehicle cheats, under the categories.
 const QUICK: usize = SEARCH + 1;
 /// The first of the vehicle pages (`crate::vehicles`): a category's, then its groups'.
@@ -110,7 +108,6 @@ pub fn pages() -> Vec<Page> {
             page("go.weapons", "Weapons", "Weapons and ammunition.", WEAPONS),
             page("go.time", "Time", "The time of day.", TIME),
             page("go.weather", "Weather", "The weather.", WEATHER),
-            page("go.world", "World", "Traffic, pedestrians, police and gravity.", WORLD),
             page("go.teleport", "Teleport", "Move the player.", TELEPORT),
             page("go.misc", "Misc", "The HUD and the mobile radio.", MISC),
             page("go.settings", "Settings", "The menu itself.", SETTINGS),
@@ -289,25 +286,13 @@ pub fn pages() -> Vec<Page> {
                 "Spawn inside",
                 "On: you are put at the wheel of each vehicle you spawn.",
             ),
-            page("spawn.search", "Search by name", "Type part of a vehicle's name to find it.", SEARCH),
+            page("go.spawn.search", "Search by name", "Type part of a vehicle's name to find it.", SEARCH),
         ],
     };
     // Every vehicle by name, after the search: the categories; a category of several groups
     // lists them, else its vehicles.
     pages.resize(MODS, Page { title: "", items: Vec::new() });
     pages[SEARCH] = Page { title: "Search by name", items: Vec::new() };
-    pages[WORLD] = Page {
-        title: "World",
-        items: vec![
-            toggle("world.no_traffic", "No traffic", "Empty roads."),
-            toggle("world.no_peds", "No pedestrians", "Empty pavements."),
-            toggle("world.no_police", "No random police", "No police patrols."),
-            toggle("world.no_trains", "No trains", "No random trains."),
-            toggle("world.no_boats", "No boats", "No random boats."),
-            toggle("world.blackout", "Blackout", "City lights off."),
-            toggle("world.moon_gravity", "Moon gravity", "Low gravity."),
-        ],
-    };
     pages[QUICK] = quick;
     let list = |g: &crate::vehicles::Group| -> Vec<Item> {
         g.vehicles.iter().map(|v| action(v.id, v.label, g.help)).collect()
@@ -335,7 +320,7 @@ pub fn pages() -> Vec<Page> {
     debug_assert_eq!(next, MODS);
     // The title's nine cheats last, in their own page.
     pages[SPAWN].items.push(page(
-        "spawn.quick",
+        "go.spawn.quick",
         "Quick picks (game cheats)",
         "The title's own nine vehicle cheats, as before.",
         QUICK,
@@ -587,7 +572,7 @@ mod tests {
         assert_eq!(
             main,
             [
-                "Player", "Vehicle", "Weapons", "Time", "Weather", "World", "Teleport", "Misc", "Settings"
+                "Player", "Vehicle", "Weapons", "Time", "Weather", "Teleport", "Misc", "Settings"
             ]
         );
     }

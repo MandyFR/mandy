@@ -38,22 +38,27 @@ The other `LEONIDA_MENU_*` variables belong to the F1 settings menu and its laun
 
 ## What it does
 
-- Player, Vehicle, Weapons, Time, Weather, Teleport, Misc (HUD, mobile radio), Settings (the menu's size) and,
-  while Lua mods run (`mods/`), Mods with the pages they add.
+- Player, Vehicle, Weapons, Time, Weather (33 types by name, any other by its number), Teleport, Misc (HUD,
+  radio, colour filters), Settings (the menu's size) and, while Lua mods run (`mods/`), Mods with the pages
+  they add. The 33 weather names are those of the title's 167 types whose hashes match a known name.
 - With `LEONIDA_GAME_ACTIONS=1`, the title's own code does the work on its own thread, where it runs its own
   cheats: its wanted-level, time-of-day and weather functions, its cheat table (heal, vehicles), and its script
   natives called by their hashes (`apps/leonida/src/game_actions/effects.rs` names each one's confidence).
-- Vehicle > Spawn vehicle: the title's nine vehicle cheats, then every vehicle model by name in 13 categories
-  (`crates/leonida-menu/src/vehicles.rs`; models and keys from the GTA VI NativeDB of ScriptHook VI, CC BY 4.0).
-  The title's own spawn makes it (the vehicle spawned before is removed), then it is stood where the player is,
-  facing the player's way, on the ground (`game_actions/placed.rs`). Nothing changes until one is picked.
-- Left out: what in-game tests showed does nothing (moon gravity, no traffic, no pedestrians, no random police),
-  and what nothing provides on this base (blackout, strong wind, game speed, slow motion, frame recording,
-  screenshots, the frame-rate cap, DLSS sharpness, the FPS panel).
+- Vehicle > Spawn vehicle: "Spawn inside", a search by name, every vehicle model by name in 13 categories
+  (`crates/leonida-menu/src/vehicles.rs`; models and keys from the GTA VI NativeDB of ScriptHook VI, CC BY 4.0),
+  then the title's nine vehicle cheats. The title's own spawn makes it (the vehicle spawned before is removed),
+  then it is stood 4 m ahead of the player (where the player is with "Spawn inside", who is then put at the
+  wheel), facing the player's way, on the ground (`game_actions/placed.rs`). A spawn that fails moves nothing.
+- Left out: what in-game tests showed does nothing (moon gravity, no traffic, no pedestrians, no random police,
+  blackout, strong wind; tried again on 12/11 with the natives' "this frame" forms: the traffic and the city's
+  lights stay; no trains and no boats go with them, not seen to work), and what nothing provides on this base
+  (game speed, slow motion, frame recording, screenshots, the frame-rate cap, DLSS sharpness, the FPS panel).
+- "Unlimited breath" off sets 30 s under water: the title's own value is not read back.
 
 ## Cost
 
-A thread of its own samples the keys and pads every 16 ms while the menu is closed, 8 ms while it is open, and
+A thread of its own samples the keys and pads every 16 ms while the menu is closed (the letters only while the
+search page is open), 8 ms while it is open, and
 paints the menu on the CPU only when it changes. A present with the menu closed reads one flag; with it open, a
 new picture is made straight-alpha by another thread (`crates/leonida-gpu/src/overlay/trainer.rs`), and the
 present copies it to the overlay (1 to 3 ms in 4K for each new picture, nothing while it stays the same).

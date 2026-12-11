@@ -1,7 +1,6 @@
 //! Every vehicle model of the title the Spawn pages offer, sorted into categories (cars, boats,
 //! helicopters...) and, where a category is large, sub-categories (sports, SUVs...), each list in
-//! alphabetical order of the shown name without its year. Each sub-category has a [`Shape`]: the
-//! kind of vehicle it holds.
+//! alphabetical order of the shown name without its year.
 //!
 //! The models and their keys (the title's hash of the model's name, `model_key` in the app) come
 //! from `nativedb/db/1794606036/names/vehicles.tsv` of modpapi/scripthook-vi's native database
@@ -18,42 +17,11 @@ pub struct Vehicle {
     pub key: u64,
 }
 
-/// The kind of vehicle a sub-category holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Shape {
-    Bicycle,
-    Boat,
-    Bus,
-    Car,
-    Cart,
-    Chopper,
-    Digger,
-    Emergency,
-    Heli,
-    Jet,
-    JetSki,
-    Motorcycle,
-    Pickup,
-    Plane,
-    Quad,
-    Semi,
-    Sports,
-    Suv,
-    Tank,
-    Tractor,
-    Trailer,
-    Train,
-    Truck,
-    Van,
-    Yacht,
-}
-
-/// A sub-category: the id of the item that opens it, its title, the help of its vehicles, its shape.
+/// A sub-category: the id of the item that opens it, its title, the help of its vehicles.
 pub struct Group {
     pub id: &'static str,
     pub title: &'static str,
     pub help: &'static str,
-    pub shape: Shape,
     pub vehicles: &'static [Vehicle],
 }
 
@@ -108,36 +76,6 @@ pub fn find(id: &str) -> Option<&'static Vehicle> {
     all().find(|v| v.id == id)
 }
 
-/// The shape to draw for a menu item: a vehicle's, a group's, or a category's first group's.
-pub fn shape_of(id: &str) -> Option<Shape> {
-    if !id.starts_with("spawn.v.") && !id.starts_with("go.spawn.") {
-        return None;
-    }
-    for c in CATEGORIES {
-        if c.id == id {
-            return c.groups.first().map(|g| g.shape);
-        }
-        for g in c.groups {
-            if g.id == id || g.vehicles.iter().any(|v| v.id == id) {
-                return Some(g.shape);
-            }
-        }
-    }
-    None
-}
-
-/// The category and group a vehicle's item is in.
-pub fn place_of(id: &str) -> Option<(&'static Category, &'static Group)> {
-    for c in CATEGORIES {
-        for g in c.groups {
-            if g.vehicles.iter().any(|v| v.id == id) {
-                return Some((c, g));
-            }
-        }
-    }
-    None
-}
-
 /// The pages the categories take in the menu: one each, and one a group where there are several.
 pub const PAGES: usize = {
     let mut n = 0;
@@ -163,7 +101,6 @@ pub const CATEGORIES: &[Category] = &[
             id: "go.spawn.bicycles.all",
             title: "Bicycles",
             help: SPAWN_HELP,
-            shape: Shape::Bicycle,
             vehicles: &[
                 v!("erode", "Del Perro Erode", 0x80E3E11FE143AFD4),
                 v!("scorcher", "Del Perro Scorcher", 0xB8A9409BD69C586C),
@@ -185,7 +122,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.boats.airboats",
                 title: "Airboats",
                 help: SPAWN_HELP,
-                shape: Shape::Boat,
                 vehicles: &[
                     v!("airgator", "Airgator Airboat 09", 0x10880FEC5B245C35),
                 ],
@@ -194,7 +130,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.boats.small",
                 title: "Fishing and small boats",
                 help: SPAWN_HELP,
-                shape: Shape::Boat,
                 vehicles: &[
                     v!("kayak", "Crest Kayak", 0x590417B30B283C70),
                     v!("dinghy", "Dingus Como", 0xCA0D7CD291657C2A),
@@ -209,7 +144,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.boats.inflatables",
                 title: "Inflatables",
                 help: SPAWN_HELP,
-                shape: Shape::Boat,
                 vehicles: &[
                     v!("inflatableflamingo", "Inflatable Flamingo", 0x3B2B126772B99471),
                     v!("inflatabletowring", "Inflatable Towring", 0xB65A13C589DAA389),
@@ -219,7 +153,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.boats.jetskis",
                 title: "Jet skis",
                 help: SPAWN_HELP,
-                shape: Shape::JetSki,
                 vehicles: &[
                     v!("seashark", "Hydroblast", 0x22E9AE3CD4DC5EFF),
                     v!("azure", "Seashark Azure", 0x56A1339AB42CC155),
@@ -230,7 +163,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.boats.speedboats",
                 title: "Speedboats",
                 help: SPAWN_HELP,
-                shape: Shape::Boat,
                 vehicles: &[
                     v!("blade500", "Blade 500", 0x0AF5430C4343839E),
                     v!("bombora", "Bombora S23 CCS", 0xC82C4ABAAC7897A2),
@@ -248,7 +180,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.boats.work",
                 title: "Work boats",
                 help: SPAWN_HELP,
-                shape: Shape::Boat,
                 vehicles: &[
                     v!("flatdeck", "Flatdeck", 0xC5BD523449A93C6F),
                 ],
@@ -257,7 +188,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.boats.yachts",
                 title: "Yachts and sailboats",
                 help: SPAWN_HELP,
-                shape: Shape::Yacht,
                 vehicles: &[
                     v!("dibnah", "Calder Dibnah", 0x253F459366E7DC59),
                     v!("marquis", "Calder Marquis", 0xBACEFD457E065833),
@@ -278,7 +208,6 @@ pub const CATEGORIES: &[Category] = &[
             id: "go.spawn.buses.all",
             title: "Buses",
             help: SPAWN_HELP,
-            shape: Shape::Bus,
             vehicles: &[
                 v!("rentalbus", "Brute Rental Bus", 0x8FDCF2BD589C7CA0),
                 v!("bus2", "City Bus", 0x684A6B97B6B0AC27),
@@ -297,7 +226,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.cars.classics",
                 title: "Classics",
                 help: SPAWN_HELP,
-                shape: Shape::Car,
                 vehicles: &[
                     v!("devanity", "'59 Albany Devanity", 0xE0E74980BEB45423),
                     v!("hermes", "'50 Albany Hermes", 0xD15B07BA93B816BD),
@@ -320,7 +248,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.cars.compacts",
                 title: "Compacts",
                 help: SPAWN_HELP,
-                shape: Shape::Car,
                 vehicles: &[
                     v!("greta", "BF Greta", 0x1A57DBC37E9F7092),
                     v!("blista2", "'85 Dinka Blista", 0x2C2AED8CDC208C27),
@@ -331,7 +258,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.cars.motorhomes",
                 title: "Motorhomes",
                 help: SPAWN_HELP,
-                shape: Shape::Van,
                 vehicles: &[
                     v!("moocher", "'83 Willard Moocher", 0x071F190F26C024CC),
                     v!("trotter", "'95 Willard Trotter", 0x2559BA9E0E35B891),
@@ -341,7 +267,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.cars.muscle",
                 title: "Muscle",
                 help: SPAWN_HELP,
-                shape: Shape::Car,
                 vehicles: &[
                     v!("buccaneer", "'65 Albany Buccaneer", 0x5E9E7A5F19DC7A1A),
                     v!("animus", "Animus", 0xDA58F0E6EFC40711),
@@ -373,7 +298,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.cars.offroad",
                 title: "Off-road",
                 help: SPAWN_HELP,
-                shape: Shape::Suv,
                 vehicles: &[
                     v!("hellion", "'95 Annis Hellion", 0xFDF0D712CD97F52C),
                     v!("bandito", "'77 BF Bandito", 0xAE4C6DB4025AB2FE),
@@ -396,7 +320,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.cars.pickups",
                 title: "Pickups",
                 help: SPAWN_HELP,
-                shape: Shape::Pickup,
                 vehicles: &[
                     v!("bison", "Bravado Bison", 0x81BDC927EE9C8D03),
                     v!("bison1800", "Bravado Bison 1800", 0x090032E09079F6FE),
@@ -421,7 +344,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.cars.sedans",
                 title: "Sedans",
                 help: SPAWN_HELP,
-                shape: Shape::Car,
                 vehicles: &[
                     v!("emperor", "'85 Albany Emperor", 0x8DB3B5E206EACA67),
                     v!("primo", "Albany Primo", 0x334A71C4C0F2E29E),
@@ -447,7 +369,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.cars.sports",
                 title: "Sports",
                 help: SPAWN_HELP,
-                shape: Shape::Sports,
                 vehicles: &[
                     v!("vstr", "Albany V-STR", 0xFD47A5EC186F2E11),
                     v!("paragon", "Ascot Paragon", 0xD97CB42A0C5CC67D),
@@ -480,7 +401,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.cars.super",
                 title: "Super",
                 help: SPAWN_HELP,
-                shape: Shape::Sports,
                 vehicles: &[
                     v!("zorrusso", "Granforma Zorrusso", 0xE2DB600C92AC9F01),
                     v!("cheetah2", "'95 Grotti Cheetah", 0xA7F6AF9F0637077C),
@@ -496,7 +416,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.cars.suvs",
                 title: "SUVs",
                 help: SPAWN_HELP,
-                shape: Shape::Suv,
                 vehicles: &[
                     v!("cavalcade3", "Albany Cavalcade XL", 0xE10EC77986103679),
                     v!("dubsta", "Ambergris Torlan", 0x2E0B7176D1978A5C),
@@ -523,7 +442,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.cars.vans",
                 title: "Vans",
                 help: SPAWN_HELP,
-                shape: Shape::Van,
                 vehicles: &[
                     v!("spritz", "Benefactor Spritz", 0xCECE28CC3ED61D3E),
                     v!("minivan", "Bravado Sojourn", 0xAFB9906D03F76A66),
@@ -549,7 +467,6 @@ pub const CATEGORIES: &[Category] = &[
             id: "go.spawn.emergency.all",
             title: "Emergency",
             help: SPAWN_HELP,
-            shape: Shape::Emergency,
             vehicles: &[
                 v!("riot", "Brute Police Riot", 0x0BB9FDEFC4BDE3DB),
                 v!("ambulance", "Declasse Ambulance", 0x3B0670BEA7102573),
@@ -569,7 +486,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.helicopters.civil",
                 title: "Civil",
                 help: SPAWN_HELP,
-                shape: Shape::Heli,
                 vehicles: &[
                     v!("maverick", "Buckingham Maverick", 0x7261F9EAA39B720E),
                     v!("supervolito", "Buckingham SuperVolito", 0x1B71D2901009EB57),
@@ -582,7 +498,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.helicopters.drones",
                 title: "Drones",
                 help: SPAWN_HELP,
-                shape: Shape::Heli,
                 vehicles: &[
                     v!("dzy200", "DZY 200", 0xA63BAA8E11CBBCFF),
                     v!("dzy80", "DZY 80", 0x82626DC593D0A997),
@@ -592,7 +507,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.helicopters.service",
                 title: "Police, cargo and military",
                 help: SPAWN_HELP,
-                shape: Shape::Heli,
                 vehicles: &[
                     v!("buzzard", "Bottcher Buzzard", 0x964E35F77D2E6F77),
                     v!("valkyrie", "Buckingham Valkyrie", 0x8BE72B3190F3264E),
@@ -611,7 +525,6 @@ pub const CATEGORIES: &[Category] = &[
             id: "go.spawn.military.all",
             title: "Military",
             help: SPAWN_HELP,
-            shape: Shape::Tank,
             vehicles: &[
                 v!("apc", "Hauners APC", 0x3E44C05A19E2EBBD),
                 v!("rhino", "Hauners Rhino Tank", 0x833F7939ECB6A4E3),
@@ -628,7 +541,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.motorcycles.choppers",
                 title: "Cruisers",
                 help: SPAWN_HELP,
-                shape: Shape::Chopper,
                 vehicles: &[
                     v!("avarus", "LCC Avarus", 0x94A0AD092C470C9D),
                     v!("cliffhanger", "'72 Western Cliffhanger", 0x0664E3ECEF2012C2),
@@ -641,7 +553,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.motorcycles.dirt",
                 title: "Dirt bikes",
                 help: SPAWN_HELP,
-                shape: Shape::Motorcycle,
                 vehicles: &[
                     v!("enduro", "'72 Dinka Enduro", 0xC63881012176A9D4),
                     v!("manchez", "Maibatsu Manchez", 0x502184DCCEADEC47),
@@ -652,7 +563,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.motorcycles.quads",
                 title: "Quads",
                 help: SPAWN_HELP,
-                shape: Shape::Quad,
                 vehicles: &[
                     v!("verus", "Dinka Verus", 0x4B82320CC5293143),
                     v!("blast", "Mer-Can Blast", 0xFDA9BEA1D416F987),
@@ -663,7 +573,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.motorcycles.scooters",
                 title: "Scooters",
                 help: SPAWN_HELP,
-                shape: Shape::Motorcycle,
                 vehicles: &[
                     v!("aphid", "Bravado Aphid", 0x64C00B97DCD65192),
                     v!("nimbe", "Nagasaki Nimbe", 0xA4E829B7E368EF47),
@@ -673,7 +582,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.motorcycles.street",
                 title: "Street",
                 help: SPAWN_HELP,
-                shape: Shape::Motorcycle,
                 vehicles: &[
                     v!("alvinov1", "Alvino V1", 0x303FCE14BF767611),
                     v!("double", "Dinka Double-T", 0xBBE573F0B7DA49A8),
@@ -697,7 +605,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.planes.jets",
                 title: "Jets",
                 help: SPAWN_HELP,
-                shape: Shape::Jet,
                 vehicles: &[
                     v!("jet2", "Bottcher 015A", 0xC4B9356855245200),
                     v!("jet", "Bottcher 020", 0x719E595BD68E4625),
@@ -710,7 +617,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.planes.propeller",
                 title: "Propeller",
                 help: SPAWN_HELP,
-                shape: Shape::Plane,
                 vehicles: &[
                     v!("duster", "Bottcher Duster", 0xA44599A225B944EE),
                     v!("duster2", "Lapwing 300-H", 0x01707A893E970344),
@@ -730,7 +636,6 @@ pub const CATEGORIES: &[Category] = &[
             id: "go.spawn.trailers.all",
             title: "Trailers",
             help: SPAWN_HELP,
-            shape: Shape::Trailer,
             vehicles: &[
                 v!("traileradvert", "Advert Trailer", 0x812159B63354BDF5),
                 v!("trailerbaggage1", "Baggage Trailer 1", 0x95419D130DB9CFC8),
@@ -772,7 +677,6 @@ pub const CATEGORIES: &[Category] = &[
             id: "go.spawn.trains.all",
             title: "Trains",
             help: "Experimental: spawns it in front of you; off the rails it may not move.",
-            shape: Shape::Train,
             vehicles: &[
                 v!("airmule", "Airmule", 0x36D5B35F2DB4DECF),
                 v!("train", "AML 205", 0xB93E52D4DD9036FF),
@@ -795,7 +699,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.trucks.construction",
                 title: "Construction",
                 help: SPAWN_HELP,
-                shape: Shape::Digger,
                 vehicles: &[
                     v!("digger", "B3000 Excavator", 0xC5D7B9CD1CA9D5DE),
                     v!("tiptruck", "Brute Tipper", 0x81641535832FBD74),
@@ -811,7 +714,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.trucks.delivery",
                 title: "Delivery",
                 help: SPAWN_HELP,
-                shape: Shape::Truck,
                 vehicles: &[
                     v!("mb210", "JoBuilt MB2-10", 0x449A8943A9DA8B26),
                     v!("mule", "Maibatsu Mule", 0x2E5F37F8732E594F),
@@ -822,7 +724,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.trucks.farm",
                 title: "Farm",
                 help: SPAWN_HELP,
-                shape: Shape::Tractor,
                 vehicles: &[
                     v!("furrowtc2350", "Furrow TC 2350", 0xEF09B242B682B9A9),
                     v!("tractor2", "'99 Jack Sheepe Fieldmaster", 0x384976E3228FB145),
@@ -835,7 +736,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.trucks.semi",
                 title: "Semi trucks",
                 help: SPAWN_HELP,
-                shape: Shape::Semi,
                 vehicles: &[
                     v!("phantom3", "Burnished Alvino", 0xEFA16C1FC306C197),
                     v!("hauler", "Cartright Hauler", 0xA2D98D0BFF75BABB),
@@ -846,7 +746,6 @@ pub const CATEGORIES: &[Category] = &[
                 id: "go.spawn.trucks.service",
                 title: "Service",
                 help: SPAWN_HELP,
-                shape: Shape::Truck,
                 vehicles: &[
                     v!("guardiantx2", "Guardian TX2", 0xA3BA78A119B73731),
                     v!("stockade", "'99 Interstate Stockade", 0xBD6121AD56729DC4),
@@ -863,7 +762,6 @@ pub const CATEGORIES: &[Category] = &[
             id: "go.spawn.utility.all",
             title: "Utility",
             help: SPAWN_HELP,
-            shape: Shape::Cart,
             vehicles: &[
                 v!("mobilityscooter", "Boomazoom", 0x3CBD42C50F146E14),
                 v!("ripley", "Brute Ripley", 0x61E7A0A5901B7F5C),
@@ -919,7 +817,6 @@ mod tests {
             assert_eq!(v.id, format!("spawn.v.{}", v.model));
             assert!(!v.label.is_empty() && v.label.chars().count() <= 40, "{}", v.label);
             assert_eq!(find(v.id).map(|f| f.key), Some(v.key));
-            assert!(shape_of(v.id).is_some() && place_of(v.id).is_some());
         }
         assert!(models.len() > 300, "{}", models.len());
         assert!(find("spawn.v.nothing").is_none() && find("player.god").is_none());

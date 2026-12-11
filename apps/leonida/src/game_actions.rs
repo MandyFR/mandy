@@ -458,7 +458,10 @@ fn spawn_call_target(code: &[u8], at: usize) -> Option<usize> {
 }
 
 /// The names the menu's weather choices are looked up by in the title's table of weather types (which holds
-/// the hashes of its types' names, loaded from the title's data), in the order of the menu's list.
+/// the hashes of its types' names, loaded from the title's data), in the order of the menu's list. The names
+/// are the 33 of the title's 167 types whose names are known: their hashes, looked up in the title's table, match
+/// the names in modpapi/scripthook-vi's lists (CC BY 4.0). A name the table lacks is said so in the log and
+/// nothing changes.
 pub const WEATHER_NAMES: [&str; 33] = [
     "sunny",
     "highpressure",
@@ -1223,6 +1226,7 @@ impl Game {
         let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
         (spawned.id, spawned.reference) = (0, None);
         drop(spawned);
+        placed::made();
         // SAFETY: on the title's thread, from the deferred call.
         unsafe { effects::spawned(self, frame) };
         Ok(format!(
@@ -1983,12 +1987,11 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
             Some(vehicle) => {
                 // The vehicle is read once made, to stand it where the player is: counted as pending until the
                 // title's thread takes the spawn, so the vehicle before is not taken for it.
+                placed::place_next();
                 {
                     let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
-                    spawned.wanted = true;
                     (spawned.pending, spawned.reference) = (spawned.pending + 1, None);
                 }
-                placed::place_next();
                 asked(Request::Spawn(model_key(vehicle.model)), format!("Asked for {}.", vehicle.label))
             }
             None => Err("No such vehicle.".into()),

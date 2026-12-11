@@ -3,7 +3,7 @@
 //! whatever height and heading it takes.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use super::{Game, SET_ENTITY_COORDS, SPAWNED, log};
@@ -19,12 +19,44 @@ const GIVE_UP: Duration = Duration::from_secs(30);
 /// A spawn from the menu waiting for its vehicle, to stand it where the player is: when asked.
 static PLACE: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// The title's spawn ran for the vehicle asked ([`made`]): until then the vehicle read is the one there was, which
+/// is never moved (a spawn that fails leaves it where it is).
+static MADE: AtomicBool = AtomicBool::new(false);
+
+/// Whether this placing set [`SPAWNED`]'s `wanted`, so that it is let go once the vehicle is stood.
+static WANTED_HERE: AtomicBool = AtomicBool::new(false);
+
+/// How far ahead of the player a vehicle is stood when the player is not put in it, in metres.
+const AHEAD: f32 = 4.0;
+
 /// How the title counts a heading: 0 not known yet, 1 degrees, 2 radians.
 static HEADING_UNIT: AtomicU8 = AtomicU8::new(0);
 
 /// From the menu's thread: the vehicle the menu asks for next is stood where the player is.
 pub(super) fn place_next() {
+    MADE.store(false, Ordering::Release);
+    {
+        let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+        if !spawned.wanted {
+            spawned.wanted = true;
+            WANTED_HERE.store(true, Ordering::Relaxed);
+        }
+    }
     *PLACE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+}
+
+/// On the title's thread: its spawn ran, the next vehicle read is the one it made.
+pub(super) fn made() {
+    MADE.store(true, Ordering::Release);
+}
+
+/// The placing is over (done or given up): the vehicle is no longer read for it.
+fn done() {
+    *PLACE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if WANTED_HERE.swap(false, Ordering::Relaxed) {
+        // Read again by a script or by "Spawn inside" as soon as either asks.
+        SPAWNED.lock().unwrap_or_else(|e| e.into_inner()).wanted = false;
+    }
 }
 
 /// Whether the title's thread has a spawned vehicle to stand this frame.
@@ -64,7 +96,7 @@ fn heading_unit(ahead: [f32; 3], heading: f32) -> u8 {
 ///
 /// # Safety
 /// On the title's thread, from the deferred call.
-unsafe fn facing(game: &Game) -> Option<f32> {
+unsafe fn facing(game: &Game) -> Option<(f32, [f32; 2])> {
     // SAFETY: forwarded from this function's contract.
     let [p0, p1] = unsafe { game.player_ref() }.ok()?;
     // SAFETY: as above; each takes the ped's two slots.
@@ -82,7 +114,7 @@ unsafe fn facing(game: &Game) -> Option<f32> {
             HEADING_UNIT.store(unit, Ordering::Relaxed);
         }
     }
-    Some(heading)
+    Some((heading, [ahead[0] / flat, ahead[1] / flat]))
 }
 
 /// Stands the vehicle a menu spawn made where the player is, facing as the player does, once it reads.
@@ -92,8 +124,11 @@ unsafe fn facing(game: &Game) -> Option<f32> {
 pub(super) unsafe fn step(game: &Game, frame: u64) {
     let Some(asked) = *PLACE.lock().unwrap_or_else(|e| e.into_inner()) else { return };
     if asked.elapsed() > GIVE_UP {
-        *PLACE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        done();
         log(&format!("update {frame}: spawn on the ground: the vehicle was not read in time"));
+        return;
+    }
+    if !MADE.load(Ordering::Acquire) {
         return;
     }
     let car = {
@@ -101,13 +136,20 @@ pub(super) unsafe fn step(game: &Game, frame: u64) {
         if spawned.pending > 0 { None } else { spawned.reference }
     };
     let Some(car) = car else { return };
-    *PLACE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let keep_wanted = super::effects::value("vehicle.spawn_inside") == Some(true);
+    if keep_wanted {
+        // "Spawn inside" reads the vehicle too: it lets `wanted` stay.
+        WANTED_HERE.store(false, Ordering::Relaxed);
+    }
+    done();
     // SAFETY: forwarded from this function's contract.
-    let (Some(here), Some(heading)) = (unsafe { game.world_position() }, unsafe { facing(game) }) else {
+    let (Some(here), Some((heading, ahead))) = (unsafe { game.world_position() }, unsafe { facing(game) }) else {
         log(&format!("update {frame}: spawn on the ground: the player's place does not read"));
         return;
     };
-    let to = [here[0], here[1], here[2] + 0.5];
+    // Where the player is when put in it ("Spawn inside"), else a few metres ahead, not on the player.
+    let off = if keep_wanted { 0.0 } else { AHEAD };
+    let to = [here[0] + ahead[0] * off, here[1] + ahead[1] * off, here[2] + 0.5];
     let [x, y, z] = to.map(f32::to_bits);
     // SAFETY: as above; SET_ENTITY_COORDS with its nine slots, then the heading, then the title's own settling.
     let done = unsafe {
@@ -144,8 +186,10 @@ mod tests {
     #[test]
     fn a_spawn_waits_until_placed() {
         place_next();
-        assert!(waits());
-        *PLACE.lock().unwrap() = None;
-        assert!(!waits());
+        assert!(waits() && !MADE.load(Ordering::Relaxed));
+        assert!(SPAWNED.lock().unwrap().wanted);
+        made();
+        done();
+        assert!(!waits() && !SPAWNED.lock().unwrap().wanted, "wanted let go once the vehicle is stood");
     }
 }

@@ -323,6 +323,12 @@ pub struct Typed {
 impl Typed {
     /// The keys gone down since the last sample, when `active`; `down` says whether a key is held.
     pub fn step(&mut self, active: bool, down: impl Fn(u8) -> bool) -> Vec<u8> {
+        // Not typing and nothing of ours held: no key is read. Every key counts as held, so one
+        // already down when the search page opens is no press until it is let go.
+        if !active && self.ours == 0 {
+            self.down = u64::MAX;
+            return Vec::new();
+        }
         let mut pressed = Vec::new();
         for vk in 0x20u8..0x60 {
             let Some(_) = typed(vk) else { continue };
@@ -365,6 +371,7 @@ mod typing_tests {
         assert!(t.step(false, |vk| vk == b'W').is_empty() && t.any_held());
         t.step(false, |_| false);
         assert!(!t.any_held());
+        assert!(t.step(false, |_| panic!("no key is read while not typing")).is_empty());
     }
 }
 

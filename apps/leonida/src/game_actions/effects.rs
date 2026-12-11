@@ -88,9 +88,6 @@ const SET_VEHICLE_INDICATOR_LIGHTS: u64 = 0x1561_A233_A564_614A;
 /// SET_VEHICLE_DOOR_OPEN (Vehicle, int door, BOOL loose, BOOL at once) and SET_VEHICLE_DOORS_SHUT (Vehicle, BOOL).
 const SET_VEHICLE_DOOR_OPEN: u64 = 0x5B98_DBED_AAF3_1C6D;
 const SET_VEHICLE_DOORS_SHUT: u64 = 0xA4EE_0DA5_5B00_329B;
-/// SET_RANDOM_TRAINS and SET_RANDOM_BOATS (BOOL).
-const SET_RANDOM_TRAINS: u64 = 0x817D_5675_EEA9_3911;
-const SET_RANDOM_BOATS: u64 = 0xB1C9_2478_0BB2_BB92;
 /// SET_WAYPOINT_OFF (): checked by them in game (IS_WAYPOINT_ACTIVE 1 -> 0).
 const SET_WAYPOINT_OFF: u64 = 0xFDF2_CBC6_0573_BE17;
 /// SKIP_RADIO_FORWARD (): the next radio station.
@@ -111,19 +108,6 @@ const FILTERS: [(&str, &str); 7] = [
     ("misc.filter_old_film", "Overlay_DroneDesat"),
     ("misc.filter_night_vision", "EquipmentNightVision_Dark"),
 ];
-/// SET_GRAVITY_LEVEL (int): inferred-medium. 0 is the world's own, 1 the moon's in the studio's earlier games.
-const SET_GRAVITY_LEVEL: u64 = 0x469B_4D71_49A5_CD26;
-/// The traffic's densities for one update (float): corroborated, all three.
-const SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x03D8_4ECC_9F9C_8B14;
-const SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x6F1E_15F3_E06E_2BBB;
-const SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0xC729_E2B5_0120_5689;
-/// The pedestrians' densities for one update (float): inferred-medium and corroborated.
-const SET_PED_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x20E1_0293_D13A_DD21;
-const SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x5E3F_C767_85AA_9EBC;
-/// SET_CREATE_RANDOM_COPS (BOOL): corroborated.
-const SET_CREATE_RANDOM_COPS: u64 = 0xFDB2_AC92_EFD1_974D;
-/// _DISABLE_FAR_ARTIFICIAL_LIGHTS (BOOL): a `guide` name; what it turns off is not checked.
-const DISABLE_FAR_ARTIFICIAL_LIGHTS: u64 = 0x953D_8116_32D7_B1D0;
 /// SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE (Ped, int state): corroborated; 1 is "never" in the studio's earlier games.
 const SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE: u64 = 0xE4B8_83B7_859A_CA96;
 /// SET_PED_INTO_VEHICLE (Ped, Vehicle, int seat): corroborated; -1 is the driver's in the studio's earlier games.
@@ -164,7 +148,7 @@ struct Action {
     run: unsafe fn(&Game) -> Result<String, String>,
 }
 
-static TOGGLES: [Toggle; 28] = [
+static TOGGLES: [Toggle; 21] = [
     Toggle { id: "player.ignored", natives: &[PLAYER_PED_ID, SET_EVERYONE_IGNORE_PLAYER], keep: Keep::Every(60), set: ignored },
     Toggle { id: "player.freeze", natives: &[PLAYER_PED_ID, FREEZE_ENTITY_POSITION], keep: Keep::Every(60), set: freeze },
     Toggle { id: "player.no_gravity", natives: &[PLAYER_PED_ID, SET_PED_GRAVITY], keep: Keep::Every(30), set: no_gravity },
@@ -188,27 +172,6 @@ static TOGGLES: [Toggle; 28] = [
         keep: Keep::Every(60),
         set: hazards,
     },
-    Toggle { id: "world.no_trains", natives: &[SET_RANDOM_TRAINS], keep: Keep::Every(120), set: no_trains },
-    Toggle { id: "world.no_boats", natives: &[SET_RANDOM_BOATS], keep: Keep::Every(120), set: no_boats },
-    Toggle { id: "world.moon_gravity", natives: &[SET_GRAVITY_LEVEL], keep: Keep::Every(120), set: moon_gravity },
-    Toggle {
-        id: "world.no_traffic",
-        natives: &[
-            SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
-            SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
-            SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
-        ],
-        keep: Keep::EveryUpdate,
-        set: no_traffic,
-    },
-    Toggle {
-        id: "world.no_peds",
-        natives: &[SET_PED_DENSITY_MULTIPLIER_THIS_FRAME, SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME],
-        keep: Keep::EveryUpdate,
-        set: no_peds,
-    },
-    Toggle { id: "world.no_police", natives: &[SET_CREATE_RANDOM_COPS], keep: Keep::Every(60), set: no_police },
-    Toggle { id: "world.blackout", natives: &[DISABLE_FAR_ARTIFICIAL_LIGHTS], keep: Keep::Every(60), set: blackout },
     Toggle {
         id: "vehicle.seatbelt",
         natives: &[PLAYER_PED_ID, SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE],
@@ -628,16 +591,6 @@ unsafe fn hazards(game: &Game, on: bool) -> Result<(), String> {
     Ok(())
 }
 
-unsafe fn no_trains(game: &Game, on: bool) -> Result<(), String> {
-    // SAFETY: SET_RANDOM_TRAINS takes a BOOL.
-    unsafe { game.native(SET_RANDOM_TRAINS, &[u64::from(!on)]) }.map(|_| ())
-}
-
-unsafe fn no_boats(game: &Game, on: bool) -> Result<(), String> {
-    // SAFETY: SET_RANDOM_BOATS takes a BOOL.
-    unsafe { game.native(SET_RANDOM_BOATS, &[u64::from(!on)]) }.map(|_| ())
-}
-
 unsafe fn clean_player(game: &Game) -> Result<String, String> {
     // SAFETY: both take the ped.
     unsafe { game.on_player(CLEAR_PED_BLOOD_DAMAGE, &[]) }?;
@@ -693,49 +646,6 @@ unsafe fn filter_off(game: &Game) -> Result<String, String> {
     // SAFETY: as above.
     unsafe { game.native(ANIMPOSTFX_STOP_ALL, &[]) }?;
     Ok("colour filter off".into())
-}
-
-unsafe fn moon_gravity(game: &Game, on: bool) -> Result<(), String> {
-    // SAFETY: SET_GRAVITY_LEVEL takes an int.
-    unsafe { game.native(SET_GRAVITY_LEVEL, &[u64::from(on)]) }.map(|_| ())
-}
-
-/// `natives`, each given 0 for this update; nothing when off (they hold for one update only).
-unsafe fn none_this_update(game: &Game, on: bool, natives: &[u64]) -> Result<(), String> {
-    if !on {
-        return Ok(());
-    }
-    for &hash in natives {
-        // SAFETY: each of these takes one float.
-        unsafe { game.native(hash, &[float(0.0)]) }?;
-    }
-    Ok(())
-}
-
-unsafe fn no_traffic(game: &Game, on: bool) -> Result<(), String> {
-    let natives = [
-        SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
-        SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
-        SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
-    ];
-    // SAFETY: forwarded from this function's contract.
-    unsafe { none_this_update(game, on, &natives) }
-}
-
-unsafe fn no_peds(game: &Game, on: bool) -> Result<(), String> {
-    let natives = [SET_PED_DENSITY_MULTIPLIER_THIS_FRAME, SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME];
-    // SAFETY: forwarded from this function's contract.
-    unsafe { none_this_update(game, on, &natives) }
-}
-
-unsafe fn no_police(game: &Game, on: bool) -> Result<(), String> {
-    // SAFETY: SET_CREATE_RANDOM_COPS takes a BOOL.
-    unsafe { game.native(SET_CREATE_RANDOM_COPS, &[u64::from(!on)]) }.map(|_| ())
-}
-
-unsafe fn blackout(game: &Game, on: bool) -> Result<(), String> {
-    // SAFETY: _DISABLE_FAR_ARTIFICIAL_LIGHTS takes a BOOL.
-    unsafe { game.native(DISABLE_FAR_ARTIFICIAL_LIGHTS, &[u64::from(on)]) }.map(|_| ())
 }
 
 unsafe fn seatbelt(game: &Game, on: bool) -> Result<(), String> {

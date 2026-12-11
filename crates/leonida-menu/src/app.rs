@@ -53,12 +53,12 @@ static TYPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 
 /// Whether the title must not see virtual key `vk` now.
 pub fn withheld_key(vk: u8) -> bool {
-    if TYPING.load(Ordering::Relaxed) && crate::input::typed(vk).is_some() {
-        return true;
-    }
-    // The F1 settings menu open: the keys are its own.
+    // The F1 settings menu open: the keys are its own, even over the search page.
     if knobs::keyboard_elsewhere() {
         return false;
+    }
+    if TYPING.load(Ordering::Relaxed) && crate::input::typed(vk).is_some() {
+        return true;
     }
     let mask = WITHHELD_KEYS.load(Ordering::Relaxed);
     mask != 0 && crate::input::withheld(mask, vk)
@@ -431,7 +431,7 @@ mod tests {
         assert!(app.repaint(1.0).is_none());
         app.handle(Input::Down);
         let l = app.repaint(1.0).unwrap();
-        assert_eq!((l.highlight, l.rows), (1, 9));
+        assert_eq!((l.highlight, l.rows), (1, 8));
         assert!(app.repaint(1.5).is_some(), "a new scale paints again");
     }
 
