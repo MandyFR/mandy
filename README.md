@@ -50,6 +50,10 @@ The configuration, folders and switches are described under [`docs/`](docs/).
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a
   table; the weather names of the F4 menu come from its lists, and the natives it calls follow the forms its
   trainer uses.
+- **[MrEikka/jaxe](https://github.com/MrEikka/jaxe)** (GPL-3.0), by MrEikka: the native Intel XeSS frame
+  generation (XeFG with XeLL, `crates/leonida-gpu/src/xefg.rs`) is ported from its `crates/jaxe-gpu/src/xefg.rs`.
+  Intel's XeSS SDK DLLs are not part of this repository: the launcher downloads them from Intel's release, under
+  Intel's own licence.
 - The third-party notices inside the files (forks, ports and authors they name) are kept, with that port's own
   name replaced by this one's throughout the code.
 
