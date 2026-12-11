@@ -128,7 +128,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Exact Cause:** The title's own streaming deadlock check. During a scripted prestream (prologue, story transitions, heists) the game waits on its stream pool; when the pool is held full by a budget far below what the title is sized for (just under 4000 MB with `series-s.cmd`, just under 6000 MB with `series-x.cmd`), the queued loads stop moving and the title breaks. On cards under 10 GiB the budget is already lowered automatically to a third of the card's memory; a manual `stream_budget` can push it lower still. When a budget asked for at launch is refusing thousands of loads a minute, `play.log` says so once at WARN: `streamed memory: the title's budget of N MB was asked for at launch, and ... streamed loads were refused`.
 - **What helps (likely, not certain):**
   1. Set the streaming budget in the launcher (or `stream_budget` in the `F1` menu) to default; never below the automatic value.
-  2. On 6–8 GB cards use `series-s.cmd` and lower **Texture Detail** in `F10` rather than `stream_budget`.
+  2. On 6–8 GB cards use `series-s.cmd` and lower **Texture Detail** in `F1` rather than `stream_budget`.
   3. If the card has room (the `card memory` line of `play.log` below its budget), raise `stream_budget` a few hundred MB above the automatic value.
   4. On 16 GB RAM PCs, keep a page file of 16 GB or more on an SSD.
 

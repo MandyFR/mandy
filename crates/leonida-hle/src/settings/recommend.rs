@@ -15,7 +15,6 @@ use std::sync::OnceLock;
 
 use leonida_game::settings::SETTINGS;
 use leonida_gpu::hwinfo::{Hardware, Os, Vendor};
-use leonida_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
 use super::menu::{self, BACK, CONFIRM, DOWN, LEFT, RIGHT, UP};
 use super::{State, extra, file};
@@ -801,8 +800,6 @@ pub(super) struct Review {
     advice: Vec<Advice>,
     /// The change the cursor is on (the cards' detail says its reason).
     picked: usize,
-    /// The first line of the panel's body shown (the classic and new looks).
-    top: usize,
     /// The button the cursor is on.
     pub(super) button: usize,
 }
@@ -916,7 +913,6 @@ fn review(s: &State, hw: &Hardware, p: &Proposal) -> Review {
         changes: list,
         advice: p.advice.clone(),
         picked: 0,
-        top: 0,
         button: 0,
     };
     // The cursor starts on the button that changes nothing.
@@ -1001,60 +997,8 @@ pub(super) fn choose(s: &mut State, b: Button) {
     }
 }
 
-/// The lines of the panel's body (classic and new looks), each a column,
-/// its text and its tone.
-fn body(r: &Review) -> Vec<(u16, String, Tone)> {
-    let width = (COLUMNS - 4) as usize;
-    let mut body: Vec<(u16, String, Tone)> = Vec::new();
-    for line in menu::wrap(&r.hardware, width) {
-        body.push((1, line, Tone::Dim));
-    }
-    body.push((1, String::new(), Tone::Dim));
-    if r.changes.is_empty() {
-        body.push((1, t("recommend.none").to_owned(), Tone::Text));
-    }
-    for (i, c) in r.changes.iter().enumerate() {
-        let (from, to) = (
-            shown(c.line.place, c.line.key, &c.from),
-            shown(c.line.place, c.line.key, c.line.value),
-        );
-        let tone = if c.fixed.is_some() {
-            Tone::Fixed
-        } else if i == r.picked {
-            Tone::Heading
-        } else {
-            Tone::Value
-        };
-        body.push((1, format!("{}:  {from}  \u{2192}  {to}", label(c)), tone));
-        if let Some(by) = &c.fixed {
-            body.push((
-                3,
-                leonida_core::i18n::format("recommend.fixed", &[by]),
-                Tone::Fixed,
-            ));
-        }
-        for line in menu::wrap(t(c.line.why), width - 2) {
-            body.push((3, line, Tone::Text));
-        }
-    }
-    if !r.advice.is_empty() {
-        body.push((1, String::new(), Tone::Dim));
-        body.push((1, t("recommend.advice").to_owned(), Tone::Later));
-        for a in &r.advice {
-            for (i, line) in menu::wrap(&a.text(), width - 2).into_iter().enumerate() {
-                body.push(if i == 0 {
-                    (1, format!("- {line}"), Tone::Text)
-                } else {
-                    (3, line, Tone::Text)
-                });
-            }
-        }
-    }
-    body
-}
-
 /// The review's share of a press: Left and Right pick a button, Up and Down
-/// move through the changes (and scroll), Enter takes the button, back
+/// move through the changes, Enter takes the button, back
 /// closes the review.
 pub(super) fn act_on(s: &mut State, act: u32) {
     let Some(r) = s.menu.review.as_mut() else {
@@ -1068,10 +1012,8 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         r.button = (r.button + 1) % n;
     } else if act & UP != 0 {
         r.picked = r.picked.saturating_sub(1);
-        r.top = r.top.saturating_sub(1);
     } else if act & DOWN != 0 {
         r.picked = (r.picked + 1).min(r.changes.len().saturating_sub(1));
-        r.top = (r.top + 1).min(body(r).len().saturating_sub(BODY));
     } else if act & CONFIRM != 0 {
         let b = buttons[r.button.min(n - 1)];
         choose(s, b);
@@ -1085,86 +1027,6 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             },
         );
     }
-}
-
-const COLUMNS: u16 = 76;
-/// Lines of the panel's body shown at once.
-const BODY: usize = 16;
-
-fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
-    Span {
-        column,
-        text: text.into(),
-        tone,
-    }
-}
-
-/// The review as the classic panel (the classic and the new look).
-pub(super) fn show_panel(s: &State) {
-    let Some(r) = s.menu.review.as_ref() else {
-        return;
-    };
-    let body = body(r);
-    let mut rows = vec![Row {
-        band: Band::Title,
-        spans: vec![span(1, t("recommend.title"), Tone::Heading)],
-    }];
-    rows.push(Row {
-        band: Band::Plain,
-        spans: vec![span(1, t("recommend.ask"), Tone::Text)],
-    });
-    rows.push(Row {
-        band: Band::Rule,
-        spans: Vec::new(),
-    });
-    for i in 0..BODY.min(body.len().max(1)) {
-        let spans = body
-            .get(r.top + i)
-            .map_or_else(Vec::new, |(c, text, tone)| {
-                vec![span(*c, text.clone(), *tone)]
-            });
-        rows.push(Row {
-            band: Band::Plain,
-            spans,
-        });
-    }
-    rows.push(Row {
-        band: Band::Rule,
-        spans: Vec::new(),
-    });
-    let mut spans = Vec::new();
-    let mut column = 2;
-    for (i, &b) in r.buttons().iter().enumerate() {
-        let name = button_name(b);
-        let text = if i == r.button {
-            format!("[ {name} ]")
-        } else {
-            format!("  {name}  ")
-        };
-        let width = leonida_core::i18n::display_width(&text) as u16;
-        spans.push(span(
-            column,
-            text,
-            if i == r.button {
-                Tone::Heading
-            } else {
-                Tone::Dim
-            },
-        ));
-        column += width + 2;
-    }
-    rows.push(Row {
-        band: Band::Selected,
-        spans,
-    });
-    rows.push(Row {
-        band: Band::Plain,
-        spans: vec![span(1, t("recommend.hints"), Tone::Dim)],
-    });
-    overlay::show(Panel {
-        columns: COLUMNS,
-        rows,
-    });
 }
 
 /// The review as cards (`super::cards`): a card per change (its current and

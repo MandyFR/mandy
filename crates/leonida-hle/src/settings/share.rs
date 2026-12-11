@@ -26,7 +26,7 @@ use crate::modules::gameinput::mouse::{self, AutoCenterMode, ControlsImport, Pro
 use super::extra::{self, STARTS, Store};
 use super::{LAYER_KEYS, Pick, State, look, menu, parse as parse_choice, save};
 
-/// The columns a note has in the classic panel's one line.
+/// The columns a note has in one line of the menu.
 const NOTE_COLUMNS: usize = 74;
 
 /// The file the export writes, beside `settings.ini`.
@@ -88,7 +88,6 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
         let text = o.wanted.map_or("default", |i| o.def.choices[i].text);
         out.push(entry(SETTINGS_SECTION, o.def.key, text));
     }
-    out.push(entry(MENU_SECTION, "style", menu::style(s).name()));
     out.push(entry(MENU_SECTION, "see", menu::see(s).to_string()));
     out.push(entry(MENU_SECTION, "text", look::text_name(s)));
     // The console only when it was chosen in the menu: else it follows the host.
@@ -124,7 +123,7 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
 pub(super) fn render(entries: &[Entry]) -> String {
     let mut out = String::from(
         "; Mandy settings export (F1 menu). Share this file and import it with\n\
-         ; F1 > Import settings (Picture tab; Display tab in the new look).\n\
+         ; F1 > Import settings (Display tab).\n\
          ; Never in it: folders (pipeline cache), paths, DLLs, device names,\n\
          ; memory budgets. Unknown keys are ignored and invalid values skipped.\n\n",
     );
@@ -183,7 +182,6 @@ pub(super) fn parse(text: &str) -> Result<Vec<Line>, String> {
 /// A value of the menu's own file to set.
 #[derive(Debug, PartialEq)]
 pub(super) enum MenuSet {
-    Style(menu::Style),
     See(u8),
     Text(&'static str),
     Console { series_s: bool },
@@ -260,10 +258,8 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                 },
             },
             MENU_SECTION => match l.key.as_str() {
-                "style" => match menu::Style::named(&l.value) {
-                    Some(st) => plan.menu.push(MenuSet::Style(st)),
-                    None => bad(&mut plan),
-                },
+                // The menu had several looks once; a file of then names one.
+                "style" => {}
                 "see" => match l.value.parse::<u8>().ok().filter(|v| menu::SEES.contains(v)) {
                     Some(v) => plan.menu.push(MenuSet::See(v)),
                     None => bad(&mut plan),
@@ -388,7 +384,6 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
     }
     for set in std::mem::take(&mut plan.menu) {
         match set {
-            MenuSet::Style(st) => menu::set_style(s, st),
             MenuSet::See(v) => menu::set_see(s, v),
             MenuSet::Text(name) => menu::set_value(s, "text", (name != look::text_names()[0]).then_some(name)),
             MenuSet::Console { series_s } => {
@@ -523,7 +518,7 @@ pub(super) fn export(s: &State) -> String {
             let full = absolute_clean(&path);
             println!("settings       export: {} values written to {}", entries.len(), full.display());
             show_in_explorer(&full);
-            // One line of the classic panel (74 columns): the path's end if it does not fit.
+            // One line of the menu (74 columns): the path's end if it does not fit.
             let room = NOTE_COLUMNS.saturating_sub(leonida_core::i18n::display_width(&leonida_core::i18n::format("share.exported", &[&entries.len(), &""])));
             leonida_core::i18n::format("share.exported", &[&entries.len(), &shorten_tail(&full.to_string_lossy(), room)])
         }
@@ -751,9 +746,7 @@ mod tests {
         let keys: Vec<&str> = plan.settings.iter().map(|&(i, _)| SETTINGS[i].key).collect();
         assert_eq!(keys, ["gamma", "upscaler"]);
         assert!(plan.settings.iter().all(|&(_, pick)| pick.is_none()), "default stays default");
-        assert_eq!(plan.menu, [MenuSet::Style(menu::Style::New), MenuSet::See(30), MenuSet::Text("large")]);
-        let cards = render(&[entry(MENU_SECTION, "style", "Cards")]);
-        assert_eq!(super::plan(&parse(&cards).expect("parses")).menu, [MenuSet::Style(menu::Style::Cards)]);
+        assert_eq!(plan.menu, [MenuSet::See(30), MenuSet::Text("large")], "a look of an older file is passed over");
         assert_eq!(plan.starts.len(), 1);
         let (i, v) = plan.starts[0];
         assert_eq!((STARTS[i].key, STARTS[i].values[v].0), ("advisor", "0"));
@@ -767,7 +760,7 @@ mod tests {
             [("move_up", "Up".to_owned()), ("enter_vehicle", "F, E".to_owned()), ("jump", "none".to_owned())]
         );
         assert_eq!(c.keyboard_driving, Some(true));
-        assert_eq!(plan.count(), 2 + 3 + 1 + 5 + 3);
+        assert_eq!(plan.count(), 2 + 2 + 1 + 5 + 3);
     }
 
     #[test]
@@ -808,7 +801,7 @@ mod tests {
         let skipped: Vec<&str> = plan.skipped.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(
             skipped,
-            ["settings.gamma", "menu.see", "menu.style", "controls.sensitivity", "controls.move_up", "controls.invert_y"]
+            ["settings.gamma", "menu.see", "controls.sensitivity", "controls.move_up", "controls.invert_y"]
         );
         assert_eq!(plan.ignored, ["settings.no_such_option", "menu.future_thing", "extras.x"]);
         assert_eq!(plan.count(), 1);

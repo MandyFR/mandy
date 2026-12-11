@@ -1,4 +1,4 @@
-//! The new look's rows for what the layer reads at its start from
+//! The menu's rows for what the layer reads at its start from
 //! elsewhere than the settings file: the start options kept in the menu's
 //! own file (read by `leonida run` before the title starts, the environment
 //! and the command line going first), the mouse and camera lines of
