@@ -5086,6 +5086,8 @@ async function main(): Promise<void> {
       }
       // Prepare the PC's buttons (check files, diagnostic start) follow whether something runs.
       if (tab === 'Setup' && wasActive !== process.active) renderPane()
+      // The recommend card's Apply / No thanks wait for the game to end: redraw them when that changes.
+      if (tab === 'Play' && wasActive !== process.active) updateQuickGraphics()
       updateChrome()
     }),
     listen<LogLine[]>('process-log', ({ payload }) => {
