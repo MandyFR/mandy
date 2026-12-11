@@ -377,9 +377,15 @@ pub(crate) enum N {
     Dropped,
     /// Fills whose layout has +10 or +12 set.
     OddLayouts,
+    /// Views made at a single slot of a list's own for an entry of a table
+    /// (`crate::draw`'s `list_entry`), and of them those the same as the
+    /// last made for the same heap and title slot in that list: the work a
+    /// cache of such views would not do again.
+    SingleViews,
+    SingleViewsSame,
 }
 
-const COUNTS: usize = N::OddLayouts as usize + 1;
+const COUNTS: usize = N::SingleViewsSame as usize + 1;
 
 static TOTAL: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -429,6 +435,52 @@ pub(crate) fn add(n: N, by: u64) {
     });
 }
 
+/// Whether [`add`] counts what is not rare: a diagnostics build, or the
+/// card's time.
+pub(crate) fn counting() -> bool {
+    cfg!(feature = "diagnostics") || crate::cardzones::times()
+}
+
+/// The last view made at a single slot of a list's own for each (title heap,
+/// title slot) of its entries, for the count of views a cache would not make
+/// again. Forgotten when the list's slots are given back or the list is reset.
+#[derive(Default)]
+pub(crate) struct LastSingles(crate::host::FastMap<(usize, u32), crate::descriptor::View>);
+
+impl LastSingles {
+    /// Notes `view` made for `key`; whether it is the same as the last made
+    /// for it.
+    pub(crate) fn same_as_last(&mut self, key: (usize, u32), view: &crate::descriptor::View) -> bool {
+        match self.0.get_mut(&key) {
+            Some(last) if last == view => true,
+            Some(last) => {
+                last.clone_from(view);
+                false
+            }
+            None => {
+                self.0.insert(key, view.clone());
+                false
+            }
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// Counts a view made at a single slot for `key` (none: no title slot, only
+/// counted as made).
+pub(crate) fn single_view(last: &mut LastSingles, key: Option<(usize, u32)>, view: &crate::descriptor::View) {
+    if !counting() {
+        return;
+    }
+    add(N::SingleViews, 1);
+    if key.is_some_and(|k| last.same_as_last(k, view)) {
+        add(N::SingleViewsSame, 1);
+    }
+}
+
 /// The counts since the last call with `seen`, per frame.
 fn since(seen: &Mutex<[u64; COUNTS]>, frames: f64) -> [f64; COUNTS] {
     let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
@@ -451,7 +503,8 @@ fn text(v: &[f64; COUNTS]) -> String {
          may have moved), {:.0} with their entries' work owed again (bits emptied), {:.0} with their buffer objects' \
          entries' work owed again (a write lock on an object opened); {:.1} lists copied forward into a bind's scratch \
          chunk; {:.1} draws or dispatches dropped for a table nothing described; {:.1} fills whose layout has +10 or +12 \
-         set; {:.0} transient lists built from the list of the fill before at their root slot, {:.0} entries carried \
+         set; {:.1} single-slot views made for entries, {:.1} of them the same as the last made for the same \
+         heap and slot in the list; {:.0} transient lists built from the list of the fill before at their root slot, {:.0} entries carried \
          from it, {:.0} of those lists in its place (no word changed); root arguments at a bind, sent and not sent as \
          the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}{}",
         at(N::Fills),
@@ -471,6 +524,8 @@ fn text(v: &[f64; COUNTS]) -> String {
         at(N::Copied),
         at(N::Dropped),
         at(N::OddLayouts),
+        at(N::SingleViews),
+        at(N::SingleViewsSame),
         at(N::Carries),
         at(N::Carried),
         at(N::CarriesInPlace),
@@ -526,6 +581,23 @@ mod tests {
             vec![Table { start: 0x2000, end: 0x2200, index: 2 }, Table { start: 0x1000, end: 0x1200, index: 0 }],
             vec![0xdead_0001, 0, 0xdead_0002, 0].into_boxed_slice(),
         )
+    }
+
+    #[test]
+    fn a_view_is_the_same_only_as_the_last_made_for_its_key() {
+        use crate::descriptor::View;
+        let mut last = LastSingles::default();
+        let a = View::Shader(0x10, None);
+        let b = View::Shader(0x10, Some([1; 10]));
+        assert!(!last.same_as_last((1, 5), &a));
+        assert!(last.same_as_last((1, 5), &a));
+        assert!(!last.same_as_last((2, 5), &a), "another heap");
+        assert!(!last.same_as_last((1, 6), &a), "another slot");
+        assert!(!last.same_as_last((1, 5), &b), "another desc");
+        assert!(last.same_as_last((1, 5), &b));
+        assert!(!last.same_as_last((1, 5), &a), "only the last one counts");
+        last.clear();
+        assert!(!last.same_as_last((1, 5), &a));
     }
 
     #[test]

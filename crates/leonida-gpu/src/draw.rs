@@ -461,6 +461,9 @@ pub(crate) struct State {
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
     root_uav_slots: crate::host::FastMap<(usize, u64, u64), RootSlot>,
+    /// Counts only (`crate::tablefill::single_view`): the last view made at a
+    /// single slot for each title slot.
+    last_singles: crate::tablefill::LastSingles,
     /// Graphics, compute: by root parameter, the view table the title bound
     /// there last, what describes it, and the list of a transient one
     /// ([`SlotTable`]).
@@ -852,6 +855,7 @@ impl State {
         }
         self.held.clear();
         self.root_uav_slots.clear();
+        self.last_singles.clear();
         // The lists name the slots given back: built again at their next
         // bind (the tables stay described).
         self.table_slots.iter_mut().flatten().for_each(|s| s.built.reuse());
@@ -2551,6 +2555,7 @@ impl State {
             live,
             seen,
             root_uav_slots,
+            last_singles,
             table_slots,
             persistent,
             built_pool,
@@ -2613,6 +2618,7 @@ impl State {
         live.end();
         seen.clear();
         root_uav_slots.reuse();
+        last_singles.clear();
         // (Kept with bounded vectors' room: a list reset forgets them.)
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
         for (_, mut b) in persistent.drain() {
@@ -6445,6 +6451,7 @@ impl State {
                         if let Some(resource) = host.make_held(index, &view) {
                             self.held.push(HeldResource(resource));
                         }
+                        crate::tablefill::single_view(&mut self.last_singles, title.map(|t| (heap_key, t)), &view);
                         index
                     }
                 };
