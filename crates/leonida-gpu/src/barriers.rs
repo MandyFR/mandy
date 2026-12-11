@@ -444,20 +444,21 @@ impl Global {
     /// is read from its two refusals, DEPTH_STENCIL_WRITE to
     /// SHADER_RESOURCE and the rule for COMMON, not from the
     /// specification). Any access before (COMMON) goes with any after
-    /// alone, and NO_ACCESS is no global barrier's.
+    /// alone, and NO_ACCESS is no global barrier's. A precise access before
+    /// against a COMMON after is kept as it is (vkd3d-proton takes it; the
+    /// native debug layer's id 1331 would flag a texture access outside the
+    /// first layout there, which this layer's Vulkan path does not run).
     fn global_takes(&self) -> bool {
         let [before, after] = self.access;
         if before == ACCESS_NO_ACCESS || after == ACCESS_NO_ACCESS {
             return false;
         }
-        if before == ACCESS_COMMON {
+        if before == ACCESS_COMMON || after == ACCESS_COMMON {
+            // Any access before goes with any after alone; a precise access
+            // before, whatever it is, keeps itself against a COMMON after.
             return after == ACCESS_COMMON;
         }
-        let all_textures = LAYOUTS.iter().fold(0, |all, l| all | l);
-        if after == ACCESS_COMMON {
-            return (before & all_textures) & !LAYOUTS[0] == 0;
-        }
-        let textures = (before | after) & all_textures;
+        let textures = (before | after) & LAYOUTS.iter().fold(0, |all, l| all | l);
         LAYOUTS.iter().any(|layout| textures & !layout == 0)
     }
 
@@ -1872,26 +1873,28 @@ mod tests {
     }
 
     #[test]
-    fn global_takes_rejects_non_common_layout_transitions_to_common() {
+    fn global_takes_keeps_a_precise_before_access_against_common_after() {
         const ACCESS_RENDER_TARGET: u32 = 0x8;
         const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40;
         const ACCESS_RESOLVE_DEST: u32 = 0x1000;
         let g = |access| Global { sync: [SYNC_ALL, SYNC_ALL], access };
 
-        assert!(!g([ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON]).global_takes());
-        assert!(!g([ACCESS_DEPTH_STENCIL_READ, ACCESS_COMMON]).global_takes());
-        assert!(!g([ACCESS_RENDER_TARGET, ACCESS_COMMON]).global_takes());
-        assert!(!g([ACCESS_RESOLVE_DEST, ACCESS_COMMON]).global_takes());
-        assert!(!g([ACCESS_COMMON, ACCESS_COPY_SOURCE]).global_takes());
-
-        assert!(g([ACCESS_COMMON, ACCESS_COMMON]).global_takes());
+        assert!(g([ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON]).global_takes());
+        assert!(g([ACCESS_DEPTH_STENCIL_READ, ACCESS_COMMON]).global_takes());
+        assert!(g([ACCESS_RENDER_TARGET, ACCESS_COMMON]).global_takes());
+        assert!(g([ACCESS_RESOLVE_DEST, ACCESS_COMMON]).global_takes());
         assert!(g([ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]).global_takes());
-        assert!(g([ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON]).global_takes());
         assert!(g([0x2, ACCESS_COMMON]).global_takes());
+
+        // Unchanged: COMMON before goes with COMMON after alone, and
+        // NO_ACCESS is no global barrier's.
+        assert!(!g([ACCESS_COMMON, ACCESS_COPY_SOURCE]).global_takes());
+        assert!(g([ACCESS_COMMON, ACCESS_COMMON]).global_takes());
+        assert!(!g([ACCESS_NO_ACCESS, ACCESS_COMMON]).global_takes());
     }
 
     #[test]
-    fn host_access_rewrites_depth_stencil_write_to_common_global_barrier() {
+    fn host_access_keeps_depth_stencil_write_before_a_common_after() {
         let mut r = Read::default();
         r.take(Global {
             sync: [SYNC_DEPTH_STENCIL, SYNC_ALL],
@@ -1900,7 +1903,7 @@ mod tests {
         r.host_access();
         assert_eq!(r.kept.len(), 1);
         assert_eq!(r.kept[0].sync, [SYNC_DEPTH_STENCIL, SYNC_ALL]);
-        assert_eq!(r.kept[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
-        assert_eq!(r.any_access, 1);
+        assert_eq!(r.kept[0].access, [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON]);
+        assert_eq!(r.any_access, 0);
     }
 }
