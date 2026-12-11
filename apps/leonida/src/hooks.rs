@@ -1399,6 +1399,46 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
     Ok(())
 }
 
+/// The title's pass over the loads that want memory, as it was.
+static STREAM_PASS: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of the title's pass over the loads of a pool that want memory:
+/// the wait a pool at its budget calls for (`leonida_gpu::pager`), then the
+/// pass.
+extern "system" fn stream_pass(pool: usize) -> u64 {
+    // SAFETY: on the title's streaming thread, the pass's only caller.
+    unsafe { leonida_hle::pager::pass_starts(pool) };
+    // SAFETY: the address the detour stored, of the function's moved start.
+    let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(STREAM_PASS.load(Ordering::Acquire)) };
+    original(pool)
+}
+
+/// With `LEONIDA_OPT_PAGER_PARK`: the title's streaming thread waits where
+/// it would spin for memory its pool's budget refuses. Call before the
+/// title runs, after [`stream_pager`].
+pub fn stream_park(blake3_hex: &str, base: usize) {
+    if !leonida_hle::opt_pager_park() {
+        return;
+    }
+    let Some(t) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.stream_thread) else {
+        tracing::warn!("hook: the streaming thread's loop is not known for this build; it spins as before");
+        return;
+    };
+    let streamer =
+        leonida_hle::pager::Streamer { object: base + t.object, pool_at: t.pool_at, quit_at: t.quit_at, flush_at: t.flush_at };
+    if let Err(error) = leonida_hle::pager::install_park(streamer) {
+        tracing::warn!(%error, "hook: no event for the streaming thread's wait; it spins as before");
+        return;
+    }
+    let f = t.pass;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`; `detour` compares the entry, and no title code runs yet.
+    match unsafe { leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, stream_pass as *const () as usize, &STREAM_PASS) } {
+        Ok(()) => tracing::info!("hook: the title's streaming thread waits for memory (title+{:#x})", f.rva),
+        Err(e) => tracing::warn!("hook: the streaming thread's pass at title+{:#x} not detoured: {e}; it spins as before", f.rva),
+    }
+}
+
 /// The title's function that calls a render phase, as it was; the offset
 /// of the phase's number in its record; and for each number the names of
 /// its zone on the card's rows and of its zone on the recording thread.
