@@ -105,6 +105,14 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+/// Whether the ray-tracing counts buffer lies in the card's memory where nothing on the CPU
+/// reads it (`crate::rt`).
+#[inline]
+pub(crate) fn opt_rt_counters_card() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LEONIDA_OPT_RT_COUNTERS_CARD", "ray-tracing counters in the card's memory")
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

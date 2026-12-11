@@ -3240,10 +3240,8 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        let nvidia = adapter
-            .as_ref()
-            .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x10de);
+        let vendor = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| d.VendorId);
+        let nvidia = vendor == Some(0x10de);
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`leonida_shader::emit::USER_ZERO`), whichever way the device was chosen.
         leonida_shader::emit::set_host_nvidia(nvidia);
@@ -3254,6 +3252,9 @@ fn create() -> windows::core::Result<Host> {
             );
         }
         say_card(adapter.as_ref());
+        // `LEONIDA_ANTILAG2=1`: AMD Anti-Lag 2.0, asked of the driver with the device made
+        // (its DLLs are loaded with it), on an AMD card only.
+        crate::antilag::start(&device, vendor == Some(0x1002), on_wine());
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -17893,28 +17894,26 @@ impl Host {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
-            // Apply startup display mode (`LEONIDA_DISPLAY_MODE=borderless|fullscreen|windowed`)
-            // asynchronously via PostMessageW to the window thread so we never deadlock the
-            // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
+            // Apply startup display mode (`LEONIDA_DISPLAY_MODE=borderless|fullscreen|windowed`,
+            // borderless when unset: [`starts_borderless`]) asynchronously via PostMessageW to
+            // the window thread so we never deadlock the Win32 message loop from the render
+            // thread (Issue #31 & Wine PR #23).
             let display_mode = std::env::var("LEONIDA_DISPLAY_MODE")
                 .or_else(|_| std::env::var("DARNER_DISPLAY_MODE"))
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            match display_mode.as_str() {
-                "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" => {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        Some(hwnd),
-                        WM_APP_BORDERLESS,
-                        windows::Win32::Foundation::WPARAM(0),
-                        windows::Win32::Foundation::LPARAM(0),
-                    );
-                    tracing::info!(
-                        mode = %display_mode,
-                        "display mode: borderless fullscreen queued on window thread"
-                    );
-                }
-                _ => {}
+                .unwrap_or_default();
+            if starts_borderless(&display_mode) {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(hwnd),
+                    WM_APP_BORDERLESS,
+                    windows::Win32::Foundation::WPARAM(0),
+                    windows::Win32::Foundation::LPARAM(0),
+                );
+                tracing::info!(
+                    mode = %display_mode.trim(),
+                    "display mode: borderless fullscreen queued on window thread"
+                );
+            } else {
+                tracing::info!(mode = %display_mode.trim(), "display mode: windowed");
             }
             let copy = self.new_list()?;
             copy.close();
@@ -18852,6 +18851,15 @@ extern "system" fn window_proc(
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
+/// Whether the window starts borderless over its monitor, given
+/// `LEONIDA_DISPLAY_MODE` (empty when unset): borderless is the default, and
+/// only `windowed` (or `window`) keeps the framed window. `fullscreen`,
+/// `exclusive` and `borderless-fullscreen` are borderless too.
+pub fn starts_borderless(display_mode: &str) -> bool {
+    let mode = display_mode.trim().to_ascii_lowercase();
+    !matches!(mode.as_str(), "windowed" | "window")
+}
+
 /// For the procedure of a window (the title's, through `leonida-hle`, or
 /// ours), before anything else sees `message`: true if it is Alt+Enter in
 /// the window the picture is shown in, which then goes no further. The key
@@ -18899,14 +18907,9 @@ pub fn set_borderless(on: bool) -> bool {
 }
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
-    if message == WM_APP_BORDERLESS {
-        if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-            switch_borderless(HWND(hwnd));
-        }
-        return true;
-    }
-    if message == WM_APP_WINDOWED {
-        if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+    if message == WM_APP_BORDERLESS || message == WM_APP_WINDOWED {
+        let borderless = is_borderless(WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).as_ref(), hwnd as usize);
+        if borderless != (message == WM_APP_BORDERLESS) {
             switch_borderless(HWND(hwnd));
         }
         return true;
@@ -18984,6 +18987,15 @@ struct Windowed {
 unsafe impl Send for Windowed {}
 
 static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
+
+/// Whether `hwnd` is borderless, given what [`WINDOWED`] keeps: only if it
+/// was kept for this very window. When the title replaces its window, the
+/// old one's entry is left behind; the new window is still framed, so a
+/// switch to borderless is made for it ([`switch_borderless`] then drops
+/// the old entry).
+fn is_borderless(windowed: Option<&Windowed>, hwnd: usize) -> bool {
+    windowed.is_some_and(|w| w.hwnd == hwnd)
+}
 
 /// What decides whether a borderless window stays a pixel short of its
 /// monitor ([`Borderless::stays_short`]).
@@ -19106,7 +19118,7 @@ fn switch_borderless(hwnd: HWND) {
 mod alt_enter_tests {
     use std::sync::atomic::{AtomicU8, Ordering};
 
-    use super::{WINDOWED, WINDOWPLACEMENT, Windowed, report_key_switch};
+    use super::{WINDOWED, WINDOWPLACEMENT, Windowed, is_borderless, report_key_switch};
 
     /// What the callback was last given: 0 nothing, 1 windowed, 2 borderless.
     static GIVEN: AtomicU8 = AtomicU8::new(0);
@@ -19150,6 +19162,17 @@ mod alt_enter_tests {
         assert_eq!(to_windowed, 1);
         assert_eq!(after_failure, 1, "a failed switch reports the unchanged (windowed) mode");
         assert_eq!(unregistered, 0);
+    }
+
+    /// A window is borderless only if the entry kept is its own: a window
+    /// the title made after the kept one is framed, so the start's switch
+    /// to borderless is made for it.
+    #[test]
+    fn only_the_kept_window_counts_as_borderless() {
+        let kept = a_window_before();
+        assert!(is_borderless(Some(&kept), kept.hwnd));
+        assert!(!is_borderless(Some(&kept), kept.hwnd + 1), "a replaced window is framed");
+        assert!(!is_borderless(None, kept.hwnd));
     }
 }
 

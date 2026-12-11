@@ -165,7 +165,8 @@ struct Ready {
     empty: ID3D12Resource,
     empty_gpu: u64,
     /// The sites' counters (`leonida_shader::emit::sites::RT_COUNTS` dwords), then the
-    /// instance misses: written by shaders, read here, plus its cached GPU address.
+    /// instance misses: written by shaders, read here in diagnostics builds only
+    /// ([`make_counts`]), plus its cached GPU address.
     counts: ID3D12Resource,
     counts_gpu: u64,
     #[cfg(feature = "diagnostics")]
@@ -248,11 +249,9 @@ fn make_ready() -> Option<Ready> {
         return None;
     };
     tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
-    let dwords = COUNTS_DWORDS;
-    let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+    let (counts, data) = make_counts(host)?;
     crate::host::name(&counts, || "host ray tracing counts".into());
-    // SAFETY: the mapping of a buffer of that many bytes.
-    unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
     let empty = make_empty(host, &device)?;
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
@@ -269,6 +268,32 @@ fn make_ready() -> Option<Ready> {
         counts_data: data as usize,
         copies,
     })
+}
+
+/// Whether the counts buffer lies in the card's memory: where nothing on the CPU reads it
+/// (the report does, in diagnostics builds) and the switch `card`
+/// (`LEONIDA_OPT_RT_COUNTERS_CARD`) is on.
+const fn counts_on_card(diagnostics: bool, card: bool) -> bool {
+    card && !diagnostics
+}
+
+/// The counts buffer, zeroed, and its mapping (null in the card's memory). The replacements
+/// that read positions and our [`INSTANCES`] pass add to it on every wave that counts, in
+/// every build, and no shader reads it: in the PC's memory each of those atomics is a trip
+/// over the bus, for counts only the diagnostics report prints.
+fn make_counts(host: &crate::host::Host) -> Option<(ID3D12Resource, *mut u8)> {
+    const BYTES: u64 = COUNTS_DWORDS as u64 * 4;
+    const POOL: crate::hostmem::Pool = crate::hostmem::Pool::RayTracing;
+    if counts_on_card(cfg!(feature = "diagnostics"), crate::perf_flags::opt_rt_counters_card()) {
+        // (committed, so zeroed; where it cannot be made, in the PC's memory)
+        if let Some(counts) = host.uav_buffer(POOL, BYTES) {
+            return Some((counts, std::ptr::null_mut()));
+        }
+    }
+    let (counts, data) = host.shared_buffer(POOL, BYTES)?;
+    // SAFETY: the mapping of a buffer of that many bytes.
+    unsafe { std::ptr::write_bytes(data, 0, BYTES as usize) };
+    Some((counts, data))
 }
 
 /// The pool (in unordered access for good: it is written on some lists and read on others,
@@ -5525,5 +5550,60 @@ mod live_parts_tests {
         // Same AS buffer and no positions copy: single barrier.
         let (targets, len) = pre_copy_uav_targets(1u32, 1, None);
         assert_eq!(&targets[..len], &[1]);
+    }
+}
+
+#[cfg(test)]
+mod counts_tests {
+    use super::*;
+
+    /// The counts buffer leaves the PC's memory only where nothing on the CPU reads it.
+    #[test]
+    fn the_counts_are_on_the_card_only_where_nothing_reads_them_back() {
+        assert!(counts_on_card(false, true));
+        assert!(!counts_on_card(false, false), "the switch off: as before");
+        assert!(!counts_on_card(true, true), "the diagnostics report reads them");
+        assert!(!counts_on_card(true, false));
+    }
+
+    /// The replacements only add to the counts: none reads them, so where they lie changes no
+    /// other output of theirs. Nor does the instances' pass.
+    #[test]
+    fn no_shader_of_ours_reads_the_counts() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let mut users = 0;
+        for entry in std::fs::read_dir(dir).expect("shaders/replace").flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "hlsl") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).expect("a replacement's source");
+            if !source.contains("register(u252") {
+                continue;
+            }
+            users += 1;
+            let code: Vec<&str> = source
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.starts_with("//") && l.contains("rt_counts"))
+                .collect();
+            assert_eq!(
+                code,
+                [
+                    "RWByteAddressBuffer rt_counts : register(u252, space1);",
+                    "rt_counts.InterlockedAdd(RT_COUNTS_AT + 4u * i, n, was);",
+                ],
+                "{}",
+                path.display()
+            );
+            // (what the add gives back is dropped)
+            assert!(source.contains("uint was;\n") || source.contains("uint was;\r\n"), "{}", path.display());
+            let was = source.lines().filter(|l| l.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == "was"));
+            let was = was.filter(|l| !l.trim().starts_with("//")).count();
+            assert_eq!(was, 2, "{}: the counter's old value is read", path.display());
+        }
+        assert!(users > 0, "no replacement counts");
+        assert_eq!(INSTANCES.matches("misses").count(), 2, "declared, added to");
+        assert!(INSTANCES.contains("misses.InterlockedAdd(0, 1u, was);"));
     }
 }

@@ -823,6 +823,19 @@ pub(crate) fn in_coherent(at: usize, len: usize) -> bool {
     COHERENT.contains(at, len)
 }
 
+/// Whether all of `[at, at + len)` lies in memory a buffer can be taken in
+/// (`crate::wcheap::registering`): the write-combined heap's reservation or
+/// one reservation labelled GPU coherent.
+pub(crate) fn in_takeable(at: usize, len: usize) -> bool {
+    in_wc_heap(at, len) || in_coherent(at, len)
+}
+
+/// Whether any of `[at, at + len)` lies in memory a buffer can be taken in
+/// ([`in_takeable`]).
+pub(crate) fn meets_takeable(at: usize, len: usize) -> bool {
+    meets_wc_heap(at, len) || COHERENT.meets(at, len)
+}
+
 /// A reservation of `[base, base + len)` with protection `protect`: noted
 /// if it is labelled GPU coherent.
 fn coherent(base: usize, len: usize, protect: u32) {

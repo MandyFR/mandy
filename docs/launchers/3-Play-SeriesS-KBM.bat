@@ -45,7 +45,6 @@ set "LEONIDA_PROMPTS=keys"
 set "LEONIDA_MOUSE_CAMERA=direct"
 set "LEONIDA_KEYBOARD_DRIVING=1"
 set "LEONIDA_VEHICLE_AUTO_CENTER=0"
-set "LEONIDA_DISPLAY_MODE=borderless"
 set "LEONIDA_PRELOAD_THREADS=high"
 
 echo Starting Leonida (Series S, Keyboard + Mouse)...
