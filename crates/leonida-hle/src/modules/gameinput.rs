@@ -698,7 +698,7 @@ fn menu_poll_state_boundary_between_analog_drift_and_digital_close_button() {
     assert!(!sw.active(held_past, btns_past, &vks_past, t1));
 
     // The same stick direction on both sides of closing F10 must not extend
-    // the block once the digital closer releases (#3646).
+    // the block once the digital closer releases.
     let held_left = PadState { left_x: -0.55, ..Default::default() };
     let pads_left = [Some(held_left), None, None, None];
     let (left, buttons, keys) = menu_poll_state(&pads_left, &[]);
