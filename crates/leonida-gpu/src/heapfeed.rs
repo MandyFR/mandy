@@ -398,12 +398,19 @@ impl Taking {
         true
     }
 
-    /// Takes them, with the feed's lock let go.
+    /// Takes them, with the feed's lock let go. Also when the caller
+    /// unwinds ([`Drop`]): a count left up would hold every drain for good.
     fn now(&mut self) {
         for &(from, data, len) in &self.ranges[..std::mem::take(&mut self.len)] {
             take(from, data, len);
             TAKING.fetch_sub(1, Ordering::Release);
         }
+    }
+}
+
+impl Drop for Taking {
+    fn drop(&mut self) {
+        self.now();
     }
 }
 
@@ -415,8 +422,11 @@ fn bytes_there() {
         turns += 1;
         if turns < 256 {
             std::hint::spin_loop();
-        } else {
+        } else if turns < 320 {
             std::thread::yield_now();
+        } else {
+            // A reader preempted on another processor: give this one up.
+            std::thread::sleep(std::time::Duration::ZERO);
         }
     }
 }
