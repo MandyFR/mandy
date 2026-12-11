@@ -58,6 +58,11 @@ pub fn log_crash(text: &str) {
     append_to_log(&text);
 }
 
+/// Appends one line to the crash log, nothing else: no print, no debug output.
+pub fn log_note(line: &str) {
+    append_to_log(line);
+}
+
 fn append_to_log(text: &str) {
     use std::io::Write;
     let Some(file) = LOG.get() else { return };
