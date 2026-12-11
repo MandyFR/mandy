@@ -647,13 +647,25 @@ static DLSSG_CHECKED: AtomicBool = AtomicBool::new(false);
 /// looks at the model NGX then has loaded, outside every lock.
 static NGX_MADE: AtomicBool = AtomicBool::new(false);
 
-/// The warning to give where the `nvngx_dlssg.dll` NGX loaded (at `path`,
-/// of `version`) is the driver's own copy (a path under its DriverStore) or
-/// older than [`PACKAGE_DLSSG`]: NGX looks beside leonida.exe, then in
-/// LEONIDA_DLSS_PATH, and only then takes the driver's. None where the
-/// loaded file is the package's or newer. `folder_named` is as for
+/// What is said of the `nvngx_dlssg.dll` NGX loaded.
+#[derive(Debug, PartialEq, Eq)]
+enum DlssgNote {
+    /// The loaded file is older than [`PACKAGE_DLSSG`]: its evaluations may
+    /// fail.
+    Warn(String),
+    /// The driver's own copy (a path under its DriverStore), not older than
+    /// the package's: it may work, the package's is preferred.
+    Info(String),
+}
+
+/// What to say of the `nvngx_dlssg.dll` NGX loaded (at `path`, of
+/// `version`): a warning where it is older than [`PACKAGE_DLSSG`], an info
+/// line where it is the driver's own copy (a path under its DriverStore) and
+/// not known to be older. NGX looks beside leonida.exe, then in
+/// LEONIDA_DLSS_PATH, and only then takes the driver's. None where the loaded
+/// file is elsewhere and not older. `folder_named` is as for
 /// [`models_place`].
-fn driver_dlssg_warning(path: &str, version: Option<[u16; 4]>, folder_named: bool) -> Option<String> {
+fn driver_dlssg_note(path: &str, version: Option<[u16; 4]>, folder_named: bool) -> Option<DlssgNote> {
     let lower = path.to_ascii_lowercase().replace('/', "\\");
     let drivers = lower.contains("\\driverstore\\");
     let older = version.is_some_and(|v| v < PACKAGE_DLSSG);
@@ -668,18 +680,25 @@ fn driver_dlssg_warning(path: &str, version: Option<[u16; 4]>, folder_named: boo
     } else {
         " (LEONIDA_DLSS_PATH names no model folder now)".to_owned()
     };
-    Some(format!(
+    if !older {
+        return Some(DlssgNote::Info(format!(
+            "DLSS frame generation: the nvngx_dlssg.dll NGX loaded is {whose}, {version}, at {path}; the package's \
+             ({} or newer; the launcher's DLSS runtime installs it) in LEONIDA_DLSS_PATH{place} is preferred",
+            dotted(PACKAGE_DLSSG)
+        )));
+    }
+    Some(DlssgNote::Warn(format!(
         "DLSS frame generation: the nvngx_dlssg.dll NGX loaded is {whose}, {version}, at {path}; its evaluations may \
          fail (0xbad00005 InvalidParameter) and DLSS frame generation then goes off after {FAILURES_TO_GIVE_UP} \
          failures\n  to try: put the package's nvngx_dlssg.dll ({} or newer; the launcher's DLSS runtime installs \
          it) in LEONIDA_DLSS_PATH{place}",
         dotted(PACKAGE_DLSSG)
-    ))
+    )))
 }
 
-/// Says [`driver_dlssg_warning`] once, the first time a loaded
-/// `nvngx_dlssg.dll` is found. Reads the file: called where no lock of the
-/// present is held.
+/// Says [`driver_dlssg_note`] once, the first time a loaded
+/// `nvngx_dlssg.dll` is found. Reads the file's version: called where no
+/// lock of the present is held.
 fn check_loaded_dlssg() {
     if DLSSG_CHECKED.load(Relaxed) {
         return;
@@ -688,20 +707,18 @@ fn check_loaded_dlssg() {
     if DLSSG_CHECKED.swap(true, Relaxed) {
         return;
     }
-    if let Some(warning) = driver_dlssg_warning(
-        &path.to_string_lossy(),
-        version,
-        crate::dlss::model_folder().is_some(),
-    ) {
-        tracing::warn!("{warning}");
+    match driver_dlssg_note(&path.to_string_lossy(), version, crate::dlss::model_folder().is_some()) {
+        Some(DlssgNote::Warn(warning)) => tracing::warn!("{warning}"),
+        Some(DlssgNote::Info(note)) => tracing::info!("{note}"),
+        None => {}
     }
 }
 
 #[cfg(test)]
 mod dlssg_version_tests {
     use super::{
-        NO_UPSCALER, count_note, dlssg_version, dlssg_version_said, driver_dlssg_warning, file_version, models_place,
-        no_upscaler,
+        DlssgNote, NO_UPSCALER, count_note, dlssg_version, dlssg_version_said, driver_dlssg_note, file_version,
+        models_place, no_upscaler,
     };
 
     /// A `VS_FIXEDFILEINFO` up to its file version.
@@ -790,9 +807,16 @@ mod dlssg_version_tests {
 
     const DRIVERS: &str = r"C:\WINDOWS\System32\DriverStore\FileRepository\nv_dispig.inf_amd64_x\nvngx_dlssg.dll";
 
+    fn warned(note: Option<DlssgNote>) -> String {
+        match note {
+            Some(DlssgNote::Warn(warning)) => warning,
+            other => panic!("a warning, not {other:?}"),
+        }
+    }
+
     #[test]
-    fn the_drivers_copy_is_warned_of_with_its_version_and_path() {
-        let warning = driver_dlssg_warning(DRIVERS, Some([310, 2, 1, 0]), true).expect("a warning");
+    fn an_older_drivers_copy_is_warned_of_with_its_version_and_path() {
+        let warning = warned(driver_dlssg_note(DRIVERS, Some([310, 2, 1, 0]), true));
         assert!(warning.contains("the driver's own copy, version 310.2.1.0"), "{warning}");
         assert!(warning.contains(DRIVERS), "{warning}");
         assert!(warning.contains("after 8 failures"), "{warning}");
@@ -800,26 +824,45 @@ mod dlssg_version_tests {
             warning.ends_with("put the package's nvngx_dlssg.dll (310.9.16.0 or newer; the launcher's DLSS runtime installs it) in LEONIDA_DLSS_PATH"),
             "{warning}"
         );
+        let lower = DRIVERS.to_ascii_lowercase().replace('\\', "/");
+        warned(driver_dlssg_note(&lower, Some([310, 2, 1, 0]), true));
     }
 
+    /// A DriverStore copy not older than the package's (or of unknown
+    /// version) gets an info line: it is the driver's, the package's is
+    /// preferred.
     #[test]
-    fn the_drivers_copy_is_warned_of_whatever_its_version() {
+    fn a_drivers_copy_not_older_is_only_noted() {
         let lower = DRIVERS.to_ascii_lowercase().replace('\\', "/");
         for version in [Some([310, 9, 16, 0]), Some([311, 0, 0, 0]), None] {
-            assert!(driver_dlssg_warning(DRIVERS, version, true).is_some());
-            assert!(driver_dlssg_warning(&lower, version, true).is_some());
+            for path in [DRIVERS, lower.as_str()] {
+                match driver_dlssg_note(path, version, true) {
+                    Some(DlssgNote::Info(note)) => {
+                        assert!(note.contains("the driver's own copy"), "{note}");
+                        assert!(note.contains(path), "{note}");
+                        assert!(note.ends_with("in LEONIDA_DLSS_PATH is preferred"), "{note}");
+                        assert!(!note.contains("0xbad00005"), "{note}");
+                    }
+                    other => panic!("an info line, not {other:?}"),
+                }
+            }
         }
+        let Some(DlssgNote::Info(note)) = driver_dlssg_note(DRIVERS, Some([310, 9, 16, 0]), false) else {
+            panic!("an info line")
+        };
+        assert!(note.contains("version 310.9.16.0"), "{note}");
+        assert!(note.ends_with("(LEONIDA_DLSS_PATH names no model folder now) is preferred"), "{note}");
     }
 
     #[test]
     fn an_older_copy_elsewhere_is_warned_of_and_the_packages_is_not() {
         let beside = r"C:\Games\Leonida\bin\dlss\nvngx_dlssg.dll";
-        let warning = driver_dlssg_warning(beside, Some([310, 2, 1, 0]), false).expect("a warning");
+        let warning = warned(driver_dlssg_note(beside, Some([310, 2, 1, 0]), false));
         assert!(warning.contains("older than the package's, version 310.2.1.0"), "{warning}");
         assert!(warning.ends_with("(LEONIDA_DLSS_PATH names no model folder now)"), "{warning}");
-        assert_eq!(driver_dlssg_warning(beside, Some([310, 9, 16, 0]), true), None);
-        assert_eq!(driver_dlssg_warning(beside, Some([310, 10, 0, 0]), true), None);
-        assert_eq!(driver_dlssg_warning(beside, None, true), None);
+        assert_eq!(driver_dlssg_note(beside, Some([310, 9, 16, 0]), true), None);
+        assert_eq!(driver_dlssg_note(beside, Some([310, 10, 0, 0]), true), None);
+        assert_eq!(driver_dlssg_note(beside, None, true), None);
     }
 
     #[test]
