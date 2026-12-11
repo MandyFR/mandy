@@ -1342,6 +1342,54 @@ mod tests {
         assert_eq!(last_stderr_line(b""), None);
     }
 
+    /// A child that waits about `seconds` and prints nothing to stderr.
+    fn sleeper(seconds: u32) -> Command {
+        #[cfg(windows)]
+        {
+            let mut child = Command::new("ping");
+            child.args(["-n", &(seconds + 1).to_string(), "127.0.0.1"]);
+            child
+        }
+        #[cfg(not(windows))]
+        {
+            let mut child = Command::new("sleep");
+            child.arg(seconds.to_string());
+            child
+        }
+    }
+
+    /// A child that prints "hello" and ends at once.
+    fn greeter() -> Command {
+        #[cfg(windows)]
+        {
+            let mut child = Command::new("cmd");
+            child.args(["/C", "echo hello"]);
+            child
+        }
+        #[cfg(not(windows))]
+        {
+            let mut child = Command::new("sh");
+            child.args(["-c", "echo hello"]);
+            child
+        }
+    }
+
+    #[test]
+    fn a_question_that_does_not_end_is_stopped_at_the_limit() {
+        let start = Instant::now();
+        let out = output_within(&mut sleeper(30), Duration::from_millis(200)).unwrap();
+        assert!(out.is_none(), "stopped, no answer");
+        assert!(start.elapsed() < Duration::from_secs(5), "returned at the limit, not when the child ended: {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn a_question_that_ends_gives_its_output() {
+        let out = output_within(&mut greeter(), Duration::from_secs(20)).unwrap().expect("ended within the limit");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello");
+        assert!(out.stderr.is_empty());
+    }
+
     #[test]
     fn cpp_exceptions_show_what_was_thrown() {
         let tail = "unhandled exception 0xe06d7363 at KERNELBASE.dll+0xc569a (C++ .J = 0x887e0003 thrown)\ntitle said: D3D12 XDXR Error:";
