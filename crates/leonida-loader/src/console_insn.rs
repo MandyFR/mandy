@@ -584,13 +584,16 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
                 return false;
             };
             // SAFETY: forwarded from the caller; the loop was decoded at `at`.
-            return unsafe {
+            unsafe {
                 let did = zero(ctx, value, next);
-                if did {
-                    zero_thunk::patch(at, limit);
+                zero_thunk::patch(at, limit);
+                if !did && !insertq_thunk::resumes(at) {
+                    zero_line(ctx, value, next);
                 }
-                did
-            };
+            }
+            // Never false, and never `Rip` between the loop's instructions:
+            // the loop's start may become a call at any moment.
+            return true;
         }
         Op::Rdpru => {
             // MPERF and APERF; any other register reads as zero.
@@ -711,6 +714,27 @@ unsafe fn zero(ctx: &mut CONTEXT, limit: u64, end: u64) -> bool {
         ctx.Rip = end;
     }
     true
+}
+
+/// One turn of the zeroing loop at `ctx.Rip`, `end` the address after its
+/// `jb`, at a line Windows does not say may be written (a page the crate
+/// guards, or commits when it is touched): written here, where the fault it
+/// raises is served as the title's own would be.
+///
+/// # Safety
+/// As [`emulate`].
+#[cfg(windows)]
+unsafe fn zero_line(ctx: &mut CONTEXT, limit: u64, end: u64) {
+    let line = ctx.Rax & !(LINE - 1);
+    // SAFETY: what the title's instruction writes; where it may not, this
+    // faults as it would.
+    unsafe { std::ptr::write_bytes(line as *mut u8, 0, LINE as usize) };
+    let run = zero_loop_run(ctx.Rax, limit, 1);
+    ctx.Rax = run.rax;
+    ctx.EFlags = (ctx.EFlags & !ARITHMETIC) | run.flags;
+    if !run.more {
+        ctx.Rip = end;
+    }
 }
 
 /// The general register of this number in `ctx`.

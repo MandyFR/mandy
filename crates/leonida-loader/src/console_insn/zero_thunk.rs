@@ -94,7 +94,7 @@ mod host {
     /// # Safety
     /// `at` is the address of the loop, whose `clzero` the processor ran.
     pub(in super::super) unsafe fn patch(at: u64, limit: usize) {
-        if !ON.load(Relaxed) || insertq_thunk::tried(at).is_some() {
+        if !ON.load(Relaxed) || insertq_thunk::tried(at).is_some() || !insertq_thunk::room() {
             return;
         }
         let mut now = [0u8; SITE.len()];
@@ -155,7 +155,7 @@ mod tests {
         // (RAX's offset in the lines, the limit's): whole lines, RAX off its
         // line, a limit inside a line, at RAX and below it (one turn).
         let cases = [(64u64, 64 * 9u64), (64 * 3 + 5, 64 * 7), (128, 64 * 5 + 1), (256, 256), (320, 64), (70, 71)];
-        for limit_reg in [1usize, 2, 6, 8, 9] {
+        for limit_reg in [1usize, 2, 6, 8, 9, 12, 13, 15] {
             let slot = layout(limit_reg).expect("a thunk");
             // SAFETY: the slot fits the page.
             unsafe { std::ptr::copy_nonoverlapping(slot.bytes.as_ptr(), page, slot.bytes.len()) };
@@ -165,8 +165,8 @@ mod tests {
                 let (start, limit) = (base + from, base + to);
                 let want = super::super::zero_loop_run(start, limit, u64::MAX);
                 let r = |n: usize, other: u64| if n == limit_reg { limit } else { other };
-                let given = [r(1, 0x11), r(2, 0x22), r(6, 0x66), r(8, 0x88), r(9, 0x99)];
-                let [mut rcx, mut rdx, mut rsi, mut r8, mut r9] = given;
+                let given = [r(1, 0x11), r(2, 0x22), r(6, 0x66), r(8, 0x88), r(9, 0x99), r(12, 0xCC), r(13, 0xDD), r(15, 0xFF)];
+                let [mut rcx, mut rdx, mut rsi, mut r8, mut r9, mut r12, mut r13, mut r15] = given;
                 let mut rax = start;
                 let (rsp_in, rsp_out): (u64, u64);
                 // SAFETY: the thunk writes the lines its case names, inside
@@ -181,11 +181,12 @@ mod tests {
                         inout("rax") rax,
                         inout("rcx") rcx, inout("rdx") rdx, inout("rsi") rsi,
                         inout("r8") r8, inout("r9") r9,
+                        inout("r12") r12, inout("r13") r13, inout("r15") r15,
                     );
                 }
                 assert!(!want.more);
                 assert_eq!(rax, want.rax, "RAX from {from} to {to}");
-                assert_eq!([rcx, rdx, rsi, r8, r9], given, "registers, limit in {limit_reg}");
+                assert_eq!([rcx, rdx, rsi, r8, r9, r12, r13, r15], given, "registers, limit in {limit_reg}");
                 assert_eq!(rsp_out, rsp_in, "stack pointer");
                 let first = from as usize / 64 * 64;
                 let zeroed = first..first + want.iterations as usize * 64;

@@ -179,7 +179,7 @@ fn span(at: u64, n: usize) -> Option<(u64, usize)> {
 }
 
 #[cfg(windows)]
-pub(super) use host::{configure, patch, patch_site, resumes, tried};
+pub(super) use host::{configure, patch, patch_site, resumes, room, tried};
 
 #[cfg(windows)]
 mod host {
@@ -358,6 +358,11 @@ mod host {
         tried(at) == Some(true)
     }
 
+    /// Whether another site can be tried now.
+    pub(in super::super) fn room() -> bool {
+        has_free_slot_in(&TRIED) && !super::super::REPLACING.load(Relaxed)
+    }
+
     /// Whether the site at `at` was patched; None when it was never tried.
     pub(in super::super) fn tried(at: u64) -> Option<bool> {
         tried_in(&TRIED, at)
@@ -414,7 +419,7 @@ mod host {
         len: u8,
         index: u8,
     ) {
-        if !ON.load(Relaxed) || tried(at).is_some() {
+        if !ON.load(Relaxed) || tried(at).is_some() || !room() {
             return;
         }
         let n = next.wrapping_sub(at) as usize;
