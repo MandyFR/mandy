@@ -1,4 +1,4 @@
-//! Export and import of the F10 menu's settings, to share them as one `.ini`.
+//! Export and import of the F1 menu's settings, to share them as one `.ini`.
 //!
 //! The file names every setting the menu has by its stable key, in three
 //! sections: `[settings]` (the options of `settings.ini`), `[menu]` (the
@@ -24,7 +24,7 @@ use leonida_game::settings::{SETTINGS, When};
 use crate::modules::gameinput::mouse::{self, AutoCenterMode, ControlsImport, Profile};
 
 use super::extra::{self, STARTS, Store};
-use super::{LAYER_KEYS, Pick, State, look, menu, parse as parse_choice, save};
+use super::{LAYER_KEYS, Pick, State, menu, parse as parse_choice, save};
 
 /// The columns a note has in one line of the menu.
 const NOTE_COLUMNS: usize = 74;
@@ -81,7 +81,7 @@ fn not_kept(key: &str) -> bool {
     matches!(key, "graphics_preset")
 }
 
-/// What the F10 menu has now, as entries, every excluded key left out.
+/// What the F1 menu has now, as entries, every excluded key left out.
 pub(super) fn snapshot(s: &State) -> Vec<Entry> {
     let mut out = Vec::new();
     for o in &s.opts {
@@ -89,7 +89,6 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
         out.push(entry(SETTINGS_SECTION, o.def.key, text));
     }
     out.push(entry(MENU_SECTION, "see", menu::see(s).to_string()));
-    out.push(entry(MENU_SECTION, "text", look::text_name(s)));
     // The console only when it was chosen in the menu: else it follows the host.
     if menu::value(s, "console").is_some() {
         out.push(entry(MENU_SECTION, "console", if menu::series_s(s) { "series-s" } else { "series-x" }));
@@ -183,7 +182,6 @@ pub(super) fn parse(text: &str) -> Result<Vec<Line>, String> {
 #[derive(Debug, PartialEq)]
 pub(super) enum MenuSet {
     See(u8),
-    Text(&'static str),
     Console { series_s: bool },
 }
 
@@ -258,14 +256,10 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                 },
             },
             MENU_SECTION => match l.key.as_str() {
-                // The menu had several looks once; a file of then names one.
-                "style" => {}
+                // The menu had several looks and text sizes once; a file of then names them.
+                "style" | "text" => {}
                 "see" => match l.value.parse::<u8>().ok().filter(|v| menu::SEES.contains(v)) {
                     Some(v) => plan.menu.push(MenuSet::See(v)),
-                    None => bad(&mut plan),
-                },
-                "text" => match look::text_names().iter().find(|t| t.eq_ignore_ascii_case(&l.value)) {
-                    Some(t) => plan.menu.push(MenuSet::Text(t)),
                     None => bad(&mut plan),
                 },
                 "console" => match l.value.to_ascii_lowercase().as_str() {
@@ -385,7 +379,6 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
     for set in std::mem::take(&mut plan.menu) {
         match set {
             MenuSet::See(v) => menu::set_see(s, v),
-            MenuSet::Text(name) => menu::set_value(s, "text", (name != look::text_names()[0]).then_some(name)),
             MenuSet::Console { series_s } => {
                 if menu::console_fixed() {
                     plan.skipped.push((format!("{MENU_SECTION}.console"), "fixed on the command line".to_owned()));
@@ -746,7 +739,7 @@ mod tests {
         let keys: Vec<&str> = plan.settings.iter().map(|&(i, _)| SETTINGS[i].key).collect();
         assert_eq!(keys, ["gamma", "upscaler"]);
         assert!(plan.settings.iter().all(|&(_, pick)| pick.is_none()), "default stays default");
-        assert_eq!(plan.menu, [MenuSet::See(30), MenuSet::Text("large")], "a look of an older file is passed over");
+        assert_eq!(plan.menu, [MenuSet::See(30)], "a look of an older file is passed over");
         assert_eq!(plan.starts.len(), 1);
         let (i, v) = plan.starts[0];
         assert_eq!((STARTS[i].key, STARTS[i].values[v].0), ("advisor", "0"));
@@ -760,7 +753,7 @@ mod tests {
             [("move_up", "Up".to_owned()), ("enter_vehicle", "F, E".to_owned()), ("jump", "none".to_owned())]
         );
         assert_eq!(c.keyboard_driving, Some(true));
-        assert_eq!(plan.count(), 2 + 2 + 1 + 5 + 3);
+        assert_eq!(plan.count(), 2 + 1 + 1 + 5 + 3);
     }
 
     #[test]

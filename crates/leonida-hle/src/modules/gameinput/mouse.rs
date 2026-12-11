@@ -6,7 +6,7 @@
 //! - Scroll wheel (`WM_MOUSEWHEEL`) for weapon/radio cycling (`LEONIDA_WHEEL_SENS`, `LEONIDA_WHEEL_SCROLL_INVERT`)
 //! - Natural PC action-game keybinds + customizable `controls.ini` beside `leonida`
 //! - Auto cursor capture on window click (when in `mnk` mode or no controller used),
-//!   auto release on focus loss, `F10` menu open, or `Alt+Tab`
+//!   auto release on focus loss, `F1` menu open, or `Alt+Tab`
 //! - In gamepad-only mode, hide the OS cursor only over the client area while
 //!   the game window is foreground; keep title-bar and resize cursors visible
 //! - While captured, the OS cursor is centre-locked (`ClipCursor` 1×1) so relative
@@ -73,6 +73,8 @@ static CAPTURE_HWND: AtomicUsize = AtomicUsize::new(0);
 static CAPTURE_STATE_LOCK: Mutex<()> = Mutex::new(());
 static STORE_INIT: AtomicBool = AtomicBool::new(false);
 static MNK_LIVE_ENABLED: AtomicBool = AtomicBool::new(true);
+static REBIND_CAPTURING: AtomicBool = AtomicBool::new(false);
+static REBIND_MOUSE_VK: AtomicU8 = AtomicU8::new(0);
 static CONFIG_REV: AtomicU64 = AtomicU64::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
@@ -142,8 +144,8 @@ static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as 
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 /// The capture was let go because the world map opened; taken back when it closes.
 static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
-/// Capture handoff across the F10 settings menu open/close lifecycle (matching
-/// `MAP_RELEASED`): 0 = idle, 1 = F10 released capture before the 8 ms poll
+/// Capture handoff across the F1 settings menu open/close lifecycle (matching
+/// `MAP_RELEASED`): 0 = idle, 1 = F1 released capture before the 8 ms poll
 /// thread opened the menu, 2 = menu observed open (re-capture once it closes).
 const MENU_CAP_IDLE: u8 = 0;
 const MENU_CAP_F1_PENDING: u8 = 1;
@@ -173,7 +175,7 @@ pub(crate) struct ControlMeta {
     pub(crate) default_text: &'static str,
 }
 
-/// The controls `controls.ini` binds, in order.
+/// The controls `controls.ini` binds and F1's keys page rebinds, in order.
 pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta {
         key: "move_up",
@@ -606,6 +608,15 @@ fn vk_name(vk: u8) -> String {
     }
 }
 
+fn normalize_rebind_vk(vk: u8) -> u8 {
+    match vk {
+        0xA0 | 0xA1 => 0x10, // LShift / RShift -> Shift
+        0xA2 | 0xA3 => 0x11, // LCtrl / RCtrl -> Ctrl
+        0xA4 | 0xA5 => 0x12, // LAlt / RAlt -> Alt
+        other => other,
+    }
+}
+
 pub(crate) fn parse_ini_text(text: &str) -> HashMap<String, String> {
     let mut custom = HashMap::new();
     for line in text.trim_start_matches('\u{FEFF}').lines() {
@@ -923,7 +934,7 @@ fn upsert_ini_key(text: &str, key: &str, aliases: &[&str], value: &str) -> Strin
     if !replaced {
         if out_lines.is_empty() {
             out_lines.push(
-                "# Mouse & Keyboard controls for leonida (keys are set in the launcher)"
+                "# Mouse & Keyboard controls for leonida (editable live via F1 -> Keys)"
                     .to_owned(),
             );
         }
@@ -1186,8 +1197,29 @@ fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
         .map_err(|e| e.to_string())
 }
 
+pub(crate) fn set_capturing_rebind(capturing: bool) {
+    REBIND_CAPTURING.store(capturing, Ordering::Relaxed);
+    REBIND_MOUSE_VK.store(0, Ordering::Relaxed);
+}
+
+pub(crate) fn take_rebind_mouse_vk() -> Option<u8> {
+    match REBIND_MOUSE_VK.swap(0, Ordering::Relaxed) {
+        0 => None,
+        vk => Some(vk),
+    }
+}
+
 pub(crate) fn live_enabled() -> bool {
     mnk_enabled()
+}
+
+/// Mouse & keyboard let in again after a `controls.ini` that turned them off.
+pub(crate) fn enable() -> Result<PathBuf, String> {
+    mutate_and_save(|s| {
+        s.enabled = controls_mode() != ControlsMode::Pad;
+        s.entries.insert("enabled".to_owned(), "1".to_owned());
+        s.raw_text = upsert_ini_key(&s.raw_text, "enabled", &[], "1");
+    })
 }
 
 pub(crate) fn set_sensitivity(sens: f32) -> Result<PathBuf, String> {
@@ -1208,9 +1240,27 @@ pub(crate) fn adjust_sensitivity(factor: f32) -> f32 {
     next
 }
 
+pub(crate) fn set_invert_y(on: bool) -> Result<PathBuf, String> {
+    mutate_and_save(|s| {
+        s.invert_y = on;
+        let val = if on { "1" } else { "0" };
+        s.entries.insert("invert_y".to_owned(), val.to_owned());
+        s.raw_text = upsert_ini_key(&s.raw_text, "invert_y", &[], val);
+    })
+}
+
 pub(crate) fn wheel_invert() -> bool {
     let _ = load_config();
     WHEEL_INVERT.load(Ordering::Relaxed)
+}
+
+pub(crate) fn set_wheel_invert(on: bool) -> Result<PathBuf, String> {
+    mutate_and_save(|s| {
+        s.wheel_invert = on;
+        let val = if on { "1" } else { "0" };
+        s.entries.insert("wheel_invert".to_owned(), val.to_owned());
+        s.raw_text = upsert_ini_key(&s.raw_text, "wheel_invert", &[], val);
+    })
 }
 
 pub(crate) fn set_vehicle_auto_center_mode(mode: AutoCenterMode) -> Result<PathBuf, String> {
@@ -1269,7 +1319,60 @@ pub(crate) fn format_binding(control_key: &str) -> String {
     }
 }
 
-/// The key text of a control as the F10 Controls tab has it now, for the
+pub(crate) fn rebind_control(control_key: &str, raw_vk: u8) -> Result<(String, PathBuf), String> {
+    let meta = CONTROLS
+        .iter()
+        .find(|m| m.key == control_key)
+        .ok_or_else(|| format!("unknown control: {control_key}"))?;
+    let vk = normalize_rebind_vk(raw_vk);
+    let name = vk_name(vk);
+    let path = mutate_and_save(|s| {
+        for &alias in meta.aliases {
+            s.entries.remove(alias);
+        }
+        s.entries.insert(meta.key.to_owned(), name.clone());
+        s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, &name);
+        mark_custom(s);
+    })?;
+    Ok((name, path))
+}
+
+pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
+    let meta = CONTROLS
+        .iter()
+        .find(|m| m.key == control_key)
+        .ok_or_else(|| format!("unknown control: {control_key}"))?;
+    mutate_and_save(|s| {
+        for &alias in meta.aliases {
+            s.entries.remove(alias);
+        }
+        s.entries.insert(meta.key.to_owned(), "none".to_owned());
+        s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, "none");
+        mark_custom(s);
+    })
+}
+
+/// A control back to the key the Classic PC layout gives it.
+pub(crate) fn default_control(control_key: &str) -> Result<PathBuf, String> {
+    let meta = CONTROLS
+        .iter()
+        .find(|m| m.key == control_key)
+        .ok_or_else(|| format!("unknown control: {control_key}"))?;
+    let text = CLASSIC_PRESET
+        .iter()
+        .find(|(k, _)| *k == meta.key)
+        .map_or(meta.default_text, |&(_, v)| v);
+    mutate_and_save(|s| {
+        for &alias in meta.aliases {
+            s.entries.remove(alias);
+        }
+        s.entries.insert(meta.key.to_owned(), text.to_owned());
+        s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, text);
+        mark_custom(s);
+    })
+}
+
+/// The key text of a control as F1's keys page has it now, for the
 /// settings export: key names joined by `, `, or `none` when unbound.
 pub(crate) fn binding_text(control_key: &str) -> Option<String> {
     let shown = format_binding(control_key);
@@ -1291,7 +1394,7 @@ pub(crate) fn clean_binding(text: &str) -> Option<String> {
     names.filter(|n| !n.is_empty()).map(|n| n.join(", "))
 }
 
-/// What a settings import changes in `controls.ini` (the F10 Controls tab's
+/// What a settings import changes in `controls.ini` (F1's keys page's
 /// own values, each checked by the caller); every part is optional.
 #[derive(Default)]
 pub(crate) struct ControlsImport {
@@ -1388,7 +1491,7 @@ pub(crate) fn import_controls(c: &ControlsImport) -> Result<PathBuf, String> {
     })
 }
 
-/// A set of key & mouse bindings the F10 Controls tab can switch between.
+/// A set of key & mouse bindings F1's keys page can switch between.
 ///
 /// `Modern` is the built-in layout (a file without binding keys); `Classic` is the
 /// classic PC action-game layout (`CLASSIC_PRESET`); `Custom` is whatever the file
@@ -1401,7 +1504,6 @@ pub(crate) enum Profile {
 }
 
 impl Profile {
-
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Profile::Modern => "modern",
@@ -1694,6 +1796,49 @@ pub(crate) fn profile() -> Profile {
     store().lock().unwrap_or_else(|e| e.into_inner()).profile
 }
 
+/// Switches to profile `p` and saves `controls.ini`.
+pub(crate) fn set_profile(p: Profile) -> Result<PathBuf, String> {
+    mutate_and_save(|s| {
+        apply_profile_to(&mut s.raw_text, &mut s.entries, p);
+        s.profile = p;
+    })
+}
+
+fn default_controls_ini_text(keyboard_driving: bool) -> String {
+    let mut lines = vec![
+        "# Mouse & Keyboard controls for leonida (editable live via F1 -> Keys)".to_owned(),
+        "enabled = 1".to_owned(),
+        "sensitivity = 1.00".to_owned(),
+        "invert_y = 0".to_owned(),
+        "wheel_invert = 0".to_owned(),
+        "vehicle_auto_center = 1".to_owned(),
+        format!(
+            "keyboard_driving = {}",
+            if keyboard_driving { "1" } else { "0" }
+        ),
+    ];
+    for m in CONTROLS.iter().filter(|m| m.default_text != "none") {
+        lines.push(format!("{} = {}", m.key, m.default_text));
+    }
+    let mut text = lines.join("\n");
+    text.push('\n');
+    text
+}
+
+pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
+    mutate_and_save(|s| {
+        s.raw_text = default_controls_ini_text(s.keyboard_driving);
+        s.entries = parse_ini_text(&s.raw_text);
+        s.sens = 1.0;
+        s.invert_y = false;
+        s.wheel_invert = false;
+        s.vehicle_auto_center = AutoCenterMode::On;
+        s.enabled = controls_mode() != ControlsMode::Pad;
+        apply_profile_to(&mut s.raw_text, &mut s.entries, Profile::Classic);
+        s.profile = Profile::Classic;
+    })
+}
+
 /// The keys mouse & keyboard binds to each gamepad control (`controls.ini`,
 /// or the defaults), first choice first: what the key-cap prompts show
 /// (`leonida_game::prompts::use_bound_keys`). The right stick's directions are
@@ -1791,7 +1936,7 @@ pub(super) fn discard_motion() {
 }
 
 /// The saved look sensitivity (`controls.ini` `sensitivity`, `LEONIDA_MOUSE_SENS`;
-/// 1.0 by default). Used by F10 Controls and the `[` / `]` adjustment; this is
+/// 1.0 by default). Used by F1 and the `[` / `]` adjustment; this is
 /// never multiplied by `ads_sensitivity`.
 pub fn look_sensitivity() -> f32 {
     let _ = load_config();
@@ -2566,7 +2711,7 @@ pub fn handle_window_message(
             false
         }
         wm::WM_LBUTTONDOWN => {
-            if menu_open {
+            if menu_open || REBIND_CAPTURING.load(Ordering::Relaxed) {
                 return false;
             }
             if !owns_capture(target) {
@@ -2598,6 +2743,10 @@ pub fn handle_window_message(
             false
         }
         wm::WM_MBUTTONDOWN => {
+            if REBIND_CAPTURING.load(Ordering::Relaxed) {
+                REBIND_MOUSE_VK.store(0x04, Ordering::Relaxed);
+                return true;
+            }
             if owns_capture(target) {
                 MOUSE_BUTTONS.fetch_or(MB_MIDDLE, Ordering::Relaxed);
             }
@@ -2611,6 +2760,15 @@ pub fn handle_window_message(
         }
         wm::WM_XBUTTONDOWN => {
             let hi = (wparam >> 16) as u16;
+            if REBIND_CAPTURING.load(Ordering::Relaxed) {
+                if hi == 1 {
+                    REBIND_MOUSE_VK.store(0x05, Ordering::Relaxed);
+                    return true;
+                } else if hi == 2 {
+                    REBIND_MOUSE_VK.store(0x06, Ordering::Relaxed);
+                    return true;
+                }
+            }
             if owns_capture(target) {
                 if hi == 1 {
                     MOUSE_BUTTONS.fetch_or(MB_X1, Ordering::Relaxed);
@@ -2650,11 +2808,15 @@ pub fn handle_window_message(
             // and '[' / ']' adjust look sensitivity live.
             let is_repeat = (lparam & (1 << 30)) != 0;
             if wparam == 0x70 /* VK_F1 */ {
-                if owns_capture(target) && !menu_open {
+                // (A held F1 repeats: only its press counts.)
+                if !is_repeat && owns_capture(target) && !menu_open {
                     set_capture(hwnd, false);
                     MENU_CAPTURE.store(MENU_CAP_F1_PENDING, Ordering::Relaxed);
                 }
-            } else if !is_repeat && !menu_open {
+            } else if !is_repeat
+                && !menu_open
+                && !REBIND_CAPTURING.load(Ordering::Relaxed)
+            {
                 if wparam == 0x74 /* VK_F5 */ {
                     let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, Ordering::SeqCst);
                     tracing::info!(active = next, "mouse: force on-foot mode toggled (F5)");
@@ -3376,6 +3538,17 @@ mod tests {
     }
 
     #[test]
+    fn reset_controls_text_preserves_keyboard_driving_on_and_off() {
+        for (enabled, expected) in [(false, "0"), (true, "1")] {
+            let parsed = parse_ini_text(&default_controls_ini_text(enabled));
+            assert_eq!(
+                parsed.get("keyboard_driving").map(String::as_str),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
     fn walk_key_is_unbound_by_default_and_read_from_controls_ini() {
         let none = build_bindings(&parse_ini_text("sprint = SHIFT\n"));
         if std::env::var("LEONIDA_WALK_KEY").is_err() {
@@ -3654,6 +3827,11 @@ mod tests {
         assert!(!run(false, false, MB_LEFT, true, Some(true)));
         assert!(!run(true, true, MB_LEFT, true, Some(true)));
         assert!(!run(true, false, MB_RIGHT, true, Some(true)));
+    }
+
+    #[test]
+    fn reset_text_leaves_walk_to_the_environment() {
+        assert!(!parse_ini_text(&default_controls_ini_text(false)).contains_key("walk"));
     }
 
     #[test]
@@ -4294,6 +4472,7 @@ mod tests {
         capture_hwnd: usize,
         thread_hidden_by_hwnd: usize,
         mnk_live_enabled: bool,
+        rebind_capturing: bool,
         map_released: bool,
         menu_open: bool,
         menu_capture: u8,
@@ -4321,6 +4500,7 @@ mod tests {
                 capture_hwnd: CAPTURE_HWND.load(Ordering::Relaxed),
                 thread_hidden_by_hwnd: thread_hidden_by_hwnd(),
                 mnk_live_enabled: MNK_LIVE_ENABLED.load(Ordering::Relaxed),
+                rebind_capturing: REBIND_CAPTURING.load(Ordering::Relaxed),
                 map_released: MAP_RELEASED.load(Ordering::Relaxed),
                 menu_open: crate::settings::is_open(),
                 menu_capture: MENU_CAPTURE.load(Ordering::Relaxed),
@@ -4331,6 +4511,7 @@ mod tests {
                 wheel_accum: WHEEL_ACCUM.load(Ordering::Relaxed),
             };
             MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
+            REBIND_CAPTURING.store(false, Ordering::Relaxed);
             MAP_RELEASED.store(false, Ordering::Relaxed);
             crate::settings::set_menu_open_for_test(false);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
@@ -4358,6 +4539,7 @@ mod tests {
             CAPTURE_HWND.store(self.capture_hwnd, Ordering::Relaxed);
             set_thread_hidden_by_hwnd_for_test(self.thread_hidden_by_hwnd);
             MNK_LIVE_ENABLED.store(self.mnk_live_enabled, Ordering::Relaxed);
+            REBIND_CAPTURING.store(self.rebind_capturing, Ordering::Relaxed);
             MAP_RELEASED.store(self.map_released, Ordering::Relaxed);
             crate::settings::set_menu_open_for_test(self.menu_open);
             MENU_CAPTURE.store(self.menu_capture, Ordering::Relaxed);
@@ -4456,7 +4638,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn f1_releases_mouse_capture_as_f10_does_and_it_comes_back_on_close() {
+    fn f1_releases_mouse_capture_and_it_comes_back_on_close() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
         let _guard = MOUSE_TEST_LOCK
@@ -4486,7 +4668,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn syskeydown_f10_releases_mouse_capture_without_releasing_on_other_syskeys() {
+    fn f1_releases_mouse_capture_without_releasing_on_other_syskeys() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
         let _guard = MOUSE_TEST_LOCK

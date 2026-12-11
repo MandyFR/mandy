@@ -1,4 +1,4 @@
-//! The settings menu over the game: toggled with F1 (or F10, or RB with the
+//! The settings menu over the game: toggled with F1 (or RB with the
 //! d-pad's Right on a pad), driven by a pad's
 //! d-pad or left stick, A and B and the shoulders, or by the keyboard's
 //! arrows, Enter, Escape, Tab and the page keys (`crate::modules::gameinput`
@@ -49,7 +49,7 @@ const REPEAT_EVERY: Duration = Duration::from_millis(90);
 /// stuck key or button cannot permanently lock out input devices (#1254).
 pub(crate) const SWALLOW_MAX: Duration = Duration::from_secs(2);
 
-/// Tracks every digital input held when closing the F10 menu (or finishing a
+/// Tracks every digital input held when closing the F1 menu (or finishing a
 /// key rebind) so held keys/buttons are swallowed until released or
 /// [`SWALLOW_MAX`] elapses. Analog stick/trigger drift or unrelated inputs
 /// pressed after close cannot hold input blocked (#1254).
@@ -85,10 +85,20 @@ impl Swallow {
     }
 }
 
+/// A key being waited for, for the control `control` of `mouse::CONTROLS`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Rebind {
+    pub(super) control: usize,
+    /// Wait for the Enter/A press (or click) that asked for it to be let go.
+    wait_release: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
-    /// Ignore the menu's keys until what opened it is let go.
+    /// While waiting for the key to bind.
+    pub(super) rebind: Option<Rebind>,
+    /// Ignore the menu's keys until what opened it (or bound a key) is let go.
     opened_with: Option<Swallow>,
     /// After the import's file dialog closed: `(started, until)` — the menu and
     /// title get no input until every key has been up for `DIALOG_RELEASE`,
@@ -218,9 +228,9 @@ pub fn mouse(act: MouseAct, fx: f32, fy: f32) -> bool {
         MouseAct::Click if at.off(s) => false,
         _ => {
             // Not kept while the menu answers no key either (the import's
-            // file dialog and the wait after it); a few at most.
+            // file dialog and the wait after it, a rebind); a few at most.
             let busy =
-                share::picking() || s.menu.dialog_release.is_some();
+                share::picking() || s.menu.dialog_release.is_some() || s.menu.rebind.is_some();
             if !busy && s.menu.mouse.len() < MOUSE_QUEUED_MAX {
                 s.menu.mouse.push((act, at));
             }
@@ -348,6 +358,48 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         s.menu.held = held;
         return true;
     }
+    // While a key is waited for, the next one pressed is bound.
+    if s.menu.open
+        && let Some(mut rb) = s.menu.rebind
+    {
+        if rb.wait_release {
+            let _ = mouse::take_rebind_mouse_vk();
+            if (held & CONFIRM) == 0 && raw_vks.is_empty() {
+                rb.wait_release = false;
+                s.menu.rebind = Some(rb);
+            }
+            s.menu.held = held;
+            return true;
+        }
+        // A side or middle mouse button or an ordinary key before Shift, Ctrl
+        // or Alt when several are held, each of these alone allowed.
+        let is_modifier = |vk: u8| matches!(vk, 0x10..=0x12 | 0xA0..=0xA5);
+        let key_vk = mouse::take_rebind_mouse_vk()
+            .or_else(|| {
+                raw_vks
+                    .iter()
+                    .copied()
+                    .find(|&vk| !MENU_KEYS.contains(&vk) && !is_modifier(vk))
+            })
+            .or_else(|| raw_vks.iter().copied().find(|&vk| !MENU_KEYS.contains(&vk)));
+        if let Some(vk) = key_vk {
+            s.menu.rebind = None;
+            mouse::set_capturing_rebind(false);
+            s.menu.opened_with = Some(Swallow::start(held, pad_buttons, raw_vks, now));
+            bind(s, rb.control, vk);
+            show(s);
+        } else if held & !s.menu.held & BACK != 0 {
+            // The pad's B, which is no key.
+            s.menu.rebind = None;
+            mouse::set_capturing_rebind(false);
+            s.menu.opened_with = Some(Swallow::start(held, pad_buttons, raw_vks, now));
+            s.menu.note = Some(leonida_core::i18n::text("look.key.cancelled").to_owned());
+            show(s);
+        }
+        s.menu.held = held;
+        return true;
+    }
+
     if s.menu.open
         && let Some(ref sw) = s.menu.opened_with
     {
@@ -435,8 +487,11 @@ pub(super) fn close(s: &mut State) {
     s.menu.open = false;
     s.menu.review = None;
     s.menu.look.choosing = None;
+    s.menu.look.ask_reset = false;
     super::set_menu_open(false);
     s.menu.opened_with = None;
+    s.menu.rebind = None;
+    mouse::set_capturing_rebind(false);
     s.menu.dialog_release = None;
     s.menu.repeat = None;
     s.menu.note = None;
@@ -455,6 +510,40 @@ fn act_on(s: &mut State, act: u32) {
         super::recommend::act_on(s, act);
     } else {
         super::look::act_on(s, act);
+    }
+}
+
+/// Waits for the key to bind to the control `control` of `mouse::CONTROLS`.
+pub(super) fn start_rebind(s: &mut State, control: usize) {
+    mouse::set_capturing_rebind(true);
+    s.menu.rebind = Some(Rebind { control, wait_release: true });
+    s.menu.note = Some(leonida_core::i18n::text("look.key.press").to_owned());
+}
+
+/// The key `vk` bound to `control`: Escape leaves it as it was, Delete
+/// leaves it with none.
+fn bind(s: &mut State, control: usize, vk: u8) {
+    let key = mouse::CONTROLS[control].key;
+    let done = match vk {
+        0x1B => {
+            s.menu.note = Some(leonida_core::i18n::text("look.key.cancelled").to_owned());
+            return;
+        }
+        0x2E => mouse::clear_control(key).map(|_| ()),
+        _ => mouse::rebind_control(key, vk).map(|_| ()),
+    };
+    s.menu.note = Some(bound_note(control, done));
+}
+
+/// What is said of a control just bound.
+pub(super) fn bound_note(control: usize, done: Result<(), String>) -> String {
+    let key = mouse::CONTROLS[control].key;
+    let label = super::look::key_label(control);
+    let now = super::look::key_text(control);
+    println!("controls       menu: {key} -> {now}");
+    match done {
+        Ok(()) => leonida_core::i18n::format("look.key.bound", &[&label, &now]),
+        Err(e) => leonida_core::i18n::format("look.key.failed", &[&label, &e]),
     }
 }
 
@@ -625,7 +714,7 @@ mod swallow_tests {
         let at_1s = t0 + Duration::from_secs(1);
         // Holding View+Menu for ~1 s (or releasing Menu first while View is
         // still held) must remain swallowed so View does not leak and open the
-        // world map right after closing F10.
+        // world map right after closing F1.
         assert!(sw.active(TOGGLE, VIEW | MENU, &[], at_1s));
         assert!(sw.active(0, VIEW, &[], at_1s));
         // Releasing the chord resumes title input immediately.

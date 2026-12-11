@@ -46,9 +46,9 @@ fn mark_of(s: &State, item: Item) -> Mark {
             }
         }
         Item::Console if super::menu::console_fixed() => Mark::Info,
-        Item::See | Item::Text => Mark::Live,
+        Item::See | Item::Layout | Item::Bind(_) => Mark::Live,
         Item::Heap | Item::Console | Item::KeyboardDriving => Mark::Restart,
-        Item::Export | Item::Import | Item::Restart | Item::Recommend => Mark::Info,
+        Item::Export | Item::Import | Item::Restart | Item::Recommend | Item::KeyReset => Mark::Info,
     }
 }
 
@@ -182,7 +182,7 @@ pub(super) fn menu_view(s: &State) -> MenuView {
             (v.words.yes.clone(), ButtonKind::Warn),
             (v.words.no.clone(), ButtonKind::Ghost),
         ];
-        (Some((question, false)), None, buttons, Some(1), None)
+        (Some((question, false)), None, buttons, Some(0), None)
     } else {
         let note = v.foot_note.clone().map(|n| (n, false));
         (note, selected, Vec::new(), None, detail)
@@ -465,9 +465,18 @@ fn mouse_on(s: &mut State, act: MouseAct, hit: Option<Hit>, spot: Option<Spot>) 
                 return (true, false);
             };
             look::select(s, tab, row);
+            let item = look::rows(&look::tabs(s)[tab]).get(row).copied();
             match hit {
+                // A row that does something rather than hold a value.
+                Some(_)
+                    if matches!(
+                        item,
+                        Some(Item::Bind(_) | Item::KeyReset | Item::Export | Item::Import | Item::Recommend | Item::Restart)
+                    ) =>
+                {
+                    look::act_on(s, CONFIRM)
+                }
                 Some(Hit::Choice { value, .. }) => {
-                    let item = look::rows(&look::tabs(s)[tab]).get(row).copied();
                     if let Some(item) = item
                         && look::values_of(s, &item).is_some_and(|(n, _)| value < n)
                     {
@@ -847,7 +856,7 @@ mod tests {
         let (question, _) = v.note.clone().expect("the question");
         assert!(question.contains(look::view(&s).words.reset_title.as_str()));
         assert_eq!(v.buttons.len(), 2, "yes and no");
-        assert_eq!(v.button, Some(1), "no picked");
+        assert_eq!(v.button, Some(0), "what Enter does is lit");
         assert!(v.selected.is_none() && v.detail.is_none());
         look::act_on(&mut s, menu::BACK);
         let v = menu_view(&s);

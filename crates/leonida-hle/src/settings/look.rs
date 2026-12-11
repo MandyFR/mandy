@@ -17,7 +17,7 @@ pub(super) struct Place {
     /// Per tab: the row picked (an index into the tab's rows).
     row: Vec<usize>,
     /// Asking whether to reset the tab's options to their defaults.
-    ask_reset: bool,
+    pub(super) ask_reset: bool,
     /// Choosing a value of the row from its list (Enter opened it): the
     /// value the cursor is on.
     pub(super) choosing: Option<usize>,
@@ -33,13 +33,11 @@ pub(super) enum Item {
     Opt(usize),
     Console,
     See,
-    /// The size of the menu's text.
-    Text,
     /// NVIDIA's shader heap.
     Heap,
     /// One of `super::extra::STARTS`.
     Start(usize),
-    /// Writes every F10 setting to a shareable `.ini` (`super::share`).
+    /// Writes every F1 setting to a shareable `.ini` (`super::share`).
     Export,
     /// Reads such a file, chosen in a dialog, and applies it.
     Import,
@@ -50,6 +48,12 @@ pub(super) enum Item {
     Restart,
     /// Keyboard driving (takes effect after a restart).
     KeyboardDriving,
+    /// The ready-made set of keys (`mouse::Profile`).
+    Layout,
+    /// Every key and mouse setting back to its default (two presses).
+    KeyReset,
+    /// The key of a control, an index of `mouse::CONTROLS`.
+    Bind(usize),
 }
 
 pub(super) struct Section {
@@ -63,7 +67,8 @@ pub(super) struct Tab {
 }
 
 /// The tested options' places: tab, then its sections and their keys. A
-/// key that is not an option is passed over; `*` marks the menu's own rows.
+/// key that is not an option is passed over; `*` marks the menu's own rows, `=` a
+/// control's key.
 const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.display",
@@ -72,7 +77,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*see", "*text", "*export", "*import", "*recommend", "*restart"]),
+            ("look.section.menu", &["*see", "*export", "*import", "*recommend", "*restart"]),
         ],
     ),
     (
@@ -82,6 +87,31 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
             ("look.section.vehicle", &["*keyboard_driving"]),
             ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
+        ],
+    ),
+    (
+        "look.tab.keys",
+        &[
+            ("look.section.layout", &["*layout", "*key_reset"]),
+            (
+                "look.section.on_foot",
+                &[
+                    "=move_up", "=move_down", "=move_left", "=move_right", "=crouch", "=walk", "=sprint", "=reload",
+                    "=shoot_key", "=aim_key", "=jump", "=weapon_wheel", "=cover", "=focus", "=look_behind", "=interact",
+                    "=enter_vehicle", "=right_stick_mouse",
+                ],
+            ),
+            ("look.section.vehicle", &["=handbrake", "=horn", "=radio_wheel", "=headlights"]),
+            (
+                "look.section.aircraft",
+                &[
+                    "=flight_throttle_up", "=flight_throttle_down", "=flight_yaw_left", "=flight_yaw_right",
+                    "=flight_pitch_down", "=flight_pitch_up", "=flight_roll_left", "=flight_roll_right", "=flight_fire",
+                    "=flight_gear",
+                ],
+            ),
+            ("look.section.dpad", &["=menu", "=view", "=dpad_up", "=dpad_down", "=dpad_left", "=dpad_right"]),
+            ("look.section.puzzle", &["=left_stick_drag", "=right_stick_drag"]),
         ],
     ),
     (
@@ -152,8 +182,14 @@ pub(super) fn tabs(s: &State) -> Vec<Tab> {
                             if k == "*see" {
                                 return Some(Item::See);
                             }
-                            if k == "*text" {
-                                return Some(Item::Text);
+                            if k == "*layout" {
+                                return Some(Item::Layout);
+                            }
+                            if k == "*key_reset" {
+                                return Some(Item::KeyReset);
+                            }
+                            if let Some(key) = k.strip_prefix('=') {
+                                return mouse::CONTROLS.iter().position(|m| m.key == key).map(Item::Bind);
                             }
                             if k == "*heap" {
                                 return Some(Item::Heap);
@@ -210,6 +246,32 @@ pub(super) fn tabs(s: &State) -> Vec<Tab> {
     tabs
 }
 
+/// The sets of keys, in the order they are chosen from, and their names.
+const LAYOUTS: [(mouse::Profile, &str); 3] = [
+    (mouse::Profile::Classic, "look.layout.classic"),
+    (mouse::Profile::Modern, "look.layout.modern"),
+    (mouse::Profile::Custom, "look.layout.custom"),
+];
+
+fn layout_now() -> usize {
+    let now = mouse::profile();
+    LAYOUTS.iter().position(|l| l.0 == now).unwrap_or(0)
+}
+
+/// The name of a control of `mouse::CONTROLS`.
+pub(super) fn key_label(control: usize) -> String {
+    let key = mouse::CONTROLS[control].key;
+    leonida_core::i18n::lookup(&format!("look.key.{key}")).unwrap_or(key).to_owned()
+}
+
+/// The keys bound to a control, as shown.
+pub(super) fn key_text(control: usize) -> String {
+    match mouse::binding_text(mouse::CONTROLS[control].key) {
+        Some(text) if text != "none" => text,
+        _ => t("look.key.none").to_owned(),
+    }
+}
+
 pub(super) fn rows(tab: &Tab) -> Vec<Item> {
     tab.sections.iter().flat_map(|s| s.items.iter().copied()).collect()
 }
@@ -224,7 +286,7 @@ fn t(key: &str) -> &str {
 pub(super) fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     match *item {
         Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
-        Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
+        Item::Layout => Some((LAYOUTS.len(), layout_now())),
         Item::Heap => {
             let now = super::extra::asked().or(super::extra::heap().flatten());
             Some((super::extra::HEAPS.len(), super::extra::HEAPS.iter().position(|&mb| Some(mb) == now).unwrap_or(0)))
@@ -245,7 +307,13 @@ pub(super) fn set_to(s: &mut State, item: Item, to: usize) {
                 menu::change(s, o, menu::pick(to));
             }
         }
-        Item::Text => menu::set_value(s, "text", (to != 0).then_some(TEXTS[to].0)),
+        Item::Layout => {
+            if to != layout_now()
+                && let Err(e) = mouse::set_profile(LAYOUTS[to].0)
+            {
+                s.menu.note = Some(leonida_core::i18n::format("look.key.failed", &[&t("look.layout.label"), &e]));
+            }
+        }
         Item::Heap => {
             let mb = super::extra::HEAPS[to];
             let now = super::extra::asked().or(super::extra::heap().flatten());
@@ -265,7 +333,7 @@ pub(super) fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
-        Item::Restart | Item::Export | Item::Import | Item::Recommend => {}
+        Item::Restart | Item::Export | Item::Import | Item::Recommend | Item::KeyReset | Item::Bind(_) => {}
     }
 }
 
@@ -320,6 +388,14 @@ pub(super) fn wheel(s: &mut State, notches: i32) -> bool {
     moved
 }
 
+/// Every key and mouse setting back to its default.
+fn reset_keys(s: &mut State) {
+    s.menu.note = Some(match mouse::reset_defaults() {
+        Ok(_) => t("look.key_reset.done").to_owned(),
+        Err(e) => leonida_core::i18n::format("look.key.failed", &[&t("look.key_reset.label"), &e]),
+    });
+}
+
 /// The menu's share of a press: `act`, the actions pressed or repeating.
 pub(super) fn act_on(s: &mut State, act: u32) {
     let tabs = tabs(s);
@@ -330,15 +406,18 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
     let armed = s.menu.note.as_deref() == Some(t("look.restart.again"));
+    let key_reset_armed = s.menu.note.as_deref() == Some(t("look.key_reset.again"));
     s.menu.note = None;
     // Reset the tab? Yes or no, nothing else.
     if s.menu.look.ask_reset {
         if act & CONFIRM != 0 {
             for item in &list {
-                if let Item::Opt(o) = *item
-                    && s.opts[o].env.is_none()
-                {
-                    menu::change(s, o, None);
+                match *item {
+                    Item::Opt(o) if s.opts[o].env.is_none() => menu::change(s, o, None),
+                    // The mouse's rows with the rest of their tab.
+                    Item::Start(i) if super::extra::of_controls(i) && !super::extra::fixed(i) => super::extra::set(s, i, 0),
+                    Item::KeyReset => reset_keys(s),
+                    _ => {}
                 }
             }
             s.menu.look.ask_reset = false;
@@ -407,11 +486,33 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     }
                 }
             }
-            Some(Item::Text) => {
-                let now = TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0);
-                let n = TEXTS.len();
-                let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
-                menu::set_value(s, "text", (to != 0).then_some(TEXTS[to].0));
+            // A set of keys replaces every key: only Enter in the list takes it.
+            Some(Item::Layout) => {
+                let (now, n) = (layout_now(), LAYOUTS.len());
+                s.menu.look.choosing = Some(if act & RESET != 0 {
+                    0
+                } else if back {
+                    (now + n - 1) % n
+                } else {
+                    (now + 1) % n
+                });
+            }
+            Some(Item::KeyReset) => {
+                if act & CONFIRM != 0 {
+                    if key_reset_armed {
+                        reset_keys(s);
+                    } else {
+                        s.menu.note = Some(t("look.key_reset.again").to_owned());
+                    }
+                }
+            }
+            Some(&Item::Bind(c)) => {
+                if act & CONFIRM != 0 {
+                    menu::start_rebind(s, c);
+                } else if act & RESET != 0 {
+                    let done = mouse::default_control(mouse::CONTROLS[c].key).map(|_| ());
+                    s.menu.note = Some(menu::bound_note(c, done));
+                }
             }
             Some(Item::Heap) => {
                 if act & RESET == 0 {
@@ -524,25 +625,6 @@ fn upper(text: &str, chinese: bool) -> String {
     if chinese { text.to_owned() } else { text.to_uppercase() }
 }
 
-/// The sizes of the menu's text: kept value, message key, scale (as Darner's).
-const TEXTS: [(&str, &str, f32); 4] =
-    [("small", "look.text.small", 1.0), ("medium", "look.text.medium", 1.12), ("large", "look.text.large", 1.25), ("xlarge", "look.text.xlarge", 1.4)];
-
-fn text_size(s: &State) -> (&'static str, &'static str, f32) {
-    let kept = menu::value(s, "text");
-    TEXTS.iter().copied().find(|t| Some(t.0) == kept.as_deref()).unwrap_or(TEXTS[0])
-}
-
-/// The text size kept in the menu's file, by its name (`small` when none).
-pub(super) fn text_name(s: &State) -> &'static str {
-    text_size(s).0
-}
-
-/// The names of the text sizes, the default first.
-pub(super) fn text_names() -> Vec<&'static str> {
-    TEXTS.iter().map(|t| t.0).collect()
-}
-
 fn heap_name(mb: Option<u32>) -> String {
     match mb {
         Some(mb) => format!("{mb} MiB"),
@@ -557,8 +639,12 @@ fn console_name(series_s: bool) -> &'static str {
 /// Whether a start option (`super::extra::STARTS`) takes effect at once
 /// rather than at the next start.
 pub(super) fn start_is_live(key: &str) -> bool {
-    matches!(key, "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain")
+    matches!(
+        key,
+        "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain" | "sensitivity" | "invert_y" | "wheel_invert"
+    )
         || (key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
+        || (key == "vehicle_auto_center" && crate::vehicle::auto_center_hook_active())
 }
 
 pub(super) fn view(s: &State) -> View {
@@ -615,12 +701,26 @@ pub(super) fn view(s: &State) -> View {
                         pending,
                     }
                 }
-                Item::Text => Line::Row {
-                    label: t("look.text.label").to_owned(),
-                    value: t(text_size(s).1).to_owned(),
-                    values: TEXTS.iter().map(|x| t(x.1).to_owned()).collect(),
+                Item::Layout => Line::Row {
+                    label: t("look.layout.label").to_owned(),
+                    value: t(LAYOUTS[layout_now()].1).to_owned(),
+                    values: LAYOUTS.iter().map(|l| t(l.1).to_owned()).collect(),
                     pending: false,
                 },
+                Item::KeyReset => Line::Row {
+                    label: t("look.key_reset.label").to_owned(),
+                    value: String::new(),
+                    values: Vec::new(),
+                    pending: false,
+                },
+                Item::Bind(c) => {
+                    let value = if s.menu.rebind.is_some_and(|r| r.control == c) {
+                        t("look.key.waiting").to_owned()
+                    } else {
+                        key_text(c)
+                    };
+                    Line::Row { label: key_label(c), values: vec![value.clone()], value, pending: false }
+                }
                 Item::Heap => {
                     let read = super::extra::heap();
                     let pending = super::extra::asked().is_some_and(|a| Some(Some(a)) != read);
@@ -639,7 +739,7 @@ pub(super) fn view(s: &State) -> View {
                     let values: Vec<String> = o.values.iter().map(|v| super::extra::name(v.1).to_owned()).collect();
                     Line::Row {
                         label: t(&format!("look.start.{}.label", o.key)).to_owned(),
-                        value: values[at].clone(),
+                        value: super::extra::own_text(i).unwrap_or_else(|| values[at].clone()),
                         values,
                         pending: false,
                     }
@@ -716,11 +816,13 @@ pub(super) fn view(s: &State) -> View {
             ],
             Vec::new(),
         ),
-        Some(Item::Text) => (
-            t("look.text.about").to_owned(),
-            TEXTS.iter().map(|x| (t(x.1).to_owned(), x.0 == text_size(s).0)).collect(),
+        Some(Item::Layout) => (
+            t("look.layout.about").to_owned(),
+            LAYOUTS.iter().enumerate().map(|(i, l)| (t(l.1).to_owned(), i == layout_now())).collect(),
             Vec::new(),
         ),
+        Some(Item::KeyReset) => (t("look.key_reset.about").to_owned(), Vec::new(), Vec::new()),
+        Some(Item::Bind(_)) => (t("look.key.about").to_owned(), Vec::new(), Vec::new()),
         Some(Item::Heap) => {
             let read = super::extra::heap();
             let mut notes = vec![t("look.heap.admin").to_owned()];
@@ -942,5 +1044,20 @@ mod tests {
                 .iter()
                 .any(|(_, items)| items.contains(&"*keyboard_driving"))
         );
+    }
+
+    /// Every control has its row on the keys tab, once.
+    #[test]
+    fn the_keys_tab_has_every_control_once() {
+        let (_, sections) = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.keys").expect("the keys tab");
+        let mut there: Vec<&str> = sections.iter().flat_map(|(_, keys)| keys.iter()).filter_map(|k| k.strip_prefix('=')).collect();
+        let mut wanted: Vec<&str> = mouse::CONTROLS.iter().map(|m| m.key).collect();
+        there.sort_unstable();
+        wanted.sort_unstable();
+        assert_eq!(there, wanted);
+        for m in mouse::CONTROLS {
+            let name = format!("look.key.{}", m.key);
+            assert!(leonida_core::i18n::lookup(&name).is_some(), "{name} has no text");
+        }
     }
 }

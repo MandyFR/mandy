@@ -610,7 +610,7 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
 
 #[cfg(test)]
 #[test]
-fn the_menu_opens_on_f1_its_old_f10_and_rb_with_right_alone() {
+fn the_menu_opens_on_f1_and_rb_with_right_alone() {
     use crate::settings as menu;
     let key = |vk| KeyState {
         scan_code: 0,
