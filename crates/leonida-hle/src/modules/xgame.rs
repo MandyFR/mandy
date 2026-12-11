@@ -6,7 +6,7 @@
 use std::ffi::{CStr, c_char, c_void};
 
 use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, text, token,
+    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, token,
 };
 use crate::runtime;
 
@@ -74,7 +74,7 @@ extern "system" fn launch_new_game(
     args: *const c_char,
     _user: *const c_void,
 ) {
-    let (exe, args) = (text(exe).unwrap_or_default(), text(args).unwrap_or_default());
+    let (exe, args) = (launch_text(exe), launch_text(args));
     tracing::info!(exe, args, "XLaunchNewGame: relaunching");
     let current = runtime::main_image()
         .and_then(runtime::image_path)
@@ -88,6 +88,17 @@ extern "system" fn launch_new_game(
     loop {
         std::thread::park();
     }
+}
+
+/// A NUL-terminated string of `XLaunchNewGame`, or empty for null. The title
+/// takes its path from `GetModuleFileNameA`, so it is in the ANSI code page.
+fn launch_text(s: *const c_char) -> String {
+    if s.is_null() {
+        return String::new();
+    }
+    // SAFETY: the title passes a NUL-terminated string or null (checked above).
+    let bytes = unsafe { CStr::from_ptr(s) }.to_bytes();
+    super::kernel::code_page_to_string(bytes, windows_sys::Win32::Globalization::CP_ACP)
 }
 
 /// Our own arguments for the relaunch: the title's executable replaced by
@@ -168,7 +179,7 @@ fn split_windows_args(raw: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::relaunch_args;
+    use super::{launch_text, relaunch_args};
     use std::ffi::{OsStr, OsString};
 
     #[test]
@@ -206,6 +217,17 @@ mod tests {
                 "",
             ]
         );
+    }
+
+    #[test]
+    fn launch_text_reads_back_what_get_module_file_name_a_wrote() {
+        let path = "C:\\Leonida\\caf\u{e9}.exe";
+        let mut bytes = crate::modules::kernel::wide_to_code_page(
+            path,
+            windows_sys::Win32::Globalization::CP_ACP,
+        );
+        bytes.push(0);
+        assert_eq!(launch_text(bytes.as_ptr().cast()), path);
     }
 }
 

@@ -8,7 +8,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{CStr, c_void};
-use windows_sys::Win32::Globalization::{CP_ACP, WideCharToMultiByte};
+use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar, WideCharToMultiByte};
 
 use crate::modules::files::host;
 use crate::{HleModule, HostPolicy, hle_export, registry, runtime};
@@ -73,7 +73,7 @@ pub extern "system" fn GetModuleFileNameA(module: *mut c_void, out: *mut u8, siz
 }
 
 /// Converts a Windows path for an `A` API using its specified code page.
-fn wide_to_code_page(text: &str, code_page: u32) -> Vec<u8> {
+pub(super) fn wide_to_code_page(text: &str, code_page: u32) -> Vec<u8> {
     let wide: Vec<u16> = text.encode_utf16().collect();
     let Ok(wide_len) = i32::try_from(wide.len()) else {
         return Vec::new();
@@ -109,6 +109,40 @@ fn wide_to_code_page(text: &str, code_page: u32) -> Vec<u8> {
         )
     };
     if written == len { bytes } else { Vec::new() }
+}
+
+/// The inverse of [`wide_to_code_page`]: decodes the bytes of an `A` API
+/// string written in `code_page`. Invalid input gives an empty string.
+pub(super) fn code_page_to_string(bytes: &[u8], code_page: u32) -> String {
+    let Ok(len) = i32::try_from(bytes.len()) else {
+        return String::new();
+    };
+    if len == 0 {
+        return String::new();
+    }
+    // SAFETY: `bytes` is valid for `len` bytes and the null output requests the required size.
+    let wide_len =
+        unsafe { MultiByteToWideChar(code_page, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0) };
+    if wide_len <= 0 {
+        return String::new();
+    }
+    let mut wide = vec![0u16; wide_len as usize];
+    // SAFETY: `wide` has the capacity returned by the sizing call above.
+    let written = unsafe {
+        MultiByteToWideChar(
+            code_page,
+            0,
+            bytes.as_ptr(),
+            len,
+            wide.as_mut_ptr(),
+            wide_len,
+        )
+    };
+    if written == wide_len {
+        String::from_utf16_lossy(&wide)
+    } else {
+        String::new()
+    }
 }
 
 fn title_path(module: *mut c_void) -> Option<String> {
