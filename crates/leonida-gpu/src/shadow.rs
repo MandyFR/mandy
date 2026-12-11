@@ -3573,13 +3573,14 @@ pub(crate) enum Registered {
 /// A title buffer exists at `start` (`len` bytes). Inside the title's
 /// creation of a buffer the write-combined heap gives to the GPU
 /// (`crate::wcheap::registering`), it is taken here, before anything can
-/// ask for its copy: a copy of another title buffer still registered over
-/// its bytes (the buffer that had the address before, kept past its
-/// release) is let go first, and windows outside buffers already over it
-/// are counted (`crate::regions::Refused::WindowBefore`). Inside the
-/// creation of a buffer object of `crate::bufobj` this registration is the
-/// object's, and other title buffers still registered over its bytes are
-/// let go the same way.
+/// ask for its copy: every other title buffer still registered over its
+/// bytes (the buffer that had the address before, kept past its release)
+/// is let go first, with its copy ([`over_taken`]), and windows outside
+/// buffers already over it are counted
+/// (`crate::regions::Refused::WindowBefore`). Inside the creation of a
+/// buffer object of `crate::bufobj` this registration is the object's, and
+/// other title buffers still registered over its bytes are let go the same
+/// way, among the 256 entries below its end.
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
     let class = crate::wcheap::registering(start as usize, len as usize);
     insert(resource, start, len, class);
@@ -3598,6 +3599,37 @@ pub(crate) fn register_object(object: Arc<crate::bufobj::Object>) {
 pub(crate) fn meets_registered(start: usize, len: usize) -> bool {
     let (start, end) = (start as u64, (start + len.max(1)) as u64);
     buffers().range(..(end, 0)).rev().take(256).any(|(_, e)| e.end > start)
+}
+
+/// The longest title buffer registered since the start that meets memory a
+/// buffer can be taken in (`crate::regions::meets_takeable`): a buffer over
+/// a taken one starts less than this far below it ([`over_taken`]).
+/// Written and read with the table locked for a change.
+///
+/// That holds because the title's heaps are reserved, and noted
+/// (`crate::regions::reserved`), before any buffer in them is registered,
+/// and a noted reservation is never forgotten. A buffer registered over
+/// memory reserved again later as a heap would not be counted.
+static LONGEST_TAKEABLE: AtomicU64 = AtomicU64::new(0);
+
+/// The title buffers other than `resource`'s registered over `[start, end)`,
+/// which is being taken: all of them, however many smaller buffers lie
+/// between their start and `end` (one that holds hundreds of them would
+/// otherwise keep its copy, which reads the GPU's bytes). Looked for among
+/// those that start at most `longest` below `start`, the length of the
+/// longest that can be over it: one that starts further down ends at or
+/// below `start`.
+fn over_taken<S>(
+    map: &BTreeMap<(u64, usize), Entry<S>>,
+    resource: usize,
+    start: u64,
+    end: u64,
+    longest: u64,
+) -> Vec<(u64, usize)> {
+    map.range((start.saturating_sub(longest), 0)..(end, 0))
+        .filter(|(k, e)| e.end > start && k.1 != resource)
+        .map(|(k, _)| *k)
+        .collect()
 }
 
 fn insert(resource: usize, start: u64, len: u64, class: Registered) {
@@ -3625,14 +3657,28 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         {
             crate::bufobj::registered_over(start as usize, len as usize);
         }
+        if crate::regions::meets_takeable(start as usize, len as usize) {
+            LONGEST_TAKEABLE.fetch_max(len, Ordering::Relaxed);
+        }
         if take.is_some() || uploaded {
-            let over: Vec<(u64, usize)> = map
-                .range(..(end, 0))
-                .rev()
-                .take(256)
-                .filter(|(k, e)| e.end > start && (k.1 != resource || uploaded))
-                .map(|(k, _)| *k)
-                .collect();
+            let over: Vec<(u64, usize)> = if take.is_some() {
+                // A take lies in memory buffers are taken in, so every
+                // buffer over it is counted in the longest; a take anywhere
+                // else (none is) is looked for over the whole table.
+                let longest = if crate::regions::in_takeable(start as usize, len as usize) {
+                    LONGEST_TAKEABLE.load(Ordering::Relaxed)
+                } else {
+                    u64::MAX
+                };
+                over_taken(&map, resource, start, end, longest)
+            } else {
+                map.range(..(end, 0))
+                    .rev()
+                    .take(256)
+                    .filter(|(_, e)| e.end > start)
+                    .map(|(k, _)| *k)
+                    .collect()
+            };
             for key in over {
                 let gone = map.remove(&key);
                 if let Some(entry) = &gone {
@@ -5387,5 +5433,136 @@ mod retire_tests {
         assert!(!dropped.load(Ordering::SeqCst), "replaced shadow must not drop inline under BUFFERS.write()");
         drop(stale);
         assert!(dropped.load(Ordering::SeqCst));
+    }
+}
+
+#[cfg(test)]
+mod take_tests {
+    use std::collections::BTreeMap;
+
+    use super::{Entry, Registered, buffers, holding, insert, over_taken, unregister};
+
+    /// [`over_taken`] finds the buffers that share a byte with the take,
+    /// down to the longest one starting as far below as it can, past
+    /// hundreds of smaller ones; not one that ends at the take's start or
+    /// starts at its end, nor the taking resource's own.
+    #[test]
+    fn over_taken_finds_every_buffer_over_the_take_and_no_other() {
+        const START: u64 = 0x10_0000;
+        const END: u64 = START + 0x100;
+        const LONGEST: u64 = 0x8000;
+        let entry = |end| Entry::<()> {
+            end,
+            shadow: None,
+            taken: false,
+            upload: false,
+            object: None,
+        };
+        let mut map = BTreeMap::from([
+            ((START - LONGEST + 1, 1), entry(START + 1)),
+            ((START - 0x100, 2), entry(START)),
+            ((START + 0x80, 3), entry(START + 0x90)),
+            ((START - 0x10, 4), entry(END)),
+            ((END, 5), entry(END + 0x10)),
+        ]);
+        for i in 0..300 {
+            let at = START - 0x7000 + i * 0x10;
+            map.insert((at, 0x100 + i as usize), entry(at + 0x10));
+        }
+        assert_eq!(
+            over_taken(&map, 4, START, END, LONGEST),
+            [(START - LONGEST + 1, 1), (START + 0x80, 3)]
+        );
+    }
+
+    /// A take lets go every other title buffer registered over it, however
+    /// many smaller buffers lie between that buffer's start and the take: the
+    /// old 512 KiB buffer with 300 smaller ones registered inside it, below
+    /// the taken one, goes, and an ask from its start over the taken buffer
+    /// finds no copy reading the GPU's bytes.
+    #[test]
+    fn a_take_lets_go_a_buffer_over_it_past_many_smaller_ones() {
+        const BASE: u64 = 0x7000_2000_0000;
+        const BIG: (usize, u64) = (0x7a_0001, 512 << 10);
+        const SMALL: u64 = 0x400;
+        const SMALLS: u64 = 300;
+        const TAKEN: (usize, u64) = (0x7a_0002, 0x400);
+        crate::regions::reserved(BASE as usize, 1 << 20, 0x2000_3000, 0x283, 0x2404, false);
+
+        insert(BIG.0, BASE, BIG.1, Registered::Mirrored);
+        let small = |i: u64| (0x7a_1000 + i as usize, BASE + 0x1000 + i * SMALL);
+        for i in 0..SMALLS {
+            let (resource, start) = small(i);
+            insert(resource, start, SMALL, Registered::Mirrored);
+        }
+        let taken = BASE + 0x1000 + SMALLS * SMALL;
+        let takeable = crate::regions::in_takeable(taken as usize, TAKEN.1 as usize);
+        insert(TAKEN.0, taken, TAKEN.1, Registered::Taken(false));
+
+        let (kept, held) = {
+            let map = buffers();
+            (
+                map.contains_key(&(BASE, BIG.0)),
+                holding(&map, BASE + 0x100, taken + TAKEN.1),
+            )
+        };
+        unregister(TAKEN.0, taken);
+        for i in 0..SMALLS {
+            let (resource, start) = small(i);
+            unregister(resource, start);
+        }
+        unregister(BIG.0, BASE);
+        assert!(takeable, "the take is not in memory buffers are taken in");
+        assert_eq!(
+            held, None,
+            "an ask over the taken buffer finds the buffer registered over it"
+        );
+        assert!(!kept, "the buffer over the take is still registered");
+    }
+
+    /// A buffer that starts outside memory buffers are taken in and reaches
+    /// into it counts in the longest: a take there lets it go, however far
+    /// below the take it starts.
+    #[test]
+    fn a_take_lets_go_a_buffer_reaching_into_its_heap_from_outside() {
+        const BASE: u64 = 0x7000_3000_0000;
+        const OVER: (usize, u64) = (0x7b_0001, 8 << 20);
+        const TAKEN: (usize, u64) = (0x7b_0002, 0x400);
+        crate::regions::reserved(BASE as usize, 1 << 20, 0x2000_3000, 0x283, 0x2404, false);
+
+        let over = BASE - (6 << 20);
+        insert(OVER.0, over, OVER.1, Registered::Mirrored);
+        let taken = BASE + 0x1000;
+        let takeable = crate::regions::in_takeable(taken as usize, TAKEN.1 as usize);
+        insert(TAKEN.0, taken, TAKEN.1, Registered::Taken(false));
+
+        let kept = buffers().contains_key(&(over, OVER.0));
+        unregister(TAKEN.0, taken);
+        unregister(OVER.0, over);
+        assert!(takeable, "the take is not in memory buffers are taken in");
+        assert!(
+            !kept,
+            "the buffer reaching into the heap is still registered over the take"
+        );
+    }
+
+    /// A take outside memory buffers are taken in (none is made there) looks
+    /// over the whole table: a buffer over it starting far below goes.
+    #[test]
+    fn a_take_outside_its_heaps_looks_over_the_whole_table() {
+        const BASE: u64 = 0x7000_4000_0000;
+        const OVER: (usize, u64) = (0x7c_0001, 16 << 20);
+        const TAKEN: (usize, u64) = (0x7c_0002, 0x400);
+
+        insert(OVER.0, BASE, OVER.1, Registered::Mirrored);
+        let taken = BASE + (12 << 20);
+        let takeable = crate::regions::in_takeable(taken as usize, TAKEN.1 as usize);
+        insert(TAKEN.0, taken, TAKEN.1, Registered::Taken(false));
+
+        let kept = buffers().contains_key(&(BASE, OVER.0));
+        unregister(TAKEN.0, taken);
+        unregister(OVER.0, BASE);
+        assert!(!takeable, "the take is in memory buffers are taken in");
+        assert!(!kept, "the buffer over the take is still registered");
     }
 }
