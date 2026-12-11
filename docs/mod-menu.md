@@ -51,9 +51,12 @@ The other `LEONIDA_MENU_*` variables belong to the F1 settings menu and its laun
   then the title's nine vehicle cheats. The title's own spawn makes it (the vehicle spawned before is removed).
   A car, motorcycle or bicycle is then stood 4 m ahead of the player (where the player is with "Spawn inside",
   who is then put at the wheel), facing the player's way, on the ground (`game_actions/placed.rs`); larger ones
-  (buses, trucks, planes, boats, trains, trailers), and any spawned while the player is in a vehicle, keep the
-  place the title gives. A spawn that makes nothing (the title's kept vehicle id unchanged) moves and enters
-  nothing.
+  (motorhomes and the longest vans, buses, trucks, planes, boats, trains, trailers), and any spawned while the
+  player is in a vehicle, keep the place the title gives. The title's spawn can make its vehicle some updates
+  after the call (seen: the first spawn after a vehicle a script spawned, the autopilot mod's at the start,
+  whatever the model): a spawn whose kept vehicle id did not change at once is looked at again 30 updates later,
+  in its place in the order asked. Made by then, it is placed as any; if not, the title's spawn is asked again,
+  once, and if that makes nothing either, nothing is moved or entered.
 - Left out: what in-game tests showed does nothing (moon gravity, no traffic, no pedestrians, no random police,
   blackout, strong wind; tried again on 12/11 with the natives' "this frame" forms: the traffic and the city's
   lights stay; the toggles for random trains and boats went with them, not seen to work), and what nothing provides on this base

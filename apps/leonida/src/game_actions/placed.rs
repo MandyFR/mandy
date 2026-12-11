@@ -4,7 +4,7 @@
 //! any spawned while the player is in a vehicle keep the place the title gave them.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::{Game, SET_ENTITY_COORDS, SPAWNED, log};
@@ -33,12 +33,17 @@ static STAND: AtomicBool = AtomicBool::new(false);
 /// Whether the player was in a vehicle when the title's spawn ran: then the new one is not moved.
 static WAS_IN: AtomicBool = AtomicBool::new(false);
 
+/// The model key of the vehicle the menu asked for: a spawn of another model that makes nothing (a script's) does
+/// not end this placing.
+static PLACE_KEY: AtomicU64 = AtomicU64::new(0);
+
 /// How far ahead of the player a vehicle is stood when the player is not put in it, in metres.
 const AHEAD: f32 = 4.0;
 
 /// From the menu's thread: the vehicle the menu asks for next is placed when made; `stand` for a road vehicle.
-pub(super) fn place_next(stand: bool) {
+pub(super) fn place_next(stand: bool, key: u64) {
     MADE.store(false, Ordering::Release);
+    PLACE_KEY.store(key, Ordering::Relaxed);
     STAND.store(stand, Ordering::Relaxed);
     {
         let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
@@ -56,9 +61,13 @@ pub(super) fn made(was_in: bool) {
     MADE.store(true, Ordering::Release);
 }
 
-/// On the title's thread: its spawn made nothing, the vehicle there was is left alone.
-pub(super) fn made_nothing() {
-    done();
+/// On the title's thread: its spawn of `key` made nothing, the vehicle there was is left alone; the placing ends
+/// when it waited for that model.
+pub(super) fn made_nothing(key: u64) {
+    let placing = PLACE.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    if placing && PLACE_KEY.load(Ordering::Relaxed) == key {
+        done();
+    }
 }
 
 /// The placing is over (done or given up): the vehicle is no longer read for it.
@@ -220,12 +229,14 @@ mod tests {
 
     #[test]
     fn a_spawn_waits_until_placed() {
-        place_next(true);
+        place_next(true, 7);
         assert!(waits() && !MADE.load(Ordering::Relaxed));
         assert!(SPAWNED.lock().unwrap().wanted);
-        made_nothing();
+        made_nothing(8);
+        assert!(waits(), "another model's spawn that made nothing (a script's) leaves the placing");
+        made_nothing(7);
         assert!(!waits() && !SPAWNED.lock().unwrap().wanted, "a spawn that made nothing lets go too");
-        place_next(true);
+        place_next(true, 7);
         made(false);
         done();
         assert!(!waits() && !SPAWNED.lock().unwrap().wanted, "wanted let go once the vehicle is stood");
