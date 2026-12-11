@@ -1030,6 +1030,35 @@ mod prompt_style_tests {
     }
 }
 
+/// `LEONIDA_DISPLAY_MODE` for the `display_mode` kept in the settings menu.
+/// Borderless is the default (unset); a kept `windowed` has to be passed on.
+/// Anything else is not passed on.
+fn display_mode_var(kept: &str) -> Option<&'static str> {
+    match kept {
+        "windowed" => Some("windowed"),
+        "borderless" => Some("borderless"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod display_mode_var_tests {
+    use super::display_mode_var;
+
+    #[test]
+    fn a_kept_mode_is_passed_on_by_name() {
+        assert_eq!(display_mode_var("windowed"), Some("windowed"));
+        assert_eq!(display_mode_var("borderless"), Some("borderless"));
+    }
+
+    #[test]
+    fn any_other_value_is_not_passed_on() {
+        for kept in ["", "fullscreen", "Windowed", "window", "exclusive"] {
+            assert_eq!(display_mode_var(kept), None, "{kept:?}");
+        }
+    }
+}
+
 /// The start options chosen in the settings menu (its own file beside the
 /// title's settings file, `leonida_hle::settings`): each variable the
 /// environment does not set is set from it, each budget the command line
@@ -1103,12 +1132,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         }),
         ("advisor", "LEONIDA_NO_ADVISOR", |v| (v == "0").then_some("1")),
         ("stretch", "LEONIDA_STRETCH", |v| (v == "1").then_some("1")),
-        // Borderless is the default (unset); a kept `windowed` has to be passed on.
-        ("display_mode", "LEONIDA_DISPLAY_MODE", |v| match v {
-            "windowed" => Some("windowed"),
-            "borderless" => Some("borderless"),
-            _ => None,
-        }),
+        ("display_mode", "LEONIDA_DISPLAY_MODE", display_mode_var),
     ];
     for (key, var, to) in vars {
         if std::env::var_os(var).is_some() {
