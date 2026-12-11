@@ -171,6 +171,14 @@ fn normalize_title_dll_name(name: &str) -> Option<String> {
     Some(name.to_ascii_lowercase())
 }
 
+/// Whether `canonical` (a resolved file) lies inside `title_dir`. If the
+/// title folder itself cannot be resolved, [`canonical_title_dir`] fell back
+/// to the path as given and a resolved file never starts with it, so there
+/// is nothing to compare against and the file is accepted as before.
+fn within_title_dir(canonical: &Path, title_dir: &Path) -> bool {
+    canonical.starts_with(title_dir) || std::fs::canonicalize(title_dir).is_err()
+}
+
 /// The file that `name` (from [`normalize_title_dll_name`]) names in the
 /// canonical title folder `title_dir`, or `None` if there is none.
 ///
@@ -189,7 +197,7 @@ fn title_dll_file(title_dir: &Path, name: &str) -> Result<Option<PathBuf>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("resolving {}", path.display())),
     };
-    if !canonical.starts_with(title_dir) {
+    if !within_title_dir(&canonical, title_dir) {
         tracing::warn!(
             path = %path.display(),
             title_dir = %title_dir.display(),
@@ -615,8 +623,20 @@ unsafe fn write_slot(slot: *mut usize, rva: u32, value: usize) -> Result<(), Slo
 
 #[cfg(test)]
 mod tests {
-    use super::{canonical_title_dir, normalize_title_dll_name, title_dll_file};
+    use super::{canonical_title_dir, normalize_title_dll_name, title_dll_file, within_title_dir};
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn unresolvable_title_folder_falls_back_to_accepting_the_file() {
+        let missing = Path::new("leonida-no-such-title-folder-for-test");
+        assert!(!missing.exists());
+        // canonicalize of the folder fails: nothing to compare, file accepted.
+        assert!(within_title_dir(Path::new("elsewhere/a.dll"), missing));
+        // A resolvable folder still refuses a file outside it.
+        let here = canonical_title_dir(&std::env::temp_dir());
+        assert!(within_title_dir(&here.join("a.dll"), &here));
+        assert!(!within_title_dir(Path::new("elsewhere/a.dll"), &here));
+    }
 
     #[test]
     fn accepts_flat_dll_names() {
