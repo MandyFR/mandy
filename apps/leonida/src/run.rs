@@ -1135,7 +1135,8 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         ("display_mode", "LEONIDA_DISPLAY_MODE", display_mode_var),
     ];
     for (key, var, to) in vars {
-        if std::env::var_os(var).is_some() {
+        // An empty variable counts as unset, as for the menu (`settings::extra`'s `fixed`).
+        if std::env::var_os(var).is_some_and(|v| !v.is_empty()) {
             continue;
         }
         if let Some(to) = value(key).as_deref().and_then(to) {
