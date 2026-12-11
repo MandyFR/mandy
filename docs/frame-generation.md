@@ -82,8 +82,9 @@ frame generation on. Off by default; nothing of it is loaded unless it is picked
   generators: XeFG needs leonida's upscaler (DLSS, FSR or DittoSR); with the title's own, generation pauses. The
   picture without the interface (HUD-less) is the one before the title's interface: the copy before its interface
   composite, or the first plane of the present when the interface comes as planes over it. Where the picture is
-  scaled to the window (a size the window does not have, an exposure offset, a stretched aspect), there is no
-  HUD-less picture of the back buffer's size and generation pauses.
+  scaled or letterboxed to the window (16:9 output on a 16:10 monitor, an exposure offset, another size), it goes
+  through a texture of leonida's with the back buffer's geometry: the copy drawn as the first plane is, or the back
+  buffer copied once the first plane is in it and before the interface planes.
 - **When it cannot start.** Without the DLLs, or when Intel's swap chain cannot be made, the log says so once
   (`XeSS frame generation: not started (...)`), the menu says why, and the game runs without frame generation.
 - **OptiScaler next to `leonida.exe`.** It has its own swap chain proxy and its own XeFG route: native XeFG steps
@@ -93,8 +94,10 @@ frame generation on. Off by default; nothing of it is loaded unless it is picked
 Log lines that show it works: `XeSS frame generation: Intel's libxess_fg.dll and libxell.dll loaded`, `XeSS frame
 generation: Intel's swap chain presents` (with the multiplier), `XeSS frame generation: first frame tagged (depth,
 motion vectors, HUD-less picture, constants)`, `XeSS frame generation: generating (first generated frame
-presented)`, then every 5 s the presents and pictures shown a second, the frames without inputs, those tagged with
-the copy before the interface composite, and XeLL's waits.
+presented)`, then every 5 s the presents and pictures shown a second (pictures about twice the presents while it
+generates at 2x), the frames without inputs, those without a HUD-less picture, those tagged with the copy before the
+interface composite or with leonida's own HUD-less picture, and XeLL's waits. The overlay's frame generation badge
+reads `XeFG FG 2x` while it generates.
 
 The port follows a GPL-3.0 project, credited in the README.
 

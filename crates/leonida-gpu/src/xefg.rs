@@ -453,7 +453,11 @@ struct Meter {
     over_50: u32,
     over_100: u32,
     untagged: u32,
+    /// Frames with inputs but no HUD-less picture of the back buffer's size.
+    no_hudless: u32,
     hudless: u32,
+    /// Frames tagged with a HUD-less picture of ours, drawn or copied at the back buffer's size.
+    ours: u32,
     pauses: u32,
     sleep_ms: f64,
     sleep_longest_ms: f32,
@@ -470,7 +474,9 @@ impl Meter {
             over_50: 0,
             over_100: 0,
             untagged: 0,
+            no_hudless: 0,
             hudless: 0,
+            ours: 0,
             pauses: 0,
             sleep_ms: 0.0,
             sleep_longest_ms: 0.0,
@@ -491,14 +497,16 @@ impl Meter {
         let secs = now.duration_since(self.start).as_secs_f64();
         if secs >= 5.0 {
             tracing::info!(
-                "XeSS frame generation: {:.1} presents a second, {:.1} pictures shown; between presents longest {:.1} ms, {} over 50 ms, {} over 100 ms; {} without inputs, {} tagged HUD-less, {} paused; XeLL waited {:.1} ms a present, longest {:.1}",
+                "XeSS frame generation: {:.1} presents a second, {:.1} pictures shown; between presents longest {:.1} ms, {} over 50 ms, {} over 100 ms; {} without inputs, {} without a HUD-less picture, {} tagged with the copy before the interface composite, {} with a HUD-less picture of ours at the back buffer's size, {} paused; XeLL waited {:.1} ms a present, longest {:.1}",
                 f64::from(self.presents) / secs,
                 self.shown as f64 / secs,
                 self.longest_ms,
                 self.over_50,
                 self.over_100,
                 self.untagged,
+                self.no_hudless,
                 self.hudless,
+                self.ours,
                 self.pauses,
                 self.sleep_ms / f64::from(self.presents.max(1)),
                 self.sleep_longest_ms,
@@ -684,6 +692,97 @@ pub(crate) struct Hudless<'a> {
     pub texture: &'a ID3D12Resource,
     pub state: D3D12_RESOURCE_STATES,
     pub copied: bool,
+    /// A texture of ours ([`hudless_target`]) the picture was drawn or copied into at the back buffer's size (the
+    /// picture is scaled or letterboxed to the window), rather than one of the title's or `crate::hudless`'s.
+    pub ours: bool,
+}
+
+/// Where a frame's HUD-less picture comes from, by what the present has: `copy` the interface-free copy of
+/// `crate::hudless` exists and of the back buffer's size (`copy_fits`), `planes` interface planes lie over the first,
+/// `whole` the first plane is copied as it is into the back buffer (not scaled nor letterboxed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HudlessSource {
+    /// The copy before the title's interface composite, as it is.
+    Copy,
+    /// That copy, drawn into a texture of ours as the first plane is drawn into the back buffer.
+    CopyDrawn,
+    /// The first plane, as it is (the interface lies in the planes over it).
+    FirstPlane,
+    /// The back buffer once the first plane is drawn and before the interface planes, copied into ours.
+    BackBuffer,
+}
+
+/// The rule of [`HudlessSource`]: the copy where the interface is composited into the picture (no planes over it),
+/// else the first plane; each as it is where it already has the back buffer's geometry, else through a texture of
+/// ours that has it (the picture scaled or letterboxed to the window, as on a 16:10 monitor with 16:9 output).
+pub(crate) fn hudless_source(copy: bool, copy_fits: bool, planes: bool, whole: bool) -> HudlessSource {
+    match (copy && !planes, whole) {
+        (true, true) if copy_fits => HudlessSource::Copy,
+        (true, _) => HudlessSource::CopyDrawn,
+        (false, true) => HudlessSource::FirstPlane,
+        (false, false) => HudlessSource::BackBuffer,
+    }
+}
+
+/// Our HUD-less picture at the back buffer's size and format, made again when those change: rests in
+/// `COPY_DEST` between lists. One is enough: Intel's swap chain reads it in the list it is tagged on (valid only
+/// now), before the next present's list writes it on the same queue.
+static HUDLESS_TARGET: Mutex<Option<(ID3D12Resource, [u32; 2], i32)>> = Mutex::new(None);
+
+/// [`HUDLESS_TARGET`] for a back buffer of `size` and `format`; none if it cannot be made (said once).
+pub(crate) fn hudless_target(
+    device: &ID3D12Device,
+    size: [u32; 2],
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+) -> Option<ID3D12Resource> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    let mut slot = HUDLESS_TARGET.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((t, s, f)) = slot.as_ref()
+        && *s == size
+        && *f == format.0
+    {
+        return Some(t.clone());
+    }
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(size[0]),
+        Height: size[1],
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation of a texture.
+    let result = unsafe {
+        device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut made)
+    };
+    match (result, made) {
+        (Ok(()), Some(t)) => {
+            tracing::info!(
+                width = size[0],
+                height = size[1],
+                format = format.0,
+                "XeSS frame generation: HUD-less picture of ours made at the back buffer's size (the picture is scaled or letterboxed to the window)"
+            );
+            *slot = Some((t.clone(), size, format.0));
+            Some(t)
+        }
+        (result, _) => {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(error = ?result.err(), width = size[0], height = size[1], "XeSS frame generation: no HUD-less picture of ours could be made (said once)");
+            }
+            None
+        }
+    }
 }
 
 /// Tags the frame about to be presented, on `list` (the one that copies it into the back buffer): its depth and
@@ -730,10 +829,10 @@ pub(crate) fn tag(list: &ID3D12GraphicsCommandList, hudless: Option<Hudless>, si
             tracing::warn!(
                 width = size[0],
                 height = size[1],
-                "XeSS frame generation: no HUD-less picture of the back buffer's size this frame (the picture is scaled to the window); paused while so (said once)"
+                "XeSS frame generation: no HUD-less picture of the back buffer's size this frame; paused while so (said once)"
             );
         }
-        r.meter.untagged += 1;
+        r.meter.no_hudless += 1;
         set_enabled(api, r, false);
         return None;
     };
@@ -794,10 +893,18 @@ pub(crate) fn tag(list: &ID3D12GraphicsCommandList, hudless: Option<Hudless>, si
     if hudless.copied {
         r.meter.hudless += 1;
     }
+    if hudless.ours {
+        r.meter.ours += 1;
+    }
     static FIRST: AtomicBool = AtomicBool::new(false);
     if !FIRST.swap(true, Relaxed) {
         tracing::info!(
-            hudless = if hudless.copied { "the copy before the title's interface composite" } else { "the first plane (the interface lies in the planes over it)" },
+            hudless = match (hudless.copied, hudless.ours) {
+                (true, false) => "the copy before the title's interface composite",
+                (true, true) => "the copy before the title's interface composite, drawn at the back buffer's size",
+                (false, false) => "the first plane (the interface lies in the planes over it)",
+                (false, true) => "the back buffer before the interface planes, copied",
+            },
             width = size[0],
             height = size[1],
             camera = input.camera.is_some(),
@@ -920,6 +1027,25 @@ mod tests {
         assert_eq!(interpolated_for(4, intel, 1), (1, Some(2)));
         // An SDK that answers 0: still one.
         assert_eq!(interpolated_for(2, intel, 0), (1, None));
+    }
+
+    /// The letterboxed or scaled picture (16:9 output on a 16:10 monitor, the run of 11/12 where no frame was ever
+    /// generated): a HUD-less picture of ours at the back buffer's size, never none.
+    #[test]
+    fn a_hudless_picture_is_found_whatever_the_present_does() {
+        use HudlessSource::*;
+        // The interface composited into the picture (no planes over it).
+        assert_eq!(hudless_source(true, true, false, true), Copy);
+        assert_eq!(hudless_source(true, false, false, true), CopyDrawn);
+        assert_eq!(hudless_source(true, true, false, false), CopyDrawn);
+        // The interface as planes over the first: the copy (if any) is not it.
+        assert_eq!(hudless_source(true, true, true, true), FirstPlane);
+        assert_eq!(hudless_source(false, false, true, true), FirstPlane);
+        assert_eq!(hudless_source(false, false, true, false), BackBuffer);
+        assert_eq!(hudless_source(true, true, true, false), BackBuffer);
+        // No copy and no planes: the first plane is the whole picture.
+        assert_eq!(hudless_source(false, false, false, true), FirstPlane);
+        assert_eq!(hudless_source(false, false, false, false), BackBuffer);
     }
 
     #[test]

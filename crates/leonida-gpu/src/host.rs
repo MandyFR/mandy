@@ -18144,39 +18144,91 @@ impl Host {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                 list.CopyResource(&back, texture);
             }
-            // Intel's swap chain: the frame's inputs and its picture without
-            // the interface, tagged on this list (the one that fills the back
-            // buffer, run before the present). The picture is the copy made
-            // in front of the title's interface composite where the interface
-            // is no plane of the present, else the first plane where it has
-            // the back buffer's size (the interface lies in the planes over
-            // it); none where it is scaled to the window (generation pauses).
-            if xefg {
-                let of_size = |t: &ID3D12Resource| {
-                    let d = t.GetDesc();
-                    (d.Width, d.Height) == (u64::from(width), height)
-                };
-                let hudless = match &hudless_copy {
-                    Some(copy) if over.is_empty() && of_size(copy) => Some(crate::xefg::Hudless {
-                        texture: copy,
-                        state: D3D12_RESOURCE_STATE_COPY_DEST,
-                        copied: true,
-                    }),
-                    _ if whole => Some(crate::xefg::Hudless {
-                        texture,
-                        state: D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        copied: false,
-                    }),
-                    _ => None,
-                };
-                if let Some(keep) = crate::xefg::tag(list, hudless, [width, height]) {
-                    copy.hold(keep);
-                }
-            }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                }
+            }
+            // Intel's swap chain: the frame's inputs and its picture without
+            // the interface, tagged on this list (the one that fills the back
+            // buffer, run before the present), here: the first plane is in
+            // the back buffer, the interface planes are not yet. The picture
+            // is the copy made in front of the title's interface composite
+            // where the interface is no plane of the present, else the first
+            // plane; where the picture is scaled or letterboxed to the window
+            // (16:9 output on a 16:10 monitor), through a texture of ours with
+            // the back buffer's geometry (`crate::xefg::hudless_source`).
+            if xefg {
+                use crate::xefg::{Hudless, HudlessSource};
+                let size = [width, height];
+                let fits = |t: &ID3D12Resource| {
+                    let d = t.GetDesc();
+                    (d.Width, d.Height) == (u64::from(width), height)
+                };
+                let source = crate::xefg::hudless_source(
+                    hudless_copy.is_some(),
+                    hudless_copy.as_ref().is_some_and(fits),
+                    !over.is_empty(),
+                    whole,
+                );
+                let ours = match source {
+                    HudlessSource::CopyDrawn | HudlessSource::BackBuffer => {
+                        crate::xefg::hudless_target(&self.device, size, format)
+                    }
+                    HudlessSource::Copy | HudlessSource::FirstPlane => None,
+                };
+                let hudless = match (source, &hudless_copy, &ours) {
+                    (HudlessSource::Copy, Some(copy), _) => Some(Hudless {
+                        texture: copy,
+                        state: D3D12_RESOURCE_STATE_COPY_DEST,
+                        copied: true,
+                        ours: false,
+                    }),
+                    (HudlessSource::FirstPlane, _, _) => Some(Hudless {
+                        texture,
+                        state: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        copied: false,
+                        ours: false,
+                    }),
+                    (HudlessSource::CopyDrawn, Some(copy), Some(target)) => {
+                        // Drawn as the first plane is into the back buffer
+                        // (same viewport, black bars), from the copy at rest.
+                        list.ResourceBarrier(&[
+                            transition(copy, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                            transition(target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                        ]);
+                        let drew = crate::planes::record(self, list, target, size, format, copy, format, false);
+                        list.ResourceBarrier(&[
+                            transition(copy, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                            transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST),
+                        ]);
+                        drew.then_some(Hudless {
+                            texture: target,
+                            state: D3D12_RESOURCE_STATE_COPY_DEST,
+                            copied: true,
+                            ours: true,
+                        })
+                    }
+                    (HudlessSource::BackBuffer, _, Some(target)) => {
+                        to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        list.CopyResource(target, &back);
+                        Some(Hudless {
+                            texture: target,
+                            state: D3D12_RESOURCE_STATE_COPY_DEST,
+                            copied: false,
+                            ours: true,
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(keep) = crate::xefg::tag(list, hudless, size) {
+                    copy.hold(keep);
+                }
+            }
+            if drawn {
+                if state != D3D12_RESOURCE_STATE_RENDER_TARGET {
+                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 }
                 for plane in &over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
