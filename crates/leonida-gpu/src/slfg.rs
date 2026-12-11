@@ -502,6 +502,18 @@ fn same_path(a: &Path, b: &Path) -> bool {
 
 /// The interposer is NVIDIA's, by its Authenticode signature.
 fn verify_signature(path: &Path) -> Result<(), String> {
+    authenticode(path).map_err(|code| {
+        format!(
+            "{} is not validly signed ({code:#x}; LEONIDA_STREAMLINE_VERIFY=0 skips the check)",
+            path.display()
+        )
+    })
+}
+
+/// `path` carries a valid Authenticode signature (`WinVerifyTrust`, no
+/// revocation check); else `WinVerifyTrust`'s code. Also for Intel's XeSS
+/// DLLs (`crate::xefg`).
+pub(crate) fn authenticode(path: &Path) -> Result<(), u32> {
     use windows_sys::Win32::Security::WinTrust::*;
     let file = wide(path);
     let mut info = WINTRUST_FILE_INFO {
@@ -526,15 +538,7 @@ fn verify_signature(path: &Path) -> Result<(), String> {
     data.dwStateAction = WTD_STATEACTION_CLOSE;
     // SAFETY: as above; closes the state the first call opened.
     unsafe { WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast()) };
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(format!(
-            "{} is not validly signed ({:#x}; LEONIDA_STREAMLINE_VERIFY=0 skips the check)",
-            path.display(),
-            code as u32
-        ))
-    }
+    if code == 0 { Ok(()) } else { Err(code as u32) }
 }
 
 fn load(path: &Path) -> Result<Sl, String> {
