@@ -309,23 +309,46 @@ static SPAWN_WAITS: Mutex<VecDeque<SpawnWait>> = Mutex::new(VecDeque::new());
 /// still the same, the title's spawn is asked again, once.
 const SPAWN_RETRY_AFTER: u64 = 30;
 
-/// What is done with a spawn once the title's spawn ran.
-#[derive(Debug, PartialEq)]
-enum AfterSpawn {
-    /// A vehicle was made.
-    Made,
-    /// Nothing made at once by the first call: looked at again later (made late, or asked again), in the same place
-    /// in the list, still pending.
-    AskAgain,
-    /// Nothing made when asked again either: given up, the vehicle there was is neither moved nor entered.
-    GiveUp,
+/// The id the title keeps when it has no spawned vehicle (the low 17 bits all set).
+const NO_SPAWNED: u32 = 0x1FFFF;
+
+/// Whether the vehicle there is one the first call made late: the id kept when it made nothing at once (`retry`)
+/// changed since, to a vehicle's (not to "none", as when the vehicle before only went away).
+fn made_late(retry: Option<Option<u32>>, now: Option<u32>) -> bool {
+    match (retry, now) {
+        (Some(Some(kept)), Some(now)) => now != kept && now & NO_SPAWNED != NO_SPAWNED,
+        _ => false,
+    }
 }
 
-fn after_spawn(made: bool, retried: bool) -> AfterSpawn {
-    match (made, retried) {
-        (true, _) => AfterSpawn::Made,
-        (false, false) => AfterSpawn::AskAgain,
-        (false, true) => AfterSpawn::GiveUp,
+/// A spawn the title's spawn made nothing for at once, `kept` the id then: put first in the list again, to be looked
+/// at again [`SPAWN_RETRY_AFTER`] updates after `frame`, and counted pending again (it was counted down when taken),
+/// so the spawns asked after it keep their order and the placing waits for it. False when it was already asked
+/// again: given up, nothing changed.
+fn ask_again(
+    waits: &mut VecDeque<SpawnWait>,
+    pending: &mut u32,
+    wait: SpawnWait,
+    frame: u64,
+    kept: Option<u32>,
+) -> bool {
+    if wait.retry.is_some() {
+        return false;
+    }
+    *pending += 1;
+    waits.push_front(SpawnWait {
+        asked_at: frame,
+        retry: Some(kept),
+        ..wait
+    });
+    true
+}
+
+/// A vehicle cheat ran: it changes the id the title keeps as its spawns do, so a spawn waiting to be looked at again
+/// no longer tells a vehicle made late from the cheat's; it is asked again instead.
+fn forget_kept_ids(waits: &mut VecDeque<SpawnWait>) {
+    for wait in waits.iter_mut().filter(|w| w.retry.is_some()) {
+        wait.retry = Some(None);
     }
 }
 
@@ -883,6 +906,7 @@ impl Game {
         let missing = "the title's code for it was not found";
         match *request {
             Request::Cheat(number) => {
+                forget_kept_ids(&mut SPAWN_WAITS.lock().unwrap_or_else(|e| e.into_inner()));
                 if number >= places::CHEATS {
                     return Err(format!(
                         "cheat {number}: the title's table has {} cheats",
@@ -1243,16 +1267,13 @@ impl Game {
             // SAFETY: forwarded from this function's contract.
             match unsafe { self.spawn_now(wait.key, frame, wait.retry) } {
                 Ok(Spawn::Made(line)) => log(&format!("update {frame}: {line}; {how}")),
-                Ok(Spawn::Nothing { kept }) => match after_spawn(false, wait.retry.is_some()) {
-                    AfterSpawn::AskAgain => {
-                        // Still pending, first in the list again: the spawns asked after it keep their order, and
-                        // the placing waits for it. The model is kept until then.
-                        SPAWNED.lock().unwrap_or_else(|e| e.into_inner()).pending += 1;
-                        SPAWN_WAITS.lock().unwrap_or_else(|e| e.into_inner()).push_front(SpawnWait {
-                            asked_at: frame,
-                            retry: Some(kept),
-                            ..wait
-                        });
+                Ok(Spawn::Nothing { kept }) => match {
+                    let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut waits = SPAWN_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+                    ask_again(&mut waits, &mut spawned.pending, wait, frame, kept)
+                } {
+                    true => {
+                        // The model is kept until it is looked at again.
                         asked_again = true;
                         log(&format!(
                             "update {frame}: vehicle {:#018x}: nothing made at once by the title's spawn; looked at again in \
@@ -1260,7 +1281,7 @@ impl Game {
                             wait.key
                         ));
                     }
-                    _ => {
+                    false => {
                         // The vehicle there was stays the spawned one: it is neither moved nor entered.
                         placed::made_nothing(wait.key);
                         log(&format!(
@@ -1305,7 +1326,7 @@ impl Game {
         // SAFETY: on the title's thread, from the deferred call.
         let was_in = unsafe { self.vehicle_ref() }.is_ok();
         // A first call that made nothing and changed the kept id since: it made one late.
-        let late = matches!(retry, Some(Some(kept)) if spawn_made_one(Some(kept), before));
+        let late = made_late(retry, before);
         if !late {
             // SAFETY: what the title's vehicle cheats do on this thread: the spawn with a model's key.
             unsafe { call(key) };
@@ -2470,10 +2491,25 @@ mod tests {
 
     #[test]
     fn a_spawn_that_made_nothing_is_asked_again_once_after_a_wait() {
-        assert_eq!(after_spawn(true, false), AfterSpawn::Made);
-        assert_eq!(after_spawn(true, true), AfterSpawn::Made);
-        assert_eq!(after_spawn(false, false), AfterSpawn::AskAgain);
-        assert_eq!(after_spawn(false, true), AfterSpawn::GiveUp, "asked again once, never more");
+        let first = SpawnWait { key: 1, asked_at: 90, requested: true, retry: None };
+        let later = SpawnWait { key: 2, ..first };
+        let (mut waits, mut pending) = (VecDeque::from([later]), 1);
+        assert!(ask_again(&mut waits, &mut pending, first, 100, Some(0x41)));
+        assert_eq!(pending, 2, "counted pending again");
+        assert_eq!(waits.front(), Some(&SpawnWait { asked_at: 100, retry: Some(Some(0x41)), ..first }));
+        assert_eq!(waits.get(1), Some(&later), "the spawn asked after it stays behind it");
+        let again_wait = waits.pop_front().unwrap();
+        assert!(!ask_again(&mut waits, &mut pending, again_wait, 130, Some(0x41)), "asked again once, never more");
+        assert_eq!((pending, waits.len()), (2, 1));
+        // Made late: the kept id changed to a vehicle's; not when it went to "none", nor without a kept id.
+        assert!(made_late(Some(Some(0x00c4_00f7)), Some(0x0104_01cb)));
+        assert!(!made_late(Some(Some(0x00c4_00f7)), Some(0x00c4_00f7)));
+        assert!(!made_late(Some(Some(0x00c4_00f7)), Some(0x00c5_ffff)), "the vehicle before only went away");
+        assert!(!made_late(Some(None), Some(0x0104_01cb)), "a cheat ran since: asked again");
+        assert!(!made_late(None, Some(0x0104_01cb)), "a first ask");
+        let mut list = VecDeque::from([SpawnWait { retry: Some(Some(0x41)), ..first }, later]);
+        forget_kept_ids(&mut list);
+        assert_eq!((list[0].retry, list[1].retry), (Some(None), None));
         let again = SpawnWait { key: 1, asked_at: 100, requested: true, retry: Some(Some(0x41)) };
         assert_eq!(again.step(Some(true), 100 + SPAWN_RETRY_AFTER - 1), SpawnStep::Wait, "not before the wait");
         assert_eq!(again.step(None, 100 + SPAWN_RETRY_AFTER - 1), SpawnStep::Wait);
