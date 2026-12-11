@@ -192,7 +192,12 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
         COUNTS[COMMITS].fetch_add(1, Relaxed);
         !done.is_null()
     });
-    if !ok {
+    if !ok && page_span(at, len.max(1)).is_none() {
+        // The span overflows the address space: nothing was asked of the
+        // system, so there is no OS error to report.
+        COUNTS[3].fetch_add(1, Relaxed);
+        tracing::error!(at = format_args!("{at:#x}"), len, "write-combined heap: an allocation's page span overflows, its pages were not committed");
+    } else if !ok {
         let error = std::io::Error::last_os_error();
         COUNTS[3].fetch_add(1, Relaxed);
         tracing::error!(at = format_args!("{at:#x}"), len, %error, "write-combined heap: an allocation's pages could not be committed");
