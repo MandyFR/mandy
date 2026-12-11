@@ -389,9 +389,9 @@ pub(super) fn wheel(s: &mut State, notches: i32) -> bool {
     moved
 }
 
-/// Keyboard driving's default, on with the Classic PC keys (0 off, 1 on).
+/// Keyboard driving's default, on but with the Modern PC keys (0 off, 1 on).
 fn keyboard_driving_default() -> usize {
-    usize::from(mouse::profile() == mouse::Profile::Classic)
+    usize::from(mouse::profile() != mouse::Profile::Modern)
 }
 
 /// Every key and mouse setting back to its default.
