@@ -2,7 +2,7 @@
 // what an entry means); not part of the translator's identity (`crate::sources`): each
 // program's cache key takes what applies to it (`crate::emit::rules_for`).
 &[
-    // cascadeshadows_processing:CS_MinMaxGenerateMipMaps, the sun shadow's min/max pyramid.
+    // the sun shadow's min/max mip pyramid.
     // Levels 4 to 7 are built by point-sampling the level before at the corners of each 2x2
     // block (nine `image_sample_l`, through an immediate point sampler with its truncation bit
     // clear), at u = n * (1 / w). The console rounds there and reads texel n; NVIDIA's sampler
