@@ -1046,7 +1046,10 @@ mod tests {
         assert!(transient_start_error(&std::io::Error::from_raw_os_error(5)));
         assert!(!transient_start_error(&std::io::Error::from_raw_os_error(2)), "not found: no retry");
         let mut missing = std::process::Command::new("no_program_is_named_so_9f2c.exe");
+        let started = std::time::Instant::now();
         assert!(output_retried(&mut missing).is_err());
+        // Tried again, it would have waited 200 ms at least.
+        assert!(started.elapsed() < std::time::Duration::from_millis(150), "a missing program was tried again");
     }
 
     /// A folder for the sides ([`side`]): the cache, the data with a choice of the settings menu (no title manifest:
