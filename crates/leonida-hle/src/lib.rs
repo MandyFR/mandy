@@ -85,6 +85,19 @@ pub use leonida_gpu::wcheap;
 use leonida_loader::{ImportResolver, Provenance, Resolution};
 use leonida_pe::ImportSymbol;
 
+/// Held by the tests that capture a log line other tests reach too (the
+/// lines of `modules::net`), and by those other tests. While a single tracing
+/// subscriber is set anywhere, tracing caches a line's interest from the
+/// default of the thread that reaches it first: a test without a subscriber,
+/// running at the same time, would turn the line off for the test that
+/// captures it. Tests that capture lines no other test reaches (the input
+/// statistics in `modules::gameinput`) do without it.
+#[cfg(test)]
+pub(crate) fn tracing_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Resolves a title's imports against our runtime and the host.
 #[derive(Debug, Default)]
 pub struct HleResolver {
