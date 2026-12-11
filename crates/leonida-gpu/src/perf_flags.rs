@@ -1,6 +1,6 @@
 //! Environment-variable feature flags for GPU CPU-overhead optimizations.
-//! Every optimization defaults to ON; set `<FLAG>=0` or `<FLAG>=off` to
-//! disable it for A/B testing without rebuilding.
+//! Every optimization defaults to ON unless its function says otherwise; set
+//! `<FLAG>=0` or `<FLAG>=off` to disable it for A/B testing without rebuilding.
 
 use std::sync::OnceLock;
 
@@ -21,6 +21,23 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
         .and_then(|v| v.to_str())
         .map(str::trim)
         .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
+}
+
+/// As [`env_bool`], for an optimization that is off until asked for.
+fn env_asked(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+    *cell.get_or_init(|| {
+        let on = flag_asked(std::env::var_os(var).as_deref());
+        tracing::info!(on, "perf: {label} ({var})");
+        on
+    })
+}
+
+/// Whether a flag's value turns on an optimization that is off by default:
+/// `1`, `on`, `true` or `yes`, spaces around it left out.
+fn flag_asked(value: Option<&std::ffi::OsStr>) -> bool {
+    value.and_then(|v| v.to_str()).map(str::trim).is_some_and(|v| {
+        ["1", "on", "true", "yes"].iter().any(|on| v.eq_ignore_ascii_case(on))
+    })
 }
 
 #[inline]
@@ -81,10 +98,11 @@ pub fn opt_fence_wait() -> bool {
 }
 
 /// Whether the title's streaming thread waits where it would spin for memory
-/// its pool's budget refuses (`LEONIDA_OPT_PAGER_PARK`).
+/// its pool's budget refuses (`LEONIDA_OPT_PAGER_PARK`; off by default: no
+/// gain measured).
 pub fn opt_pager_park() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LEONIDA_OPT_PAGER_PARK", "title streaming thread waits for refused memory")
+    env_asked(&ON, "LEONIDA_OPT_PAGER_PARK", "title streaming thread waits for refused memory")
 }
 
 /// Whether a reset of a recycled title list skips the draw state's second
@@ -115,7 +133,7 @@ pub(crate) fn opt_rt_counters_card() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::flag_on;
+    use super::{flag_asked, flag_on};
     use std::ffi::OsStr;
 
     #[test]
@@ -124,6 +142,17 @@ mod tests {
         assert!(flag_on(Some(OsStr::new("1"))));
         assert!(flag_on(Some(OsStr::new("on"))));
         assert!(flag_on(Some(OsStr::new(""))));
+    }
+
+    #[test]
+    fn an_optimization_off_by_default_comes_on_only_when_asked_for() {
+        for v in ["1", "on", "ON", "true", "yes", " 1 ", "on\r\n"] {
+            assert!(flag_asked(Some(OsStr::new(v))), "{v:?} should turn it on");
+        }
+        assert!(!flag_asked(None));
+        for v in ["", "0", "off", "no", "2"] {
+            assert!(!flag_asked(Some(OsStr::new(v))), "{v:?} should leave it off");
+        }
     }
 
     #[test]
