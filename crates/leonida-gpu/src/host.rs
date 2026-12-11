@@ -15788,6 +15788,9 @@ impl Meter {
                 let why = [0, 1, 2, 3, 4].map(|i| {
                     crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / line_frames
                 });
+                let watch = [0, 1, 2, 3].map(|i| {
+                    crate::draw::HEAP_PASS_WATCH[i].swap(0, Ordering::Relaxed) as f64 / line_frames
+                });
                 let freed = [0, 1].map(|i| {
                     crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64
                         / line_frames
@@ -15809,13 +15812,18 @@ impl Meter {
                     "buffer views picked by index, looked at per frame by what named them: {:.0} written, {:.0} whose \
                      view a release ended, {:.0} whose memory's host copies changed, {:.0} in a pass over all of them, \
                      {sweep}; view slots the title freed per frame: {:.0}, {:.0} of them holding a buffer view (named as \
-                     written)",
+                     written); per frame in passes that had changes: {:.1} such passes went through {:.0} watched ranges, \
+                     {:.0} of them met by {:.0} joined change ranges",
                     why[0],
                     why[1],
                     why[2],
                     why[3],
                     freed[0],
                     freed[1],
+                    watch[0],
+                    watch[1],
+                    watch[2],
+                    watch[3],
                 );
             }
             tracing::debug!(
@@ -16575,6 +16583,9 @@ mod meter_tests {
             for (i, n) in [400, 800, 1200, 1600, 2000].into_iter().enumerate() {
                 crate::draw::HEAP_PASS_WHY[i].fetch_add(n, Ordering::Relaxed);
             }
+            for (i, n) in [40, 400, 80, 120].into_iter().enumerate() {
+                crate::draw::HEAP_PASS_WATCH[i].fetch_add(n, Ordering::Relaxed);
+            }
             for (i, n) in [400, 800].into_iter().enumerate() {
                 crate::descriptor::host::FREED_SLOTS[i].fetch_add(n, Ordering::Relaxed);
             }
@@ -16610,6 +16621,10 @@ mod meter_tests {
                 (
                     "buffer views picked by index, looked at",
                     "the title freed per frame: 10, 20 of them",
+                ),
+                (
+                    "buffer views picked by index, looked at",
+                    "1.0 such passes went through 10 watched ranges, 2 of them met by 3 joined",
                 ),
                 (
                     "our passes over copies in the card's memory per frame:",

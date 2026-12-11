@@ -1989,11 +1989,52 @@ mod joined_in_place_tests {
     }
 
     #[test]
+    fn met_watches_are_counted_with_their_slots() {
+        let mut by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>> = Default::default();
+        by_watch.entry((0, 10)).or_default().insert(1);
+        by_watch.entry((20, 30)).or_default().extend([2, 3]);
+        by_watch.entry((40, 50)).or_default().insert(4);
+        let changes = super::joined(vec![(25, 26), (9, 12), (100, 101)]);
+        let mut slots = Vec::new();
+        let (scanned, kept) = super::slots_of_met_watches(&by_watch, &changes, &mut slots);
+        slots.sort_unstable();
+        assert_eq!((scanned, kept), (3, 2));
+        assert_eq!(slots, [1, 2, 3]);
+        let (scanned, kept) = super::slots_of_met_watches(&by_watch, &[], &mut slots);
+        assert_eq!((scanned, kept), (3, 0));
+    }
+
+    #[test]
     fn joins_empty_ranges_without_allocating() {
         let ranges = Vec::new();
         let joined = joined(ranges);
         assert!(joined.is_empty());
     }
+}
+
+/// Of the passes over the view heap that had changes to look through: how
+/// many there were, the watched ranges they went through (`by_watch.len()`
+/// summed), those a change met, and the joined ranges of changes they
+/// searched (summed). The first over the second says what a walk of both
+/// in order, in place of one search of the changes per watch, could skip.
+pub(crate) static HEAP_PASS_WATCH: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Adds to `slots` those of every watched range that `changes` (as
+/// [`joined`] leaves them) meet; returns how many ranges it went through and
+/// how many of them were met.
+fn slots_of_met_watches(
+    by_watch: &crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    changes: &[(u64, u64)],
+    slots: &mut Vec<u32>,
+) -> (u64, u64) {
+    let mut kept = 0;
+    for (watch, at) in by_watch {
+        if meets(changes, *watch) {
+            kept += 1;
+            slots.extend(at.iter().copied());
+        }
+    }
+    (by_watch.len() as u64, kept)
 }
 
 /// Whether one of the ranges of [`joined`] meets `[start, end)`.
@@ -4093,11 +4134,11 @@ impl State {
                 let released = slots.len();
                 if !changes.is_empty() {
                     let changes = joined(changes);
-                    for (watch, at) in &picks.by_watch {
-                        if meets(&changes, *watch) {
-                            slots.extend(at.iter().copied());
-                        }
-                    }
+                    let (scanned, kept) = slots_of_met_watches(&picks.by_watch, &changes, &mut slots);
+                    HEAP_PASS_WATCH[0].fetch_add(1, Ordering::Relaxed);
+                    HEAP_PASS_WATCH[1].fetch_add(scanned, Ordering::Relaxed);
+                    HEAP_PASS_WATCH[2].fetch_add(kept, Ordering::Relaxed);
+                    HEAP_PASS_WATCH[3].fetch_add(changes.len() as u64, Ordering::Relaxed);
                 }
                 why[0] = written as u64;
                 why[1] = (released - written) as u64;
