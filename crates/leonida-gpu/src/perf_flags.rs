@@ -1,6 +1,6 @@
 //! Environment-variable feature flags for GPU CPU-overhead optimizations.
-//! Every optimization defaults to ON; set `<FLAG>=0` or `<FLAG>=off` to
-//! disable it for A/B testing without rebuilding.
+//! Every optimization but those that say otherwise defaults to ON; set
+//! `<FLAG>=0` or `<FLAG>=off` to disable it for A/B testing without rebuilding.
 
 use std::sync::OnceLock;
 
@@ -23,6 +23,15 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
         .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
 }
 
+/// Whether a flag's value turns on an optimization that is off by default:
+/// `1` / `on`, trimmed as above.
+fn flag_asked(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"))
+}
+
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -33,6 +42,17 @@ pub(crate) fn fast_heap_tables() -> bool {
 pub(crate) fn opt_copy_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LEONIDA_OPT_COPY_BATCH", "copy-upload batching & coalescing")
+}
+
+/// Whether the copies ahead of a submission are recorded by a thread of
+/// ours (`LEONIDA_OPT_HEAP_COPY_THREAD`). Off by default until measured.
+pub(crate) fn opt_heap_copy_thread() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = flag_asked(std::env::var_os("LEONIDA_OPT_HEAP_COPY_THREAD").as_deref());
+        tracing::info!(on, "perf: the heap's copies on a thread of ours (LEONIDA_OPT_HEAP_COPY_THREAD)");
+        on
+    })
 }
 
 #[inline]
@@ -100,7 +120,7 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::flag_on;
+    use super::{flag_asked, flag_on};
     use std::ffi::OsStr;
 
     #[test]
@@ -109,6 +129,17 @@ mod tests {
         assert!(flag_on(Some(OsStr::new("1"))));
         assert!(flag_on(Some(OsStr::new("on"))));
         assert!(flag_on(Some(OsStr::new(""))));
+    }
+
+    #[test]
+    fn an_optimization_off_by_default_is_asked_for() {
+        for v in ["1", "on", "ON", " 1 "] {
+            assert!(flag_asked(Some(OsStr::new(v))), "{v:?} should turn the flag on");
+        }
+        assert!(!flag_asked(None));
+        for v in ["", "0", "off", "yes please"] {
+            assert!(!flag_asked(Some(OsStr::new(v))), "{v:?} should leave the flag off");
+        }
     }
 
     #[test]

@@ -197,6 +197,20 @@ pub(crate) struct Queued {
     pieces: u32,
 }
 
+impl Queued {
+    /// The copy, into the card buffer `to`.
+    pub(crate) fn copy_to<'a>(&'a self, to: &'a ID3D12Resource) -> CopyRef<'a> {
+        CopyRef { class: CopyClass::Heap, to, from: &self.buffer, offset: self.offset, at: self.at, len: self.len }
+    }
+}
+
+/// The upload buffers of their own among `queued`, with the bytes of each:
+/// kept until the submission that takes the copies has finished (an arena's
+/// piece is kept by its arena).
+pub(crate) fn own_buffers(queued: &[Queued]) -> impl Iterator<Item = (u64, ID3D12Resource)> + '_ {
+    queued.iter().filter(|q| q.arena.is_none()).map(|q| (q.len, q.buffer.clone()))
+}
+
 /// The card buffer and what it is of.
 struct Heap {
     /// Title memory `[start, end)`: the heap's title buffer.
@@ -1810,14 +1824,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     // so `copy_send_refs` performs zero per-copy COM AddRef/Release traffic.
     let copies: Vec<CopyRef<'_>> = queued
         .iter()
-        .map(|q| CopyRef {
-            class: CopyClass::Heap,
-            to: &buffer,
-            from: &q.buffer,
-            offset: q.offset,
-            at: q.at,
-            len: q.len,
-        })
+        .map(|q| q.copy_to(&buffer))
         .collect();
     host.copy_send_refs(number, &copies);
     // A buffer of its own is kept until this submission has finished (its

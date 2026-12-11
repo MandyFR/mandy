@@ -625,6 +625,9 @@ impl Spans {
     }
 }
 
+mod copy_lane;
+#[cfg(test)]
+mod copy_lane_tests;
 mod copy_stream;
 
 /// The copies `copies` in the order they were taken, as the copy
@@ -1194,11 +1197,148 @@ mod copy_runs_tests {
     }
 }
 
+/// What a submission hands to the copy queue's lane ([`copy_lane`]).
+enum CopyOp {
+    /// Copies, as [`Host::copy_send`] would send them.
+    Copies(CopyBatch),
+    /// The queue goes behind the tile mappings' fence at this value
+    /// ([`Host::copies_behind_tiles`]).
+    Tiles(u64),
+    /// The copy fence is signalled with this value ([`Host::signal_copies`]).
+    Signal(u64),
+}
+
+/// The copies ahead of submission `number`, with a reference to each buffer
+/// they name: the bytes are in upload memory since the title's announcements,
+/// kept there until that submission has finished.
+struct CopyBatch {
+    number: u64,
+    /// Pieces, taken buffers and buffer objects, few.
+    few: Vec<CopyUp>,
+    /// The fed heap's, and its card buffer.
+    heap: Option<(Vec<crate::heapfeed::Queued>, ID3D12Resource)>,
+}
+
+impl CopyBatch {
+    /// The copies, in the order they are sent.
+    fn refs(&self) -> Vec<CopyRef<'_>> {
+        let few = self.few.iter().map(|c| CopyRef {
+            class: c.class,
+            to: &c.to,
+            from: &c.from,
+            offset: c.offset,
+            at: c.at,
+            len: c.len,
+        });
+        let heap = self.heap.iter().flat_map(|(queued, buffer)| queued.iter().map(move |q| q.copy_to(buffer)));
+        let mut refs = Vec::with_capacity(self.few.len() + self.heap.as_ref().map_or(0, |(q, _)| q.len()));
+        refs.extend(few);
+        refs.extend(heap);
+        refs
+    }
+}
+
+static COPY_LANE: copy_lane::Lane<CopyOp> = copy_lane::Lane::new();
+/// The copy fence's waits asked for before their signal was made.
+static COPY_LATE: copy_lane::Late = copy_lane::Late::new();
+/// Copies a submission sends itself where the lane is empty: fewer are not
+/// worth waking the lane's thread for.
+const COPY_LANE_LEAST: usize = 128;
+/// Batches waiting in the lane at most: a submission that would add another
+/// waits for room (about three frames' worth).
+const COPY_LANE_MOST: usize = 16;
+
+/// The lane's counts since its last line: batches given to it and their
+/// copies; microseconds the submitting thread took to give them, and the
+/// lane's thread to send them; waits for room and their microseconds; waits
+/// of a host queue asked for before the signal, and the microseconds their
+/// signals came after; batches a submission sent itself and their copies.
+static COPY_LANE_COUNTS: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+
+fn lane_count(at: usize, n: u64) {
+    COPY_LANE_COUNTS[at].fetch_add(n, Ordering::Relaxed);
+}
+
+/// Whether the copy queue's calls go through the lane and its thread
+/// (`LEONIDA_OPT_HEAP_COPY_THREAD`), which this starts.
+fn copy_lane_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        // (Both flags are read, so both say themselves in the log.)
+        let on = crate::perf_flags::opt_heap_copy_thread() & crate::perf_flags::opt_copy_batch();
+        on && match std::thread::Builder::new().name("leonida-copies".into()).spawn(copy_lane_worker) {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::warn!(error = %e, "copy queue: no thread for its copies; the submitting thread sends them");
+                false
+            }
+        }
+    })
+}
+
+/// The lane's thread.
+fn copy_lane_worker() {
+    /// Without this thread the card would wait for ever for what is in the
+    /// lane.
+    struct Gone;
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            fail(format_args!("the copy queue's thread ended"));
+        }
+    }
+    let _gone = Gone;
+    loop {
+        let (op, _turn) = COPY_LANE.next();
+        let host = host().expect("a host made its lane's calls");
+        match op {
+            CopyOp::Copies(batch) => {
+                let began = std::time::Instant::now();
+                host.copies_sent_now(batch.number, &batch.refs());
+                drop(batch);
+                lane_count(3, began.elapsed().as_micros() as u64);
+            }
+            CopyOp::Tiles(value) => host.wait_for_tiles(value),
+            CopyOp::Signal(value) => host.signal_copies_now(value),
+        }
+    }
+}
+
+/// The lane's line, about every five seconds, where it is on.
+fn copy_lane_line(frames: f64) {
+    static SINCE: Mutex<Option<(std::time::Instant, f64)>> = Mutex::new(None);
+    if !copy_lane_on() {
+        return;
+    }
+    let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    let (began, seen) = since.get_or_insert_with(|| (std::time::Instant::now(), 0.0));
+    *seen += frames;
+    if began.elapsed().as_secs() < 5 {
+        return;
+    }
+    let frames = seen.max(1.0);
+    *since = None;
+    drop(since);
+    let [batches, copies, gave, sent, waits, waited, late, behind, own, own_copies] =
+        COPY_LANE_COUNTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "the copies' thread per frame (LEONIDA_OPT_HEAP_COPY_THREAD): {copies:.0} copies in {batches:.1} batches, sent by it in {:.2} ms; \
+         the submitting thread gave them in {:.2} ms, about {:.2} ms saved; {waits:.2} waits for room ({:.2} ms); {late:.2} waits of a \
+         host queue asked for before the signal, which came {:.2} ms later in all; {own_copies:.0} copies in {own:.1} batches the \
+         submitting thread sent itself",
+        sent / 1e3,
+        gave / 1e3,
+        (sent - gave) / 1e3,
+        waited / 1e3,
+        behind / 1e3,
+    );
+}
+
 /// The report's line of the copy queue, per frame: copies and
 /// megabytes by [`CopyClass`], lists and fence signals, and the host
 /// submissions put behind it ([`Host::behind_copies`]) with those it had
 /// not reached. Said only when there is something to say.
 pub(crate) fn copy_line(frames: f64) {
+    copy_lane_line(frames);
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
@@ -8224,41 +8364,75 @@ impl Host {
                 crate::sparse::send(self);
                 self.copies_behind_tiles();
             }
-            let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
-            for c in &pieces {
-                copies.push(CopyRef {
+            // On the lane's thread, behind what is in the lane; or here,
+            // where there is no lane, or it is empty and the copies few.
+            // What is retired below is the same either way: a batch given to
+            // the lane holds references of its own besides.
+            let lane = copy_lane_on();
+            let turn = if lane && total < COPY_LANE_LEAST { COPY_LANE.claim() } else { None };
+            let heap_own: Vec<(u64, ID3D12Resource)> = heap.iter().flat_map(|(queued, _)| crate::heapfeed::own_buffers(queued)).collect();
+            let few = |send: &crate::shadow::OwnedSend| if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
+            if lane && turn.is_none() {
+                let began = std::time::Instant::now();
+                let mut copies: Vec<CopyUp> = Vec::with_capacity(pieces.len() + up.len());
+                copies.extend(pieces.iter().map(|c| CopyUp {
                     class: c.class,
-                    to: &c.to,
-                    from: &c.from,
+                    to: c.to.clone(),
+                    from: c.from.clone(),
                     offset: c.offset,
                     at: c.at,
                     len: c.len,
-                });
-            }
-            for send in &up {
-                copies.push(CopyRef {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: &send.copy.buffer,
-                    from: &send.upload,
+                }));
+                copies.extend(up.iter().map(|send| CopyUp {
+                    class: few(send),
+                    to: send.copy.buffer.clone(),
+                    from: send.upload.clone(),
                     offset: send.offset,
                     at: 0,
                     len: send.len,
-                });
-            }
-            if let Some((ref queued, ref buffer)) = heap {
-                for q in queued {
+                }));
+                let batch = CopyOp::Copies(CopyBatch { number, few: copies, heap });
+                if let Some(waited) = COPY_LANE.push_batch(batch, COPY_LANE_MOST) {
+                    lane_count(4, 1);
+                    lane_count(5, waited.as_micros() as u64);
+                }
+                COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+                lane_count(0, 1);
+                lane_count(1, total as u64);
+                lane_count(2, began.elapsed().as_micros() as u64);
+            } else {
+                let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
+                for c in &pieces {
                     copies.push(CopyRef {
-                        class: CopyClass::Heap,
-                        to: buffer,
-                        from: &q.buffer,
-                        offset: q.offset,
-                        at: q.at,
-                        len: q.len,
+                        class: c.class,
+                        to: &c.to,
+                        from: &c.from,
+                        offset: c.offset,
+                        at: c.at,
+                        len: c.len,
                     });
                 }
+                for send in &up {
+                    copies.push(CopyRef {
+                        class: few(send),
+                        to: &send.copy.buffer,
+                        from: &send.upload,
+                        offset: send.offset,
+                        at: 0,
+                        len: send.len,
+                    });
+                }
+                if let Some((ref queued, ref buffer)) = heap {
+                    copies.extend(queued.iter().map(|q| q.copy_to(buffer)));
+                }
+                self.copy_send_refs(number, &copies);
+                drop(copies);
+                if lane {
+                    lane_count(8, 1);
+                    lane_count(9, total as u64);
+                }
             }
-            self.copy_send_refs(number, &copies);
-            drop(copies);
+            drop(turn);
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
             }
@@ -8275,13 +8449,9 @@ impl Host {
                 }
                 retired_shadows.push(send.copy);
             }
-            if let Some((queued, _buffer)) = heap {
-                for q in queued {
-                    if q.arena.is_none() {
-                        retired_bytes = retired_bytes.saturating_add(q.len as usize);
-                        retired_up.push(q.buffer);
-                    }
-                }
+            for (len, buffer) in heap_own {
+                retired_bytes = retired_bytes.saturating_add(len as usize);
+                retired_up.push(buffer);
             }
             if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
                 retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
@@ -8482,9 +8652,18 @@ impl Host {
     }
 
     pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
+        if self.copies_sent_now(number, copies) {
+            COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// [`Host::copy_send`]'s lists, recorded and put on the copy queue by
+    /// this thread (which may be the lane's, [`copy_lane`]): whether there
+    /// were any.
+    fn copies_sent_now(&self, number: u64, copies: &[CopyRef<'_>]) -> bool {
         let _zone = leonida_tracy::zone!("copy_send");
         if copies.is_empty() {
-            return;
+            return false;
         }
         let opt = crate::perf_flags::opt_copy_batch();
         let info = |i: usize| {
@@ -8494,7 +8673,7 @@ impl Host {
         let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
         let count = runs.len();
         if count == 0 {
-            return;
+            return false;
         }
         let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, local: &mut [u64; 2 * COPY_CLASSES]| {
             runs.emit(k, info, opt, |i, len| {
@@ -8550,8 +8729,7 @@ impl Host {
                     }
                 }
                 COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
-                COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
-                return;
+                return true;
             }
             // Reuse the already-open base list for the first fallback run.
             first_list = Some((lease, list));
@@ -8581,8 +8759,8 @@ impl Host {
                 }
             }
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
-            COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
         }
+        true
     }
 
     /// Signals [`Host::copy_fence`] once behind any unsignalled copy-queue
@@ -8592,13 +8770,26 @@ impl Host {
     fn signal_copies(&self) {
         if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
             let value = self.copy_sent.load(Ordering::Acquire) + 1;
-            // SAFETY: our queue and its fence.
-            if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
-                fail(format_args!("the copy queue's fence could not be signalled ({e})"));
+            // In the lane, the signal is made in its turn: a queue may be
+            // told to wait for the value before (D3D12 lets a wait come
+            // ahead of its signal).
+            match copy_lane_on().then(|| COPY_LANE.claim()) {
+                None => self.signal_copies_now(value),
+                Some(Some(_turn)) => self.signal_copies_now(value),
+                Some(None) => COPY_LANE.push(CopyOp::Signal(value)),
             }
             self.copy_sent.store(value, Ordering::Release);
             COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Signals the copy fence with `value` behind what the copy queue has.
+    fn signal_copies_now(&self, value: u64) {
+        // SAFETY: our queue and its fence.
+        if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
+            fail(format_args!("the copy queue's fence could not be signalled ({e})"));
+        }
+        lane_count(7, COPY_LATE.signalled(value).as_micros() as u64);
     }
 
     /// Host queue `queue` runs nothing sent to it from here on before the
@@ -8629,6 +8820,9 @@ impl Host {
             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
+        if COPY_LATE.asked(value) {
+            lane_count(6, 1);
+        }
         crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
     }
 
@@ -10700,12 +10894,23 @@ impl Host {
         if unsafe { self.tiles_fence.GetCompletedValue() } >= value {
             return;
         }
+        // Ahead of the copies after it and behind those before it, which
+        // may still be in the lane.
+        match copy_lane_on().then(|| COPY_LANE.claim()) {
+            None => self.wait_for_tiles(value),
+            Some(Some(_turn)) => self.wait_for_tiles(value),
+            Some(None) => COPY_LANE.push(CopyOp::Tiles(value)),
+        }
+        crate::pieces::copies_waited();
+    }
+
+    /// The copy queue waits for the tile mappings' fence at `value`.
+    fn wait_for_tiles(&self, value: u64) {
         // SAFETY: our queue and a fence of ours, at a value whose signal is
         // on the graphics queue.
         if let Err(e) = unsafe { self.copy_queue.Wait(&self.tiles_fence, value) } {
             fail(format_args!("the copy queue could not be told to wait for the tile mappings ({e})"));
         }
-        crate::pieces::copies_waited();
     }
 
     /// The title's waits put a submission to host queue `queue` behind the
