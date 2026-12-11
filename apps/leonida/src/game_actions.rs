@@ -1321,11 +1321,6 @@ impl Game {
         })
     }
 
-    /// Keeps [`SPAWNED`] as the title has it, once a script asked for it: the reference is made when the id the
-    /// spawn keeps changes, and dropped when the title has no entity for it any more.
-    ///
-    /// # Safety
-    /// On the title's thread, from the deferred call.
     /// Where the title keeps its spawned vehicle, found once (and logged) the first time it is asked.
     fn spawned_places_once(&self) -> Option<SpawnedPlaces> {
         SPAWNED_PLACES
@@ -1347,6 +1342,11 @@ impl Game {
             .copied()
     }
 
+    /// Keeps [`SPAWNED`] as the title has it, once a script asked for it: the reference is made when the id the
+    /// spawn keeps changes, and dropped when the title has no entity for it any more.
+    ///
+    /// # Safety
+    /// On the title's thread, from the deferred call.
     unsafe fn keep_spawned(&self) {
         {
             let spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
