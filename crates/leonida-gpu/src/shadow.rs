@@ -66,6 +66,10 @@ pub(crate) struct Shadow {
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
+    /// The taken buffers (`crate::wcheap`) whose bytes the pages noted in
+    /// `copied` may lack ([`Shadow::takes_noted`]), as `[start, end)`.
+    /// Locked inside `copied`'s lock.
+    around: Mutex<Vec<(usize, usize)>>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -1980,6 +1984,7 @@ impl Shadow {
             start,
             len,
             copied: Mutex::new(vec![0; pages as usize]),
+            around: Mutex::default(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             flights: Mutex::default(),
@@ -2664,15 +2669,27 @@ impl Shadow {
         if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
             return Some(0);
         }
-        let base = start / PAGE;
-        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         busy.into_iter().find_map(|(a, e)| match crate::watch::asked(a, e) {
-            Some((_, written)) => written
-                .into_iter()
-                .any(|(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
-                .then_some(2),
+            Some((_, written)) => (!self.stale_pages(a, e, written).0.is_empty()).then_some(2),
             None => Some(1),
         })
+    }
+
+    /// Of the pages `written` (`crate::watch`) of `[from, to)` (inside the
+    /// buffer), those the title wrote since the copy took them, or the copy
+    /// never took whole; with the taken buffers there. A taken buffer given
+    /// back counts from here on ([`Shadow::takes_noted`]), as at a refresh:
+    /// where shaders are writing, no refresh finds it.
+    fn stale_pages(&self, from: usize, to: usize, written: Vec<(usize, u64)>) -> (Vec<usize>, Vec<(usize, usize)>) {
+        let base = self.start as usize / PAGE;
+        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let takes = self.takes_noted(from, to, &mut copied);
+        let pages = written
+            .into_iter()
+            .filter(|&(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
+            .map(|(page, _)| page)
+            .collect();
+        (pages, takes)
     }
 
     /// Where [`Shadow::stale_why`] says yes: puts the bytes the
@@ -2729,73 +2746,73 @@ impl Shadow {
                 MERGE_SETTLES[1].fetch_add(1, Ordering::Relaxed);
                 return true;
             };
-            let stale: Vec<usize> = {
-                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                written
-                    .into_iter()
-                    .filter(|&(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
-                    .map(|(page, _)| page)
-                    .collect()
-            };
-            for page in stale {
+            let (stale, takes) = self.stale_pages(a, e, written);
+            'pages: for page in stale {
                 let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
                 if lo >= hi {
                     continue;
                 }
-                let n = hi - lo;
-                let title = &mut title[..n];
-                // The lock of the copy's reference (the snapshot, or the
-                // CPU's side of a copy in the card's memory), from before
-                // title memory is read until the title's bytes are in: with
-                // the copy-back on its own thread (the module's notes) that thread
-                // puts what the card wrote into title memory and into the
-                // reference under the same lock, and a page read before
-                // such a merge and compared after it would take the card's
-                // bytes for the title's.
-                let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
-                // A page that is not there is left as it is, and looked at
-                // again next time.
-                if !crate::host::read_into(lo as *const u8, title) {
-                    continue;
+                // Around the taken buffers, as a refresh copies: a declared
+                // range can hold some no shader writes (a root view's runs
+                // to the window's end), whose bytes are not title memory's.
+                // The page may be noted all the same: `stale_pages` noted
+                // the buffers left out of it.
+                for (lo, hi) in outside(lo, hi, takes.clone()) {
+                    let n = hi - lo;
+                    let title = &mut title[..n];
+                    // The lock of the copy's reference (the snapshot, or the
+                    // CPU's side of a copy in the card's memory), from before
+                    // title memory is read until the title's bytes are in: with
+                    // the copy-back on its own thread (the module's notes) that thread
+                    // puts what the card wrote into title memory and into the
+                    // reference under the same lock, and a page read before
+                    // such a merge and compared after it would take the card's
+                    // bytes for the title's.
+                    let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+                    // A page that is not there is left as it is, and looked at
+                    // again next time.
+                    if !crate::host::read_into(lo as *const u8, title) {
+                        continue 'pages;
+                    }
+                    MERGED[0].fetch_add(1, Ordering::Relaxed);
+                    let at = lo - start;
+                    if self.card.is_some() {
+                        // SAFETY: inside the mapping of the copy's CPU side,
+                        // which only the submitting thread writes.
+                        let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
+                        let runs = changed_runs(title, held);
+                        if runs.len() > *runs_left {
+                            MERGE_SETTLES[3].fetch_add(1, Ordering::Relaxed);
+                            return true;
+                        }
+                        *runs_left -= runs.len();
+                        for (r, m) in runs {
+                            held[r..r + m].copy_from_slice(&title[r..r + m]);
+                            self.card_changed(at + r, at + r + m);
+                            MERGED[1].fetch_add(1, Ordering::Relaxed);
+                            MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                        }
+                    } else {
+                        let Some(snapshot) = before.as_mut() else {
+                            MERGE_SETTLES[2].fetch_add(1, Ordering::Relaxed);
+                            return true;
+                        };
+                        // SAFETY: the snapshot's allocation holds the copy's
+                        // bytes at the copy's offsets (`writing`), and these
+                        // are in a declared range.
+                        let held = unsafe { std::slice::from_raw_parts_mut(snapshot.as_mut_ptr().add(at), n) };
+                        for (r, m) in changed_runs(title, held) {
+                            // SAFETY: inside the copy's mapping. The card may be
+                            // writing the copy beside these bytes; they are
+                            // written here and nothing around them.
+                            unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), self.data.add(at + r), m) };
+                            held[r..r + m].copy_from_slice(&title[r..r + m]);
+                            MERGED[1].fetch_add(1, Ordering::Relaxed);
+                            MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                        }
+                    }
+                    drop(before);
                 }
-                MERGED[0].fetch_add(1, Ordering::Relaxed);
-                let at = lo - start;
-                if self.card.is_some() {
-                    // SAFETY: inside the mapping of the copy's CPU side,
-                    // which only the submitting thread writes.
-                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
-                    let runs = changed_runs(title, held);
-                    if runs.len() > *runs_left {
-                        MERGE_SETTLES[3].fetch_add(1, Ordering::Relaxed);
-                        return true;
-                    }
-                    *runs_left -= runs.len();
-                    for (r, m) in runs {
-                        held[r..r + m].copy_from_slice(&title[r..r + m]);
-                        self.card_changed(at + r, at + r + m);
-                        MERGED[1].fetch_add(1, Ordering::Relaxed);
-                        MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
-                    }
-                } else {
-                    let Some(snapshot) = before.as_mut() else {
-                        MERGE_SETTLES[2].fetch_add(1, Ordering::Relaxed);
-                        return true;
-                    };
-                    // SAFETY: the snapshot's allocation holds the copy's
-                    // bytes at the copy's offsets (`writing`), and these
-                    // are in a declared range.
-                    let held = unsafe { std::slice::from_raw_parts_mut(snapshot.as_mut_ptr().add(at), n) };
-                    for (r, m) in changed_runs(title, held) {
-                        // SAFETY: inside the copy's mapping. The card may be
-                        // writing the copy beside these bytes; they are
-                        // written here and nothing around them.
-                        unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), self.data.add(at + r), m) };
-                        held[r..r + m].copy_from_slice(&title[r..r + m]);
-                        MERGED[1].fetch_add(1, Ordering::Relaxed);
-                        MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
-                    }
-                }
-                drop(before);
                 // Taken, if the range holds all of the page that is in the
                 // copy; else the rest of it is the refresh's, which notes
                 // only whole pages, and the page is looked at again.
@@ -2979,6 +2996,7 @@ impl Shadow {
         let first = pieces[0].0 / PAGE;
         let last = (pieces[pieces.len() - 1].1 - 1) / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let takes = self.takes_noted((first * PAGE).max(start), ((last + 1) * PAGE).min(end), &mut copied);
         let mut writes = written.iter().skip_while(|&&(p, _)| p < first).peekable();
         // Per page of the pieces: stale, and why.
         let mut stale: Vec<Option<bool>> = Vec::with_capacity(last + 1 - first);
@@ -3015,7 +3033,7 @@ impl Shadow {
                 if is_stale {
                     run.get_or_insert(page);
                 } else if let Some(r) = run.take() {
-                    bytes += self.copy((r * PAGE).max(a), (page * PAGE).min(b));
+                    bytes += self.copy_around((r * PAGE).max(a), (page * PAGE).min(b), &takes);
                 }
             }
         }
@@ -3068,6 +3086,7 @@ impl Shadow {
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let takes = self.takes_noted(from, to, &mut copied);
         let mut writes = written.iter().peekable();
         let (mut bytes, mut run) = (0, None);
         let last = (to - 1) / PAGE;
@@ -3095,29 +3114,113 @@ impl Shadow {
                 }
                 run.get_or_insert(page);
             } else if let Some(first) = run.take() {
-                bytes += self.copy((first * PAGE).max(from), (page * PAGE).min(to));
+                bytes += self.copy_around((first * PAGE).max(from), (page * PAGE).min(to), &takes);
             }
         }
         // Cut to the range: next to it shaders may be writing the copy.
         if let Some(first) = run {
-            bytes += self.copy((first * PAGE).max(from), ((last + 1) * PAGE).min(to));
+            bytes += self.copy_around((first * PAGE).max(from), ((last + 1) * PAGE).min(to), &takes);
         }
         bytes
     }
 
-    /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
+    /// Copies title memory `[from, to)`, cut to the buffer, into the copy,
+    /// but the bytes of taken buffers there (`crate::wcheap`): title memory
+    /// there is not what the GPU holds. They are left alone and counted
+    /// (`crate::regions::skipped`); an ask that reads them is said where it
+    /// is made (`crate::regions::ask_reaches_taken`). A window refreshes
+    /// the whole span between its first and last ask, and in one run that
+    /// span held 8 taken buffers no ask read: each refresh read them (3.3
+    /// MB, a stale-read error each time). Returns the bytes copied.
     fn copy(&self, from: usize, to: usize) -> usize {
+        let (from, to) = (from.max(self.start as usize), to.min((self.start + self.len) as usize));
+        // Noted here too: a page is also noted copied on the word of final
+        // ranges that were copied here ([`Shadow::update_pieces`]).
+        let takes = self.takes_noted(from, to, &mut self.copied.lock().unwrap_or_else(|e| e.into_inner()));
+        self.copy_around(from, to, &takes)
+    }
+
+    /// [`Shadow::copy`] around `takes`, the taken buffers there in address
+    /// order (others of them may lie outside `[from, to)`).
+    fn copy_around(&self, from: usize, to: usize, takes: &[(usize, usize)]) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
-        #[cfg(feature = "diagnostics")]
-        if from < to {
-            crate::regions::read(from, to);
+        if from >= to {
+            return 0;
         }
+        let (mut at, mut copied, mut left) = (from, 0, 0);
+        let first = takes.partition_point(|t| t.1 <= from);
+        for &(a, b) in takes[first..].iter().take_while(|t| t.0 < to) {
+            let (a, b) = (a.max(from), b.min(to));
+            if at < a {
+                copied += self.copy_title(at, a);
+            }
+            left += b - a;
+            at = b;
+        }
+        if at < to {
+            copied += self.copy_title(at, to);
+        }
+        if left > 0 {
+            crate::regions::skipped(left);
+            // Bytes the title gave a buffer of its own: likely read, where
+            // a window's lie between its asks.
+            if !self.window {
+                crate::regions::buffer_over_taken(from, to - from, start, end - start);
+            }
+        }
+        copied
+    }
+
+    /// Copies title memory `[from, to)` (inside the buffer, not empty) into
+    /// the copy.
+    fn copy_title(&self, from: usize, to: usize) -> usize {
+        let start = self.start as usize;
+        #[cfg(feature = "diagnostics")]
+        crate::regions::read(from, to);
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
         self.card_changed(from - start, to - start);
         to - from
+    }
+
+    /// The taken buffers (`crate::wcheap`) sharing a byte with title memory
+    /// `[from, to)`, in address order, whose bytes [`Shadow::copy`] leaves
+    /// alone; none for a copy of memory the GPU owns, which nothing copies
+    /// into.
+    fn takes_in(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        if self.owned || from >= to {
+            return Vec::new();
+        }
+        crate::regions::taken_spans(from, to - from)
+    }
+
+    /// [`Shadow::takes_in`] of `[from, to)` (inside the buffer) for a
+    /// refresh that notes pages there in `copied`: the pages are noted as
+    /// any other though the bytes of these buffers are left alone, and the
+    /// buffers kept in `around`. The pages of one kept by an earlier
+    /// refresh and given back since are noted never copied here, so the
+    /// refresh that asks copies all of them. (Never to note the pages while
+    /// the buffers are taken would copy what lies beside them again at
+    /// every refresh, written or not, and have [`Shadow::stale_why`] say so.)
+    fn takes_noted(&self, from: usize, to: usize, copied: &mut [u64]) -> Vec<(usize, usize)> {
+        let takes = self.takes_in(from, to);
+        let mut around = self.around.lock().unwrap_or_else(|e| e.into_inner());
+        if takes.is_empty() && around.is_empty() {
+            return takes;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        around.retain(|span| {
+            let outside = span.1 <= from || span.0 >= to;
+            if !outside && takes.binary_search(span).is_err() {
+                let (first, last) = (span.0.max(start) / PAGE, (span.1.min(end) - 1) / PAGE);
+                copied[first - start / PAGE..=last - start / PAGE].fill(0);
+            }
+            outside
+        });
+        around.extend_from_slice(&takes);
+        takes
     }
 
     /// At submission, the ranges of title memory a submission's lists read
@@ -4979,10 +5082,11 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         return Some(shadow);
     }
     // Partly over a taken buffer (`crate::wcheap`): mirrored as any window,
-    // its bytes there title memory's (counted). That is wrong only for an
-    // ask that reads them: an ask inside a buffer gets the buffer's copy
-    // (`lookup`), and a view through the window reads its own range alone,
-    // so only an ask whose reach meets the taken buffer is said as an error.
+    // around that buffer (`Shadow::copy` leaves its bytes alone; counted).
+    // That is wrong only for an ask that reads them: an ask inside a buffer
+    // gets the buffer's copy (`lookup`), and a view through the window
+    // reads its own range alone, so only an ask whose reach meets the taken
+    // buffer is said as an error.
     if crate::regions::touches_taken(start as usize, len as usize) {
         crate::regions::window_over_taken(
             address as usize,
@@ -5565,5 +5669,347 @@ mod take_tests {
         unregister(OVER.0, BASE);
         assert!(!takeable, "the take is in memory buffers are taken in");
         assert!(!kept, "the buffer over the take is still registered");
+    }
+}
+
+/// The refreshes of a copy of title memory with taken buffers in it
+/// (`crate::wcheap`), as a window outside buffers has them.
+#[cfg(test)]
+mod around_takes_tests {
+    use std::ffi::c_void;
+
+    use windows::core::Interface;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+
+    use super::*;
+    use crate::regions::{take, untake};
+
+    const PAGES: usize = 4;
+    const LEN: usize = PAGES * PAGE;
+    /// What title memory holds, and what the copy held before.
+    const TITLE: u8 = 0xAA;
+    const OLD: u8 = 0x11;
+    /// `VirtualAlloc`: the system notes which pages are written.
+    const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    /// A host buffer nothing calls: its drop alone, the third method.
+    type Methods = [unsafe extern "system" fn(*mut c_void) -> u32; 3];
+    static METHODS: Methods = [nothing; 3];
+    static OBJECT: &Methods = &METHODS;
+
+    unsafe extern "system" fn nothing(_: *mut c_void) -> u32 {
+        1
+    }
+
+    /// Title memory of [`PAGES`] whole pages and a window's copy of it, in
+    /// a buffer of the test's.
+    struct Window {
+        title: *mut u8,
+        held: Box<[u8]>,
+        copy: Shadow,
+    }
+
+    impl Window {
+        fn new() -> Window {
+            // SAFETY: new memory, write-watched as the title's is.
+            let title = unsafe {
+                VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+            };
+            let title = title.cast::<u8>();
+            assert!(!title.is_null());
+            // SAFETY: the memory just made, of that many bytes.
+            unsafe { title.write_bytes(TITLE, LEN) };
+            let mut held = vec![OLD; LEN].into_boxed_slice();
+            // SAFETY: an object whose only method called is its release.
+            let buffer = unsafe { ID3D12Resource::from_raw((&raw const OBJECT).cast_mut().cast()) };
+            let mut copy = Shadow::new(buffer, held.as_mut_ptr(), 0, title as u64, LEN as u64);
+            copy.window = true;
+            Window { title, held, copy }
+        }
+
+        fn at(&self, offset: usize) -> usize {
+            self.title as usize + offset
+        }
+
+        /// A refresh of the whole copy as asking `now`, the pages `written`
+        /// (each with the asking that found it so) written by the title:
+        /// the bytes it copied.
+        fn refresh(&self, now: u64, written: &[(usize, u64)]) -> usize {
+            let written: Vec<(usize, u64)> = written.iter().map(|&(p, w)| (self.at(0) / PAGE + p, w)).collect();
+            self.copy.copy_stale(self.at(0), self.at(LEN), now, &written)
+        }
+
+        /// The refresh of a submission, of the whole copy.
+        fn update(&self) {
+            self.copy.update(self.at(0), LEN);
+        }
+
+        /// A submission's shaders write `[from, to)` of the copy from here
+        /// on, as [`Shadow::writing`] declares it.
+        fn declare(&self, from: usize, to: usize) {
+            self.copy.pending.lock().unwrap().push((self.at(from), self.at(to)));
+            *self.copy.before.lock().unwrap() = Some(self.held());
+        }
+
+        /// What a submission behind that one does about it: whether the
+        /// flights must be settled.
+        fn merge(&self) -> bool {
+            self.copy.merge_under_writes(self.at(0), LEN, &mut 512)
+        }
+
+        fn held(&self) -> Vec<u8> {
+            // SAFETY: the copy's memory, which no other thread writes.
+            (0..LEN).map(|at| unsafe { self.held.as_ptr().add(at).read_volatile() }).collect()
+        }
+
+        /// The stretches of the copy that hold what it held before.
+        fn old(&self) -> Vec<(usize, usize)> {
+            let mut out: Vec<(usize, usize)> = Vec::new();
+            for (at, byte) in self.held().into_iter().enumerate() {
+                match byte {
+                    TITLE => {}
+                    OLD => match out.last_mut() {
+                        Some(last) if last.1 == at => last.1 = at + 1,
+                        _ => out.push((at, at + 1)),
+                    },
+                    other => panic!("{other:#x} at {at:#x}"),
+                }
+            }
+            out
+        }
+    }
+
+    impl Drop for Window {
+        fn drop(&mut self) {
+            // SAFETY: made in `new`.
+            unsafe { VirtualFree(self.title.cast(), 0, MEM_RELEASE) };
+        }
+    }
+
+    /// A refresh of a range that taken buffers lie in copies around them:
+    /// several in a page, over the edge of two, at the range's end.
+    #[test]
+    fn a_refresh_leaves_the_bytes_of_taken_buffers_alone() {
+        let w = Window::new();
+        let takes = [
+            (0x100, 0x258),
+            (0x300, 0x310),
+            (PAGE + 0x8000, 2 * PAGE + 0x10),
+            (LEN - 0x40, LEN),
+        ];
+        for (a, b) in takes {
+            assert!(take(w.at(a), b - a));
+        }
+        let copied = w.refresh(1, &[]);
+        for (a, _) in takes {
+            assert!(untake(w.at(a)));
+        }
+        assert_eq!(w.old(), takes);
+        assert_eq!(copied, LEN - takes.iter().map(|t| t.1 - t.0).sum::<usize>());
+    }
+
+    /// The same through the pieces of a refresh beside final ranges.
+    #[test]
+    fn a_refresh_in_pieces_leaves_the_bytes_of_taken_buffers_alone() {
+        let w = Window::new();
+        let (a, b) = (0x8000, PAGE + 0x8000);
+        assert!(take(w.at(a), b - a));
+        let pieces = [(w.at(0), w.at(0x9000)), (w.at(0xa000), w.at(LEN))];
+        let copied = w.copy.copy_stale_pieces(&pieces, (w.at(0), w.at(LEN)), 1, &[]);
+        assert!(untake(w.at(a)));
+        assert_eq!(w.old(), [(a, b)]);
+        assert_eq!(copied, LEN - (b - a));
+        // Given back: its pages are copied whole though nothing wrote them.
+        assert_eq!(w.copy.copy_stale_pieces(&[(w.at(0), w.at(LEN))], (w.at(0), w.at(LEN)), 2, &[]), 2 * PAGE);
+        assert_eq!(w.old(), []);
+    }
+
+    /// A taken buffer given back: the next refresh copies its pages, though
+    /// the title wrote none of them since the last one; the other pages are
+    /// not copied again.
+    #[test]
+    fn a_buffer_given_back_is_copied_by_the_next_refresh() {
+        let w = Window::new();
+        let (a, b) = (PAGE + 0x100, PAGE + 0x400);
+        assert!(take(w.at(a), b - a));
+        w.refresh(1, &[]);
+        assert_eq!(w.old(), [(a, b)]);
+        assert!(untake(w.at(a)));
+        assert_eq!(w.refresh(2, &[]), PAGE);
+        assert_eq!(w.old(), []);
+        assert_eq!(w.refresh(3, &[]), 0);
+    }
+
+    /// The same when another buffer has been taken over a part of it
+    /// meanwhile: what is taken no more is copied.
+    #[test]
+    fn what_a_smaller_take_leaves_is_copied() {
+        let w = Window::new();
+        let (a, b) = (PAGE - 0x100, PAGE + 0x400);
+        assert!(take(w.at(a), b - a));
+        w.refresh(1, &[]);
+        assert!(untake(w.at(a)));
+        assert!(take(w.at(a), 0x80));
+        assert_eq!(w.refresh(2, &[]), 2 * PAGE - 0x80);
+        assert!(untake(w.at(a)));
+        assert_eq!(w.old(), [(a, a + 0x80)]);
+        w.refresh(3, &[]);
+        assert_eq!(w.old(), []);
+    }
+
+    /// The pages around a taken buffer are copied again only when the title
+    /// writes them, as any page: a taken buffer costs a refresh nothing.
+    #[test]
+    fn the_pages_around_a_taken_buffer_are_copied_once() {
+        let w = Window::new();
+        let (a, b) = (PAGE + 0x100, PAGE + 0x400);
+        assert!(take(w.at(a), b - a));
+        w.refresh(1, &[]);
+        assert_eq!(w.refresh(2, &[]), 0);
+        // Written since the first refresh.
+        assert_eq!(w.refresh(3, &[(1, 3)]), PAGE - (b - a));
+        assert_eq!(w.refresh(4, &[(1, 3)]), 0);
+        assert!(untake(w.at(a)));
+        assert_eq!(w.old(), [(a, b)]);
+    }
+
+    /// A refresh of a part of a taken buffer's pages goes around it, and
+    /// the first one after it is given back has all its pages copied: its
+    /// own now, the others when they are asked for.
+    #[test]
+    fn a_refresh_of_some_of_a_taken_buffers_pages() {
+        let w = Window::new();
+        let (a, b) = (PAGE / 2, 3 * PAGE + PAGE / 2);
+        let part = |now| w.copy.copy_stale(w.at(PAGE + 0x100), w.at(2 * PAGE + 0x200), now, &[]);
+        assert!(take(w.at(a), b - a));
+        assert_eq!(part(1), 0);
+        assert_eq!(w.refresh(2, &[]), LEN - (b - a));
+        assert_eq!(part(3), 0);
+        assert!(untake(w.at(a)));
+        assert_eq!(part(4), PAGE + 0x100);
+        assert_eq!(w.old(), [(a, PAGE + 0x100), (2 * PAGE + 0x200, b)]);
+        assert_eq!(w.refresh(5, &[]), LEN);
+        assert_eq!(w.old(), []);
+    }
+
+    /// Where shaders write, no refresh finds a buffer given back: what puts
+    /// the title's bytes in beside their writes does, and says so.
+    #[test]
+    fn a_buffer_given_back_under_shader_writes_is_copied() {
+        let w = Window::new();
+        let (a, b) = (PAGE + 0x100, PAGE + 0x400);
+        assert!(take(w.at(a), b - a));
+        w.update();
+        assert_eq!(w.old(), [(a, b)]);
+        w.declare(0, LEN);
+        let why = || {
+            crate::watch::ask_ahead(&[(w.at(0), w.at(PAGE)), (w.at(PAGE), w.at(LEN))]);
+            let why = w.copy.stale_why(w.at(0), LEN);
+            crate::watch::ask_ahead_done();
+            why
+        };
+        assert_eq!(why(), None);
+        assert!(!w.merge());
+        assert_eq!(w.old(), [(a, b)]);
+
+        assert!(untake(w.at(a)));
+        assert_eq!(why(), Some(2));
+        assert!(!w.merge());
+        assert_eq!(w.old(), []);
+        assert_eq!(why(), None);
+    }
+
+    /// The same with nothing asked in between.
+    #[test]
+    fn what_goes_in_beside_shader_writes_finds_a_buffer_given_back() {
+        let w = Window::new();
+        let (a, b) = (PAGE + 0x100, PAGE + 0x400);
+        assert!(take(w.at(a), b - a));
+        w.update();
+        w.declare(PAGE, 2 * PAGE);
+        assert!(untake(w.at(a)));
+        assert!(!w.merge());
+        assert_eq!(w.old(), []);
+    }
+
+    /// What goes in beside shader writes goes around a taken buffer in the
+    /// declared range, the page noted or not.
+    #[test]
+    fn what_goes_in_beside_shader_writes_goes_around_a_taken_buffer() {
+        for part in [0, 0x80] {
+            let w = Window::new();
+            let (a, b) = (PAGE + 0x100, PAGE + 0x400);
+            assert!(take(w.at(a), b - a));
+            w.update();
+            w.declare(PAGE + part, 2 * PAGE);
+            // The title writes beside the buffer.
+            // SAFETY: the title memory of the test.
+            unsafe { w.title.add(PAGE + 0x8000).write_volatile(OLD) };
+            assert!(!w.merge());
+            assert_eq!(w.old(), [(a, b), (PAGE + 0x8000, PAGE + 0x8001)]);
+            assert!(untake(w.at(a)));
+            assert!(!w.merge());
+            assert_eq!(w.old(), [(PAGE + 0x8000, PAGE + 0x8001)]);
+        }
+    }
+
+    /// A final range over a taken buffer, taken once per generation: the
+    /// buffer given back within that generation is copied all the same, by
+    /// a refresh and by a view's own range.
+    #[test]
+    fn a_buffer_given_back_in_a_final_range_is_copied() {
+        use crate::finals;
+        for exact in [false, true] {
+            let w = Window::new();
+            let (a, b) = (PAGE + 0x100, PAGE + 0x400);
+            let all = [(w.at(0), w.at(LEN))];
+            finals::make(finals::Class::Streamed, w.at(0), w.at(LEN), w.at(0), "a test");
+            let refresh = || if exact { w.copy.take_exact(&all).1 } else { w.copy.update(w.at(0), LEN) };
+            assert!(take(w.at(a), b - a));
+            let around = refresh();
+            let left = w.old();
+            assert!(untake(w.at(a)));
+            let whole = refresh();
+            let once = refresh();
+            finals::end(w.at(0), w.at(LEN), finals::Ended::Written);
+            assert_eq!((around, left), (LEN - (b - a), vec![(a, b)]), "{exact}");
+            assert_eq!((whole, w.old()), (LEN, vec![]), "{exact}");
+            assert_eq!(once, 0, "{exact}");
+        }
+    }
+
+    /// Buffers taken and given back on another thread while refreshes run:
+    /// once all are given back, one refresh more and the copy holds what
+    /// the title wrote.
+    #[test]
+    fn takes_come_and_go_while_refreshes_run() {
+        let w = Window::new();
+        let takes = [(0x100, 0x400), (PAGE - 0x40, 2 * PAGE + 0x40), (3 * PAGE, LEN)]
+            .map(|(a, b)| (w.at(a), b - a));
+        for round in 1..=200u64 {
+            // SAFETY: the title memory of the test, read by no one now.
+            unsafe { w.title.write_bytes(round as u8, LEN) };
+            let written: Vec<(usize, u64)> = (0..PAGES).map(|p| (p, 2 * round)).collect();
+            let ready = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    ready.wait();
+                    for i in 0..8 {
+                        let (at, len) = takes[(round as usize + i) % takes.len()];
+                        assert!(take(at, len));
+                        std::thread::yield_now();
+                        assert!(untake(at));
+                    }
+                });
+                ready.wait();
+                for _ in 0..4 {
+                    w.refresh(2 * round, &written);
+                }
+            });
+            w.refresh(2 * round + 1, &written);
+            assert_eq!(w.held().iter().position(|&byte| byte != round as u8), None, "round {round}");
+        }
     }
 }

@@ -719,11 +719,11 @@ pub(crate) enum Path {
 /// Brings `[from, to)` of a host copy up to date as far as final ranges
 /// go: the parts of final ranges the copy does not hold at their current
 /// generation are copied with `copy` (from title memory into the copy,
-/// returning the bytes it counts) and noted in `held`; the parts it holds
-/// are left alone, nothing asked. Returns the parts outside final ranges,
-/// in order, for the caller to bring up to date as before, and what `copy`
-/// returned in all. `None` if no final range meets `[from, to)`: nothing
-/// was done.
+/// returning the bytes it copied) and noted in `held` if copied whole; the
+/// parts it holds are left alone, nothing asked. Returns the parts outside
+/// final ranges, in order, for the caller to bring up to date as before, and
+/// what `copy` returned in all. `None` if no final range meets `[from, to)`:
+/// nothing was done.
 pub(crate) fn refresh(
     held: &Held,
     from: usize,
@@ -779,8 +779,15 @@ pub(crate) fn refresh(
     }
     let mut copied = 0;
     for &(a, b, f) in &upload {
-        copied += copy(a, b);
-        held.mark(f, a, b);
+        let n = copy(a, b);
+        copied += n;
+        // Copied around a taken buffer (`crate::wcheap`): not held, copied
+        // again at each refresh until the buffer is given back, which is no
+        // event of the range's. (Rare: the creation that takes a buffer ends
+        // the final ranges under it, `crate::wcheap::created`.)
+        if n == b - a {
+            held.mark(f, a, b);
+        }
         #[cfg(feature = "diagnostics")]
         {
             counts::uploaded(f.class, path, b - a);
