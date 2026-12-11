@@ -759,7 +759,8 @@ function updateChrome(): void {
         : t('Play')
     quickLaunch.innerHTML = `${isRunning ? icons.stop : icons.play}<span>${esc(label)}</span>`
     quickLaunch.classList.toggle('is-running', isRunning)
-    quickLaunch.disabled = stopping || starting || runtimeBusy || updateInstalling || (!isRunning && !ready)
+    quickLaunch.disabled =
+      stopping || starting || runtimeBusy || updateInstalling || (!isRunning && (!ready || recommendBusy))
     quickLaunch.title = !isRunning && !ready ? t('Finish setup on the Play page first') : ''
   }
 
@@ -1204,9 +1205,12 @@ function applyRecommendedLauncherOptions(lines: RecommendLine[]): void {
 }
 
 async function answerRecommend(action: 'apply' | 'decline'): Promise<void> {
-  // A running game writes its settings file back when it quits: the answer waits for it to end.
-  if (recommendBusy || !recommendReport || process?.active) return
+  // A running game writes its settings file back when it quits: the answer waits for it to end (or to start).
+  // PLAY in turn waits for the answer (launchProcess), so the game does not read a file being written.
+  if (recommendBusy || !recommendReport || isBusyProcess()) return
   recommendBusy = true
+  if (tab === 'Play') updateQuickGraphics()
+  else updateChrome()
   const lines = recommendReport.settings
   try {
     const report = await invoke<RecommendReport | null>('recommend', { config, action })
@@ -1222,6 +1226,8 @@ async function answerRecommend(action: 'apply' | 'decline'): Promise<void> {
   } finally {
     recommendBusy = false
     if (tab === 'Play') updateQuickGraphics()
+    else updateChrome()
+    if (tab === 'Setup') renderPane()
   }
 }
 
@@ -3317,7 +3323,8 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
 
 async function launchProcess(kind: ProcessKind, diagnostic = false): Promise<void> {
   if (isBusyProcess() || runtimeBusy) return
-  if (kind === 'play' && !ready) return
+  // A recommend answer may be writing the settings file the game reads: PLAY waits for it.
+  if (kind === 'play' && (!ready || recommendBusy)) return
   diagnosticArmed = diagnostic && kind === 'play'
   starting = true
   resetLiveMetrics(kind)
@@ -3984,7 +3991,7 @@ function renderGameFiles(): string {
 
 /** Mandy's help tools: Copy my info, Save logs for a bug report, Run in diagnostic mode. */
 function renderHelpTools(): string {
-  const playBlocked = isBusyProcess() || runtimeBusy || updateInstalling || !ready || fileCheckRunning
+  const playBlocked = isBusyProcess() || runtimeBusy || updateInstalling || !ready || fileCheckRunning || recommendBusy
   return `
     <section class="runtimes-header-bar">
       <div class="runtimes-summary">
