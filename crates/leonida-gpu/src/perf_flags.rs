@@ -90,6 +90,14 @@ pub(crate) fn opt_heap_spans() -> bool {
     env_bool(&ON, "LEONIDA_OPT_HEAP_SPANS", "cached heap buffer view spans")
 }
 
+/// Whether the global barriers of one `Barrier` call are deduplicated and the
+/// subsumed ones dropped before they reach the host list.
+#[inline]
+pub(crate) fn opt_barrier_coalesce() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LEONIDA_OPT_BARRIER_COALESCE", "deduplicated and subsumed global barriers")
+}
+
 /// Whether to install the detour of the title's spinning fence wait on
 /// supported builds (`LEONIDA_OPT_FENCE_WAIT`).
 pub fn opt_fence_wait() -> bool {
