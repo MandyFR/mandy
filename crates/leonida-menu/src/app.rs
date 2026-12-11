@@ -16,7 +16,7 @@ use crate::input::{Held, Keys, Withheld};
 use crate::knobs;
 use crate::model::{Input, Menu, View};
 use crate::paint::{Fonts, Layers, paint};
-use crate::tree::{Leonida, MODS, pages_with_mods};
+use crate::tree::{Leonida, MODS, SEARCH, pages_with_mods};
 
 /// Rows shown at once.
 pub const VISIBLE: usize = 11;
@@ -48,11 +48,17 @@ pub fn is_open() -> bool {
     knobs::work() & knobs::DRAW != 0
 }
 
+/// Whether the search page is open: the keys typed on it ([`crate::input::typed`]) are kept from the title.
+static TYPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Whether the title must not see virtual key `vk` now.
 pub fn withheld_key(vk: u8) -> bool {
-    // The F1 settings menu open: the keys are its own.
+    // The F1 settings menu open: the keys are its own, even over the search page.
     if knobs::keyboard_elsewhere() {
         return false;
+    }
+    if TYPING.load(Ordering::Relaxed) && crate::input::typed(vk).is_some() {
+        return true;
     }
     let mask = WITHHELD_KEYS.load(Ordering::Relaxed);
     mask != 0 && crate::input::withheld(mask, vk)
@@ -163,7 +169,11 @@ impl App {
     pub fn new(source: Box<dyn FontSource + Send>) -> App {
         App {
             mods_seen: crate::mods::generation(),
-            menu: Menu::new(pages_with_mods(), VISIBLE),
+            menu: {
+                let mut menu = Menu::new(pages_with_mods(), VISIBLE);
+                menu.set_search(SEARCH, crate::tree::search);
+                menu
+            },
             backend: Leonida::new(Box::new(Player::default())),
             fonts: None,
             source,
@@ -219,10 +229,18 @@ pub fn system_fonts() -> Box<dyn FontSource + Send> {
 /// A picture of the menu after `inputs` (it is opened first), at `scale`:
 /// for previews.
 pub fn preview(inputs: &[Input], scale: f32) -> Layers {
+    preview_typed(inputs, "", scale)
+}
+
+/// As [`preview`], with `typed` typed after the inputs (on the search page).
+pub fn preview_typed(inputs: &[Input], typed: &str, scale: f32) -> Layers {
     let mut app = App::new(system_fonts());
     app.handle(Input::Toggle);
     for &i in inputs {
         app.handle(i);
+    }
+    for c in typed.chars() {
+        app.menu.type_char(c);
     }
     app.repaint(scale).expect("a first picture")
 }
@@ -235,6 +253,7 @@ fn run() {
         app.handle(Input::Toggle);
     }
     let mut keys = Keys::default();
+    let mut typed = crate::input::Typed::default();
     let mut withheld = Withheld::default();
     let mut pads = crate::poll::Pads::default();
     let mut version = 0u64;
@@ -262,6 +281,14 @@ fn run() {
                 changed |= app.handle(input);
             }
         }
+        // Letters, digits and space typed on the search page: each press once, while the window is ours.
+        let typing = focused && acts && app.menu.typing();
+        for vk in typed.step(typing, crate::poll::down) {
+            if let Some(c) = crate::input::typed(vk) {
+                changed |= app.menu.type_char(c);
+            }
+        }
+        TYPING.store(app.menu.typing() || typed.any_held(), Ordering::Relaxed);
         changed |= app.refresh_mods();
         let open = app.menu.is_open();
         // Closed: presents stop drawing at once. Opened: once its picture

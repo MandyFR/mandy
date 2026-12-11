@@ -301,6 +301,80 @@ pub mod settings_pad {
     }
 }
 
+/// The character key `vk` types on the search page: A to Z, the digits over the letters and space. The number
+/// pad's digits move the cursor, they type nothing.
+pub fn typed(vk: u8) -> Option<char> {
+    match vk {
+        b'A'..=b'Z' | b'0'..=b'9' => Some(char::from(vk)),
+        0x20 => Some(' '),
+        _ => None,
+    }
+}
+
+/// The character keys pressed, once each, while the search page is open; those pressed then stay
+/// withheld from the title until let go.
+#[derive(Debug, Default)]
+pub struct Typed {
+    /// Held at the last sample, and pressed while typing.
+    down: u64,
+    ours: u64,
+}
+
+impl Typed {
+    /// The keys gone down since the last sample, when `active`; `down` says whether a key is held.
+    pub fn step(&mut self, active: bool, down: impl Fn(u8) -> bool) -> Vec<u8> {
+        // Not typing and nothing of ours held: no key is read. Every key counts as held, so one
+        // already down when the search page opens is no press until it is let go.
+        if !active && self.ours == 0 {
+            self.down = u64::MAX;
+            return Vec::new();
+        }
+        let mut pressed = Vec::new();
+        for vk in 0x20u8..0x60 {
+            let Some(_) = typed(vk) else { continue };
+            let bit = 1u64 << (vk - 0x20);
+            let is = down(vk);
+            if is && self.down & bit == 0 && active {
+                pressed.push(vk);
+                self.ours |= bit;
+            }
+            if is {
+                self.down |= bit;
+            } else {
+                self.down &= !bit;
+                self.ours &= !bit;
+            }
+        }
+        pressed
+    }
+
+    /// Whether a key pressed while typing is still held.
+    pub fn any_held(&self) -> bool {
+        self.ours != 0
+    }
+}
+
+#[cfg(test)]
+mod typing_tests {
+    use super::*;
+
+    #[test]
+    fn typed_keys_fire_once_while_active_and_stay_withheld_until_let_go() {
+        assert_eq!((typed(b'Q'), typed(b'7'), typed(0x20), typed(VK_NUMPAD5)), (Some('Q'), Some('7'), Some(' '), None));
+        let mut t = Typed::default();
+        assert!(t.step(false, |vk| vk == b'W').is_empty());
+        assert!(!t.any_held());
+        assert!(t.step(true, |vk| vk == b'W').is_empty(), "held before typing began");
+        let mut t = Typed::default();
+        assert_eq!(t.step(true, |vk| vk == b'W'), [b'W']);
+        assert!(t.step(true, |vk| vk == b'W').is_empty());
+        assert!(t.step(false, |vk| vk == b'W').is_empty() && t.any_held());
+        t.step(false, |_| false);
+        assert!(!t.any_held());
+        assert!(t.step(false, |_| panic!("no key is read while not typing")).is_empty());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

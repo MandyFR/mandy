@@ -156,6 +156,11 @@ pub struct Menu {
     visible: usize,
     /// The backend's last answer, until the cursor moves.
     message: Option<(String, bool)>,
+    /// The page whose items are found by name, and what finds them ([`Menu::set_search`]).
+    search: Option<(usize, fn(&str) -> Vec<Item>)>,
+    /// What is typed on it, and what it found.
+    query: String,
+    found: Vec<Item>,
 }
 
 impl Menu {
@@ -172,6 +177,9 @@ impl Menu {
             open: false,
             visible: visible.max(1),
             message: None,
+            search: None,
+            query: String::new(),
+            found: Vec::new(),
         }
     }
 
@@ -207,6 +215,49 @@ impl Menu {
         self.visible
     }
 
+    /// Makes page `page` the search page: its items are what `find` answers for the text typed there.
+    pub fn set_search(&mut self, page: usize, find: fn(&str) -> Vec<Item>) {
+        self.search = Some((page, find));
+    }
+
+    /// Whether the search page is shown, open: letters typed go to it.
+    pub fn typing(&self) -> bool {
+        self.open && self.search.is_some_and(|(page, _)| self.cursor().page == page)
+    }
+
+    /// What is typed on the search page.
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    /// `c` typed on the search page; whether anything changed.
+    pub fn type_char(&mut self, c: char) -> bool {
+        if !self.typing() || self.query.chars().count() >= 24 || (c == ' ' && self.query.is_empty()) {
+            return false;
+        }
+        self.query.push(c);
+        self.find();
+        true
+    }
+
+    /// The search done again for what is typed, the cursor back on the first found.
+    fn find(&mut self) {
+        if let Some((_, find)) = self.search {
+            self.found = find(&self.query);
+        }
+        let c = self.cursor_mut();
+        (c.selected, c.scroll) = (0, 0);
+        self.message = None;
+    }
+
+    /// The items of the page shown: on the search page, what was found.
+    fn items(&self) -> &[Item] {
+        match self.search {
+            Some((page, _)) if self.cursor().page == page => &self.found,
+            _ => &self.page().items,
+        }
+    }
+
     /// The page shown.
     pub fn page(&self) -> &Page {
         &self.pages[self.cursor().page]
@@ -214,7 +265,7 @@ impl Menu {
 
     /// The selected item, if the page has any.
     pub fn selected(&self) -> Option<&Item> {
-        self.page().items.get(self.cursor().selected)
+        self.items().get(self.cursor().selected)
     }
 
     /// The pages open, the first page first.
@@ -242,7 +293,7 @@ impl Menu {
         if !self.open {
             return false;
         }
-        let count = self.page().items.len();
+        let count = self.items().len();
         match input {
             Input::Toggle => unreachable!(),
             Input::Up | Input::Down => {
@@ -299,6 +350,10 @@ impl Menu {
                                 scroll: 0,
                             });
                             self.message = None;
+                            if self.typing() {
+                                self.query.clear();
+                                self.find();
+                            }
                         }
                     }
                     Kind::Toggle => {
@@ -320,6 +375,11 @@ impl Menu {
                 true
             }
             Input::Back => {
+                // On the search page Backspace erases what was typed first.
+                if self.typing() && self.query.pop().is_some() {
+                    self.find();
+                    return true;
+                }
                 if self.stack.len() > 1 {
                     self.stack.pop();
                 } else {
@@ -358,9 +418,10 @@ impl Menu {
     pub fn view(&self, backend: &dyn Backend) -> View {
         let c = *self.cursor();
         let page = self.page();
-        let count = page.items.len();
+        let items = self.items();
+        let count = items.len();
         let end = (c.scroll + self.visible).min(count);
-        let rows = page.items[c.scroll.min(end)..end]
+        let rows = items[c.scroll.min(end)..end]
             .iter()
             .map(|item| Row {
                 label: item.label.to_owned(),
@@ -374,10 +435,19 @@ impl Menu {
                 Ok(()) => (item.help.to_owned(), false),
                 Err(why) => (why, true),
             },
+            (None, None) if self.typing() && self.query.is_empty() => {
+                ("Type a name with the keyboard. Backspace erases.".into(), false)
+            }
+            (None, None) if self.typing() => ("No vehicle has this name.".into(), true),
             (None, None) => (String::new(), false),
         };
+        let caption = if self.typing() {
+            format!("SEARCH:  {}_", self.query.to_uppercase())
+        } else {
+            page.title.to_uppercase()
+        };
         View {
-            caption: page.title.to_uppercase(),
+            caption,
             counter: if count == 0 {
                 "0 / 0".into()
             } else {
@@ -508,6 +578,42 @@ mod tests {
         assert!(m.is_open());
         assert!(m.handle(Input::Toggle, &mut b));
         assert!(!m.is_open());
+    }
+
+    #[test]
+    fn the_search_page_lists_what_is_typed_and_backspace_erases_then_goes_back() {
+        fn find(q: &str) -> Vec<Item> {
+            ["ALPHA", "BETA", "ALPS"]
+                .into_iter()
+                .filter(|n| !q.is_empty() && n.starts_with(q))
+                .map(|n| Item::new(n, n, "", Kind::Action))
+                .collect()
+        }
+        let (mut m, mut b) = (menu(), Fake::default());
+        m.set_search(1, find);
+        assert!(!m.typing() && !m.type_char('A'));
+        m.handle(Input::Select, &mut b);
+        assert!(m.typing());
+        assert_eq!(m.view(&b).rows.len(), 0);
+        assert!(!m.view(&b).footer_warns);
+        assert!(!m.type_char(' '));
+        assert!(m.type_char('A') && m.type_char('L'));
+        let v = m.view(&b);
+        assert_eq!((v.caption.as_str(), v.rows.len()), ("SEARCH:  AL_", 2));
+        m.handle(Input::Down, &mut b);
+        m.handle(Input::Select, &mut b);
+        assert_eq!(b.done.last(), Some(&("ALPS", Value::None)));
+        m.type_char('Z');
+        assert!(m.view(&b).footer_warns);
+        for _ in 0..3 {
+            m.handle(Input::Back, &mut b);
+        }
+        assert_eq!((m.query(), m.depth()), ("", 1));
+        m.handle(Input::Back, &mut b);
+        assert_eq!(m.depth(), 0);
+        // Opened again, it starts empty.
+        m.handle(Input::Select, &mut b);
+        assert_eq!((m.query(), m.view(&b).rows.len()), ("", 0));
     }
 
     #[test]

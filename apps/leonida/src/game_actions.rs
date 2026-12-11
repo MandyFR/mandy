@@ -38,6 +38,7 @@ use crate::out::{say, say_err};
 use crate::player::mem;
 
 mod effects;
+mod placed;
 mod weapons;
 
 /// The title's deferred call takes four words: what the function is given, the function, how its argument is
@@ -109,6 +110,8 @@ pub enum Request {
     Info,
     /// A trainer action done by natives ([`effects`]), by its index there.
     Effect(usize),
+    /// A trainer toggle ([`effects`]) set on or off, by its menu id (for tests: the menu sets it itself).
+    Toggle(String, bool),
 }
 
 /// The title's functions, each at the address its pattern gave.
@@ -443,6 +446,15 @@ static SPAWNED: Mutex<Spawned> = Mutex::new(Spawned {
 });
 static SPAWNED_PLACES: OnceLock<Result<SpawnedPlaces, String>> = OnceLock::new();
 
+/// Whether the title's spawn made a vehicle, from the id it keeps before and after: a changed id, or no id to
+/// compare (then it is taken as made, as before this check).
+fn spawn_made_one(before: Option<u32>, after: Option<u32>) -> bool {
+    match (before, after) {
+        (Some(before), Some(after)) => before != after,
+        _ => true,
+    }
+}
+
 /// Where a vehicle cheat's handler at `at` calls, if it is one: `sub rsp, 28h; mov rcx, imm64` (the model's key),
 /// then `call rel32` (`code` from `at` on, 19 bytes or more).
 fn spawn_call_target(code: &[u8], at: usize) -> Option<usize> {
@@ -455,17 +467,44 @@ fn spawn_call_target(code: &[u8], at: usize) -> Option<usize> {
 }
 
 /// The names the menu's weather choices are looked up by in the title's table of weather types (which holds
-/// the hashes of its types' names, loaded from the title's data), in the order of the menu's list.
-pub const WEATHER_NAMES: [&str; 9] = [
-    "EXTRASUNNY",
-    "CLEAR",
-    "CLOUDS",
-    "OVERCAST",
-    "FOGGY",
-    "RAIN",
-    "THUNDER",
-    "SMOG",
-    "WINDY",
+/// the hashes of its types' names, loaded from the title's data), in the order of the menu's list. The names
+/// are the 33 of the title's 167 types whose names are known: their hashes, looked up in the title's table, match
+/// the names in modpapi/scripthook-vi's lists (CC BY 4.0). A name the table lacks is said so in the log and
+/// nothing changes.
+pub const WEATHER_NAMES: [&str; 33] = [
+    "sunny",
+    "highpressure",
+    "am_highpressure_su",
+    "am_clear",
+    "am_mixed",
+    "am_sunny_w",
+    "fog",
+    "am_fog",
+    "am_heavyrain",
+    "am_thunder_storm",
+    "am_thunder_storm_au",
+    "am_thunder_thick_au",
+    "am_thunder_lightning_au",
+    "am_thunder_lightning_su",
+    "am_tropical_storm",
+    "am_tropical_storm_au",
+    "hurricane",
+    "misty",
+    "clouds",
+    "overcast",
+    "overcastdark",
+    "drizzle",
+    "rain",
+    "shower",
+    "thunder",
+    "thunderstorm",
+    "hail",
+    "sandstorm",
+    "am_sunny",
+    "am_overcast",
+    "am_veryfoggy",
+    "am_clear_au",
+    "am_hurricane",
 ];
 
 /// The menu's vehicle items, in the order of the title's nine vehicle cheats (7 to 15). Which vehicle each
@@ -566,6 +605,10 @@ fn parse_command(text: &str) -> Result<Command, String> {
                 effects::action_index(id)
                     .ok_or_else(|| format!("action: {id} is not a menu action"))?,
             )
+        }
+        "toggle" => {
+            let id = rest.first().ok_or("toggle: a menu id and 0 or 1")?;
+            Request::Toggle((*id).to_owned(), int(1)? != 0)
         }
         "native" => {
             let slot = |word: &str| -> Result<u64, String> {
@@ -1070,6 +1113,7 @@ impl Game {
             Request::Info => Ok(unsafe { self.info(frame) }),
             // SAFETY: forwarded from this function's contract.
             Request::Effect(index) => unsafe { effects::run(self, index) },
+            Request::Toggle(ref id, on) => effects::set(id, on).ok_or_else(|| format!("{id} is not a menu toggle")),
         }
     }
 
@@ -1170,7 +1214,7 @@ impl Game {
         }
     }
 
-    /// The title's vehicle spawn with `key`, as its vehicle cheats call it.
+    /// The title's vehicle spawn with `key`, as its vehicle cheats call it; an error when it made no vehicle.
     ///
     /// # Safety
     /// On the title's thread, from the deferred call.
@@ -1185,12 +1229,23 @@ impl Game {
         let call: unsafe extern "win64" fn(u64) =
             // SAFETY: the function the title's vehicle cheats call, taken from their code.
             unsafe { std::mem::transmute(spawn) };
+        // The id of the title's spawned vehicle before and after its spawn: the same one when it made nothing.
+        let id_now = || self.spawned_places_once().and_then(|at| read_u32(at.id));
+        let before = id_now();
+        // SAFETY: on the title's thread, from the deferred call.
+        let was_in = unsafe { self.vehicle_ref() }.is_ok();
         // SAFETY: what the title's vehicle cheats do on this thread: the spawn with a model's key.
         unsafe { call(key) };
+        if !spawn_made_one(before, id_now()) {
+            // The vehicle there was stays the spawned one: it is neither moved nor entered.
+            placed::made_nothing();
+            return Err(format!("the title's spawn made no vehicle {key:#018x} (+{:#x})", spawn - self.base));
+        }
         // The vehicle before is gone or going: the next one read is this spawn's.
         let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
         (spawned.id, spawned.reference) = (0, None);
         drop(spawned);
+        placed::made(was_in);
         // SAFETY: on the title's thread, from the deferred call.
         unsafe { effects::spawned(self, frame) };
         Ok(format!(
@@ -1266,6 +1321,27 @@ impl Game {
         })
     }
 
+    /// Where the title keeps its spawned vehicle, found once (and logged) the first time it is asked.
+    fn spawned_places_once(&self) -> Option<SpawnedPlaces> {
+        SPAWNED_PLACES
+            .get_or_init(|| {
+                let places = self.spawned_places();
+                match &places {
+                    Ok(p) => log(&format!(
+                        "the spawned vehicle: its id at +{:#x}, entity of an id +{:#x}, reference of an entity +{:#x}",
+                        p.id - self.base,
+                        p.entity_of - self.base,
+                        p.reference_of - self.base
+                    )),
+                    Err(why) => log(&format!("the spawned vehicle is not read: {why}")),
+                }
+                places
+            })
+            .as_ref()
+            .ok()
+            .copied()
+    }
+
     /// Keeps [`SPAWNED`] as the title has it, once a script asked for it: the reference is made when the id the
     /// spawn keeps changes, and dropped when the title has no entity for it any more.
     ///
@@ -1282,22 +1358,7 @@ impl Game {
         if self.ped().is_none() {
             return;
         }
-        let at = match SPAWNED_PLACES.get_or_init(|| {
-            let places = self.spawned_places();
-            match &places {
-                Ok(p) => log(&format!(
-                    "the spawned vehicle: its id at +{:#x}, entity of an id +{:#x}, reference of an entity +{:#x}",
-                    p.id - self.base,
-                    p.entity_of - self.base,
-                    p.reference_of - self.base
-                )),
-                Err(why) => log(&format!("the spawned vehicle is not read: {why}")),
-            }
-            places
-        }) {
-            Ok(places) => *places,
-            Err(_) => return,
-        };
+        let Some(at) = self.spawned_places_once() else { return };
         let id = read_u32(at.id).unwrap_or(0x1FFFF);
         let entity_of: unsafe extern "win64" fn(u32) -> usize =
             // SAFETY: the function the title's spawn calls with this id, taken from its code.
@@ -1526,6 +1587,10 @@ impl Game {
         unsafe { effects::keep_up(self, frame) };
         // SAFETY: forwarded from this function's contract.
         unsafe { effects::tracker_after_spawn(self, frame) };
+        // SAFETY: forwarded from this function's contract.
+        unsafe { placed::step(self, frame) };
+        // SAFETY: forwarded from this function's contract.
+        unsafe { effects::enter_spawned(self, frame) };
         if CLOCK_SYNC.load(Ordering::Relaxed) && self.sites.has(CLOCK_SITES) {
             let (hour, minute, second) = local_time();
             if self
@@ -1588,6 +1653,7 @@ fn work_waits(frame: u64) -> bool {
         || (GOD.load(Ordering::Relaxed) && frame >= GOD_AT.load(Ordering::Relaxed) + GOD_EVERY)
         || (WORLD_ON.load(Ordering::Relaxed) && frame >= WORLD_AT.load(Ordering::Relaxed) + WORLD_EVERY)
         || effects::waits(frame)
+        || placed::waits()
 }
 
 /// How many of the title's updates apart god mode is given to the player again while it is on.
@@ -1879,16 +1945,14 @@ fn available(id: &str) -> Option<Result<(), String>> {
                     "Not in this executable: the title's natives for it were not found.".to_owned()
                 })
         }),
-        id if SPAWNS.contains(&id) => game.ready(CHEAT_SITES, true),
+        id if SPAWNS.contains(&id) || id.starts_with("spawn.v.") => game.ready(CHEAT_SITES, true),
         "player.wanted" | "player.clear_wanted" => game.ready(WANTED_SITES, true),
         "time.hour" | "time.forward" | "time.back" | "time.system" => {
             game.ready(CLOCK_SITES, false)
         }
         "time.paused" => game.ready(PAUSE_SITES, false),
-        "weather.type" | "weather.freeze" => game.ready(WEATHER_SITES, false).and_then(|()| {
-            game.weather()
-                .map(|_| ())
-                .ok_or_else(|| "Not yet: the title's weather types are not loaded.".to_owned())
+        "weather.type" | "weather.index" | "weather.freeze" => game.ready(WEATHER_SITES, false).and_then(|()| {
+            game.weather().map(|_| ()).ok_or_else(|| "Not yet: the title's weather types are not loaded.".to_owned())
         }),
         _ => return effects::available(game, id),
     })
@@ -1918,6 +1982,7 @@ fn value(id: &str) -> Option<Value> {
             });
             Value::Index(shown.unwrap_or(0))
         }
+        "weather.index" => Value::Number(game.weather().map_or(0.0, |w| f64::from(w.next))),
         "weather.freeze" => Value::Bool(game.weather().is_some_and(|w| w.forced != u32::MAX)),
         _ => return effects::value(id).map(Value::Bool),
     })
@@ -1942,6 +2007,30 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
                     "Asked the title for its vehicle cheat {number}. Which vehicle each of the nine holds is not known yet."
                 ),
             )
+        }
+        (id, _) if id.starts_with("spawn.v.") => match leonida_menu::vehicles::find(id) {
+            Some(vehicle) => {
+                // The vehicle is read once made, to stand it where the player is: counted as pending until the
+                // title's thread takes the spawn, so the vehicle before is not taken for it.
+                placed::place_next(leonida_menu::vehicles::stands(id));
+                {
+                    let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+                    (spawned.pending, spawned.reference) = (spawned.pending + 1, None);
+                }
+                asked(Request::Spawn(model_key(vehicle.model)), format!("Asked for {}.", vehicle.label))
+            }
+            None => Err("No such vehicle.".into()),
+        },
+        ("weather.index", Value::Number(index)) => {
+            let index = index.round().max(0.0) as usize;
+            match game.weather().map(|w| (w.hashes.get(index).copied(), w.hashes.len())) {
+                Some((Some(hash), _)) => {
+                    let name = WEATHER_NAMES.iter().find(|n| joaat(n) == hash).map_or_else(|| format!("{hash:08x}"), |n| (*n).to_owned());
+                    asked(Request::Weather(index as u32), format!("Asked for weather {index} ({name})."))
+                }
+                Some((None, count)) => Err(format!("The title has {count} weather types: 0 to {}.", count.saturating_sub(1))),
+                None => Err("The title's weather types are not loaded.".into()),
+            }
         }
         ("player.wanted", Value::Number(level)) => {
             let level = level.round().clamp(0.0, 6.0) as i32;
@@ -2206,6 +2295,17 @@ mod spawn_tests {
     }
 
     #[test]
+    fn every_vehicle_of_the_menu_has_the_key_of_its_name() {
+        let mut count = 0;
+        for vehicle in leonida_menu::vehicles::all() {
+            assert_eq!(model_key(vehicle.model), vehicle.key, "{}", vehicle.model);
+            assert_eq!(leonida_menu::vehicles::find(vehicle.id).map(|v| v.model), Some(vehicle.model));
+            count += 1;
+        }
+        assert!(count > 300, "{count} vehicles");
+    }
+
+    #[test]
     fn model_keys_are_murmur3_x64_128_of_the_lower_cased_name() {
         // The algorithm's published vectors (seed 0, h1): no tail, a tail of five, two blocks and a tail of 11.
         assert_eq!(murmur3_x64_128_low(b""), 0);
@@ -2290,6 +2390,15 @@ mod spawn_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spawn_made_one_when_the_kept_id_changed() {
+        assert!(spawn_made_one(Some(0x1FFFF), Some(0x42)));
+        assert!(spawn_made_one(Some(0x41), Some(0x42)));
+        assert!(!spawn_made_one(Some(0x41), Some(0x41)), "the old vehicle is still the one kept: nothing made");
+        assert!(!spawn_made_one(Some(0x1FFFF), Some(0x1FFFF)));
+        assert!(spawn_made_one(None, Some(0x42)) && spawn_made_one(Some(0x41), None));
+    }
 
     /// Steps a wait asked at update 10 through `answers` (one per update from 11 on): the update it spawned at and
     /// whether the model was loaded then.

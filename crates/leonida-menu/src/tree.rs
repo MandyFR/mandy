@@ -17,21 +17,53 @@ const TELEPORT: usize = 7;
 const MISC: usize = 8;
 const SETTINGS: usize = 9;
 const MENU: usize = 10;
+/// The vehicles found by name: its items are [`search`]'s answer for what is typed.
+pub const SEARCH: usize = MENU + 1;
+/// The title's own nine vehicle cheats, under the categories.
+const QUICK: usize = SEARCH + 1;
+/// The first of the vehicle pages (`crate::vehicles`): a category's, then its groups'.
+const VEHICLES: usize = QUICK + 1;
 
 /// The Lua mods' page, when the mods run (`crate::mods`): the first page
 /// after Leonida's own, and the mods' pages follow it.
-pub const MODS: usize = MENU + 1;
+pub const MODS: usize = VEHICLES + crate::vehicles::PAGES;
 
-const WEATHERS: [&str; 9] = [
-    "Extra sunny",
-    "Clear",
+/// The weather types offered by name, in the order of the app's `WEATHER_NAMES`; "Weather number" reaches
+/// every type the title has. "(ambient)" marks the title's `am_` variants, its region tags kept (AU, SU, W).
+const WEATHERS: [&str; 33] = [
+    "Sunny",
+    "High pressure",
+    "High pressure (ambient, SU)",
+    "Clear (ambient)",
+    "Mixed (ambient)",
+    "Sunny (ambient, W)",
+    "Fog",
+    "Fog (ambient)",
+    "Heavy rain (ambient)",
+    "Thunder storm (ambient)",
+    "Thunder storm (ambient, AU)",
+    "Thick thunder (ambient, AU)",
+    "Lightning (ambient, AU)",
+    "Lightning (ambient, SU)",
+    "Tropical storm (ambient)",
+    "Tropical storm (ambient, AU)",
+    "Hurricane",
+    "Misty",
     "Clouds",
     "Overcast",
-    "Foggy",
+    "Dark overcast",
+    "Drizzle",
     "Rain",
+    "Shower",
     "Thunder",
-    "Smog",
-    "Windy",
+    "Thunderstorm",
+    "Hail",
+    "Sandstorm",
+    "Sunny (ambient)",
+    "Overcast (ambient)",
+    "Very foggy (ambient)",
+    "Clear (ambient, AU)",
+    "Hurricane (ambient)",
 ];
 
 const fn toggle(id: Id, label: &'static str, help: &'static str) -> Item {
@@ -44,6 +76,11 @@ const fn page(id: Id, label: &'static str, help: &'static str, to: usize) -> Ite
     Item::new(id, label, help, Kind::Submenu(to))
 }
 
+/// The search page's items for `query` ([`SEARCH`]): the vehicles found, spawned as from their own page.
+pub fn search(query: &str) -> Vec<Item> {
+    crate::vehicles::search(query).into_iter().map(|(v, g)| action(v.id, v.label, g.help)).collect()
+}
+
 /// The pages; the first is the main menu.
 pub fn pages() -> Vec<Page> {
     let mut pages = vec![
@@ -51,7 +88,7 @@ pub fn pages() -> Vec<Page> {
             title: "",
             items: Vec::new()
         };
-        MENU + 1
+        MODS
     ];
     pages[MAIN] = Page {
         title: "Main menu",
@@ -79,11 +116,11 @@ pub fn pages() -> Vec<Page> {
     pages[PLAYER] = Page {
         title: "Player",
         items: vec![
-            toggle("player.god", "God mode", "The player takes no damage."),
-            toggle(
-                "player.never_wanted",
-                "Never wanted",
-                "The police never come after the player.",
+            action("player.heal", "Heal and armour", "Full health and armour."),
+            action(
+                "player.clear_wanted",
+                "Clear wanted level",
+                "Lose the police at once.",
             ),
             Item::new(
                 "player.wanted",
@@ -98,16 +135,17 @@ pub fn pages() -> Vec<Page> {
                 },
             ),
             action(
-                "player.clear_wanted",
-                "Clear wanted level",
-                "Lose the police at once.",
-            ),
-            action(
                 "player.cash",
                 "Money: 20 000 $",
                 "Fills the cash you carry up to the game's cap (20 000 $).",
             ),
-            action("player.heal", "Heal and armour", "Full health and armour."),
+            action("player.clean", "Clean blood and water", "Wash off blood and dry off."),
+            toggle("player.god", "God mode", "The player takes no damage."),
+            toggle(
+                "player.never_wanted",
+                "Never wanted",
+                "The police never come after the player.",
+            ),
             toggle(
                 "player.stamina",
                 "Unlimited stamina",
@@ -131,6 +169,12 @@ pub fn pages() -> Vec<Page> {
                 "No ragdoll",
                 "The player does not fall over.",
             ),
+            toggle("player.ignored", "Ignored by everyone", "People and police pay you no attention."),
+            toggle("player.freeze", "Freeze position", "You stay where you are."),
+            toggle("player.no_gravity", "No gravity", "You float."),
+            toggle("player.no_collision", "No collision", "You go through walls and things."),
+            toggle("player.breath", "Unlimited breath", "Stay underwater as long as you like."),
+            toggle("player.ability", "Special ability always charged", "The special ability's meter stays full."),
         ],
     };
     pages[VEHICLE] = Page {
@@ -144,24 +188,31 @@ pub fn pages() -> Vec<Page> {
             ),
             action("vehicle.repair", "Repair", "Fix the current vehicle."),
             action(
+                "vehicle.fix_tyres",
+                "Fix tyres",
+                "Mend the current vehicle's burst tyres.",
+            ),
+            action(
                 "vehicle.clean",
                 "Clean",
                 "Wash the current vehicle: dirt and marks (not worn paint).",
             ),
             action(
-                "vehicle.tracker",
-                "Remove tracker",
-                "Take the GPS tracker off the current vehicle (done by itself for a spawned one once you get in). Writes what it finds to the log.",
+                "vehicle.flip",
+                "Flip upright",
+                "Put the current vehicle back on its wheels.",
             ),
             action(
-                "vehicle.parts",
-                "Vehicle parts",
-                "Lists the items the current vehicle carries (its garage parts), as codes. Only reads.",
+                "vehicle.paint",
+                "Random paint",
+                "A new colour for the current vehicle.",
             ),
-            action(
-                "vehicle.fix_tyres",
-                "Fix tyres",
-                "Mend the current vehicle's burst tyres.",
+            action("vehicle.open_doors", "Open all doors", "Open every door, the bonnet and the boot."),
+            action("vehicle.close_doors", "Close all doors", "Shut them all."),
+            toggle(
+                "vehicle.god",
+                "Indestructible",
+                "The current vehicle takes no damage.",
             ),
             toggle(
                 "vehicle.tyres",
@@ -173,36 +224,28 @@ pub fn pages() -> Vec<Page> {
                 "Unbreakable lights",
                 "The current vehicle's lights cannot break.",
             ),
-            action(
-                "vehicle.flip",
-                "Flip upright",
-                "Put the current vehicle back on its wheels.",
-            ),
-            toggle(
-                "vehicle.god",
-                "Indestructible",
-                "The current vehicle takes no damage.",
-            ),
             toggle("vehicle.boost", "Speed boost", "Faster acceleration."),
             toggle(
                 "vehicle.seatbelt",
                 "Seatbelt",
                 "Never thrown through the windscreen.",
             ),
+            toggle("vehicle.hazards", "Hazard lights", "Both indicators flash."),
+            toggle("vehicle.alarm", "Alarm", "The car alarm is set."),
             action(
-                "vehicle.paint",
-                "Random paint",
-                "A new colour for the current vehicle.",
+                "vehicle.tracker",
+                "Remove tracker",
+                "Take the GPS tracker off the current vehicle (done by itself for a spawned one once you get in). Writes what it finds to the log.",
             ),
-            toggle(
-                "vehicle.spawn_inside",
-                "Spawn inside",
-                "Spawned vehicles are entered at once.",
+            action(
+                "vehicle.parts",
+                "Vehicle parts",
+                "Lists the items the current vehicle carries (its garage parts), as codes. Only reads.",
             ),
         ],
     };
-    pages[SPAWN] = Page {
-        title: "Spawn vehicle",
+    let quick = Page {
+        title: "Quick picks",
         items: vec![
             action(
                 "spawn.sports",
@@ -235,6 +278,53 @@ pub fn pages() -> Vec<Page> {
             action("spawn.plane", "Plane", "A small plane beside the player."),
         ],
     };
+    pages[SPAWN] = Page {
+        title: "Spawn vehicle",
+        items: vec![
+            toggle(
+                "vehicle.spawn_inside",
+                "Spawn inside",
+                "On: you are put at the wheel of each vehicle you spawn.",
+            ),
+            page("go.spawn.search", "Search by name", "Type part of a vehicle's name to find it.", SEARCH),
+        ],
+    };
+    // Every vehicle by name, after the search: the categories; a category of several groups
+    // lists them, else its vehicles.
+    pages.resize(MODS, Page { title: "", items: Vec::new() });
+    pages[SEARCH] = Page { title: "Search by name", items: Vec::new() };
+    pages[QUICK] = quick;
+    let list = |g: &crate::vehicles::Group| -> Vec<Item> {
+        g.vehicles.iter().map(|v| action(v.id, v.label, g.help)).collect()
+    };
+    let mut next = VEHICLES;
+    for c in crate::vehicles::CATEGORIES {
+        let at = next;
+        next += 1;
+        pages[SPAWN].items.push(page(c.id, c.title, c.help, at));
+        let items = if let [only] = c.groups {
+            list(only)
+        } else {
+            c.groups
+                .iter()
+                .map(|g| {
+                    let to = next;
+                    next += 1;
+                    pages[to] = Page { title: g.title, items: list(g) };
+                    page(g.id, g.title, c.help, to)
+                })
+                .collect()
+        };
+        pages[at] = Page { title: c.title, items };
+    }
+    debug_assert_eq!(next, MODS);
+    // The title's nine cheats last, in their own page.
+    pages[SPAWN].items.push(page(
+        "go.spawn.quick",
+        "Quick picks (game cheats)",
+        "The title's own nine vehicle cheats, as before.",
+        QUICK,
+    ));
     pages[WEAPONS] = Page {
         title: "Weapons",
         items: vec![
@@ -306,6 +396,18 @@ pub fn pages() -> Vec<Page> {
                 "Freeze weather",
                 "The weather does not change.",
             ),
+            Item::new(
+                "weather.index",
+                "Other weather (number)",
+                "Any of the game's weather types, by its number in the game's own list.",
+                Kind::Number {
+                    min: 0.0,
+                    max: 255.0,
+                    step: 1.0,
+                    decimals: 0,
+                    suffix: "",
+                },
+            ),
         ],
     };
     pages[TELEPORT] = Page {
@@ -316,6 +418,7 @@ pub fn pages() -> Vec<Page> {
                 "To waypoint",
                 "To the waypoint set on the map.",
             ),
+            action("teleport.clear_waypoint", "Remove waypoint", "Take the waypoint off the map."),
             action(
                 "teleport.save",
                 "Save position",
@@ -343,6 +446,15 @@ pub fn pages() -> Vec<Page> {
                 "Mobile radio off",
                 "No radio outside vehicles.",
             ),
+            action("misc.radio_next", "Next radio station", "Skip to the next station."),
+            action("misc.filter_off", "Colour filter: off", "The game's own colours."),
+            action("misc.filter_vice_neon", "Colour filter: Vice Neon", "A neon look."),
+            action("misc.filter_miami_pink", "Colour filter: Miami Pink", "A pink look."),
+            action("misc.filter_golden_hour", "Colour filter: Golden Hour", "Warm evening light."),
+            action("misc.filter_synthwave", "Colour filter: Synthwave", "Purple and blue."),
+            action("misc.filter_noir", "Colour filter: Noir", "Dark and colourless."),
+            action("misc.filter_old_film", "Colour filter: Old Film", "Washed-out colours."),
+            action("misc.filter_night_vision", "Colour filter: Night Vision", "Green night vision."),
         ],
     };
     pages[SETTINGS] = Page {
@@ -446,8 +558,9 @@ mod tests {
     fn every_submenu_points_at_a_page_and_ids_are_unique() {
         let pages = pages();
         let mut ids = std::collections::HashSet::new();
-        for p in &pages {
-            assert!(!p.title.is_empty() && !p.items.is_empty(), "{}", p.title);
+        for (i, p) in pages.iter().enumerate() {
+            // The search page's items are found as one types.
+            assert!(!p.title.is_empty() && (i == SEARCH || !p.items.is_empty()), "{}", p.title);
             for item in &p.items {
                 assert!(ids.insert(item.id), "{} twice", item.id);
                 if let Kind::Submenu(to) = item.kind {
