@@ -1185,6 +1185,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 )
             };
             // SAFETY: an open list and live resources.
+            crate::xcount::barrier(list.id(), crate::xcount::B_LEGACY, &[], 0);
             unsafe { list.list.ResourceBarrier(host) };
         }
     }

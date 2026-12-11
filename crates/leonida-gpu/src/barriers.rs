@@ -237,7 +237,7 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
         }
         LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => {
             let layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
-            if access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 {
+            if access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 && crate::xcount::level() == 0 {
                 (layout, access | ACCESS_COPY_SOURCE, with_copy(sync))
             } else {
                 (layout, access, sync)
@@ -1057,6 +1057,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
+    crate::xcount::barrier(list.id(), crate::xcount::B_OURS, &[], 0);
     record(&list.list7, &[wait.global()], &[]);
 }
 
@@ -1103,7 +1104,21 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        crate::xcount::add(crate::xcount::K_MADE_ANY, u64::from(read.any_access > 0));
         read.coalesce_globals_if(crate::perf_flags::opt_barrier_coalesce());
+        let before = read.kept.len();
+        match crate::xcount::level() {
+            0 | 1 => {}
+            2 => read.kept.retain(|g| g.access != [ACCESS_COMMON, ACCESS_COMMON]),
+            _ => read.kept.retain(|g| g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 || g.access[1] & ACCESS_INDIRECT_ARGUMENT != 0),
+        }
+        // (What an indirect execution reads stays behind the programs that wrote it.)
+        if read.kept.len() != before {
+            read.kept.push(Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
+            });
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1133,6 +1148,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
+            crate::xcount::barrier(list.id(), crate::xcount::B_TITLE, &read.kept, read.textures.len());
             record(&list.list7, &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
@@ -1174,6 +1190,15 @@ pub(crate) fn sync_wait(list: &HostList) {
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
+    crate::xcount::barrier(list.id(), crate::xcount::B_SYNC, &[], 0);
+    if crate::xcount::level() >= 2 {
+        let light = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
+        };
+        record(&list.list7, &[light], &[]);
+        return;
+    }
     record(&list.list7, &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);

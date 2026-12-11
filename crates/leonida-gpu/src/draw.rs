@@ -4513,6 +4513,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        crate::xcount::work(list.id(), true, false);
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -5332,6 +5333,7 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     self.note_views(list, false, None);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
+                    crate::xcount::work(list.id(), false, false);
                     true
                 }
                 Err(_) => false,
@@ -6735,6 +6737,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            crate::xcount::work(list.id(), false, false);
         }
         #[cfg(feature = "diagnostics")]
         list.first_use_end(ran && vertices != 0 && instances != 0 && (!rects || vertices >= 3));
@@ -7041,6 +7044,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            crate::xcount::work(list.id(), false, false);
         }
         #[cfg(feature = "diagnostics")]
         list.first_use_end(ran && indices != 0 && instances != 0);
@@ -7278,6 +7282,7 @@ impl State {
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
+        crate::xcount::work(list.id(), kind == DISPATCH, true);
         true
     }
 }
