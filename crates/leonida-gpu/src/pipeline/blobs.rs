@@ -50,7 +50,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -585,7 +585,8 @@ pub(super) fn summary() -> String {
     format!(
         "made from their blob {}; made without {} (no blob {}, damaged {}, refused by the driver {refused}); \
          no blob from the driver {}; passed over (kept) {}; written {} ({:.1} MB; {} there already, {} failed), \
-         waiting {} (at most {}; not kept, the writer behind: {}); reads {}; writes {}; GetCachedBlob {}",
+         waiting {} (at most {}; not kept, the writer behind: {}); reads {}; writes {}; GetCachedBlob {}; \
+         made_here_without_blob={}",
         STATS.with_blob.text(),
         STATS.without.text(),
         n(&STATS.absent),
@@ -602,6 +603,7 @@ pub(super) fn summary() -> String {
         STATS.read.text(),
         STATS.write.text(),
         STATS.get_blob.text(),
+        MADE_HERE_WITHOUT.load(Ordering::Relaxed),
     )
 }
 
@@ -686,6 +688,26 @@ std::thread_local! {
 /// Leonida: [`MADE_WITHOUT`], which goes back to none.
 pub(super) fn take_made_without() -> Option<MadeWithout> {
     MADE_WITHOUT.with(std::cell::Cell::take)
+}
+
+/// Leonida: runs `f`, and the last pipeline [`make`] made without a usable blob on this thread
+/// during it (one recorded before it is let go first: never told for `f`).
+pub(super) fn made_without_during<T>(f: impl FnOnce() -> T) -> (T, Option<MadeWithout>) {
+    let _ = take_made_without();
+    let made = f();
+    (made, take_made_without())
+}
+
+/// Leonida: the pipelines title threads made themselves without a usable blob since the start
+/// (`super::make::make_here`): all of them, listed by name or not, in the [`summary`] line.
+static MADE_HERE_WITHOUT: AtomicU32 = AtomicU32::new(0);
+
+/// Leonida: counts a pipeline a title thread made itself without a usable blob
+/// ([`MADE_HERE_WITHOUT`]); the count with it.
+pub(super) fn note_made_here_without() -> u32 {
+    MADE_HERE_WITHOUT
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1)
 }
 
 /// The pipeline named `name`: made by `create` from its blob if `store` has
@@ -965,11 +987,11 @@ mod tests {
     /// tells nothing.
     #[test]
     fn a_making_without_a_usable_blob_is_told_once_with_its_name_reason_and_code() {
+        let _ = take_made_without();
         let told = || take_made_without().map(|m| (m.name().to_owned(), m.without, m.kept));
         let dir = tempfile::tempdir().unwrap();
         let driver = Driver(RefCell::new(Vec::new()));
         let store = Store::new(Some(dir.path().to_owned()));
-        assert_eq!(told(), None);
         driver.make(&store, b"driver A");
         assert_eq!(told(), Some((NAME.to_owned(), Without::Absent, true)));
         // Taken: told once.
@@ -996,7 +1018,17 @@ mod tests {
         assert_eq!(told(), Some((NAME.to_owned(), Without::Damaged, true)));
         // The driver gives no blob: told as not kept, with the making's own time.
         let store = Store::new(None);
-        let (_, came) = make(&store, NAME, None, |_| Ok(()), |_| Ok(Vec::new())).unwrap();
+        let (_, came) = make(
+            &store,
+            NAME,
+            None,
+            |_| {
+                std::thread::sleep(Duration::from_millis(2));
+                Ok(())
+            },
+            |_| Ok(Vec::new()),
+        )
+        .unwrap();
         let Came::Made { took, .. } = came else {
             panic!("made without a blob: {came:?}")
         };
@@ -1004,6 +1036,43 @@ mod tests {
         assert_eq!(
             (made.name(), made.without, made.kept, made.took),
             (NAME, Without::Absent, false, took)
+        );
+        assert!(made.took >= Duration::from_millis(2), "{:?}", made.took);
+    }
+
+    /// Leonida: what a title thread's making tells is only a pipeline made without a usable blob
+    /// during it ([`made_without_during`]): a record left on the thread before it never comes out.
+    #[test]
+    fn only_a_making_during_the_call_is_told_and_a_stale_record_never() {
+        let _ = take_made_without();
+        let store = Store::new(None);
+        let absent = |store: &Store, name: &str| {
+            make(store, name, None, |_| Ok(7), |_| Ok(Vec::new()))
+                .unwrap()
+                .0
+        };
+        // Made before the call and not taken: stale.
+        absent(&store, NAME);
+        let ((), told) = made_without_during(|| ());
+        assert_eq!(told, None);
+        // Made during the call: told, and taken.
+        let other = "1f1e2d3c4b5a69788796a5b4c3d2e1f0";
+        let (made, told) = made_without_during(|| absent(&store, other));
+        assert_eq!(made, 7);
+        assert_eq!(told.map(|m| m.name().to_owned()), Some(other.to_owned()));
+        assert_eq!(take_made_without(), None);
+    }
+
+    /// Leonida: the summary line counts every pipeline a title thread made itself without a usable
+    /// blob ([`note_made_here_without`]), also those past the listed ones.
+    #[test]
+    fn the_summary_counts_the_title_threads_makings_without_a_blob() {
+        let n = note_made_here_without();
+        assert!(n >= 1);
+        let text = summary();
+        assert!(
+            text.contains(&format!("made_here_without_blob={n}")),
+            "{text}"
         );
     }
 

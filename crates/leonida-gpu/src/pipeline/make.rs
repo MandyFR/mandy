@@ -1459,26 +1459,37 @@ fn claim(p: &Pending) -> bool {
 /// Its creation is counted towards the in-play split ([`in_play_counts`]).
 ///
 /// Leonida: one it made without a usable blob held this thread for the driver's compile, and is said in a line
-/// by name ([`made_without_line`]); the workers' are not, nor one made from its blob.
+/// by name ([`made_without_line`]), the first [`MADE_WITHOUT_LISTED`] of the run ([`say_made_without`]); all
+/// are counted in the pipeline blobs summary line. The workers' are not said, nor one made from its blob.
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
     let _ = super::library::take_last_came();
-    let _ = super::blobs::take_made_without();
     let began = Instant::now();
-    p.make();
+    let ((), made) = super::blobs::made_without_during(|| p.make());
     let whole = began.elapsed();
     note_in_play(super::library::take_last_came(), whole);
-    if let Some(made) = super::blobs::take_made_without() {
-        let line = made_without_line(&made, whole);
-        tracing::warn!(
-            name = line.name,
-            pso = %p.key(),
-            reason = %line.reason,
-            made_ms = %line.made_ms,
-            whole_ms = %line.whole_ms,
-            kept = line.kept,
-            "pipeline: a title thread made a pipeline itself without a usable blob"
-        );
+    if let Some(made) = made {
+        match say_made_without(super::blobs::note_made_here_without()) {
+            SayWithout::Line => {
+                let line = made_without_line(&made, whole);
+                tracing::warn!(
+                    name = line.name,
+                    pso = %p.key(),
+                    reason = %line.reason,
+                    made_ms = %line.made_ms,
+                    whole_ms = %line.whole_ms,
+                    kept = line.kept,
+                    "pipeline: a title thread made a pipeline itself without a usable blob"
+                );
+            }
+            SayWithout::NotListed => tracing::warn!(
+                listed = MADE_WITHOUT_LISTED,
+                "pipeline: title threads made more pipelines themselves without a usable blob: \
+                 further ones are not listed (the pipeline blobs summary line counts them all: \
+                 made_here_without_blob)"
+            ),
+            SayWithout::Nothing => {}
+        }
     }
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
@@ -1507,6 +1518,32 @@ fn made_without_line(made: &super::blobs::MadeWithout, whole: Duration) -> MadeW
         made_ms: ms(made.took),
         whole_ms: ms(whole),
         kept: made.kept,
+    }
+}
+
+/// Leonida: the title threads' makings without a usable blob listed by name, at most.
+const MADE_WITHOUT_LISTED: u32 = 100;
+
+/// Leonida: how [`make_here`] says a making without a usable blob ([`say_made_without`]).
+#[derive(Debug, PartialEq, Eq)]
+enum SayWithout {
+    /// Its own line ([`made_without_line`]).
+    Line,
+    /// The line that says further ones are not listed.
+    NotListed,
+    /// Nothing: counted in the pipeline blobs summary line only.
+    Nothing,
+}
+
+/// Leonida: how [`make_here`] says the `n`th making without a usable blob (from 1): a line each
+/// up to [`MADE_WITHOUT_LISTED`], one notice after them, then nothing.
+fn say_made_without(n: u32) -> SayWithout {
+    if n <= MADE_WITHOUT_LISTED {
+        SayWithout::Line
+    } else if n == MADE_WITHOUT_LISTED + 1 {
+        SayWithout::NotListed
+    } else {
+        SayWithout::Nothing
     }
 }
 
@@ -3449,6 +3486,19 @@ mod tests {
             ),
             ("no blob", "0.5", "1.3", false)
         );
+    }
+
+    /// Leonida: the title threads' makings without a usable blob are listed one line each up to
+    /// [`MADE_WITHOUT_LISTED`], then one line says further ones are not listed, then nothing (the
+    /// pipeline blobs summary line counts them all).
+    #[test]
+    fn makings_without_a_blob_are_listed_up_to_a_hundred_then_one_notice_then_nothing() {
+        assert_eq!(MADE_WITHOUT_LISTED, 100);
+        assert_eq!(say_made_without(1), SayWithout::Line);
+        assert_eq!(say_made_without(100), SayWithout::Line);
+        assert_eq!(say_made_without(101), SayWithout::NotListed);
+        assert_eq!(say_made_without(102), SayWithout::Nothing);
+        assert_eq!(say_made_without(u32::MAX), SayWithout::Nothing);
     }
 
     /// Leonida (Mandy's `Pending::make_with`, `super::guard`): a pipeline `warm-bad.txt` lists (the driver's
