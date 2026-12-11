@@ -64,7 +64,7 @@ const REMOVE_DECALS_FROM_VEHICLE: u64 = 0x28D1_EA2E_EAD3_4512;
 /// The tyres a vehicle can have, as the studio's earlier games number them (0 to 5, then the trailers' 45 and 47).
 const TYRES: [u64; 8] = [0, 1, 2, 3, 4, 5, 45, 47];
 const BOOST_POWER: f32 = 1.8;
-// The natives below come from scripthook-vi's trainer (modpapi, 10/12; debug/menu/shvi), in the forms it calls them.
+// The natives below come from scripthook-vi's trainer (modpapi/scripthook-vi), in the forms it calls them.
 /// SET_EVERYONE_IGNORE_PLAYER (Ped, BOOL).
 const SET_EVERYONE_IGNORE_PLAYER: u64 = 0x76DA_47AD_CB9C_F589;
 /// FREEZE_ENTITY_POSITION (Entity, BOOL).
@@ -473,7 +473,7 @@ impl Game {
     ///
     /// # Safety
     /// On the title's thread, from the deferred call.
-    unsafe fn vehicle_ref(&self) -> Result<[u64; 2], String> {
+    pub(super) unsafe fn vehicle_ref(&self) -> Result<[u64; 2], String> {
         // SAFETY: forwarded from this function's contract.
         let [p0, p1] = unsafe { self.player_ref() }?;
         // SAFETY: as above; GET_VEHICLE_PED_IS_USING with the ped's two slots and its flag.

@@ -4,7 +4,7 @@
 //!
 //! The models and their keys (the title's hash of the model's name, `model_key` in the app) come
 //! from `nativedb/db/1794606036/names/vehicles.tsv` of modpapi/scripthook-vi's native database
-//! (CC BY 4.0; "GTA VI NativeDB from ScriptHook VI"), build 1.0.2.1 (`debug/menu/vehicles.tsv`).
+//! (CC BY 4.0; "GTA VI NativeDB from ScriptHook VI"), build 1.0.2.1.
 //! Left out: the entries of that table that are not vehicles (animations, clothes, voice lines)
 //! and the damaged and broken models of the bus. Where the table's name is a stray text (a line of
 //! dialogue, a user name) the name here is the model's own.
@@ -74,6 +74,19 @@ pub fn find(id: &str) -> Option<&'static Vehicle> {
         return None;
     }
     all().find(|v| v.id == id)
+}
+
+/// The categories whose vehicles are stood ahead of the player once spawned: road vehicles of a car's size or
+/// less. The others (buses, trucks, planes, boats, trains, trailers...) keep the place the title's spawn gives.
+const STANDING: [&str; 3] = ["go.spawn.bicycles", "go.spawn.cars", "go.spawn.motorcycles"];
+
+/// Whether the vehicle behind a menu item's id is stood ahead of the player once spawned.
+pub fn stands(id: &str) -> bool {
+    CATEGORIES
+        .iter()
+        .filter(|c| STANDING.contains(&c.id))
+        .flat_map(|c| c.groups)
+        .any(|g| g.vehicles.iter().any(|v| v.id == id))
 }
 
 /// The pages the categories take in the menu: one each, and one a group where there are several.
@@ -851,9 +864,22 @@ mod tests {
         }
         // "bus" starts a word in a bus's name: before the names that only hold it ("Airbus").
         let buses = search("bus");
-        let first_inside = buses.iter().position(|(v, _)| !sort_key(v.label).split(' ').any(|w| w.starts_with("bus")));
-        if let Some(i) = first_inside {
-            assert!(buses[i..].iter().all(|(v, _)| !sort_key(v.label).split(' ').any(|w| w.starts_with("bus"))));
+        let starts = |l: &str| sort_key(l).split(' ').any(|w| w.starts_with("bus"));
+        assert!(buses.first().is_some_and(|(v, _)| starts(v.label)), "a name starting with bus comes first");
+        let first_inside = buses.iter().position(|(v, _)| !starts(v.label)).unwrap_or(buses.len());
+        assert!(buses[first_inside..].iter().all(|(v, _)| !starts(v.label)));
+    }
+
+    #[test]
+    fn only_small_road_vehicles_are_stood() {
+        let first = |cat: &str| CATEGORIES.iter().find(|c| c.id == cat).unwrap().groups[0].vehicles[0].id;
+        for cat in STANDING {
+            assert!(CATEGORIES.iter().any(|c| c.id == cat), "{cat}");
+            assert!(stands(first(cat)), "{cat}");
         }
+        for cat in ["go.spawn.buses", "go.spawn.planes", "go.spawn.trains", "go.spawn.trailers", "go.spawn.boats"] {
+            assert!(!stands(first(cat)), "{cat}");
+        }
+        assert!(!stands("spawn.v.nothing") && !stands("go.spawn.cars"));
     }
 }

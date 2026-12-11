@@ -29,24 +29,24 @@ const VEHICLES: usize = QUICK + 1;
 pub const MODS: usize = VEHICLES + crate::vehicles::PAGES;
 
 /// The weather types offered by name, in the order of the app's `WEATHER_NAMES`; "Weather number" reaches
-/// every type the title has.
+/// every type the title has. "(ambient)" marks the title's `am_` variants, its region tags kept (AU, SU, W).
 const WEATHERS: [&str; 33] = [
     "Sunny",
     "High pressure",
-    "High pressure (SU)",
-    "Clear",
-    "Mixed",
-    "Sunny (W)",
+    "High pressure (ambient, SU)",
+    "Clear (ambient)",
+    "Mixed (ambient)",
+    "Sunny (ambient, W)",
     "Fog",
-    "Ambient fog",
-    "Heavy rain",
-    "Thunder storm",
-    "Thunder storm (AU)",
-    "Thick thunder (AU)",
-    "Lightning (AU)",
-    "Lightning (SU)",
-    "Tropical storm",
-    "Tropical storm (AU)",
+    "Fog (ambient)",
+    "Heavy rain (ambient)",
+    "Thunder storm (ambient)",
+    "Thunder storm (ambient, AU)",
+    "Thick thunder (ambient, AU)",
+    "Lightning (ambient, AU)",
+    "Lightning (ambient, SU)",
+    "Tropical storm (ambient)",
+    "Tropical storm (ambient, AU)",
     "Hurricane",
     "Misty",
     "Clouds",
@@ -61,8 +61,8 @@ const WEATHERS: [&str; 33] = [
     "Sandstorm",
     "Sunny (ambient)",
     "Overcast (ambient)",
-    "Very foggy",
-    "Clear (AU)",
+    "Very foggy (ambient)",
+    "Clear (ambient, AU)",
     "Hurricane (ambient)",
 ];
 

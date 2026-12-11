@@ -14,6 +14,7 @@ Mandy's `docs/mod-menu.md` (on `main`, with the history of how the title's funct
 | Left, Right or numpad 4, 6 | d-pad Left, Right | change a number or an option |
 | Enter or numpad 5 | A | select: open a page, flip a toggle, run an action |
 | Backspace or numpad 0 | B | back; on the first page, close |
+| letters, digits, Space | — | on the search page (Vehicle > Spawn vehicle > Search) only: typed into the search, kept from the game while that page is open; Backspace erases a letter first, then goes back; no typing on a pad |
 
 The menu reads the keys only while one of the runtime's windows is in front. While it is open those keys and the
 pad's d-pad, A and B are kept from the title, whatever reads the pads (XInput, SDL3, a script; in
@@ -40,18 +41,22 @@ The other `LEONIDA_MENU_*` variables belong to the F1 settings menu and its laun
 
 - Player, Vehicle, Weapons, Time, Weather (33 types by name, any other by its number), Teleport, Misc (HUD,
   radio, colour filters), Settings (the menu's size) and, while Lua mods run (`mods/`), Mods with the pages
-  they add. The 33 weather names are those of the title's 167 types whose hashes match a known name.
+  they add. The 33 weather names are those of the title's 167 types whose hashes match a name of ScriptHook VI's
+  lists; "(ambient)" marks its `am_` variants.
 - With `LEONIDA_GAME_ACTIONS=1`, the title's own code does the work on its own thread, where it runs its own
   cheats: its wanted-level, time-of-day and weather functions, its cheat table (heal, vehicles), and its script
   natives called by their hashes (`apps/leonida/src/game_actions/effects.rs` names each one's confidence).
 - Vehicle > Spawn vehicle: "Spawn inside", a search by name, every vehicle model by name in 13 categories
   (`crates/leonida-menu/src/vehicles.rs`; models and keys from the GTA VI NativeDB of ScriptHook VI, CC BY 4.0),
-  then the title's nine vehicle cheats. The title's own spawn makes it (the vehicle spawned before is removed),
-  then it is stood 4 m ahead of the player (where the player is with "Spawn inside", who is then put at the
-  wheel), facing the player's way, on the ground (`game_actions/placed.rs`). A spawn that fails moves nothing.
+  then the title's nine vehicle cheats. The title's own spawn makes it (the vehicle spawned before is removed).
+  A car, motorcycle or bicycle is then stood 4 m ahead of the player (where the player is with "Spawn inside",
+  who is then put at the wheel), facing the player's way, on the ground (`game_actions/placed.rs`); larger ones
+  (buses, trucks, planes, boats, trains, trailers), and any spawned while the player is in a vehicle, keep the
+  place the title gives. A spawn that makes nothing (the title's kept vehicle id unchanged) moves and enters
+  nothing.
 - Left out: what in-game tests showed does nothing (moon gravity, no traffic, no pedestrians, no random police,
   blackout, strong wind; tried again on 12/11 with the natives' "this frame" forms: the traffic and the city's
-  lights stay; no trains and no boats go with them, not seen to work), and what nothing provides on this base
+  lights stay; the toggles for random trains and boats went with them, not seen to work), and what nothing provides on this base
   (game speed, slow motion, frame recording, screenshots, the frame-rate cap, DLSS sharpness, the FPS panel).
 - "Unlimited breath" off sets 30 s under water: the title's own value is not read back.
 

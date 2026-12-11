@@ -446,6 +446,15 @@ static SPAWNED: Mutex<Spawned> = Mutex::new(Spawned {
 });
 static SPAWNED_PLACES: OnceLock<Result<SpawnedPlaces, String>> = OnceLock::new();
 
+/// Whether the title's spawn made a vehicle, from the id it keeps before and after: a changed id, or no id to
+/// compare (then it is taken as made, as before this check).
+fn spawn_made_one(before: Option<u32>, after: Option<u32>) -> bool {
+    match (before, after) {
+        (Some(before), Some(after)) => before != after,
+        _ => true,
+    }
+}
+
 /// Where a vehicle cheat's handler at `at` calls, if it is one: `sub rsp, 28h; mov rcx, imm64` (the model's key),
 /// then `call rel32` (`code` from `at` on, 19 bytes or more).
 fn spawn_call_target(code: &[u8], at: usize) -> Option<usize> {
@@ -1205,7 +1214,7 @@ impl Game {
         }
     }
 
-    /// The title's vehicle spawn with `key`, as its vehicle cheats call it.
+    /// The title's vehicle spawn with `key`, as its vehicle cheats call it; an error when it made no vehicle.
     ///
     /// # Safety
     /// On the title's thread, from the deferred call.
@@ -1220,13 +1229,23 @@ impl Game {
         let call: unsafe extern "win64" fn(u64) =
             // SAFETY: the function the title's vehicle cheats call, taken from their code.
             unsafe { std::mem::transmute(spawn) };
+        // The id of the title's spawned vehicle before and after its spawn: the same one when it made nothing.
+        let id_now = || self.spawned_places_once().and_then(|at| read_u32(at.id));
+        let before = id_now();
+        // SAFETY: on the title's thread, from the deferred call.
+        let was_in = unsafe { self.vehicle_ref() }.is_ok();
         // SAFETY: what the title's vehicle cheats do on this thread: the spawn with a model's key.
         unsafe { call(key) };
+        if !spawn_made_one(before, id_now()) {
+            // The vehicle there was stays the spawned one: it is neither moved nor entered.
+            placed::made_nothing();
+            return Err(format!("the title's spawn made no vehicle {key:#018x} (+{:#x})", spawn - self.base));
+        }
         // The vehicle before is gone or going: the next one read is this spawn's.
         let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
         (spawned.id, spawned.reference) = (0, None);
         drop(spawned);
-        placed::made();
+        placed::made(was_in);
         // SAFETY: on the title's thread, from the deferred call.
         unsafe { effects::spawned(self, frame) };
         Ok(format!(
@@ -1307,6 +1326,27 @@ impl Game {
     ///
     /// # Safety
     /// On the title's thread, from the deferred call.
+    /// Where the title keeps its spawned vehicle, found once (and logged) the first time it is asked.
+    fn spawned_places_once(&self) -> Option<SpawnedPlaces> {
+        SPAWNED_PLACES
+            .get_or_init(|| {
+                let places = self.spawned_places();
+                match &places {
+                    Ok(p) => log(&format!(
+                        "the spawned vehicle: its id at +{:#x}, entity of an id +{:#x}, reference of an entity +{:#x}",
+                        p.id - self.base,
+                        p.entity_of - self.base,
+                        p.reference_of - self.base
+                    )),
+                    Err(why) => log(&format!("the spawned vehicle is not read: {why}")),
+                }
+                places
+            })
+            .as_ref()
+            .ok()
+            .copied()
+    }
+
     unsafe fn keep_spawned(&self) {
         {
             let spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1318,22 +1358,7 @@ impl Game {
         if self.ped().is_none() {
             return;
         }
-        let at = match SPAWNED_PLACES.get_or_init(|| {
-            let places = self.spawned_places();
-            match &places {
-                Ok(p) => log(&format!(
-                    "the spawned vehicle: its id at +{:#x}, entity of an id +{:#x}, reference of an entity +{:#x}",
-                    p.id - self.base,
-                    p.entity_of - self.base,
-                    p.reference_of - self.base
-                )),
-                Err(why) => log(&format!("the spawned vehicle is not read: {why}")),
-            }
-            places
-        }) {
-            Ok(places) => *places,
-            Err(_) => return,
-        };
+        let Some(at) = self.spawned_places_once() else { return };
         let id = read_u32(at.id).unwrap_or(0x1FFFF);
         let entity_of: unsafe extern "win64" fn(u32) -> usize =
             // SAFETY: the function the title's spawn calls with this id, taken from its code.
@@ -1987,7 +2012,7 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
             Some(vehicle) => {
                 // The vehicle is read once made, to stand it where the player is: counted as pending until the
                 // title's thread takes the spawn, so the vehicle before is not taken for it.
-                placed::place_next();
+                placed::place_next(leonida_menu::vehicles::stands(id));
                 {
                     let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
                     (spawned.pending, spawned.reference) = (spawned.pending + 1, None);
@@ -2365,6 +2390,15 @@ mod spawn_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spawn_made_one_when_the_kept_id_changed() {
+        assert!(spawn_made_one(Some(0x1FFFF), Some(0x42)));
+        assert!(spawn_made_one(Some(0x41), Some(0x42)));
+        assert!(!spawn_made_one(Some(0x41), Some(0x41)), "the old vehicle is still the one kept: nothing made");
+        assert!(!spawn_made_one(Some(0x1FFFF), Some(0x1FFFF)));
+        assert!(spawn_made_one(None, Some(0x42)) && spawn_made_one(Some(0x41), None));
+    }
 
     /// Steps a wait asked at update 10 through `answers` (one per update from 11 on): the update it spawned at and
     /// whether the model was loaded then.

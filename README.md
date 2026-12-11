@@ -34,7 +34,8 @@ The configuration, folders and switches are described under [`docs/`](docs/).
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a
-  table; the natives the F4 menu calls follow the forms its trainer uses.
+  table; the weather names of the F4 menu come from its lists, and the natives it calls follow the forms its
+  trainer uses.
 - The third-party notices inside the files (forks, ports and authors they name) are kept, with that port's own
   name replaced by this one's throughout the code.
 
