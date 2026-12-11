@@ -358,8 +358,14 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
 /// 271 against 123 ms, both intervals including zero and every moving run
 /// compiling pipelines; audio gaps up to 90 ms against 20 ms.
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    // The title sees the last error the host's call leaves, not one of the
+    // switch's first read or of the log.
+    let error = host::last_error();
     let given = priority_given(priority, priority_cap());
-    if given != priority {
+    host::set_last_error(error);
+    let done = host::set_thread_priority(thread, given);
+    if done != 0 && given != priority {
+        let error = host::last_error();
         let held = PRIORITY_HELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if held.is_power_of_two() {
             tracing::info!(
@@ -369,11 +375,13 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
                 "title: thread priority requests held at normal"
             );
         }
+        host::set_last_error(error);
     }
-    host::set_thread_priority(thread, given)
+    done
 }
 
-/// The title's thread priority requests held at normal since the start.
+/// The title's thread priority requests held at normal, and set, since the
+/// start (one the host refused is not counted).
 static PRIORITY_HELD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The priority a title thread gets for `asked`, with the cap `on`:
@@ -592,7 +600,7 @@ pub(crate) fn callers() -> String {
 mod host {
     use std::ffi::c_void;
 
-    use windows_sys::Win32::Foundation::{FreeLibrary, SetLastError};
+    use windows_sys::Win32::Foundation::{FreeLibrary, GetLastError, SetLastError};
     use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
     use windows_sys::Win32::System::LibraryLoader::{
         DisableThreadLibraryCalls, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
@@ -633,6 +641,11 @@ mod host {
     pub(super) fn set_last_error(code: u32) {
         // SAFETY: see above.
         unsafe { SetLastError(code) }
+    }
+
+    pub(super) fn last_error() -> u32 {
+        // SAFETY: plain call.
+        unsafe { GetLastError() }
     }
 
     pub(super) fn load_library_ex_a(name: *const u8, file: *mut c_void, flags: u32) -> *mut c_void {
@@ -736,7 +749,7 @@ mod host {
 
 #[cfg(test)]
 mod priority_tests {
-    use super::{SetThreadPriority, priority_cap_from, priority_given};
+    use super::{PRIORITY_HELD, SetThreadPriority, priority_cap_from, priority_given};
 
     #[test]
     fn above_normal_and_highest_are_held_at_normal_and_the_rest_go_through() {
@@ -792,21 +805,94 @@ mod priority_tests {
             return;
         }
         for (cap, expected) in [(None, "0"), (Some("0"), "2")] {
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-            child
-                .args([NAME, "--exact", "--test-threads=1"])
-                .env(CHILD, expected);
-            match cap {
-                Some(cap) => child.env("LEONIDA_TITLE_PRIORITY_CAP", cap),
-                None => child.env_remove("LEONIDA_TITLE_PRIORITY_CAP"),
-            };
-            let output = child.output().unwrap();
-            let said = String::from_utf8_lossy(&output.stdout);
-            assert!(output.status.success(), "cap {cap:?}: {said}");
-            assert!(
-                said.contains(" 1 passed"),
-                "the child ran the test (cap {cap:?}): {said}"
-            );
+            run_alone(NAME, CHILD, expected, cap);
         }
+    }
+
+    /// The title sees the last error the host's call leaves: the one it had
+    /// when the call succeeds, though the first request reads the switch
+    /// and logs; the call's own when it fails.
+    #[test]
+    fn the_title_sees_the_last_error_the_host_call_leaves() {
+        use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+        use windows_sys::Win32::System::Threading::GetCurrentThread;
+        const CHILD: &str = "TEST_TITLE_THREAD_PRIORITY_LAST_ERROR";
+        const NAME: &str =
+            "modules::kernel::priority_tests::the_title_sees_the_last_error_the_host_call_leaves";
+        // Bit 29: an application's own code, which no system call sets.
+        const KNOWN: u32 = 0x2000_0001;
+        if std::env::var(CHILD).is_ok() {
+            // SAFETY: the pseudo handle of the calling thread.
+            let thread = unsafe { GetCurrentThread() };
+            // SAFETY (every SetLastError and GetLastError here): plain calls.
+            unsafe { SetLastError(KNOWN) };
+            // The first request in this process: it reads the switch.
+            let done = SetThreadPriority(thread, 2);
+            let left = unsafe { GetLastError() };
+            SetThreadPriority(thread, 0);
+            assert_ne!(done, 0);
+            assert_eq!(left, KNOWN, "a call that succeeds leaves it as it was");
+            // No thread behind a null handle: ours fails as the host's does.
+            unsafe { SetLastError(KNOWN) };
+            assert_eq!(SetThreadPriority(std::ptr::null_mut(), 2), 0);
+            let ours = unsafe { GetLastError() };
+            unsafe { SetLastError(KNOWN) };
+            // SAFETY: a null handle, refused.
+            let host = unsafe {
+                windows_sys::Win32::System::Threading::SetThreadPriority(std::ptr::null_mut(), 2)
+            };
+            let host_left = unsafe { GetLastError() };
+            assert_eq!(host, 0);
+            assert_ne!(host_left, KNOWN);
+            assert_eq!(ours, host_left, "a call that fails leaves its own error");
+            return;
+        }
+        for cap in [None, Some("0")] {
+            run_alone(NAME, CHILD, "1", cap);
+        }
+    }
+
+    /// A request held at normal is counted (and logged) once the host has
+    /// set it; one the host refuses is not.
+    #[test]
+    fn a_request_the_host_refuses_is_not_counted_as_held() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows_sys::Win32::System::Threading::GetCurrentThread;
+        const CHILD: &str = "TEST_TITLE_THREAD_PRIORITY_HELD";
+        const NAME: &str =
+            "modules::kernel::priority_tests::a_request_the_host_refuses_is_not_counted_as_held";
+        if std::env::var(CHILD).is_ok() {
+            let before = PRIORITY_HELD.load(Relaxed);
+            assert_eq!(SetThreadPriority(std::ptr::null_mut(), 2), 0);
+            assert_eq!(PRIORITY_HELD.load(Relaxed), before, "refused: not counted");
+            // SAFETY: the pseudo handle of the calling thread.
+            let thread = unsafe { GetCurrentThread() };
+            assert_ne!(SetThreadPriority(thread, 2), 0);
+            SetThreadPriority(thread, 0);
+            assert_eq!(PRIORITY_HELD.load(Relaxed), before + 1, "set: counted");
+            return;
+        }
+        run_alone(NAME, CHILD, "1", None);
+    }
+
+    /// Runs the test `name` again in a process of its own, as the switch is
+    /// read once per process: with `var` set to `value` and the switch as
+    /// `cap` (`None`: unset). Fails if that run fails or runs no test.
+    fn run_alone(name: &str, var: &str, value: &str, cap: Option<&str>) {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([name, "--exact", "--test-threads=1"])
+            .env(var, value);
+        match cap {
+            Some(cap) => child.env("LEONIDA_TITLE_PRIORITY_CAP", cap),
+            None => child.env_remove("LEONIDA_TITLE_PRIORITY_CAP"),
+        };
+        let output = child.output().unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "cap {cap:?}: {said}");
+        assert!(
+            said.contains(" 1 passed"),
+            "the child ran the test (cap {cap:?}): {said}"
+        );
     }
 }
