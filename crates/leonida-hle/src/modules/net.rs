@@ -1,7 +1,9 @@
 //! A console without a network cable: the title reaches loopback only.
 //!
 //! Every way out of Winsock and WinHTTP a title can import or look up by
-//! name is vetted here; the rest of both DLLs is the host's own.
+//! name is vetted here, and so are the certificate checks of crypt32 and
+//! cryptnet that go on the network by themselves; the rest of Winsock,
+//! WinHTTP and crypt32 is the host's own.
 //!
 //! * Connects (also by name, by list, `ConnectEx` from `WSAIoctl`) and
 //!   datagram sends to anything but 127.0.0.0/8 and ::1 fail with
@@ -15,6 +17,11 @@
 //!   downloads) fails with `ERROR_WINHTTP_AUTODETECTION_FAILED`.
 //! * A bind to all interfaces is narrowed to loopback, so nothing on the
 //!   network can connect in.
+//! * Certificate chains, revocation checks and certificate URL fetches use
+//!   what the machine has cached, never the network: the host's crypt32
+//!   would fetch issuers, revocation lists and OCSP answers itself.
+//! * Each kind of block is logged once per host, at info so a release log
+//!   shows it: the host only, never a port, path, query or payload.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
@@ -24,6 +31,12 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::SetLastError;
+use windows_sys::Win32::Security::Cryptography::{
+    CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE,
+    CERT_CHAIN_FIND_BY_ISSUER_CACHE_ONLY_URL_FLAG, CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY,
+    CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION, CERT_VERIFY_REV_SERVER_OCSP_WIRE_ONLY_FLAG,
+    CRYPT_CACHE_ONLY_RETRIEVAL, CRYPT_WIRE_ONLY_RETRIEVAL,
+};
 
 use crate::modules::files::host;
 use crate::{HleExport, HleModule, hle_export};
@@ -66,12 +79,14 @@ const WSAID_WSASENDMSG: Guid = Guid(
 type Socket = usize;
 type Handle = *mut c_void;
 
-/// Logs `what` for `destination` the first time (no payload, ever).
+/// Logs `what` for `destination` the first time, at info so a release log
+/// shows it. The destination is a host ([`host_of`], [`shown`]) or a kind of
+/// request: never a port, path, query or payload.
 fn once(what: &'static str, destination: String) {
     static SEEN: Mutex<Vec<(&str, String)>> = Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.iter().any(|(w, d)| *w == what && *d == destination) {
-        tracing::debug!(%destination, "network: {what}");
+        tracing::info!(%destination, "network: {what}");
         seen.push((what, destination));
     }
 }
@@ -138,8 +153,30 @@ fn loopback_name(name: &str) -> bool {
     bare.eq_ignore_ascii_case("localhost") || bare.parse().is_ok_and(loopback)
 }
 
-fn shown(addr: Option<impl ToString>) -> String {
-    addr.map_or_else(|| "not an IP address".into(), |a| a.to_string())
+/// An address as a log line shows it: the IP alone (IPv4 for an
+/// IPv4-mapped one), no port.
+fn shown(ip: Option<IpAddr>) -> String {
+    ip.map_or_else(
+        || "not an IP address".into(),
+        |ip| ip.to_canonical().to_string(),
+    )
+}
+
+/// The host a name, `host:port` or URL names, lower-case, as a log line
+/// shows it: no scheme, user, password, port, path, query or fragment.
+fn host_of(text: &str) -> String {
+    let rest = text.split_once("://").map_or(text, |(_, rest)| rest);
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = match host.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or_default(),
+        // More than one colon: a bare IPv6 address, which has no port.
+        None if host.matches(':').count() == 1 => host.split(':').next().unwrap_or_default(),
+        None => host,
+    };
+    host.to_ascii_lowercase()
 }
 
 /// True for a loopback `sockaddr`; otherwise logs it and sets
@@ -148,7 +185,7 @@ fn reachable(what: &'static str, addr: *const u8, len: i32) -> bool {
     match socket_addr(addr, len) {
         Some(a) if loopback(a.ip()) => true,
         a => {
-            once(what, shown(a));
+            once(what, shown(a.map(|a| a.ip())));
             wsa_error(WSAENETUNREACH);
             false
         }
@@ -161,7 +198,7 @@ fn reachable_name(name: Option<String>) -> bool {
     match name {
         Some(name) if !loopback_name(&name) => {
             let literal = name.parse::<IpAddr>().is_ok();
-            once("connect blocked", name);
+            once("connect blocked", host_of(&name));
             wsa_error(if literal {
                 WSAENETUNREACH
             } else {
@@ -183,7 +220,7 @@ fn resolvable(name: Option<String>) -> bool {
                 || name.eq_ignore_ascii_case("localhost")
                 || name.parse::<IpAddr>().is_ok()) =>
         {
-            once("name lookup blocked", name);
+            once("name lookup blocked", host_of(&name));
             wsa_error(WSAHOST_NOT_FOUND);
             false
         }
@@ -518,7 +555,7 @@ pub extern "system" fn bind(s: Socket, name: *const u8, len: i32) -> i32 {
     match socket_addr(name, len) {
         Some(a) if loopback(a.ip()) => host_bind(s, name, len),
         Some(a) if a.ip().is_unspecified() => {
-            once("bind narrowed to loopback", a.to_string());
+            once("bind narrowed to loopback", shown(Some(a.ip())));
             // SAFETY: `socket_addr` checked `len` readable bytes.
             let mut local = unsafe { std::slice::from_raw_parts(name, len as usize) }.to_vec();
             match a {
@@ -528,7 +565,7 @@ pub extern "system" fn bind(s: Socket, name: *const u8, len: i32) -> i32 {
             host_bind(s, local.as_ptr(), len)
         }
         a => {
-            once("bind blocked", shown(a));
+            once("bind blocked", shown(a.map(|a| a.ip())));
             wsa_error(WSAEADDRNOTAVAIL);
             SOCKET_ERROR
         }
@@ -744,7 +781,7 @@ pub extern "system" fn WinHttpConnect(
     if let Some(name) = wide(server)
         && !loopback_name(&name)
     {
-        once("HTTP connection blocked", format!("{name}:{port}"));
+        once("HTTP connection blocked", host_of(&name));
         // SAFETY: no pointers.
         unsafe { SetLastError(ERROR_WINHTTP_CANNOT_CONNECT) };
         return std::ptr::null_mut();
@@ -843,6 +880,191 @@ pub extern "system" fn WinHttpGetProxySettingsEx(
     no_auto_proxy()
 }
 
+// Certificates.
+
+/// Chain building fetches missing issuers (AIA), revocation lists, OCSP
+/// answers and root updates by itself, past the guards above. The title's
+/// revocation request stays, answered from the cache, or as unknown and
+/// offline, as Windows answers without a network.
+const CHAIN_FROM_CACHE: u32 = CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL
+    | CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY
+    | CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE;
+
+fn chain_flags(flags: u32) -> u32 {
+    flags | CHAIN_FROM_CACHE
+}
+
+/// The chain built for each candidate certificate: cached issuers only.
+fn find_chain_flags(flags: u32) -> u32 {
+    flags | CERT_CHAIN_FIND_BY_ISSUER_CACHE_ONLY_URL_FLAG
+}
+
+/// Cached answers only; a server's OCSP from the wire only would
+/// contradict that.
+fn revocation_flags(flags: u32) -> u32 {
+    (flags | CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION) & !CERT_VERIFY_REV_SERVER_OCSP_WIRE_ONLY_FLAG
+}
+
+/// From the cache only; from the wire only would contradict that.
+fn retrieval_flags(flags: u32) -> u32 {
+    (flags | CRYPT_CACHE_ONLY_RETRIEVAL) & !CRYPT_WIRE_ONLY_RETRIEVAL
+}
+
+pub extern "system" fn CertGetCertificateChain(
+    engine: Handle,
+    cert: *const c_void,
+    time: *const c_void,
+    additional: Handle,
+    para: *const c_void,
+    flags: u32,
+    reserved: *const c_void,
+    chain: *mut *const c_void,
+) -> i32 {
+    once(
+        "certificate URLs kept to the cache",
+        "CertGetCertificateChain".into(),
+    );
+    host!("crypt32.dll", "CertGetCertificateChain": extern "system" fn(Handle, *const c_void, *const c_void, Handle, *const c_void, u32, *const c_void, *mut *const c_void) -> i32)(
+        engine,
+        cert,
+        time,
+        additional,
+        para,
+        chain_flags(flags),
+        reserved,
+        chain,
+    )
+}
+
+pub extern "system" fn CertFindChainInStore(
+    store: Handle,
+    encoding: u32,
+    find_flags: u32,
+    find_type: u32,
+    find_para: *const c_void,
+    previous: *const c_void,
+) -> *const c_void {
+    once(
+        "certificate URLs kept to the cache",
+        "CertFindChainInStore".into(),
+    );
+    host!("crypt32.dll", "CertFindChainInStore": extern "system" fn(Handle, u32, u32, u32, *const c_void, *const c_void) -> *const c_void)(
+        store,
+        encoding,
+        find_chain_flags(find_flags),
+        find_type,
+        find_para,
+        previous,
+    )
+}
+
+pub extern "system" fn CertVerifyRevocation(
+    encoding: u32,
+    kind: u32,
+    count: u32,
+    contexts: *const *const c_void,
+    flags: u32,
+    para: *const c_void,
+    status: *mut c_void,
+) -> i32 {
+    once(
+        "certificate URLs kept to the cache",
+        "CertVerifyRevocation".into(),
+    );
+    host!("crypt32.dll", "CertVerifyRevocation": extern "system" fn(u32, u32, u32, *const *const c_void, u32, *const c_void, *mut c_void) -> i32)(
+        encoding,
+        kind,
+        count,
+        contexts,
+        revocation_flags(flags),
+        para,
+        status,
+    )
+}
+
+pub extern "system" fn CryptRetrieveObjectByUrlA(
+    url: *const c_char,
+    oid: *const c_char,
+    flags: u32,
+    timeout: u32,
+    object: *mut *mut c_void,
+    async_retrieve: Handle,
+    credentials: *const c_void,
+    verify: *const c_void,
+    aux: *mut c_void,
+) -> i32 {
+    once(
+        "certificate URL fetch kept to the cache",
+        host_of(&narrow(url).unwrap_or_default()),
+    );
+    host!("cryptnet.dll", "CryptRetrieveObjectByUrlA": extern "system" fn(*const c_char, *const c_char, u32, u32, *mut *mut c_void, Handle, *const c_void, *const c_void, *mut c_void) -> i32)(
+        url,
+        oid,
+        retrieval_flags(flags),
+        timeout,
+        object,
+        async_retrieve,
+        credentials,
+        verify,
+        aux,
+    )
+}
+
+pub extern "system" fn CryptRetrieveObjectByUrlW(
+    url: *const u16,
+    oid: *const c_char,
+    flags: u32,
+    timeout: u32,
+    object: *mut *mut c_void,
+    async_retrieve: Handle,
+    credentials: *const c_void,
+    verify: *const c_void,
+    aux: *mut c_void,
+) -> i32 {
+    once(
+        "certificate URL fetch kept to the cache",
+        host_of(&wide(url).unwrap_or_default()),
+    );
+    host!("cryptnet.dll", "CryptRetrieveObjectByUrlW": extern "system" fn(*const u16, *const c_char, u32, u32, *mut *mut c_void, Handle, *const c_void, *const c_void, *mut c_void) -> i32)(
+        url,
+        oid,
+        retrieval_flags(flags),
+        timeout,
+        object,
+        async_retrieve,
+        credentials,
+        verify,
+        aux,
+    )
+}
+
+/// The calls of crypt32 that can fetch over the network; the rest of it
+/// is the host's.
+pub(crate) fn crypt32() -> HleModule {
+    HleModule {
+        name: "crypt32",
+        dlls: &["crypt32.dll"],
+        exports: vec![
+            hle_export!(CertGetCertificateChain),
+            hle_export!(CertFindChainInStore),
+            hle_export!(CertVerifyRevocation),
+        ],
+    }
+}
+
+/// cryptnet's URL fetches. The rest of it is not passed through
+/// (`HostPolicy`), so a title that loads it gets these only.
+pub(crate) fn cryptnet() -> HleModule {
+    HleModule {
+        name: "cryptnet",
+        dlls: &["cryptnet.dll"],
+        exports: vec![
+            hle_export!(CryptRetrieveObjectByUrlA),
+            hle_export!(CryptRetrieveObjectByUrlW),
+        ],
+    }
+}
+
 /// Winsock imports by ordinal; the Winsock 1.1 numbers are fixed.
 fn ordinal(name: &'static str, f: usize) -> HleExport {
     HleExport { name, address: f }
@@ -897,10 +1119,245 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use tracing::span::{Attributes, Id, Record};
+    use windows_sys::Win32::Foundation::GetLastError;
+
     use super::*;
+
+    /// One logged event: level, message, `destination` field.
+    type Line = (tracing::Level, String, String);
+
+    /// Records every event on the thread it is the default for.
+    struct Capture(Arc<Mutex<Vec<Line>>>);
+
+    impl tracing::Subscriber for Capture {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            #[derive(Default)]
+            struct Fields(String, String);
+            impl tracing::field::Visit for Fields {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    match field.name() {
+                        "message" => self.0 = format!("{value:?}"),
+                        "destination" => self.1 = format!("{value:?}"),
+                        _ => {}
+                    }
+                }
+            }
+            let mut fields = Fields::default();
+            event.record(&mut fields);
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).push((
+                *event.metadata().level(),
+                fields.0,
+                fields.1,
+            ));
+        }
+
+        fn enter(&self, _: &Id) {}
+
+        fn exit(&self, _: &Id) {}
+    }
+
+    /// Held by every test that reaches `once`. While a single subscriber is
+    /// set anywhere, tracing caches a callsite's interest from the default of
+    /// the thread that reaches it first: a test without one, at the same
+    /// time, would turn `once`'s line off for the test that captures it.
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static SERIAL: Mutex<()> = Mutex::new(());
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What `run` logs. `once` remembers destinations for the whole process,
+    /// so every test uses names no other test uses.
+    fn logged(run: impl FnOnce()) -> Vec<Line> {
+        let _serial = serial();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(Capture(lines.clone()), run);
+        let lines = lines.lock().unwrap_or_else(|e| e.into_inner());
+        lines.clone()
+    }
+
+    fn info(message: &str, destination: &str) -> Line {
+        (tracing::Level::INFO, message.into(), destination.into())
+    }
+
+    /// A `sockaddr_in`.
+    fn v4(ip: [u8; 4], port: u16) -> [u8; 16] {
+        let mut a = [0u8; 16];
+        a[..2].copy_from_slice(&AF_INET.to_le_bytes());
+        a[2..4].copy_from_slice(&port.to_be_bytes());
+        a[4..8].copy_from_slice(&ip);
+        a
+    }
+
+    /// A `sockaddr_in6`.
+    fn v6(ip: [u8; 16], port: u16) -> [u8; 28] {
+        let mut a = [0u8; 28];
+        a[..2].copy_from_slice(&AF_INET6.to_le_bytes());
+        a[2..4].copy_from_slice(&port.to_be_bytes());
+        a[8..24].copy_from_slice(&ip);
+        a
+    }
+
+    fn wsa_last_error() -> i32 {
+        host!("ws2_32.dll", "WSAGetLastError": extern "system" fn() -> i32)()
+    }
+
+    fn utf16(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain([0]).collect()
+    }
+
+    #[test]
+    fn winhttp_connect_off_the_machine_fails_and_logs_the_host_once_at_info() {
+        let lines = logged(|| {
+            for (server, port) in [
+                ("Upload.Example.invalid", 443),
+                ("upload.example.invalid", 443),
+                ("upload.example.invalid", 80),
+            ] {
+                let server = utf16(server);
+                let session = std::ptr::null_mut();
+                assert!(WinHttpConnect(session, server.as_ptr(), port, 0).is_null());
+                // SAFETY: no pointers.
+                assert_eq!(unsafe { GetLastError() }, ERROR_WINHTTP_CANNOT_CONNECT);
+            }
+        });
+        assert_eq!(
+            lines,
+            [info(
+                "network: HTTP connection blocked",
+                "upload.example.invalid"
+            )]
+        );
+    }
+
+    #[test]
+    fn winsock_connect_off_the_machine_fails_and_logs_the_address_once_at_info() {
+        let lines = logged(|| {
+            for port in [443, 80] {
+                let to = v4([192, 0, 2, 7], port);
+                assert_eq!(connect(INVALID_SOCKET, to.as_ptr(), 16), SOCKET_ERROR);
+                assert_eq!(wsa_last_error(), WSAENETUNREACH);
+            }
+            let to = v6(
+                [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7],
+                443,
+            );
+            assert_eq!(connect(INVALID_SOCKET, to.as_ptr(), 28), SOCKET_ERROR);
+            assert_eq!(wsa_last_error(), WSAENETUNREACH);
+        });
+        assert_eq!(
+            lines,
+            [
+                info("network: connect blocked", "192.0.2.7"),
+                info("network: connect blocked", "2001:db8::7"),
+            ]
+        );
+    }
+
+    #[test]
+    fn name_lookup_off_the_machine_fails_and_logs_the_name_once_at_info() {
+        let lines = logged(|| {
+            for name in [c"lookup.example.invalid", c"LOOKUP.example.invalid"] {
+                let mut result = std::ptr::null_mut();
+                let lookup = getaddrinfo(
+                    name.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &mut result,
+                );
+                assert_eq!(lookup, WSAHOST_NOT_FOUND);
+            }
+        });
+        assert_eq!(
+            lines,
+            [info(
+                "network: name lookup blocked",
+                "lookup.example.invalid"
+            )]
+        );
+    }
+
+    #[test]
+    fn loopback_stays_reachable_and_logs_nothing() {
+        let lines = logged(|| {
+            assert!(reachable(
+                "connect blocked",
+                v4([127, 0, 0, 1], 80).as_ptr(),
+                16
+            ));
+            assert!(reachable(
+                "connect blocked",
+                v4([127, 3, 2, 1], 80).as_ptr(),
+                16
+            ));
+            let mut v6_loopback = [0u8; 16];
+            v6_loopback[15] = 1;
+            assert!(reachable(
+                "datagram blocked",
+                v6(v6_loopback, 80).as_ptr(),
+                28
+            ));
+            for name in ["localhost", "LOCALHOST", "127.0.0.1", "::1", "[::1]"] {
+                assert!(loopback_name(name), "{name}");
+                assert!(reachable_name(Some(name.into())), "{name}");
+            }
+            assert!(resolvable(Some("localhost".into())));
+            assert!(resolvable(Some("127.0.0.1".into())));
+            assert!(reverse_resolvable(Some(IpAddr::from([127, 0, 0, 1]))));
+            // The control: what is off the machine is logged on this thread.
+            assert!(!reachable_name(Some("control.example.invalid".into())));
+        });
+        assert_eq!(
+            lines,
+            [info("network: connect blocked", "control.example.invalid")]
+        );
+    }
+
+    #[test]
+    fn logged_destinations_are_host_names_only() {
+        for (given, host) in [
+            ("crash.example.invalid", "crash.example.invalid"),
+            ("Crash.Example.invalid", "crash.example.invalid"),
+            ("crash.example.invalid:443", "crash.example.invalid"),
+            (
+                "https://user:secret@crash.example.invalid:8443/upload/a.dmp?id=1#x",
+                "crash.example.invalid",
+            ),
+            ("http://crl.example.invalid/ca.crl", "crl.example.invalid"),
+            (
+                "ldap://dir.example.invalid/CN=ca?certificateRevocationList",
+                "dir.example.invalid",
+            ),
+            ("[2001:db8::7]:443", "2001:db8::7"),
+            ("http://[2001:db8::7]:80/x", "2001:db8::7"),
+            ("2001:db8::7", "2001:db8::7"),
+            ("192.0.2.7:80", "192.0.2.7"),
+        ] {
+            assert_eq!(host_of(given), host, "{given}");
+        }
+    }
 
     #[test]
     fn blocked_name_space_queries_clear_the_handle() {
+        let _serial = serial();
         let begins: [extern "system" fn(*const c_void, u32, *mut Handle) -> i32; 2] =
             [WSALookupServiceBeginA, WSALookupServiceBeginW];
         for begin in begins {
@@ -913,6 +1370,7 @@ mod tests {
 
     #[test]
     fn blocked_name_lookups_clear_the_result() {
+        let _serial = serial();
         let ansi = c"blocked.invalid".as_ptr();
         let wide: Vec<u16> = "blocked.invalid\0".encode_utf16().collect();
         let wide = wide.as_ptr();
@@ -954,5 +1412,119 @@ mod tests {
                 std::ptr::null_mut(),
             )
         });
+    }
+
+    #[test]
+    fn certificate_chains_use_cached_urls_and_revocation_answers_only() {
+        use windows_sys::Win32::Security::Cryptography::{
+            CERT_CHAIN_CACHE_END_CERT, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL,
+            CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE,
+            CERT_CHAIN_FIND_BY_ISSUER_CACHE_ONLY_URL_FLAG,
+            CERT_CHAIN_FIND_BY_ISSUER_COMPARE_KEY_FLAG, CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY,
+            CERT_CHAIN_REVOCATION_CHECK_CHAIN,
+        };
+        let asked = CERT_CHAIN_REVOCATION_CHECK_CHAIN | CERT_CHAIN_CACHE_END_CERT;
+        assert_eq!(
+            chain_flags(asked),
+            asked
+                | CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL
+                | CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY
+                | CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE
+        );
+        let asked = CERT_CHAIN_FIND_BY_ISSUER_COMPARE_KEY_FLAG;
+        assert_eq!(
+            find_chain_flags(asked),
+            asked | CERT_CHAIN_FIND_BY_ISSUER_CACHE_ONLY_URL_FLAG
+        );
+    }
+
+    #[test]
+    fn revocation_checks_use_cached_answers_only() {
+        use windows_sys::Win32::Security::Cryptography::{
+            CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION, CERT_VERIFY_REV_CHAIN_FLAG,
+            CERT_VERIFY_REV_SERVER_OCSP_WIRE_ONLY_FLAG,
+        };
+        assert_eq!(
+            revocation_flags(
+                CERT_VERIFY_REV_CHAIN_FLAG | CERT_VERIFY_REV_SERVER_OCSP_WIRE_ONLY_FLAG
+            ),
+            CERT_VERIFY_REV_CHAIN_FLAG | CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION
+        );
+    }
+
+    #[test]
+    fn certificate_url_fetches_use_the_cache_only() {
+        use windows_sys::Win32::Security::Cryptography::{
+            CRYPT_CACHE_ONLY_RETRIEVAL, CRYPT_DONT_CACHE_RESULT, CRYPT_WIRE_ONLY_RETRIEVAL,
+        };
+        assert_eq!(
+            retrieval_flags(CRYPT_WIRE_ONLY_RETRIEVAL | CRYPT_DONT_CACHE_RESULT),
+            CRYPT_CACHE_ONLY_RETRIEVAL | CRYPT_DONT_CACHE_RESULT
+        );
+    }
+
+    #[test]
+    fn certificate_shims_are_what_the_title_gets_by_import_and_by_name() {
+        use leonida_loader::{ImportResolver, Provenance, Resolution};
+        use leonida_pe::ImportSymbol;
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
+
+        let shims: [(&str, &str, usize); 5] = [
+            (
+                "crypt32.dll",
+                "CertGetCertificateChain",
+                CertGetCertificateChain as *const () as usize,
+            ),
+            (
+                "crypt32.dll",
+                "CertFindChainInStore",
+                CertFindChainInStore as *const () as usize,
+            ),
+            (
+                "crypt32.dll",
+                "CertVerifyRevocation",
+                CertVerifyRevocation as *const () as usize,
+            ),
+            (
+                "cryptnet.dll",
+                "CryptRetrieveObjectByUrlA",
+                CryptRetrieveObjectByUrlA as *const () as usize,
+            ),
+            (
+                "cryptnet.dll",
+                "CryptRetrieveObjectByUrlW",
+                CryptRetrieveObjectByUrlW as *const () as usize,
+            ),
+        ];
+        let resolver = crate::HleResolver::default();
+        // The host's crypt32, as a title that looks a function up in it gets it.
+        assert!(crate::host::function("crypt32.dll", "CertOpenStore").is_some());
+        // SAFETY: a NUL-terminated name.
+        let crypt32 = unsafe { GetModuleHandleA(c"crypt32.dll".as_ptr().cast()) };
+        assert!(!crypt32.is_null());
+        let cryptnet = crate::modules::kernel::LoadLibraryA(c"cryptnet.dll".as_ptr().cast());
+        assert!(!cryptnet.is_null(), "cryptnet.dll: not loaded");
+        for (dll, name, ours) in shims {
+            let import = ImportSymbol::Name {
+                hint: 0,
+                name: name.into(),
+            };
+            assert_eq!(
+                resolver.resolve(&dll.to_ascii_uppercase(), &import),
+                Resolution::Found {
+                    address: ours,
+                    provenance: Provenance::Hle
+                },
+                "import of {dll}!{name}"
+            );
+            let module = if dll == "crypt32.dll" {
+                crypt32.cast()
+            } else {
+                cryptnet
+            };
+            let symbol = std::ffi::CString::new(name).unwrap();
+            let found = crate::modules::kernel::GetProcAddress(module, symbol.as_ptr().cast());
+            assert_eq!(found as usize, ours, "GetProcAddress({dll}, {name})");
+        }
     }
 }
