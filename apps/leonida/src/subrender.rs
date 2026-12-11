@@ -106,22 +106,34 @@ impl Live {
 /// The pointers a texture's state record would hold for the queue slots
 /// behind the build's five (two for each: `first_use_rec`, `worker_xrec`),
 /// by the record's address. A record's cells are never taken away: the
-/// title clears a record it allocates, and so are they then.
+/// title clears a record it allocates, and so are they then. Keys are only
+/// ever added, and a key's cells are the ones made when it was added (see
+/// [`thread_cache`], which keeps what a thread read).
 static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>> = std::sync::RwLock::new(None);
+
+/// Record `entry`'s cells (their address) from [`TRACK`], made at the first
+/// ask.
+#[cold]
+fn track_cells_shared(entry: usize) -> usize {
+    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry).copied()) {
+        return cells as *const _ as usize;
+    }
+    let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
+    let cells = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])));
+    cells as *const _ as usize
+}
 
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
 /// (5 to 7).
 extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
     let at = ((slot - BUILT) * 2 + kind).min(5);
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
-        return &cells[at];
-    }
-    let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
-    let cells = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])));
-    &cells[at]
+    let cells = thread_cache::track(entry, track_cells_shared) as *const [std::sync::atomic::AtomicU64; 6];
+    // SAFETY: the address of cells leaked for `entry` (never freed).
+    unsafe { &(*cells)[at] }
 }
 
-/// After the title cleared a record it just allocated (`entry`).
+/// After the title cleared a record it just allocated (`entry`). The cells
+/// are cleared in place: a thread that kept their address sees it.
 fn track_made(entry: usize, _: usize) {
     if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
         for cell in cells.iter() {
@@ -136,8 +148,19 @@ fn track_made(entry: usize, _: usize) {
 struct View([u8; 32]);
 
 /// An added thread's views of the shadow maps' depth targets, by the row,
-/// the thread and the target.
+/// the thread and the target. Keys are only ever added, and a key's view
+/// is the one made when it was added.
 static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, usize, usize), usize>>> = std::sync::RwLock::new(None);
+
+/// The view of `key` from [`SHADOW_VIEWS`], made at the first ask.
+#[cold]
+fn shadow_view_shared(key: (usize, usize, usize)) -> usize {
+    if let Some(view) = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied()) {
+        return view;
+    }
+    let mut map = SHADOW_VIEWS.write().unwrap_or_else(|e| e.into_inner());
+    *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
+}
 
 /// The view of target `index` of the row at `row` for the thread whose
 /// index byte is `scaled / 16`. The title's five views of a target differ
@@ -146,17 +169,255 @@ static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, 
 /// on one thread: an added thread's is a copy of the first thread's, taken
 /// again at every use so that it follows the title's making the views anew.
 extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
-    let key = (row, scaled >> 4, index);
-    let known = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
-    let view = known.unwrap_or_else(|| {
-        let mut map = SHADOW_VIEWS.write().unwrap_or_else(|e| e.into_inner());
-        *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
-    });
+    let view = thread_cache::shadow((row, scaled >> 4, index), shadow_view_shared);
     unsafe {
         let first = *((*(row as *const usize) + index * 8) as *const usize);
         std::ptr::copy_nonoverlapping(first as *const u8, view as *mut u8, 32);
     }
     view
+}
+
+/// What [`track_cell`] and [`shadow_view`] found before, per thread: the
+/// recording threads look records up thousands of times a frame, and each
+/// look at a shared map takes its lock, whose reader count is one cache
+/// line every recording thread writes. `LEONIDA_SUBRENDER_THREAD_CACHE=0`
+/// asks the shared maps every time, as before.
+///
+/// A thread's table can hold nothing the shared map would not give: the
+/// maps only gain keys, and a key's value is fixed when the key is added
+/// (an allocation leaked then, never freed nor replaced; [`track_made`]
+/// clears the cells in place, at the same address). So what a thread read
+/// for a key once is what the map gives for it from then on. Anything that
+/// would ever take a key out or change its value must call
+/// [`thread_cache::forget_all`] while it holds that map's write lock: it
+/// bumps [`thread_cache::GENERATION`], every look compares it with the
+/// generation its thread's table was filled under, and a table whose
+/// generation is behind is emptied before it is used. A value is kept
+/// under the generation read before the shared map was asked, so one read
+/// across a bump is dropped at the next look.
+///
+/// The table of a thread is leaked memory its thread-local holds as a plain
+/// address: a thread-local with a destructor makes the exe register a
+/// thread-exit callback, which the title's own registration then fails on
+/// (AGENTS.md, "Runtime traps"). [`thread_cache::MOST_TABLES`] threads get
+/// one; any later thread asks the shared maps.
+mod thread_cache {
+    use std::cell::Cell;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    /// Slots of a table for [`super::track_cell`] (a power of two).
+    pub(super) const TRACK_SLOTS: usize = 2048;
+    /// Slots for [`super::shadow_view`] (a power of two).
+    pub(super) const SHADOW_SLOTS: usize = 64;
+    /// Threads that get a table (some 35 KiB each).
+    pub(super) const MOST_TABLES: usize = 64;
+    /// Looks between two adds of a thread's counts to the shared sums.
+    const FLUSH_EVERY: u32 = 4096;
+    /// Milliseconds between two count lines.
+    const REPORT_MS: u64 = 5000;
+
+    /// Bumped by [`forget_all`]; a table filled under another is emptied.
+    pub(super) static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+    /// One thread's table. All zero is empty: a value is a leaked
+    /// allocation's address, never 0.
+    #[repr(C)]
+    pub(super) struct Table {
+        generation: u64,
+        track: [(usize, usize); TRACK_SLOTS],
+        shadow: [((usize, usize, usize), usize); SHADOW_SLOTS],
+        /// Hits and misses of `track`, then of `shadow`, since the last add
+        /// to [`SUMS`].
+        counts: [u32; 4],
+        looks: u32,
+    }
+
+    /// The slot of a key: the top bits of a Fibonacci product, which every
+    /// bit of the key moves and which spread keys at a power-of-two stride
+    /// (records lie at such strides) near evenly. `slots` is a power of two
+    /// above 1.
+    fn spread(key: u64, slots: usize) -> usize {
+        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - slots.trailing_zeros())) as usize
+    }
+
+    pub(super) fn track_slot(entry: usize) -> usize {
+        spread(entry as u64, TRACK_SLOTS)
+    }
+
+    pub(super) fn shadow_slot(key: (usize, usize, usize)) -> usize {
+        let mixed = key.0 as u64 ^ (key.1 as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ (key.2 as u64).wrapping_mul(0x1656_67B1_9E37_79F9);
+        spread(mixed, SHADOW_SLOTS)
+    }
+
+    impl Table {
+        /// A new empty table, leaked: the caller owns it.
+        pub(super) fn make() -> *mut Table {
+            let layout = std::alloc::Layout::new::<Table>();
+            // SAFETY: the layout is not zero-sized; all zero is a valid
+            // (empty) table.
+            let table = unsafe { std::alloc::alloc_zeroed(layout) } as *mut Table;
+            if table.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            table
+        }
+
+        /// Empties the table if it was filled under another generation.
+        fn renew(&mut self, generation: u64) {
+            if self.generation != generation {
+                self.track.fill((0, 0));
+                self.shadow.fill(((0, 0, 0), 0));
+                self.generation = generation;
+            }
+        }
+
+        /// The value of record `entry`: the one kept, else `shared`'s,
+        /// kept under `generation` (read before `shared` is called).
+        pub(super) fn track(&mut self, generation: u64, entry: usize, shared: impl FnOnce(usize) -> usize) -> usize {
+            self.renew(generation);
+            let at = track_slot(entry);
+            let (key, value) = self.track[at];
+            if value != 0 && key == entry {
+                self.counts[0] = self.counts[0].wrapping_add(1);
+                return value;
+            }
+            let value = shared(entry);
+            self.track[at] = (entry, value);
+            self.counts[1] = self.counts[1].wrapping_add(1);
+            value
+        }
+
+        /// As [`Table::track`], for a shadow view's key.
+        pub(super) fn shadow(&mut self, generation: u64, key: (usize, usize, usize), shared: impl FnOnce((usize, usize, usize)) -> usize) -> usize {
+            self.renew(generation);
+            let at = shadow_slot(key);
+            let (kept, value) = self.shadow[at];
+            if value != 0 && kept == key {
+                self.counts[2] = self.counts[2].wrapping_add(1);
+                return value;
+            }
+            let value = shared(key);
+            self.shadow[at] = (key, value);
+            self.counts[3] = self.counts[3].wrapping_add(1);
+            value
+        }
+
+        #[cfg(test)]
+        pub(super) fn counts(&self) -> [u32; 4] {
+            self.counts
+        }
+    }
+
+    thread_local! {
+        /// This thread's table: 0 before its first look, 1 for none (the
+        /// cache off, or [`MOST_TABLES`] taken), else its address. Plain
+        /// data: no destructor, no thread-exit callback.
+        static TABLE: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Tables made.
+    static TABLES: AtomicUsize = AtomicUsize::new(0);
+
+    /// Whether a switch's value leaves the cache on (unset or anything but
+    /// `0`, `off`, `false`, `no`).
+    pub(super) fn switch_on(value: Option<&str>) -> bool {
+        !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    }
+
+    /// `LEONIDA_SUBRENDER_THREAD_CACHE`, read once.
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| switch_on(std::env::var("LEONIDA_SUBRENDER_THREAD_CACHE").ok().as_deref()))
+    }
+
+    /// Whether the counts are printed: `LEONIDA_CARD_TIMES` set and not 0,
+    /// or a diagnostics build.
+    fn counted() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| cfg!(feature = "diagnostics") || std::env::var("LEONIDA_CARD_TIMES").is_ok_and(|v| !v.is_empty() && v != "0"))
+    }
+
+    /// This thread's table, made at its first look.
+    fn table() -> Option<*mut Table> {
+        match TABLE.get() {
+            0 => {
+                let made = if on() && TABLES.fetch_add(1, Ordering::Relaxed) < MOST_TABLES { Table::make() as usize } else { 1 };
+                TABLE.set(made);
+                (made != 1).then_some(made as *mut Table)
+            }
+            1 => None,
+            table => Some(table as *mut Table),
+        }
+    }
+
+    /// Hits and misses of every thread since the last line.
+    static SUMS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    /// When the last line was printed (ms after [`START`]).
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+
+    /// Counts a look; every [`FLUSH_EVERY`] adds the table's counts to the
+    /// sums and, every [`REPORT_MS`], one thread prints them.
+    fn tick(table: &mut Table) {
+        table.looks += 1;
+        if table.looks < FLUSH_EVERY {
+            return;
+        }
+        table.looks = 0;
+        let counts = std::mem::take(&mut table.counts);
+        if !counted() {
+            return;
+        }
+        for (sum, count) in SUMS.iter().zip(counts) {
+            sum.fetch_add(u64::from(count), Ordering::Relaxed);
+        }
+        let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+        let last = LAST.load(Ordering::Relaxed);
+        if now < last + REPORT_MS || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+            return;
+        }
+        let [track_hits, track_misses, shadow_hits, shadow_misses] = SUMS.each_ref().map(|sum| sum.swap(0, Ordering::Relaxed));
+        let share = |hits: u64, misses: u64| if hits + misses == 0 { 0.0 } else { hits as f64 * 100.0 / (hits + misses) as f64 };
+        tracing::info!(
+            "recording threads: thread cache over {:.1} s: track_cell {track_hits} hits, {track_misses} misses ({:.1} %), shadow_view {shadow_hits} hits, {shadow_misses} misses ({:.1} %), {} thread tables (LEONIDA_SUBRENDER_THREAD_CACHE)",
+            (now - last) as f64 / 1000.0,
+            share(track_hits, track_misses),
+            share(shadow_hits, shadow_misses),
+            TABLES.load(Ordering::Relaxed).min(MOST_TABLES),
+        );
+    }
+
+    /// [`super::track_cell`]'s cells for `entry`, through this thread's
+    /// table if it has one.
+    pub(super) fn track(entry: usize, shared: fn(usize) -> usize) -> usize {
+        let Some(table) = table() else { return shared(entry) };
+        // SAFETY: this thread's own table, used by nothing else; `shared`
+        // and `tick` do not come back here.
+        let table = unsafe { &mut *table };
+        let value = table.track(GENERATION.load(Ordering::Acquire), entry, shared);
+        tick(table);
+        value
+    }
+
+    /// [`super::shadow_view`]'s view for `key`, as [`track`].
+    pub(super) fn shadow(key: (usize, usize, usize), shared: fn((usize, usize, usize)) -> usize) -> usize {
+        let Some(table) = table() else { return shared(key) };
+        // SAFETY: as in `track`.
+        let table = unsafe { &mut *table };
+        let value = table.shadow(GENERATION.load(Ordering::Acquire), key, shared);
+        tick(table);
+        value
+    }
+
+    /// Empties every thread's table at its next look. Call it, holding the
+    /// map's write lock, from anything that takes a key out of
+    /// [`super::TRACK`] or [`super::SHADOW_VIEWS`] or changes its value
+    /// (nothing does today).
+    #[allow(dead_code)]
+    pub(super) fn forget_all() {
+        GENERATION.fetch_add(1, Ordering::Release);
+    }
 }
 
 unsafe extern "C" {
@@ -681,7 +942,8 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
 
     match place(s, base, tls, threads) {
         Ok(replayed) => tracing::info!(
-            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off; thread cache {}",
+            if thread_cache::on() { "on" } else { "off (LEONIDA_SUBRENDER_THREAD_CACHE=0)" }
         ),
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }
@@ -794,4 +1056,139 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::thread_cache::{self, Table};
+    use super::*;
+    use std::cell::Cell;
+
+    /// A table for one test, freed at its end.
+    struct Owned(*mut Table);
+
+    impl Owned {
+        fn new() -> Self {
+            Owned(Table::make())
+        }
+        fn get(&mut self) -> &mut Table {
+            // SAFETY: made by `Table::make`, used by this test alone.
+            unsafe { &mut *self.0 }
+        }
+    }
+
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            // SAFETY: allocated by `Table::make` with this layout.
+            unsafe { std::alloc::dealloc(self.0 as *mut u8, std::alloc::Layout::new::<Table>()) }
+        }
+    }
+
+    #[test]
+    fn a_second_look_is_a_hit_with_the_same_value() {
+        let mut t = Owned::new();
+        let asked = Cell::new(0);
+        let shared = |entry: usize| {
+            asked.set(asked.get() + 1);
+            entry + 0x10
+        };
+        assert_eq!(t.get().track(0, 0x7000_1000, shared), 0x7000_1010);
+        assert_eq!(t.get().track(0, 0x7000_1000, shared), 0x7000_1010);
+        assert_eq!(asked.get(), 1);
+        assert_eq!(t.get().counts(), [1, 1, 0, 0]);
+        let key = (0x7000_2000, 6, 3);
+        assert_eq!(t.get().shadow(0, key, |_| 0xABC0), 0xABC0);
+        assert_eq!(t.get().shadow(0, key, |_| panic!("asked again")), 0xABC0);
+        assert_eq!(t.get().counts(), [1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn a_new_generation_empties_the_table() {
+        let mut t = Owned::new();
+        assert_eq!(t.get().track(0, 0x7000_1000, |_| 0x1111), 0x1111);
+        assert_eq!(t.get().shadow(0, (1, 2, 3), |_| 0x2222), 0x2222);
+        // Something took the keys out and the maps give other values now.
+        assert_eq!(t.get().track(1, 0x7000_1000, |_| 0x3333), 0x3333);
+        assert_eq!(t.get().shadow(1, (1, 2, 3), |_| 0x4444), 0x4444);
+        assert_eq!(t.get().track(1, 0x7000_1000, |_| panic!("asked again")), 0x3333);
+    }
+
+    #[test]
+    fn a_value_read_across_a_bump_is_dropped_at_the_next_look() {
+        let mut t = Owned::new();
+        // The look read generation 4; the map was changed (and the
+        // generation bumped to 5) while it asked.
+        assert_eq!(t.get().track(4, 0x7000_1000, |_| 0x1111), 0x1111);
+        assert_eq!(t.get().track(5, 0x7000_1000, |_| 0x5555), 0x5555);
+    }
+
+    #[test]
+    fn keys_sharing_a_slot_never_get_each_others_value() {
+        let first = 0x7000_0000usize;
+        let at = thread_cache::track_slot(first);
+        let second = (1..1 << 20).map(|i| first + i * 16).find(|&e| thread_cache::track_slot(e) == at).expect("a key in the same slot");
+        let mut t = Owned::new();
+        assert_eq!(t.get().track(0, first, |_| 0xA), 0xA);
+        assert_eq!(t.get().track(0, second, |_| 0xB), 0xB);
+        assert_eq!(t.get().track(0, first, |_| 0xA2), 0xA2);
+        let key = (0x7000_0000, 5, 0);
+        let at = thread_cache::shadow_slot(key);
+        let other = (0..64).flat_map(|i| (5..8).map(move |th| (0x7000_0000 + i * 64, th, 1))).find(|&k| thread_cache::shadow_slot(k) == at).expect("a key in the same slot");
+        assert_eq!(t.get().shadow(0, key, |_| 0xC), 0xC);
+        assert_eq!(t.get().shadow(0, other, |_| 0xD), 0xD);
+        assert_eq!(t.get().shadow(0, key, |_| 0xC2), 0xC2);
+    }
+
+    #[test]
+    fn records_at_page_strides_spread_over_the_slots() {
+        let slots: std::collections::HashSet<usize> = (0..256).map(|i| thread_cache::track_slot(0x1_0000_0000 + i * 4096)).collect();
+        assert!(slots.len() > 240, "{} slots for 256 records", slots.len());
+    }
+
+    #[test]
+    fn the_switch_is_off_only_for_off_words() {
+        assert!(thread_cache::switch_on(None));
+        assert!(thread_cache::switch_on(Some("1")));
+        assert!(thread_cache::switch_on(Some("")));
+        for off in ["0", "off", "OFF", "false", "no", " 0 "] {
+            assert!(!thread_cache::switch_on(Some(off)), "{off}");
+        }
+    }
+
+    #[test]
+    fn track_cell_gives_every_thread_the_shared_cells_and_sees_clearing() {
+        let entry = 0x5EC0_1000usize;
+        let first = track_cell(entry, BUILT, 0);
+        assert_eq!(track_cell(entry, BUILT, 0), first);
+        assert_eq!(track_cell(entry, BUILT + 2, 1) as usize, first as usize + 5 * 8);
+        // SAFETY: a leaked cell.
+        unsafe { (*first).store(7, Ordering::Relaxed) };
+        track_made(entry, 0);
+        // SAFETY: as above.
+        assert_eq!(unsafe { (*track_cell(entry, BUILT, 0)).load(Ordering::Relaxed) }, 0);
+        let other = std::thread::spawn(move || track_cell(entry, BUILT, 0) as usize).join().unwrap();
+        assert_eq!(other, first as usize);
+    }
+
+    #[test]
+    fn shadow_view_copies_the_first_threads_view_each_time() {
+        let expected: [u8; 32] = std::array::from_fn(|i| i as u8 + 1);
+        // The first thread's view, written to only through its address, as
+        // the title does.
+        let first = Box::into_raw(Box::new(View(expected)));
+        let targets = [first as usize];
+        let row_slot = targets.as_ptr() as usize;
+        let row = &row_slot as *const usize as usize;
+        let view = shadow_view(row, 6 << 4, 0);
+        // SAFETY: a leaked 32-byte view.
+        assert_eq!(unsafe { std::slice::from_raw_parts(view as *const u8, 32) }, &expected);
+        // SAFETY: `first` is ours until it is freed below.
+        unsafe { (*first).0[0] = 0xEE };
+        assert_eq!(shadow_view(row, 6 << 4, 0), view);
+        // SAFETY: as above.
+        assert_eq!(unsafe { *(view as *const u8) }, 0xEE);
+        assert_ne!(shadow_view(row, 7 << 4, 0), view);
+        // SAFETY: made by `Box::into_raw` above, no longer used.
+        drop(unsafe { Box::from_raw(first) });
+    }
 }
