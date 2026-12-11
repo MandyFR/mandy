@@ -844,6 +844,8 @@ struct State {
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
     previous_sizes: Option<[[u32; 2]; 3]>,
+    /// The picture rectangle was last sent as a barred one (see [`send_picture`]).
+    barred: bool,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -858,6 +860,17 @@ static PRESENTS: AtomicU64 = AtomicU64::new(0);
 /// window's aspect viewport) covers, or all of it where there are no bars.
 fn picture_in(bars: Option<D3D12_VIEWPORT>, size: [u32; 2]) -> abi::Extent {
     bars.map_or(abi::Extent::sized(size), |v| picture_extent(&v))
+}
+
+/// Whether the back buffer's picture rectangle goes to Streamline this
+/// present, and the state to keep: `barred` is whether the last present sent
+/// a barred rectangle, `now_barred` whether the picture has bars now. Only a
+/// change is sent: bars present (every present while they are, as the
+/// rectangle can move), and once when they go away, to put the state back.
+/// Without bars, and none to undo, nothing is sent, so a player's
+/// Streamline that refuses the rectangle still generates frames in 16:9.
+fn send_picture(barred: bool, now_barred: bool) -> (bool, bool) {
+    (now_barred || barred, now_barred)
 }
 
 /// The back buffer's pixels a viewport covers (the pixels whose centres
@@ -954,11 +967,15 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         // gets a halo in the generated frames (a 2560x1440 swap chain on a
         // 3440x1440 monitor: each vector 1.34x too wide).
         let picture = picture_in(crate::planes::aspect_viewport(size), size);
-        let tags = [
+        let (send, barred) = send_picture(state.barred, picture != abi::Extent::sized(size));
+        state.barred = barred;
+        let mut tags = vec![
             abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
             abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
-            abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, abi::VALID_UNTIL_PRESENT, picture),
         ];
+        if send {
+            tags.push(abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, abi::VALID_UNTIL_PRESENT, picture));
+        }
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
         let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
@@ -1227,6 +1244,22 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_picture_rectangle_is_sent_only_with_bars_and_once_when_they_go() {
+        let mut barred = false;
+        let mut sent = Vec::new();
+        // 16:9, bars appear for two presents, go away, 16:9 again.
+        for now in [false, false, true, true, false, false, false] {
+            let (send, next) = send_picture(barred, now);
+            sent.push(send);
+            barred = next;
+        }
+        assert_eq!(sent, [false, false, true, true, true, false, false]);
+        assert!(!barred);
+        // Continuous 16:9 never sends.
+        assert_eq!(send_picture(false, false), (false, false));
+    }
 
     #[test]
     fn a_barred_picture_is_its_part_of_the_back_buffer() {
