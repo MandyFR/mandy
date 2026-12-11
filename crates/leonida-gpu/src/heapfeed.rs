@@ -51,7 +51,7 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -206,9 +206,13 @@ struct Heap {
     shadow: Arc<Shadow>,
 }
 
-/// What the feed holds, under one lock: an announcement takes its bytes and
-/// queues its copy under it, so the copies are queued in the order the
-/// bytes were taken, whatever threads announce.
+/// What the feed holds, under one lock: an announcement queues its copy
+/// under it, and takes its bytes once it has let it go ([`Taking`]). So the
+/// copies are queued in the order their announcements came, and each holds
+/// bytes read after its own: what an announcement states written is in its
+/// copy and in every one queued behind it, whatever threads announce. A
+/// submission that takes the queue waits, with the lock held, for the bytes
+/// of the copies in it ([`bytes_there`]).
 ///
 /// The lock protects what the feed holds; the host's calls that make memory
 /// (upload memory, `crate::staging`) are made with no lock held, since every
@@ -323,8 +327,8 @@ fn take(src: usize, dst: *mut u8, len: usize) {
         return;
     }
     count(FAULTED, 1);
-    // SAFETY: `dst` is mapped upload memory of `len` bytes, written only
-    // by this thread under the feed's lock.
+    // SAFETY: `dst` is mapped upload memory of `len` bytes, cut for this
+    // range alone and written only by this thread.
     let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
     if !crate::host::read_title(src as *const u8, into) {
         into.fill(0);
@@ -358,6 +362,65 @@ fn can_coalesce_span(
     }
 }
 
+/// Copies queued whose bytes are being taken: one more under the feed's
+/// lock, one less when they are there.
+static TAKING: AtomicUsize = AtomicUsize::new(0);
+
+/// `LEONIDA_HEAP_TAKE_LOCKED=1`: an announcement takes its bytes with the
+/// feed's lock held, as before (for comparison).
+fn take_locked() -> bool {
+    static LOCKED: OnceLock<bool> = OnceLock::new();
+    *LOCKED.get_or_init(|| std::env::var_os("LEONIDA_HEAP_TAKE_LOCKED").is_some_and(|v| v == "1"))
+}
+
+/// The bytes of copies queued in one section of the feed's lock, taken when
+/// it has been let go: the title's threads announce thousands of ranges a
+/// frame, and one copying kept every other waiting.
+struct Taking {
+    /// Title memory, upload memory of ours, length.
+    ranges: [(usize, *mut u8, usize); 4],
+    len: usize,
+}
+
+impl Taking {
+    fn new() -> Taking {
+        Taking { ranges: [(0, std::ptr::null_mut(), 0); 4], len: 0 }
+    }
+
+    /// The bytes `[from, from + len)` are to go to `data`, whose copy is
+    /// being queued under the feed's lock. False when no more are held: the
+    /// caller takes them now.
+    fn later(&mut self, from: usize, data: *mut u8, len: usize) -> bool {
+        let Some(slot) = self.ranges.get_mut(self.len) else { return false };
+        *slot = (from, data, len);
+        self.len += 1;
+        TAKING.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Takes them, with the feed's lock let go.
+    fn now(&mut self) {
+        for &(from, data, len) in &self.ranges[..std::mem::take(&mut self.len)] {
+            take(from, data, len);
+            TAKING.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+/// Waits until every copy queued has its bytes. With the feed's lock held,
+/// so that none is queued meanwhile.
+fn bytes_there() {
+    let mut turns = 0u32;
+    while TAKING.load(Ordering::Acquire) != 0 {
+        turns += 1;
+        if turns < 256 {
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    }
+}
+
 impl Feed {
     /// Appends a queued copy, coalescing with the previous entry when both
     /// come from the same staging arena and touch contiguously in both upload
@@ -379,13 +442,14 @@ impl Feed {
         }
     }
 
-    /// Title bytes `[from, to)` of the heap into upload memory, and their
-    /// copy queued, in this one section of the feed's lock. `made`: upload
+    /// Title bytes `[from, to)` of the heap into upload memory (by `later`,
+    /// where there is one, once the lock is let go), and their copy queued,
+    /// in this one section of the feed's lock. `made`: upload
     /// memory made for this range's [`Want`] with the lock let go, taken
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>, later: Option<&mut Taking>) -> Result<(), Want> {
         let len = (to - from) as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
@@ -400,7 +464,9 @@ impl Feed {
             self.push_queued(buffer, offset, arena, (from - start) as u64, len);
             return Ok(());
         }
-        take(from, data, to - from);
+        if !later.is_some_and(|t| t.later(from, data, to - from)) {
+            take(from, data, to - from);
+        }
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
         Ok(())
     }
@@ -436,7 +502,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
+        if let Err(want) = feed.queue(start, start, end, &mut made, None) {
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -628,9 +694,9 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
 /// Where a range needs upload memory not yet made, the feed's lock is let
 /// go while it is made ([`Feed`]) and the announcement goes on from that
 /// range with the lock taken again, the ranges worked out again with the
-/// card's own ranges as they are then. Each range's bytes are taken and
-/// its copy queued in one section of the lock, so a later copy of the same
-/// bytes holds later bytes.
+/// card's own ranges as they are then. Each range's copy is queued under the
+/// lock and its bytes are read after that, so a later copy of the same bytes
+/// holds what every earlier announcement of them stated ([`Feed`]).
 pub fn written(address: usize, len: usize, event: Event) {
     if len == 0 || !on() {
         return;
@@ -645,6 +711,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     // range there.
     let mut at = address;
     let mut made: Option<Made> = None;
+    let mut taking = Taking::new();
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
     loop {
@@ -664,7 +731,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
+                match feed.queue(start, a, b, &mut made, (!take_locked()).then_some(&mut taking)) {
                     Ok(()) => {
                         kept += b - a;
                         count(2 * event as usize, 1);
@@ -693,6 +760,7 @@ pub fn written(address: usize, len: usize, event: Event) {
         }
         drop(feed);
         count(HELD_US, held.elapsed().as_micros() as u64);
+        taking.now();
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -1772,6 +1840,7 @@ fn take_queued_pieces<T>(
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let (queued, buffer) = {
         let mut feed = feed();
+        bytes_there();
         QUEUED.store(false, Ordering::Release);
         if feed.queued.is_empty() {
             return None;
@@ -1794,6 +1863,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
     let (queued, buffer) = {
         let mut feed = feed();
+        bytes_there();
         QUEUED.store(false, Ordering::Release);
         if feed.queued.is_empty() {
             return;
