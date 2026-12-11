@@ -267,7 +267,7 @@ pub(crate) fn check_on() -> bool {
 }
 
 fn feed() -> std::sync::MutexGuard<'static, Feed> {
-    FEED.lock().unwrap_or_else(|e| e.into_inner())
+    crate::phasestats::lock(&FEED, crate::phasestats::Wait::Feed)
 }
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {

@@ -4055,7 +4055,7 @@ impl State {
         }
         // Serialize admitted passes through refresh so a later frame cannot
         // overtake an earlier frame's copies.
-        let _pass = WHOLE_PASS.lock().unwrap_or_else(|e| e.into_inner());
+        let _pass = crate::phasestats::lock(&WHOLE_PASS, crate::phasestats::Wait::HeapPass);
         if !admit_heap_pass_frame(&FRAME, frame) {
             return Some(gpu);
         }
