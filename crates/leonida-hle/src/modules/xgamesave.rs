@@ -689,8 +689,10 @@ impl Refusal {
         Refusal { code, reason: reason.into() }
     }
 
-    /// A host error. `base`, the folder the failed path is in, is left out of
-    /// the reason: it names the user of the host.
+    /// A host error. `base`, the folder holding the save, reads `<saves>` in
+    /// the reason: its path names the user of the host. Only so in these
+    /// lines; the module's others (a version skipped, a save moved to the
+    /// versioned layout) give whole paths.
     fn io(base: Option<&Path>, e: &std::io::Error) -> Refusal {
         let code = if e.kind() == std::io::ErrorKind::StorageFull {
             OUT_OF_LOCAL_STORAGE
@@ -711,10 +713,10 @@ impl Refusal {
         format!("game save: {call} failed: container {container:?}, {name} ({code:#010x}): {reason}")
     }
 
-    /// Says it, the first times ([`worth_saying`]), and returns its code.
+    /// Says it ([`log`]) and returns its code.
     fn said(self, call: &'static str, container: &str) -> HRESULT {
         let line = self.line(call, container);
-        warn_at_first(call, self.code, &line);
+        log(call, self.code, container, &line);
         #[cfg(test)]
         LINES.with_borrow_mut(|lines| lines.push(line));
         self.code
@@ -727,29 +729,45 @@ thread_local! {
     static LINES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn warn_at_first(call: &'static str, code: HRESULT, line: &str) {
-    let nth = nth_refusal(call, code);
+/// Logs `line` at warn, or at debug when it was said often already
+/// ([`worth_saying`]): a title that retries does not flood the log, and no
+/// line is lost.
+fn log(call: &'static str, code: HRESULT, container: &str, line: &str) {
+    static COUNTS: Mutex<Counts> = Mutex::new(Counts(Vec::new()));
+    let nth = COUNTS.lock().unwrap_or_else(|e| e.into_inner()).nth(call, code, container);
     if worth_saying(nth) {
         tracing::warn!(nth, "{line}");
+    } else {
+        tracing::debug!(nth, "{line}");
     }
 }
 
-/// Which time `call` answers `code`, from 1.
-fn nth_refusal(call: &'static str, code: HRESULT) -> u64 {
-    static COUNTS: Mutex<Vec<(&str, HRESULT, u64)>> = Mutex::new(Vec::new());
-    let mut counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, _, n)) = counts.iter_mut().find(|(c, h, _)| (*c, *h) == (call, code)) {
-        *n += 1;
-        return *n;
+/// How often each call answered a code for a container. Counted apart, so
+/// the first failure of another container is said whatever came before it.
+struct Counts(Vec<(&'static str, HRESULT, String, u64)>);
+
+impl Counts {
+    /// What is counted, at most: the title chooses the containers' names.
+    const MOST: usize = 256;
+
+    /// Which time this is, from 1; `None` when there is no place to count it.
+    fn nth(&mut self, call: &'static str, code: HRESULT, container: &str) -> Option<u64> {
+        let same = |c: &&mut (&str, HRESULT, String, u64)| (c.0, c.1, c.2.as_str()) == (call, code, container);
+        if let Some(counted) = self.0.iter_mut().find(same) {
+            counted.3 += 1;
+            return Some(counted.3);
+        }
+        if self.0.len() == Self::MOST {
+            return None;
+        }
+        self.0.push((call, code, container.to_owned(), 1));
+        Some(1)
     }
-    counts.push((call, code, 1));
-    1
 }
 
-/// The first 16 and then each power of two, so a title that retries does not
-/// flood the log.
-fn worth_saying(nth: u64) -> bool {
-    nth <= 16 || nth.is_power_of_two()
+/// The first 16 and then each power of two; none of what is not counted.
+fn worth_saying(nth: Option<u64>) -> bool {
+    nth.is_some_and(|nth| nth <= 16 || nth.is_power_of_two())
 }
 
 fn code_name(code: HRESULT) -> &'static str {
@@ -864,7 +882,7 @@ impl Provider {
         let (used, free) = (used_bytes(&self.root), storage::disk_free(&self.root));
         if let Some(line) = low_room(used, free) {
             // The call succeeds, but a title may then not even try to save.
-            warn_at_first("remaining quota", S_OK, &line);
+            log("remaining quota", S_OK, "", &line);
         }
         remaining(used, free)
     }
@@ -2115,17 +2133,28 @@ fn a_refusal_names_the_call_the_container_the_code_and_the_reason() {
     assert_eq!(too_big(MAX_UPDATE), None);
 }
 
-/// A title that retries is said 16 times, then at each power of two, each
-/// call and code counted apart.
+/// A title that retries is said 16 times, then at each power of two. Each
+/// call, code and container is counted apart, so the first failure of
+/// another one is said; past the most that is counted, none is.
 #[cfg(test)]
 #[test]
 fn a_retried_refusal_does_not_flood_the_log() {
-    let said: Vec<u64> = (1..=100).filter(|&n| worth_saying(n)).collect();
-    let expected: Vec<u64> = (1..=16).chain([32, 64]).collect();
+    let mut counts = Counts(Vec::new());
+    let said: Vec<usize> = (1..=100).filter(|_| worth_saying(counts.nth("submit", NO_ACCESS, "slot"))).collect();
+    let expected: Vec<usize> = (1..=16).chain([32, 64]).collect();
     assert_eq!(said, expected);
-    assert_eq!([1, 2, 3].map(|_| nth_refusal("test call", NO_ACCESS)), [1, 2, 3]);
-    assert_eq!(nth_refusal("test call", QUOTA_EXCEEDED), 1);
-    assert_eq!(nth_refusal("test other call", NO_ACCESS), 1);
+    assert_eq!(counts.nth("submit", NO_ACCESS, "other"), Some(1));
+    assert_eq!(counts.nth("submit", QUOTA_EXCEEDED, "slot"), Some(1));
+    assert_eq!(counts.nth("delete", NO_ACCESS, "slot"), Some(1));
+    for n in 4..Counts::MOST {
+        assert_eq!(counts.nth("submit", NO_ACCESS, &format!("slot {n}")), Some(1));
+    }
+    for _ in 0..2 {
+        assert_eq!(counts.nth("submit", NO_ACCESS, "one more"), None);
+    }
+    assert!(!worth_saying(None));
+    assert_eq!(counts.nth("submit", NO_ACCESS, "slot"), Some(101));
+    assert_eq!(counts.0.len(), Counts::MOST);
 }
 
 /// The quota and the host disk keep their codes, and the sizes are said.
@@ -2193,6 +2222,21 @@ fn a_container_whose_name_hashes_alike_is_named() {
     assert_eq!(refusal.reason, "its folder holds container \"other\", whose name hashes alike");
 }
 
+/// Gives `file` the length `len` without its room on the host disk.
+#[cfg(test)]
+fn lengthen(file: &Path, len: u64) {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::System::{IO::DeviceIoControl, Ioctl::FSCTL_SET_SPARSE};
+    let file = std::fs::OpenOptions::new().write(true).open(file).unwrap();
+    let (none, mut returned) = (std::ptr::null_mut(), 0);
+    // SAFETY: an open file, no buffers and a valid output.
+    let sparse = unsafe {
+        DeviceIoControl(file.as_raw_handle().cast(), FSCTL_SET_SPARSE, none, 0, none, 0, &mut returned, none.cast())
+    };
+    assert_ne!(sparse, 0, "{}", std::io::Error::last_os_error());
+    file.set_len(len).unwrap();
+}
+
 /// An update refused, in each way, says one line; one that goes through
 /// says none.
 #[cfg(test)]
@@ -2216,8 +2260,7 @@ fn a_refused_update_is_said_once() {
     let blocked = submit("blocked", &[("a", 1)]);
 
     // The whole quota used by another container.
-    let blob = last.join(format!("v{}", u64::MAX)).join("0");
-    std::fs::OpenOptions::new().write(true).open(blob).unwrap().set_len(QUOTA).unwrap();
+    lengthen(&last.join(format!("v{}", u64::MAX)).join("0"), QUOTA);
     let quota = submit("slot", &[("b", 5)]);
 
     let kept = read(&Container { dir: container_dir(&root, "slot"), name: "slot".into() }, None);
