@@ -23,6 +23,8 @@ pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
+/// `LEONIDA_ANTILAG2=1`: AMD Anti-Lag 2.0 where the title's frame begins, on AMD cards.
+mod antilag;
 mod askwhy;
 mod texheap;
 mod barriers;

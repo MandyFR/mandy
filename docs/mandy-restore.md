@@ -33,8 +33,8 @@
 6. **Diagnostics joueurs** : mode Diagnostic, « Copier mes infos », paquet de bug et contrôle des fichiers du jeu avant JOUER (manifeste de 108 fichiers).
    - La nouvelle base a `zip-logs`, mais pas le contrôle des fichiers.
 7. **AMD** : FSR 4 et FSR 3.1 y sont. Restent à vérifier, puis remettre si absents :
-   - Anti-Lag 2 : la nouvelle base ne le cite que dans sa note de release « AMD test », il n'est pas dans le code ;
-   - la génération d'images FSR choisie toute seule sur AMD.
+   - Anti-Lag 2 : la nouvelle base ne le cite que dans sa note de release « AMD test », il n'était pas dans le code : porté (`crates/leonida-gpu/src/antilag.rs`, en opt-in comme dans le code de Mandy, `LEONIDA_ANTILAG2=1`, seulement sur une carte AMD) ;
+   - la génération d'images FSR choisie toute seule sur AMD : vérifiée, déjà là, rien à remettre. Sans générateur nommé, FSR prend la place de DLSS là où NGX n'en offre pas (`dlssfg.rs`, `choose`) ; le runtime d'AMD fait tourner la plus récente que la carte a (FSR 4 sur RDNA 4, sinon 3.1, `fsrfg.rs`) ; le launcher installe les DLL d'AMD (`runtimes.rs`) ; et `leonida recommend` propose la FG 2x sur les RDNA 2, 3 et 4 de 12 Go et plus (`recommend.rs`). Mandy (#3465, `play-nvidia.ps1`) l'allumait sur toutes les cartes AMD : la beta laisse les 8 Go de côté sur rapports de joueurs (fréquence de base trop basse), ce choix est gardé.
 8. **Étiquettes de pipelines** (`LEONIDA_PIPELINE_TAGS=1`, `pipeline-tags.txt`) et l'export `leonida pipeline-list`, pour faire grossir la liste livrée depuis les PC des joueurs.
 9. **Banc de mesure** : mod autopilote et banc, `LEONIDA_AB` (phases dans un même run), enregistrement et relecture des manettes, scripts de porte (`game-gate.ps1`, `game-abba.ps1`).
    - Sans eux, on ne pourra mesurer aucune remise.
@@ -176,11 +176,11 @@
 | Élément | Pour le joueur | Où c'était | Interrupteur (défaut) | Mesure / preuve | Nouvelle base | Priorité |
 |---|---|---|---|---|---|---|
 | FSR 4 à la place de l'étirement (AMD) | Image nette sur Radeon | `fsr4.rs`, `scripts/get-amd-fidelityfx.ps1 -Upscaler` | `LEONIDA_UPSCALE=fsr4` (beta, AMD) | jamais testé sur AMD | déjà là : upscaler FSR (FSR 4, sinon 3.1) | basse |
-| FSR FG auto sur AMD | FSR 4 sur RDNA 4, FSR 3.1 ailleurs | `fsrfg.rs`, `play-nvidia.ps1` l. 1017 | `LEONIDA_FSR_FRAMEGEN=auto` (beta AMD) | non testé en jeu | équivalent partiel : `frame_generator` propose FSR | moyenne : vérifier le choix automatique sur AMD |
+| FSR FG auto sur AMD | FSR 4 sur RDNA 4, FSR 3.1 ailleurs | `fsrfg.rs`, `play-nvidia.ps1` l. 1017 | `LEONIDA_FSR_FRAMEGEN=auto` (beta AMD) | non testé en jeu | déjà là (vérifié) : FSR choisi sans générateur nommé là où DLSS ne génère pas, version la plus récente de la carte, FG 2x proposée par `recommend` sur RDNA 2-4 de 12 Go et plus | ne pas remettre (les 8 Go restent sans FG, choix de la beta) |
 | Relais coupé sur AMD | — | `amd_default.rs` (#3403) | `LEONIDA_RELAY` | Darner : moins de pertes de device | sans objet | ne pas remettre |
 | Prépasse du verre cassable écartée (AMD) | Le pilote AMD ne plante plus | `pipeline/make.rs` | `LEONIDA_AMD_GLASS_PREPASS` | trouvaille de Darner | déjà là | basse |
 | Correctifs AMD repris d'autres ports | Moins de pertes de device sur AMD | `emit/lower.rs`, `descriptor/host.rs` (44da9b81c6) | `RT_STRUCTURE_SLOTS`, `SAMPLER_IN_VIEWS_NULL`, `NULL_UAV_CHANNELS` | revue Enlighted ; pas de carte AMD | déjà là (ils viennent de l'autre port) : `structure_view_address`, `sampler_in_views`, `null_uav_format` | basse |
-| AMD Anti-Lag 2.0 | Latence sur AMD | `antilag.rs` | `LEONIDA_ANTILAG2=1` (beta) | findings 06/12 | absent du code (cité seulement dans la release « AMD test », `docs/releases.md`) | moyenne |
+| AMD Anti-Lag 2.0 | Latence sur AMD | `antilag.rs` | `LEONIDA_ANTILAG2=1` (beta) | findings 06/12 | porté : `crates/leonida-gpu/src/antilag.rs`, appel au début de l'image du titre (`frame.rs`), en opt-in (`LEONIDA_ANTILAG2=1`), seulement sur une carte AMD et hors Wine/Proton, éteint pendant la génération d'images | fait ; allumé par défaut quand un joueur AMD l'aura confirmé |
 | Poignées de taille séparées (RX 9070 XT) | Le pilote ne plante plus en compilant | `emit/lower.rs` | `LEONIDA_SEPARATE_SIZE_HANDLES` | README d3d12 | absent | basse |
 | Flottants RDNA sur l'hôte | — | — | `LEONIDA_HOST_FLOAT` | — | déjà là | basse |
 | Linux | Jouer sous Proton ou VKD3D | `scripts/play-linux.sh`, `docs/linux.md` | — | — | équivalent : release Linux/Proton, `LEONIDA_WINE_NO_SPARSE` | basse |
@@ -210,7 +210,7 @@
 ## Points de doute
 
 - **Clés de la liste livrée** : comparées (PR B) : 93 614 recettes sur 93 723 ont la clé que la nouvelle base calcule ; les 109 autres sont des doublons : la liste tient ces 109 pipelines deux fois, sous la clé de la nouvelle base et sous celle de Mandy (` depth-bounds-always`), soit les 218 de #3678 ; seul coût, 109 pipelines décrits deux fois par la précompilation, sous le même nom de blob ; les 433 jumeaux masqués sont tous des variantes de pipelines de la liste, mis dans le carnet sous la clé que le jeu leur donne.
-- **AMD** : la nouvelle base cite plusieurs correctifs AMD (`LEONIDA_ANTILAG2`, `LOOP_EXIT`, `COMPILER_GUARD`…) comme propres à sa release « AMD test ». Dans son code, seuls `COMPILER_GUARD`, `AMD_GLASS_PREPASS` et les vues nulles ont été trouvés. Ces correctifs sont peut-être sur une autre branche de l'autre port.
+- **AMD** : la nouvelle base cite plusieurs correctifs AMD (`LEONIDA_ANTILAG2`, `LOOP_EXIT`, `COMPILER_GUARD`…) comme propres à sa release « AMD test ». Dans son code, seuls `COMPILER_GUARD`, `AMD_GLASS_PREPASS` et les vues nulles ont été trouvés ; Anti-Lag 2 a depuis été porté de Mandy (`antilag.rs`). Ces correctifs sont peut-être sur une autre branche de l'autre port.
 - **Cartes sans RT matériel** : la nouvelle base exige DXR 1.1. Faut-il remettre notre éclairage sans RT et le BVH logiciel pour les GTX et les vieilles AMD ? Décision d'OreoFR.
 - **Équivalences « probables »** : trouvées par nom, pas lues en détail (biais de mip, affinité via `placement.rs`, masque d'échantillons, upscaler FSR 4). À confirmer en lisant le code.
 - **Défauts de la nouvelle base** : non vérifiés pour la limite de FG, le budget de streaming automatique, Reflex et le flou de mouvement.
