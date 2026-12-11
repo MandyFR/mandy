@@ -527,8 +527,15 @@ fn output_within(child: &mut Command, limit: std::time::Duration) -> std::io::Re
     });
     let start = std::time::Instant::now();
     let status = loop {
-        if let Some(status) = running.try_wait()? {
-            break status;
+        match running.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(error) => {
+                // Not left running behind the error.
+                let _ = running.kill();
+                let _ = running.wait();
+                return Err(error);
+            }
         }
         if start.elapsed() >= limit {
             let _ = running.kill();
