@@ -96,9 +96,13 @@ const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
+/// The syncs a shader's read of a constant buffer may have: ALL, DRAW,
+/// VERTEX_SHADING, PIXEL_SHADING, COMPUTE_SHADING, ALL_SHADING.
+const SYNC_SHADING: u32 = 0x1 | 0x2 | 0x8 | 0x10 | 0x80 | 0x1000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
+const ACCESS_CONSTANT_BUFFER: u32 = 0x2;
 const ACCESS_INDEX_BUFFER: u32 = 0x4;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
@@ -751,6 +755,14 @@ impl Read {
             }
             if g.access[1] & ACCESS_INDIRECT_ARGUMENT != 0 {
                 g.access[1] |= ACCESS_SHADER_RESOURCE;
+            }
+            // What the title's shaders read as shader resources some read here as
+            // constant buffers (the constants of its tables).
+            if g.access[1] & ACCESS_SHADER_RESOURCE != 0
+                && g.sync[1] & SYNC_SHADING != 0
+                && leonida_shader::emit::uniform_words()
+            {
+                g.access[1] |= ACCESS_CONSTANT_BUFFER;
             }
             self.widened += u32::from(*g != before);
         }

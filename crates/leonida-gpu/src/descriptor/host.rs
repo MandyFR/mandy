@@ -342,7 +342,7 @@ pub(crate) fn probe_view_limit() {
 /// UAVs' one-view tables and the runs of title memory's copies
 /// (`crate::memory`). A list holds the slots it took until its submissions
 /// have run, or it is reset or released.
-const SINGLES: u32 = 1 << 17;
+const SINGLES: u32 = leonida_shader::emit::SINGLE_SLOTS;
 
 /// The slots of the view heap made first that hold the staged views
 /// (`super::stage`), past the single slots.
@@ -523,7 +523,14 @@ impl HostHeap {
         };
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
-        let fixed = if cfg!(feature = "diagnostics") && leonida_shader::emit::loop_report() { 2 } else { 1 };
+        let fixed = if leonida_shader::emit::uniform_words() && !sampler {
+            // (the heap view, the loop report's, the constants' windows and the null constants)
+            leonida_shader::emit::null_constants_slot() - leonida_shader::emit::heap_view_slot() + 1
+        } else if cfg!(feature = "diagnostics") && leonida_shader::emit::loop_report() {
+            2
+        } else {
+            1
+        };
         let mode = std::env::var("LEONIDA_DESCRIPTOR_STRIPES")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -588,6 +595,10 @@ impl HostHeap {
             crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
             #[cfg(feature = "diagnostics")]
             crate::loopreport::show(&h, dynamic_base);
+            if leonida_shader::emit::uniform_words() && dynamic_base == leonida_shader::emit::heap_view_slot() {
+                let first = leonida_shader::emit::constant_window_slot();
+                (first..=leonida_shader::emit::null_constants_slot()).for_each(|slot| h.null_constants_at(slot));
+            }
         }
         Some(h)
     }
@@ -1141,6 +1152,18 @@ impl HostHeap {
         *tried = true;
         let len = len.min(leonida_shader::emit::CONSTANTS_REACH);
         self.raw_at(self.dynamic_base, &buffer, 0, len);
+        // The same bytes as constant buffer views, 64 KiB each from every 32 KiB
+        // (`leonida_shader::emit::CONSTANT_WINDOW`), before any list names an offset.
+        if leonida_shader::emit::uniform_words() {
+            use leonida_shader::emit::{CONSTANT_WINDOW, CONSTANT_WINDOWS, constant_window_slot};
+            let step = u64::from(CONSTANT_WINDOW);
+            let windows = len.div_ceil(step).min(u64::from(CONSTANT_WINDOWS)) as u32;
+            for k in 0..windows {
+                let at = u64::from(k) * step;
+                self.constants_at(constant_window_slot() + k, &buffer, at, (len - at).min(2 * step) as u32);
+            }
+            tracing::info!(windows, "constants: read through constant buffer views (LEONIDA_UNIFORM_WORDS)");
+        }
         tracing::debug!(
             "heap view: a raw view of {from:#x}+{len:#x} of the title's graphics heap fed in the card's memory at \
              view heap slot {}; tables' constants there are read through it by offset",
@@ -1554,6 +1577,28 @@ impl HostHeap {
         crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
         self.set_shift(index, 0);
         self.keep_shown(index, buffer);
+    }
+
+    /// Makes slot `index` (a dynamic one) a constant buffer view of `len`
+    /// bytes of `buffer` from `offset` on, both on 256 bytes (`len` taken up
+    /// to it), 64 KiB at most. Whoever makes it keeps the buffer.
+    pub(crate) fn constants_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u32) {
+        let Some(host) = host() else { return };
+        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            // SAFETY: a live buffer.
+            BufferLocation: unsafe { buffer.GetGPUVirtualAddress() } + offset,
+            SizeInBytes: len.next_multiple_of(256).min(1 << 16),
+        };
+        // SAFETY: a slot of our heap; the range lies in the buffer.
+        unsafe { host.device.CreateConstantBufferView(Some(&desc), self.cpu(index)) };
+    }
+
+    /// Makes slot `index` a null constant buffer view (it reads zeros).
+    pub(crate) fn null_constants_at(&self, index: u32) {
+        let Some(host) = host() else { return };
+        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+        // SAFETY: a slot of our heap; a zero location makes a null view.
+        unsafe { host.device.CreateConstantBufferView(Some(&desc), self.cpu(index)) };
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads

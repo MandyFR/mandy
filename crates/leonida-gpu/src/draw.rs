@@ -1495,7 +1495,9 @@ fn table_constants(
         && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
         && shadow.fed()
     {
-        if let Some(units) = host.heap_view(address, size) {
+        // (Read through constant buffer views, they must lie in one window whole.)
+        let windowed = !leonida_shader::emit::uniform_words() || size <= leonida_shader::emit::CONSTANT_WINDOW;
+        if windowed && let Some(units) = host.heap_view(address, size) {
             shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
             crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -6428,6 +6430,9 @@ impl State {
                     // (With the room a constant buffer view of them had:
                     // each source holds them on 256 bytes.)
                     host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256));
+                    if leonida_shader::emit::uniform_words() {
+                        host.constants_at(index + 1, &buffer, offset, size);
+                    }
                     count(constant_kind);
                     count(constant_made_kind);
                     constants(index)
@@ -6552,6 +6557,9 @@ impl State {
         }
         let index = self.single(heap_key, host)?;
         host.null_raw_at(index);
+        if leonida_shader::emit::uniform_words() {
+            host.null_constants_at(index + 1);
+        }
         self.list_views.insert((heap_key, 0), index);
         Some(index)
     }
@@ -6566,14 +6574,17 @@ impl State {
         if let Some(index) = self.singles.1.pop() {
             return Some(index);
         }
+        // (Two slots each where constants are read through constant buffer views
+        // too: the second is the constants' there.)
+        let each = if leonida_shader::emit::uniform_words() { 2 } else { 1 };
         let (first, n) = match host.dynamic(SINGLES_AT_ONCE) {
             Some(first) => (first, SINGLES_AT_ONCE),
-            None => (host.dynamic(1)?, 1),
+            None => (host.dynamic(each)?, each),
         };
         self.dynamic.push((heap_key, first, n));
         #[cfg(feature = "diagnostics")]
         crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_SINGLES, u64::from(n));
-        self.singles.1.extend((first + 1..first + n).rev());
+        self.singles.1.extend((first..first + n).step_by(each as usize).skip(1).rev());
         Some(first)
     }
 
