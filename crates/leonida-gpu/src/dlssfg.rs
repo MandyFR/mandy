@@ -502,6 +502,8 @@ fn available_dlss() -> Result<u32, String> {
     let most = map.get_u32(c"DLSSG.MultiFrameCountMax");
     // SAFETY: a map from the capability call, which the caller destroys.
     unsafe { (ngx.destroy)(caps) };
+    // What follows reads nvngx_dlssg.dll's version: outside the NGX lock.
+    drop(_held);
     if old_driver.is_some_and(|v| v != 0) {
         return Err(format!("frame generation needs a newer driver (at least {:?}.{:?})", driver.0, driver.1));
     }
