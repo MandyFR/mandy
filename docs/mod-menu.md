@@ -55,8 +55,10 @@ The other `LEONIDA_MENU_*` variables belong to the F1 settings menu and its laun
   player is in a vehicle, keep the place the title gives. The title's spawn can make its vehicle some updates
   after the call (seen: the first spawn after a vehicle a script spawned, the autopilot mod's at the start,
   whatever the model): a spawn whose kept vehicle id did not change at once is looked at again 30 updates later,
-  in its place in the order asked. Made by then, it is placed as any; if not, the title's spawn is asked again,
-  once, and if that makes nothing either, nothing is moved or entered.
+  in its place in the order asked: the spawns asked after it wait behind it for those updates. Made by then, it
+  is placed as any; if not, the title's spawn is asked again, once, and if that makes nothing either, nothing is
+  moved or entered. A vehicle cheat run from the menu or a script in that wait gives it up: the cheat's vehicle stays, it is
+  not replaced (a cheat typed in game is not seen).
 - Left out: what in-game tests showed does nothing (moon gravity, no traffic, no pedestrians, no random police,
   blackout, strong wind; tried again on 12/11 with the natives' "this frame" forms: the traffic and the city's
   lights stay; the toggles for random trains and boats went with them, not seen to work), and what nothing provides on this base
