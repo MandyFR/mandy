@@ -99,16 +99,26 @@ const PACKAGES: &[Package] = &[
     Package {
         id: "dlss",
         title: "NVIDIA DLSS 310.9.16",
-        detail: "DLSS upscaling for GeForce RTX.",
+        detail: "DLSS upscaling and frame generation for GeForce RTX.",
         folder: "dlss",
         source: Source::Files {
             base: "https://github.com/NVIDIA/DLSS/raw/9981c6350dc58c0ce21f024fd65e31e851c31689/lib/Windows_x86_64/rel",
         },
-        members: &[Member::new(
-            "nvngx_dlss.dll",
-            "",
-            "d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e",
-        )],
+        members: &[
+            Member::new(
+                "nvngx_dlss.dll",
+                "",
+                "d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e",
+            ),
+            // Frame generation must sit beside nvngx_dlss.dll: without it NGX falls back to the
+            // driver's copy, whose 310.2.1 evaluation fails with InvalidParameter on every frame.
+            // Same bytes (git blob 71b8070c) as the Streamline 2.14.16 copy below.
+            Member::new(
+                "nvngx_dlssg.dll",
+                "",
+                "8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7",
+            ),
+        ],
     },
     Package {
         id: "dlss-rr",
@@ -599,6 +609,48 @@ pub fn import(app: &AppHandle, root: &Path, id: &str, files: &[PathBuf]) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_member(dir: &Path, name: &str, body: &[u8]) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(name), body).unwrap();
+    }
+
+    #[test]
+    fn dlss_package_carries_frame_generation_beside_upscaling() {
+        let dlss = lookup("dlss").unwrap();
+        assert_eq!(dlss.folder, "dlss");
+        let dlssg = dlss
+            .members
+            .iter()
+            .find(|member| member.name == "nvngx_dlssg.dll")
+            .expect("nvngx_dlssg.dll belongs to the DLSS runtime");
+        assert!(matches!(dlss.source, Source::Files { .. }));
+        // The same 310.9.16 build the Streamline package installs.
+        let streamline = lookup("streamline").unwrap();
+        let sl_dlssg = streamline
+            .members
+            .iter()
+            .find(|member| member.name == "nvngx_dlssg.dll")
+            .unwrap();
+        assert!(dlssg.sha256.eq_ignore_ascii_case(sl_dlssg.sha256));
+    }
+
+    #[test]
+    fn dlss_install_without_frame_generation_needs_repair() {
+        let temp = tempfile::tempdir().unwrap();
+        let dlss = lookup("dlss").unwrap();
+        // Only the upscaler present (contents are not the real DLL, so it is mismatched too).
+        write_member(&temp.path().join("dlss"), "nvngx_dlss.dll", b"x");
+        let current = status(temp.path(), dlss);
+        assert!(current.status == State::Missing);
+        assert_eq!(current.missing, vec!["nvngx_dlssg.dll"]);
+        assert_eq!(current.mismatched, vec!["nvngx_dlss.dll"]);
+        // Nothing installed: both files are reported missing.
+        let empty = tempfile::tempdir().unwrap();
+        let current = status(empty.path(), dlss);
+        assert!(current.status == State::Missing);
+        assert_eq!(current.missing, vec!["nvngx_dlss.dll", "nvngx_dlssg.dll"]);
+    }
 
     #[test]
     fn commit_creates_nested_runtime_directories() {
