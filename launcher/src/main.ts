@@ -1246,7 +1246,7 @@ function renderRecommendOnPlay(): string {
   const changed = r.settings.filter(line => line.change)
   const items = changed
     .slice(0, 6)
-    .map(line => `<li><span title="${esc(line.key)}">${esc(recommendLabel(line))}</span> →<strong>${esc(line.proposed)}</strong> <span class="mfg-inline-sub">${esc(line.reason)}</span></li>`)
+    .map(line => `<li><span title="${esc(line.key)}">${esc(recommendLabel(line))}</span> → <strong>${esc(line.proposed)}</strong> <span class="mfg-inline-sub">${esc(line.reason)}</span></li>`)
     .join('')
   return `
     <div class="mfg-inline-bar">
