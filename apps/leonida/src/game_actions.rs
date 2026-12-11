@@ -357,7 +357,7 @@ fn lets_model_go(wait: &SpawnWait, asked_again: bool) -> bool {
     wait.requested && !asked_again
 }
 
-/// A spawn the title's spawn made nothing for at once, `kept` the id then: put first in the list again, to be looked
+/// A spawn the title's spawn made nothing for at once, `retry` what its first call keeps: put first in the list again, to be looked
 /// at again [`SPAWN_RETRY_AFTER`] updates after `frame`, and counted pending again (it was counted down when taken),
 /// so the spawns asked after it keep their order and the placing waits for it. False when it was already asked
 /// again: given up, nothing changed.
@@ -946,21 +946,6 @@ impl Game {
         let missing = "the title's code for it was not found";
         match *request {
             Request::Cheat(number) => {
-                if (CHEAT_VEHICLES..CHEAT_VEHICLES + SPAWNS.len() as u32).contains(&number) {
-                    let dropped = {
-                        let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
-                        let mut waits = SPAWN_WAITS.lock().unwrap_or_else(|e| e.into_inner());
-                        drop_retries(&mut waits, &mut spawned.pending)
-                    };
-                    for wait in dropped {
-                        placed::made_nothing(wait.key);
-                        log(&format!("vehicle {:#018x}: not looked at again, a vehicle cheat ran", wait.key));
-                        if wait.requested {
-                            // SAFETY: on the title's thread; SET_MODEL_AS_NO_LONGER_NEEDED takes a model.
-                            let _ = unsafe { self.native(SET_MODEL_AS_NO_LONGER_NEEDED, &[wait.key]) };
-                        }
-                    }
-                }
                 if number >= places::CHEATS {
                     return Err(format!(
                         "cheat {number}: the title's table has {} cheats",
@@ -982,6 +967,25 @@ impl Game {
                 let dispatch: unsafe extern "win64" fn(*const u32) =
                     // SAFETY: the address of the title's dispatcher, found by its pattern.
                     unsafe { std::mem::transmute(dispatch) };
+                // Only once the cheat runs: one its checks turn down leaves the retries waiting.
+                if (CHEAT_VEHICLES..CHEAT_VEHICLES + SPAWNS.len() as u32).contains(&number) {
+                    let dropped = {
+                        let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut waits = SPAWN_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+                        drop_retries(&mut waits, &mut spawned.pending)
+                    };
+                    for wait in dropped {
+                        placed::made_nothing(wait.key);
+                        log(&format!(
+                            "update {frame}: vehicle {:#018x}: not looked at again, vehicle cheat {number} runs",
+                            wait.key
+                        ));
+                        if wait.requested {
+                            // SAFETY: on the title's thread; SET_MODEL_AS_NO_LONGER_NEEDED takes a model.
+                            let _ = unsafe { self.native(SET_MODEL_AS_NO_LONGER_NEEDED, &[wait.key]) };
+                        }
+                    }
+                }
                 // SAFETY: what the title does with a typed cheat: the dispatcher with the cheat's number.
                 unsafe { dispatch(&number) };
                 Ok(format!("cheat {number} run by the title"))
@@ -1346,10 +1350,14 @@ impl Game {
                         ));
                     }
                 },
-                Err(why) => log(&format!(
-                    "update {frame}: vehicle {:#018x} not spawned: {why}; {how}",
-                    wait.key
-                )),
+                Err(why) => {
+                    // Nothing made: the placing waiting for it ends now, not when it gives up.
+                    placed::made_nothing(wait.key);
+                    log(&format!(
+                        "update {frame}: vehicle {:#018x} not spawned: {why}; {how}",
+                        wait.key
+                    ));
+                }
             }
             if lets_model_go(&wait, asked_again) {
                 // SAFETY: as above; SET_MODEL_AS_NO_LONGER_NEEDED takes a model.
@@ -1359,8 +1367,8 @@ impl Game {
     }
 
     /// The title's vehicle spawn with `key`, as its vehicle cheats call it, and whether it made a vehicle; `retry`:
-    /// the id the title kept when a first call made nothing (a vehicle made since was made by that call, late, and
-    /// the title's spawn is not called again).
+    /// what a first call that made nothing keeps, the id the title kept then and whether the player was in a vehicle
+    /// (a vehicle made since was made by that call, late, and the title's spawn is not called again).
     ///
     /// # Safety
     /// On the title's thread, from the deferred call.
@@ -2602,10 +2610,15 @@ mod tests {
     #[test]
     fn a_vehicle_cheat_gives_up_the_spawns_waiting_to_be_looked_at_again() {
         let plain = SpawnWait { key: 1, asked_at: 90, requested: true, retry: None };
+        let other = SpawnWait { key: 3, ..plain };
         let waiting = SpawnWait { key: 2, retry: Some(Retry { kept: Some(0x41), was_in: false }), ..plain };
-        let (mut waits, mut pending) = (VecDeque::from([waiting, plain]), 2);
+        let (mut waits, mut pending) = (VecDeque::from([waiting, plain, other]), 3);
         assert_eq!(drop_retries(&mut waits, &mut pending), vec![waiting]);
-        assert_eq!((pending, waits.into_iter().collect::<Vec<_>>()), (1, vec![plain]), "the others stay, in order");
+        let left: Vec<_> = waits.into_iter().collect();
+        assert_eq!((pending, left), (2, vec![plain, other]), "the others stay, in order");
+        let (mut none, mut pending) = (VecDeque::from([other, plain]), 2);
+        assert!(drop_retries(&mut none, &mut pending).is_empty());
+        assert_eq!((pending, none.into_iter().collect::<Vec<_>>()), (2, vec![other, plain]));
     }
 
     #[test]
