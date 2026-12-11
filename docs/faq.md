@@ -26,6 +26,7 @@ Console titles expect a 16 GB **Unified Memory Architecture (UMA)** where CPU an
 ### 3. How do I go Fullscreen?
 - The game starts in Borderless Fullscreen by default.
 - Press **`Alt + Enter`** at any time in-game to toggle between Borderless Fullscreen and a window; the choice is kept for the next start (also in **`F1` → `Window mode`**).
+- If you had picked a window when it was the default, nothing was saved for it, so the game starts borderless once after the update: pick the window again (**`F1` → `Window mode`** or **`Alt + Enter`**) and it is kept from then on.
 - To always start in a window, set `$env:LEONIDA_DISPLAY_MODE = 'windowed'` (for example inside `Leonida\bin\launch.ps1`).
 
 ---
