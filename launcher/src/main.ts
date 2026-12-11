@@ -759,7 +759,8 @@ function updateChrome(): void {
         : t('Play')
     quickLaunch.innerHTML = `${isRunning ? icons.stop : icons.play}<span>${esc(label)}</span>`
     quickLaunch.classList.toggle('is-running', isRunning)
-    quickLaunch.disabled = stopping || starting || runtimeBusy || updateInstalling || (!isRunning && !ready)
+    quickLaunch.disabled =
+      stopping || starting || runtimeBusy || updateInstalling || (!isRunning && (!ready || recommendBusy))
     quickLaunch.title = !isRunning && !ready ? t('Finish setup on the Play page first') : ''
   }
 
@@ -1204,8 +1205,12 @@ function applyRecommendedLauncherOptions(lines: RecommendLine[]): void {
 }
 
 async function answerRecommend(action: 'apply' | 'decline'): Promise<void> {
-  if (recommendBusy || !recommendReport) return
+  // A running game writes its settings file back when it quits: the answer waits for it to end (or to start).
+  // PLAY in turn waits for the answer (launchProcess), so the game does not read a file being written.
+  if (recommendBusy || !recommendReport || isBusyProcess()) return
   recommendBusy = true
+  if (tab === 'Play') updateQuickGraphics()
+  else updateChrome()
   const lines = recommendReport.settings
   try {
     const report = await invoke<RecommendReport | null>('recommend', { config, action })
@@ -1213,11 +1218,31 @@ async function answerRecommend(action: 'apply' | 'decline'): Promise<void> {
     recommendReport = report
     setNotice(action === 'apply' ? t('Recommended settings applied.') : t('Kept your settings.'))
   } catch (error) {
+    // leonida.exe refused the answer (its last stderr line) or was stopped at the limit, perhaps mid-write: the
+    // launcher options stay as they are and the card is read again from the settings file, so it shows what was
+    // actually written (still up for another try when nothing was).
     setNotice(error, true)
+    await refreshRecommend()
   } finally {
     recommendBusy = false
     if (tab === 'Play') updateQuickGraphics()
+    else updateChrome()
+    if (tab === 'Setup') renderPane()
   }
+}
+
+/** A proposed line's name as the settings pages show it: the launcher option's label (console, budgets), else the
+ * game setting's translated label, else its raw key. */
+function recommendLabel(line: RecommendLine): string {
+  const option =
+    line.launcher_option === 'console' ? 'console'
+    : line.launcher_option === 'stream_budget' ? 'streamBudget'
+    : line.launcher_option === 'card_budget' ? 'cardBudget'
+    : null
+  const field = option ? launchFields.find(f => f.key === option) : undefined
+  if (field) return field.label
+  const label = definitions.get(line.key)?.label
+  return label ? t(label) : line.key
 }
 
 /** Offered once, on a new install the player has not answered yet, when something would change. */
@@ -1227,7 +1252,7 @@ function renderRecommendOnPlay(): string {
   const changed = r.settings.filter(line => line.change)
   const items = changed
     .slice(0, 6)
-    .map(line => `<li><code>${esc(line.key)}</code> → <strong>${esc(line.proposed)}</strong> <span class="mfg-inline-sub">${esc(line.reason)}</span></li>`)
+    .map(line => `<li><span title="${esc(line.key)}">${esc(recommendLabel(line))}</span> → <strong>${esc(line.proposed)}</strong> <span class="mfg-inline-sub">${esc(line.reason)}</span></li>`)
     .join('')
   return `
     <div class="mfg-inline-bar">
@@ -1240,8 +1265,8 @@ function renderRecommendOnPlay(): string {
         </span>
       </div>
       <div class="mfg-inline-actions">
-        <button type="button" class="btn sm" data-action="recommend-decline"${recommendBusy ? ' disabled' : ''}>${esc(t('No thanks'))}</button>
-        <button type="button" class="btn sm primary" data-action="recommend-apply"${recommendBusy ? ' disabled' : ''}>${esc(t('Apply'))}</button>
+        <button type="button" class="btn sm" data-action="recommend-decline"${recommendBusy || process?.active ? ' disabled' : ''}>${esc(t('No thanks'))}</button>
+        <button type="button" class="btn sm primary" data-action="recommend-apply"${recommendBusy || process?.active ? ' disabled' : ''}>${esc(t('Apply'))}</button>
       </div>
     </div>`
 }
@@ -3298,7 +3323,8 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
 
 async function launchProcess(kind: ProcessKind, diagnostic = false): Promise<void> {
   if (isBusyProcess() || runtimeBusy) return
-  if (kind === 'play' && !ready) return
+  // A recommend answer may be writing the settings file the game reads: PLAY waits for it.
+  if (kind === 'play' && (!ready || recommendBusy)) return
   diagnosticArmed = diagnostic && kind === 'play'
   starting = true
   resetLiveMetrics(kind)
@@ -3965,7 +3991,7 @@ function renderGameFiles(): string {
 
 /** Mandy's help tools: Copy my info, Save logs for a bug report, Run in diagnostic mode. */
 function renderHelpTools(): string {
-  const playBlocked = isBusyProcess() || runtimeBusy || updateInstalling || !ready || fileCheckRunning
+  const playBlocked = isBusyProcess() || runtimeBusy || updateInstalling || !ready || fileCheckRunning || recommendBusy
   return `
     <section class="runtimes-header-bar">
       <div class="runtimes-summary">
@@ -5069,6 +5095,8 @@ async function main(): Promise<void> {
       }
       // Prepare the PC's buttons (check files, diagnostic start) follow whether something runs.
       if (tab === 'Setup' && wasActive !== process.active) renderPane()
+      // The recommend card's Apply / No thanks wait for the game to end: redraw them when that changes.
+      if (tab === 'Play' && wasActive !== process.active) updateQuickGraphics()
       updateChrome()
     }),
     listen<LogLine[]>('process-log', ({ payload }) => {

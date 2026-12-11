@@ -293,9 +293,36 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     Ok(child)
 }
 
+/// "Prepare shaders"' arguments: `first-start <game exe>`, the precompile PLAY runs before the title.
+fn shader_args(child: &mut Command, config: &Config) {
+    child.arg("first-start").arg(config.paths.game_dir.join(GAME_EXE));
+}
+
+/// A line (lower case) saying this leonida.exe does not know the shader step: an older build, run in compatibility
+/// mode (`translate --pipelines`) instead.
+fn unknown_prepare_line(lower: &str) -> bool {
+    (lower.contains("first-start") || lower.contains("prepare-shaders"))
+        && (lower.contains("unrecognized subcommand")
+            || lower.contains("unknown command")
+            || lower.contains("unexpected argument")
+            || lower.contains("unknown subcommand"))
+}
+
 /// The child with what PLAY says to the game in its environment (and, for the shader and profile tools, their
 /// arguments too); `prepare_command` adds PLAY's own arguments.
 fn prepare_env(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
+    env_for(config, root, kind, true)
+}
+
+/// PLAY's environment for a question asked of leonida.exe (`fg-tools`, `recommend`), with nothing written: no shader
+/// cache folder made, no bindings.ini created when it is missing (only an existing one is named), the MFG Unlocker's
+/// first-launch menu left as it is.
+fn question_env(config: &Config, root: &Path) -> Result<Command> {
+    env_for(config, root, Kind::Play, false)
+}
+
+/// `prepare_env`'s work; `writes` false leaves every file and folder as it is (`question_env`).
+fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Command> {
     let paths = &config.paths;
     let mut child = command(&paths.leonida_exe);
     child.current_dir(root);
@@ -322,7 +349,9 @@ fn prepare_env(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
     config::validate_path("cacheDir", &paths.cache_dir)?;
     config::validate_path("shaderReplace", &paths.shader_replace)?;
 
-    fs::create_dir_all(&paths.cache_dir).context("Creating the shader cache directory")?;
+    if writes {
+        fs::create_dir_all(&paths.cache_dir).context("Creating the shader cache directory")?;
+    }
     child
         .env("LEONIDA_GAME_DIR", &paths.game_dir)
         .env("LEONIDA_CACHE_DIR", &paths.cache_dir);
@@ -347,14 +376,16 @@ fn prepare_env(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
         );
     };
     child.env("LEONIDA_SHADER_REPLACE", dir);
+    // The data folder for the shader step too: a custom one holds the pipeline cache PLAY reads, so first-start
+    // must fill that one, not the default.
+    let data = config::data_dir(&paths.data_dir)?;
+    child.env("LEONIDA_DATA_DIR", &data);
     if kind == Kind::Shaders {
         return Ok(child);
     }
 
     config::validate_path("bindings", &paths.bindings)?;
-    let data = config::data_dir(&paths.data_dir)?;
     let language = game_language(config, &data);
-    child.env("LEONIDA_DATA_DIR", data);
     let dlss_dir = resolve_runtime_dir(root, &paths.game_dir, "dlss", "nvngx_dlss.dll")
         .unwrap_or_else(|| root.join("dlss"));
     let fsr_dir = resolve_runtime_dir(
@@ -376,19 +407,19 @@ fn prepare_env(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
         Some(paths.bindings.clone())
     } else {
         let candidate = paths.game_dir.join("bindings.ini");
+        let fallback = paths.data_dir.join("bindings.ini");
         if candidate.is_file() {
             Some(candidate)
+        } else if !writes {
+            fallback.is_file().then_some(fallback)
         } else if crate::bindings::save(&candidate, crate::bindings::Bindings::default()).is_ok() {
             Some(candidate)
+        } else if fallback.is_file()
+            || crate::bindings::save(&fallback, crate::bindings::Bindings::default()).is_ok()
+        {
+            Some(fallback)
         } else {
-            let fallback = paths.data_dir.join("bindings.ini");
-            if fallback.is_file()
-                || crate::bindings::save(&fallback, crate::bindings::Bindings::default()).is_ok()
-            {
-                Some(fallback)
-            } else {
-                None
-            }
+            None
         }
     };
     if let Some(bindings) = bindings_file {
@@ -403,7 +434,7 @@ fn prepare_env(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
         // Mandy already configures the unlocker: keep its first-launch menu closed.
         let ini = root.join(MFG_UI_INI);
         let text = fs::read_to_string(&ini).unwrap_or_default();
-        if let Some(seen) = mfg_menu_marked_seen(&text) {
+        if let Some(seen) = mfg_menu_marked_seen(&text).filter(|_| writes) {
             if let Err(error) = fs::write(&ini, seen) {
                 eprintln!("could not write {}: {error}", ini.display());
             }
@@ -466,13 +497,80 @@ fn prepare_env(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
     Ok(child)
 }
 
+/// How long the launcher waits for a question it asks leonida.exe (`fg-tools`, `recommend`) before it gives up.
+const ASK_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The child's output, or None when it has not ended within `limit` (it is then stopped): a question that hangs
+/// leaves its card unshown instead of holding a thread. The pipes are read only until the same limit too: a child
+/// that ended while a process it started still holds them gives what was read by then.
+fn output_within(child: &mut Command, limit: Duration) -> std::io::Result<Option<std::process::Output>> {
+    let mut running = child.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let (done, finished) = mpsc::channel();
+    let stdout = read_pipe(running.stdout.take(), done.clone());
+    let stderr = read_pipe(running.stderr.take(), done);
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        match running.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(error) => {
+                // Not left running behind the error.
+                let _ = running.kill();
+                let _ = running.wait();
+                return Err(error);
+            }
+        }
+        if Instant::now() >= deadline {
+            let _ = running.kill();
+            let _ = running.wait();
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    // Both readers reach the pipe's end once every process holding it has ended, but not past the limit: the
+    // readers left behind end on their own when the last holder does.
+    for _ in 0..2 {
+        if finished.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_err() {
+            break;
+        }
+    }
+    let taken = |bytes: &Arc<Mutex<Vec<u8>>>| bytes.lock().map(|b| b.clone()).unwrap_or_default();
+    Ok(Some(std::process::Output { status, stdout: taken(&stdout), stderr: taken(&stderr) }))
+}
+
+/// Reads `pipe` on its own thread into the returned buffer, as it comes, and says on `done` when it reached the end.
+fn read_pipe(pipe: Option<impl Read + Send + 'static>, done: mpsc::Sender<()>) -> Arc<Mutex<Vec<u8>>> {
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&bytes);
+    thread::spawn(move || {
+        if let Some(mut pipe) = pipe {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => match sink.lock() {
+                        Ok(mut buffer) => buffer.extend_from_slice(&chunk[..n]),
+                        Err(_) => break,
+                    },
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        }
+        let _ = done.send(());
+    });
+    bytes
+}
+
 /// What the game would find for frame generation with PLAY's settings: `leonida.exe fg-tools --json` run with
 /// the same environment (the card, an MFG Unlocker or OptiScaler found beside it, what is chosen and why). None
 /// when this leonida.exe has no such command (an older build) or its answer is not JSON.
 pub fn fg_tools(config: &Config, root: &Path) -> Result<Option<serde_json::Value>> {
-    let mut child = prepare_env(config, root, Kind::Play)?;
+    let mut child = question_env(config, root)?;
     child.current_dir(root).env("NO_COLOR", "1").arg("fg-tools").arg("--json");
-    let out = child.stdin(std::process::Stdio::null()).output().context("Starting leonida.exe fg-tools")?;
+    let Some(out) = output_within(&mut child, ASK_LIMIT).context("Starting leonida.exe fg-tools")? else {
+        return Ok(None);
+    };
     if !out.status.success() {
         return Ok(None);
     }
@@ -481,24 +579,55 @@ pub fn fg_tools(config: &Config, root: &Path) -> Result<Option<serde_json::Value
 
 /// `leonida.exe recommend <game exe>`: the settings that work best on this PC beside what is set now (JSON), with
 /// PLAY's environment so it reads the same settings file. `action` "apply" writes the proposed lines, "decline"
-/// notes the player's no; anything else only reads. None when this leonida.exe has no such command.
+/// notes the player's no; anything else only reads. None when this leonida.exe has no such command. An answer
+/// (apply or decline) that fails or does not end is an error (leonida.exe's last stderr line, or the limit), so the
+/// launcher does not report it as done. It is not proof that nothing was written: an answer stopped at the limit
+/// may have written part of the file, which the launcher reads again.
 pub fn recommend(config: &Config, root: &Path, action: &str) -> Result<Option<serde_json::Value>> {
-    let mut child = prepare_env(config, root, Kind::Play)?;
+    let mut child = question_env(config, root)?;
     child.current_dir(root).env("NO_COLOR", "1").arg("recommend").arg(config.paths.game_dir.join(GAME_EXE));
-    match action {
-        "apply" => {
-            child.arg("--apply");
-        }
-        "decline" => {
-            child.arg("--decline");
-        }
-        _ => {}
+    let answer = match action {
+        "apply" => Some("--apply"),
+        "decline" => Some("--decline"),
+        _ => None,
+    };
+    if let Some(flag) = answer {
+        child.arg(flag);
     }
-    let out = child.stdin(std::process::Stdio::null()).output().context("Starting leonida.exe recommend")?;
+    let Some(out) = output_within(&mut child, ASK_LIMIT).context("Starting leonida.exe recommend")? else {
+        if let Some(flag) = answer {
+            anyhow::bail!("leonida.exe recommend {flag} did not answer within {} s", ASK_LIMIT.as_secs());
+        }
+        return Ok(None);
+    };
     if !out.status.success() {
+        if let Some(flag) = answer {
+            return Err(answer_failed(flag, out.status.code(), &out.stderr));
+        }
         return Ok(None);
     }
     Ok(parse_report(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// The last non-empty line of a child's stderr.
+fn last_stderr_line(stderr: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
+}
+
+/// The error of a recommend answer that leonida.exe refused: its last stderr line, else its exit code.
+fn answer_failed(flag: &str, code: Option<i32>, stderr: &[u8]) -> anyhow::Error {
+    match last_stderr_line(stderr) {
+        Some(line) => anyhow::anyhow!("leonida.exe recommend {flag} failed: {line}"),
+        None => match code {
+            Some(code) => anyhow::anyhow!("leonida.exe recommend {flag} failed (exit code {code})"),
+            None => anyhow::anyhow!("leonida.exe recommend {flag} failed"),
+        },
+    }
 }
 
 /// A report printed as one JSON object, possibly over several lines and after log lines: from the first line that
@@ -881,7 +1010,7 @@ impl Runner {
                 // The real precompile: the game's shaders translated and every pipeline of the shipped list made,
                 // as PLAY does before the title (`run` calls the same step). An older build without it falls back
                 // below.
-                first.arg("first-start").arg(config.paths.game_dir.join(GAME_EXE));
+                shader_args(&mut first, config);
             }
             Kind::Profile => {
                 first.args([NV_PROFILE, "--check"]);
@@ -977,11 +1106,7 @@ impl Runner {
                 {
                     fault.push(line.text.trim().trim_start_matches("leonida: ").to_owned());
                 }
-                unknown_prepare |= (lower.contains("first-start") || lower.contains("prepare-shaders"))
-                    && (lower.contains("unrecognized subcommand")
-                        || lower.contains("unknown command")
-                        || lower.contains("unexpected argument")
-                        || lower.contains("unknown subcommand"));
+                unknown_prepare |= unknown_prepare_line(&lower);
                 if first_start_note(&line.text) && !precompile_end(&line.text) {
                     update = Some(format!("@note {}", line.text.trim()));
                 } else if precompile_end(&line.text) {
@@ -1228,6 +1353,85 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_recommend_answer_carries_the_last_stderr_line() {
+        let error = answer_failed("--apply", Some(1), b"INFO reading settings\r\nerror: settings.ini is read-only\r\n\r\n");
+        assert_eq!(error.to_string(), "leonida.exe recommend --apply failed: error: settings.ini is read-only");
+        let error = answer_failed("--decline", Some(2), b"  \n");
+        assert_eq!(error.to_string(), "leonida.exe recommend --decline failed (exit code 2)");
+        assert_eq!(last_stderr_line(b""), None);
+    }
+
+    /// A child that waits about `seconds` and prints nothing to stderr.
+    fn sleeper(seconds: u32) -> Command {
+        #[cfg(windows)]
+        {
+            let mut child = Command::new("ping");
+            child.args(["-n", &(seconds + 1).to_string(), "127.0.0.1"]);
+            child
+        }
+        #[cfg(not(windows))]
+        {
+            let mut child = Command::new("sleep");
+            child.arg(seconds.to_string());
+            child
+        }
+    }
+
+    /// A child that prints "hello" and ends at once.
+    fn greeter() -> Command {
+        #[cfg(windows)]
+        {
+            let mut child = Command::new("cmd");
+            child.args(["/C", "echo hello"]);
+            child
+        }
+        #[cfg(not(windows))]
+        {
+            let mut child = Command::new("sh");
+            child.args(["-c", "echo hello"]);
+            child
+        }
+    }
+
+    #[test]
+    fn a_question_that_does_not_end_is_stopped_at_the_limit() {
+        let start = Instant::now();
+        let out = output_within(&mut sleeper(30), Duration::from_millis(200)).unwrap();
+        assert!(out.is_none(), "stopped, no answer");
+        assert!(start.elapsed() < Duration::from_secs(5), "returned at the limit, not when the child ended: {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn a_process_left_holding_the_pipes_does_not_hold_the_answer_past_the_limit() {
+        // The shell ends at once; the sleeper it starts in the background keeps its stdout and stderr open.
+        #[cfg(windows)]
+        let mut child = {
+            let mut child = Command::new("cmd");
+            child.args(["/C", "echo hello & start /B ping -n 11 127.0.0.1 >nul"]);
+            child
+        };
+        #[cfg(not(windows))]
+        let mut child = {
+            let mut child = Command::new("sh");
+            child.args(["-c", "echo hello; sleep 10 &"]);
+            child
+        };
+        let start = Instant::now();
+        let out = output_within(&mut child, Duration::from_secs(1)).unwrap().expect("the shell ended");
+        assert!(start.elapsed() < Duration::from_secs(5), "held until the sleeper ended: {:?}", start.elapsed());
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello");
+    }
+
+    #[test]
+    fn a_question_that_ends_gives_its_output() {
+        let out = output_within(&mut greeter(), Duration::from_secs(20)).unwrap().expect("ended within the limit");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello");
+        assert!(out.stderr.is_empty());
+    }
+
+    #[test]
     fn cpp_exceptions_show_what_was_thrown() {
         let tail = "unhandled exception 0xe06d7363 at KERNELBASE.dll+0xc569a (C++ .J = 0x887e0003 thrown)\ntitle said: D3D12 XDXR Error:";
         let message = diagnose_exit_code(Kind::Play, Some(0xE06D_7363_u32 as i32), tail);
@@ -1398,6 +1602,181 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             env[std::ffi::OsStr::new("LEONIDA_DLSS_INT8_DIR")],
             Some(runtime.as_os_str())
         );
+    }
+
+    /// A launcher folder (`bin`, with shader-replace), a game folder with its executable and a data folder under
+    /// `temp`, and the config naming them.
+    fn fixture(temp: &Path) -> (PathBuf, PathBuf, PathBuf, Config) {
+        let root = temp.join("bin");
+        let game = temp.join("game");
+        let data = temp.join("data");
+        for dir in [&game, &data, &root.join("shader-replace")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let config = Config {
+            paths: config::Paths {
+                game_dir: game.clone(),
+                leonida_exe: root.join("leonida.exe"),
+                data_dir: data.clone(),
+                cache_dir: temp.join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        (root, game, data, config)
+    }
+
+    fn args(child: &Command) -> Vec<String> {
+        child.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect()
+    }
+
+    fn env_value(child: &Command, name: &str) -> Option<String> {
+        child
+            .get_envs()
+            .find(|(key, _)| key.to_str() == Some(name))
+            .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+    }
+
+    #[test]
+    fn play_arguments_are_exactly_runs() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, game, _, mut config) = fixture(temp.path());
+        let exe = game.join(GAME_EXE).to_string_lossy().into_owned();
+
+        config.launch.console = "series-x".into();
+        config.launch.skip_intro = false;
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert_eq!(args(&child), ["run", exe.as_str(), "--execute", "--console", "series-x", "--"]);
+
+        config.launch.stream_budget = Some(3000);
+        config.launch.card_budget = Some(1200);
+        config.launch.skip_intro = true;
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert_eq!(
+            args(&child),
+            [
+                "run", exe.as_str(), "--execute", "--console", "series-x", "--stream-budget", "3000", "--card-budget", "1200",
+                "--", "-skipToIIS",
+            ]
+        );
+    }
+
+    #[test]
+    fn mfg_unlocker_off_is_said_to_the_game() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, _, _, mut config) = fixture(temp.path());
+        config.launch.use_mfg_unlocker = false;
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert_eq!(env_value(&child, "LEONIDA_MFG_UNLOCKER").as_deref(), Some("0"));
+
+        // On but not found (no Streamline here): left unset, the game reports it.
+        config.launch.use_mfg_unlocker = true;
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert_eq!(env_value(&child, "LEONIDA_MFG_UNLOCKER"), None);
+    }
+
+    #[test]
+    fn prepare_shaders_runs_first_start_with_plays_data_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, game, _, mut config) = fixture(temp.path());
+        let custom = temp.path().join("custom-data");
+        config.paths.data_dir = custom.clone();
+        let mut child = prepare_command(&config, &root, Kind::Shaders).unwrap();
+        shader_args(&mut child, &config);
+        assert_eq!(args(&child), ["first-start".to_owned(), game.join(GAME_EXE).to_string_lossy().into_owned()]);
+        let play = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert_eq!(env_value(&child, "LEONIDA_DATA_DIR"), Some(custom.to_string_lossy().into_owned()));
+        assert_eq!(env_value(&child, "LEONIDA_DATA_DIR"), env_value(&play, "LEONIDA_DATA_DIR"));
+    }
+
+    #[test]
+    fn an_older_build_without_first_start_is_recognised() {
+        for line in [
+            "error: unrecognized subcommand 'first-start'",
+            "error: unexpected argument 'first-start' found",
+            "unknown command: first-start",
+            "error: unknown subcommand 'prepare-shaders'",
+        ] {
+            assert!(unknown_prepare_line(&line.to_ascii_lowercase()), "{line}");
+        }
+        for line in [
+            "error: unrecognized subcommand 'fg-tools'",
+            "first-start: 1200 pipelines ready",
+            "pipelines 10/20 (first-start)",
+        ] {
+            assert!(!unknown_prepare_line(&line.to_ascii_lowercase()), "{line}");
+        }
+    }
+
+    /// Every file and folder under `dir`, for a before/after comparison.
+    fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut found = Vec::new();
+        let mut stack = vec![dir.to_owned()];
+        while let Some(at) = stack.pop() {
+            for entry in fs::read_dir(&at).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    found.push((path.clone(), Vec::new()));
+                    stack.push(path);
+                } else {
+                    found.push((path.clone(), fs::read(&path).unwrap()));
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn questions_write_nothing_play_does() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("bin");
+        let game = temp.path().join("game");
+        let data = temp.path().join("data");
+        for dir in [&game, &data, &root.join("shader-replace"), &root.join("mfg"), &root.join("streamline")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        fs::write(root.join("mfg").join("MFGUnlocker.dll"), b"dll").unwrap();
+        fs::write(root.join("streamline").join("sl.interposer.dll"), b"dll").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game.clone(),
+                leonida_exe: root.join("leonida.exe"),
+                data_dir: data.clone(),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        config.launch.use_mfg_unlocker = true;
+
+        let before = tree(temp.path());
+        let child = question_env(&config, &root).unwrap();
+        assert_eq!(tree(temp.path()), before, "a question leaves the folders as they were");
+        // env_value, not get_envs: a LEONIDA_ variable of this machine's own is listed there too, as removed.
+        assert_eq!(env_value(&child, "LEONIDA_MNK_BINDINGS"), None, "no bindings.ini to name");
+        assert_eq!(
+            env_value(&child, "LEONIDA_MFG_UNLOCKER"),
+            Some(root.join("mfg").join("MFGUnlocker.dll").to_string_lossy().into_owned()),
+            "the same unlocker as PLAY"
+        );
+
+        // An existing bindings.ini is named, as PLAY names it.
+        fs::write(data.join("bindings.ini"), b"").unwrap();
+        let child = question_env(&config, &root).unwrap();
+        assert_eq!(
+            env_value(&child, "LEONIDA_MNK_BINDINGS"),
+            Some(data.join("bindings.ini").to_string_lossy().into_owned())
+        );
+        fs::remove_file(data.join("bindings.ini")).unwrap();
+
+        // PLAY itself still makes what the game needs.
+        prepare_env(&config, &root, Kind::Play).unwrap();
+        assert!(game.join("bindings.ini").is_file());
+        assert!(root.join(MFG_UI_INI).is_file());
+        assert!(temp.path().join("cache").is_dir());
     }
 
     #[test]
