@@ -66,6 +66,10 @@ pub(crate) struct Shadow {
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
+    /// The taken buffers (`crate::wcheap`) the pages noted in `copied` were
+    /// copied around ([`Shadow::takes_noted`]), as `[start, end)`. Locked
+    /// inside `copied`'s lock.
+    around: Mutex<Vec<(usize, usize)>>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -1979,6 +1983,7 @@ impl Shadow {
             start,
             len,
             copied: Mutex::new(vec![0; pages as usize]),
+            around: Mutex::default(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             flights: Mutex::default(),
@@ -2977,8 +2982,8 @@ impl Shadow {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let first = pieces[0].0 / PAGE;
         let last = (pieces[pieces.len() - 1].1 - 1) / PAGE;
-        let takes = self.takes_in((first * PAGE).max(start), ((last + 1) * PAGE).min(end));
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let takes = self.takes_noted((first * PAGE).max(start), ((last + 1) * PAGE).min(end), &mut copied);
         let mut writes = written.iter().skip_while(|&&(p, _)| p < first).peekable();
         // Per page of the pieces: stale, and why.
         let mut stale: Vec<Option<bool>> = Vec::with_capacity(last + 1 - first);
@@ -2995,11 +3000,6 @@ impl Shadow {
                 stale.push(Some(*at == 0));
                 if (page * PAGE).max(start) >= span.0 && ((page + 1) * PAGE).min(end) <= span.1 {
                     *at = now;
-                }
-                // As in [`Shadow::copy_stale`]: a page over a taken buffer
-                // is never noted copied.
-                if meets_any(&takes, (page * PAGE).max(start), ((page + 1) * PAGE).min(end)) {
-                    *at = 0;
                 }
             } else {
                 stale.push(None);
@@ -3020,7 +3020,7 @@ impl Shadow {
                 if is_stale {
                     run.get_or_insert(page);
                 } else if let Some(r) = run.take() {
-                    bytes += self.copy((r * PAGE).max(a), (page * PAGE).min(b));
+                    bytes += self.copy_around((r * PAGE).max(a), (page * PAGE).min(b), &takes);
                 }
             }
         }
@@ -3072,8 +3072,8 @@ impl Shadow {
     /// asking), whole pages within the buffer.
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
         let base = self.start as usize / PAGE;
-        let takes = self.takes_in(from, to);
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let takes = self.takes_noted(from, to, &mut copied);
         let mut writes = written.iter().peekable();
         let (mut bytes, mut run) = (0, None);
         let last = (to - 1) / PAGE;
@@ -3099,20 +3099,14 @@ impl Shadow {
                 if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
                     *at = now;
                 }
-                // A page with bytes of a taken buffer, which the copy
-                // leaves alone: noted never copied, so once the buffer is
-                // given back the next refresh copies all of it.
-                if meets_any(&takes, (page * PAGE).max(start), ((page + 1) * PAGE).min(end)) {
-                    *at = 0;
-                }
                 run.get_or_insert(page);
             } else if let Some(first) = run.take() {
-                bytes += self.copy((first * PAGE).max(from), (page * PAGE).min(to));
+                bytes += self.copy_around((first * PAGE).max(from), (page * PAGE).min(to), &takes);
             }
         }
         // Cut to the range: next to it shaders may be writing the copy.
         if let Some(first) = run {
-            bytes += self.copy((first * PAGE).max(from), ((last + 1) * PAGE).min(to));
+            bytes += self.copy_around((first * PAGE).max(from), ((last + 1) * PAGE).min(to), &takes);
         }
         bytes
     }
@@ -3126,28 +3120,37 @@ impl Shadow {
     /// span held 8 taken buffers no ask read: each refresh read them (3.3
     /// MB, a stale-read error each time). Returns the bytes copied.
     fn copy(&self, from: usize, to: usize) -> usize {
+        self.copy_around(from, to, &self.takes_in(from, to))
+    }
+
+    /// [`Shadow::copy`] around `takes`, the taken buffers there in address
+    /// order (others of them may lie outside `[from, to)`).
+    fn copy_around(&self, from: usize, to: usize, takes: &[(usize, usize)]) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
-        if from >= to {
-            return 0;
-        }
-        let takes = self.takes_in(from, to);
-        if takes.is_empty() {
-            return self.copy_title(from, to);
-        }
         let (mut at, mut copied, mut left) = (from, 0, 0);
-        for (a, b) in takes {
+        for &(a, b) in takes {
             let (a, b) = (a.max(from), b.min(to));
-            if a > at {
+            if a >= b {
+                continue;
+            }
+            if at < a {
                 copied += self.copy_title(at, a);
             }
-            left += b.saturating_sub(a.max(at));
-            at = at.max(b);
+            left += b - a;
+            at = b;
         }
         if at < to {
             copied += self.copy_title(at, to);
         }
-        crate::regions::skipped(left);
+        if left > 0 {
+            crate::regions::skipped(left);
+            // Bytes the title gave a buffer of its own: likely read, where
+            // a window's lie between its asks.
+            if !self.window {
+                crate::regions::buffer_over_taken(from, to - from, start, end - start);
+            }
+        }
         copied
     }
 
@@ -3169,10 +3172,37 @@ impl Shadow {
     /// alone; none for a copy of memory the GPU owns, which nothing copies
     /// into.
     fn takes_in(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
-        if self.owned || from >= to || !crate::regions::touches_taken(from, to - from) {
+        if self.owned || from >= to {
             return Vec::new();
         }
         crate::regions::taken_spans(from, to - from)
+    }
+
+    /// [`Shadow::takes_in`] of `[from, to)` (inside the buffer) for a
+    /// refresh that notes pages there in `copied`: the pages are noted as
+    /// any other though the bytes of these buffers are left alone, and the
+    /// buffers kept in `around`. The pages of one kept by an earlier
+    /// refresh and given back since are noted never copied here, so the
+    /// refresh that asks copies all of them. (Never to note the pages while
+    /// the buffers are taken would copy what lies beside them again at
+    /// every refresh, written or not, and have [`Shadow::stale_why`] say so.)
+    fn takes_noted(&self, from: usize, to: usize, copied: &mut [u64]) -> Vec<(usize, usize)> {
+        let takes = self.takes_in(from, to);
+        let mut around = self.around.lock().unwrap_or_else(|e| e.into_inner());
+        if takes.is_empty() && around.is_empty() {
+            return takes;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        around.retain(|span| {
+            let outside = span.1 <= from || span.0 >= to;
+            if !outside && takes.binary_search(span).is_err() {
+                let (first, last) = (span.0.max(start) / PAGE, (span.1.min(end) - 1) / PAGE);
+                copied[first - start / PAGE..=last - start / PAGE].fill(0);
+            }
+            outside
+        });
+        around.extend_from_slice(&takes);
+        takes
     }
 
     /// At submission, the ranges of title memory a submission's lists read
@@ -3615,11 +3645,6 @@ fn keep(answer: Kept) {
     });
 }
 
-/// Whether one of `spans` (`[start, end)`) shares a byte with `[lo, hi)`.
-fn meets_any(spans: &[(usize, usize)], lo: usize, hi: usize) -> bool {
-    spans.iter().any(|&(a, b)| a < hi && lo < b)
-}
-
 /// How the layer registers a title buffer (`crate::wcheap::registering`).
 pub(crate) enum Registered {
     /// Mirrored, as any title memory.
@@ -3751,11 +3776,6 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
                 }
                 stale.extend(gone);
             }
-        }
-        // Not taken itself, over a taken buffer: its copy leaves that
-        // buffer's bytes alone (`Shadow::copy`); counted, said once.
-        if take.is_none() && crate::regions::touches_taken(start as usize, len as usize) {
-            crate::regions::refused(crate::regions::Refused::BufferOver, start as usize, len as usize);
         }
         let (taken, upload, object) = match class {
             Registered::Mirrored => (false, false, None),
@@ -5045,9 +5065,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     }
     // Partly over a taken buffer (`crate::wcheap`): mirrored as any window,
     // around that buffer (`Shadow::copy` leaves its bytes alone; counted).
-    // That is wrong only for an ask that reads them: an ask inside a buffer gets the buffer's copy
-    // (`lookup`), and a view through the window reads its own range alone,
-    // so only an ask whose reach meets the taken buffer is said as an error.
+    // That is wrong only for an ask that reads them: an ask inside a buffer
+    // gets the buffer's copy (`lookup`), and a view through the window
+    // reads its own range alone, so only an ask whose reach meets the taken
+    // buffer is said as an error.
     if crate::regions::touches_taken(start as usize, len as usize) {
         crate::regions::window_over_taken(
             address as usize,
@@ -5630,5 +5651,184 @@ mod take_tests {
         unregister(OVER.0, BASE);
         assert!(!takeable, "the take is in memory buffers are taken in");
         assert!(!kept, "the buffer over the take is still registered");
+    }
+}
+
+/// The refreshes of a copy of title memory with taken buffers in it
+/// (`crate::wcheap`), as a window outside buffers has them.
+#[cfg(test)]
+mod around_takes_tests {
+    use std::ffi::c_void;
+
+    use windows::core::Interface;
+
+    use super::*;
+    use crate::regions::{take, untake};
+
+    const PAGES: usize = 4;
+    const LEN: usize = PAGES * PAGE;
+    /// What title memory holds, and what the copy held before.
+    const TITLE: u8 = 0xAA;
+    const OLD: u8 = 0x11;
+
+    /// A host buffer nothing calls: its drop alone, the third method.
+    type Methods = [unsafe extern "system" fn(*mut c_void) -> u32; 3];
+    static METHODS: Methods = [nothing; 3];
+    static OBJECT: &Methods = &METHODS;
+
+    unsafe extern "system" fn nothing(_: *mut c_void) -> u32 {
+        1
+    }
+
+    /// Title memory of [`PAGES`] whole pages and a window's copy of it, in
+    /// a buffer of the test's.
+    struct Window {
+        title: *mut u8,
+        held: Box<[u8]>,
+        copy: Shadow,
+    }
+
+    impl Window {
+        const LAYOUT: std::alloc::Layout = match std::alloc::Layout::from_size_align(LEN, PAGE) {
+            Ok(layout) => layout,
+            Err(_) => panic!(),
+        };
+
+        fn new() -> Window {
+            // SAFETY: a layout of some bytes.
+            let title = unsafe { std::alloc::alloc(Self::LAYOUT) };
+            assert!(!title.is_null());
+            // SAFETY: the memory just made, of that many bytes.
+            unsafe { title.write_bytes(TITLE, LEN) };
+            let mut held = vec![OLD; LEN].into_boxed_slice();
+            // SAFETY: an object whose only method called is its release.
+            let buffer = unsafe { ID3D12Resource::from_raw((&raw const OBJECT).cast_mut().cast()) };
+            let mut copy = Shadow::new(buffer, held.as_mut_ptr(), 0, title as u64, LEN as u64);
+            copy.window = true;
+            Window { title, held, copy }
+        }
+
+        fn at(&self, offset: usize) -> usize {
+            self.title as usize + offset
+        }
+
+        /// A refresh of the whole copy as asking `now`, the pages `written`
+        /// (each with the asking that found it so) written by the title:
+        /// the bytes it copied.
+        fn refresh(&self, now: u64, written: &[(usize, u64)]) -> usize {
+            let written: Vec<(usize, u64)> = written.iter().map(|&(p, w)| (self.at(0) / PAGE + p, w)).collect();
+            self.copy.copy_stale(self.at(0), self.at(LEN), now, &written)
+        }
+
+        /// The stretches of the copy that hold what it held before.
+        fn old(&self) -> Vec<(usize, usize)> {
+            let mut out: Vec<(usize, usize)> = Vec::new();
+            for at in 0..LEN {
+                // SAFETY: the copy's memory, which no other thread writes.
+                match unsafe { self.held.as_ptr().add(at).read_volatile() } {
+                    TITLE => {}
+                    OLD => match out.last_mut() {
+                        Some(last) if last.1 == at => last.1 = at + 1,
+                        _ => out.push((at, at + 1)),
+                    },
+                    other => panic!("{other:#x} at {at:#x}"),
+                }
+            }
+            out
+        }
+    }
+
+    impl Drop for Window {
+        fn drop(&mut self) {
+            // SAFETY: made in `new` with this layout.
+            unsafe { std::alloc::dealloc(self.title, Self::LAYOUT) };
+        }
+    }
+
+    /// A refresh of a range that taken buffers lie in copies around them:
+    /// several in a page, over the edge of two, at the range's end.
+    #[test]
+    fn a_refresh_leaves_the_bytes_of_taken_buffers_alone() {
+        let w = Window::new();
+        let takes = [
+            (0x100, 0x258),
+            (0x300, 0x310),
+            (PAGE + 0x8000, 2 * PAGE + 0x10),
+            (LEN - 0x40, LEN),
+        ];
+        for (a, b) in takes {
+            assert!(take(w.at(a), b - a));
+        }
+        let copied = w.refresh(1, &[]);
+        for (a, _) in takes {
+            assert!(untake(w.at(a)));
+        }
+        assert_eq!(w.old(), takes);
+        assert_eq!(copied, LEN - takes.iter().map(|t| t.1 - t.0).sum::<usize>());
+    }
+
+    /// The same through the pieces of a refresh beside final ranges.
+    #[test]
+    fn a_refresh_in_pieces_leaves_the_bytes_of_taken_buffers_alone() {
+        let w = Window::new();
+        let (a, b) = (0x8000, PAGE + 0x8000);
+        assert!(take(w.at(a), b - a));
+        let pieces = [(w.at(0), w.at(0x9000)), (w.at(0xa000), w.at(LEN))];
+        let copied = w.copy.copy_stale_pieces(&pieces, (w.at(0), w.at(LEN)), 1, &[]);
+        assert!(untake(w.at(a)));
+        assert_eq!(w.old(), [(a, b)]);
+        assert_eq!(copied, LEN - (b - a));
+        // Given back: its pages are copied whole though nothing wrote them.
+        assert_eq!(w.copy.copy_stale_pieces(&[(w.at(0), w.at(LEN))], (w.at(0), w.at(LEN)), 2, &[]), 2 * PAGE);
+        assert_eq!(w.old(), []);
+    }
+
+    /// A taken buffer given back: the next refresh copies its pages, though
+    /// the title wrote none of them since the last one; the other pages are
+    /// not copied again.
+    #[test]
+    fn a_buffer_given_back_is_copied_by_the_next_refresh() {
+        let w = Window::new();
+        let (a, b) = (PAGE + 0x100, PAGE + 0x400);
+        assert!(take(w.at(a), b - a));
+        w.refresh(1, &[]);
+        assert_eq!(w.old(), [(a, b)]);
+        assert!(untake(w.at(a)));
+        assert_eq!(w.refresh(2, &[]), PAGE);
+        assert_eq!(w.old(), []);
+        assert_eq!(w.refresh(3, &[]), 0);
+    }
+
+    /// The same when another buffer has been taken over a part of it
+    /// meanwhile: what is taken no more is copied.
+    #[test]
+    fn what_a_smaller_take_leaves_is_copied() {
+        let w = Window::new();
+        let (a, b) = (PAGE - 0x100, PAGE + 0x400);
+        assert!(take(w.at(a), b - a));
+        w.refresh(1, &[]);
+        assert!(untake(w.at(a)));
+        assert!(take(w.at(a), 0x80));
+        assert_eq!(w.refresh(2, &[]), 2 * PAGE - 0x80);
+        assert!(untake(w.at(a)));
+        assert_eq!(w.old(), [(a, a + 0x80)]);
+        w.refresh(3, &[]);
+        assert_eq!(w.old(), []);
+    }
+
+    /// The pages around a taken buffer are copied again only when the title
+    /// writes them, as any page: a taken buffer costs a refresh nothing.
+    #[test]
+    fn the_pages_around_a_taken_buffer_are_copied_once() {
+        let w = Window::new();
+        let (a, b) = (PAGE + 0x100, PAGE + 0x400);
+        assert!(take(w.at(a), b - a));
+        w.refresh(1, &[]);
+        assert_eq!(w.refresh(2, &[]), 0);
+        // Written since the first refresh.
+        assert_eq!(w.refresh(3, &[(1, 3)]), PAGE - (b - a));
+        assert_eq!(w.refresh(4, &[(1, 3)]), 0);
+        assert!(untake(w.at(a)));
+        assert_eq!(w.old(), [(a, b)]);
     }
 }

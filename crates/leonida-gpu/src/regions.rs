@@ -424,10 +424,10 @@ impl OwnedIndex {
 
     fn taken_spans(&self, at: usize, len: usize) -> Vec<(usize, usize)> {
         let end = at.saturating_add(len.max(1));
-        if let Some(snap) = self.fast.snapshot() {
-            if snap.taken_count == 0 || !(snap.taken_min < end && at < snap.taken_max) {
-                return Vec::new();
-            }
+        if let Some(snap) = self.fast.snapshot()
+            && (snap.taken_count == 0 || !(snap.taken_min < end && at < snap.taken_max))
+        {
+            return Vec::new();
         }
         let mut spans: Vec<(usize, usize)> = meeting(&self.read().map, at, end)
             .filter(|r| r.2 == Owner::Taken)
@@ -1599,9 +1599,9 @@ pub(crate) fn into(to: usize, len: usize) {
 /// What still went through title memory where the GPU
 /// owns it, by kind ([`REFUSED_WORDS`]): left undone, or done as before
 /// where nothing else can be. Counted in every build, said once each.
-pub(crate) static REFUSED: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+pub(crate) static REFUSED: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
-const REFUSED_WORDS: [&str; 10] = [
+const REFUSED_WORDS: [&str; 9] = [
     "rectangle lists whose vertices lie in it not drawn",
     "read backs into it not made (a pitch or offset the host cannot copy to)",
     "bottom-of-pipe writes into it made in title memory only",
@@ -1611,8 +1611,6 @@ const REFUSED_WORDS: [&str; 10] = [
     "windows of title memory made partly over a taken buffer (mirrored around it: the copy leaves its bytes alone)",
     "windows of title memory already over a buffer when it was taken (from then on mirrored around it)",
     "title copies partly over it made in title memory (a side neither wholly the GPU's nor wholly not)",
-    "title buffers registered over a taken buffer without being taken (mirrored around it: the copy leaves its \
-     bytes alone)",
 ];
 
 /// Kinds of [`REFUSED`].
@@ -1630,9 +1628,6 @@ pub(crate) enum Refused {
     WindowBefore,
     /// A title copy with a side partly in memory the GPU owns.
     CopyPart,
-    /// A title buffer registered over a taken buffer without being taken
-    /// itself (`crate::shadow::register`).
-    BufferOver,
 }
 
 /// Something of kind `kind` at `[at, at + len)` went through title memory
@@ -1677,8 +1672,9 @@ pub(crate) static WINDOW_READS_TAKEN: AtomicU64 = AtomicU64::new(0);
 
 /// An ask of `[at, at + len)` made at `asker`, through the window
 /// `[start, start + bytes)` of title memory outside buffers, reads part of
-/// a taken buffer: on the card it gets title memory's bytes there, not
-/// what the GPU wrote into the buffer. Counted, and said as an error, the
+/// a taken buffer: on the card it gets the window's bytes there, left alone
+/// since the buffer was taken ([`skipped`]), not what the GPU wrote into
+/// the buffer. Counted, and said as an error, the
 /// first [`SAID_EACH`] one by one with the buffers met and the frame.
 #[cold]
 pub(crate) fn ask_reaches_taken(at: usize, len: usize, start: usize, bytes: usize, asker: &'static std::panic::Location<'static>) {
@@ -1693,8 +1689,8 @@ pub(crate) fn ask_reaches_taken(at: usize, len: usize, start: usize, bytes: usiz
             frame = crate::frame::current(),
             buffers = %taken_met(at, len),
             "memory the GPU owns: an ask through a window of title memory outside buffers reads part of a \
-             buffer the GPU owns: it gets title memory's bytes there, not what the GPU holds (the first 16 \
-             said, then each that doubles the count)"
+             buffer the GPU owns: it gets older bytes there, not what the GPU holds (the first 16 said, then \
+             each that doubles the count)"
         );
     }
 }
@@ -1762,6 +1758,29 @@ pub(crate) static SKIPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub(crate) fn skipped(bytes: usize) {
     SKIPPED[0].fetch_add(1, Relaxed);
     SKIPPED[1].fetch_add(bytes as u64, Relaxed);
+}
+
+/// A refresh of `[at, at + len)` of the copy of the title buffer `[start,
+/// start + bytes)`, not taken itself, left bytes of taken buffers in it
+/// alone ([`skipped`]): what reads that buffer there gets older bytes, not
+/// what the GPU holds. Counted, and said as [`ask_reaches_taken`] is.
+#[cold]
+pub(crate) fn buffer_over_taken(at: usize, len: usize, start: usize, bytes: usize) {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let nth = SAID.fetch_add(1, Relaxed) + 1;
+    if nth <= SAID_EACH || nth.is_power_of_two() {
+        tracing::error!(
+            at = format_args!("{at:#x}"),
+            len,
+            buffer = format_args!("{start:#x}+{bytes:#x}"),
+            nth,
+            frame = crate::frame::current(),
+            buffers = %taken_met(at, len),
+            "memory the GPU owns: a title buffer's copy was refreshed around buffers the GPU owns that lie in it: \
+             what reads it there gets older bytes, not what the GPU holds (the first 16 said, then each that \
+             doubles the count)"
+        );
+    }
 }
 
 /// The stale reads by reader since the start, most bytes first.
