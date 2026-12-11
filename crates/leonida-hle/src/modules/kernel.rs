@@ -8,6 +8,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{CStr, c_void};
+use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar, WideCharToMultiByte};
 
 use crate::modules::files::host;
 use crate::{HleModule, HostPolicy, hle_export, registry, runtime};
@@ -64,10 +65,84 @@ pub extern "system" fn GetModuleFileNameA(module: *mut c_void, out: *mut u8, siz
     let Some(path) = title_path(module) else {
         return host::get_module_file_name_a(module, out, size);
     };
+    let path = wide_to_code_page(&path, CP_ACP);
     // SAFETY: the title passes a buffer of `size` bytes.
-    copy_truncated(path.as_bytes(), unsafe {
+    copy_truncated(&path, unsafe {
         std::slice::from_raw_parts_mut(out, size as usize)
     })
+}
+
+/// Converts a Windows path for an `A` API using its specified code page.
+pub(super) fn wide_to_code_page(text: &str, code_page: u32) -> Vec<u8> {
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let Ok(wide_len) = i32::try_from(wide.len()) else {
+        return Vec::new();
+    };
+    // SAFETY: `wide` is valid UTF-16 and the null output requests the required size.
+    let len = unsafe {
+        WideCharToMultiByte(
+            code_page,
+            0,
+            wide.as_ptr(),
+            wide_len,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        )
+    };
+    if len <= 0 {
+        return Vec::new();
+    }
+    let mut bytes = vec![0; len as usize];
+    // SAFETY: `bytes` has the capacity returned by the sizing call above.
+    let written = unsafe {
+        WideCharToMultiByte(
+            code_page,
+            0,
+            wide.as_ptr(),
+            wide_len,
+            bytes.as_mut_ptr(),
+            len,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        )
+    };
+    if written == len { bytes } else { Vec::new() }
+}
+
+/// The inverse of [`wide_to_code_page`]: decodes the bytes of an `A` API
+/// string written in `code_page`. Invalid input gives an empty string.
+pub(super) fn code_page_to_string(bytes: &[u8], code_page: u32) -> String {
+    let Ok(len) = i32::try_from(bytes.len()) else {
+        return String::new();
+    };
+    if len == 0 {
+        return String::new();
+    }
+    // SAFETY: `bytes` is valid for `len` bytes and the null output requests the required size.
+    let wide_len =
+        unsafe { MultiByteToWideChar(code_page, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0) };
+    if wide_len <= 0 {
+        return String::new();
+    }
+    let mut wide = vec![0u16; wide_len as usize];
+    // SAFETY: `wide` has the capacity returned by the sizing call above.
+    let written = unsafe {
+        MultiByteToWideChar(
+            code_page,
+            0,
+            bytes.as_ptr(),
+            len,
+            wide.as_mut_ptr(),
+            wide_len,
+        )
+    };
+    if written == wide_len {
+        String::from_utf16_lossy(&wide)
+    } else {
+        String::new()
+    }
 }
 
 fn title_path(module: *mut c_void) -> Option<String> {
@@ -907,7 +982,7 @@ mod priority_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::host_abort_line;
+    use super::{host_abort_line, wide_to_code_page};
 
     #[test]
     fn host_abort_line_names_both_ways_the_process_ends() {
@@ -927,6 +1002,14 @@ mod tests {
                 "host abort (the process ends with exit code 3, or 0xC0000409 if the C runtime \
                  reports the fault) on thread {id:?} (victim): leonida.exe+0x10 < ucrtbase.dll+0x20"
             )
+        );
+    }
+
+    #[test]
+    fn module_filename_a_uses_the_requested_ansi_code_page() {
+        assert_eq!(
+            wide_to_code_page("C:\\Leonida\\café.exe", 1252),
+            b"C:\\Leonida\\caf\xe9.exe"
         );
     }
 }
