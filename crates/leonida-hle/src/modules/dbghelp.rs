@@ -4,7 +4,7 @@
 //! `MiniDumpWriteDump` fails with `ERROR_NOT_SUPPORTED` and creates nothing,
 //! so there is no dump to send anywhere. The rest of `dbghelp.dll` is the
 //! host's own (`HostPolicy`), as before; `dbgcore.dll`, which exports the
-//! same function, is covered the same way and passes through otherwise; our crash diagnostics do not use it.
+//! same function, is outside the host policy: a title that imports or loads it is refused.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
@@ -37,7 +37,7 @@ pub extern "system" fn MiniDumpWriteDump(
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "dbghelp",
-        dlls: &["dbghelp.dll", "dbgcore.dll"],
+        dlls: &["dbghelp.dll"],
         exports: vec![hle_export!(MiniDumpWriteDump)],
     }
 }
@@ -59,23 +59,31 @@ mod tests {
     }
 
     #[test]
-    fn import_from_dbgcore_is_routed_to_the_same_shim() {
-        assert_eq!(registry::lookup("dbgcore.dll", "MiniDumpWriteDump"), Some(SHIM as usize));
-        assert_eq!(registry::lookup("DbgCore.DLL", "MiniDumpWriteDump"), Some(SHIM as usize));
-        assert_eq!(registry::lookup("dbgcore.dll", "MiniDumpReadDumpStream"), None);
+    fn import_from_dbgcore_is_refused() {
+        assert!(!crate::HostPolicy::default().allows("dbgcore.dll"));
+        assert!(!crate::HostPolicy::default().allows("DbgCore.DLL"));
+        assert_eq!(registry::lookup("dbgcore.dll", "MiniDumpWriteDump"), None);
+        let resolver = crate::HleResolver::new(crate::HostPolicy::default());
+        let symbol = leonida_pe::ImportSymbol::Name {
+            hint: 0,
+            name: "MiniDumpWriteDump".into(),
+        };
+        assert!(resolver.classify("dbgcore.dll", &symbol).is_none());
+        assert!(resolver.classify("DbgCore.DLL", &symbol).is_none());
     }
 
     #[test]
-    fn get_proc_address_on_dbgcore_is_the_shim_and_the_rest_the_hosts() {
+    fn load_library_of_dbgcore_is_refused() {
+        use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
         let dll = CString::new("dbgcore.dll").unwrap();
+        // SAFETY: a plain call.
+        unsafe { SetLastError(0) };
         let module = kernel::LoadLibraryA(dll.as_ptr().cast());
-        assert!(!module.is_null());
+        // SAFETY: a plain call.
+        assert_eq!(unsafe { GetLastError() }, 126);
+        assert!(module.is_null());
         let name = CString::new("MiniDumpWriteDump").unwrap();
-        assert_eq!(kernel::GetProcAddress(module, name.as_ptr().cast()), SHIM as *mut c_void);
-        let other = CString::new("MiniDumpReadDumpStream").unwrap();
-        let found = kernel::GetProcAddress(module, other.as_ptr().cast());
-        assert!(!found.is_null());
-        assert_ne!(found, SHIM as *mut c_void);
+        assert!(kernel::GetProcAddress(std::ptr::null_mut(), name.as_ptr().cast()).is_null());
     }
 
     #[test]
