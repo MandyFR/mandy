@@ -80,13 +80,21 @@ pub fn find(id: &str) -> Option<&'static Vehicle> {
 /// less. The others (buses, trucks, planes, boats, trains, trailers...) keep the place the title's spawn gives.
 const STANDING: [&str; 3] = ["go.spawn.bicycles", "go.spawn.cars", "go.spawn.motorcycles"];
 
+/// The groups of those categories too long to stand 4 m ahead (7 to 8 m): they keep the title's place.
+const TOO_LONG: [&str; 1] = ["go.spawn.cars.motorhomes"];
+
+/// The models of other groups as long (Vans: a camper, a box van, a food van): they keep the title's place too.
+const TOO_LONG_MODELS: [&str; 3] = ["journey", "boxville", "taco"];
+
 /// Whether the vehicle behind a menu item's id is stood ahead of the player once spawned.
 pub fn stands(id: &str) -> bool {
     CATEGORIES
         .iter()
         .filter(|c| STANDING.contains(&c.id))
         .flat_map(|c| c.groups)
-        .any(|g| g.vehicles.iter().any(|v| v.id == id))
+        .filter(|g| !TOO_LONG.contains(&g.id))
+        .flat_map(|g| g.vehicles)
+        .any(|v| v.id == id && !TOO_LONG_MODELS.contains(&v.model))
 }
 
 /// The pages the categories take in the menu: one each, and one a group where there are several.
@@ -881,5 +889,15 @@ mod tests {
             assert!(!stands(first(cat)), "{cat}");
         }
         assert!(!stands("spawn.v.nothing") && !stands("go.spawn.cars"));
+        let group = |id: &str| CATEGORIES.iter().flat_map(|c| c.groups).find(|g| g.id == id).unwrap();
+        for g in TOO_LONG {
+            assert!(group(g).vehicles.iter().all(|v| !stands(v.id)), "{g} is too long");
+        }
+        for model in TOO_LONG_MODELS {
+            assert!(all().any(|v| v.model == model), "{model} is a model of the menu");
+            assert!(!stands(&format!("spawn.v.{model}")), "{model} is too long");
+        }
+        assert!(stands("spawn.v.speedo"), "the other vans are stood");
+        assert!(stands("spawn.v.devanity"));
     }
 }
