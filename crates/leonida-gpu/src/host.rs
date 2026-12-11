@@ -18651,14 +18651,9 @@ pub fn set_borderless(on: bool) -> bool {
 }
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
-    if message == WM_APP_BORDERLESS {
-        if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-            switch_borderless(HWND(hwnd));
-        }
-        return true;
-    }
-    if message == WM_APP_WINDOWED {
-        if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+    if message == WM_APP_BORDERLESS || message == WM_APP_WINDOWED {
+        let borderless = is_borderless(WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).as_ref(), hwnd as usize);
+        if borderless != (message == WM_APP_BORDERLESS) {
             switch_borderless(HWND(hwnd));
         }
         return true;
@@ -18736,6 +18731,15 @@ struct Windowed {
 unsafe impl Send for Windowed {}
 
 static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
+
+/// Whether `hwnd` is borderless, given what [`WINDOWED`] keeps: only if it
+/// was kept for this very window. When the title replaces its window, the
+/// old one's entry is left behind; the new window is still framed, so a
+/// switch to borderless is made for it ([`switch_borderless`] then drops
+/// the old entry).
+fn is_borderless(windowed: Option<&Windowed>, hwnd: usize) -> bool {
+    windowed.is_some_and(|w| w.hwnd == hwnd)
+}
 
 /// What decides whether a borderless window stays a pixel short of its
 /// monitor ([`Borderless::stays_short`]).
@@ -18858,7 +18862,7 @@ fn switch_borderless(hwnd: HWND) {
 mod alt_enter_tests {
     use std::sync::atomic::{AtomicU8, Ordering};
 
-    use super::{WINDOWED, WINDOWPLACEMENT, Windowed, report_key_switch};
+    use super::{WINDOWED, WINDOWPLACEMENT, Windowed, is_borderless, report_key_switch};
 
     /// What the callback was last given: 0 nothing, 1 windowed, 2 borderless.
     static GIVEN: AtomicU8 = AtomicU8::new(0);
@@ -18902,6 +18906,17 @@ mod alt_enter_tests {
         assert_eq!(to_windowed, 1);
         assert_eq!(after_failure, 1, "a failed switch reports the unchanged (windowed) mode");
         assert_eq!(unregistered, 0);
+    }
+
+    /// A window is borderless only if the entry kept is its own: a window
+    /// the title made after the kept one is framed, so the start's switch
+    /// to borderless is made for it.
+    #[test]
+    fn only_the_kept_window_counts_as_borderless() {
+        let kept = a_window_before();
+        assert!(is_borderless(Some(&kept), kept.hwnd));
+        assert!(!is_borderless(Some(&kept), kept.hwnd + 1), "a replaced window is framed");
+        assert!(!is_borderless(None, kept.hwnd));
     }
 }
 
