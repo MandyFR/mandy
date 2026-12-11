@@ -580,8 +580,9 @@ pub fn fg_tools(config: &Config, root: &Path) -> Result<Option<serde_json::Value
 /// `leonida.exe recommend <game exe>`: the settings that work best on this PC beside what is set now (JSON), with
 /// PLAY's environment so it reads the same settings file. `action` "apply" writes the proposed lines, "decline"
 /// notes the player's no; anything else only reads. None when this leonida.exe has no such command. An answer
-/// (apply or decline) that fails or does not end is an error carrying leonida.exe's last stderr line, so the
-/// launcher does not report a change that was not written.
+/// (apply or decline) that fails or does not end is an error (leonida.exe's last stderr line, or the limit), so the
+/// launcher does not report it as done. It is not proof that nothing was written: an answer stopped at the limit
+/// may have written part of the file, which the launcher reads again.
 pub fn recommend(config: &Config, root: &Path, action: &str) -> Result<Option<serde_json::Value>> {
     let mut child = question_env(config, root)?;
     child.current_dir(root).env("NO_COLOR", "1").arg("recommend").arg(config.paths.game_dir.join(GAME_EXE));
