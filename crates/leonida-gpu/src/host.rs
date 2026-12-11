@@ -17657,7 +17657,7 @@ impl Host {
                     "display mode: borderless fullscreen queued on window thread"
                 );
             } else {
-                tracing::info!("display mode: windowed (LEONIDA_DISPLAY_MODE=windowed)");
+                tracing::info!(mode = %display_mode.trim(), "display mode: windowed");
             }
             let copy = self.new_list()?;
             copy.close();
