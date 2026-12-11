@@ -352,6 +352,12 @@ fn take_spawn(retry: Option<Retry>, before: Option<u32>, call: impl FnOnce() -> 
     }
 }
 
+/// Whether the placing goes by the player being in a vehicle: in one now (`in_now`), or at the first call of a
+/// spawn looked at again (got in since, the vehicle is not put over theirs; got out since, it is placed as asked).
+fn was_in_vehicle(retry: Option<Retry>, in_now: impl FnOnce() -> bool) -> bool {
+    retry.is_some_and(|r| r.was_in) || in_now()
+}
+
 /// Whether the model a spawn asked for is let go once it was taken: not while it is still to be looked at again.
 fn lets_model_go(wait: &SpawnWait, asked_again: bool) -> bool {
     wait.requested && !asked_again
@@ -1386,12 +1392,10 @@ impl Game {
         // The id of the title's spawned vehicle before and after its spawn: the same one when it made nothing.
         let id_now = || self.spawned_places_once().and_then(|at| read_u32(at.id));
         let before = id_now();
-        // As at the first call: the player may have been put in a vehicle since.
-        let was_in = match retry {
-            Some(retry) => retry.was_in,
+        let was_in = was_in_vehicle(retry, || {
             // SAFETY: on the title's thread, from the deferred call.
-            None => unsafe { self.vehicle_ref() }.is_ok(),
-        };
+            unsafe { self.vehicle_ref() }.is_ok()
+        });
         let taken = take_spawn(retry, before, || {
             // SAFETY: what the title's vehicle cheats do on this thread: the spawn with a model's key.
             unsafe { call(key) };
@@ -2579,6 +2583,12 @@ mod tests {
         assert!(!made_late(None, Some(0x0104_01cb)), "a first ask");
         // The model is let go once taken, not while it is still to be looked at again.
         assert!(lets_model_go(&first, false) && !lets_model_go(&first, true));
+        // In a vehicle at the first call, or now (got in during the wait).
+        let at_first = |was_in| Some(Retry { kept: None, was_in });
+        assert!(was_in_vehicle(at_first(true), || false));
+        assert!(was_in_vehicle(at_first(false), || true), "got in during the wait");
+        assert!(!was_in_vehicle(at_first(false), || false));
+        assert!(was_in_vehicle(None, || true) && !was_in_vehicle(None, || false));
         assert!(!lets_model_go(&SpawnWait { requested: false, ..first }, false));
         let again = SpawnWait { key: 1, asked_at: 100, requested: true, retry: Some(kept) };
         assert_eq!(again.step(Some(true), 100 + SPAWN_RETRY_AFTER - 1), SpawnStep::Wait, "not before the wait");
