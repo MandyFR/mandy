@@ -233,13 +233,14 @@ fn torn(version: &Path, why: &str) {
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     let mut committed = Vec::new();
     let mut highest = 0;
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
+    for entry in std::fs::read_dir(dir).map_err(at("list", dir))? {
+        let entry = entry.map_err(at("list", dir))?;
         let file = entry.file_name();
         let file = file.to_string_lossy();
         if let Some(n) = version_number(&file) {
             highest = highest.max(n);
-            if entry.file_type()?.is_dir() { committed.push(n); }
+            let kind = entry.file_type().map_err(|e| at("inspect", &entry.path())(e))?;
+            if kind.is_dir() { committed.push(n); }
         } else if file.strip_suffix(".new").and_then(version_number).is_some() {
             let _ = std::fs::remove_dir_all(entry.path());
         }
@@ -250,7 +251,7 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         let manifest = match std::fs::read(path.join(MANIFEST)) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
+            Err(e) => return Err(at("read", &path.join(MANIFEST))(e)),
         };
         let Some(mut names) = parse_manifest(&manifest) else { continue };
         let blobs = names.split_off(2);
@@ -265,7 +266,7 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
                 continue;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+            Err(e) => return Err(at("read", &path.join(BLOB_COUNT))(e)),
         }
         // A manifest whose end was overwritten (zeros) keeps its length and
         // often its count; the hash of its bytes, staged in the same `.new`
@@ -278,17 +279,18 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
                 continue;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+            Err(e) => return Err(at("read", &path.join(MANIFEST_HASH))(e)),
         }
         let expected = container_dir(Path::new(""), &name);
         if !dir.file_name().zip(expected.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)) {
             continue;
         }
         let complete = (0..blobs.len()).try_fold(true, |ok, b| -> std::io::Result<bool> {
-            match std::fs::metadata(path.join(b.to_string())) {
+            let blob = path.join(b.to_string());
+            match std::fs::metadata(&blob) {
                 Ok(m) => Ok(ok && m.is_file()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(e) => Err(e),
+                Err(e) => Err(at("inspect", &blob)(e)),
             }
         })?;
         if !complete { continue; }
@@ -318,7 +320,105 @@ enum Source<'a> {
     Kept(PathBuf),
 }
 
-/// Writes version `number` of the container in `dir` and commits it.
+/// Whether `path` names something, or something the host will not show
+/// (being deleted, refused): only a name known to be free is free.
+fn taken(path: &Path) -> bool {
+    !matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Numbers past a taken one that a commit tries before it gives up.
+const COMMIT_TRIES: u64 = 64;
+
+/// Why a name a commit or a delete wants cannot be used.
+enum InTheWay {
+    /// Something is there (path and what is on disk).
+    Taken(String),
+    /// A real error: what is there could not be removed, or the host would
+    /// not say whether anything is there.
+    Failed(std::io::Error),
+}
+
+/// `path` as a version to commit to: free, or in the way. A version already
+/// there is never replaced.
+fn free_version(path: &Path) -> Result<(), InTheWay> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(InTheWay::Taken(format!("{} ({} there)", path.display(), on_disk(path)))),
+        Err(e) => Err(InTheWay::Failed(at("inspect", path)(e))),
+    }
+}
+
+/// `path`, a leftover name (staging, removed container), made free: it was,
+/// or what was there is removed now.
+fn clear_leftover(path: &Path) -> Result<(), InTheWay> {
+    if !taken(path) {
+        return Ok(());
+    }
+    std::fs::remove_dir_all(path).map_err(|e| InTheWay::Failed(at("remove leftover", path)(e)))
+}
+
+impl std::fmt::Display for InTheWay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InTheWay::Taken(what) => write!(f, "taken: {what}"),
+            InTheWay::Failed(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// Whether a rename's error says the target name is taken.
+fn name_taken(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty)
+}
+
+/// The error of a search for a free name that ran out of tries: of the kind
+/// of the last real error met on the way, with its message, or "already
+/// exists" when every name was simply taken.
+fn exhausted(what: std::fmt::Arguments<'_>, real: Option<std::io::Error>) -> std::io::Error {
+    match real {
+        Some(e) => std::io::Error::new(e.kind(), format!("{what}; last error: {e}")),
+        None => std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{what}: every name is taken")),
+    }
+}
+
+/// `e` with the step and the path it failed on, of the same kind, so the log
+/// of a failed save says which operation the host refused. The message is
+/// only formatted when there is an error.
+fn at<'a>(step: &'a str, path: &'a Path) -> impl FnOnce(std::io::Error) -> std::io::Error + 'a {
+    move |e| wrap(e, format_args!("{step} {}", path.display()), path)
+}
+
+/// `e` of the same kind, said of `what`. For "already exists" it adds what
+/// is on disk at `target` (file, folder or other): the datum a log of
+/// os error 183 lacked.
+fn wrap(e: std::io::Error, what: std::fmt::Arguments<'_>, target: &Path) -> std::io::Error {
+    if e.kind() == std::io::ErrorKind::AlreadyExists {
+        let found = on_disk(target);
+        std::io::Error::new(e.kind(), format!("{what} ({found} there): {e}"))
+    } else {
+        std::io::Error::new(e.kind(), format!("{what}: {e}"))
+    }
+}
+
+/// What is on disk at `path`, as a log reads it.
+fn on_disk(path: &Path) -> String {
+    match path.symlink_metadata() {
+        Ok(m) if m.is_file() => "a file".to_owned(),
+        Ok(m) if m.is_dir() => "a folder".to_owned(),
+        Ok(_) => "a link or other entry".to_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "nothing".to_owned(),
+        Err(e) => format!("an entry that cannot be read ({e})"),
+    }
+}
+
+/// Writes the container's next version in `dir` and commits it, numbered
+/// `number` or, when that number is in the way, the first free one above
+/// it. A `v<N>` already there (a version `current` skipped or could not
+/// see) is never replaced or reused, and a `v<N>.new` an earlier save left
+/// that cannot be removed (a file in it held open, or a file of that name)
+/// is stepped over. Before, the rename onto a non-empty `v<N>` failed
+/// (ERROR_DIR_NOT_EMPTY) and a stuck `v<N>.new` failed the staging, for
+/// that save and every later one. A failed commit removes what it staged.
 fn commit(
     dir: &Path,
     number: u64,
@@ -326,32 +426,139 @@ fn commit(
     display: &str,
     blobs: &[(&str, Source<'_>)],
 ) -> std::io::Result<()> {
-    let staged = dir.join(format!("v{number}.new"));
-    if staged.exists() {
-        std::fs::remove_dir_all(&staged)?;
+    commit_with(dir, number, name, display, blobs, |from, to| std::fs::rename(from, to))
+}
+
+/// [`commit`], with the rename that commits the staged version given, so a
+/// test can put something in the target's way between the scan and the
+/// rename.
+fn commit_with(
+    dir: &Path,
+    number: u64,
+    name: &str,
+    display: &str,
+    blobs: &[(&str, Source<'_>)],
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let version = |n: u64| dir.join(format!("v{n}"));
+    let staging = |n: u64| dir.join(format!("v{n}.new"));
+    let first = number;
+    let last = first.saturating_add(COMMIT_TRIES);
+    let none_free = |real: Option<std::io::Error>| {
+        exhausted(format_args!("no free save version number in v{first}..=v{last} in {}", dir.display()), real)
+    };
+    // The last real error met, kept for the message if every number fails.
+    let mut real = None;
+    // Each number skipped is logged with its own cause as it is skipped,
+    // whether or not the save then succeeds.
+    let skipped = |n: u64, why: &dyn std::fmt::Display| {
+        tracing::warn!(
+            dir = %dir.display(),
+            wanted = first,
+            skipped = n,
+            reason = %why,
+            "game save: version number in the way, skipped"
+        );
+    };
+    let mut number = first;
+    // A leftover staging folder is cleared when it can be; one that cannot
+    // makes its number unusable.
+    loop {
+        match free_version(&version(number)).and_then(|()| clear_leftover(&staging(number))) {
+            Ok(()) => break,
+            Err(why) => {
+                skipped(number, &why);
+                if let InTheWay::Failed(e) = why {
+                    real = Some(e);
+                }
+            }
+        }
+        if number == last {
+            return Err(none_free(real));
+        }
+        number += 1;
     }
-    std::fs::create_dir_all(&staged)?;
+    let staged = staging(number);
+    let result = match stage(&staged, name, display, blobs) {
+        Err(e) => Err(e),
+        Ok(()) => loop {
+            let target = version(number);
+            // Checked again before each rename: after a skip, the next number
+            // was only free at the scan, and a version that appeared since,
+            // even an empty folder (which a rename may replace), is stepped
+            // over like one the rename meets.
+            let why = match free_version(&target) {
+                Err(why) => why,
+                Ok(()) => {
+                    let e = match rename(&staged, &target) {
+                        Ok(()) => break Ok(()),
+                        Err(e) => at("commit", &target)(e),
+                    };
+                    // An error that says the name is taken moves on, and so
+                    // does any other while the target is in the way: an entry
+                    // pending deletion is refused (access denied, not a
+                    // folder) rather than reported as there. Any other error
+                    // fails the save.
+                    if !name_taken(&e) && free_version(&target).is_ok() {
+                        break Err(e);
+                    }
+                    InTheWay::Failed(e)
+                }
+            };
+            // The last error met is the one returned if no number is left.
+            if number == last {
+                let last_error = match why {
+                    InTheWay::Failed(e) => Some(e),
+                    InTheWay::Taken(_) => real.take(),
+                };
+                break Err(none_free(last_error));
+            }
+            skipped(number, &why);
+            if let InTheWay::Failed(e) = why {
+                real = Some(e);
+            }
+            number += 1;
+        },
+    };
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&staged);
+    }
+    result
+}
+
+/// Writes a complete version into `staged` (a name free now), flushed to
+/// disk.
+fn stage(staged: &Path, name: &str, display: &str, blobs: &[(&str, Source<'_>)]) -> std::io::Result<()> {
+    // Two steps, so a failure says whether the container folder or the
+    // staging folder was refused.
+    if let Some(container) = staged.parent() {
+        std::fs::create_dir_all(container).map_err(at("create container folder", container))?;
+    }
+    std::fs::create_dir(staged).map_err(at("create staging folder", staged))?;
     let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(path)?;
-        file.write_all(data)?;
-        file.sync_all()
+        let mut file = std::fs::File::create(&path).map_err(at("create", &path))?;
+        file.write_all(data).map_err(at("write", &path))?;
+        file.sync_all().map_err(at("flush", &path))
     };
     for (i, (_, source)) in blobs.iter().enumerate() {
         let path = staged.join(i.to_string());
         match source {
             Source::Data(data) => write(path, data)?,
             // Files are never changed in place, so sharing one is safe.
-            Source::Kept(from) => std::fs::hard_link(from, &path)
-                .or_else(|_| std::fs::copy(from, &path).map(drop))?,
+            // A failed link falls back to a copy; when both fail, the copy's
+            // error is returned and the link's is kept in the message.
+            Source::Kept(from) => std::fs::hard_link(from, &path).or_else(|link| {
+                std::fs::copy(from, &path).map(drop).map_err(|e| {
+                    wrap(e, format_args!("keep {} as {} (link: {link})", from.display(), path.display()), &path)
+                })
+            })?,
         }
     }
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
     let manifest = manifest(name, display, &names);
     write(staged.join(BLOB_COUNT), &(names.len() as u32).to_le_bytes())?;
     write(staged.join(MANIFEST_HASH), &fnv1a(&manifest).to_le_bytes())?;
-    write(staged.join(MANIFEST), &manifest)?;
-    std::fs::rename(&staged, dir.join(format!("v{number}")))?;
-    Ok(())
+    write(staged.join(MANIFEST), &manifest)
 }
 
 /// The containers under a provider's root, by exact name; containers in
@@ -385,7 +592,19 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
 /// a `.display` file) into a committed version, then removes it.
 fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
     let dir = container_dir(root, name);
-    let done = current_named(&dir, name).ok()?.is_some(); // a crash after the commit
+    // A version already there: a crash after the commit.
+    let done = match current_named(&dir, name) {
+        Ok(v) => v.is_some(),
+        Err(e) => {
+            tracing::warn!(
+                container = name,
+                dir = %dir.display(),
+                %e,
+                "game save: not moved to the versioned layout yet, the versioned folder cannot be read"
+            );
+            return None;
+        }
+    };
     if !done {
         // Every blob is read or nothing is moved: a blob left out here would
         // be deleted with the old folder below, now or at a later open. What
@@ -405,7 +624,11 @@ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
             Err(e) => return refused(&old.join(".display"), e),
         };
         let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
-        for entry in std::fs::read_dir(old).ok()? {
+        let entries = match std::fs::read_dir(old) {
+            Ok(entries) => entries,
+            Err(e) => return refused(old, at("list", old)(e)),
+        };
+        for entry in entries {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(e) => return refused(old, e),
@@ -424,9 +647,16 @@ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
             .iter()
             .map(|(n, d)| (n.as_str(), Source::Data(d)))
             .collect();
-        commit(&dir, 1, name, &display, &sources).ok()?;
+        if let Err(e) = commit(&dir, 1, name, &display, &sources) {
+            tracing::warn!(container = name, %e, "game save: not moved to the versioned layout yet");
+            return None;
+        }
     }
-    std::fs::remove_dir_all(old).ok()?;
+    if let Err(e) = std::fs::remove_dir_all(old) {
+        let e = at("remove old layout", old)(e);
+        tracing::warn!(container = name, %e, "game save: moved, the old layout is left for a later open");
+        return None;
+    }
     tracing::debug!(container = name, "game save: moved to the versioned layout");
     Some(dir)
 }
@@ -479,7 +709,11 @@ impl Provider {
         let root = saves
             .join(format!("{:016X}", xuser::XUID))
             .join(file_name(config));
-        std::fs::create_dir_all(&root).map_err(|_| NO_ACCESS)?;
+        std::fs::create_dir_all(&root).map_err(|e| {
+            let e = at("create provider folder", &root)(e);
+            tracing::warn!(%e, "game save: provider not opened");
+            NO_ACCESS
+        })?;
         let _saves = saves_lock();
         containers(&root); // converts old containers now
         Ok(Provider { root })
@@ -584,8 +818,11 @@ impl Update {
             return io_error(&self.dir, &e);
         }
         // The old version is garbage now; a crash here leaves it for later.
-        if let Some(old) = &current {
-            let _ = std::fs::remove_dir_all(&old.dir);
+        if let Some(old) = &current
+            && let Err(e) = std::fs::remove_dir_all(&old.dir)
+        {
+            let e = at("remove old version", &old.dir)(e);
+            tracing::debug!(%e, "game save: old version left for a later save");
         }
         S_OK
     }
@@ -613,6 +850,353 @@ fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
     assert_eq!(read(&c, None).unwrap()[0].1, b"next");
     assert!(dir.join("v09").is_dir());
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A torn newest version (its count no longer matches) is skipped when
+/// reading, yet keeps its number: the next save goes above it, succeeds and
+/// is read back.
+#[cfg(test)]
+#[test]
+fn a_save_after_a_torn_newest_version_is_read_back() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("leonida-torn-next-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "box-b");
+    commit(&dir, 10, "box-b", "", &[("a", Source::Data(b"ten"))]).unwrap();
+    commit(&dir, 11, "box-b", "", &[("a", Source::Data(b"eleven"))]).unwrap();
+    std::fs::write(dir.join("v11").join(BLOB_COUNT), 2_u32.to_le_bytes()).unwrap();
+    let c = Container { dir: dir.clone(), name: "box-b".into() };
+    assert_eq!(read(&c, None).unwrap()[0].1, b"ten");
+    let update = Update { dir: dir.clone(), name: "box-b".into(), display: None,
+        changes: vec![("a".into(), Some(b"twelve".to_vec()))] };
+    assert_eq!(update.submit(), S_OK);
+    assert_eq!(read(&c, None).unwrap()[0].1, b"twelve");
+    assert!(dir.join("v12").is_dir());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A directory already under the number a save picks (a version the scan
+/// did not see) is neither reused nor replaced: renaming the staged version
+/// onto it failed (ERROR_DIR_NOT_EMPTY). The save goes to the next free
+/// number, reads back, and the directory stays as it was.
+#[cfg(test)]
+#[test]
+fn a_save_never_reuses_a_version_directory_that_is_already_there() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("leonida-taken-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "box-c");
+    commit(&dir, 1, "box-c", "", &[("a", Source::Data(b"first"))]).unwrap();
+    commit(&dir, 2, "box-c", "", &[("a", Source::Data(b"torn"))]).unwrap();
+    std::fs::write(dir.join("v2").join(BLOB_COUNT), 7_u32.to_le_bytes()).unwrap();
+    let result = commit(&dir, 2, "box-c", "", &[("a", Source::Data(b"next"))]);
+    let kept = std::fs::read(dir.join("v2").join("0"));
+    let leftovers = std::fs::read_dir(&dir).unwrap().flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".new")).count();
+    let c = Container { dir: dir.clone(), name: "box-c".into() };
+    let read = read(&c, None);
+    let _ = std::fs::remove_dir_all(&root);
+    result.expect("the save is committed");
+    assert_eq!(read.unwrap()[0].1, b"next");
+    assert_eq!(kept.unwrap(), b"torn", "the directory already there is left as it was");
+    assert_eq!(leftovers, 0);
+}
+
+/// A commit whose rename meets a target that appeared after the scan, with
+/// the error `refusal` gives: the save lands on the next number and the
+/// entry in the way is left as it was. Returns the result, whether the save
+/// landed on v2 and reads back, whether v1 is kept, and the `.new` entries
+/// left.
+#[cfg(test)]
+fn commit_past_a_late_target(
+    tag: &str,
+    refusal: std::io::ErrorKind,
+    put_in_the_way: bool,
+) -> (std::io::Result<()>, bool, bool, usize) {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("leonida-late-{tag}-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "box-a");
+    let mut first = true;
+    let result = commit_with(&dir, 1, "box-a", "", &[("a", Source::Data(b"data"))], |from, to| {
+        if !std::mem::take(&mut first) {
+            return std::fs::rename(from, to);
+        }
+        if put_in_the_way {
+            std::fs::create_dir(to)?;
+            std::fs::write(to.join("0"), b"in the way")?;
+        }
+        Err(std::io::Error::new(refusal, "refused by the test"))
+    });
+    let landed = std::fs::read(dir.join("v2").join("0")).is_ok_and(|d| d == b"data");
+    let kept = std::fs::read(dir.join("v1").join("0")).is_ok_and(|d| d == b"in the way");
+    let left = std::fs::read_dir(&dir).map(|d| d.flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".new")).count()).unwrap_or(0);
+    let _ = std::fs::remove_dir_all(&root);
+    (result, landed, kept, left)
+}
+
+/// A target another save committed between the scan and the rename
+/// ("already exists") is stepped over.
+#[cfg(test)]
+#[test]
+fn a_target_taken_after_the_scan_is_stepped_over() {
+    let (result, landed, kept, left) = commit_past_a_late_target("taken", std::io::ErrorKind::AlreadyExists, true);
+    result.expect("the save goes to the next number");
+    assert!(landed, "the save is v2");
+    assert!(kept, "the entry in the way is left as it was");
+    assert_eq!(left, 0);
+}
+
+/// A rename refused for another reason while the target is in the way (an
+/// entry pending deletion is refused, access denied, not reported as there)
+/// is stepped over too: it failed the save, where the scan skipped the
+/// number.
+#[cfg(test)]
+#[test]
+fn a_target_in_the_way_refused_otherwise_is_stepped_over() {
+    let (result, landed, kept, left) = commit_past_a_late_target("refused", std::io::ErrorKind::PermissionDenied, true);
+    result.expect("the save goes to the next number");
+    assert!(landed, "the save is v2");
+    assert!(kept, "the entry in the way is left as it was");
+    assert_eq!(left, 0);
+}
+
+/// A rename refused while the target is free is a real error: the save
+/// fails with it and leaves nothing staged, no number is skipped.
+#[cfg(test)]
+#[test]
+fn a_rename_refused_onto_a_free_target_fails_the_save() {
+    let (result, landed, _, left) = commit_past_a_late_target("free", std::io::ErrorKind::PermissionDenied, false);
+    let e = result.expect_err("the rename was refused");
+    assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+    assert!(e.to_string().starts_with("commit "), "{e}");
+    assert!(!landed);
+    assert_eq!(left, 0);
+}
+
+/// After a skip, a version that appeared since the scan (here an empty
+/// `v2`, made while the rename onto `v1` was refused) is checked again and
+/// stepped over: no rename is tried onto it, it is left empty, and the save
+/// lands on `v3`.
+#[cfg(test)]
+#[test]
+fn a_version_that_appears_after_a_skip_is_never_renamed_onto() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("leonida-appeared-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "box-a");
+    let mut targets = Vec::new();
+    let result = commit_with(&dir, 1, "box-a", "", &[("a", Source::Data(b"data"))], |from, to| {
+        targets.push(to.to_path_buf());
+        if targets.len() > 1 {
+            return std::fs::rename(from, to);
+        }
+        // Another save took v1, and an empty v2 appeared meanwhile.
+        std::fs::create_dir(to)?;
+        std::fs::write(to.join("0"), b"in the way")?;
+        std::fs::create_dir(dir.join("v2"))?;
+        Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "refused by the test"))
+    });
+    let landed = std::fs::read(dir.join("v3").join("0")).is_ok_and(|d| d == b"data");
+    let still_empty = std::fs::read_dir(dir.join("v2")).is_ok_and(|mut d| d.next().is_none());
+    let left = std::fs::read_dir(&dir).map(|d| d.flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".new")).count()).unwrap_or(0);
+    let _ = std::fs::remove_dir_all(&root);
+    result.expect("the save goes to the next free number");
+    assert_eq!(targets, [dir.join("v1"), dir.join("v3")], "no rename onto the v2 that appeared");
+    assert!(landed, "the save is v3");
+    assert!(still_empty, "the v2 that appeared is left as it was");
+    assert_eq!(left, 0);
+}
+
+/// Blob files are named by their index in the version, never by the blob's
+/// name: names written twice in one update, kept and rewritten, or
+/// differing only by case (one file name on NTFS) never meet at one file.
+#[cfg(test)]
+#[test]
+fn colliding_blob_names_in_one_update_do_not_meet_at_one_file() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("leonida-collide-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "box-c");
+    commit(&dir, 1, "box-c", "", &[("Data", Source::Data(b"old")), ("data", Source::Data(b"kept"))]).unwrap();
+    let update = Update { dir: dir.clone(), name: "box-c".into(), display: None, changes: vec![
+        ("Data".into(), Some(b"first".to_vec())),
+        ("Data".into(), Some(b"last".to_vec())),
+        ("DATA".into(), Some(b"upper".to_vec())),
+    ] };
+    let hr = update.submit();
+    let c = Container { dir: dir.clone(), name: "box-c".into() };
+    let read = read(&c, None);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(hr, S_OK);
+    let expected: Vec<(String, Vec<u8>)> = [("DATA", &b"upper"[..]), ("Data", b"last"), ("data", b"kept")]
+        .iter().map(|(n, d)| ((*n).to_owned(), d.to_vec())).collect();
+    assert_eq!(read.unwrap(), expected);
+}
+
+/// A kept blob whose file is gone fails the save with NotFound, naming the
+/// step, the file and where it was to go; nothing staged is left.
+#[cfg(test)]
+#[test]
+fn keeping_a_missing_file_names_the_step_and_both_paths() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("leonida-keep-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "box-a");
+    let missing = root.join("missing-blob");
+    let result = commit(&dir, 1, "box-a", "", &[("a", Source::Kept(missing.clone()))]);
+    let left: Vec<_> = std::fs::read_dir(&dir).map(|d| d.flatten().map(|e| e.file_name()).collect()).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&root);
+    let e = result.expect_err("nothing to keep");
+    assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
+    let message = e.to_string();
+    assert!(message.starts_with("keep "), "{message}");
+    assert!(message.contains(&missing.display().to_string()), "{message}");
+    assert!(message.contains(&dir.join("v1.new").join("0").display().to_string()), "{message}");
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// A container folder whose name is taken by a file fails at the step that
+/// creates it, with its path, the host's own error kind and what is there.
+#[cfg(all(test, windows))]
+#[test]
+fn a_file_in_place_of_the_container_folder_is_named() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("leonida-parent-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "box-a");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(&dir, b"not a folder").unwrap();
+    let result = commit(&dir, 1, "box-a", "", &[("a", Source::Data(b"data"))]);
+    let host = std::fs::create_dir_all(&dir).expect_err("the host refuses it too").kind();
+    let _ = std::fs::remove_dir_all(&root);
+    let e = result.expect_err("the container folder cannot be made");
+    assert_eq!(e.kind(), host, "{e}");
+    assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
+    let message = e.to_string();
+    assert!(message.starts_with(&format!("create container folder {} (a file there)", dir.display())), "{message}");
+}
+
+/// A `v<N>.new` an earlier save left and that cannot be removed (here a
+/// file of that name; a file in a folder held open does the same) does not
+/// block saving: staging into it failed (ERROR_DIRECTORY), and so did
+/// every later save, since the scan cannot remove it either.
+#[cfg(test)]
+#[test]
+fn a_stuck_staging_leftover_does_not_block_saving() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("leonida-stuck-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "box-b");
+    commit(&dir, 11, "box-b", "", &[("a", Source::Data(b"eleven"))]).unwrap();
+    std::fs::write(dir.join("v12.new"), b"not a folder").unwrap();
+    let update = Update { dir: dir.clone(), name: "box-b".into(), display: None,
+        changes: vec![("a".into(), Some(b"twelve".to_vec()))] };
+    let first = update.submit();
+    let second = update.submit();
+    let c = Container { dir: dir.clone(), name: "box-b".into() };
+    let read = read(&c, None);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!((first, second), (S_OK, S_OK));
+    assert_eq!(read.unwrap()[0].1, b"twelve");
+}
+
+/// A commit tries its number and the 64 above it, then gives up in finite
+/// time: with v1 to v64 taken it lands on v65, with v1 to v65 taken it fails
+/// ("already exists": every name was simply taken) and leaves nothing
+/// staged.
+#[cfg(test)]
+#[test]
+fn a_commit_gives_up_after_its_tries_and_leaves_nothing_staged() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("leonida-bound-{}-{unique}", std::process::id()));
+    let outcome = |taken: u64| {
+        let dir = container_dir(&root.join(taken.to_string()), "box-a");
+        for n in 1..=taken {
+            std::fs::create_dir_all(dir.join(format!("v{n}"))).unwrap();
+        }
+        let result = commit(&dir, 1, "box-a", "", &[("a", Source::Data(b"data"))]);
+        let staged = std::fs::read_dir(&dir).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".new")).count();
+        let landed = dir.join(format!("v{}", taken + 1)).join(MANIFEST).is_file();
+        (result, staged, landed)
+    };
+    let (fits, fits_staged, landed) = outcome(COMMIT_TRIES);
+    let (full, full_staged, _) = outcome(COMMIT_TRIES + 1);
+    let _ = std::fs::remove_dir_all(&root);
+    fits.expect("v65 is free");
+    assert!(landed, "the save is v65");
+    let e = full.expect_err("v1 to v65 are taken");
+    assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
+    assert!(e.to_string().contains("v1..=v65"), "{e}");
+    assert_eq!((fits_staged, full_staged), (0, 0));
+}
+
+/// When numbers are out of reach for a real reason (here a stuck `v<N>.new`
+/// that cannot be removed), running out of tries reports that error, its
+/// kind and the step and path it came from, not "already exists".
+#[cfg(test)]
+#[test]
+fn running_out_of_numbers_reports_the_real_cause() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("leonida-cause-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "box-a");
+    std::fs::create_dir_all(&dir).unwrap();
+    for n in 1..=COMMIT_TRIES + 1 {
+        std::fs::write(dir.join(format!("v{n}.new")), b"not a folder").unwrap();
+    }
+    let host = std::fs::remove_dir_all(dir.join("v65.new")).expect_err("the host cannot remove it").kind();
+    let result = commit(&dir, 1, "box-a", "", &[("a", Source::Data(b"data"))]);
+    let _ = std::fs::remove_dir_all(&root);
+    let e = result.expect_err("no number is usable");
+    assert_eq!(e.kind(), host, "{e}");
+    assert_ne!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
+    let message = e.to_string();
+    assert!(message.contains(&format!("remove leftover {}", dir.join("v65.new").display())), "{message}");
+}
+
+/// A delete tries `.gone` and the 64 names after it, then gives up in finite
+/// time with the container left as it was: with `.gone` to `.63.gone` stuck
+/// it goes through, with `.64.gone` stuck too it fails.
+#[cfg(test)]
+#[test]
+fn a_delete_gives_up_after_its_tries() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("leonida-gone-bound-{}-{unique}", std::process::id()));
+    let outcome = |stuck: u64| {
+        let root = root.join(stuck.to_string());
+        let dir = container_dir(&root, "box-a");
+        commit(&dir, 1, "box-a", "", &[("a", Source::Data(b"data"))]).unwrap();
+        for n in 0..stuck {
+            let gone = if n == 0 { dir.with_extension("gone") } else { dir.with_extension(format!("{n}.gone")) };
+            std::fs::write(gone, b"not a folder").unwrap();
+        }
+        (delete(&root, "box-a"), dir.exists())
+    };
+    let fits = outcome(COMMIT_TRIES);
+    let full = outcome(COMMIT_TRIES + 1);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(fits, (S_OK, false));
+    assert_eq!(full, (NO_ACCESS, true));
+}
+
+/// A `.gone` folder an earlier delete could not remove (a file in it held
+/// open) does not block the next delete of the container: renaming onto
+/// it failed (ERROR_DIR_NOT_EMPTY).
+#[cfg(all(test, windows))]
+#[test]
+fn a_leftover_gone_folder_does_not_block_a_delete() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("leonida-gone-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "slot");
+    commit(&dir, 1, "slot", "", &[("a", Source::Data(b"data"))]).unwrap();
+    let gone = dir.with_extension("gone");
+    std::fs::create_dir_all(&gone).unwrap();
+    std::fs::write(gone.join("0"), b"held").unwrap();
+    let hr = {
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(gone.join("0"));
+        let _held = held.unwrap();
+        delete(&root, "slot")
+    };
+    let still_there = dir.exists();
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(hr, S_OK);
+    assert!(!still_there);
 }
 
 /// A newer version whose manifest lost its tail does not displace the last
@@ -831,9 +1415,45 @@ fn delete(root: &Path, name: &str) -> HRESULT {
         Ok(None) => return S_OK,
         Err(e) => return io_error(&dir, &e),
     }
-    let gone = dir.with_extension("gone");
-    let _ = std::fs::remove_dir_all(&gone);
+    // A `.gone` an earlier delete could not remove (a file in it held open)
+    // takes no part: the rename goes to the first free name instead.
+    let gone_name = |n: u64| match n {
+        0 => dir.with_extension("gone"),
+        n => dir.with_extension(format!("{n}.gone")),
+    };
+    let mut real = None;
+    let mut reason = String::new();
+    let mut gone = None;
+    for n in 0..=COMMIT_TRIES {
+        match clear_leftover(&gone_name(n)) {
+            Ok(()) => {
+                gone = Some(gone_name(n));
+                break;
+            }
+            Err(why) => {
+                reason = why.to_string();
+                if let InTheWay::Failed(e) = why {
+                    real = Some(e);
+                }
+            }
+        }
+    }
+    let Some(gone) = gone else {
+        let tried = dir.display();
+        let e = exhausted(format_args!("no free name to delete {tried} as (.gone to .{COMMIT_TRIES}.gone)"), real);
+        return io_error(&dir, &e);
+    };
+    if gone != gone_name(0) {
+        tracing::warn!(
+            dir = %dir.display(),
+            wanted = %gone_name(0).display(),
+            taken = %gone.display(),
+            %reason,
+            "game save: delete name in the way, the next free one used"
+        );
+    }
     if let Err(e) = std::fs::rename(&dir, &gone) {
+        let e = wrap(e, format_args!("delete {} as {}", dir.display(), gone.display()), &gone);
         return io_error(&dir, &e);
     }
     let _ = std::fs::remove_dir_all(&gone);
@@ -851,7 +1471,8 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
         .into_iter()
         .map(|name| {
             let i = version.blobs.iter().position(|b| *b == name).ok_or(BLOB_NOT_FOUND)?;
-            let data = std::fs::read(version.blob(i)).map_err(|e| io_error(&c.dir, &e))?;
+            let blob = version.blob(i);
+            let data = std::fs::read(&blob).map_err(|e| io_error(&c.dir, &at("read", &blob)(e)))?;
             Ok((name, data))
         })
         .collect()
