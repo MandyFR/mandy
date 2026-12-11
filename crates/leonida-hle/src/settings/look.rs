@@ -15,7 +15,7 @@ use super::menu::{self, BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, 
 pub(super) struct Place {
     pub(super) tab: usize,
     /// Per tab: the row picked (an index into the tab's rows).
-    row: Vec<usize>,
+    pub(super) row: Vec<usize>,
     /// Asking whether to reset the tab's options to their defaults.
     pub(super) ask_reset: bool,
     /// Choosing a value of the row from its list (Enter opened it): the
@@ -322,7 +322,7 @@ pub(super) fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::Start(i) => {
-            if super::extra::current(s, i) != to {
+            if super::extra::current(s, i) != to || super::extra::own_text(i).is_some() {
                 super::extra::set(s, i, to);
             }
         }
@@ -346,6 +346,7 @@ pub(super) fn select(s: &mut State, tab: usize, row: usize) {
         s.menu.look.tab = tab;
         s.menu.look.row[tab] = row;
     }
+    s.menu.note = None;
     s.menu.look.choosing = None;
 }
 
@@ -388,6 +389,11 @@ pub(super) fn wheel(s: &mut State, notches: i32) -> bool {
     moved
 }
 
+/// Keyboard driving's default, on with the Classic PC keys (0 off, 1 on).
+fn keyboard_driving_default() -> usize {
+    usize::from(mouse::profile() == mouse::Profile::Classic)
+}
+
 /// Every key and mouse setting back to its default.
 fn reset_keys(s: &mut State) {
     s.menu.note = Some(match mouse::reset_defaults() {
@@ -417,6 +423,9 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     // The mouse's rows with the rest of their tab.
                     Item::Start(i) if super::extra::of_controls(i) && !super::extra::fixed(i) => super::extra::set(s, i, 0),
                     Item::KeyReset => reset_keys(s),
+                    Item::KeyboardDriving if mouse::keyboard_driving_wanted() != (keyboard_driving_default() == 1) => {
+                        menu::set_keyboard_driving(s, keyboard_driving_default() == 1)
+                    }
                     _ => {}
                 }
             }
@@ -566,7 +575,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             }
             Some(Item::KeyboardDriving) => {
                 let now = usize::from(mouse::keyboard_driving_wanted());
-                let to = if act & RESET != 0 { 0 } else { 1 - now };
+                let to = if act & RESET != 0 { keyboard_driving_default() } else { 1 - now };
                 if to != now {
                     menu::set_keyboard_driving(s, to != 0);
                 }

@@ -110,6 +110,7 @@
         "look.key_reset.done": "所有按鍵已恢復預設值。",
         "look.key_reset.label": "重設所有按鍵",
         "look.layout.about": "一組現成的按鍵。選擇後會取代下方所有按鍵；變更任一按鍵後將變為「自訂」。",
+        "look.layout.again": "再次點擊或按 Enter 鍵以取代所有按鍵。",
         "look.layout.classic": "Classic PC",
         "look.layout.custom": "自訂",
         "look.layout.label": "配置",

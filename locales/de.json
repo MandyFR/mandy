@@ -111,6 +111,7 @@
         "look.key_reset.done": "Alle Tasten sind wieder auf Standard.",
         "look.key_reset.label": "Alle Tasten zurücksetzen",
         "look.layout.about": "Eine fertige Tastenbelegung. Die Auswahl ersetzt alle Tasten unten; änderst du eine Taste, wird sie zu „Eigene“.",
+        "look.layout.again": "Noch einmal klicken oder Eingabe drücken, um alle Tasten zu ersetzen.",
         "look.layout.classic": "Classic PC",
         "look.layout.custom": "Eigene",
         "look.layout.label": "Belegung",

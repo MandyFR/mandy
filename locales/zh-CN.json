@@ -111,6 +111,7 @@
         "look.key_reset.done": "所有按键已恢复默认值。",
         "look.key_reset.label": "重置所有按键",
         "look.layout.about": "一套预设按键。选择后会替换下方所有按键；更改任一按键后将变为“自定义”。",
+        "look.layout.again": "再次点击或按 Enter 键以替换所有按键。",
         "look.layout.classic": "Classic PC",
         "look.layout.custom": "自定义",
         "look.layout.label": "布局",

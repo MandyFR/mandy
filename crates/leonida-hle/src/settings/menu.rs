@@ -89,8 +89,11 @@ impl Swallow {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Rebind {
     pub(super) control: usize,
-    /// Wait for the Enter/A press (or click) that asked for it to be let go.
-    wait_release: bool,
+    /// Wait for the Enter/A press (or click) that asked for it to be let go,
+    /// at most until then (a key that stays down leaves the key as it was).
+    wait_release: Option<Instant>,
+    /// Shift, Ctrl or Alt held alone: bound when let go.
+    modifier: Option<u8>,
 }
 
 #[derive(Default)]
@@ -362,39 +365,58 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     if s.menu.open
         && let Some(mut rb) = s.menu.rebind
     {
-        if rb.wait_release {
-            let _ = mouse::take_rebind_mouse_vk();
-            if (held & CONFIRM) == 0 && raw_vks.is_empty() {
-                rb.wait_release = false;
-                s.menu.rebind = Some(rb);
-            }
+        let stop = |s: &mut State| {
+            s.menu.rebind = None;
+            mouse::set_capturing_rebind(false);
+            s.menu.opened_with = Some(Swallow::start(held, pad_buttons, raw_vks, now));
             s.menu.held = held;
+        };
+        let cancelled = || Some(leonida_core::i18n::text("look.key.cancelled").to_owned());
+        // The menu's key (or the pad's B, which is no key) leaves it as it was.
+        if held & !s.menu.held & (TOGGLE | BACK) != 0 && !raw_vks.contains(&0x1B) {
+            stop(s);
+            s.menu.note = cancelled();
+            show(s);
             return true;
         }
-        // A side or middle mouse button or an ordinary key before Shift, Ctrl
-        // or Alt when several are held, each of these alone allowed.
+        if let Some(until) = rb.wait_release {
+            let _ = mouse::take_rebind_mouse_vk();
+            s.menu.held = held;
+            if (held & CONFIRM) == 0 && raw_vks.is_empty() {
+                rb.wait_release = None;
+                s.menu.rebind = Some(rb);
+            } else if now >= until {
+                stop(s);
+                s.menu.note = cancelled();
+                show(s);
+            }
+            return true;
+        }
+        // A side or middle mouse button, an ordinary key, or Shift, Ctrl or
+        // Alt alone once let go (held, it can be the start of Alt+Tab).
         let is_modifier = |vk: u8| matches!(vk, 0x10..=0x12 | 0xA0..=0xA5);
+        // The Windows keys are the system's.
+        let is_windows = |vk: u8| matches!(vk, 0x5B | 0x5C);
         let key_vk = mouse::take_rebind_mouse_vk()
             .or_else(|| {
                 raw_vks
                     .iter()
                     .copied()
-                    .find(|&vk| !MENU_KEYS.contains(&vk) && !is_modifier(vk))
+                    .find(|&vk| !MENU_KEYS.contains(&vk) && !is_modifier(vk) && !is_windows(vk))
             })
-            .or_else(|| raw_vks.iter().copied().find(|&vk| !MENU_KEYS.contains(&vk)));
-        if let Some(vk) = key_vk {
-            s.menu.rebind = None;
-            mouse::set_capturing_rebind(false);
-            s.menu.opened_with = Some(Swallow::start(held, pad_buttons, raw_vks, now));
+            .or_else(|| rb.modifier.filter(|_| !raw_vks.iter().copied().any(is_modifier)));
+        let alt = raw_vks.iter().any(|vk| matches!(vk, 0x12 | 0xA4 | 0xA5));
+        if alt && raw_vks.contains(&0x09) {
+            stop(s);
+            s.menu.note = cancelled();
+            show(s);
+        } else if let Some(vk) = key_vk {
+            stop(s);
             bind(s, rb.control, vk);
             show(s);
-        } else if held & !s.menu.held & BACK != 0 {
-            // The pad's B, which is no key.
-            s.menu.rebind = None;
-            mouse::set_capturing_rebind(false);
-            s.menu.opened_with = Some(Swallow::start(held, pad_buttons, raw_vks, now));
-            s.menu.note = Some(leonida_core::i18n::text("look.key.cancelled").to_owned());
-            show(s);
+        } else if let Some(vk) = raw_vks.iter().copied().find(|&vk| is_modifier(vk)) {
+            rb.modifier = Some(vk);
+            s.menu.rebind = Some(rb);
         }
         s.menu.held = held;
         return true;
@@ -516,7 +538,11 @@ fn act_on(s: &mut State, act: u32) {
 /// Waits for the key to bind to the control `control` of `mouse::CONTROLS`.
 pub(super) fn start_rebind(s: &mut State, control: usize) {
     mouse::set_capturing_rebind(true);
-    s.menu.rebind = Some(Rebind { control, wait_release: true });
+    s.menu.rebind = Some(Rebind {
+        control,
+        wait_release: Some(Instant::now() + SWALLOW_MAX),
+        modifier: None,
+    });
     s.menu.note = Some(leonida_core::i18n::text("look.key.press").to_owned());
 }
 

@@ -105,6 +105,7 @@
     "look.key_reset.done": "Все клавиши сброшены по умолчанию.",
     "look.key_reset.label": "Сбросить все клавиши",
     "look.layout.about": "Готовый набор клавиш. Выбор раскладки заменяет все клавиши ниже; если изменить одну, раскладка станет своей.",
+    "look.layout.again": "Нажмите ещё раз или Enter, чтобы заменить все клавиши.",
     "look.layout.classic": "Classic PC",
     "look.layout.custom": "Своя",
     "look.layout.label": "Раскладка",

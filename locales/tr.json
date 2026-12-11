@@ -108,6 +108,7 @@
         "look.key_reset.done": "Tüm tuşlar varsayılana döndü.",
         "look.key_reset.label": "Tüm tuşları sıfırla",
         "look.layout.about": "Hazır bir tuş düzeni. Birini seçmek aşağıdaki tüm tuşları değiştirir; bir tuşu değiştirmek düzeni Özel yapar.",
+        "look.layout.again": "Tüm tuşları değiştirmek için yeniden tıklayın veya Enter’a basın.",
         "look.layout.classic": "Classic PC",
         "look.layout.custom": "Özel",
         "look.layout.label": "Düzen",

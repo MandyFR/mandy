@@ -1141,8 +1141,11 @@ fn store() -> &'static Mutex<LiveStore> {
             "mouse & keyboard config ready"
         );
 
+        let path = loaded_path.clone().unwrap_or_else(default_controls_save_path);
+        // There, but not read: written from nothing, it would lose its lines.
+        UNREAD.store(loaded_path.is_none() && path.exists(), Ordering::Relaxed);
         let live = LiveStore {
-            path: loaded_path.unwrap_or_else(default_controls_save_path),
+            path,
             raw_text,
             entries: custom,
             bindings,
@@ -1184,6 +1187,9 @@ fn load_config() -> Arc<Bindings> {
     })
 }
 
+/// A `controls.ini` is there that could not be read: it is left as it is.
+static UNREAD: AtomicBool = AtomicBool::new(false);
+
 fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
     let (path, text) = {
         let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
@@ -1192,6 +1198,9 @@ fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
         sync_atomics(&guard);
         (guard.path.clone(), guard.raw_text.clone())
     };
+    if UNREAD.load(Ordering::Relaxed) {
+        return Err(format!("{} is there but could not be read", path.display()));
+    }
     save_atomic(&path, &text)
         .map(|()| path)
         .map_err(|e| e.to_string())
@@ -1362,13 +1371,17 @@ pub(crate) fn default_control(control_key: &str) -> Result<PathBuf, String> {
         .iter()
         .find(|(k, _)| *k == meta.key)
         .map_or(meta.default_text, |&(_, v)| v);
+    let was = binding_text(meta.key);
     mutate_and_save(|s| {
         for &alias in meta.aliases {
             s.entries.remove(alias);
         }
         s.entries.insert(meta.key.to_owned(), text.to_owned());
         s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, text);
-        mark_custom(s);
+        // (Already its key: the layout stays what it is.)
+        if was != clean_binding(text) {
+            mark_custom(s);
+        }
     })
 }
 

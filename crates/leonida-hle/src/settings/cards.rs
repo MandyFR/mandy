@@ -464,17 +464,29 @@ fn mouse_on(s: &mut State, act: MouseAct, hit: Option<Hit>, spot: Option<Spot>) 
             let Some(row) = row_of(&menu_view(s), entry) else {
                 return (true, false);
             };
+            let (was_on, was_choosing) = (s.menu.look.row.get(tab).copied(), s.menu.look.choosing);
             look::select(s, tab, row);
             let item = look::rows(&look::tabs(s)[tab]).get(row).copied();
             match hit {
-                // A row that does something rather than hold a value.
+                // A row that does something rather than hold a value (not
+                // those that ask for a second press: a double click is one).
                 Some(_)
                     if matches!(
                         item,
-                        Some(Item::Bind(_) | Item::KeyReset | Item::Export | Item::Import | Item::Recommend | Item::Restart)
+                        Some(Item::Bind(_) | Item::Export | Item::Import | Item::Recommend)
                     ) =>
                 {
                     look::act_on(s, CONFIRM)
+                }
+                // A set of keys replaces every key: a click lights it, the
+                // next one (or Enter) takes it.
+                Some(Hit::Choice { value, .. }) if item == Some(Item::Layout) => {
+                    if was_on == Some(row) && was_choosing == Some(value) {
+                        look::set_to(s, Item::Layout, value);
+                    } else {
+                        s.menu.look.choosing = Some(value);
+                        s.menu.note = Some(leonida_core::i18n::text("look.layout.again").to_owned());
+                    }
                 }
                 Some(Hit::Choice { value, .. }) => {
                     if let Some(item) = item

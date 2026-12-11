@@ -107,6 +107,7 @@
         "look.key_reset.done": "Wszystkie klawisze mają znów wartości domyślne.",
         "look.key_reset.label": "Resetuj wszystkie klawisze",
         "look.layout.about": "Gotowy zestaw klawiszy. Wybór układu zastępuje wszystkie klawisze poniżej; zmiana jednego klawisza daje układ Własny.",
+        "look.layout.again": "Kliknij ponownie lub naciśnij Enter, aby zastąpić wszystkie klawisze.",
         "look.layout.classic": "Classic PC",
         "look.layout.custom": "Własny",
         "look.layout.label": "Układ",

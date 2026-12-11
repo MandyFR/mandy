@@ -108,6 +108,7 @@
         "look.key_reset.done": "Every key is back to its default.",
         "look.key_reset.label": "Reset every key",
         "look.layout.about": "A ready-made set of keys. Choosing one replaces every key below; changing one key makes it Custom.",
+        "look.layout.again": "Click again, or press Enter, to replace every key.",
         "look.layout.classic": "Classic PC",
         "look.layout.custom": "Custom",
         "look.layout.label": "Layout",

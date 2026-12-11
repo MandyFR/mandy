@@ -108,6 +108,7 @@
         "look.key_reset.done": "Tutti i tasti sono tornati ai valori predefiniti.",
         "look.key_reset.label": "Ripristina tutti i tasti",
         "look.layout.about": "Uno schema di tasti già pronto. Sceglierne uno sostituisce tutti i tasti qui sotto; cambiando un tasto diventa Personalizzato.",
+        "look.layout.again": "Fai di nuovo clic o premi Invio per sostituire tutti i tasti.",
         "look.layout.classic": "Classic PC",
         "look.layout.custom": "Personalizzato",
         "look.layout.label": "Schema",

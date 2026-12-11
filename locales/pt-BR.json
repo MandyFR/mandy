@@ -107,6 +107,7 @@
         "look.key_reset.done": "Todas as teclas voltaram ao padrão.",
         "look.key_reset.label": "Redefinir todas as teclas",
         "look.layout.about": "Um conjunto de teclas pronto. Escolher um substitui todas as teclas abaixo; mudar uma tecla o torna Personalizado.",
+        "look.layout.again": "Clique de novo ou pressione Enter para substituir todas as teclas.",
         "look.layout.classic": "Classic PC",
         "look.layout.custom": "Personalizado",
         "look.layout.label": "Layout",
