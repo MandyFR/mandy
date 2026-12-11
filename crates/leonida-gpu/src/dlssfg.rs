@@ -703,12 +703,13 @@ fn driver_dlssg_note(path: &str, version: Option<[u16; 4]>, folder_named: bool) 
     let place = if folder_named {
         String::new()
     } else {
-        " (LEONIDA_DLSS_PATH names no model folder now)".to_owned()
+        " (there is no model folder now)".to_owned()
     };
     if !older {
         return Some(DlssgNote::Info(format!(
             "DLSS frame generation: the nvngx_dlssg.dll NGX loaded is {whose}, {version}, at {path}; the package's \
-             ({} or newer; the launcher's DLSS runtime installs it) in LEONIDA_DLSS_PATH{place} is preferred",
+             ({} or newer; the launcher's DLSS runtime installs it) in LEONIDA_DLSS_PATH, or dlss\\ beside \
+             leonida.exe when it is not set{place}, is preferred",
             dotted(PACKAGE_DLSSG)
         )));
     }
@@ -716,7 +717,7 @@ fn driver_dlssg_note(path: &str, version: Option<[u16; 4]>, folder_named: bool) 
         "DLSS frame generation: the nvngx_dlssg.dll NGX loaded is {whose}, {version}, at {path}; its evaluations may \
          fail (0xbad00005 InvalidParameter) and DLSS frame generation then goes off after {FAILURES_TO_GIVE_UP} \
          failures\n  to try: put the package's nvngx_dlssg.dll ({} or newer; the launcher's DLSS runtime installs \
-         it) in LEONIDA_DLSS_PATH{place}",
+         it) in LEONIDA_DLSS_PATH, or dlss\\ beside leonida.exe when it is not set{place}",
         dotted(PACKAGE_DLSSG)
     )))
 }
@@ -884,7 +885,10 @@ mod dlssg_version_tests {
         assert!(warning.contains(DRIVERS), "{warning}");
         assert!(warning.contains("after 8 failures"), "{warning}");
         assert!(
-            warning.ends_with("put the package's nvngx_dlssg.dll (310.9.16.0 or newer; the launcher's DLSS runtime installs it) in LEONIDA_DLSS_PATH"),
+            warning.ends_with(
+                "put the package's nvngx_dlssg.dll (310.9.16.0 or newer; the launcher's DLSS runtime installs it) in \
+                 LEONIDA_DLSS_PATH, or dlss\\ beside leonida.exe when it is not set"
+            ),
             "{warning}"
         );
         let lower = DRIVERS.to_ascii_lowercase().replace('\\', "/");
@@ -903,7 +907,12 @@ mod dlssg_version_tests {
                     Some(DlssgNote::Info(note)) => {
                         assert!(note.contains("the driver's own copy"), "{note}");
                         assert!(note.contains(path), "{note}");
-                        assert!(note.ends_with("in LEONIDA_DLSS_PATH is preferred"), "{note}");
+                        assert!(
+                            note.ends_with(
+                                "in LEONIDA_DLSS_PATH, or dlss\\ beside leonida.exe when it is not set, is preferred"
+                            ),
+                            "{note}"
+                        );
                         assert!(!note.contains("0xbad00005"), "{note}");
                     }
                     other => panic!("an info line, not {other:?}"),
@@ -914,7 +923,7 @@ mod dlssg_version_tests {
             panic!("an info line")
         };
         assert!(note.contains("version 310.9.16.0"), "{note}");
-        assert!(note.ends_with("(LEONIDA_DLSS_PATH names no model folder now) is preferred"), "{note}");
+        assert!(note.ends_with("when it is not set (there is no model folder now), is preferred"), "{note}");
     }
 
     #[test]
@@ -922,7 +931,7 @@ mod dlssg_version_tests {
         let beside = r"C:\Games\Leonida\bin\dlss\nvngx_dlssg.dll";
         let warning = warned(driver_dlssg_note(beside, Some([310, 2, 1, 0]), false));
         assert!(warning.contains("older than the package's, version 310.2.1.0"), "{warning}");
-        assert!(warning.ends_with("(LEONIDA_DLSS_PATH names no model folder now)"), "{warning}");
+        assert!(warning.ends_with("when it is not set (there is no model folder now)"), "{warning}");
         assert_eq!(driver_dlssg_note(beside, Some([310, 9, 16, 0]), true), None);
         assert_eq!(driver_dlssg_note(beside, Some([310, 10, 0, 0]), true), None);
         assert_eq!(driver_dlssg_note(beside, None, true), None);
