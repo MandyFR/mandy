@@ -194,6 +194,7 @@ impl At {
     fn pool_release(&self, bytes: u64) {
         // SAFETY: `xmem_stream_pool_release(bytes)`.
         unsafe { self.call1(self.m.calls.pool_release, bytes) };
+        leonida_hle::pager::freed();
     }
     fn round_size(&self, bytes: u32) -> u32 {
         // SAFETY: `xmem_mip_round_alloc_size(bytes) -> bytes`.

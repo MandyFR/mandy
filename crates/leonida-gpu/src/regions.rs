@@ -336,6 +336,16 @@ impl OwnedIndex {
         self.table.write().unwrap_or_else(|e| e.into_inner())
     }
 
+    #[cfg(any(feature = "diagnostics", test))]
+    fn guard_cpu_read(&self, at: usize, len: usize) -> Option<impl Drop + '_> {
+        let end = at.checked_add(len)?;
+        let owned = self.read();
+        if meeting(&owned.map, at, end).next().is_some() {
+            return None;
+        }
+        Some(owned)
+    }
+
     #[inline]
     fn owned(&self, at: usize, len: usize) -> bool {
         let end = at.saturating_add(len.max(1));
@@ -420,6 +430,21 @@ impl OwnedIndex {
             .filter(|r| r.2 == Owner::Taken)
             .map(|r| r.0)
             .collect()
+    }
+
+    fn taken_spans(&self, at: usize, len: usize) -> Vec<(usize, usize)> {
+        let end = at.saturating_add(len.max(1));
+        if let Some(snap) = self.fast.snapshot()
+            && (snap.taken_count == 0 || !(snap.taken_min < end && at < snap.taken_max))
+        {
+            return Vec::new();
+        }
+        let mut spans: Vec<(usize, usize)> = meeting(&self.read().map, at, end)
+            .filter(|r| r.2 == Owner::Taken)
+            .map(|r| (r.0, r.1))
+            .collect();
+        spans.reverse();
+        spans
     }
 
     fn pool_ranges(&self) -> Vec<(usize, usize)> {
@@ -899,6 +924,12 @@ pub(crate) fn touches_taken(at: usize, len: usize) -> bool {
     OWNED.touches_taken(at, len)
 }
 
+/// Holds off ownership changes during a diagnostic preview of CPU bytes.
+#[cfg(any(feature = "diagnostics", test))]
+pub(crate) fn guard_cpu_read(at: usize, len: usize) -> Option<impl Drop> {
+    OWNED.guard_cpu_read(at, len)
+}
+
 /// Whether all of `[at, at + len)` lies in one taken buffer.
 #[inline]
 pub(crate) fn in_taken(at: usize, len: usize) -> bool {
@@ -908,6 +939,12 @@ pub(crate) fn in_taken(at: usize, len: usize) -> bool {
 /// The starts of the taken buffers sharing a byte with `[at, at + len)`.
 pub(crate) fn taken_meeting(at: usize, len: usize) -> Vec<usize> {
     OWNED.taken_meeting(at, len)
+}
+
+/// The taken buffers sharing a byte with `[at, at + len)`, as `[start,
+/// end)`, in address order.
+pub(crate) fn taken_spans(at: usize, len: usize) -> Vec<(usize, usize)> {
+    OWNED.taken_spans(at, len)
 }
 
 /// The buffer at `[start, start + len)` of the write-combined heap is the
@@ -1587,8 +1624,8 @@ const REFUSED_WORDS: [&str; 9] = [
     "constants in it read from title memory (no room on the card for the list)",
     "title copies over it not made (no host copy)",
     "windows of title memory outside buffers made in it",
-    "windows of title memory made partly over a taken buffer (mirrored: their bytes there are title memory's)",
-    "windows of title memory already over a buffer when it was taken (mirrored as before)",
+    "windows of title memory made partly over a taken buffer (mirrored around it: the copy leaves its bytes alone)",
+    "windows of title memory already over a buffer when it was taken (from then on mirrored around it)",
     "title copies partly over it made in title memory (a side neither wholly the GPU's nor wholly not)",
 ];
 
@@ -1624,12 +1661,13 @@ pub(crate) fn refused(kind: Refused, at: usize, len: usize) {
 
 /// A window of title memory outside buffers, `[start, start + bytes)` for
 /// an ask of `[at, at + len)` made at `asker`, lies partly over a taken
-/// buffer: it is mirrored as any window, so on the card it shows title
-/// memory's bytes there and not what the GPU wrote into the buffer.
-/// Counted with [`REFUSED`]. Harmless while no ask reads those bytes (an
-/// ask inside the buffer gets the buffer's copy, and a view through the
-/// window reads only its own range), so said only at the debug level; an
-/// ask that reads them is [`ask_reaches_taken`].
+/// buffer: it is mirrored as any window, around the buffer (its refreshes
+/// leave the buffer's bytes alone, [`skipped`]), so on the card it does
+/// not show what the GPU wrote into the buffer. Counted with [`REFUSED`].
+/// Harmless while no ask reads those bytes (an ask inside the buffer gets
+/// the buffer's copy, and a view through the window reads only its own
+/// range), so said only at the debug level; an ask that reads them is
+/// [`ask_reaches_taken`].
 #[cold]
 pub(crate) fn window_over_taken(at: usize, len: usize, start: usize, bytes: usize, asker: &'static std::panic::Location<'static>) {
     let nth = REFUSED[Refused::WindowPart as usize].fetch_add(1, Relaxed) + 1;
@@ -1650,8 +1688,9 @@ pub(crate) static WINDOW_READS_TAKEN: AtomicU64 = AtomicU64::new(0);
 
 /// An ask of `[at, at + len)` made at `asker`, through the window
 /// `[start, start + bytes)` of title memory outside buffers, reads part of
-/// a taken buffer: on the card it gets title memory's bytes there, not
-/// what the GPU wrote into the buffer. Counted, and said as an error, the
+/// a taken buffer: on the card it gets the window's bytes there, left alone
+/// since the buffer was taken ([`skipped`]), not what the GPU wrote into
+/// the buffer. Counted, and said as an error, the
 /// first [`SAID_EACH`] one by one with the buffers met and the frame.
 #[cold]
 pub(crate) fn ask_reaches_taken(at: usize, len: usize, start: usize, bytes: usize, asker: &'static std::panic::Location<'static>) {
@@ -1666,8 +1705,8 @@ pub(crate) fn ask_reaches_taken(at: usize, len: usize, start: usize, bytes: usiz
             frame = crate::frame::current(),
             buffers = %taken_met(at, len),
             "memory the GPU owns: an ask through a window of title memory outside buffers reads part of a \
-             buffer the GPU owns: it gets title memory's bytes there, not what the GPU holds (the first 16 \
-             said, then each that doubles the count)"
+             buffer the GPU owns: it gets older bytes there, not what the GPU holds (the first 16 said, then \
+             each that doubles the count)"
         );
     }
 }
@@ -1719,6 +1758,43 @@ pub(crate) fn stale_read(at: usize, len: usize, from: &'static std::panic::Locat
             buffers = %taken_met(at, len),
             "title memory read inside a buffer the GPU owns: the bytes there are not what the GPU holds \
              (a reader's first 16 said, then each that doubles its count)"
+        );
+    }
+}
+
+/// Refreshes of copies of title memory (`crate::shadow`'s `Shadow::copy`)
+/// that left the bytes of taken buffers alone, and those bytes, since the
+/// start. A window of title memory outside buffers is refreshed over the
+/// whole span between its first and last ask, which held taken buffers no
+/// ask read in one run: each such refresh read them (up to 3.3 MB, an
+/// error each time as a stale read, though no shader saw those bytes).
+pub(crate) static SKIPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A refresh of a copy left `bytes` of taken buffers alone ([`SKIPPED`]).
+pub(crate) fn skipped(bytes: usize) {
+    SKIPPED[0].fetch_add(1, Relaxed);
+    SKIPPED[1].fetch_add(bytes as u64, Relaxed);
+}
+
+/// A refresh of `[at, at + len)` of the copy of the title buffer `[start,
+/// start + bytes)`, not taken itself, left bytes of taken buffers in it
+/// alone ([`skipped`]): what reads that buffer there gets older bytes, not
+/// what the GPU holds. Counted, and said as [`ask_reaches_taken`] is.
+#[cold]
+pub(crate) fn buffer_over_taken(at: usize, len: usize, start: usize, bytes: usize) {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let nth = SAID.fetch_add(1, Relaxed) + 1;
+    if nth <= SAID_EACH || nth.is_power_of_two() {
+        tracing::error!(
+            at = format_args!("{at:#x}"),
+            len,
+            buffer = format_args!("{start:#x}+{bytes:#x}"),
+            nth,
+            frame = crate::frame::current(),
+            buffers = %taken_met(at, len),
+            "memory the GPU owns: a title buffer's copy was refreshed around buffers the GPU owns that lie in it: \
+             what reads it there gets older bytes, not what the GPU holds (the first 16 said, then each that \
+             doubles the count)"
         );
     }
 }
@@ -1896,6 +1972,12 @@ pub(crate) fn log(frames: f64) {
                 } else {
                     readers.iter().take(12).map(|(at, n, b)| format!("{at} {n} reads {:.2} MB", *b as f64 / 1e6)).collect::<Vec<_>>().join(", ")
                 },
+            );
+            tracing::debug!(
+                "  memory the GPU owns, refreshes of copies of title memory that left taken buffers' bytes alone: \
+                 since the start {} refreshes, {:.2} MB",
+                SKIPPED[0].load(Relaxed),
+                SKIPPED[1].load(Relaxed) as f64 / 1e6,
             );
         }
     }
@@ -2130,6 +2212,12 @@ mod tests {
             reference.insert(0x5000, (0x8000, Owner::Pool));
         }
         check_all(&idx, &reference);
+        assert!(idx.guard_cpu_read(0x4ff1, 16).is_none());
+        assert!(idx.guard_cpu_read(usize::MAX - 8, 16).is_none());
+        let adjacent = idx.guard_cpu_read(0x4ff0, 16).unwrap();
+        assert!(idx.table.try_write().is_err());
+        drop(adjacent);
+        assert!(idx.table.try_write().is_ok());
 
         // 3. Single taken buffer adjacent to nothing [0x2000, 0x3000) — gap [0x3000, 0x5000) stays lock-free.
         {

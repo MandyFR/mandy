@@ -81,6 +81,10 @@
 //! until it does not, and is looked at again before the next block is taken.
 //! The title's count leaves at the release, as the title's does.
 //!
+//! **A full pool.** The title's streaming thread asks again at once for
+//! what was refused, for as long as the pool is at its budget; here it
+//! waits a moment first (`park`; `LEONIDA_OPT_PAGER_PARK=0`: it does not).
+//!
 //! **Checks.** A wrong hand-out corrupts memory silently. Every hand-out is
 //! taken from free space only, so two live ones cannot overlap; every
 //! release is checked against what is live there (a block of that shape, or
@@ -90,6 +94,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
+
+mod park;
+pub use park::{Streamer, freed, install as install_park, pass_starts};
 
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;
@@ -910,6 +917,17 @@ fn slots_for(size: u64) -> u32 {
 /// # Safety
 /// As [`alloc_map`].
 pub unsafe fn free_map(map: *mut u8) {
+    // SAFETY: by the contract.
+    unsafe { give_map(map) };
+    // With the title's lock given back: the thread this wakes takes it.
+    park::freed();
+}
+
+/// [`free_map`] itself.
+///
+/// # Safety
+/// As [`alloc_map`].
+unsafe fn give_map(map: *mut u8) {
     let t = Locked::take();
     // SAFETY: the map's header, by the contract.
     let (mut virtuals, physicals, kept) =
@@ -1062,6 +1080,7 @@ fn add(i: usize, n: u64) {
 fn refuse(i: usize, bytes: u64) {
     add(i, 1);
     add(if i == REFUSED_BUDGET { REFUSED_BUDGET_BYTES } else { REFUSED_ROOM_BYTES }, bytes);
+    park::refused();
 }
 
 /// The shortest time between two INFO lines of refused hand-outs.
@@ -1248,7 +1267,7 @@ pub(crate) fn line(frames: f64) {
     if let Some((r, since)) = said {
         let (used, budget) = title_use();
         let from = BUDGET_FROM.load(Relaxed);
-        tracing::info!("{}", refusals_line(r, since, used, budget, budget_from(from)));
+        tracing::info!("{}{}", refusals_line(r, since, used, budget, budget_from(from)), park::said());
         if starved_say_once(&STARVED_SAID, r, from) {
             tracing::warn!("{}", starved_line(r, since, budget));
         }

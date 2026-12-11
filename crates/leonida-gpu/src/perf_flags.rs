@@ -80,6 +80,13 @@ pub fn opt_fence_wait() -> bool {
     env_bool(&ON, "LEONIDA_OPT_FENCE_WAIT", "title fence wait on WaitOnAddress")
 }
 
+/// Whether the title's streaming thread waits where it would spin for memory
+/// its pool's budget refuses (`LEONIDA_OPT_PAGER_PARK`).
+pub fn opt_pager_park() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LEONIDA_OPT_PAGER_PARK", "title streaming thread waits for refused memory")
+}
+
 /// Whether a reset of a recycled title list skips the draw state's second
 /// clear when nothing touched the state since it was recycled.
 #[inline]

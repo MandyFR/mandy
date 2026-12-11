@@ -28,7 +28,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
     *(Use `--mb 1024` on 8 GB cards.)* Verify it applied by running `& "C:\path\to\Leonida\bin\leonida.exe" nv-profile`.
   - Make sure **Resizable BAR** is enabled in BIOS and Windows **Hardware-Accelerated GPU Scheduling (HAGS)** is on.
 - **NVIDIA, removal minutes into play with the shader heap already set:** the log line `no breadcrumbs (... 0x887A0004)` in older builds is *not* the reason (it only means device-removed data was off); the reason is the `0x887A0005` after it. To find which part of the layer goes with the removal, run one change at a time from a `cmd` window in the `Leonida` folder, each until it crashes or clearly outlasts the usual time:
-  1. `set LEONIDA_D3D12_DRED=1` — no change in behaviour; the log then names the command and faulting address. Attach that `play.log` to the issue. If it says no list was in flight and no page fault, the device was removed outside leonida's command lists: check the shader heap above first.
+  1. Enable `LEONIDA_D3D12_DRED=1` and confirm that `play.log` says `device-removed data on`. Attach that log, including the submission count, breadcrumbs and any fault address. If the breadcrumbs are `[]` and no address is reported, the cause is still unknown. On NVIDIA, include the shader heap size reported at startup.
   2. `set LEONIDA_BYTE_VIEWS=0` — buffer views by element instead of the 1.620 byte-offset views.
   3. `set LEONIDA_SHADER_REPLACE=0` — no replacement shaders (first start rebuilds the affected pipelines).
   Then `series-s.cmd`. The first switch that makes the removal go away names the suspect. The log also names Windows' TDR settings (`TdrLevel`, `TdrDelay`, `TdrDdiDelay`), and warns when a GPU hang would freeze the PC or blue-screen it instead of ending the run with a device removal.
@@ -100,6 +100,10 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Registers:** `rcx = 0x80000000`, `rax` above it (for example `0x975d0000`)
 - **Exact Cause:** The title's render-target alias pool is full: the render targets alive at one render step (`rax` bytes) are more than the pool (`rcx`, 2 GiB in older builds). Seen at startup on 16+ GB cards with `series-x.cmd`, `resolution = 3840x2160`, `upscaler_mode = native` and every quality option at `ultra`.
 - **Fix:** Fixed in Leonida beta: the pool is now the largest the title can count (0xFFFF pages of 64 KiB, 4 GiB less 64 KiB). Its pages are reserved, never committed, so this costs address space and no memory. `play.log` says `hook: alias pool of 0xffff pages (4095 MiB)` at startup (older builds: `0x8000 pages (2048 MiB)`, at debug level only). On an older build, lower the render size (`upscaler_mode = quality` or `balanced`) or set the quality options back to `default`.
+
+### Green/Red Fringes Along Water Edges or Colored Blocks in Focus (≤10 GB Cards)
+- **Cause:** On cards whose DXGI local budget is under 10 GiB, leonida automatically enables shared memory for the render-target alias pool (`LEONIDA_ALIAS_SHARE`) to save ~1–1.5 GiB of VRAM. Discarded render targets read without a fresh write can sample leftover data from other pool members, causing green/red fringes along water/object edges or green/yellow blocks in Focus on Series S.
+- **Workaround:** Set `LEONIDA_ALIAS_SHARE=0` (in `launch.ps1` / `user.env` or your shell) to give each alias-pool target its own backing memory.
 
 ### `+0x2219650` — Crashes During Boot Screens on Series S
 - **Registers:** `rdx = rdi = 0x882000`, `r8 = rsi = 0x10000`
