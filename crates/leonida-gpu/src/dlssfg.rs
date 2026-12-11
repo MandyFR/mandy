@@ -556,11 +556,11 @@ fn count_note(
     })
 }
 
-/// The file version of a program file (a DLL), as its version resource
-/// holds it: major, minor, build and revision. Read from the resource's
-/// `VS_FIXEDFILEINFO`, found by its signature with the structure version
-/// 1.0 behind it (`verrsrc.h`); the signature alone is also in the code of
-/// a file that reads version resources itself.
+/// The file version of a program file (a DLL) or of its version resource
+/// alone, as the resource holds it: major, minor, build and revision. Read
+/// from the resource's `VS_FIXEDFILEINFO`, found by its signature with the
+/// structure version 1.0 behind it (`verrsrc.h`); the signature alone is
+/// also in the code of a file that reads version resources itself.
 fn file_version(file: &[u8]) -> Option<[u16; 4]> {
     // The signature, then the structure's version where the whole is sought.
     let start = [0xFEEF_04BD_u32.to_le_bytes(), 0x0001_0000_u32.to_le_bytes()].concat();
@@ -596,6 +596,29 @@ fn dlssg_version_said(loaded: Option<[u16; 4]>, in_folder: Option<[u16; 4]>) -> 
 
 const DLSSG_FILE: &str = "nvngx_dlssg.dll";
 
+/// The file version of the program file at `path`, read from its version
+/// resource alone (GetFileVersionInfoSizeW, GetFileVersionInfoW: a few KB,
+/// not the whole file) and found there by [`file_version`]. None where the
+/// file is missing or has no version resource.
+fn file_version_at(path: &std::path::Path) -> Option<[u16; 4]> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW};
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut handle = 0u32;
+    // SAFETY: a terminated name and a place for the ignored handle.
+    let size = unsafe { GetFileVersionInfoSizeW(name.as_ptr(), &mut handle) };
+    if size == 0 {
+        return None;
+    }
+    let mut block = vec![0u8; size as usize];
+    // SAFETY: a terminated name and a buffer of the length given.
+    let read = unsafe { GetFileVersionInfoW(name.as_ptr(), 0, size, block.as_mut_ptr().cast()) };
+    if read == 0 {
+        return None;
+    }
+    file_version(&block)
+}
+
 /// The `nvngx_dlssg.dll` this process has loaded by that name: its path and
 /// its file version (none where the file has no version resource).
 fn loaded_dlssg() -> Option<(std::path::PathBuf, Option<[u16; 4]>)> {
@@ -616,7 +639,7 @@ fn loaded_dlssg() -> Option<(std::path::PathBuf, Option<[u16; 4]>)> {
         .get(..length)
         .filter(|p| !p.is_empty() && p.len() < 1024)?;
     let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(path));
-    let version = std::fs::read(&path).ok().and_then(|file| file_version(&file));
+    let version = file_version_at(&path);
     Some((path, version))
 }
 
@@ -625,7 +648,7 @@ fn loaded_dlssg() -> Option<(std::path::PathBuf, Option<[u16; 4]>)> {
 fn dlssg_version() -> String {
     let in_folder = || {
         let folder = crate::dlss::model_folder()?;
-        file_version(&std::fs::read(std::path::Path::new(&folder).join(DLSSG_FILE)).ok()?)
+        file_version_at(&std::path::Path::new(&folder).join(DLSSG_FILE))
     };
     let loaded = loaded_dlssg().and_then(|(_, version)| version);
     let in_folder = if loaded.is_none() { in_folder() } else { None };
@@ -718,7 +741,7 @@ fn check_loaded_dlssg() {
 mod dlssg_version_tests {
     use super::{
         DlssgNote, NO_UPSCALER, count_note, dlssg_version, dlssg_version_said, driver_dlssg_note, file_version,
-        models_place, no_upscaler,
+        file_version_at, models_place, no_upscaler,
     };
 
     /// A `VS_FIXEDFILEINFO` up to its file version.
@@ -760,6 +783,44 @@ mod dlssg_version_tests {
         file.extend([0xCC; 3]);
         file.extend(fixed(0x0001_0000, [310, 9, 16, 0]));
         assert_eq!(file_version(&file), Some([310, 9, 16, 0]));
+    }
+
+    /// kernel32.dll has a version resource on every Windows 10 and 11. Its
+    /// file says 10.0; to a process without a compatibility manifest (this
+    /// test's) GetFileVersionInfoW says 6.2 of the OS's own files, with the
+    /// build and revision kept.
+    #[test]
+    fn a_system_dlls_version_is_read_from_its_version_resource() {
+        let root = std::env::var_os("SystemRoot").expect("SystemRoot");
+        let kernel32 = std::path::Path::new(&root).join("System32").join("kernel32.dll");
+        let version = file_version_at(&kernel32).expect("kernel32.dll's version");
+        assert!(matches!(version[..2], [10, 0] | [6, 2]), "{version:?}");
+        assert!(version[2] >= 10240, "{version:?}");
+    }
+
+    /// The driver's nvngx_dlssg.dll is not one of the OS's files: its
+    /// version resource gives what the whole file gives. Passes with
+    /// nothing checked where the DriverStore holds none.
+    #[test]
+    fn the_drivers_dlssg_gives_the_same_version_from_its_resource_as_from_the_file() {
+        let root = std::env::var_os("SystemRoot").expect("SystemRoot");
+        let repository = std::path::Path::new(&root).join(r"System32\DriverStore\FileRepository");
+        let Ok(folders) = std::fs::read_dir(repository) else { return };
+        for folder in folders.flatten() {
+            let path = folder.path().join("nvngx_dlssg.dll");
+            let Ok(file) = std::fs::read(&path) else { continue };
+            assert_eq!(file_version_at(&path), file_version(&file), "{}", path.display());
+            assert!(file_version_at(&path).is_some(), "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn a_missing_file_or_one_without_a_version_resource_has_no_version_at_its_path() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let missing = folder.path().join("nvngx_dlssg.dll");
+        assert_eq!(file_version_at(&missing), None);
+        std::fs::write(&missing, b"MZ, and nothing of a version").expect("written");
+        assert_eq!(file_version_at(&missing), None);
     }
 
     #[test]
