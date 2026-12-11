@@ -64,10 +64,15 @@ pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
     queues: [ID3D12CommandQueue; 2],
-    /// Leaf lock serializing host `ExecuteCommandLists`, `Signal`, `Wait`,
-    /// `UpdateTileMappings`, and swap-chain `Present` calls on `queues[GRAPHICS]`
-    /// across the title submission thread and the frame-generation pacer thread
-    /// (`dlssfg::Presenting::show`). Never held across CPU preparation.
+    /// Lock serializing host `ExecuteCommandLists`, `Signal`, `Wait`,
+    /// `UpdateTileMappings`, PIX `SetMarker`/`BeginEvent`/`EndEvent`, and
+    /// swap-chain `Present` calls on `queues[GRAPHICS]` across the title
+    /// submission thread and the frame-generation pacer thread
+    /// (`dlssfg::Presenting::show`). Taken last: no other lock of ours is
+    /// taken under it, but it is held across calls that may wait on another
+    /// thread (Present). Never held across CPU preparation. `ResizeBuffers`,
+    /// the swap chain's creation and its HDR setup stay outside it: frame
+    /// generation is idle then (see `Host::present`).
     graphics_queue_lock: Mutex<()>,
     /// Each queue's fence, signalled behind what goes to it.
     fences: [ID3D12Fence; 2],
@@ -909,27 +914,33 @@ mod graphics_queue_calls_tests {
 
     /// Every call that sends to, signals, waits on or maps tiles on the
     /// graphics queue goes through `Host::with_queue` (which holds the
-    /// graphics queue's lock), and every Present through
-    /// `Host::present_swap_chain`, in host.rs and dlssfg.rs: a new call
-    /// outside them would race frame generation's Present in the driver.
-    /// The only calls allowed outside are on queues that are not the
-    /// graphics one (the copy queue, the compute queue by name).
+    /// graphics queue's lock), as do its PIX markers and events, every
+    /// Present through `Host::present_swap_chain`, in host.rs and
+    /// dlssfg.rs: a new call outside them would race frame generation's
+    /// Present in the driver. The only calls allowed outside are on queues
+    /// that are not the graphics one (the copy queue, the compute queue by
+    /// name) and the PIX calls on command lists (`self.list`). The swap
+    /// chain's `ResizeBuffers` stays outside on purpose, at its one site.
     #[test]
     fn graphics_queue_calls_hold_its_lock() {
         let host = include_str!("host.rs");
         let sources = [("host.rs", host), ("dlssfg.rs", include_str!("dlssfg.rs"))];
-        let methods = ["ExecuteCommandLists", "Signal", "Wait", "UpdateTileMappings"];
-        let not_graphics = ["self.copy_queue", "self.queues[crate::queues::COMPUTE]"];
+        let pix = ["SetMarker", "BeginEvent", "EndEvent"];
+        let sends = ["ExecuteCommandLists", "Signal", "Wait", "UpdateTileMappings"];
+        let methods: Vec<&str> = sends.into_iter().chain(pix).collect();
+        let mut pix_locked = Vec::new();
+        let not_graphics = ["self.copy_queue", "self.queues[crate::queues::COMPUTE]", "self.list"];
         let present = fn_span(host, "present_swap_chain");
         let mut outside = Vec::new();
         for (file, source) in sources {
-            let locked = call_spans(source, "with_queue(");
+            let mut locked = call_spans(source, "with_queue(");
+            locked.extend(call_spans(source, "with_graphics_lock_for("));
             let line_of = |at: usize| source[..at].matches('\n').count() + 1;
             let is_comment = |at: usize| {
                 let start = source[..at].rfind('\n').map_or(0, |i| i + 1);
                 source[start..at].trim_start().starts_with("//")
             };
-            for method in methods {
+            for method in &methods {
                 let call = format!(".{method}(");
                 for (at, _) in source.match_indices(&call) {
                     if is_comment(at) {
@@ -940,6 +951,9 @@ mod graphics_queue_calls_tests {
                         .map_or(0, |i| i + 1);
                     let receiver = &source[receiver_start..at];
                     let in_lock = locked.iter().any(|&(a, b)| a < at && at < b);
+                    if in_lock && pix.contains(method) {
+                        pix_locked.push(*method);
+                    }
                     if !in_lock && !not_graphics.contains(&receiver) {
                         outside.push(format!("{file}:{} {receiver}{call}", line_of(at)));
                     }
@@ -959,6 +973,13 @@ mod graphics_queue_calls_tests {
         // The scan finds what it looks for.
         assert!(call_spans(host, "with_queue(").len() >= 10);
         assert!(host[present.0..present.1].contains(&format!(".{}(", "Present")));
+        // Each queue PIX call is seen inside a locked span (the command-list
+        // ones, outside, would not count).
+        for method in pix {
+            assert!(pix_locked.contains(&method), "no {method} under the graphics queue's lock");
+        }
+        // ResizeBuffers, outside the lock on purpose, has exactly one site.
+        assert_eq!(host.matches(&format!(".{}(", "ResizeBuffers")).count(), 1);
     }
 
     /// sparse.rs maps tiles in exactly one place, `fn update`, and `update`
@@ -10394,32 +10415,27 @@ impl Host {
             .unwrap_or_else(|e| e.into_inner());
         crate::pix::with_utf16_nul(name, |wide| {
             // SAFETY: valid host queue; the runtime copies the UTF-16LE buffer on record.
-            unsafe {
-                self.queues[queue].SetMarker(
-                    crate::pix::METADATA_UNICODE,
-                    Some(wide.as_ptr().cast()),
-                    (wide.len() * 2) as u32,
-                );
-            }
+            self.with_queue(queue, |q| unsafe {
+                q.SetMarker(crate::pix::METADATA_UNICODE, Some(wide.as_ptr().cast()), (wide.len() * 2) as u32);
+            });
         });
     }
 
-    fn queue_begin_event_raw(host_queue: &ID3D12CommandQueue, name: &str) {
+    /// `BeginEvent` on host queue `queue`, under the graphics queue's lock
+    /// for the graphics one (taken after `pix_queue_events[queue]`).
+    fn queue_begin_event_raw(&self, queue: usize, name: &str) {
         crate::pix::with_utf16_nul(name, |wide| {
             // SAFETY: valid host queue; the runtime copies the UTF-16LE buffer on record.
-            unsafe {
-                host_queue.BeginEvent(
-                    crate::pix::METADATA_UNICODE,
-                    Some(wide.as_ptr().cast()),
-                    (wide.len() * 2) as u32,
-                );
-            }
+            self.with_queue(queue, |q| unsafe {
+                q.BeginEvent(crate::pix::METADATA_UNICODE, Some(wide.as_ptr().cast()), (wide.len() * 2) as u32);
+            });
         });
     }
 
-    fn queue_end_event_raw(host_queue: &ID3D12CommandQueue) {
+    /// `EndEvent` on host queue `queue`, as [`Self::queue_begin_event_raw`].
+    fn queue_end_event_raw(&self, queue: usize) {
         // SAFETY: valid host queue with a matching open BeginEvent on this host queue.
-        unsafe { host_queue.EndEvent() };
+        self.with_queue(queue, |q| unsafe { q.EndEvent() });
     }
 
     /// Records a PIX `BeginEvent` onto the host command queue for `kind`,
@@ -10432,11 +10448,10 @@ impl Host {
         name: &str,
     ) -> crate::pix::BeginOutcome {
         let queue = crate::queues::for_kind(kind);
-        let host_queue = &self.queues[queue];
         let mut stack = self.pix_queue_events[queue]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        stack.begin(owner, name, |n| Self::queue_begin_event_raw(host_queue, n))
+        stack.begin(owner, name, |n| self.queue_begin_event_raw(queue, n))
     }
 
     /// Closes the newest open PIX `BeginEvent` owned by `owner` on the host
@@ -10444,14 +10459,13 @@ impl Host {
     /// unwinding tracked host scopes.
     pub(crate) fn queue_pix_end_event(&self, kind: u32, owner: u64) {
         let queue = crate::queues::for_kind(kind);
-        let host_queue = &self.queues[queue];
         let mut stack = self.pix_queue_events[queue]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         stack.end(
             owner,
-            |n| Self::queue_begin_event_raw(host_queue, n),
-            || Self::queue_end_event_raw(host_queue),
+            |n| self.queue_begin_event_raw(queue, n),
+            || self.queue_end_event_raw(queue),
         );
     }
 
@@ -10460,14 +10474,13 @@ impl Host {
     /// keeping other queues' scopes intact.
     pub(crate) fn queue_pix_drop_owner(&self, kind: u32, owner: u64) {
         let queue = crate::queues::for_kind(kind);
-        let host_queue = &self.queues[queue];
         let mut stack = self.pix_queue_events[queue]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         stack.drop_owner(
             owner,
-            |n| Self::queue_begin_event_raw(host_queue, n),
-            || Self::queue_end_event_raw(host_queue),
+            |n| self.queue_begin_event_raw(queue, n),
+            || self.queue_end_event_raw(queue),
         );
     }
 
@@ -17560,6 +17573,12 @@ impl Host {
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
+            // Not under the graphics queue's lock: `before_resize` above holds
+            // frame generation's Present and has emptied its queue, so no
+            // other thread presents now. Taking the lock here could instead
+            // tie this thread to the title's window thread, which can wait on
+            // that lock (a fence wait relayed to the graphics queue) while
+            // DXGI or a hook sends it a message during the resize.
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain

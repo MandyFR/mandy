@@ -538,11 +538,14 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
     }
+    // Sorted and grouped before the graphics queue's lock is taken.
     if !unmaps.is_empty() {
-        host.tiles_send(true, |queue| update(queue, &mut unmaps));
+        let mappings = prepare(&mut unmaps);
+        host.tiles_send(true, |queue| update(queue, &mappings));
     }
     if !maps.is_empty() {
-        host.tiles_send(false, |queue| update(queue, &mut maps));
+        let mappings = prepare(&mut maps);
+        host.tiles_send(false, |queue| update(queue, &mappings));
     }
     if geometry {
         host.geometry_tiles_sent();
@@ -553,10 +556,22 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
 }
 
-/// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer).
-fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
+/// The arrays of one `UpdateTileMappings`: `group`, ops of one buffer and heap.
+struct Mapping<'a> {
+    group: &'a [Op],
+    coords: Vec<D3D12_TILED_RESOURCE_COORDINATE>,
+    sizes: Vec<D3D12_TILE_REGION_SIZE>,
+    flags: Vec<D3D12_TILE_RANGE_FLAGS>,
+    offsets: Vec<u32>,
+    counts: Vec<u32>,
+}
+
+/// `ops` grouped by buffer and heap (to NULL: a buffer), each group's arrays
+/// made: the CPU work of [`update`], done before the graphics queue's lock.
+fn prepare(ops: &mut [Op]) -> Vec<Mapping<'_>> {
     let key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
     ops.sort_by_key(key);
+    let mut mappings = Vec::new();
     for group in ops.chunk_by(|a, b| key(a) == key(b)) {
         let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> =
             group.iter().map(|o| D3D12_TILED_RESOURCE_COORDINATE { X: o.tile, Y: 0, Z: 0, Subresource: 0 }).collect();
@@ -568,20 +583,28 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
             .collect();
         let offsets: Vec<u32> = group.iter().map(|o| o.heap.as_ref().map_or(0, |h| h.1)).collect();
         let counts: Vec<u32> = group.iter().map(|o| o.tiles).collect();
-        let n = group.len() as u32;
+        mappings.push(Mapping { group, coords, sizes, flags, offsets, counts });
+    }
+    mappings
+}
+
+/// `mappings` on `queue`: one `UpdateTileMappings` each.
+fn update(queue: &ID3D12CommandQueue, mappings: &[Mapping<'_>]) {
+    for m in mappings {
+        let n = m.group.len() as u32;
         // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
         // in the buffer and the heap ranges in the heap (pieces of it).
         unsafe {
             queue.UpdateTileMappings(
-                &group[0].resource,
+                &m.group[0].resource,
                 n,
-                Some(coords.as_ptr()),
-                Some(sizes.as_ptr()),
-                group[0].heap.as_ref().map(|h| &h.0),
+                Some(m.coords.as_ptr()),
+                Some(m.sizes.as_ptr()),
+                m.group[0].heap.as_ref().map(|h| &h.0),
                 n,
-                Some(flags.as_ptr()),
-                Some(offsets.as_ptr()),
-                Some(counts.as_ptr()),
+                Some(m.flags.as_ptr()),
+                Some(m.offsets.as_ptr()),
+                Some(m.counts.as_ptr()),
                 D3D12_TILE_MAPPING_FLAG_NONE,
             );
         }
