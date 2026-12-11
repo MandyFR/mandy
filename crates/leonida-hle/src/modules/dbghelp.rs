@@ -3,7 +3,8 @@
 //!
 //! `MiniDumpWriteDump` fails with `ERROR_NOT_SUPPORTED` and creates nothing,
 //! so there is no dump to send anywhere. The rest of `dbghelp.dll` is the
-//! host's own (`HostPolicy`), as before; our crash diagnostics do not use it.
+//! host's own (`HostPolicy`), as before; `dbgcore.dll`, which exports the
+//! same function, is covered the same way and passes through otherwise; our crash diagnostics do not use it.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
@@ -36,7 +37,7 @@ pub extern "system" fn MiniDumpWriteDump(
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "dbghelp",
-        dlls: &["dbghelp.dll"],
+        dlls: &["dbghelp.dll", "dbgcore.dll"],
         exports: vec![hle_export!(MiniDumpWriteDump)],
     }
 }
@@ -55,6 +56,26 @@ mod tests {
     fn import_of_the_dump_writer_is_routed_to_the_shim() {
         assert_eq!(registry::lookup("dbghelp.dll", "MiniDumpWriteDump"), Some(SHIM as usize));
         assert_eq!(registry::lookup("DbgHelp.DLL", "MiniDumpWriteDump"), Some(SHIM as usize));
+    }
+
+    #[test]
+    fn import_from_dbgcore_is_routed_to_the_same_shim() {
+        assert_eq!(registry::lookup("dbgcore.dll", "MiniDumpWriteDump"), Some(SHIM as usize));
+        assert_eq!(registry::lookup("DbgCore.DLL", "MiniDumpWriteDump"), Some(SHIM as usize));
+        assert_eq!(registry::lookup("dbgcore.dll", "MiniDumpReadDumpStream"), None);
+    }
+
+    #[test]
+    fn get_proc_address_on_dbgcore_is_the_shim_and_the_rest_the_hosts() {
+        let dll = CString::new("dbgcore.dll").unwrap();
+        let module = kernel::LoadLibraryA(dll.as_ptr().cast());
+        assert!(!module.is_null());
+        let name = CString::new("MiniDumpWriteDump").unwrap();
+        assert_eq!(kernel::GetProcAddress(module, name.as_ptr().cast()), SHIM as *mut c_void);
+        let other = CString::new("MiniDumpReadDumpStream").unwrap();
+        let found = kernel::GetProcAddress(module, other.as_ptr().cast());
+        assert!(!found.is_null());
+        assert_ne!(found, SHIM as *mut c_void);
     }
 
     #[test]
