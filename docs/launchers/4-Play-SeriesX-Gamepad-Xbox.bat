@@ -42,7 +42,6 @@ set "LEONIDA_SHADER_REPLACE=%LEONIDA_ROOT%\bin\shader-replace"
 set "LEONIDA_CONTROLS=pad"
 set "LEONIDA_PROMPTS=xbox"
 set "LEONIDA_KEYBOARD_DRIVING=0"
-set "LEONIDA_DISPLAY_MODE=borderless"
 set "LEONIDA_PRELOAD_THREADS=high"
 
 echo Starting Leonida (Series X, Xbox Gamepad)...
