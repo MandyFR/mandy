@@ -340,7 +340,13 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
 /// after `effective_title_priority` of the branch test/prio-ceiling-main
 /// and TrustNo1/Darner's `title_priority` cap (GPL-3.0-or-later).
 ///
-/// Measured on Mandy's tree, not on this one: there its own helper and
+/// On this tree, PROVISIONAL (n = 2, A B B A after 2 warm-ups, DLSS
+/// Quality, on autopilot): RTX 5070 Ti at Max 1440p neutral (off 25.15,
+/// on 24.85 frames/s mean, within noise); RTX 4070 Laptop 8 GB on a Vice
+/// City lap at 1080p with RT, on faster in both pairs by 1 to 4 frames/s
+/// (medians off 18.2 / 21.4, on 22.3 / 22.6).
+///
+/// Measured first on Mandy's tree: there its own helper and
 /// submitting threads ran above normal (here the layer's frame threads run
 /// at normal, level with the threads held), idle and lowest were lifted to
 /// below normal, and the A/B ran within runs beside the title's affinity.
