@@ -39,7 +39,7 @@
 9. **Banc de mesure** : mod autopilote et banc, `LEONIDA_AB` (phases dans un même run), enregistrement et relecture des manettes, scripts de porte (`game-gate.ps1`, `game-abba.ps1`).
    - Sans eux, on ne pourra mesurer aucune remise.
 10. **Garde-fous mémoire visibles du joueur** :
-    - avis à l'écran quand Windows n'a plus que 2 Go de mémoire allouable (commit) (`LEONIDA_LOW_COMMIT_MB`) ;
+    - avis à l'écran quand Windows n'a plus que 2 Go de mémoire allouable (commit) (`LEONIDA_LOW_COMMIT_MB`) : remis (`crates/leonida-gpu/src/low_commit.rs`) ;
     - marge de 512 Mo sous le budget VRAM des cartes de moins de 7,5 Go (`LEONIDA_VRAM_MARGIN_MB`) ;
     - ~~FG coupée avec RT sur Series X sous 20 Go (`LEONIDA_FG_WITH_RT`)~~ : non repris, décision d'Oreo (10/12).
 
@@ -136,7 +136,7 @@
 | Copies groupées | Moins de travail sur le thread qui soumet | `copy_queue.rs` | `COPY_RUNS_GROUPED` (allumé) | 5090 : +5 % ; 3090 : -1,3 ms | déjà là : c'est le fonctionnement de la nouvelle base | ne pas remettre |
 | Listes « fines » | Le décodage des listes se fait sur nos threads | `list/thin.rs` | `LEONIDA_THIN=1` | THIN=0 : -26 % | sans objet (`subrender` dans la nouvelle base) | ne pas remettre |
 | Marge VRAM sur petites cartes, budget VRAM choisi | Garde 512 Mo sous le budget sur les cartes de moins de 7,5 Go | `card_budget.rs` | `VRAM_MARGIN_MB` (512), `VRAM_BUDGET_MB` | #3400 ; findings | à vérifier : `cardmem.rs`, `LEONIDA_CARD_BUDGET_MB` | moyenne |
-| Avis « mémoire presque pleine » à l'écran | Prévient avant l'arrêt quand le fichier d'échange est presque plein | `low_commit.rs` | `LEONIDA_LOW_COMMIT_MB=2048` | #3408 | absent (seule la précompilation regarde la limite de commit, `make.rs`) | moyenne |
+| Avis « mémoire presque pleine » à l'écran | Prévient avant l'arrêt quand le fichier d'échange est presque plein | `low_commit.rs` | `LEONIDA_LOW_COMMIT_MB=2048` | #3408 | déjà là : `crates/leonida-gpu/src/low_commit.rs`, comme Mandy (2048 Mo, `0` l'éteint), lu une fois par seconde avec la ligne d'images | moyenne |
 | Échelle de la mémoire du titre, working set minimum | Options pour les PC qui ont peu de RAM | `console.rs`, `host.rs` | `TITLE_MEMORY_SCALE` (1), `MIN_WORKING_SET_MB` (off) | — | à vérifier : `LEONIDA_TITLE_MEMORY` | basse |
 | Fenêtres en BAR, tas jumeau, alias DirectStorage | — | `shadow.rs`, `heap_twin.rs`, `dstorage.rs` | `WINDOWS_BAR_MB`, `HEAP_TWIN`, `DSTORAGE_ALIAS_REFRESH` | tas jumeau : -40 % sur 3090 | sans objet | ne pas remettre |
 | Travail de shaders du pilote en arrière-plan coupé (NVIDIA, mode développeur) | — | #3437 | — | findings 04/12 | à vérifier | basse |

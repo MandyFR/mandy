@@ -68,6 +68,12 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 - **Fix:** Run `configure.cmd` first, check `Leonida\options.ini`, and run `series-s.cmd` from an open Command Prompt window to read any error message printed.
 - **If the error says `options.ini: not an option: game_dir =`:** remove the `game_dir` line from `options.ini`. The launcher does not accept the game path as an `options.ini` setting; select the folder with `configure.cmd` (which writes `game-dir.txt`). When launching `leonida.exe` directly, the equivalent runtime setting is the `LEONIDA_GAME_DIR` environment variable.
 
+### F. On-screen warning: "Windows is almost out of memory (commit)"
+- **What it means:** Windows can promise less than 2 GB more memory to programs. That figure is its *commit*: physical memory and the page files at their present size, together. When commit runs out, allocations fail and the game closes with no error of its own. PCs with 16–32 GB of RAM and a small or disabled page file meet it first. A system-managed page file grows when commit nears its end; the warning then clears by itself.
+- **What you see:** a dark box near the top left of the picture (under the F3 pill) for 30 seconds, shown again every 5 minutes while commit stays low, and a `Windows is almost out of commit` warning in `play.log` (`free_commit_mb` says what was left). Once commit is 512 MB above the floor again, the box goes and `play.log` says `the low-commit warning is cleared`.
+- **Fix:** close other programs, or set the page file as in section C (**System managed size**, or at least 2× your physical RAM). Task Manager → **Performance** → **Memory** → **Committed** shows what is in use and the limit.
+- **Switch:** `LEONIDA_LOW_COMMIT_MB` sets the floor in MB (default `2048`); `0` turns the warning off.
+
 ---
 
 ## 3. Diagnosing `exit -2147483645` (`0x80000003`) by Exact Crash Offset

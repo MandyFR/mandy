@@ -15036,6 +15036,8 @@ impl Meter {
             busy,
         );
         crate::hostmem::second();
+        // The player's warning when Windows is almost out of commit (one query a second).
+        crate::low_commit::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
         presents_ahead_line();
@@ -15684,6 +15686,22 @@ mod meter_tests {
         }
         let tail = " indirect executions; the card about 75% busy";
         assert!(counted.ends_with(tail), "{counted}");
+    }
+
+    /// The low-commit warning's look (`crate::low_commit::second`) comes
+    /// with the frame line, once a second, in every build.
+    #[test]
+    fn every_second_of_the_meter_looks_at_commit() {
+        alone("every_second_of_the_meter_looks_at_commit", || {
+            let _serial = serial();
+            let hwnd = window();
+            let mut meter = Meter::new();
+            let before = crate::low_commit::seconds();
+            for _ in 0..3 {
+                second(&mut meter, hwnd, 10, Duration::from_secs(5));
+            }
+            assert_eq!(crate::low_commit::seconds() - before, 3);
+        });
     }
 
     #[test]
