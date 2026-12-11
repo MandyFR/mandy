@@ -18,91 +18,6 @@ fn state_with(fields: &[[u32; 6]]) -> GraphicsState {
 
 const PER_VERTEX: u32 = 0;
 
-/// The code `bytes` as a description points at it.
-fn bytecode(bytes: &[u8]) -> windows::Win32::Graphics::Direct3D12::D3D12_SHADER_BYTECODE {
-    windows::Win32::Graphics::Direct3D12::D3D12_SHADER_BYTECODE {
-        pShaderBytecode: bytes.as_ptr().cast(),
-        BytecodeLength: bytes.len(),
-    }
-}
-
-/// Leonida: a graphics description's prints take what its pointers point at, not where (the same
-/// code elsewhere, another cached blob: the same prints), see a blend target's padding in the
-/// raw print only, and change both with the code, an input element or the root signature.
-#[test]
-fn a_descriptions_prints_follow_what_is_handed_not_where() {
-    use windows::Win32::Graphics::Direct3D12::*;
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32_FLOAT;
-    let (vs, ps) = (vec![1u8, 2, 3, 4], vec![5u8; 8]);
-    let name = std::ffi::CString::new("POSITION").unwrap();
-    let element = D3D12_INPUT_ELEMENT_DESC {
-        SemanticName: windows::core::PCSTR(name.as_ptr().cast()),
-        Format: DXGI_FORMAT_R32G32B32_FLOAT,
-        ..Default::default()
-    };
-    let desc = |vs: &[u8], elements: &[D3D12_INPUT_ELEMENT_DESC]| {
-        // SAFETY: plain data, every byte zero (no root signature).
-        let mut d: D3D12_GRAPHICS_PIPELINE_STATE_DESC = unsafe { std::mem::zeroed() };
-        d.VS = bytecode(vs);
-        d.PS = bytecode(&ps);
-        d.SampleMask = u32::MAX;
-        d.InputLayout = D3D12_INPUT_LAYOUT_DESC {
-            pInputElementDescs: elements.as_ptr(),
-            NumElements: elements.len() as u32,
-        };
-        d
-    };
-    let handed = super::Handed {
-        root: b"root bytes",
-        samplers: 0,
-    };
-    // SAFETY (each `graphics_prints` below): the descriptions point at live data.
-    let prints =
-        |d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, h| unsafe { super::graphics_prints(d, h) };
-    let (elements, elsewhere) = ([element], vs.clone());
-    let a = prints(&desc(&vs, &elements), handed);
-    let mut b = desc(&elsewhere, &elements);
-    let blob = [9u8; 16];
-    b.CachedPSO = D3D12_CACHED_PIPELINE_STATE {
-        pCachedBlob: blob.as_ptr().cast(),
-        CachedBlobSizeInBytes: blob.len(),
-    };
-    assert_eq!(prints(&b, handed), a);
-    let mut padded = desc(&vs, &elements);
-    let pad = std::mem::offset_of!(D3D12_RENDER_TARGET_BLEND_DESC, RenderTargetWriteMask) + 1;
-    // SAFETY: a padding byte of the first blend target.
-    unsafe {
-        std::ptr::from_mut(&mut padded.BlendState.RenderTarget[0])
-            .cast::<u8>()
-            .add(pad)
-            .write(0x77)
-    };
-    let p = prints(&padded, handed);
-    assert_ne!(p.raw, a.raw);
-    assert_eq!(p.canon, a.canon);
-    let second = [D3D12_INPUT_ELEMENT_DESC {
-        SemanticIndex: 1,
-        ..element
-    }];
-    let other_root = super::Handed {
-        root: b"other root",
-        ..handed
-    };
-    for other in [
-        prints(&desc(&[1, 2, 3, 5], &elements), handed),
-        prints(&desc(&vs, &second), handed),
-        prints(&desc(&vs, &elements), other_root),
-    ] {
-        assert_ne!(other.raw, a.raw);
-        assert_ne!(other.canon, a.canon);
-    }
-    let sampled = super::Handed {
-        samplers: 7,
-        ..handed
-    };
-    assert_eq!(prints(&desc(&vs, &elements), sampled).samplers, 7);
-}
-
 #[test]
 fn elements_keeps_the_offsets_of_valid_records() {
     // A 4-byte format at offset 16, then an appended 4-byte element: the
@@ -222,4 +137,460 @@ fn without_a_geometry_stage_a_refusal_is_not_retried() {
     assert_eq!(retries, 0);
     let (made, ..) = run(false, &[Outcome::PassedOver]);
     assert!(matches!(made, Fallback::PassedOver), "{made:?}");
+}
+
+/// Leonida: the prints of what each kind of making hands the driver (`super::graphics_prints`
+/// and the others): a change to any part they hash changes both prints; the same content behind
+/// another pointer, another root signature pointer or another cached blob changes neither.
+mod prints {
+    use std::ffi::{CString, c_void};
+
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::core::PCSTR;
+
+    use super::super::{
+        DepthBoundsStream, DepthBoundsStreamGs, GraphicsState, Handed, MeshStream, Sub,
+        compute_prints, depth_bounds_gs_prints, depth_bounds_prints, depth_bounds_stream,
+        graphics_prints, mesh_prints, mesh_stream,
+    };
+    use crate::pipeline::blobs::Prints;
+
+    const HANDED: Handed<'static> = Handed {
+        root: b"root bytes",
+        samplers: 0,
+    };
+    const OTHER_ROOT: Handed<'static> = Handed {
+        root: b"other root",
+        samplers: 0,
+    };
+
+    /// A root signature's address, never followed.
+    fn root_at(at: usize) -> *mut c_void {
+        std::ptr::without_provenance_mut(at)
+    }
+
+    /// The code `bytes` as a description points at it.
+    fn code(bytes: &[u8]) -> D3D12_SHADER_BYTECODE {
+        D3D12_SHADER_BYTECODE {
+            pShaderBytecode: bytes.as_ptr().cast(),
+            BytecodeLength: bytes.len(),
+        }
+    }
+
+    /// An input element named `name`.
+    fn element(name: &CString, index: u32) -> D3D12_INPUT_ELEMENT_DESC {
+        D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: PCSTR(name.as_ptr().cast()),
+            SemanticIndex: index,
+            Format: DXGI_FORMAT_R32G32B32_FLOAT,
+            ..Default::default()
+        }
+    }
+
+    /// Points the pointer-sized `field` at `at` (never followed).
+    fn point<T>(field: &mut T, at: usize) {
+        assert_eq!(size_of::<T>(), size_of::<usize>());
+        // SAFETY: a pointer-sized field, written as an address and never used as one.
+        unsafe {
+            std::ptr::from_mut(field)
+                .cast::<usize>()
+                .write_unaligned(at)
+        };
+    }
+
+    /// Each of `changed` differs from `base` in both prints; each of `moved` equals it.
+    fn check(base: Prints, changed: &[(&str, Prints)], moved: &[(&str, Prints)]) {
+        for (what, p) in changed {
+            assert_ne!(p.raw, base.raw, "{what}: raw");
+            assert_ne!(p.canon, base.canon, "{what}: canon");
+        }
+        for (what, p) in moved {
+            assert_eq!(*p, base, "{what}");
+        }
+    }
+
+    /// What the descriptions below point at: code, the same code elsewhere, other code, and the
+    /// names of input elements (the second the same as the first, elsewhere).
+    struct Pointed {
+        vs: Vec<u8>,
+        ps: Vec<u8>,
+        elsewhere: Vec<u8>,
+        other: Vec<u8>,
+        names: [CString; 3],
+    }
+
+    impl Pointed {
+        fn new() -> Pointed {
+            Pointed {
+                vs: vec![1, 2, 3, 4],
+                ps: vec![5; 8],
+                elsewhere: vec![1, 2, 3, 4],
+                other: vec![9; 3],
+                names: ["POSITION", "POSITION", "NORMAL"].map(|n| CString::new(n).unwrap()),
+            }
+        }
+
+        /// Input elements: the base one, the same with its name elsewhere, another index,
+        /// another name.
+        fn elements(&self) -> [[D3D12_INPUT_ELEMENT_DESC; 1]; 4] {
+            [
+                [element(&self.names[0], 0)],
+                [element(&self.names[1], 0)],
+                [element(&self.names[0], 1)],
+                [element(&self.names[2], 0)],
+            ]
+        }
+
+        /// A graphics description of `vs` and `ps` with `elements`, every other byte zero.
+        fn graphics(
+            &self,
+            elements: &[D3D12_INPUT_ELEMENT_DESC],
+        ) -> D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            // SAFETY: plain data, every byte zero (no root signature).
+            let mut d: D3D12_GRAPHICS_PIPELINE_STATE_DESC = unsafe { std::mem::zeroed() };
+            d.VS = code(&self.vs);
+            d.PS = code(&self.ps);
+            d.SampleMask = u32::MAX;
+            d.InputLayout = D3D12_INPUT_LAYOUT_DESC {
+                pInputElementDescs: elements.as_ptr(),
+                NumElements: elements.len() as u32,
+            };
+            d.NumRenderTargets = 1;
+            d.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+            d.SampleDesc.Count = 1;
+            d
+        }
+    }
+
+    #[test]
+    fn a_graphics_descriptions_prints_follow_each_part_and_not_where_it_points() {
+        let p = Pointed::new();
+        let [elements, elsewhere, indexed, renamed] = p.elements();
+        type Desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC;
+        let print = |change: &dyn Fn(&mut Desc), handed: Handed| {
+            let mut d = p.graphics(&elements);
+            change(&mut d);
+            // SAFETY: the description points at live code and elements.
+            unsafe { graphics_prints(&d, handed) }
+        };
+        let with = |change: &dyn Fn(&mut Desc)| print(change, HANDED);
+        let base = with(&|_| {});
+        let other = &p.other;
+        check(
+            base,
+            &[
+                ("VS", with(&|d| d.VS = code(other))),
+                ("PS", with(&|d| d.PS = code(other))),
+                ("DS", with(&|d| d.DS = code(other))),
+                ("HS", with(&|d| d.HS = code(other))),
+                ("GS", with(&|d| d.GS = code(other))),
+                (
+                    "stream output",
+                    with(&|d| d.StreamOutput.RasterizedStream = 1),
+                ),
+                (
+                    "blend",
+                    with(&|d| d.BlendState.RenderTarget[1].BlendEnable = true.into()),
+                ),
+                ("sample mask", with(&|d| d.SampleMask = 0xf)),
+                (
+                    "rasterizer",
+                    with(&|d| d.RasterizerState.CullMode = D3D12_CULL_MODE_FRONT),
+                ),
+                (
+                    "depth-stencil",
+                    with(&|d| d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS),
+                ),
+                (
+                    "input index",
+                    with(&|d| d.InputLayout.pInputElementDescs = indexed.as_ptr()),
+                ),
+                (
+                    "input name",
+                    with(&|d| d.InputLayout.pInputElementDescs = renamed.as_ptr()),
+                ),
+                ("input count", with(&|d| d.InputLayout.NumElements = 0)),
+                (
+                    "strip cut",
+                    with(&|d| d.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF),
+                ),
+                (
+                    "topology",
+                    with(&|d| d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE),
+                ),
+                ("target count", with(&|d| d.NumRenderTargets = 2)),
+                (
+                    "target formats",
+                    with(&|d| d.RTVFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT),
+                ),
+                (
+                    "depth format",
+                    with(&|d| d.DSVFormat = DXGI_FORMAT_D32_FLOAT),
+                ),
+                ("samples", with(&|d| d.SampleDesc.Count = 4)),
+                ("node mask", with(&|d| d.NodeMask = 1)),
+                (
+                    "flags",
+                    with(&|d| d.Flags = D3D12_PIPELINE_STATE_FLAG_TOOL_DEBUG),
+                ),
+                ("root bytes", print(&|_| {}, OTHER_ROOT)),
+            ],
+            &[
+                ("code elsewhere", with(&|d| d.VS = code(&p.elsewhere))),
+                (
+                    "elements elsewhere",
+                    with(&|d| d.InputLayout.pInputElementDescs = elsewhere.as_ptr()),
+                ),
+                (
+                    "root signature pointer",
+                    with(&|d| point(&mut d.pRootSignature, 0x1000)),
+                ),
+                (
+                    "cached blob",
+                    with(&|d| {
+                        d.CachedPSO = D3D12_CACHED_PIPELINE_STATE {
+                            pCachedBlob: other.as_ptr().cast(),
+                            CachedBlobSizeInBytes: other.len(),
+                        }
+                    }),
+                ),
+            ],
+        );
+        // A blend target's padding: the raw print only.
+        let pad = std::mem::offset_of!(D3D12_RENDER_TARGET_BLEND_DESC, RenderTargetWriteMask) + 1;
+        let padded = with(&|d| {
+            let target = std::ptr::from_mut(&mut d.BlendState.RenderTarget[0]).cast::<u8>();
+            // SAFETY: a padding byte of the first blend target.
+            unsafe { target.add(pad).write(0x77) }
+        });
+        assert_ne!(padded.raw, base.raw);
+        assert_eq!(padded.canon, base.canon);
+        let sampled = Handed {
+            samplers: 7,
+            ..HANDED
+        };
+        assert_eq!(print(&|_| {}, sampled).samplers, 7);
+    }
+
+    #[test]
+    fn a_compute_descriptions_prints_follow_each_part_and_not_where_it_points() {
+        let p = Pointed::new();
+        type Desc = D3D12_COMPUTE_PIPELINE_STATE_DESC;
+        let print = |change: &dyn Fn(&mut Desc), handed: Handed| {
+            // SAFETY: plain data, every byte zero (no root signature).
+            let mut d: Desc = unsafe { std::mem::zeroed() };
+            d.CS = code(&p.vs);
+            change(&mut d);
+            // SAFETY: the description points at live code.
+            unsafe { compute_prints(&d, handed) }
+        };
+        let with = |change: &dyn Fn(&mut Desc)| print(change, HANDED);
+        let base = with(&|_| {});
+        let other = &p.other;
+        check(
+            base,
+            &[
+                ("CS", with(&|d| d.CS = code(other))),
+                ("node mask", with(&|d| d.NodeMask = 1)),
+                (
+                    "flags",
+                    with(&|d| d.Flags = D3D12_PIPELINE_STATE_FLAG_TOOL_DEBUG),
+                ),
+                ("root bytes", print(&|_| {}, OTHER_ROOT)),
+            ],
+            &[
+                ("code elsewhere", with(&|d| d.CS = code(&p.elsewhere))),
+                (
+                    "root signature pointer",
+                    with(&|d| point(&mut d.pRootSignature, 0x1000)),
+                ),
+                (
+                    "cached blob",
+                    with(&|d| {
+                        d.CachedPSO = D3D12_CACHED_PIPELINE_STATE {
+                            pCachedBlob: other.as_ptr().cast(),
+                            CachedBlobSizeInBytes: other.len(),
+                        }
+                    }),
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_depth_bounds_streams_prints_follow_each_part_and_not_where_it_points() {
+        let p = Pointed::new();
+        let [elements, elsewhere, indexed, _] = p.elements();
+        let depth = D3D12_DEPTH_STENCIL_DESC1 {
+            DepthBoundsTestEnable: true.into(),
+            ..Default::default()
+        };
+        let stream = || depth_bounds_stream(root_at(0x1000), &p.graphics(&elements), depth);
+        let print = |change: &dyn Fn(&mut DepthBoundsStream), handed: Handed| {
+            let mut s = stream();
+            change(&mut s);
+            // SAFETY: the stream points at live code and elements.
+            unsafe { depth_bounds_prints(&s, handed) }
+        };
+        let with = |change: &dyn Fn(&mut DepthBoundsStream)| print(change, HANDED);
+        let base = with(&|_| {});
+        let other = &p.other;
+        check(
+            base,
+            &[
+                ("VS", with(&|s| s.vs.1 = code(other))),
+                ("PS", with(&|s| s.ps.1 = code(other))),
+                (
+                    "blend",
+                    with(&|s| s.blend.1.RenderTarget[1].BlendEnable = true.into()),
+                ),
+                ("sample mask", with(&|s| s.mask.1 = 0xf)),
+                (
+                    "rasterizer",
+                    with(&|s| s.raster.1.CullMode = D3D12_CULL_MODE_FRONT),
+                ),
+                (
+                    "depth-stencil",
+                    with(&|s| s.depth.1.DepthBoundsTestEnable = false.into()),
+                ),
+                (
+                    "input",
+                    with(&|s| s.input.1.pInputElementDescs = indexed.as_ptr()),
+                ),
+                (
+                    "strip cut",
+                    with(&|s| s.strip_cut.1 = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF),
+                ),
+                (
+                    "topology",
+                    with(&|s| s.topology.1 = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE),
+                ),
+                (
+                    "target formats",
+                    with(&|s| s.targets.1.RTFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT),
+                ),
+                ("target count", with(&|s| s.targets.1.NumRenderTargets = 2)),
+                ("depth format", with(&|s| s.dsv.1 = DXGI_FORMAT_D32_FLOAT)),
+                ("samples", with(&|s| s.samples.1.Count = 4)),
+                ("root bytes", print(&|_| {}, OTHER_ROOT)),
+            ],
+            &[
+                (
+                    "root signature pointer",
+                    with(&|s| s.root.1 = root_at(0x2000)),
+                ),
+                ("code elsewhere", with(&|s| s.vs.1 = code(&p.elsewhere))),
+                (
+                    "elements elsewhere",
+                    with(&|s| s.input.1.pInputElementDescs = elsewhere.as_ptr()),
+                ),
+            ],
+        );
+        // With the geometry stage: its code as well.
+        let with_gs = |gs: &[u8], change: &dyn Fn(&mut DepthBoundsStream)| {
+            let mut base = stream();
+            change(&mut base);
+            let s = DepthBoundsStreamGs {
+                base,
+                gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, code(gs)),
+            };
+            // SAFETY: the stream points at live code and elements.
+            unsafe { depth_bounds_gs_prints(&s, HANDED) }
+        };
+        let gs = with_gs(&p.vs, &|_| {});
+        assert_ne!(gs, base);
+        check(
+            gs,
+            &[
+                ("GS", with_gs(other, &|_| {})),
+                ("PS", with_gs(&p.vs, &|s| s.ps.1 = code(other))),
+                (
+                    "depth-stencil",
+                    with_gs(&p.vs, &|s| s.depth.1.DepthFunc = D3D12_COMPARISON_FUNC_LESS),
+                ),
+            ],
+            &[
+                ("GS elsewhere", with_gs(&p.elsewhere, &|_| {})),
+                (
+                    "root signature pointer",
+                    with_gs(&p.vs, &|s| s.root.1 = root_at(0x2000)),
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_mesh_streams_prints_follow_each_part_and_not_where_it_points() {
+        let p = Pointed::new();
+        let g = GraphicsState::default();
+        type Stream = MeshStream<D3D12_DEPTH_STENCIL_DESC>;
+        let print = |change: &dyn Fn(&mut Stream), handed: Handed| {
+            let depth = Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth);
+            let mut s = mesh_stream(
+                root_at(0x1000),
+                [code(&p.vs), code(&p.ps)],
+                &g,
+                u32::MAX,
+                depth,
+            );
+            change(&mut s);
+            // SAFETY: the stream points at live code.
+            unsafe { mesh_prints(&s, handed) }
+        };
+        let with = |change: &dyn Fn(&mut Stream)| print(change, HANDED);
+        let base = with(&|_| {});
+        let other = &p.other;
+        check(
+            base,
+            &[
+                ("MS", with(&|s| s.ms.1 = code(other))),
+                ("PS", with(&|s| s.ps.1 = code(other))),
+                (
+                    "blend",
+                    with(&|s| s.blend.1.RenderTarget[1].BlendEnable = true.into()),
+                ),
+                ("sample mask", with(&|s| s.mask.1 = 0xf)),
+                (
+                    "rasterizer",
+                    with(&|s| s.raster.1.CullMode = D3D12_CULL_MODE_FRONT),
+                ),
+                (
+                    "depth-stencil",
+                    with(&|s| s.depth.1.DepthFunc = D3D12_COMPARISON_FUNC_GREATER),
+                ),
+                (
+                    "target formats",
+                    with(&|s| s.targets.1.RTFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT),
+                ),
+                ("depth format", with(&|s| s.dsv.1 = DXGI_FORMAT_D32_FLOAT)),
+                ("samples", with(&|s| s.samples.1.Count = 4)),
+                (
+                    "topology",
+                    with(&|s| s.topology.1 = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE),
+                ),
+                ("root bytes", print(&|_| {}, OTHER_ROOT)),
+            ],
+            &[
+                (
+                    "root signature pointer",
+                    with(&|s| s.root.1 = root_at(0x2000)),
+                ),
+                ("code elsewhere", with(&|s| s.ms.1 = code(&p.elsewhere))),
+            ],
+        );
+        // With the depth bounds test: the other depth-stencil subobject.
+        let bounds = mesh_stream(
+            root_at(0x1000),
+            [code(&p.vs), code(&p.ps)],
+            &g,
+            u32::MAX,
+            Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1,
+                g.depth1(),
+            ),
+        );
+        // SAFETY: the stream points at live code.
+        assert_ne!(unsafe { mesh_prints(&bounds, HANDED) }, base);
+    }
 }

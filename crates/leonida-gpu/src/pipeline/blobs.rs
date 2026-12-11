@@ -133,8 +133,60 @@ pub(super) enum Found {
 type Waiting = Mutex<HashMap<String, Arc<[u8]>>>;
 
 /// Leonida: the prints of the blobs written, by name ([`Store::written_prints`]): read from
-/// [`INDEX`] at the first refusal, then kept up by the writer.
-type Written = Mutex<Option<HashMap<String, Option<Prints>>>>;
+/// [`INDEX`] on a thread of its own when the store opens ([`read_index`]), never on the thread
+/// of a refusal, and kept up by the writer.
+#[derive(Default)]
+struct Written {
+    /// Whether the reading of the index is over.
+    read: bool,
+    /// By name; `None`: written without prints since (unknown).
+    prints: HashMap<String, Option<Prints>>,
+}
+
+/// Leonida: [`Written`], and what tells a refusal that came first that its reading is over.
+type WrittenIndex = (Mutex<Written>, std::sync::Condvar);
+
+/// Leonida: how long a refusal waits for the index's reading that began when the store opened,
+/// at most: past it, its prints at the writing are unknown.
+const INDEX_WAIT: Duration = Duration::from_secs(5);
+
+/// Leonida: reads the prints in `dir`'s [`INDEX`] into `written`, on a thread of its own; the
+/// reading is over (and none read) if no thread can be made, or if it ends early.
+fn read_index(dir: PathBuf, written: Arc<WrittenIndex>) {
+    /// Marks the reading over however the thread ends.
+    struct Over(Arc<WrittenIndex>);
+    impl Drop for Over {
+        fn drop(&mut self) {
+            done_reading(&self.0, HashMap::new());
+        }
+    }
+    let marked = written.clone();
+    let spawned = std::thread::Builder::new()
+        .name("leonida-pipeline-blobs-index".into())
+        .spawn(move || {
+            let over = Over(written);
+            let text = std::fs::read_to_string(dir.join(INDEX)).unwrap_or_default();
+            done_reading(&over.0, written_prints_in(&text));
+        });
+    if spawned.is_err() {
+        done_reading(&marked, HashMap::new());
+    }
+}
+
+/// Leonida: adds the prints `read` from the index under what the writer told meanwhile (which
+/// is newer), and marks the reading over.
+fn done_reading(written: &WrittenIndex, read: HashMap<String, Option<Prints>>) {
+    let (lock, over) = written;
+    let mut written = lock.lock().unwrap_or_else(|e| e.into_inner());
+    for (name, prints) in read {
+        // A line without prints, or of another version: unknown, the same as no line.
+        if let Some(prints) = prints {
+            written.prints.entry(name).or_insert(Some(prints));
+        }
+    }
+    written.read = true;
+    over.notify_all();
+}
 
 /// The blobs of one card and driver.
 pub(crate) struct Store {
@@ -143,15 +195,20 @@ pub(crate) struct Store {
     dir: Option<PathBuf>,
     /// Blobs not written yet (all of them without a folder), by name.
     waiting: Arc<Waiting>,
-    written: Arc<Written>,
+    written: Arc<WrittenIndex>,
 }
 
 impl Store {
     pub(super) fn new(dir: Option<PathBuf>) -> Store {
+        let written: Arc<WrittenIndex> = Arc::default();
+        match &dir {
+            Some(dir) => read_index(dir.clone(), written.clone()),
+            None => done_reading(&written, HashMap::new()),
+        }
         Store {
             dir,
             waiting: Arc::default(),
-            written: Arc::default(),
+            written,
         }
     }
 
@@ -236,18 +293,41 @@ impl Store {
         true
     }
 
+    /// Leonida: what was written ([`Written`]) once the index's reading is over, waiting for it
+    /// `most` at most; `None` if it is not over by then.
+    fn written(&self, most: Duration) -> Option<std::sync::MutexGuard<'_, Written>> {
+        let (lock, over) = &*self.written;
+        let began = Instant::now();
+        let mut written = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !written.read {
+            let left = most.saturating_sub(began.elapsed());
+            if left.is_zero() {
+                return None;
+            }
+            written = over
+                .wait_timeout(written, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        Some(written)
+    }
+
+    /// Leonida: whether the index has been read ([`read_index`]), waiting `most` at most.
+    #[cfg(test)]
+    fn index_read(&self, most: Duration) -> bool {
+        self.written(most).is_some()
+    }
+
     /// Leonida: the prints of the blob kept under `name` as its making noted them ([`INDEX`]);
-    /// `None` when not known (no folder, no line, or the line of an older build). The index is
-    /// read at the first call, a refusal; the writer adds what it writes after.
+    /// `None` when not known: no folder, no line, the line of an older build or of another
+    /// version of the prints, or the index not read within [`INDEX_WAIT`]. No file is read here:
+    /// the index was read when the store opened, and the writer adds what it writes.
     pub(super) fn written_prints(&self, name: &str) -> Option<Prints> {
-        let mut written = self.written.lock().unwrap_or_else(|e| e.into_inner());
-        let written = written.get_or_insert_with(|| {
-            self.dir
-                .as_ref()
-                .and_then(|dir| std::fs::read_to_string(dir.join(INDEX)).ok())
-                .map_or_else(HashMap::new, |text| written_prints_in(&text))
-        });
-        written.get(name).copied().flatten()
+        self.written(INDEX_WAIT)?
+            .prints
+            .get(name)
+            .copied()
+            .flatten()
     }
 
     /// Of the misses' `(shape, name)`, how many have a blob of the same shape
@@ -417,7 +497,7 @@ struct Job {
     shape: Option<[u8; 16]>,
     prints: Option<Prints>,
     waiting: Arc<Waiting>,
-    written: Arc<Written>,
+    written: Arc<WrittenIndex>,
 }
 
 /// Hands `job` to the writer, started the first time; false if there is
@@ -438,10 +518,13 @@ fn send(job: Job) -> bool {
                     if let Some(shape) = job.shape {
                         index(&job.dir, &job.name, &shape, job.prints);
                     }
-                    // Leonida: the prints of the file now under the name, if the index has been read.
-                    if let Some(written) = job.written.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                        written.insert(job.name.clone(), job.shape.and(job.prints));
-                    }
+                    // Leonida: the prints of the file now under the name (unknown without an index line).
+                    let (written, _) = &*job.written;
+                    written
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .prints
+                        .insert(job.name.clone(), job.shape.and(job.prints));
                 }
                 {
                     let mut waiting = job.waiting.lock().unwrap_or_else(|e| e.into_inner());
@@ -750,8 +833,9 @@ pub(super) fn made_without_during<T>(f: impl FnOnce() -> T) -> (T, Option<MadeWi
 /// - `raw`: the description's parts as they lay in memory, padding and NaN payloads as they were
 ///   (the blend and depth-stencil states are copied whole from the title's stream);
 /// - `canon`: the same parts' values, without padding and with every NaN alike;
-/// - `samplers`: its static samplers' places as its name takes them and this run's fixed list
-///   ([`samplers_print`]); 0 without static samplers.
+/// - `samplers`: its static samplers' count and places as its name takes them, and whether this
+///   run's `prime` made the fixed list first ([`samplers_print`]); 0 without static samplers.
+///   Under one name the count and places are the same: it can differ by that list only.
 ///
 /// Pointers are in neither: what they point at (shader code, the root signature's bytes, input
 /// names) is hashed by content in their place, and the cached blob is left out.
@@ -789,6 +873,8 @@ impl Printer {
             for (i, byte) in chunk[..n].iter_mut().enumerate() {
                 // SAFETY: within `part`. Read volatile, byte by byte: its padding as it lies in
                 // memory, which is what the driver reads, not a value the compiler assumes.
+                // This reads uninitialised padding on purpose (formally UB, and no sound way
+                // exists), only to hash it.
                 *byte = unsafe { at.add(start + i).read_volatile() };
             }
             self.raw.update(&chunk[..n]);
@@ -856,15 +942,21 @@ fn take_handed() -> Option<Prints> {
     HANDED.with(std::cell::Cell::take)
 }
 
+/// Leonida: the version of the prints ([`Printer`] and the parts its callers give it), written
+/// before them ([`index_line`]): a line of another version is not compared
+/// ([`written_prints_in`]). Bump it whenever what is hashed changes.
+const PRINTS_VERSION: u32 = 1;
+
 /// Leonida: the line in [`INDEX`] of the blob `name` of `shape` written by the process `pid`: the
-/// three words earlier builds wrote, then its prints if its making noted them.
+/// three words earlier builds wrote, then its prints' version and its prints if its making
+/// noted them.
 fn index_line(name: &str, shape: &[u8; 16], pid: u32, prints: Option<Prints>) -> String {
     use std::fmt::Write;
     let mut line = format!("{name} {} {pid}", hex(shape));
     if let Some(p) = prints {
         let _ = write!(
             line,
-            " raw={:016x} canon={:016x} samplers={:016x}",
+            " pv={PRINTS_VERSION} raw={:016x} canon={:016x} samplers={:016x}",
             p.raw, p.canon, p.samplers
         );
     }
@@ -873,7 +965,7 @@ fn index_line(name: &str, shape: &[u8; 16], pid: u32, prints: Option<Prints>) ->
 }
 
 /// Leonida: the prints of each name's last line in the index `text`; `None` for a line without
-/// them (an older build's).
+/// them (an older build's) or of another version of them ([`PRINTS_VERSION`]).
 fn written_prints_in(text: &str) -> HashMap<String, Option<Prints>> {
     let mut written = HashMap::new();
     for line in text.lines() {
@@ -881,18 +973,19 @@ fn written_prints_in(text: &str) -> HashMap<String, Option<Prints>> {
         let (Some(name), Some(_), Some(_)) = (words.next(), words.next(), words.next()) else {
             continue;
         };
-        let (mut raw, mut canon, mut samplers) = (None, None, None);
+        let (mut version, mut raw, mut canon, mut samplers) = (None, None, None, None);
         for (key, value) in words.filter_map(|word| word.split_once('=')) {
-            let value = u64::from_str_radix(value, 16).ok();
+            let hex = u64::from_str_radix(value, 16).ok();
             match key {
-                "raw" => raw = value,
-                "canon" => canon = value,
-                "samplers" => samplers = value,
+                "pv" => version = value.parse::<u32>().ok(),
+                "raw" => raw = hex,
+                "canon" => canon = hex,
+                "samplers" => samplers = hex,
                 _ => {}
             }
         }
-        let prints = match (raw, canon, samplers) {
-            (Some(raw), Some(canon), Some(samplers)) => Some(Prints {
+        let prints = match (version, raw, canon, samplers) {
+            (Some(PRINTS_VERSION), Some(raw), Some(canon), Some(samplers)) => Some(Prints {
                 raw,
                 canon,
                 samplers,
@@ -915,9 +1008,10 @@ pub(super) struct RefusalLine {
 }
 
 /// Leonida: the line of a refusal with `code`: each of the prints the refused making handed the
-/// driver (`now`) against those of the blob's writing (`then`; unknown for a blob an older build
-/// wrote), and what differs first: the sampler places, the values, or only padding or NaN
-/// payloads; all the same leaves the driver's side.
+/// driver (`now`) against those of the blob's writing (`then`; unknown when none were recorded),
+/// and what differs first: the fixed sampler list, the values, or the raw bytes alone (a
+/// difference seen, not proof that the driver reads them); all the same leaves the driver's
+/// side.
 fn refusal_line(code: i32, now: Option<Prints>, then: Option<Prints>) -> RefusalLine {
     let word = |v: u64, samplers: bool| {
         if samplers && v == 0 {
@@ -940,15 +1034,20 @@ fn refusal_line(code: i32, now: Option<Prints>, then: Option<Prints>) -> Refusal
         }
     };
     let verdict = match (now, then) {
-        (None, _) => "unknown: not measured now",
-        (_, None) => "unknown: written by an older build",
-        (Some(n), Some(t)) if n.samplers != t.samplers => "static sampler places differ",
-        (Some(n), Some(t)) if n.canon != t.canon => "description values differ under one name",
-        (Some(n), Some(t)) if n.raw != t.raw => "padding or NaN payload differs",
-        (Some(n), _) if n.samplers == 0 => "same description, no static samplers: driver side",
-        _ => {
-            "same description and sampler places as named: driver side, or the places the driver gave"
+        (None, _) => "not measured now",
+        (_, None) => {
+            "no prints recorded at write (older build, unreadable index or not yet written)"
         }
+        (Some(n), Some(t)) if n.samplers != t.samplers => {
+            "fixed sampler list made first in one run only"
+        }
+        (Some(n), Some(t)) if n.canon != t.canon => "description values differ under one name",
+        (Some(n), Some(t)) if n.raw != t.raw => {
+            "raw bytes differ, values the same (padding or NaN payload): \
+             a difference seen, not proof the driver reads them"
+        }
+        (Some(n), _) if n.samplers == 0 => "same description, no static samplers: driver side",
+        _ => "same description and sampler list: driver side, or the places the driver gave",
     };
     RefusalLine {
         code: format!("{:#010x}", code as u32),
@@ -1585,8 +1684,8 @@ mod tests {
     }
 
     /// Leonida: a written blob's prints go on its index line after the three words earlier builds
-    /// wrote and read back; a line without them (an older build's) reads as unknown, and the last
-    /// line of a name is its blob's.
+    /// wrote, with their format's version, and read back; a line without them (an older build's)
+    /// or of another version reads as unknown, and the last line of a name is its blob's.
     #[test]
     fn a_blobs_prints_round_trip_through_its_index_line() {
         let p = Prints {
@@ -1598,7 +1697,7 @@ mod tests {
         assert_eq!(
             line,
             format!(
-                "{NAME} {} 42 raw=0123456789abcdef canon=0000000000000001 samplers=0000000000000000\n",
+                "{NAME} {} 42 pv=1 raw=0123456789abcdef canon=0000000000000001 samplers=0000000000000000\n",
                 hex(&[7; 16])
             )
         );
@@ -1612,13 +1711,20 @@ mod tests {
             written_prints_in(&format!("{line}{again}")).get(NAME),
             Some(&None)
         );
+        // Prints of another version of the print code, or with none, are not compared.
+        for other in [
+            line.replace(" pv=1 ", " pv=2 "),
+            line.replace(" pv=1 ", " "),
+        ] {
+            assert_eq!(written_prints_in(&other).get(NAME), Some(&None), "{other}");
+        }
         // Earlier builds' reader takes the first three words only.
         let (n, _) = elsewhere(&line, "99", &[([7; 16], "other".to_owned())]);
         assert_eq!(n, 1);
     }
 
     /// Leonida: what a refusal line says: each print now and at the writing, and which one
-    /// differs first (sampler places, then values, then padding or NaN payloads).
+    /// differs first (the fixed sampler list, then values, then raw bytes alone).
     #[test]
     fn a_refusal_line_says_what_differs_since_the_writing() {
         let code = E_INVALIDARG.0;
@@ -1634,7 +1740,8 @@ mod tests {
                 raw: "differs: now 000000000000000c, at write 000000000000000a".to_owned(),
                 canon: "same 000000000000000b".to_owned(),
                 samplers: "same none".to_owned(),
-                verdict: "padding or NaN payload differs",
+                verdict: "raw bytes differ, values the same (padding or NaN payload): \
+                          a difference seen, not proof the driver reads them",
             }
         );
         let verdict =
@@ -1656,21 +1763,31 @@ mod tests {
             samplers: 0x6,
             ..placed
         };
-        assert_eq!(verdict(moved, Some(placed)), "static sampler places differ");
+        let one_run = "fixed sampler list made first in one run only";
+        assert_eq!(verdict(moved, Some(placed)), one_run);
+        // The sampler list first: also when the values differ too.
+        let both = Prints {
+            canon: 0xd,
+            ..moved
+        };
+        assert_eq!(verdict(both, Some(placed)), one_run);
         assert_eq!(
             verdict(then, Some(then)),
             "same description, no static samplers: driver side"
         );
         assert_eq!(
             verdict(placed, Some(placed)),
-            "same description and sampler places as named: driver side, or the places the driver gave"
+            "same description and sampler list: driver side, or the places the driver gave"
         );
         let unknown = refusal_line(code, Some(then), None);
         assert_eq!(unknown.raw, "now 000000000000000a, at write unknown");
-        assert_eq!(unknown.verdict, "unknown: written by an older build");
+        assert_eq!(
+            unknown.verdict,
+            "no prints recorded at write (older build, unreadable index or not yet written)"
+        );
         assert_eq!(
             refusal_line(code, None, Some(then)).verdict,
-            "unknown: not measured now"
+            "not measured now"
         );
         assert_eq!(REFUSALS_LISTED, 100);
         assert_eq!(say(REFUSALS_LISTED, REFUSALS_LISTED), Say::Line);
@@ -1745,5 +1862,66 @@ mod tests {
             }
         ));
         assert!(REFUSALS_SAID.load(Ordering::Relaxed) > before);
+    }
+
+    /// Waits until `store` tells `prints` for `name`.
+    fn told(store: &Store, name: &str, prints: Option<Prints>) {
+        let began = Instant::now();
+        while store.written_prints(name) != prints {
+            assert!(
+                began.elapsed() < Duration::from_secs(10),
+                "{name}: not {prints:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Leonida: the index is read when the store opens, on a thread of its own: what a refusal
+    /// finds later is what was read then, with no read of the file at the refusal.
+    #[test]
+    fn the_index_is_read_when_the_store_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Prints {
+            raw: 4,
+            canon: 5,
+            samplers: 6,
+        };
+        std::fs::write(
+            dir.path().join(INDEX),
+            index_line(NAME, &[7; 16], 1, Some(p)),
+        )
+        .unwrap();
+        let store = Store::new(Some(dir.path().to_owned()));
+        assert!(store.index_read(Duration::from_secs(10)));
+        std::fs::remove_file(dir.path().join(INDEX)).unwrap();
+        assert_eq!(store.written_prints(NAME), Some(p));
+        // Without a folder there is nothing to read.
+        assert!(Store::new(None).index_read(Duration::ZERO));
+    }
+
+    /// Leonida: what the writer writes after the index was read is told too: a blob with its
+    /// prints, then one written without an index line (its prints unknown since).
+    #[test]
+    fn the_writer_keeps_what_the_store_tells_up_to_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(Some(dir.path().to_owned()));
+        assert!(store.index_read(Duration::from_secs(10)));
+        assert_eq!(store.written_prints(NAME), None);
+        let p = Prints {
+            raw: 7,
+            canon: 8,
+            samplers: 9,
+        };
+        assert!(store.keep(
+            NAME,
+            Arc::from(&b"first"[..]),
+            false,
+            Some([7; 16]),
+            Some(p)
+        ));
+        told(&store, NAME, Some(p));
+        assert!(store.keep(NAME, Arc::from(&b"second"[..]), true, None, Some(p)));
+        written(dir.path(), NAME, b"second");
+        told(&store, NAME, None);
     }
 }

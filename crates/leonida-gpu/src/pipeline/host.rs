@@ -1376,6 +1376,209 @@ fn device2(device: &ID3D12Device) -> Option<&'static ID3D12Device2> {
     if *saved == raw { device2.as_ref().map(|d| &d.0) } else { None }
 }
 
+/// The stream of a graphics pipeline with the depth bounds test ([`graphics_depth_bounds_pipeline`]).
+///
+/// Leonida: out of that function, as are [`MeshStream`] and their builders, for their prints' tests.
+#[repr(C)]
+struct DepthBoundsStream {
+    root: Sub<*mut std::ffi::c_void>,
+    vs: Sub<D3D12_SHADER_BYTECODE>,
+    ps: Sub<D3D12_SHADER_BYTECODE>,
+    blend: Sub<D3D12_BLEND_DESC>,
+    mask: Sub<u32>,
+    raster: Sub<D3D12_RASTERIZER_DESC>,
+    depth: Sub<D3D12_DEPTH_STENCIL_DESC1>,
+    input: Sub<D3D12_INPUT_LAYOUT_DESC>,
+    strip_cut: Sub<D3D12_INDEX_BUFFER_STRIP_CUT_VALUE>,
+    topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
+    targets: Sub<D3D12_RT_FORMAT_ARRAY>,
+    dsv: Sub<DXGI_FORMAT>,
+    samples: Sub<DXGI_SAMPLE_DESC>,
+}
+
+/// [`DepthBoundsStream`] with the geometry stage.
+#[repr(C)]
+struct DepthBoundsStreamGs {
+    base: DepthBoundsStream,
+    gs: Sub<D3D12_SHADER_BYTECODE>,
+}
+
+/// The depth bounds stream of `d` with `depth`, under the root signature at `root`.
+fn depth_bounds_stream(
+    root: *mut std::ffi::c_void,
+    d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+    depth: D3D12_DEPTH_STENCIL_DESC1,
+) -> DepthBoundsStream {
+    let targets = D3D12_RT_FORMAT_ARRAY {
+        RTFormats: d.RTVFormats,
+        NumRenderTargets: d.NumRenderTargets,
+    };
+    DepthBoundsStream {
+        root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root),
+        vs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, d.VS),
+        ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, d.PS),
+        blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, d.BlendState),
+        mask: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK,
+            d.SampleMask,
+        ),
+        raster: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER,
+            d.RasterizerState,
+        ),
+        depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, depth),
+        input: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT,
+            d.InputLayout,
+        ),
+        strip_cut: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE,
+            d.IBStripCutValue,
+        ),
+        topology: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+            d.PrimitiveTopologyType,
+        ),
+        targets: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+            targets,
+        ),
+        dsv: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+            d.DSVFormat,
+        ),
+        samples: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC,
+            d.SampleDesc,
+        ),
+    }
+}
+
+/// Leonida: the parts of a depth bounds stream as it is handed to the driver, into `p` (as
+/// [`graphics_prints`]: each part where it lies, what its pointers point at by content).
+///
+/// # Safety
+/// `s` points at live code and input elements.
+unsafe fn depth_bounds_parts(s: &DepthBoundsStream, h: Handed, p: &mut Printer) {
+    p.bytes(h.root);
+    // SAFETY: the caller's.
+    unsafe {
+        code_part(p, &s.vs.1);
+        code_part(p, &s.ps.1);
+    }
+    p.plain(&s.blend.1);
+    p.plain(&s.mask.1);
+    p.plain(&s.raster.1);
+    p.plain(&s.depth.1);
+    // SAFETY: the caller's.
+    unsafe { inputs_part(p, &s.input.1) };
+    p.plain(&s.strip_cut.1);
+    p.plain(&s.topology.1);
+    p.plain(&s.targets.1);
+    p.plain(&s.dsv.1);
+    p.plain(&s.samples.1);
+}
+
+/// Leonida: the prints of a depth bounds stream as it is handed ([`depth_bounds_parts`]).
+///
+/// # Safety
+/// `s` points at live code and input elements.
+unsafe fn depth_bounds_prints(s: &DepthBoundsStream, h: Handed) -> Prints {
+    let mut p = Printer::new();
+    // SAFETY: the caller's.
+    unsafe { depth_bounds_parts(s, h, &mut p) };
+    p.finish(h.samplers)
+}
+
+/// Leonida: as [`depth_bounds_prints`], with the geometry stage's code.
+///
+/// # Safety
+/// `s` points at live code and input elements.
+unsafe fn depth_bounds_gs_prints(s: &DepthBoundsStreamGs, h: Handed) -> Prints {
+    let mut p = Printer::new();
+    // SAFETY: the caller's.
+    unsafe {
+        depth_bounds_parts(&s.base, h, &mut p);
+        code_part(&mut p, &s.gs.1);
+    }
+    p.finish(h.samplers)
+}
+
+/// The stream of a mesh pipeline ([`mesh_pipeline`]), its depth-stencil subobject a `D`.
+#[repr(C)]
+struct MeshStream<D> {
+    root: Sub<*mut std::ffi::c_void>,
+    ms: Sub<D3D12_SHADER_BYTECODE>,
+    ps: Sub<D3D12_SHADER_BYTECODE>,
+    blend: Sub<D3D12_BLEND_DESC>,
+    mask: Sub<u32>,
+    raster: Sub<D3D12_RASTERIZER_DESC>,
+    depth: Sub<D>,
+    targets: Sub<D3D12_RT_FORMAT_ARRAY>,
+    dsv: Sub<DXGI_FORMAT>,
+    samples: Sub<DXGI_SAMPLE_DESC>,
+    topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
+}
+
+/// The mesh stream of `[ms, ps]` with `g`'s state, `sample_mask` and `depth`, under the root
+/// signature at `root`.
+fn mesh_stream<D>(
+    root: *mut std::ffi::c_void,
+    [ms, ps]: [D3D12_SHADER_BYTECODE; 2],
+    g: &GraphicsState,
+    sample_mask: u32,
+    depth: Sub<D>,
+) -> MeshStream<D> {
+    MeshStream {
+        root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root),
+        ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
+        ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
+        blend: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND,
+            host_blend(&g.blend, &g.targets),
+        ),
+        mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
+        raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+        depth,
+        targets: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+            g.targets,
+        ),
+        dsv: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+            g.depth_format,
+        ),
+        samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples),
+        topology: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        ),
+    }
+}
+
+/// Leonida: the prints of a mesh stream as it is handed (as [`graphics_prints`]).
+///
+/// # Safety
+/// `s` points at live code.
+unsafe fn mesh_prints<D: std::fmt::Debug>(s: &MeshStream<D>, h: Handed) -> Prints {
+    let mut p = Printer::new();
+    p.bytes(h.root);
+    // SAFETY: the caller's.
+    unsafe {
+        code_part(&mut p, &s.ms.1);
+        code_part(&mut p, &s.ps.1);
+    }
+    p.plain(&s.blend.1);
+    p.plain(&s.mask.1);
+    p.plain(&s.raster.1);
+    p.plain(&s.depth.1);
+    p.plain(&s.targets.1);
+    p.plain(&s.dsv.1);
+    p.plain(&s.samples.1);
+    p.plain(&s.topology.1);
+    p.finish(h.samplers)
+}
+
 /// A graphics pipeline enabling the depth bounds test: `D3D12_GRAPHICS_PIPELINE_STATE_DESC`
 /// has no field for `DepthBoundsTestEnable`, so it is created and loaded as a
 /// pipeline-state stream with `DEPTH_STENCIL1`.
@@ -1388,81 +1591,21 @@ fn graphics_depth_bounds_pipeline(
     handed: Handed,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
-    #[repr(C)]
-    struct Stream {
-        root: Sub<*mut std::ffi::c_void>,
-        vs: Sub<D3D12_SHADER_BYTECODE>,
-        ps: Sub<D3D12_SHADER_BYTECODE>,
-        blend: Sub<D3D12_BLEND_DESC>,
-        mask: Sub<u32>,
-        raster: Sub<D3D12_RASTERIZER_DESC>,
-        depth: Sub<D3D12_DEPTH_STENCIL_DESC1>,
-        input: Sub<D3D12_INPUT_LAYOUT_DESC>,
-        strip_cut: Sub<D3D12_INDEX_BUFFER_STRIP_CUT_VALUE>,
-        topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
-        targets: Sub<D3D12_RT_FORMAT_ARRAY>,
-        dsv: Sub<DXGI_FORMAT>,
-        samples: Sub<DXGI_SAMPLE_DESC>,
-    }
-    #[repr(C)]
-    struct StreamGs {
-        base: Stream,
-        gs: Sub<D3D12_SHADER_BYTECODE>,
-    }
-    let targets = D3D12_RT_FORMAT_ARRAY {
-        RTFormats: d.RTVFormats,
-        NumRenderTargets: d.NumRenderTargets,
-    };
-    let base = Stream {
-        root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
-        vs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, d.VS),
-        ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, d.PS),
-        blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, d.BlendState),
-        mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, d.SampleMask),
-        raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, d.RasterizerState),
-        depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, depth),
-        input: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, d.InputLayout),
-        strip_cut: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE, d.IBStripCutValue),
-        topology: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, d.PrimitiveTopologyType),
-        targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, targets),
-        dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, d.DSVFormat),
-        samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, d.SampleDesc),
-    };
-    // Leonida: the stream's parts as handed, for its prints (`super::blobs::Prints`).
-    // SAFETY: the stream points at live code and input elements while it is handed.
-    let parts = |s: &Stream, p: &mut Printer| unsafe {
-        p.bytes(handed.root);
-        code_part(p, &s.vs.1);
-        code_part(p, &s.ps.1);
-        p.plain(&s.blend.1);
-        p.plain(&s.mask.1);
-        p.plain(&s.raster.1);
-        p.plain(&s.depth.1);
-        inputs_part(p, &s.input.1);
-        p.plain(&s.strip_cut.1);
-        p.plain(&s.topology.1);
-        p.plain(&s.targets.1);
-        p.plain(&s.dsv.1);
-        p.plain(&s.samples.1);
-    };
+    let base = depth_bounds_stream(root.as_raw(), d, depth);
     if d.GS.pShaderBytecode.is_null() {
         let mut stream = base;
-        stream_pipeline(device, &mut stream, name, |s: &Stream| {
-            let mut p = Printer::new();
-            parts(s, &mut p);
-            p.finish(handed.samplers)
+        // SAFETY: the stream points at live code and input elements while it is handed.
+        stream_pipeline(device, &mut stream, name, |s| unsafe {
+            depth_bounds_prints(s, handed)
         })
     } else {
-        let mut stream = StreamGs {
+        let mut stream = DepthBoundsStreamGs {
             base,
             gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, d.GS),
         };
-        stream_pipeline(device, &mut stream, name, |s: &StreamGs| {
-            let mut p = Printer::new();
-            parts(&s.base, &mut p);
-            // SAFETY: as above.
-            unsafe { code_part(&mut p, &s.gs.1) };
-            p.finish(handed.samplers)
+        // SAFETY: as above.
+        stream_pipeline(device, &mut stream, name, |s| unsafe {
+            depth_bounds_gs_prints(s, handed)
         })
     }
 }
@@ -1479,7 +1622,7 @@ fn graphics_depth_bounds_pipeline(
 fn mesh_pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
-    [ms, ps]: [D3D12_SHADER_BYTECODE; 2],
+    code: [D3D12_SHADER_BYTECODE; 2],
     g: &GraphicsState,
     sample_mask: u32,
     depth_bounds: bool,
@@ -1487,78 +1630,22 @@ fn mesh_pipeline(
     handed: Handed,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
-    #[repr(C)]
-    struct Stream<D> {
-        root: Sub<*mut std::ffi::c_void>,
-        ms: Sub<D3D12_SHADER_BYTECODE>,
-        ps: Sub<D3D12_SHADER_BYTECODE>,
-        blend: Sub<D3D12_BLEND_DESC>,
-        mask: Sub<u32>,
-        raster: Sub<D3D12_RASTERIZER_DESC>,
-        depth: Sub<D>,
-        targets: Sub<D3D12_RT_FORMAT_ARRAY>,
-        dsv: Sub<DXGI_FORMAT>,
-        samples: Sub<DXGI_SAMPLE_DESC>,
-        topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
-    }
-    /// Leonida: the stream's parts as handed, its prints (`super::blobs::Prints`).
-    fn prints<D: std::fmt::Debug>(s: &Stream<D>, handed: Handed) -> Prints {
-        let mut p = Printer::new();
-        p.bytes(handed.root);
-        // SAFETY: the stream points at live code while it is handed.
-        unsafe {
-            code_part(&mut p, &s.ms.1);
-            code_part(&mut p, &s.ps.1);
-        }
-        p.plain(&s.blend.1);
-        p.plain(&s.mask.1);
-        p.plain(&s.raster.1);
-        p.plain(&s.depth.1);
-        p.plain(&s.targets.1);
-        p.plain(&s.dsv.1);
-        p.plain(&s.samples.1);
-        p.plain(&s.topology.1);
-        p.finish(handed.samplers)
-    }
-    let build = |depth: Sub<_>| {
-        let mut stream = Stream {
-            root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
-            ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
-            ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
-            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
-            mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
-            depth,
-            targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
-            dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
-            samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples),
-            topology: Sub(
-                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
-                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-            ),
-        };
-        stream_pipeline(device, &mut stream, name, |s| prints(s, handed))
-    };
+    // SAFETY (both): the stream points at live code while it is handed.
     if depth_bounds {
-        let mut stream = Stream {
-            root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
-            ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
-            ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
-            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
-            mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
-            depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
-            targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
-            dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
-            samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples),
-            topology: Sub(
-                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
-                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-            ),
-        };
-        stream_pipeline(device, &mut stream, name, |s| prints(s, handed))
+        let depth = Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1,
+            g.depth1(),
+        );
+        let mut stream = mesh_stream(root.as_raw(), code, g, sample_mask, depth);
+        stream_pipeline(device, &mut stream, name, |s| unsafe {
+            mesh_prints(s, handed)
+        })
     } else {
-        build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
+        let depth = Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth);
+        let mut stream = mesh_stream(root.as_raw(), code, g, sample_mask, depth);
+        stream_pipeline(device, &mut stream, name, |s| unsafe {
+            mesh_prints(s, handed)
+        })
     }
 }
 
