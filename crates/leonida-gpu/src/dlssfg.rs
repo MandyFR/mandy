@@ -518,8 +518,8 @@ fn available_dlss() -> Result<u32, String> {
     if let Some(note) = count_note(most, crate::dlss::model_folder().is_some(), dlssg_version) {
         tracing::info!("{note}");
     }
-    // NGX may load the model only when it makes the feature: then
-    // [`before_present`] looks after it is made.
+    // NGX may load the model only when it makes the feature or at its
+    // first evaluation: then [`before_present`] looks after either.
     check_loaded_dlssg();
     crate::mfg::try_unlock_loaded_providers();
     Ok(most.unwrap_or(1).clamp(1, MOST_GENERATED))
@@ -668,9 +668,15 @@ const PACKAGE_DLSSG: [u16; 4] = [310, 9, 16, 0];
 /// `nvngx_dlssg.dll` was found and looked at), so it is said at most once.
 static DLSSG_CHECKED: AtomicBool = AtomicBool::new(false);
 
-/// Set where NGX made its frame generation feature, so [`before_present`]
-/// looks at the model NGX then has loaded, outside every lock.
-static NGX_MADE: AtomicBool = AtomicBool::new(false);
+/// Set where NGX made its frame generation feature and after its first
+/// evaluation ([`EVALUATED`]), so [`before_present`] looks at the model NGX
+/// then has loaded, outside every lock: NGX may load the model at the
+/// feature's making or only at its first evaluation. What is said of it is
+/// still said once ([`DLSSG_CHECKED`]).
+static LOOK_FOR_DLSSG: AtomicBool = AtomicBool::new(false);
+
+/// Whether NGX evaluated frame generation once in this process.
+static EVALUATED: AtomicBool = AtomicBool::new(false);
 
 /// What is said of the `nvngx_dlssg.dll` NGX loaded.
 #[derive(Debug, PartialEq, Eq)]
@@ -1955,7 +1961,7 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
         NGX_REFUSAL.store(result, Relaxed);
         return None;
     }
-    NGX_MADE.store(true, Relaxed);
+    LOOK_FOR_DLSSG.store(true, Relaxed);
     Some(NgxFeature { handle: handle as usize, params: params as usize })
 }
 
@@ -1968,7 +1974,7 @@ static NGX_REFUSAL: AtomicU32 = AtomicU32::new(0);
 /// NGX refused its feature at any size since the last present. DLSS goes
 /// off at this present ([`wanted`] is asked after).
 pub(crate) fn before_present() {
-    if NGX_MADE.swap(false, Relaxed) {
+    if LOOK_FOR_DLSSG.swap(false, Relaxed) {
         check_loaded_dlssg();
     }
     take_refusal(&NGX_REFUSAL, &GAVE_UP, || {
@@ -2814,6 +2820,10 @@ pub(crate) fn present(
                                 failure = Some(evaluation_failure(result));
                                 break;
                             }
+                        }
+                        // NGX may load the model only at its first evaluation.
+                        if !EVALUATED.swap(true, Relaxed) {
+                            LOOK_FOR_DLSSG.store(true, Relaxed);
                         }
                     }
                     Of::Fsr(context) => {
