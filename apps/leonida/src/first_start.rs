@@ -1022,13 +1022,18 @@ mod tests {
     /// open (an antivirus scan). Seen once in the full suite on an RTX 5090 box (`output().unwrap()` panicked, the test
     /// itself not run); never alone.
     fn output_retried(command: &mut std::process::Command) -> std::io::Result<std::process::Output> {
+        retried(|| command.output(), || std::thread::sleep(std::time::Duration::from_millis(200)))
+    }
+
+    /// `start` tried up to 5 times, `wait` between two, while it fails with [`transient_start_error`].
+    fn retried<T>(mut start: impl FnMut() -> std::io::Result<T>, mut wait: impl FnMut()) -> std::io::Result<T> {
         let mut tries = 0;
         loop {
-            match command.output() {
+            match start() {
                 Err(e) if tries < 4 && transient_start_error(&e) => {
                     tries += 1;
                     eprintln!("the test program did not start ({e}); again, try {}", tries + 1);
-                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    wait();
                 }
                 result => return result,
             }
@@ -1045,11 +1050,22 @@ mod tests {
         assert!(transient_start_error(&std::io::Error::from_raw_os_error(32)));
         assert!(transient_start_error(&std::io::Error::from_raw_os_error(5)));
         assert!(!transient_start_error(&std::io::Error::from_raw_os_error(2)), "not found: no retry");
-        let mut missing = std::process::Command::new("no_program_is_named_so_9f2c.exe");
-        let started = std::time::Instant::now();
-        assert!(output_retried(&mut missing).is_err());
-        // Tried again, it would have waited 200 ms at least.
-        assert!(started.elapsed() < std::time::Duration::from_millis(150), "a missing program was tried again");
+        // Counted starts and waits, no real wait: not found once; a sharing violation 5 times, 4 waits; one that
+        // starts the third time.
+        let counted = |fails: usize, code: i32| {
+            let (mut starts, mut waits) = (0, 0);
+            let result = retried(
+                || {
+                    starts += 1;
+                    if starts <= fails { Err(std::io::Error::from_raw_os_error(code)) } else { Ok(()) }
+                },
+                || waits += 1,
+            );
+            (result.is_ok(), starts, waits)
+        };
+        assert_eq!(counted(usize::MAX, 2), (false, 1, 0), "not found: no retry");
+        assert_eq!(counted(usize::MAX, 32), (false, 5, 4), "5 tries at most");
+        assert_eq!(counted(2, 5), (true, 3, 2));
     }
 
     /// A folder for the sides ([`side`]): the cache, the data with a choice of the settings menu (no title manifest:
