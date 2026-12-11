@@ -772,6 +772,27 @@ pub struct StreamPager {
     pub window_b: usize,
 }
 
+/// The title's streaming thread. Its loop (+0x2592C50) begins each turn with
+/// a pass over the loads that want memory, and ends it with a wait without
+/// end on the thread's own event, skipped while a request still stands at
+/// "wants its memory" (states 2, 7 and 14 of the turn's counts): with the
+/// pool at its budget it does not wait at all.
+#[derive(Debug, Clone, Copy)]
+pub struct StreamThread {
+    /// `fn(pool) -> bool`: the pass over one of the object's two pools;
+    /// called from the loop alone.
+    pub pass: Function,
+    /// Offset in the image of the pointer to the thread's object, whose
+    /// first eight bytes are its event's handle.
+    pub object: usize,
+    /// Offsets in the object: the pool whose pass begins a turn, the byte
+    /// that ends the loop, and the byte a thread that waits for a turn
+    /// sets (the loop takes it at the start of the turn).
+    pub pool_at: usize,
+    pub quit_at: usize,
+    pub flush_at: usize,
+}
+
 /// Title functions `xmem_readback_item_alloc_dest_q` calls, by offset.
 #[derive(Debug, Clone, Copy)]
 pub struct ReadbackCalls {
@@ -1288,6 +1309,7 @@ pub struct Hooks {
     pub pieces: Option<Pieces>,
     pub streamed: Option<StreamedChunks>,
     pub stream_pager: Option<StreamPager>,
+    pub stream_thread: Option<StreamThread>,
     pub render_phases: Option<RenderPhases>,
     /// `frame_render_phases_create()`: builds every render phase once, in
     /// the session start that follows the start press. Its constructors
@@ -1564,6 +1586,14 @@ const HOOKS: &[Hooks] = &[Hooks {
         window_a: 0x9E1_DAC0,
         window_size: 0x9E1_DAC8,
         window_b: 0x9E1_DAD0,
+    }),
+    stream_thread: Some(StreamThread {
+        // Four pushes (r15, r14, r13, r12).
+        pass: Function { rva: 0x259_0E60, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
+        object: 0x7BC_5D90,
+        pool_at: 0xB0,
+        quit_at: 0x10,
+        flush_at: 0xBBE8,
     }),
     // `push r15`, `push r14`, `push rsi`, `push rdi`; `push rbx` and
     // `sub rsp, 40h` follow.
