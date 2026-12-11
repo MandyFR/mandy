@@ -31,7 +31,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use super::xasync::{self, AsyncBlock, E_INVALIDARG};
+use super::xasync::{self, AsyncBlock, E_INVALIDARG, E_PENDING};
 use super::xgameruntime::{
     Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, text,
 };
@@ -522,6 +522,8 @@ fn commit_with(
     };
     if result.is_err() {
         let _ = std::fs::remove_dir_all(&staged);
+    } else {
+        tracing::debug!(container = name, version = number, "game save: committed");
     }
     result
 }
@@ -669,6 +671,141 @@ fn used_bytes(root: &Path) -> u64 {
         .sum()
 }
 
+/// Why a call on the save path fails: the code the title gets and what the
+/// log says of it. A title that reports "save failed" gets no more than the
+/// code, so each refusal is said where it is made ([`Refusal::said`]).
+///
+/// Not said, being answers a title asks for in normal use: BLOB_NOT_FOUND
+/// (reading a save that does not exist yet), BUFFER_TOO_SMALL (asking for a
+/// size), E_PENDING, and a call's own error read again as its result.
+#[derive(Debug, PartialEq, Eq)]
+struct Refusal {
+    code: HRESULT,
+    reason: String,
+}
+
+impl Refusal {
+    fn new(code: HRESULT, reason: impl Into<String>) -> Refusal {
+        Refusal { code, reason: reason.into() }
+    }
+
+    /// A host error. `base`, the folder the failed path is in, is left out of
+    /// the reason: it names the user of the host.
+    fn io(base: Option<&Path>, e: &std::io::Error) -> Refusal {
+        let code = if e.kind() == std::io::ErrorKind::StorageFull {
+            OUT_OF_LOCAL_STORAGE
+        } else {
+            NO_ACCESS
+        };
+        let reason = e.to_string();
+        match base.map(|b| b.display().to_string()) {
+            Some(base) if !base.is_empty() => Refusal::new(code, reason.replace(&base, "<saves>")),
+            _ => Refusal::new(code, reason),
+        }
+    }
+
+    /// The log's line. The container is empty when there is none.
+    fn line(&self, call: &str, container: &str) -> String {
+        let Refusal { code, reason } = self;
+        let name = code_name(*code);
+        format!("game save: {call} failed: container {container:?}, {name} ({code:#010x}): {reason}")
+    }
+
+    /// Says it, the first times ([`worth_saying`]), and returns its code.
+    fn said(self, call: &'static str, container: &str) -> HRESULT {
+        let line = self.line(call, container);
+        warn_at_first(call, self.code, &line);
+        #[cfg(test)]
+        LINES.with_borrow_mut(|lines| lines.push(line));
+        self.code
+    }
+}
+
+// What [`Refusal::said`] was given on this thread.
+#[cfg(test)]
+thread_local! {
+    static LINES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn warn_at_first(call: &'static str, code: HRESULT, line: &str) {
+    let nth = nth_refusal(call, code);
+    if worth_saying(nth) {
+        tracing::warn!(nth, "{line}");
+    }
+}
+
+/// Which time `call` answers `code`, from 1.
+fn nth_refusal(call: &'static str, code: HRESULT) -> u64 {
+    static COUNTS: Mutex<Vec<(&str, HRESULT, u64)>> = Mutex::new(Vec::new());
+    let mut counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, _, n)) = counts.iter_mut().find(|(c, h, _)| (*c, *h) == (call, code)) {
+        *n += 1;
+        return *n;
+    }
+    counts.push((call, code, 1));
+    1
+}
+
+/// The first 16 and then each power of two, so a title that retries does not
+/// flood the log.
+fn worth_saying(nth: u64) -> bool {
+    nth <= 16 || nth.is_power_of_two()
+}
+
+fn code_name(code: HRESULT) -> &'static str {
+    match code {
+        INVALID_CONTAINER_NAME => "INVALID_CONTAINER_NAME",
+        NO_ACCESS => "NO_ACCESS",
+        OUT_OF_LOCAL_STORAGE => "OUT_OF_LOCAL_STORAGE",
+        UPDATE_TOO_BIG => "UPDATE_TOO_BIG",
+        QUOTA_EXCEEDED => "QUOTA_EXCEEDED",
+        E_INVALIDARG => "E_INVALIDARG",
+        xasync::E_ILLEGAL_METHOD_CALL => "E_ILLEGAL_METHOD_CALL",
+        xasync::E_NOT_SUFFICIENT_BUFFER => "E_NOT_SUFFICIENT_BUFFER",
+        _ => "error",
+    }
+}
+
+/// `call` given a null handle or argument.
+fn bad_argument(call: &'static str, container: &str) -> HRESULT {
+    Refusal::new(E_INVALIDARG, "a null or empty argument").said(call, container)
+}
+
+/// `call` given a container name the public API does not allow.
+fn bad_name(call: &'static str, container: &str) -> HRESULT {
+    Refusal::new(INVALID_CONTAINER_NAME, "not a valid container name").said(call, container)
+}
+
+/// What [`put`] answered to `call`, said if it is an error.
+fn written(call: &'static str, container: &str, hr: HRESULT) -> HRESULT {
+    if hr < 0 {
+        Refusal::new(hr, "no place for the result").said(call, container)
+    } else {
+        hr
+    }
+}
+
+/// What starting the async call answered, said if it is an error: the title
+/// then sees a failure whatever the call itself did.
+fn started(call: &'static str, container: &str, hr: HRESULT) -> HRESULT {
+    if hr < 0 {
+        Refusal::new(hr, "the async block is null or still in use").said(call, container)
+    } else {
+        hr
+    }
+}
+
+/// What the title is given for the result of an async call, said if it is an
+/// error other than the call's own status: that one was said when it ran.
+fn result_taken(call: &'static str, block: *mut AsyncBlock, hr: HRESULT) -> HRESULT {
+    let own = || !block.is_null() && xasync::XAsyncGetStatus(block, false) < 0;
+    if hr < 0 && hr != E_PENDING && !own() {
+        Refusal::new(hr, "the result could not be handed out").said(call, "")
+    } else {
+        hr
+    }
+}
+
 struct Provider {
     root: PathBuf,
 }
@@ -705,14 +842,17 @@ impl Provider {
     /// configuration, like none: as a folder name it would be the user's
     /// folder itself, where the other configurations' folders are.
     fn open(saves: &Path, config: Option<&str>) -> Result<Provider, HRESULT> {
+        if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
+            return Err(Refusal::new(NO_ACCESS, "the title has no folder for saves").said("initialize", ""));
+        }
         let config = config.filter(|c| !c.is_empty()).unwrap_or("default");
         let root = saves
             .join(format!("{:016X}", xuser::XUID))
             .join(file_name(config));
         std::fs::create_dir_all(&root).map_err(|e| {
             let e = at("create provider folder", &root)(e);
-            tracing::warn!(%e, "game save: provider not opened");
-            NO_ACCESS
+            let reason = Refusal::io(Some(saves), &e).reason;
+            Refusal::new(NO_ACCESS, reason).said("initialize", "")
         })?;
         let _saves = saves_lock();
         containers(&root); // converts old containers now
@@ -721,7 +861,12 @@ impl Provider {
 
     fn remaining(&self) -> u64 {
         let _saves = saves_lock();
-        remaining(&self.root)
+        let (used, free) = (used_bytes(&self.root), storage::disk_free(&self.root));
+        if let Some(line) = low_room(used, free) {
+            // The call succeeds, but a title may then not even try to save.
+            warn_at_first("remaining quota", S_OK, &line);
+        }
+        remaining(used, free)
     }
 
     fn container(&self, name: &str) -> Container {
@@ -732,49 +877,78 @@ impl Provider {
     }
 }
 
-/// Quota left under a provider's root, or less if the host disk is fuller.
-fn remaining(root: &Path) -> u64 {
-    QUOTA
-        .saturating_sub(used_bytes(root))
-        .min(storage::disk_free(root).unwrap_or(0))
+/// Quota left with `used` bytes saved, or less if the host disk has only
+/// `free` (`None` when it cannot be queried).
+fn remaining(used: u64, free: Option<u64>) -> u64 {
+    QUOTA.saturating_sub(used).min(free.unwrap_or(0))
+}
+
+/// The log's line when less is left than one update may write.
+fn low_room(used: u64, free: Option<u64>) -> Option<String> {
+    let left = remaining(used, free);
+    let line = || format!("game save: {left} bytes left for saves: {}", room(used, free));
+    (left < MAX_UPDATE as u64).then(line)
+}
+
+/// The sizes behind a quota answer, as the log reads them.
+fn room(used: u64, free: Option<u64>) -> String {
+    let disk = free.map_or("unknown".to_owned(), |free| format!("{free} bytes"));
+    format!("{used} of {QUOTA} bytes of quota used, free on the disk: {disk}")
 }
 
 /// Why an update writing `written` bytes, `replaced` of them over blobs it
 /// replaces, does not fit: past the per-user quota (`used` bytes kept), or
-/// past the host disk's `free` bytes, which is not the user's quota (the
-/// new version is written before the old one goes, so nothing it replaces
-/// counts there).
-fn no_room(written: u64, replaced: u64, used: u64, free: u64) -> Option<HRESULT> {
-    if written > QUOTA.saturating_sub(used) + replaced {
-        Some(QUOTA_EXCEEDED)
-    } else if written > free {
-        Some(OUT_OF_LOCAL_STORAGE)
-    } else {
-        None
-    }
-}
-
-fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
-    tracing::warn!(dir = %dir.display(), %e, "game save: failed");
-    if e.kind() == std::io::ErrorKind::StorageFull {
+/// past the host disk's `free` bytes (`None`, unknown, counts as full),
+/// which is not the user's quota (the new version is written before the old
+/// one goes, so nothing it replaces counts there).
+fn no_room(written: u64, replaced: u64, used: u64, free: Option<u64>) -> Option<Refusal> {
+    let code = if written > QUOTA.saturating_sub(used) + replaced {
+        QUOTA_EXCEEDED
+    } else if written > free.unwrap_or(0) {
         OUT_OF_LOCAL_STORAGE
     } else {
-        NO_ACCESS
-    }
+        return None;
+    };
+    let room = room(used, free);
+    Some(Refusal::new(code, format!("the update writes {written} bytes and replaces {replaced}: {room}")))
+}
+
+/// An update of `written` bytes past [`MAX_UPDATE`].
+fn too_big(written: usize) -> Option<Refusal> {
+    let reason = || format!("the update writes {written} bytes, {MAX_UPDATE} at most");
+    (written > MAX_UPDATE).then(|| Refusal::new(UPDATE_TOO_BIG, reason()))
+}
+
+/// The container's folder holds another one (`held`) than `wanted`: their
+/// names hash alike.
+fn name_collision(held: &str, wanted: &str) -> Option<Refusal> {
+    let reason = || format!("its folder holds container {held:?}, whose name hashes alike");
+    (held != wanted).then(|| Refusal::new(NO_ACCESS, reason()))
+}
+
+fn io_error(call: &'static str, name: &str, dir: &Path, e: &std::io::Error) -> HRESULT {
+    Refusal::io(dir.parent(), e).said(call, name)
 }
 
 impl Update {
-    /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
+        match self.apply() {
+            Ok(()) => S_OK,
+            Err(refusal) => refusal.said("submit", &self.name),
+        }
+    }
+
+    /// Applies the update as one new version of the container.
+    fn apply(&self) -> Result<(), Refusal> {
         let _saves = saves_lock();
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return io_error(&self.dir, &e),
+            Err(e) => return Err(Refusal::io(self.dir.parent(), &e)),
         };
-        if current.as_ref().is_some_and(|v| v.name != self.name) {
-            // Another container's name hashes alike: never mix the two.
-            return NO_ACCESS;
+        // Another container's name hashes alike: never mix the two.
+        if let Some(refusal) = current.as_ref().and_then(|v| name_collision(&v.name, &self.name)) {
+            return Err(refusal);
         }
         // The blobs after the update: name → new data or the kept file.
         let mut blobs: Vec<(&str, Source<'_>)> = current
@@ -798,8 +972,8 @@ impl Update {
                 Source::Kept(_) => 0,
             })
             .sum();
-        if written > MAX_UPDATE {
-            return UPDATE_TOO_BIG;
+        if let Some(refusal) = too_big(written) {
+            return Err(refusal);
         }
         let replaced: u64 = current.as_ref().map_or(0, |v| {
             let sizes = v.sizes();
@@ -807,15 +981,17 @@ impl Update {
             changed.map(|(_, size)| size).sum()
         });
         let root = self.dir.parent().unwrap_or(&self.dir);
-        let free = storage::disk_free(root).unwrap_or(0);
-        if let Some(hr) = no_room(written as u64, replaced, used_bytes(root), free) {
-            return hr;
+        let free = storage::disk_free(root);
+        if let Some(refusal) = no_room(written as u64, replaced, used_bytes(root), free) {
+            return Err(refusal);
         }
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
-        let Some(number) = current.as_ref().map_or(Some(1), |v| v.highest.checked_add(1)) else { return NO_ACCESS };
+        let Some(number) = current.as_ref().map_or(Some(1), |v| v.highest.checked_add(1)) else {
+            return Err(Refusal::new(NO_ACCESS, "no version number is left above the highest one"));
+        };
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
-            return io_error(&self.dir, &e);
+            return Err(Refusal::io(self.dir.parent(), &e));
         }
         // The old version is garbage now; a crash here leaves it for later.
         if let Some(old) = &current
@@ -824,7 +1000,7 @@ impl Update {
             let e = at("remove old version", &old.dir)(e);
             tracing::debug!(%e, "game save: old version left for a later save");
         }
-        S_OK
+        Ok(())
     }
 }
 
@@ -1413,7 +1589,7 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     match current_named(&dir, name) {
         Ok(Some(_)) => {}
         Ok(None) => return S_OK,
-        Err(e) => return io_error(&dir, &e),
+        Err(e) => return io_error("delete", name, &dir, &e),
     }
     // A `.gone` an earlier delete could not remove (a file in it held open)
     // takes no part: the rename goes to the first free name instead.
@@ -1441,7 +1617,7 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     let Some(gone) = gone else {
         let tried = dir.display();
         let e = exhausted(format_args!("no free name to delete {tried} as (.gone to .{COMMIT_TRIES}.gone)"), real);
-        return io_error(&dir, &e);
+        return io_error("delete", name, &dir, &e);
     };
     if gone != gone_name(0) {
         tracing::warn!(
@@ -1454,7 +1630,7 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     }
     if let Err(e) = std::fs::rename(&dir, &gone) {
         let e = wrap(e, format_args!("delete {} as {}", dir.display(), gone.display()), &gone);
-        return io_error(&dir, &e);
+        return io_error("delete", name, &dir, &e);
     }
     let _ = std::fs::remove_dir_all(&gone);
     S_OK
@@ -1464,7 +1640,7 @@ fn delete(root: &Path, name: &str) -> HRESULT {
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
     let _saves = saves_lock();
     let version = current_named(&c.dir, &c.name)
-        .map_err(|e| io_error(&c.dir, &e))?
+        .map_err(|e| io_error("read", &c.name, &c.dir, &e))?
         .ok_or(BLOB_NOT_FOUND)?;
     let names = names.unwrap_or_else(|| version.blobs.clone());
     names
@@ -1472,7 +1648,8 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
         .map(|name| {
             let i = version.blobs.iter().position(|b| *b == name).ok_or(BLOB_NOT_FOUND)?;
             let blob = version.blob(i);
-            let data = std::fs::read(&blob).map_err(|e| io_error(&c.dir, &at("read", &blob)(e)))?;
+            let data = std::fs::read(&blob)
+                .map_err(|e| io_error("read", &c.name, &c.dir, &at("read", &blob)(e)))?;
             Ok((name, data))
         })
         .collect()
@@ -1583,19 +1760,15 @@ extern "system" fn initialize_async(
     block: *mut AsyncBlock,
 ) -> HRESULT {
     let saves = runtime::title().saves();
-    let result = if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
-        Err(NO_ACCESS)
-    } else {
-        Provider::open(&saves, text(config).as_deref()).map(|p| xasync::bytes(give(p)))
-    };
-    xasync::finished_with(block, (&raw const INIT).cast(), result)
+    let result = Provider::open(&saves, text(config).as_deref()).map(|p| xasync::bytes(give(p)));
+    started("initialize", "", xasync::finished_with(block, (&raw const INIT).cast(), result))
 }
 extern "system" fn initialize_result(
     _: This,
     block: *mut AsyncBlock,
     out: *mut *mut Provider,
 ) -> HRESULT {
-    xasync::result(block, (&raw const INIT).cast(), out)
+    result_taken("initialize", block, xasync::result(block, (&raw const INIT).cast(), out))
 }
 extern "system" fn close_provider(_: This, provider: *mut Provider) {
     take(provider);
@@ -1607,12 +1780,12 @@ extern "system" fn quota_async(
     block: *mut AsyncBlock,
 ) -> HRESULT {
     let result = get(provider)
-        .ok_or(E_INVALIDARG)
+        .ok_or_else(|| bad_argument("remaining quota", ""))
         .map(|p| xasync::bytes(p.remaining() as i64));
-    xasync::finished_with(block, (&raw const QUOTA_CALL).cast(), result)
+    started("remaining quota", "", xasync::finished_with(block, (&raw const QUOTA_CALL).cast(), result))
 }
 extern "system" fn quota_result(_: This, block: *mut AsyncBlock, out: *mut i64) -> HRESULT {
-    xasync::result(block, (&raw const QUOTA_CALL).cast(), out)
+    result_taken("remaining quota", block, xasync::result(block, (&raw const QUOTA_CALL).cast(), out))
 }
 
 extern "system" fn delete_async(
@@ -1621,16 +1794,19 @@ extern "system" fn delete_async(
     name: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let hr = match (get(provider), text(name)) {
-        (Some(p), Some(name)) if valid_container(&name) => delete(&p.root, &name),
-        (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
-        _ => E_INVALIDARG,
+    let name = text(name);
+    let hr = match (get(provider), &name) {
+        (Some(p), Some(name)) if valid_container(name) => delete(&p.root, name),
+        (Some(_), Some(name)) => bad_name("delete", name),
+        _ => bad_argument("delete", ""),
     };
-    xasync::finished(block, (&raw const DELETE).cast(), hr)
+    let name = name.as_deref().unwrap_or("");
+    started("delete", name, xasync::finished(block, (&raw const DELETE).cast(), hr))
 }
 extern "system" fn delete_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
-    xasync::XAsyncGetResult(block, (&raw const DELETE).cast(), 0, none, none.cast())
+    let hr = xasync::XAsyncGetResult(block, (&raw const DELETE).cast(), 0, none, none.cast());
+    result_taken("delete", block, hr)
 }
 
 /// Reports the container if it exists; a missing one is no error, the
@@ -1643,10 +1819,10 @@ extern "system" fn container_info(
     callback: Option<ContainerCallback>,
 ) -> HRESULT {
     let (Some(p), Some(name), Some(callback)) = (get(provider), text(name), callback) else {
-        return E_INVALIDARG;
+        return bad_argument("container info", "");
     };
     if !valid_container(&name) {
-        return INVALID_CONTAINER_NAME;
+        return bad_name("container info", &name);
     }
     report(&p.root, |n| n == name, context, callback);
     S_OK
@@ -1659,7 +1835,7 @@ extern "system" fn enumerate_containers(
     callback: Option<ContainerCallback>,
 ) -> HRESULT {
     let (Some(p), Some(callback)) = (get(provider), callback) else {
-        return E_INVALIDARG;
+        return bad_argument("enumerate containers", "");
     };
     report(&p.root, |_| true, context, callback);
     S_OK
@@ -1673,12 +1849,12 @@ extern "system" fn create_container(
     out: *mut *mut Container,
 ) -> HRESULT {
     let (Some(p), Some(name)) = (get(provider), text(name)) else {
-        return E_INVALIDARG;
+        return bad_argument("create container", "");
     };
     if !valid_container(&name) {
-        return INVALID_CONTAINER_NAME;
+        return bad_name("create container", &name);
     }
-    put(out, give(p.container(&name)))
+    written("create container", &name, put(out, give(p.container(&name))))
 }
 extern "system" fn close_container(_: This, container: *mut Container) {
     take(container);
@@ -1692,7 +1868,7 @@ extern "system" fn enumerate_blobs(
     callback: Option<BlobCallback>,
 ) -> HRESULT {
     let (Some(c), Some(callback)) = (get(container), callback) else {
-        return E_INVALIDARG;
+        return bad_argument("enumerate blobs", "");
     };
     let prefix = text(prefix).unwrap_or_default();
     let blobs = {
@@ -1722,7 +1898,7 @@ extern "system" fn read_blobs(
     out: *mut u8,
 ) -> HRESULT {
     let Some(c) = get(container) else {
-        return E_INVALIDARG;
+        return bad_argument("read", "");
     };
     // SAFETY: the title passes its count.
     let wanted = unsafe { count.as_ref() }.copied().unwrap_or(0);
@@ -1736,7 +1912,7 @@ extern "system" fn read_blobs(
     }
     // SAFETY: the buffer holds `size` bytes, checked above.
     unsafe { out.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
-    put(count, blobs.len() as u32)
+    written("read", &c.name, put(count, blobs.len() as u32))
 }
 
 /// Read at once; the result holds the layout with pointers relative to the
@@ -1748,11 +1924,13 @@ extern "system" fn read_async(
     count: u32,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let result = match get(container) {
+    let container = get(container);
+    let result = match container {
         Some(c) => read(c, names(blob_names, count)).map(|blobs| layout(&blobs, 0)),
-        None => Err(E_INVALIDARG),
+        None => Err(bad_argument("read", "")),
     };
-    xasync::finished_with(block, (&raw const READ).cast(), result)
+    let name = container.map_or("", |c| c.name.as_str());
+    started("read", name, xasync::finished_with(block, (&raw const READ).cast(), result))
 }
 extern "system" fn read_result(
     _: This,
@@ -1769,7 +1947,7 @@ extern "system" fn read_result(
         return BUFFER_TOO_SMALL;
     }
     if hr < 0 {
-        return hr;
+        return result_taken("read", block, hr);
     }
     // The first name follows the blob array, so its offset gives the count.
     let blobs = if used == 0 {
@@ -1787,7 +1965,7 @@ extern "system" fn read_result(
             }
         }
     }
-    put(count, blobs as u32)
+    written("read", "", put(count, blobs as u32))
 }
 
 extern "system" fn create_update(
@@ -1797,9 +1975,9 @@ extern "system" fn create_update(
     out: *mut *mut Update,
 ) -> HRESULT {
     let Some(c) = get(container) else {
-        return E_INVALIDARG;
+        return bad_argument("create update", "");
     };
-    put(
+    let hr = put(
         out,
         give(Update {
             name: c.name.clone(),
@@ -1807,7 +1985,8 @@ extern "system" fn create_update(
             display: text(display),
             changes: Vec::new(),
         }),
-    )
+    );
+    written("create update", &c.name, hr)
 }
 extern "system" fn close_update(_: This, update: *mut Update) {
     take(update);
@@ -1822,13 +2001,13 @@ extern "system" fn write_blob(
 ) -> HRESULT {
     // SAFETY: a handle we gave out; the title does not use it concurrently.
     let (Some(update), Some(name)) = (unsafe { update.as_mut() }, text(name)) else {
-        return E_INVALIDARG;
+        return bad_argument("write blob", "");
     };
     if name.is_empty() || (data.is_null() && size > 0) {
-        return E_INVALIDARG;
+        return bad_argument("write blob", &update.name);
     }
-    if size > MAX_UPDATE {
-        return UPDATE_TOO_BIG;
+    if let Some(refusal) = too_big(size) {
+        return refusal.said("write blob", &update.name);
     }
     let data = if size == 0 {
         Vec::new()
@@ -1847,17 +2026,20 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
             update.changes.push((name, None));
             S_OK
         }
-        _ => E_INVALIDARG,
+        (update, _) => bad_argument("delete blob", update.map_or("", |u| u.name.as_str())),
     }
 }
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+    let update = get(update);
+    let hr = update.map_or_else(|| bad_argument("submit", ""), Update::submit);
+    let name = update.map_or("", |u| u.name.as_str());
+    started("submit", name, xasync::finished(block, (&raw const SUBMIT).cast(), hr))
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
-    xasync::XAsyncGetResult(block, (&raw const SUBMIT).cast(), 0, none, none.cast())
+    let hr = xasync::XAsyncGetResult(block, (&raw const SUBMIT).cast(), 0, none, none.cast());
+    result_taken("submit", block, hr)
 }
 
 static VTABLE: Methods<30> = Methods([
@@ -1900,4 +2082,271 @@ fn the_save_hash_is_pinned_to_fnv1a_64() {
     // would move every save, so its values are pinned.
     assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
     assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
+}
+
+#[cfg(test)]
+fn test_root(tag: &str) -> PathBuf {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    std::env::temp_dir().join(format!("leonida-said-{tag}-{}-{unique}", std::process::id()))
+}
+
+/// The refusals said on this thread since the last time.
+#[cfg(test)]
+fn lines() -> Vec<String> {
+    LINES.take()
+}
+
+#[cfg(test)]
+fn update_of(root: &Path, name: &str, changes: &[(&str, usize)]) -> Update {
+    let changes = changes.iter().map(|(n, size)| ((*n).to_owned(), Some(vec![0; *size]))).collect();
+    Update { dir: container_dir(root, name), name: name.into(), display: None, changes }
+}
+
+/// The line names the call, the container, the code and the reason.
+#[cfg(test)]
+#[test]
+fn a_refusal_names_the_call_the_container_the_code_and_the_reason() {
+    let refusal = too_big(MAX_UPDATE + 1).unwrap();
+    assert_eq!(
+        refusal.line("submit", "slot"),
+        "game save: submit failed: container \"slot\", UPDATE_TOO_BIG (0x80830005): \
+         the update writes 16777217 bytes, 16777216 at most"
+    );
+    assert_eq!(too_big(MAX_UPDATE), None);
+}
+
+/// A title that retries is said 16 times, then at each power of two, each
+/// call and code counted apart.
+#[cfg(test)]
+#[test]
+fn a_retried_refusal_does_not_flood_the_log() {
+    let said: Vec<u64> = (1..=100).filter(|&n| worth_saying(n)).collect();
+    let expected: Vec<u64> = (1..=16).chain([32, 64]).collect();
+    assert_eq!(said, expected);
+    assert_eq!([1, 2, 3].map(|_| nth_refusal("test call", NO_ACCESS)), [1, 2, 3]);
+    assert_eq!(nth_refusal("test call", QUOTA_EXCEEDED), 1);
+    assert_eq!(nth_refusal("test other call", NO_ACCESS), 1);
+}
+
+/// The quota and the host disk keep their codes, and the sizes are said.
+#[cfg(test)]
+#[test]
+fn no_room_says_the_sizes() {
+    assert_eq!(no_room(10, 0, QUOTA - 10, Some(10)), None);
+    assert_eq!(no_room(11, 1, QUOTA - 10, Some(11)), None);
+    let quota = no_room(12, 1, QUOTA - 10, Some(500)).unwrap();
+    assert_eq!(quota.code, QUOTA_EXCEEDED);
+    assert_eq!(
+        quota.reason,
+        "the update writes 12 bytes and replaces 1: 268435446 of 268435456 bytes of quota used, \
+         free on the disk: 500 bytes"
+    );
+    let disk = no_room(10, 0, 0, Some(9)).unwrap();
+    assert_eq!(disk.code, OUT_OF_LOCAL_STORAGE);
+    assert!(disk.reason.ends_with("free on the disk: 9 bytes"), "{}", disk.reason);
+    // A disk that cannot be queried counts as full.
+    let unknown = no_room(1, 0, 0, None).unwrap();
+    assert_eq!(unknown.code, OUT_OF_LOCAL_STORAGE);
+    assert!(unknown.reason.ends_with("free on the disk: unknown"), "{}", unknown.reason);
+}
+
+/// The quota left is said when it is less than one update may write: the
+/// title may not even try to save.
+#[cfg(test)]
+#[test]
+fn a_low_remaining_quota_is_said() {
+    assert_eq!(remaining(10, Some(u64::MAX)), QUOTA - 10);
+    assert_eq!(remaining(QUOTA + 1, Some(u64::MAX)), 0);
+    assert_eq!(remaining(0, Some(7)), 7);
+    assert_eq!(remaining(0, None), 0);
+    assert_eq!(low_room(QUOTA - MAX_UPDATE as u64, Some(u64::MAX)), None);
+    assert!(low_room(QUOTA - MAX_UPDATE as u64 + 1, Some(u64::MAX)).is_some());
+    assert_eq!(
+        low_room(0, None).unwrap(),
+        "game save: 0 bytes left for saves: 0 of 268435456 bytes of quota used, free on the disk: unknown"
+    );
+}
+
+/// A host error keeps its code and its message, without the folder the
+/// saves are in (it names the user of the host).
+#[cfg(test)]
+#[test]
+fn a_host_error_is_said_without_the_folder_of_the_saves() {
+    let base = Path::new("base").join("saves");
+    let path = base.join("slot").join("v1");
+    let error = |kind| at("commit", &path)(std::io::Error::new(kind, "refused by the test"));
+    let refusal = Refusal::io(Some(&base), &error(std::io::ErrorKind::PermissionDenied));
+    assert_eq!(refusal.code, NO_ACCESS);
+    let shown = Path::new("<saves>").join("slot").join("v1");
+    assert_eq!(refusal.reason, format!("commit {}: refused by the test", shown.display()));
+    let full = Refusal::io(Some(Path::new("")), &error(std::io::ErrorKind::StorageFull));
+    assert_eq!(full.code, OUT_OF_LOCAL_STORAGE);
+    assert_eq!(full.reason, format!("commit {}: refused by the test", path.display()));
+}
+
+#[cfg(test)]
+#[test]
+fn a_container_whose_name_hashes_alike_is_named() {
+    assert_eq!(name_collision("slot", "slot"), None);
+    let refusal = name_collision("other", "slot").unwrap();
+    assert_eq!(refusal.code, NO_ACCESS);
+    assert_eq!(refusal.reason, "its folder holds container \"other\", whose name hashes alike");
+}
+
+/// An update refused, in each way, says one line; one that goes through
+/// says none.
+#[cfg(test)]
+#[test]
+fn a_refused_update_is_said_once() {
+    let root = test_root("submit");
+    let submit = |name: &str, changes: &[(&str, usize)]| {
+        lines();
+        (update_of(&root, name, changes).submit(), lines())
+    };
+    let saved = submit("slot", &[("a", 1)]);
+    let big = submit("slot", &[("a", 9 << 20), ("b", 9 << 20)]);
+
+    // The last version number there is.
+    let last = container_dir(&root, "last");
+    commit(&last, u64::MAX, "last", "", &[("a", Source::Data(b"data"))]).unwrap();
+    let numbers = submit("last", &[("a", 1)]);
+
+    // A file in place of the container's folder.
+    std::fs::write(container_dir(&root, "blocked"), b"not a folder").unwrap();
+    let blocked = submit("blocked", &[("a", 1)]);
+
+    // The whole quota used by another container.
+    let blob = last.join(format!("v{}", u64::MAX)).join("0");
+    std::fs::OpenOptions::new().write(true).open(blob).unwrap().set_len(QUOTA).unwrap();
+    let quota = submit("slot", &[("b", 5)]);
+
+    let kept = read(&Container { dir: container_dir(&root, "slot"), name: "slot".into() }, None);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(saved, (S_OK, vec![]));
+    assert_eq!(kept.unwrap().len(), 1, "no refused update changed the container");
+    for ((hr, lines), code, start, reason) in [
+        (big, UPDATE_TOO_BIG, "container \"slot\", UPDATE_TOO_BIG", "the update writes 18874368 bytes"),
+        (numbers, NO_ACCESS, "container \"last\", NO_ACCESS", "no version number is left"),
+        (blocked, NO_ACCESS, "container \"blocked\", NO_ACCESS", "list <saves>"),
+        (quota, QUOTA_EXCEEDED, "container \"slot\", QUOTA_EXCEEDED", "writes 5 bytes and replaces 0: 268435457 of"),
+    ] {
+        assert_eq!(hr, code, "{lines:?}");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with(&format!("game save: submit failed: {start}")), "{lines:?}");
+        assert!(lines[0].contains(reason), "{lines:?}");
+        assert!(!lines[0].contains(&root.display().to_string()), "{lines:?}");
+    }
+}
+
+/// A provider, a delete and a read that fail say one line each, with the
+/// codes they had; a blob that is not there says none.
+#[cfg(test)]
+#[test]
+fn a_refused_provider_delete_or_read_is_said_once() {
+    let root = test_root("host");
+    std::fs::create_dir_all(&root).unwrap();
+    lines();
+    let homeless = (Provider::open(Path::new("saves"), None).err(), lines());
+    let file = root.join("file");
+    std::fs::write(&file, b"not a folder").unwrap();
+    let opened = (Provider::open(&file, None).err(), lines());
+    let dir = container_dir(&root, "slot");
+    std::fs::write(&dir, b"not a folder").unwrap();
+    let deleted = (Some(delete(&root, "slot")), lines());
+    let refused = (read(&Container { dir, name: "slot".into() }, None).err(), lines());
+    let none = Container { dir: container_dir(&root, "none"), name: "none".into() };
+    let absent = (read(&none, None).err(), lines());
+    let _ = std::fs::remove_dir_all(&root);
+    for ((hr, lines), call, container, reason) in [
+        (homeless, "initialize", "", "the title has no folder for saves"),
+        (opened, "initialize", "", "create provider folder <saves>"),
+        (deleted, "delete", "slot", "list <saves>"),
+        (refused, "read", "slot", "list <saves>"),
+    ] {
+        assert_eq!(hr, Some(NO_ACCESS), "{lines:?}");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let start = format!("game save: {call} failed: container {container:?}, NO_ACCESS (0x80830002): {reason}");
+        assert!(lines[0].starts_with(&start), "{lines:?}");
+    }
+    assert_eq!(absent, (Some(BLOB_NOT_FOUND), vec![]));
+}
+
+/// The calls as the title makes them: the ones refused keep their code and
+/// are said, normal answers are not.
+#[cfg(test)]
+#[test]
+fn a_refused_call_is_said() {
+    use std::ptr::{null, null_mut};
+    extern "system" fn each(_: *const ContainerInfo, _: *mut c_void) -> bool {
+        true
+    }
+    let root = test_root("calls");
+    let provider = Provider { root: root.clone() };
+    let container = provider.container("slot");
+    let mut change = update_of(&root, "slot", &[]);
+    let (valid, invalid) = (c"slot".as_ptr(), c"not valid.".as_ptr());
+    let this = null::<Object>();
+    // Without the code's number and the reason.
+    let said = |hr: HRESULT| {
+        let lines = lines();
+        (hr, lines.iter().map(|l| l.split(" (0x").next().unwrap().to_owned()).collect::<Vec<_>>())
+    };
+    let line = |call: &str, name: &str, code: &str| {
+        vec![format!("game save: {call} failed: container {name:?}, {code}")]
+    };
+    let null_for = |call: &str, name: &str| (E_INVALIDARG, line(call, name, "E_INVALIDARG"));
+    let name_for = |call: &str| (INVALID_CONTAINER_NAME, line(call, "not valid.", "INVALID_CONTAINER_NAME"));
+    lines();
+
+    assert_eq!(said(container_info(this, &provider, valid, null_mut(), None)), null_for("container info", ""));
+    assert_eq!(said(container_info(this, &provider, invalid, null_mut(), Some(each))), name_for("container info"));
+    assert_eq!(said(container_info(this, &provider, valid, null_mut(), Some(each))), (S_OK, vec![]));
+    assert_eq!(said(enumerate_containers(this, null(), null_mut(), Some(each))), null_for("enumerate containers", ""));
+    assert_eq!(said(create_container(this, null(), valid, null_mut())), null_for("create container", ""));
+    assert_eq!(said(create_container(this, &provider, invalid, null_mut())), name_for("create container"));
+    assert_eq!(said(create_container(this, &provider, valid, null_mut())), null_for("create container", "slot"));
+    assert_eq!(said(enumerate_blobs(this, null(), null(), null_mut(), None)), null_for("enumerate blobs", ""));
+    assert_eq!(said(read_blobs(this, null(), null(), null_mut(), 0, null_mut())), null_for("read", ""));
+    assert_eq!(said(create_update(this, null(), null(), null_mut())), null_for("create update", ""));
+    assert_eq!(said(create_update(this, &container, null(), null_mut())), null_for("create update", "slot"));
+
+    let byte = 1_u8;
+    assert_eq!(said(write_blob(this, null_mut(), valid, &byte, 1)), null_for("write blob", ""));
+    assert_eq!(said(write_blob(this, &mut change, valid, null(), 1)), null_for("write blob", "slot"));
+    // Refused for its size, before the data is read.
+    assert_eq!(
+        said(write_blob(this, &mut change, valid, &byte, MAX_UPDATE + 1)),
+        (UPDATE_TOO_BIG, line("write blob", "slot", "UPDATE_TOO_BIG"))
+    );
+    assert_eq!(said(write_blob(this, &mut change, valid, &byte, 1)), (S_OK, vec![]));
+    assert_eq!(said(delete_blob(this, null_mut(), valid)), null_for("delete blob", ""));
+    assert_eq!(said(delete_blob(this, &mut change, null())), null_for("delete blob", "slot"));
+
+    // The async calls given no block: their own error, then that they did
+    // not start.
+    let twice = |call: &str, names: [&str; 2]| {
+        (E_INVALIDARG, names.iter().flat_map(|n| line(call, n, "E_INVALIDARG")).collect::<Vec<_>>())
+    };
+    assert_eq!(said(quota_async(this, null(), null_mut())), twice("remaining quota", ["", ""]));
+    assert_eq!(said(delete_async(this, null(), valid, null_mut())), twice("delete", ["", "slot"]));
+    assert_eq!(
+        said(delete_async(this, &provider, invalid, null_mut())),
+        (E_INVALIDARG, [name_for("delete").1, line("delete", "not valid.", "E_INVALIDARG")].concat())
+    );
+    assert_eq!(said(read_async(this, null(), null(), 0, null_mut())), twice("read", ["", ""]));
+    assert_eq!(said(submit_async(this, null(), null_mut())), twice("submit", ["", ""]));
+
+    assert_eq!(said(initialize_result(this, null_mut(), null_mut())), null_for("initialize", ""));
+    assert_eq!(said(quota_result(this, null_mut(), null_mut())), null_for("remaining quota", ""));
+    assert_eq!(said(delete_result(this, null_mut())), null_for("delete", ""));
+    assert_eq!(said(read_result(this, null_mut(), 0, null_mut(), null_mut())), null_for("read", ""));
+    assert_eq!(said(submit_result(this, null_mut())), null_for("submit", ""));
+
+    // Not said again: a call still running, one that failed (said when it
+    // ran); nor one that went through.
+    for status in [E_PENDING, QUOTA_EXCEEDED, S_OK] {
+        let internal = [0, status as u32 as usize, 0, 0];
+        let mut block = AsyncBlock { queue: null(), context: null_mut(), callback: None, internal };
+        assert_eq!(said(submit_result(this, &mut block)), (status, vec![]));
+    }
 }
