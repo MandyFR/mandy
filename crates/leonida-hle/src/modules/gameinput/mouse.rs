@@ -6,7 +6,7 @@
 //! - Scroll wheel (`WM_MOUSEWHEEL`) for weapon/radio cycling (`LEONIDA_WHEEL_SENS`, `LEONIDA_WHEEL_SCROLL_INVERT`)
 //! - Natural PC action-game keybinds + customizable `controls.ini` beside `leonida`
 //! - Auto cursor capture on window click (when in `mnk` mode or no controller used),
-//!   auto release on focus loss, `F10` menu open, or `Alt+Tab`
+//!   auto release on focus loss, `F1` menu open, or `Alt+Tab`
 //! - In gamepad-only mode, hide the OS cursor only over the client area while
 //!   the game window is foreground; keep title-bar and resize cursors visible
 //! - While captured, the OS cursor is centre-locked (`ClipCursor` 1×1) so relative
@@ -144,11 +144,11 @@ static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as 
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 /// The capture was let go because the world map opened; taken back when it closes.
 static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
-/// Capture handoff across the F10 settings menu open/close lifecycle (matching
-/// `MAP_RELEASED`): 0 = idle, 1 = F10 released capture before the 8 ms poll
+/// Capture handoff across the F1 settings menu open/close lifecycle (matching
+/// `MAP_RELEASED`): 0 = idle, 1 = F1 released capture before the 8 ms poll
 /// thread opened the menu, 2 = menu observed open (re-capture once it closes).
 const MENU_CAP_IDLE: u8 = 0;
-const MENU_CAP_F10_PENDING: u8 = 1;
+const MENU_CAP_F1_PENDING: u8 = 1;
 const MENU_CAP_OPEN: u8 = 2;
 static MENU_CAPTURE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(MENU_CAP_IDLE);
 /// True while the player holds `right_stick_mouse` (default Alt) under
@@ -172,291 +172,209 @@ pub(crate) const MAX_SENS: f32 = 10.0;
 pub(crate) struct ControlMeta {
     pub(crate) key: &'static str,
     pub(crate) aliases: &'static [&'static str],
-    pub(crate) label: &'static str,
-    pub(crate) about: &'static str,
     pub(crate) default_text: &'static str,
 }
 
-/// Ordered list of controls editable live in `F10 -> Controls`.
+/// The controls `controls.ini` binds and F1's keys page rebinds, in order.
 pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta {
         key: "move_up",
         aliases: &["moveup"],
-        label: "Move forward / Gas",
-        about: "Move forward on foot. Gas in a vehicle only with Keyboard driving on (Vehicle section; applies after a restart); otherwise LMB.",
         default_text: "W",
     },
     ControlMeta {
         key: "move_down",
         aliases: &["movedown"],
-        label: "Move backward / Brake",
-        about: "Move backward on foot. Brake/reverse in a vehicle only with Keyboard driving on (Vehicle section; applies after a restart); otherwise RMB.",
         default_text: "S",
     },
     ControlMeta {
         key: "move_left",
         aliases: &["moveleft"],
-        label: "Move left / Steer left",
-        about: "Strafe left on foot, or steer left in a vehicle.",
         default_text: "A",
     },
     ControlMeta {
         key: "move_right",
         aliases: &["moveright"],
-        label: "Move right / Steer right",
-        about: "Strafe right on foot, or steer right in a vehicle.",
         default_text: "D",
     },
     ControlMeta {
         key: "sprint",
         aliases: &["a"],
-        label: "Jump / Confirm (A)",
-        about: "Default game layout: jump on foot, confirm in menus, handbrake in vehicles.",
         default_text: "Shift",
     },
     ControlMeta {
         key: "jump",
         aliases: &["x"],
-        label: "Melee (X)",
-        about: "Default game layout: melee on foot and contextual actions.",
         default_text: "Space",
     },
     ControlMeta {
         key: "reload",
         aliases: &["b"],
-        label: "Crouch / Back (B)",
-        about: "Default game layout: crouch on foot and go back in menus.",
         default_text: "R",
     },
     ControlMeta {
         key: "enter_vehicle",
         aliases: &["y"],
-        label: "Enter / Hijack (Y)",
-        about: "Xbox Y: enter, hijack, or exit vehicles.",
         default_text: "F",
     },
     ControlMeta {
         key: "interact",
         aliases: &[],
-        label: "Interact (D-pad Right)",
-        about: "Context interact action (also drives D-pad Right).",
         default_text: "E",
     },
     ControlMeta {
         key: "weapon_wheel",
         aliases: &["lb"],
-        label: "Weapon wheel (LB)",
-        about: "Left bumper: hold to open the weapon/item wheel.",
         default_text: "Tab",
     },
     ControlMeta {
         key: "cover",
         aliases: &["rb"],
-        label: "Cover / Next inventory (RB)",
-        about: "Take cover on foot, switch inventory panels while holding the wheel key, fire from vehicles.",
         default_text: "Q",
     },
     ControlMeta {
         key: "crouch",
         aliases: &["ls"],
-        label: "Sprint / Horn (LS)",
-        about: "Default game layout: sprint on foot, horn in vehicles.",
         default_text: "Ctrl",
     },
     ControlMeta {
         key: "look_behind",
         aliases: &["rs"],
-        label: "Look behind (RS)",
-        about: "Right stick click: look behind you. An unassigned middle click also sends this input.",
         default_text: "C",
     },
     ControlMeta {
         key: "focus",
         aliases: &[],
-        label: "Focus / Special (LS+RS)",
-        about: "Presses LS + RS together in one button (CapsLock, Mouse4, Mouse5, or any key).",
         default_text: "CapsLock",
     },
     ControlMeta {
         key: "menu",
         aliases: &["start"],
-        label: "Pause / Menu (Start)",
-        about: "Open the pause menu.",
         default_text: "Esc",
     },
     ControlMeta {
         key: "view",
         aliases: &["back", "select"],
-        label: "Camera / View (Back)",
-        about: "Cycle camera distance or view mode.",
         default_text: "V",
     },
     ControlMeta {
         key: "dpad_up",
         aliases: &["dpadup"],
-        label: "D-pad Up (Phone)",
-        about: "D-pad Up: phone / menu up.",
         default_text: "Up",
     },
     ControlMeta {
         key: "dpad_down",
         aliases: &["dpaddown"],
-        label: "D-pad Down",
-        about: "D-pad Down: character switch / menu down.",
         default_text: "Down",
     },
     ControlMeta {
         key: "dpad_left",
         aliases: &["dpadleft"],
-        label: "D-pad Left",
-        about: "D-pad Left: context action / menu left.",
         default_text: "Left",
     },
     ControlMeta {
         key: "dpad_right",
         aliases: &["dpadright"],
-        label: "D-pad Right",
-        about: "D-pad Right: interact / menu right.",
         default_text: "Right",
     },
     ControlMeta {
         key: "shoot_key",
         aliases: &["rt"],
-        label: "Shoot fallback (RT)",
-        about: "Keyboard fallback for Right Trigger (LMB always fires/accelerates).",
         default_text: "X",
     },
     ControlMeta {
         key: "aim_key",
         aliases: &["lt"],
-        label: "Aim fallback (LT)",
-        about: "Keyboard fallback for Left Trigger (RMB always aims/brakes).",
         default_text: "Z",
     },
     ControlMeta {
         key: "handbrake",
         aliases: &[],
-        label: "Driving handbrake (A)",
-        about: "Vehicle handbrake when keyboard_driving=1 (yields to X in Cinematic Camera for Auto Drive).",
         default_text: "Space",
     },
     ControlMeta {
         key: "right_stick_mouse",
         aliases: &["rightstickmouse"],
-        label: "Mouse -> Right stick",
-        about: "Hold under LEONIDA_MOUSE_CAMERA=direct to steer the 360-degree Right Stick with mouse (minigames).",
         default_text: "Alt",
     },
     ControlMeta {
         key: "walk",
         aliases: &[],
-        label: "Walk (hold)",
-        about: "Hold to walk slowly: the left stick is shortened to walk_scale (LEONIDA_WALK_SCALE, 0.4). Unbound unless set here or by LEONIDA_WALK_KEY.",
         default_text: "none",
     },
     ControlMeta {
         key: "horn",
         aliases: &[],
-        label: "Horn (in vehicle)",
-        about: "Hold to sound the horn while driving (presses LS; needs keyboard_driving). Replaces that key's on-foot action in a vehicle. Unbound by default.",
         default_text: "none",
     },
     ControlMeta {
         key: "radio_wheel",
         aliases: &[],
-        label: "Radio / vehicle menu (in vehicle)",
-        about: "While driving (keyboard_driving): D-pad Left, which is radio on foot and the indicator / vehicle menu at the wheel. Replaces that key's on-foot action in a vehicle. Unbound by default.",
         default_text: "none",
     },
     ControlMeta {
         key: "headlights",
         aliases: &[],
-        label: "Headlights (in vehicle)",
-        about: "While driving (keyboard_driving): toggles headlights (presses X; also duck if held). Replaces that key's on-foot action in a vehicle. Unbound by default.",
         default_text: "none",
     },
     ControlMeta {
         key: "left_stick_drag",
         aliases: &[],
-        label: "Puzzle drag: left stick (hold)",
-        about: "For left-stick puzzles, hold the binding and move the mouse. Releasing it centers the stick. Classic PC uses Mouse4.",
         default_text: "none",
     },
     ControlMeta {
         key: "right_stick_drag",
         aliases: &[],
-        label: "Puzzle drag: right stick (R icon)",
-        about: "When a puzzle shows the R stick icon, hold R or Mouse5 and move the mouse. Releasing it centers the stick. The binding can be changed here.",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_throttle_up",
         aliases: &["flightthrottleup"],
-        label: "Aircraft: throttle up / climb",
-        about: "Pilot seat only: plane throttle, helicopter climb (Right Trigger). Replaces the key's normal action while flying. Unbound by default (Classic PC profile: W, Num+).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_throttle_down",
         aliases: &["flightthrottledown"],
-        label: "Aircraft: throttle down / descend",
-        about: "Pilot seat only: plane brake / reverse, helicopter descend (Left Trigger). Unbound by default (Classic PC profile: S, Num-).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_yaw_left",
         aliases: &["flightyawleft"],
-        label: "Aircraft: yaw left (X)",
-        about: "Pilot seat only: yaw / rudder left (sends X, the game's aircraft scheme). Unbound by default (Classic PC profile: A, Num7).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_yaw_right",
         aliases: &["flightyawright"],
-        label: "Aircraft: yaw right (B)",
-        about: "Pilot seat only: yaw / rudder right (sends B, the game's aircraft scheme). Unbound by default (Classic PC profile: D, Num9).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_pitch_down",
         aliases: &["flightpitchdown"],
-        label: "Aircraft: pitch forward (nose down)",
-        about: "Pilot seat only: left stick forward. Unbound by default (Classic PC profile: Num8, I).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_pitch_up",
         aliases: &["flightpitchup"],
-        label: "Aircraft: pitch back (nose up)",
-        about: "Pilot seat only: left stick back (lift off / climb). Unbound by default (Classic PC profile: Num5, K).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_roll_left",
         aliases: &["flightrollleft"],
-        label: "Aircraft: roll left",
-        about: "Pilot seat only: left stick left. Unbound by default (Classic PC profile: Num4, J).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_roll_right",
         aliases: &["flightrollright"],
-        label: "Aircraft: roll right",
-        about: "Pilot seat only: left stick right. Unbound by default (Classic PC profile: Num6, L).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_fire",
         aliases: &["flightfire"],
-        label: "Aircraft: fire (RB)",
-        about: "Pilot seat only: fire the aircraft's weapons (sends RB, the game's aircraft scheme). Unbound by default (Classic PC profile: Space, Num0).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_gear",
         aliases: &["flightgear"],
-        label: "Aircraft: landing gear (L3)",
-        about: "Pilot seat only: landing gear (sends Left Stick click). Unbound by default (Classic PC profile: G).",
         default_text: "none",
     },
 ];
@@ -1016,7 +934,7 @@ fn upsert_ini_key(text: &str, key: &str, aliases: &[&str], value: &str) -> Strin
     if !replaced {
         if out_lines.is_empty() {
             out_lines.push(
-                "# Mouse & Keyboard controls for leonida (editable live via F1 -> Controls)"
+                "# Mouse & Keyboard controls for leonida (editable live via F1 -> Keys)"
                     .to_owned(),
             );
         }
@@ -1223,8 +1141,11 @@ fn store() -> &'static Mutex<LiveStore> {
             "mouse & keyboard config ready"
         );
 
+        let path = loaded_path.clone().unwrap_or_else(default_controls_save_path);
+        // There, but not read: written from nothing, it would lose its lines.
+        UNREAD.store(loaded_path.is_none() && path.exists(), Ordering::Relaxed);
         let live = LiveStore {
-            path: loaded_path.unwrap_or_else(default_controls_save_path),
+            path,
             raw_text,
             entries: custom,
             bindings,
@@ -1266,6 +1187,9 @@ fn load_config() -> Arc<Bindings> {
     })
 }
 
+/// A `controls.ini` is there that could not be read: it is left as it is.
+static UNREAD: AtomicBool = AtomicBool::new(false);
+
 fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
     let (path, text) = {
         let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
@@ -1274,13 +1198,12 @@ fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
         sync_atomics(&guard);
         (guard.path.clone(), guard.raw_text.clone())
     };
+    if UNREAD.load(Ordering::Relaxed) {
+        return Err(format!("{} is there but could not be read", path.display()));
+    }
     save_atomic(&path, &text)
         .map(|()| path)
         .map_err(|e| e.to_string())
-}
-
-pub(crate) fn controls_path() -> PathBuf {
-    store().lock().unwrap_or_else(|e| e.into_inner()).path.clone()
 }
 
 pub(crate) fn set_capturing_rebind(capturing: bool) {
@@ -1299,15 +1222,12 @@ pub(crate) fn live_enabled() -> bool {
     mnk_enabled()
 }
 
-pub(crate) fn set_live_enabled(on: bool) -> Result<PathBuf, String> {
-    if controls_mode() == ControlsMode::Pad {
-        return Err("fixed by LEONIDA_CONTROLS=pad".to_owned());
-    }
+/// Mouse & keyboard let in again after a `controls.ini` that turned them off.
+pub(crate) fn enable() -> Result<PathBuf, String> {
     mutate_and_save(|s| {
-        s.enabled = on;
-        let val = if on { "1" } else { "0" };
-        s.entries.insert("enabled".to_owned(), val.to_owned());
-        s.raw_text = upsert_ini_key(&s.raw_text, "enabled", &[], val);
+        s.enabled = controls_mode() != ControlsMode::Pad;
+        s.entries.insert("enabled".to_owned(), "1".to_owned());
+        s.raw_text = upsert_ini_key(&s.raw_text, "enabled", &[], "1");
     })
 }
 
@@ -1441,7 +1361,31 @@ pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
     })
 }
 
-/// The key text of a control as the F10 Controls tab has it now, for the
+/// A control back to the key the Classic PC layout gives it.
+pub(crate) fn default_control(control_key: &str) -> Result<PathBuf, String> {
+    let meta = CONTROLS
+        .iter()
+        .find(|m| m.key == control_key)
+        .ok_or_else(|| format!("unknown control: {control_key}"))?;
+    let text = CLASSIC_PRESET
+        .iter()
+        .find(|(k, _)| *k == meta.key)
+        .map_or(meta.default_text, |&(_, v)| v);
+    let was = binding_text(meta.key);
+    mutate_and_save(|s| {
+        for &alias in meta.aliases {
+            s.entries.remove(alias);
+        }
+        s.entries.insert(meta.key.to_owned(), text.to_owned());
+        s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, text);
+        // (Already its key: the layout stays what it is.)
+        if was != clean_binding(text) {
+            mark_custom(s);
+        }
+    })
+}
+
+/// The key text of a control as F1's keys page has it now, for the
 /// settings export: key names joined by `, `, or `none` when unbound.
 pub(crate) fn binding_text(control_key: &str) -> Option<String> {
     let shown = format_binding(control_key);
@@ -1463,7 +1407,7 @@ pub(crate) fn clean_binding(text: &str) -> Option<String> {
     names.filter(|n| !n.is_empty()).map(|n| n.join(", "))
 }
 
-/// What a settings import changes in `controls.ini` (the F10 Controls tab's
+/// What a settings import changes in `controls.ini` (F1's keys page's
 /// own values, each checked by the caller); every part is optional.
 #[derive(Default)]
 pub(crate) struct ControlsImport {
@@ -1560,7 +1504,7 @@ pub(crate) fn import_controls(c: &ControlsImport) -> Result<PathBuf, String> {
     })
 }
 
-/// A set of key & mouse bindings the F10 Controls tab can switch between.
+/// A set of key & mouse bindings F1's keys page can switch between.
 ///
 /// `Modern` is the built-in layout (a file without binding keys); `Classic` is the
 /// classic PC action-game layout (`CLASSIC_PRESET`); `Custom` is whatever the file
@@ -1573,21 +1517,11 @@ pub(crate) enum Profile {
 }
 
 impl Profile {
-    pub(crate) const ALL: [Profile; 3] = [Profile::Classic, Profile::Modern, Profile::Custom];
-
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Profile::Modern => "modern",
             Profile::Classic => "classic",
             Profile::Custom => "custom",
-        }
-    }
-
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Profile::Modern => "Modern PC",
-            Profile::Classic => "Classic PC (default)",
-            Profile::Custom => "Custom",
         }
     }
 
@@ -1885,7 +1819,7 @@ pub(crate) fn set_profile(p: Profile) -> Result<PathBuf, String> {
 
 fn default_controls_ini_text(keyboard_driving: bool) -> String {
     let mut lines = vec![
-        "# Mouse & Keyboard controls for leonida (editable live via F1 -> Controls)".to_owned(),
+        "# Mouse & Keyboard controls for leonida (editable live via F1 -> Keys)".to_owned(),
         "enabled = 1".to_owned(),
         "sensitivity = 1.00".to_owned(),
         "invert_y = 0".to_owned(),
@@ -2002,8 +1936,8 @@ pub(super) fn discard_motion() {
     RAW_DX.store(0, Ordering::Relaxed);
     RAW_DY.store(0, Ordering::Relaxed);
     WHEEL_ACCUM.store(0, Ordering::Relaxed);
-    // F10 / other blocked input stops calling `mnk_pad`, which is what
-    // otherwise clears this. Leave it set and the F10 Controls row (and
+    // The menu and other blocked input stop calling `mnk_pad`, which is what
+    // otherwise clears this. Leave it set and the menu's sensitivity row (and
     // `[` / `]` adjustment) would read the ADS-scaled sensitivity.
     ARMED_AIMING.store(false, Ordering::Relaxed);
     crate::mousehook::clear_motion();
@@ -2015,7 +1949,7 @@ pub(super) fn discard_motion() {
 }
 
 /// The saved look sensitivity (`controls.ini` `sensitivity`, `LEONIDA_MOUSE_SENS`;
-/// 1.0 by default). Used by F10 Controls and the `[` / `]` adjustment; this is
+/// 1.0 by default). Used by F1 and the `[` / `]` adjustment; this is
 /// never multiplied by `ads_sensitivity`.
 pub fn look_sensitivity() -> f32 {
     let _ = load_config();
@@ -2704,7 +2638,7 @@ pub fn handle_window_message(
         if owns_capture(target) {
             set_capture(hwnd, false);
             MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
-        } else if MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_F10_PENDING
+        } else if MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_F1_PENDING
             && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
         {
             MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
@@ -2880,26 +2814,17 @@ pub fn handle_window_message(
             }
             false
         }
-        wm::WM_SYSKEYDOWN => {
-            // On Windows, F10 delivers WM_SYSKEYDOWN rather than WM_KEYDOWN.
-            // Release capture when opening the menu and mark it to re-capture on close.
-            if wparam == 0x79 /* VK_F10 */ && owns_capture(target) && !menu_open {
-                set_capture(hwnd, false);
-                MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);
-            }
-            false
-        }
         wm::WM_KEYDOWN => {
-            // F1 (the settings menu's key) and F10 (its old one) release mouse capture cleanly (and re-capture
+            // F1 (the settings menu's key) releases mouse capture cleanly (and re-captures
             // on close); F5 toggles force on-foot mode,
             // F6 toggles cursor capture, F8 cycles vehicle camera auto-center when hooked,
             // and '[' / ']' adjust look sensitivity live.
             let is_repeat = (lparam & (1 << 30)) != 0;
-            // VK_F1, VK_F10.
-            if wparam == 0x70 || wparam == 0x79 {
-                if owns_capture(target) && !menu_open {
+            if wparam == 0x70 /* VK_F1 */ {
+                // (A held F1 repeats: only its press counts.)
+                if !is_repeat && owns_capture(target) && !menu_open {
                     set_capture(hwnd, false);
-                    MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);
+                    MENU_CAPTURE.store(MENU_CAP_F1_PENDING, Ordering::Relaxed);
                 }
             } else if !is_repeat
                 && !menu_open
@@ -3799,16 +3724,6 @@ mod tests {
         assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), X);
     }
 
-    /// W / S drive only with keyboard_driving on (#2278); their help says so.
-    #[test]
-    fn the_gas_and_brake_rows_name_the_keyboard_driving_toggle() {
-        for key in ["move_up", "move_down"] {
-            let m = CONTROLS.iter().find(|m| m.key == key).expect("a row");
-            assert!(m.about.contains("Keyboard driving"), "{key}: {}", m.about);
-            assert!(m.about.contains("restart"), "{key}: {}", m.about);
-        }
-    }
-
     #[test]
     fn classic_preset_keys_emit_the_games_default_pad_actions() {
         let b = build_bindings(&preset_entries(Profile::Classic));
@@ -4488,7 +4403,7 @@ mod tests {
         assert!(active_capture_matches(true, 0x2000, 0x2000));
         assert!(!active_capture_matches(true, 0x2000, 0x1000));
 
-        // Window focus ownership rejects null HWNDs and falls back to RAW_INPUT_HWND when released for F10/map.
+        // Window focus ownership rejects null HWNDs and falls back to RAW_INPUT_HWND when released for F1/map.
         assert!(!owns_window_focus(0, 0, 0));
         assert!(!owns_window_focus(0x2000, 0x2000, 0));
         assert!(owns_window_focus(0x2000, 0x1000, 0x2000));
@@ -4736,7 +4651,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn f1_releases_mouse_capture_as_f10_does_and_it_comes_back_on_close() {
+    fn f1_releases_mouse_capture_and_it_comes_back_on_close() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
         let _guard = MOUSE_TEST_LOCK
@@ -4754,7 +4669,7 @@ mod tests {
         // F1 comes as a plain key down.
         assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, 0x70, 0));
         assert!(!mouse_captured());
-        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_F10_PENDING);
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_F1_PENDING);
         crate::settings::set_menu_open_for_test(true);
         assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
         assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_OPEN);
@@ -4766,7 +4681,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn syskeydown_f10_releases_mouse_capture_without_releasing_on_other_syskeys() {
+    fn f1_releases_mouse_capture_without_releasing_on_other_syskeys() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
         let _guard = MOUSE_TEST_LOCK
@@ -4779,15 +4694,18 @@ mod tests {
         let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
         assert!(set_capture(hwnd, true));
 
-        // Non-F10 system key (VK_MENU / Alt) must leave capture intact.
+        // A system key (VK_MENU / Alt, F10) must leave capture intact.
         assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x12, 0));
         assert!(mouse_captured());
         assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
 
-        // Windows delivers F10 via WM_SYSKEYDOWN: releases capture and arms handoff.
         assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 0));
+        assert!(mouse_captured());
+
+        // F1 releases capture and arms the handoff.
+        assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, 0x70, 0));
         assert!(!mouse_captured());
-        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_F10_PENDING);
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_F1_PENDING);
 
         // Mouse motion before the 8 ms poll thread opens the menu must not re-capture early.
         assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
@@ -4805,9 +4723,9 @@ mod tests {
         assert!(mouse_captured());
         assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
 
-        // If capture was already off before F10 (e.g. F6), opening/closing does not hijack it.
+        // If capture was already off before F1 (e.g. F6), opening/closing does not hijack it.
         assert!(!set_capture(hwnd, false));
-        assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, 0x79, 0));
+        assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, 0x70, 0));
         crate::settings::set_menu_open_for_test(true);
         assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
         crate::settings::set_menu_open_for_test(false);
@@ -4816,7 +4734,7 @@ mod tests {
 
         // Losing focus while the menu is open cancels pending re-capture.
         assert!(set_capture(hwnd, true));
-        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 0));
+        assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, 0x70, 0));
         crate::settings::set_menu_open_for_test(true);
         assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
         assert!(!handle_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
@@ -4827,7 +4745,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn presenter_hwnd_captures_retargets_raw_input_and_handles_f10_focus_and_teardown() {
+    fn presenter_hwnd_captures_retargets_raw_input_and_handles_f1_focus_and_teardown() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
         let _guard = MOUSE_TEST_LOCK
@@ -4915,17 +4833,17 @@ mod tests {
         assert_eq!(raw_input_hwnd(), PRESENTER_RAW);
         assert!(MockOsGuard::take_ops().is_empty());
 
-        // (d) VK_F10 (WM_SYSKEYDOWN) on PRESENTER_HWND releases and re-acquires after menu close.
+        // (d) VK_F1 on PRESENTER_HWND releases and re-acquires after menu close.
         assert!(!leonida_gpu::dispatch_presenter_message(
             presenter_hwnd,
-            wm::WM_SYSKEYDOWN,
-            0x79,
+            wm::WM_KEYDOWN,
+            0x70,
             0,
         ));
         assert!(!mouse_captured());
         assert_eq!(CAPTURE_HWND.load(Ordering::Acquire), 0);
         assert_eq!(raw_input_hwnd(), PRESENTER_RAW);
-        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_F10_PENDING);
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_F1_PENDING);
         assert_eq!(
             MockOsGuard::take_ops(),
             vec![MockOsOp::Unclip, MockOsOp::ShowCursor]
@@ -4941,7 +4859,7 @@ mod tests {
         assert!(!mouse_captured());
         assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_OPEN);
 
-        // Background TITLE_HWND focus loss while F10 menu is open on PRESENTER_HWND must
+        // Background TITLE_HWND focus loss while the F1 menu is open on PRESENTER_HWND must
         // preserve MENU_CAPTURE, and a stray TITLE_HWND mouse move after close cannot
         // steal recapture from PRESENTER_HWND.
         assert!(!handle_window_message(title_hwnd, wm::WM_KILLFOCUS, 0, 0));

@@ -1,11 +1,11 @@
 //! The settings menu as cards (`leonida_menu::settings`): the same tabs,
-//! rows, values and help as the new look (`super::look`), read from its view
+//! rows, values and help of the menu (`super::look`), read from its view
 //! so that every text and translation stays the menu's, and given to the
 //! cards' painter as a [`MenuView`]. What the look's view does not say, the
 //! card's mark (at once, at the next start, or only told), is read here from
 //! the row itself.
 //!
-//! Shown when the menu's style is `cards` ([`show`]): the cards painted by
+//! Shown by [`show`]: the cards painted by
 //! the crate, centred over a tint of the game, from the next present on.
 
 use std::sync::{Arc, Mutex};
@@ -46,9 +46,9 @@ fn mark_of(s: &State, item: Item) -> Mark {
             }
         }
         Item::Console if super::menu::console_fixed() => Mark::Info,
-        Item::Style | Item::See | Item::Text => Mark::Live,
+        Item::See | Item::Layout | Item::Bind(_) => Mark::Live,
         Item::Heap | Item::Console | Item::KeyboardDriving => Mark::Restart,
-        Item::Export | Item::Import | Item::Restart | Item::Recommend => Mark::Info,
+        Item::Export | Item::Import | Item::Restart | Item::Recommend | Item::KeyReset => Mark::Info,
     }
 }
 
@@ -109,7 +109,7 @@ pub(super) fn menu_view(s: &State) -> MenuView {
     let mut picked_item = None;
     for line in &v.lines {
         match line {
-            Line::Heading(_) => {
+            Line::Heading => {
                 // The section's own title, not the look's upper-cased one.
                 let title = sections
                     .next()
@@ -182,7 +182,7 @@ pub(super) fn menu_view(s: &State) -> MenuView {
             (v.words.yes.clone(), ButtonKind::Warn),
             (v.words.no.clone(), ButtonKind::Ghost),
         ];
-        (Some((question, false)), None, buttons, Some(1), None)
+        (Some((question, false)), None, buttons, Some(0), None)
     } else {
         let note = v.foot_note.clone().map(|n| (n, false));
         (note, selected, Vec::new(), None, detail)
@@ -207,7 +207,7 @@ pub(super) fn menu_view(s: &State) -> MenuView {
         first: None,
         summary: Vec::new(),
         pending: None,
-        // The new look's keys: Space (the pad's X) for the row's default, F
+        // The menu's keys: Space (the pad's X) for the row's default, F
         // (the pad's Y) for the page's reset.
         reset_keys: Some(ResetKeys {
             default: (
@@ -260,7 +260,7 @@ fn texts(v: &MenuView, lookup: impl Fn(&str) -> Option<&'static str>) -> Vec<&st
 }
 
 /// The tint laid over the game behind the cards: the menu's rail colour, as
-/// strong as the share of the game the new look hides (its see-through
+/// strong as the share of the game the menu hides (its see-through
 /// setting) allows, at most [`TINT_MOST`].
 fn tint(see: u8) -> Rgba {
     let a = u32::from(TINT_MOST) * u32::from(100 - see.min(100)) / 100;
@@ -464,10 +464,31 @@ fn mouse_on(s: &mut State, act: MouseAct, hit: Option<Hit>, spot: Option<Spot>) 
             let Some(row) = row_of(&menu_view(s), entry) else {
                 return (true, false);
             };
+            let (was_on, was_choosing) = (s.menu.look.row.get(tab).copied(), s.menu.look.choosing);
             look::select(s, tab, row);
+            let item = look::rows(&look::tabs(s)[tab]).get(row).copied();
             match hit {
+                // A row that does something rather than hold a value (not
+                // those that ask for a second press: a double click is one).
+                Some(_)
+                    if matches!(
+                        item,
+                        Some(Item::Bind(_) | Item::Export | Item::Import | Item::Recommend)
+                    ) =>
+                {
+                    look::act_on(s, CONFIRM)
+                }
+                // A set of keys replaces every key: a click lights it, the
+                // next one (or Enter) takes it.
+                Some(Hit::Choice { value, .. }) if item == Some(Item::Layout) => {
+                    if was_on == Some(row) && was_choosing == Some(value) {
+                        look::set_to(s, Item::Layout, value);
+                    } else {
+                        s.menu.look.choosing = Some(value);
+                        s.menu.note = Some(leonida_core::i18n::text("look.layout.again").to_owned());
+                    }
+                }
                 Some(Hit::Choice { value, .. }) => {
-                    let item = look::rows(&look::tabs(s)[tab]).get(row).copied();
                     if let Some(item) = item
                         && look::values_of(s, &item).is_some_and(|(n, _)| value < n)
                     {
@@ -562,7 +583,7 @@ fn paint(
 }
 
 /// Shows the menu as it stands as cards, from the next present on. False if
-/// there is nothing to show (the caller shows the classic panel).
+/// there is nothing to show.
 pub(super) fn show(s: &State) -> bool {
     if s.opts.is_empty() {
         return false;
@@ -785,36 +806,6 @@ mod tests {
     }
 
     #[test]
-    fn the_style_is_kept_by_name_and_cards_is_the_third() {
-        assert_eq!(
-            menu::Style::ALL.map(menu::Style::name),
-            ["new", "cards", "classic"]
-        );
-        for st in menu::Style::ALL {
-            assert_eq!(menu::Style::named(&st.name().to_uppercase()), Some(st));
-            assert_eq!(menu::Style::ALL[st.index()], st);
-        }
-        assert_eq!(menu::Style::named("blur"), None);
-        // The menu's file beside a settings file of a folder of its own.
-        let dir = std::env::temp_dir().join(format!("leonida-cards-style-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("folder");
-        let mut s = state(None);
-        s.path = dir.join("settings.ini");
-        assert_eq!(
-            menu::style(&s),
-            menu::Style::Classic,
-            "no file: the classic panel"
-        );
-        menu::set_style(&mut s, menu::Style::Cards);
-        assert_eq!(menu::style(&s), menu::Style::Cards);
-        assert!(!menu::classic(&s), "the cards take the new look's keys");
-        let mut again = state(None);
-        again.path = s.path.clone();
-        assert_eq!(menu::style(&again), menu::Style::Cards, "kept in its file");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn the_fonts_are_asked_for_every_text_the_cards_show() {
         let s = state(None);
         let v = menu_view(&s);
@@ -837,60 +828,36 @@ mod tests {
         );
     }
 
-    /// The cursor put on the style row, with `act` (the new look's keys).
-    fn on_style_row(s: &mut State) {
-        let tabs = look::tabs(s);
-        let tab = tabs
-            .iter()
-            .position(|t| look::rows(t).contains(&Item::Style))
-            .expect("a tab with the style row");
-        let row = look::rows(&tabs[tab])
-            .iter()
-            .position(|&i| i == Item::Style)
-            .expect("the style row");
-        s.menu.look.tab = tab;
-        for _ in 0..row {
-            look::act_on(s, menu::DOWN);
-        }
-        assert_eq!(s.menu.look.tab, tab);
-    }
-
-    #[test]
-    fn the_style_row_steps_through_the_three_and_resets_to_the_new_look() {
-        let mut s = state(None);
-        on_style_row(&mut s);
-        let mut steps = Vec::new();
-        for act in [
-            menu::RIGHT,
-            menu::RIGHT,
-            menu::RIGHT,
-            menu::LEFT,
-            menu::RESET,
-        ] {
-            look::act_on(&mut s, act);
-            steps.push(menu::style(&s));
-        }
-        use menu::Style::*;
-        assert_eq!(steps, [New, Cards, Classic, Cards, New]);
-    }
-
     #[test]
     fn the_cards_show_the_value_being_chosen_before_it_is_taken() {
         let mut s = state(None);
-        on_style_row(&mut s);
+        let tabs = look::tabs(&s);
+        let has = |t: &look::Tab| look::rows(t).iter().position(|&i| i == Item::See);
+        let (tab, row) = tabs
+            .iter()
+            .enumerate()
+            .find_map(|(i, t)| has(t).map(|row| (i, row)))
+            .expect("the see-through row");
+        s.menu.look.tab = tab;
+        for _ in 0..row {
+            look::act_on(&mut s, menu::DOWN);
+        }
+        let was = menu::SEES
+            .iter()
+            .position(|&v| v == menu::see(&s))
+            .expect("a choice");
         look::act_on(&mut s, menu::CONFIRM);
         look::act_on(&mut s, menu::DOWN);
-        // From classic (the third) the list's cursor wraps to the new look.
         let v = menu_view(&s);
-        let at = v.selected.expect("the style card");
+        let at = v.selected.expect("the see-through card");
         let Entry::Setting(card) = &v.entries[at] else {
             panic!("a card")
         };
-        assert_eq!(card.chosen, Some(0));
-        assert_eq!(v.detail.as_ref().and_then(|d| d.chosen), Some(0));
-        assert_eq!(menu::style(&s), menu::Style::Classic, "not taken yet");
+        assert_eq!(card.chosen, Some(was + 1));
+        assert_eq!(v.detail.as_ref().and_then(|d| d.chosen), Some(was + 1));
+        assert_eq!(menu::see(&s), menu::SEES[was], "not taken yet");
         look::act_on(&mut s, menu::CONFIRM);
-        assert_eq!(menu::style(&s), menu::Style::New);
+        assert_eq!(menu::see(&s), menu::SEES[was + 1]);
     }
 
     #[test]
@@ -901,7 +868,7 @@ mod tests {
         let (question, _) = v.note.clone().expect("the question");
         assert!(question.contains(look::view(&s).words.reset_title.as_str()));
         assert_eq!(v.buttons.len(), 2, "yes and no");
-        assert_eq!(v.button, Some(1), "no picked");
+        assert_eq!(v.button, Some(0), "what Enter does is lit");
         assert!(v.selected.is_none() && v.detail.is_none());
         look::act_on(&mut s, menu::BACK);
         let v = menu_view(&s);

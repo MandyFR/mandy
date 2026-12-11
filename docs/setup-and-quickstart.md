@@ -153,7 +153,7 @@ Leonida does not require an external launcher, but if you want to build and laun
 
 Use this when you want DLSS Frame Generation / Multi-Frame Generation through [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) (typically on RTX 30-series cards), or the built-in unlocker on RTX 40/50. An external unlocker hooks NVIDIA Streamline, not leonida's default NGX path. The Streamline backend was merged in #133; from v1.1.7 it is picked automatically for the unlocker when the files are there (#492, #438, #473).
 
-Set this in `Leonida\bin\launch.ps1` (or in the shell before `leonida.exe run`), or turn on **Start → MFG Unlocker** in the `F1` menu:
+Set this in `Leonida\bin\launch.ps1` (or in the shell before `leonida.exe run`), or turn on **Frames → MFG Unlocker** in the `F1` menu:
 
 ```powershell
 $env:LEONIDA_MFG_UNLOCKER = '1'
