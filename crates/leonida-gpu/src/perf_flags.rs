@@ -40,6 +40,14 @@ fn flag_asked(value: Option<&std::ffi::OsStr>) -> bool {
     })
 }
 
+/// Merged walk of the view heap pass's watched ranges against the changes
+/// (off until `LEONIDA_HEAP_PASS_MERGED=1`).
+#[inline]
+pub(crate) fn heap_pass_merged() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_HEAP_PASS_MERGED", "view heap pass merged watch walk")
+}
+
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

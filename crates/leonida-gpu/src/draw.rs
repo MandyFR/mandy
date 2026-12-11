@@ -1720,6 +1720,8 @@ struct Picks<T = crate::shadow::Shadow> {
     by_entry: std::collections::BTreeSet<(u32, u32)>,
     /// The slots of each watched range.
     by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    /// The keys of `by_watch` in order of their beginning, for the merged walk.
+    watch_index: WatchIndex,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -1745,6 +1747,7 @@ impl<T> Default for Picks<T> {
             slots: Default::default(),
             by_entry: Default::default(),
             by_watch: Default::default(),
+            watch_index: Default::default(),
             spans: Default::default(),
             views: 0,
             published: None,
@@ -1845,6 +1848,7 @@ impl<T> Picks<T> {
             at.remove(&slot);
             if at.is_empty() {
                 self.by_watch.remove(&was.watch);
+                self.watch_index.remove(was.watch);
             }
         }
         Some(was)
@@ -1880,7 +1884,11 @@ impl<T> Picks<T> {
             }
             self.views += 1;
         }
-        self.by_watch.entry(picked.watch).or_default().insert(slot);
+        let at = self.by_watch.entry(picked.watch).or_default();
+        if at.is_empty() {
+            self.watch_index.insert(picked.watch);
+        }
+        at.insert(slot);
         self.slots.insert(slot, picked);
     }
 
@@ -2035,6 +2043,87 @@ fn slots_of_met_watches(
         }
     }
     (by_watch.len() as u64, kept)
+}
+
+/// The keys of `Picks::by_watch` in order of their beginning, with the
+/// highest end among each prefix of them. Kept by `put` and `take` (the
+/// ordered set); the two vectors are made again, on the pass that wants
+/// them, after a change.
+#[derive(Default)]
+struct WatchIndex {
+    keys: std::collections::BTreeSet<(u64, u64)>,
+    sorted: Vec<(u64, u64)>,
+    /// `max_end[i]` is the highest end of `sorted[..=i]`.
+    max_end: Vec<u64>,
+    dirty: bool,
+}
+
+impl WatchIndex {
+    fn insert(&mut self, watch: (u64, u64)) {
+        if self.keys.insert(watch) {
+            self.dirty = true;
+        }
+    }
+
+    fn remove(&mut self, watch: (u64, u64)) {
+        if self.keys.remove(&watch) {
+            self.dirty = true;
+        }
+    }
+
+    fn refresh(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.sorted.clear();
+        self.sorted.extend(self.keys.iter().copied());
+        self.max_end.clear();
+        let mut top = 0;
+        for &(_, end) in &self.sorted {
+            top = top.max(end);
+            self.max_end.push(top);
+        }
+        self.dirty = false;
+    }
+}
+
+/// As [`slots_of_met_watches`] (the same slots), by a walk of the watched
+/// ranges in order of their beginning against `changes`: for each change, only
+/// those ranges that begin before it ends and, by the highest end so far,
+/// can end after it begins. `index` must be refreshed. Returns how many ranges
+/// it looked at (one met by several changes is counted for each) and how many
+/// were met.
+fn merged_slots_of_met_watches(
+    by_watch: &crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    index: &WatchIndex,
+    changes: &[(u64, u64)],
+    slots: &mut Vec<u32>,
+) -> (u64, u64) {
+    debug_assert!(!index.dirty);
+    let (mut visited, mut kept) = (0, 0);
+    let mut previous_end = 0;
+    for (k, &(from, to)) in changes.iter().enumerate() {
+        // The first range that can end past `from`, the first that begins at
+        // or after `to`.
+        let lo = index.max_end.partition_point(|&end| end <= from);
+        let hi = index.sorted.partition_point(|w| w.0 < to);
+        for &watch in index.sorted.get(lo..hi).unwrap_or_default() {
+            visited += 1;
+            if watch.1 <= from {
+                continue;
+            }
+            // One that begins before the last change ended may have met it.
+            if k > 0 && watch.0 < previous_end && meets(&changes[..k], watch) {
+                continue;
+            }
+            if let Some(at) = by_watch.get(&watch) {
+                kept += 1;
+                slots.extend(at.iter().copied());
+            }
+        }
+        previous_end = to;
+    }
+    (visited, kept)
 }
 
 /// Whether one of the ranges of [`joined`] meets `[start, end)`.
@@ -4134,7 +4223,12 @@ impl State {
                 let released = slots.len();
                 if !changes.is_empty() {
                     let changes = joined(changes);
-                    let (scanned, kept) = slots_of_met_watches(&picks.by_watch, &changes, &mut slots);
+                    let (scanned, kept) = if crate::perf_flags::heap_pass_merged() {
+                        picks.watch_index.refresh();
+                        merged_slots_of_met_watches(&picks.by_watch, &picks.watch_index, &changes, &mut slots)
+                    } else {
+                        slots_of_met_watches(&picks.by_watch, &changes, &mut slots)
+                    };
                     HEAP_PASS_WATCH[0].fetch_add(1, Ordering::Relaxed);
                     HEAP_PASS_WATCH[1].fetch_add(scanned, Ordering::Relaxed);
                     HEAP_PASS_WATCH[2].fetch_add(kept, Ordering::Relaxed);
@@ -8831,5 +8925,116 @@ mod picks_tests {
         println!(
             "bench_published_spans_vs_rebuild (80k slots, 6.4k copies, {PASSES} passes): naive_spans={naive_spans_us:.2} us/pass, cached_spans={cached_spans_us:.2} us/pass, take_put_1k={take_put_us:.2} us/pass, update_noop_1k={update_noop_us:.2} us/pass"
         );
+    }
+}
+
+#[cfg(test)]
+mod merged_watch_tests {
+    use super::{merged_slots_of_met_watches, joined, slots_of_met_watches, WatchIndex};
+    use std::collections::BTreeSet;
+
+    type Watches = crate::host::FastMap<(u64, u64), BTreeSet<u32>>;
+
+    fn build(list: &[(u64, u64)]) -> (Watches, WatchIndex) {
+        let mut by_watch = Watches::default();
+        let mut index = WatchIndex::default();
+        for (slot, &w) in list.iter().enumerate() {
+            let at = by_watch.entry(w).or_default();
+            if at.is_empty() {
+                index.insert(w);
+            }
+            at.insert(slot as u32);
+        }
+        index.refresh();
+        (by_watch, index)
+    }
+
+    fn both(list: &[(u64, u64)], changes: &[(u64, u64)]) -> (Vec<u32>, Vec<u32>) {
+        let (by_watch, index) = build(list);
+        let changes = joined(changes.to_vec());
+        let (mut old, mut new) = (Vec::new(), Vec::new());
+        slots_of_met_watches(&by_watch, &changes, &mut old);
+        merged_slots_of_met_watches(&by_watch, &index, &changes, &mut new);
+        old.sort_unstable();
+        new.sort_unstable();
+        (old, new)
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self, below: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % below
+        }
+    }
+
+    #[test]
+    fn same_slots_as_the_search_per_watch_on_random_cases() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for case in 0..12_000 {
+            let span = [8, 40, 400][case % 3];
+            let watches: Vec<(u64, u64)> = (0..rng.next(30))
+                .map(|_| {
+                    let start = rng.next(span);
+                    let len = match rng.next(4) {
+                        0 => 0,
+                        1 => rng.next(3),
+                        2 => rng.next(span / 2 + 1),
+                        _ => rng.next(span),
+                    };
+                    (start, start + len)
+                })
+                .collect();
+            let changes: Vec<(u64, u64)> = (0..rng.next(8))
+                .map(|_| {
+                    let start = rng.next(span);
+                    (start, start + rng.next(span / 4 + 2))
+                })
+                .collect();
+            let (old, new) = both(&watches, &changes);
+            assert_eq!(old, new, "case {case}: {watches:?} against {changes:?}");
+        }
+    }
+
+    #[test]
+    fn edges() {
+        assert_eq!(both(&[], &[(0, 10)]), (vec![], vec![]));
+        assert_eq!(both(&[(0, 10)], &[]), (vec![], vec![]));
+        assert_eq!(both(&[(0, 10), (3, 4), (20, 30)], &[(5, 6)]).1, [0]);
+        // A watch that covers everything, with others nested in it.
+        assert_eq!(both(&[(0, 1000), (10, 20), (500, 501)], &[(15, 16), (500, 600)]).1, [0, 1, 2]);
+        // Ends are exclusive: a change that begins where a watch ends, or ends where it begins, misses.
+        assert_eq!(both(&[(10, 20)], &[(20, 30)]).1, Vec::<u32>::new());
+        assert_eq!(both(&[(10, 20)], &[(0, 10)]).1, Vec::<u32>::new());
+        assert_eq!(both(&[(10, 20)], &[(19, 30)]).1, [0]);
+        // An empty watch is met only inside a change.
+        assert_eq!(both(&[(5, 5)], &[(5, 9)]).1, Vec::<u32>::new());
+        assert_eq!(both(&[(6, 6)], &[(5, 9)]).1, [0]);
+        // Met by two changes, taken once.
+        assert_eq!(both(&[(0, 100)], &[(10, 11), (50, 51)]).1, [0]);
+    }
+
+    #[test]
+    fn only_the_watches_near_a_change_are_visited() {
+        let list: Vec<(u64, u64)> = (0..100).map(|i| (i * 10, i * 10 + 5)).collect();
+        let (by_watch, index) = build(&list);
+        let mut slots = Vec::new();
+        let (visited, kept) = merged_slots_of_met_watches(&by_watch, &index, &[(500, 502)], &mut slots);
+        assert_eq!((visited, kept), (1, 1));
+        assert_eq!(slots, [50]);
+    }
+
+    #[test]
+    fn index_follows_removals() {
+        let mut index = WatchIndex::default();
+        index.insert((1, 2));
+        index.insert((0, 9));
+        index.refresh();
+        assert_eq!(index.max_end, [9, 9]);
+        index.remove((0, 9));
+        index.refresh();
+        assert_eq!((index.sorted.as_slice(), index.max_end.as_slice()), (&[(1, 2)][..], &[2][..]));
     }
 }
