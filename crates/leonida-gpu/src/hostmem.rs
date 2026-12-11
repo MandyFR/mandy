@@ -382,8 +382,9 @@ static PASS_UNSAID: AtomicBool = AtomicBool::new(false);
 
 /// Once a second (the frame line's): writes the account's line every
 /// [`EVERY`] at debug, and at info, in every build, while the card's use
-/// is over its budget: at once when it passes it, then every [`EVERY`]
-/// while it stays over, which is what a report from a small card needs
+/// is over its budget: the first at once, then at most one every [`EVERY`]
+/// (a pass over the budget between two lines waits for the next one, and
+/// the line says so), which is what a report from a small card needs
 /// (which pool holds the memory, and which grows), and release builds log
 /// at info at most. The first line after a pass says so.
 ///
