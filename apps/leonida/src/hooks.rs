@@ -1428,8 +1428,9 @@ extern "system" fn stream_pass(pool: usize) -> u64 {
     original(pool)
 }
 
-/// The title's streaming thread waits where it would spin for memory its pool's budget refuses. Call before the
-/// title runs, after [`stream_pager`].
+/// With `LEONIDA_OPT_PAGER_PARK=1`: the title's streaming thread waits where
+/// it would spin for memory its pool's budget refuses. Call before the title
+/// runs, after [`stream_pager`].
 pub fn stream_park(blake3_hex: &str, base: usize) {
     if !leonida_hle::opt_pager_park() {
         return;

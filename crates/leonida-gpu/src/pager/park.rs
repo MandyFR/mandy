@@ -1,5 +1,5 @@
 //! The title's streaming thread waits where it would spin, while the pool
-//! is at its budget (`LEONIDA_OPT_PAGER_PARK=0`: it spins).
+//! is at its budget (`LEONIDA_OPT_PAGER_PARK=1`; off by default: it spins).
 //!
 //! **The spin.** Read in the title's code: its streaming thread runs one
 //! loop. Each turn begins with a pass over the loads that want memory
@@ -33,7 +33,8 @@
 //!
 //! **Only that thread waits.** The pass has one caller in the title's code,
 //! the loop. A wait by any other thread would take a signal meant for the
-//! loop's, so the first thread seen here is the only one that ever waits.
+//! loop's, so the first thread seen there is the only one that ever waits,
+//! and the only one whose refusals count.
 
 use std::sync::atomic::{
     AtomicBool, AtomicU32, AtomicU64,
@@ -49,6 +50,11 @@ use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentThreadId, Se
 /// The longest wait, in milliseconds: the next try of a refused load comes
 /// at most that much later, many times a frame still.
 const PARK_MS: u32 = 1;
+
+/// The longest time between two turns of a loop that does not wait: after
+/// more, the thread was in the title's own wait, so what woke it is served
+/// at once.
+const SPIN: Duration = Duration::from_millis(20);
 
 /// Where the title's streaming thread keeps what its wait needs.
 #[derive(Clone, Copy, Debug)]
@@ -97,10 +103,12 @@ struct Park {
     parked: AtomicBool,
     /// Hand-outs refused since the last turn began.
     refused: AtomicU64,
-    /// The pool when the last turn began.
-    last: Mutex<Option<Pool>>,
+    /// The pool when the last turn began, and when it went on.
+    last: Mutex<Option<(Pool, Instant)>>,
     /// No more waits: the system refused one.
     off: AtomicBool,
+    /// [`SPIN`]; a test's own.
+    spin: Duration,
     counts: Counts,
 }
 
@@ -113,6 +121,7 @@ impl Park {
             refused: AtomicU64::new(0),
             last: Mutex::new(None),
             off: AtomicBool::new(false),
+            spin: SPIN,
             counts: Counts::default(),
         }
     }
@@ -122,7 +131,20 @@ impl Park {
     fn fruitless(&self, pool: Pool) -> bool {
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         let refused = self.refused.swap(0, Relaxed);
-        last.replace(pool) == Some(pool) && refused != 0
+        let now = Instant::now();
+        let spins = last.is_some_and(|(was, at)| was == pool && now.duration_since(at) < self.spin);
+        *last = Some((pool, now));
+        spins && refused != 0
+    }
+
+    /// Whether `at` is the pool whose pass begins a turn of the loop.
+    ///
+    /// # Safety
+    /// The streamer's addresses are the title's, its object alive.
+    unsafe fn begins_a_turn(&self, at: usize) -> bool {
+        // SAFETY: by the contract.
+        let object = unsafe { (self.streamer.object as *const usize).read_volatile() };
+        object != 0 && at == object + self.streamer.pool_at
     }
 
     /// The thread begins the pass over the pool at `at`; `pool` reads the
@@ -134,10 +156,10 @@ impl Park {
     unsafe fn pass_starts(&self, at: usize, pool: impl Fn() -> Pool, ms: u32) -> Option<Woke> {
         let s = &self.streamer;
         // SAFETY: by the contract.
-        let object = unsafe { (s.object as *const usize).read_volatile() };
-        if object == 0 || at != object + s.pool_at {
+        if !unsafe { self.begins_a_turn(at) } {
             return None;
         }
+        let object = at - s.pool_at;
         self.counts.passes.fetch_add(1, Relaxed);
         let now = pool();
         // SAFETY: by the contract.
@@ -165,13 +187,17 @@ impl Park {
                 tracing::warn!(
                     error = std::io::Error::last_os_error().to_string(),
                     "streamed memory: the title's streaming thread cannot wait for memory; it spins as \
-                     with LEONIDA_OPT_PAGER_PARK=0"
+                     without LEONIDA_OPT_PAGER_PARK"
                 );
             }
             Woke::Timeout => {
                 self.counts.timeouts.fetch_add(1, Relaxed);
             }
             _ => {}
+        }
+        // The time waited here is not the title's wait.
+        if let Some((_, at)) = self.last.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            *at = Instant::now();
         }
         let ns = started.elapsed().as_nanos() as u64;
         self.counts.parks.fetch_add(1, Relaxed);
@@ -239,8 +265,18 @@ pub fn install(streamer: Streamer) -> Result<(), std::io::Error> {
 /// Called from the title's streaming thread, at that point of its loop.
 pub unsafe fn pass_starts(at: usize) {
     if let Some(p) = PARK.get() {
-        // SAFETY: no preconditions.
-        if !the_one(&THREAD, unsafe { GetCurrentThreadId() }) {
+        // SAFETY: the addresses are the installed table's, of this title.
+        if !unsafe { p.begins_a_turn(at) } {
+            return;
+        }
+        if !the_one(&THREAD, this_thread()) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    "streamed memory: a second title thread begins turns of the streaming loop; only the first waits \
+                     for memory (said once)"
+                );
+            });
             return;
         }
         // SAFETY: the addresses are the installed table's, of this title.
@@ -251,6 +287,11 @@ pub unsafe fn pass_starts(at: usize) {
 /// The thread that waits: the first one seen (0: none yet; no thread's
 /// identifier is 0).
 static THREAD: AtomicU32 = AtomicU32::new(0);
+
+fn this_thread() -> u32 {
+    // SAFETY: no preconditions.
+    unsafe { GetCurrentThreadId() }
+}
 
 /// Whether thread `me` is the one in `first`, which it becomes if there is
 /// none.
@@ -268,9 +309,11 @@ pub fn freed() {
     }
 }
 
-/// A hand-out was refused.
+/// A hand-out was refused. Another thread's says nothing of the loop's.
 pub(super) fn refused() {
-    if let Some(p) = PARK.get() {
+    if let Some(p) = PARK.get()
+        && THREAD.load(Relaxed) == this_thread()
+    {
         p.refused.fetch_add(1, Relaxed);
     }
 }
@@ -345,7 +388,8 @@ mod tests {
                 quit_at: QUIT_AT,
                 flush_at: FLUSH_AT,
             };
-            Park::new(streamer, event() as HANDLE)
+            // However long the machine takes between a test's two turns.
+            Park { spin: Duration::from_secs(3600), ..Park::new(streamer, event() as HANDLE) }
         }
 
         /// A park whose last turn was refused `FULL`'s memory for nothing.
@@ -377,6 +421,29 @@ mod tests {
         // Refused again and the pool as it was.
         p.refused.fetch_add(1, Relaxed);
         assert_eq!(t.turn(&p, (1990, 2100), 0), Some(Woke::Timeout));
+    }
+
+    #[test]
+    fn a_turn_after_the_titles_own_wait_does_not_wait() {
+        let t = Title::new();
+        let mut p = t.starved();
+        // Any time at all is longer than a loop that spins takes.
+        let spin = std::mem::replace(&mut p.spin, Duration::ZERO);
+        assert_eq!(t.turn(&p, FULL, LONG), None);
+        // The next one spins again.
+        p.spin = spin;
+        p.refused.fetch_add(1, Relaxed);
+        assert_eq!(t.turn(&p, FULL, 0), Some(Woke::Timeout));
+    }
+
+    #[test]
+    fn the_time_waited_here_is_not_the_titles_wait() {
+        let t = Title::new();
+        let p = t.starved();
+        let started = Instant::now();
+        assert_eq!(t.turn(&p, FULL, 30), Some(Woke::Timeout));
+        let (_, at) = p.last.lock().unwrap().unwrap();
+        assert!(at.duration_since(started) >= Duration::from_millis(10));
     }
 
     #[test]
