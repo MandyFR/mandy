@@ -1756,14 +1756,16 @@ impl Presenting {
             recorded.ack
         });
         if ran {
-            self.present(overlay_ack);
+            self.present(host, overlay_ack);
         }
     }
 
-    fn present(&self, ack: Option<crate::overlay::PresentAck>) {
+    fn present(&self, host: &Host, ack: Option<crate::overlay::PresentAck>) {
         let _zone = leonida_tracy::zone!("frame generation: swap chain Present");
-        // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        let result = unsafe { self.swap_chain.Present(0, crate::host::present_flags()) };
+        // Under the graphics queue's lock (`Host::present_swap_chain`): the
+        // submit thread's ExecuteCommandLists/Signal on that queue must not
+        // run inside the driver at the same time as this Present.
+        let result = host.present_swap_chain(&self.swap_chain);
         crate::host::presented(result);
         crate::overlay::acknowledge(result, ack);
         PRESENTED.fetch_add(1, Relaxed);
