@@ -796,11 +796,10 @@ fn page_file_growth() -> u64 {
         // SAFETY: an entry the system wrote inside the buffer, 8-aligned.
         let entry = unsafe { &*base.add(at).cast::<PageFileInformationEx>() };
         // SAFETY: the name the system points the entry at, `length` bytes.
-        let name = unsafe {
-            String::from_utf16_lossy(std::slice::from_raw_parts(
-                entry.page_file_name.buffer,
-                usize::from(entry.page_file_name.length) / 2,
-            ))
+        let Some(name) = (unsafe {
+            wide_name(entry.page_file_name.buffer, usize::from(entry.page_file_name.length))
+        }) else {
+            continue;
         };
         if let Some(volume) = page_file_volume(&name) {
             let root: Vec<u16> = format!("{volume}:\\").encode_utf16().chain([0]).collect();
@@ -830,6 +829,19 @@ fn page_file_growth() -> u64 {
 }
 
 static UNNAMED_SAID: AtomicBool = AtomicBool::new(false);
+
+/// The UTF-16 name at `buffer`, `bytes` long; `None` for a null pointer or an
+/// empty name (a slice from a null pointer is undefined behaviour).
+///
+/// # Safety
+/// A non-null `buffer` must point at `bytes` readable bytes.
+unsafe fn wide_name(buffer: *const u16, bytes: usize) -> Option<String> {
+    if buffer.is_null() || bytes < 2 {
+        return None;
+    }
+    // SAFETY: non-null, and readable for `bytes` by the caller's contract.
+    Some(String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(buffer, bytes / 2) }))
+}
 
 /// Where the entries of a list the system wrote lie: `bytes` long, entries
 /// of `entry` bytes, each giving (`next`, from its place) how far on the
@@ -3043,6 +3055,18 @@ mod tests {
         // Whatever the setup, the query answers without fault; a system with
         // a page file below its maximum reports some growth.
         let _ = page_file_growth();
+    }
+
+    #[test]
+    fn a_null_or_empty_page_file_name_is_skipped() {
+        let name: Vec<u16> = "ab".encode_utf16().collect();
+        // SAFETY: a null pointer is never read; the others cover their bytes.
+        unsafe {
+            assert_eq!(wide_name(std::ptr::null(), 0), None);
+            assert_eq!(wide_name(std::ptr::null(), 4), None);
+            assert_eq!(wide_name(name.as_ptr(), 0), None);
+            assert_eq!(wide_name(name.as_ptr(), 4).as_deref(), Some("ab"));
+        }
     }
 
     #[test]
