@@ -322,7 +322,7 @@
         "setting.first_person.label": "Visão em primeira pessoa",
         "setting.frame_generation.about": "Quadros gerados entre os quadros do jogo: um, dois ou três para cada quadro (2x a 4x; o FSR cria um). Requer upscaling DLSS ou FSR.",
         "setting.frame_generation.label": "Geração de quadros",
-        "setting.frame_generator.about": "O que gera os quadros entre os quadros do jogo: geração de quadros NVIDIA DLSS ou AMD FSR. Ambas funcionam com qualquer upscaler.",
+        "setting.frame_generator.about": "O que gera os quadros entre os quadros do jogo: geração de quadros NVIDIA DLSS ou AMD FSR. Ambas funcionam com qualquer upscaler. XeFG: geração de quadros Intel XeSS (suas DLLs numa pasta xess ao lado do leonida.exe; escolhida ao iniciar; 2x em placas NVIDIA e AMD, até 4x em Intel Arc).",
         "setting.frame_generator.label": "Gerador de quadros",
         "setting.frame_rate.about": "Quadros por segundo que o jogo pretende atingir: o intervalo de quadros solicitado e o menor incremento do relógio do jogo.",
         "setting.frame_rate.label": "Limite de taxa de quadros",
@@ -528,6 +528,7 @@
         "status.not_readied": "não preparado",
         "status.not_there": "Ausente: {0}.",
         "status.reflex_next_frame": "Será entregue ao driver no próximo quadro do jogo.",
+        "status.reflex_paused_xefg": "Pausado enquanto a geração de quadros XeSS usa o Intel XeLL.",
         "status.reflex_refused": "O driver recusou o modo.",
         "status.sharpen_fsr": "Nitidez própria do FSR (RCAS).",
         "status.sharpen_mode_hdr": "HDR linear",
@@ -539,6 +540,12 @@
         "status.taken_next_start": "Aplicado na próxima inicialização.",
         "status.texture_drop_inactive": "sem efeito: a escolha de banda do jogo não é a da camada nesta build",
         "status.upscaler_missing": "{0} ausente: {1}.",
-        "status.waits_frame_reset": "Aguardando a reinicialização de quadros do jogo."
+        "status.waits_frame_reset": "Aguardando a reinicialização de quadros do jogo.",
+        "status.xefg_active": "Geração de quadros Intel XeSS {0}: {1}x (escolhida ao iniciar).",
+        "status.xefg_capped": "{0}x pedido; esta placa recebe {1}x (3x e 4x exigem uma GPU Intel Arc).",
+        "status.xefg_next_start": "A geração de quadros XeSS é escolhida ao iniciar: reinicie o jogo para aplicar.",
+        "status.xefg_not_there": "A geração de quadros XeSS não iniciou: {0}. Nenhum quadro é gerado.",
+        "status.xefg_optiscaler": "O OptiScaler está ao lado do leonida.exe: a geração de quadros XeSS nativa é ignorada.",
+        "status.xefg_waiting": "A geração de quadros Intel XeSS está ativa (escolhida ao iniciar), aguardando quadros do upscaler da camada."
     }
 }
