@@ -1413,15 +1413,14 @@ extern "system" fn stream_pass(pool: usize) -> u64 {
     original(pool)
 }
 
-/// With `LEONIDA_OPT_PAGER_PARK`: the title's streaming thread waits where
-/// it would spin for memory its pool's budget refuses. Call before the
+/// The title's streaming thread waits where it would spin for memory its pool's budget refuses. Call before the
 /// title runs, after [`stream_pager`].
 pub fn stream_park(blake3_hex: &str, base: usize) {
     if !leonida_hle::opt_pager_park() {
         return;
     }
     let Some(t) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.stream_thread) else {
-        tracing::warn!("hook: the streaming thread's loop is not known for this build; it spins as before");
+        tracing::info!("hook: the streaming thread's loop is not known for this build; it spins as before");
         return;
     };
     let streamer =

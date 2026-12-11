@@ -82,8 +82,8 @@
 //! The title's count leaves at the release, as the title's does.
 //!
 //! **A full pool.** The title's streaming thread asks again at once for
-//! what was refused, for as long as the pool is at its budget; with
-//! `LEONIDA_OPT_PAGER_PARK` it waits a moment first (`park`).
+//! what was refused, for as long as the pool is at its budget; here it
+//! waits a moment first (`park`; `LEONIDA_OPT_PAGER_PARK=0`: it does not).
 //!
 //! **Checks.** A wrong hand-out corrupts memory silently. Every hand-out is
 //! taken from free space only, so two live ones cannot overlap; every

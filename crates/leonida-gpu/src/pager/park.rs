@@ -1,5 +1,5 @@
 //! The title's streaming thread waits where it would spin, while the pool
-//! is at its budget (`LEONIDA_OPT_PAGER_PARK`, off by default).
+//! is at its budget (`LEONIDA_OPT_PAGER_PARK=0`: it spins).
 //!
 //! **The spin.** Read in the title's code: its streaming thread runs one
 //! loop. Each turn begins with a pass over the loads that want memory
@@ -30,9 +30,13 @@
 //! either is set, the signal is given back, so a turn that reaches the
 //! title's own wait goes past it and reads them. A thread that waits for a
 //! turn to end (the flush byte) is never kept: a set byte means no wait.
+//!
+//! **Only that thread waits.** The pass has one caller in the title's code,
+//! the loop. A wait by any other thread would take a signal meant for the
+//! loop's, so the first thread seen here is the only one that ever waits.
 
 use std::sync::atomic::{
-    AtomicBool, AtomicU64,
+    AtomicBool, AtomicU32, AtomicU64,
     Ordering::{Relaxed, SeqCst},
     fence,
 };
@@ -40,7 +44,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
+use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentThreadId, SetEvent, WaitForMultipleObjects};
 
 /// The longest wait, in milliseconds: the next try of a refused load comes
 /// at most that much later, many times a frame still.
@@ -161,7 +165,7 @@ impl Park {
                 tracing::warn!(
                     error = std::io::Error::last_os_error().to_string(),
                     "streamed memory: the title's streaming thread cannot wait for memory; it spins as \
-                     without LEONIDA_OPT_PAGER_PARK"
+                     with LEONIDA_OPT_PAGER_PARK=0"
                 );
             }
             Woke::Timeout => {
@@ -235,8 +239,25 @@ pub fn install(streamer: Streamer) -> Result<(), std::io::Error> {
 /// Called from the title's streaming thread, at that point of its loop.
 pub unsafe fn pass_starts(at: usize) {
     if let Some(p) = PARK.get() {
+        // SAFETY: no preconditions.
+        if !the_one(&THREAD, unsafe { GetCurrentThreadId() }) {
+            return;
+        }
         // SAFETY: the addresses are the installed table's, of this title.
         unsafe { p.pass_starts(at, super::title_use, PARK_MS) };
+    }
+}
+
+/// The thread that waits: the first one seen (0: none yet; no thread's
+/// identifier is 0).
+static THREAD: AtomicU32 = AtomicU32::new(0);
+
+/// Whether thread `me` is the one in `first`, which it becomes if there is
+/// none.
+fn the_one(first: &AtomicU32, me: u32) -> bool {
+    match first.compare_exchange(0, me, Relaxed, Relaxed) {
+        Ok(_) => true,
+        Err(it) => it == me,
     }
 }
 
@@ -369,6 +390,14 @@ mod tests {
         assert_eq!(unsafe { p.pass_starts(POOL_AT, || FULL, LONG) }, None);
         // Neither counted as a turn: the refusals still stand.
         assert_eq!(p.refused.load(Relaxed), 3);
+    }
+
+    #[test]
+    fn the_first_thread_seen_is_the_only_one_that_waits() {
+        let first = AtomicU32::new(0);
+        assert!(the_one(&first, 7));
+        assert!(!the_one(&first, 8));
+        assert!(the_one(&first, 7));
     }
 
     #[test]
