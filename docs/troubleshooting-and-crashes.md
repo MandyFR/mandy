@@ -101,6 +101,10 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Exact Cause:** The title's render-target alias pool is full: the render targets alive at one render step (`rax` bytes) are more than the pool (`rcx`, 2 GiB in older builds). Seen at startup on 16+ GB cards with `series-x.cmd`, `resolution = 3840x2160`, `upscaler_mode = native` and every quality option at `ultra`.
 - **Fix:** Fixed in Leonida beta: the pool is now the largest the title can count (0xFFFF pages of 64 KiB, 4 GiB less 64 KiB). Its pages are reserved, never committed, so this costs address space and no memory. `play.log` says `hook: alias pool of 0xffff pages (4095 MiB)` at startup (older builds: `0x8000 pages (2048 MiB)`, at debug level only). On an older build, lower the render size (`upscaler_mode = quality` or `balanced`) or set the quality options back to `default`.
 
+### Green/Red Fringes Along Water Edges or Colored Blocks in Focus (≤10 GB Cards)
+- **Cause:** On cards whose DXGI local budget is under 10 GiB, leonida automatically enables shared memory for the render-target alias pool (`LEONIDA_ALIAS_SHARE`) to save ~1–1.5 GiB of VRAM. Discarded render targets read without a fresh write can sample leftover data from other pool members, causing green/red fringes along water/object edges or green/yellow blocks in Focus on Series S.
+- **Workaround:** Set `LEONIDA_ALIAS_SHARE=0` (in `launch.ps1` / `user.env` or your shell) to give each alias-pool target its own backing memory.
+
 ### `+0x2219650` — Crashes During Boot Screens on Series S
 - **Registers:** `rdx = rdi = 0x882000`, `r8 = rsi = 0x10000`
 - **Exact Cause:** Series S mode does not support native `1920x1080` DLAA (`upscaler_mode = native`).
