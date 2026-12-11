@@ -501,31 +501,14 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
 const ASK_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// The child's output, or None when it has not ended within `limit` (it is then stopped): a question that hangs
-/// leaves its card unshown instead of holding a thread.
-fn output_within(child: &mut Command, limit: std::time::Duration) -> std::io::Result<Option<std::process::Output>> {
-    use std::io::Read;
-    let mut running = child
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-    let mut stdout = running.stdout.take();
-    let mut stderr = running.stderr.take();
-    let read_out = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        if let Some(pipe) = stdout.as_mut() {
-            let _ = pipe.read_to_end(&mut bytes);
-        }
-        bytes
-    });
-    let read_err = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        if let Some(pipe) = stderr.as_mut() {
-            let _ = pipe.read_to_end(&mut bytes);
-        }
-        bytes
-    });
-    let start = std::time::Instant::now();
+/// leaves its card unshown instead of holding a thread. The pipes are read only until the same limit too: a child
+/// that ended while a process it started still holds them gives what was read by then.
+fn output_within(child: &mut Command, limit: Duration) -> std::io::Result<Option<std::process::Output>> {
+    let mut running = child.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let (done, finished) = mpsc::channel();
+    let stdout = read_pipe(running.stdout.take(), done.clone());
+    let stderr = read_pipe(running.stderr.take(), done);
+    let deadline = Instant::now() + limit;
     let status = loop {
         match running.try_wait() {
             Ok(Some(status)) => break status,
@@ -537,18 +520,46 @@ fn output_within(child: &mut Command, limit: std::time::Duration) -> std::io::Re
                 return Err(error);
             }
         }
-        if start.elapsed() >= limit {
+        if Instant::now() >= deadline {
             let _ = running.kill();
             let _ = running.wait();
             return Ok(None);
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(50));
     };
-    Ok(Some(std::process::Output {
-        status,
-        stdout: read_out.join().unwrap_or_default(),
-        stderr: read_err.join().unwrap_or_default(),
-    }))
+    // Both readers reach the pipe's end once every process holding it has ended, but not past the limit: the
+    // readers left behind end on their own when the last holder does.
+    for _ in 0..2 {
+        if finished.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_err() {
+            break;
+        }
+    }
+    let taken = |bytes: &Arc<Mutex<Vec<u8>>>| bytes.lock().map(|b| b.clone()).unwrap_or_default();
+    Ok(Some(std::process::Output { status, stdout: taken(&stdout), stderr: taken(&stderr) }))
+}
+
+/// Reads `pipe` on its own thread into the returned buffer, as it comes, and says on `done` when it reached the end.
+fn read_pipe(pipe: Option<impl Read + Send + 'static>, done: mpsc::Sender<()>) -> Arc<Mutex<Vec<u8>>> {
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&bytes);
+    thread::spawn(move || {
+        if let Some(mut pipe) = pipe {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => match sink.lock() {
+                        Ok(mut buffer) => buffer.extend_from_slice(&chunk[..n]),
+                        Err(_) => break,
+                    },
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        }
+        let _ = done.send(());
+    });
+    bytes
 }
 
 /// What the game would find for frame generation with PLAY's settings: `leonida.exe fg-tools --json` run with
@@ -1387,6 +1398,28 @@ mod tests {
         let out = output_within(&mut sleeper(30), Duration::from_millis(200)).unwrap();
         assert!(out.is_none(), "stopped, no answer");
         assert!(start.elapsed() < Duration::from_secs(5), "returned at the limit, not when the child ended: {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn a_process_left_holding_the_pipes_does_not_hold_the_answer_past_the_limit() {
+        // The shell ends at once; the sleeper it starts in the background keeps its stdout and stderr open.
+        #[cfg(windows)]
+        let mut child = {
+            let mut child = Command::new("cmd");
+            child.args(["/C", "echo hello & start /B ping -n 11 127.0.0.1 >nul"]);
+            child
+        };
+        #[cfg(not(windows))]
+        let mut child = {
+            let mut child = Command::new("sh");
+            child.args(["-c", "echo hello; sleep 10 &"]);
+            child
+        };
+        let start = Instant::now();
+        let out = output_within(&mut child, Duration::from_secs(1)).unwrap().expect("the shell ended");
+        assert!(start.elapsed() < Duration::from_secs(5), "held until the sleeper ended: {:?}", start.elapsed());
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello");
     }
 
     #[test]
