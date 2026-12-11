@@ -3240,10 +3240,8 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        let nvidia = adapter
-            .as_ref()
-            .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x10de);
+        let vendor = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| d.VendorId);
+        let nvidia = vendor == Some(0x10de);
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`leonida_shader::emit::USER_ZERO`), whichever way the device was chosen.
         leonida_shader::emit::set_host_nvidia(nvidia);
@@ -3254,6 +3252,9 @@ fn create() -> windows::core::Result<Host> {
             );
         }
         say_card(adapter.as_ref());
+        // `LEONIDA_ANTILAG2=1`: AMD Anti-Lag 2.0, asked of the driver with the device made
+        // (its DLLs are loaded with it), on an AMD card only.
+        crate::antilag::start(&device, vendor == Some(0x1002), on_wine());
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
