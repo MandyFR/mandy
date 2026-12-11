@@ -483,22 +483,40 @@ fn commit_with(
         Err(e) => Err(e),
         Ok(()) => loop {
             let target = version(number);
-            let e = match rename(&staged, &target) {
-                Ok(()) => break Ok(()),
-                Err(e) => at("commit", &target)(e),
+            // Checked again before each rename: after a skip, the next number
+            // was only free at the scan, and a version that appeared since,
+            // even an empty folder (which a rename may replace), is stepped
+            // over like one the rename meets.
+            let why = match free_version(&target) {
+                Err(why) => why,
+                Ok(()) => {
+                    let e = match rename(&staged, &target) {
+                        Ok(()) => break Ok(()),
+                        Err(e) => at("commit", &target)(e),
+                    };
+                    // An error that says the name is taken moves on, and so
+                    // does any other while the target is in the way: an entry
+                    // pending deletion is refused (access denied, not a
+                    // folder) rather than reported as there. Any other error
+                    // fails the save.
+                    if !name_taken(&e) && free_version(&target).is_ok() {
+                        break Err(e);
+                    }
+                    InTheWay::Failed(e)
+                }
             };
-            // An error that says the name is taken moves on, and so does any
-            // other while the target is in the way: an entry pending
-            // deletion is refused (access denied, not a folder) rather than
-            // reported as there. Any other error fails the save. The last
-            // one is the error returned if no number is left.
-            if !name_taken(&e) && free_version(&target).is_ok() {
-                break Err(e);
-            }
+            // The last error met is the one returned if no number is left.
             if number == last {
-                break Err(none_free(Some(e)));
+                let last_error = match why {
+                    InTheWay::Failed(e) => Some(e),
+                    InTheWay::Taken(_) => real.take(),
+                };
+                break Err(none_free(last_error));
             }
-            skipped(number, &e);
+            skipped(number, &why);
+            if let InTheWay::Failed(e) = why {
+                real = Some(e);
+            }
             number += 1;
         },
     };
@@ -951,6 +969,40 @@ fn a_rename_refused_onto_a_free_target_fails_the_save() {
     assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
     assert!(e.to_string().starts_with("commit "), "{e}");
     assert!(!landed);
+    assert_eq!(left, 0);
+}
+
+/// After a skip, a version that appeared since the scan (here an empty
+/// `v2`, made while the rename onto `v1` was refused) is checked again and
+/// stepped over: no rename is tried onto it, it is left empty, and the save
+/// lands on `v3`.
+#[cfg(test)]
+#[test]
+fn a_version_that_appears_after_a_skip_is_never_renamed_onto() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("leonida-appeared-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "box-a");
+    let mut targets = Vec::new();
+    let result = commit_with(&dir, 1, "box-a", "", &[("a", Source::Data(b"data"))], |from, to| {
+        targets.push(to.to_path_buf());
+        if targets.len() > 1 {
+            return std::fs::rename(from, to);
+        }
+        // Another save took v1, and an empty v2 appeared meanwhile.
+        std::fs::create_dir(to)?;
+        std::fs::write(to.join("0"), b"in the way")?;
+        std::fs::create_dir(dir.join("v2"))?;
+        Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "refused by the test"))
+    });
+    let landed = std::fs::read(dir.join("v3").join("0")).is_ok_and(|d| d == b"data");
+    let still_empty = std::fs::read_dir(dir.join("v2")).is_ok_and(|mut d| d.next().is_none());
+    let left = std::fs::read_dir(&dir).map(|d| d.flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".new")).count()).unwrap_or(0);
+    let _ = std::fs::remove_dir_all(&root);
+    result.expect("the save goes to the next free number");
+    assert_eq!(targets, [dir.join("v1"), dir.join("v3")], "no rename onto the v2 that appeared");
+    assert!(landed, "the save is v3");
+    assert!(still_empty, "the v2 that appeared is left as it was");
     assert_eq!(left, 0);
 }
 
