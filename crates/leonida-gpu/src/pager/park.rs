@@ -1,5 +1,5 @@
 //! The title's streaming thread waits where it would spin, while the pool
-//! is at its budget (`LEONIDA_OPT_PAGER_PARK=0`: it spins).
+//! is at its budget (`LEONIDA_OPT_PAGER_PARK=1`; off by default: it spins).
 //!
 //! **The spin.** Read in the title's code: its streaming thread runs one
 //! loop. Each turn begins with a pass over the loads that want memory
@@ -187,7 +187,7 @@ impl Park {
                 tracing::warn!(
                     error = std::io::Error::last_os_error().to_string(),
                     "streamed memory: the title's streaming thread cannot wait for memory; it spins as \
-                     with LEONIDA_OPT_PAGER_PARK=0"
+                     without LEONIDA_OPT_PAGER_PARK"
                 );
             }
             Woke::Timeout => {
