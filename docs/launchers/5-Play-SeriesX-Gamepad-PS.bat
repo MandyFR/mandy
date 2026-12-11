@@ -43,7 +43,6 @@ set "LEONIDA_CONTROLS=pad"
 set "LEONIDA_PROMPTS=playstation"
 set "LEONIDA_DS_TRIGGERS=1"
 set "LEONIDA_KEYBOARD_DRIVING=0"
-set "LEONIDA_DISPLAY_MODE=borderless"
 set "LEONIDA_PRELOAD_THREADS=high"
 
 echo Starting Leonida (Series X, PlayStation DualSense/DS4)...
