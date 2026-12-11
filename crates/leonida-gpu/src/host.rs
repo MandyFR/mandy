@@ -64,11 +64,15 @@ pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
     queues: [ID3D12CommandQueue; 2],
-    /// Leaf lock serializing host `ExecuteCommandLists`, `Signal`, `Wait`,
+    /// Lock serializing host `ExecuteCommandLists`, `Signal`, `Wait`,
     /// `UpdateTileMappings`, PIX `SetMarker`/`BeginEvent`/`EndEvent`, and
-    /// swap-chain `Present` and `ResizeBuffers` calls on `queues[GRAPHICS]`
-    /// across the title submission thread and the frame-generation pacer thread
-    /// (`dlssfg::Presenting::show`). Never held across CPU preparation.
+    /// swap-chain `Present` calls on `queues[GRAPHICS]` across the title
+    /// submission thread and the frame-generation pacer thread
+    /// (`dlssfg::Presenting::show`). Taken last: no other lock of ours is
+    /// taken under it, but it is held across calls that may wait on another
+    /// thread (Present). Never held across CPU preparation. `ResizeBuffers`,
+    /// the swap chain's creation and its HDR setup stay outside it: frame
+    /// generation is idle then (see `Host::present`).
     graphics_queue_lock: Mutex<()>,
     /// Each queue's fence, signalled behind what goes to it.
     fences: [ID3D12Fence; 2],
@@ -911,19 +915,20 @@ mod graphics_queue_calls_tests {
     /// Every call that sends to, signals, waits on or maps tiles on the
     /// graphics queue goes through `Host::with_queue` (which holds the
     /// graphics queue's lock), as do its PIX markers and events, every
-    /// Present through `Host::present_swap_chain` and the swap chain's
-    /// ResizeBuffers under `with_graphics_lock_for`, in host.rs and
+    /// Present through `Host::present_swap_chain`, in host.rs and
     /// dlssfg.rs: a new call outside them would race frame generation's
     /// Present in the driver. The only calls allowed outside are on queues
     /// that are not the graphics one (the copy queue, the compute queue by
-    /// name) and the PIX calls on command lists (`self.list`).
+    /// name) and the PIX calls on command lists (`self.list`). The swap
+    /// chain's `ResizeBuffers` stays outside on purpose, at its one site.
     #[test]
     fn graphics_queue_calls_hold_its_lock() {
         let host = include_str!("host.rs");
         let sources = [("host.rs", host), ("dlssfg.rs", include_str!("dlssfg.rs"))];
-        let pix_and_resize = ["SetMarker", "BeginEvent", "EndEvent", "ResizeBuffers"];
+        let pix = ["SetMarker", "BeginEvent", "EndEvent"];
         let sends = ["ExecuteCommandLists", "Signal", "Wait", "UpdateTileMappings"];
-        let methods: Vec<&str> = sends.into_iter().chain(pix_and_resize).collect();
+        let methods: Vec<&str> = sends.into_iter().chain(pix).collect();
+        let mut pix_locked = Vec::new();
         let not_graphics = ["self.copy_queue", "self.queues[crate::queues::COMPUTE]", "self.list"];
         let present = fn_span(host, "present_swap_chain");
         let mut outside = Vec::new();
@@ -946,6 +951,9 @@ mod graphics_queue_calls_tests {
                         .map_or(0, |i| i + 1);
                     let receiver = &source[receiver_start..at];
                     let in_lock = locked.iter().any(|&(a, b)| a < at && at < b);
+                    if in_lock && pix.contains(method) {
+                        pix_locked.push(*method);
+                    }
                     if !in_lock && !not_graphics.contains(&receiver) {
                         outside.push(format!("{file}:{} {receiver}{call}", line_of(at)));
                     }
@@ -965,9 +973,13 @@ mod graphics_queue_calls_tests {
         // The scan finds what it looks for.
         assert!(call_spans(host, "with_queue(").len() >= 10);
         assert!(host[present.0..present.1].contains(&format!(".{}(", "Present")));
-        for method in pix_and_resize {
-            assert!(host.contains(&format!(".{method}(")), "the scan finds no {method} call");
+        // Each queue PIX call is seen inside a locked span (the command-list
+        // ones, outside, would not count).
+        for method in pix {
+            assert!(pix_locked.contains(&method), "no {method} under the graphics queue's lock");
         }
+        // ResizeBuffers, outside the lock on purpose, has exactly one site.
+        assert_eq!(host.matches(&format!(".{}(", "ResizeBuffers")).count(), 1);
     }
 
     /// sparse.rs maps tiles in exactly one place, `fn update`, and `update`
@@ -17561,14 +17573,17 @@ impl Host {
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
-            // Under the graphics queue's lock, as Present: the swap chain is
-            // that queue's, which other threads may still send to. Of our
-            // locks only `presenter` is held here (`settle_now` above takes
-            // `submitted`), and nothing takes `presenter` under that lock.
-            let resized = with_graphics_lock_for(&self.graphics_queue_lock, crate::queues::GRAPHICS, || {
-                // SAFETY: no back buffer is held; every submission was waited for.
-                unsafe { p.swap_chain.ResizeBuffers(buffers(), width, height, format, swap_chain_flags()) }
-            });
+            // Not under the graphics queue's lock: `before_resize` above holds
+            // frame generation's Present and has emptied its queue, so no
+            // other thread presents now. Taking the lock here could instead
+            // tie this thread to the title's window thread, which can wait on
+            // that lock (a fence wait relayed to the graphics queue) while
+            // DXGI or a hook sends it a message during the resize.
+            // SAFETY: no back buffer is held; every submission was waited for.
+            let resized = unsafe {
+                p.swap_chain
+                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
+            };
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
