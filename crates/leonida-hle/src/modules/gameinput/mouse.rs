@@ -3121,7 +3121,7 @@ fn eval_buttons(
     // enables/disables Auto Drive as prompted on screen.
     // In Cinematic Camera and the title's other non-gameplay vehicle cameras
     // (body / mod shop menus) Shift / Ctrl keep their on-foot bindings too, so
-    // Classic PC Ctrl is B (back / exit) there (#3227, #3449; from #3247 by guhttps).
+    // Classic PC Ctrl is B (back / exit) there (from an upstream contribution by guhttps).
     let lean_key = is_lean_key;
     let lean_active = driving && !cinematic;
     let handbrake_active = lean_active && cfg.handbrake_vk != 0;
@@ -3924,9 +3924,9 @@ mod tests {
         assert_eq!(eval_buttons(&b, &[ks(0x09), ks(b'H')], 0, true, false, false), LEFT_SHOULDER);
     }
 
-    /// #3227 / #3449: in a non-gameplay vehicle camera (Cinematic Camera, shop
+    /// In a non-gameplay vehicle camera (Cinematic Camera, shop
     /// menus) Classic PC Ctrl is B, Shift is L3, and the left stick is left alone.
-    /// From #3247 by guhttps.
+    /// From an upstream contribution by guhttps.
     #[test]
     fn lean_keys_keep_their_bindings_in_non_gameplay_vehicle_cameras() {
         let b = build_bindings(&preset_entries(Profile::Classic));
