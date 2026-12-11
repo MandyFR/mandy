@@ -165,7 +165,7 @@ pub fn run(
             }
             
             if let Some(b) = build {
-                match unsafe { leonida_game::prompts::hook::install(&image, b.key_prompts, style) } {
+                match unsafe { leonida_game::prompts::hook::install(&image, b.key_prompts, vec![style], Box::new(move || Some(style))) } {
                     Ok(()) => println!("prompts        {label}: hook placed"),
                     Err(refused) => println!("prompts        {label}: {refused}"),
                 }
