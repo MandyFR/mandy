@@ -22,6 +22,13 @@
 //!
 //! The decoding, the bit-field arithmetic and the loop's arithmetic touch no
 //! Windows interface; the rest is compiled for Windows only.
+//!
+//! `insertq` with immediates is not emulated past its first execution at a
+//! site: it becomes a call to native code ([`insertq_thunk`]), and so does
+//! the zeroing loop ([`zero_thunk`]).
+
+mod insertq_thunk;
+mod zero_thunk;
 
 use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, OpKind, Register};
 #[cfg(windows)]
@@ -482,9 +489,17 @@ static ZEROED: AtomicU64 = AtomicU64::new(0);
 /// The kinds of [`Op`] logged once, by [`Op::kind`]'s bits.
 #[cfg(windows)]
 static LOGGED: AtomicU32 = AtomicU32::new(0);
-/// A thread is replacing a `clwb` (see [`jump_over`]).
+/// A thread is replacing a `clwb` (see [`jump_over`]), an `insertq`
+/// ([`insertq_thunk`]) or a zeroing loop ([`zero_thunk`]).
 #[cfg(windows)]
 static REPLACING: AtomicBool = AtomicBool::new(false);
+
+/// Reads this module's switches; call once before running title code.
+#[cfg(windows)]
+pub(crate) fn configure() {
+    insertq_thunk::configure();
+    zero_thunk::configure();
+}
 
 /// Does the work of the instruction at `ctx.Rip` if it is one the console's
 /// processor has and this one may lack. Returns -1
@@ -509,7 +524,15 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), WINDOW) };
         decoded = classify(&bytes, rip);
     }
-    let Some(op) = decoded.op else { return 0 };
+    let Some(op) = decoded.op else {
+        // What this thread faulted on became a call meanwhile: run it.
+        return if insertq_thunk::resumes(rip) { -1 } else { 0 };
+    };
+    // Its bytes are being replaced by a call, or were after they were read,
+    // which may have been read part old and part new: run what is there now.
+    if insertq_thunk::resumes(rip) {
+        return -1;
+    }
     // SAFETY: forwarded from the caller.
     if !unsafe { apply(ctx, op, decoded.next) } {
         return 0;
@@ -556,11 +579,21 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             unsafe { std::ptr::write_bytes(line as *mut u8, 0, LINE as usize) };
         }
         Op::ZeroLoop { limit } => {
-            let Some(limit) = gpr(ctx, limit).map(|r| *r) else {
+            let at = ctx.Rip;
+            let Some(value) = gpr(ctx, limit).map(|r| *r) else {
                 return false;
             };
-            // SAFETY: forwarded from the caller.
-            return unsafe { zero(ctx, limit, next) };
+            // SAFETY: forwarded from the caller; the loop was decoded at `at`.
+            unsafe {
+                let did = zero(ctx, value, next);
+                zero_thunk::patch(at, limit);
+                if !did && !insertq_thunk::resumes(at) {
+                    zero_line(ctx, value, next);
+                }
+            }
+            // Never false, and never `Rip` between the loop's instructions:
+            // the loop's start may become a call at any moment.
+            return true;
         }
         Op::Rdpru => {
             // MPERF and APERF; any other register reads as zero.
@@ -615,6 +648,10 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             };
         }
         Op::Insertq { dst, src, field } => {
+            if let Field::Immediate { len, index } = field {
+                // SAFETY: the instruction the processor ran, ending at `next`.
+                unsafe { insertq_thunk::patch(ctx.Rip, next, dst, src, len, index) };
+            }
             // SAFETY: as above.
             let xmm = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
             let Some(&s) = xmm.get(src) else { return false };
@@ -677,6 +714,27 @@ unsafe fn zero(ctx: &mut CONTEXT, limit: u64, end: u64) -> bool {
         ctx.Rip = end;
     }
     true
+}
+
+/// One turn of the zeroing loop at `ctx.Rip`, `end` the address after its
+/// `jb`, at a line Windows does not say may be written (a page the crate
+/// guards, or commits when it is touched): written here, where the fault it
+/// raises is served as the title's own would be.
+///
+/// # Safety
+/// As [`emulate`].
+#[cfg(windows)]
+unsafe fn zero_line(ctx: &mut CONTEXT, limit: u64, end: u64) {
+    let line = ctx.Rax & !(LINE - 1);
+    // SAFETY: what the title's instruction writes; where it may not, this
+    // faults as it would.
+    unsafe { std::ptr::write_bytes(line as *mut u8, 0, LINE as usize) };
+    let run = zero_loop_run(ctx.Rax, limit, 1);
+    ctx.Rax = run.rax;
+    ctx.EFlags = (ctx.EFlags & !ARITHMETIC) | run.flags;
+    if !run.more {
+        ctx.Rip = end;
+    }
 }
 
 /// The general register of this number in `ctx`.
