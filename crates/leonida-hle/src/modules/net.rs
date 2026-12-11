@@ -2189,6 +2189,164 @@ pub(crate) fn crypt32() -> HleModule {
     }
 }
 
+// ICMP echo (`iphlpapi.dll`). The rest of the DLL goes to the host.
+
+/// `ERROR_NETWORK_UNREACHABLE`: what a ping with no route fails with.
+const ERROR_NETWORK_UNREACHABLE: u32 = 1231;
+
+/// True for a loopback destination; otherwise logs it. A missing or
+/// unreadable address counts as off the machine.
+fn icmp_allowed(what: &'static str, ip: Option<IpAddr>) -> bool {
+    match ip {
+        Some(ip) if loopback(ip) => true,
+        ip => {
+            once(what, shown(ip));
+            false
+        }
+    }
+}
+
+/// The failure of a refused echo: nothing was sent, 0 replies, and a
+/// completion event is signaled so that a title waiting on it does not
+/// hang (the failure itself is the return value and the last error).
+fn icmp_refused(event: Handle) -> u32 {
+    if !event.is_null() {
+        // SAFETY: the title's own event handle; a bad one just fails.
+        unsafe { windows_sys::Win32::System::Threading::SetEvent(event) };
+    }
+    // SAFETY: no pointers.
+    unsafe { SetLastError(ERROR_NETWORK_UNREACHABLE) };
+    0
+}
+
+/// An `IPAddr` (IPv4, network byte order, so little-endian bytes in the
+/// `u32` are the dotted quad).
+fn ipv4(addr: u32) -> Option<IpAddr> {
+    Some(IpAddr::from(addr.to_le_bytes()))
+}
+
+/// The `sockaddr_in6` of `Icmp6SendEcho2`.
+fn ipv6(addr: *const u8) -> Option<IpAddr> {
+    socket_addr(addr, 28)
+        .filter(SocketAddr::is_ipv6)
+        .map(|a| a.ip())
+}
+
+pub extern "system" fn IcmpSendEcho(
+    icmp: Handle,
+    dest: u32,
+    data: *const c_void,
+    size: u16,
+    options: *const c_void,
+    reply: *mut c_void,
+    reply_size: u32,
+    timeout: u32,
+) -> u32 {
+    if !icmp_allowed("echo blocked", ipv4(dest)) {
+        return icmp_refused(std::ptr::null_mut());
+    }
+    host!("iphlpapi.dll", "IcmpSendEcho": extern "system" fn(Handle, u32, *const c_void, u16, *const c_void, *mut c_void, u32, u32) -> u32)(
+        icmp, dest, data, size, options, reply, reply_size, timeout,
+    )
+}
+
+pub extern "system" fn IcmpSendEcho2(
+    icmp: Handle,
+    event: Handle,
+    apc: *const c_void,
+    apc_context: *const c_void,
+    dest: u32,
+    data: *const c_void,
+    size: u16,
+    options: *const c_void,
+    reply: *mut c_void,
+    reply_size: u32,
+    timeout: u32,
+) -> u32 {
+    if !icmp_allowed("echo blocked", ipv4(dest)) {
+        return icmp_refused(event);
+    }
+    host!("iphlpapi.dll", "IcmpSendEcho2": extern "system" fn(Handle, Handle, *const c_void, *const c_void, u32, *const c_void, u16, *const c_void, *mut c_void, u32, u32) -> u32)(
+        icmp,
+        event,
+        apc,
+        apc_context,
+        dest,
+        data,
+        size,
+        options,
+        reply,
+        reply_size,
+        timeout,
+    )
+}
+
+pub extern "system" fn IcmpSendEcho2Ex(
+    icmp: Handle,
+    event: Handle,
+    apc: *const c_void,
+    apc_context: *const c_void,
+    source: u32,
+    dest: u32,
+    data: *const c_void,
+    size: u16,
+    options: *const c_void,
+    reply: *mut c_void,
+    reply_size: u32,
+    timeout: u32,
+) -> u32 {
+    if !icmp_allowed("echo blocked", ipv4(dest)) {
+        return icmp_refused(event);
+    }
+    host!("iphlpapi.dll", "IcmpSendEcho2Ex": extern "system" fn(Handle, Handle, *const c_void, *const c_void, u32, u32, *const c_void, u16, *const c_void, *mut c_void, u32, u32) -> u32)(
+        icmp,
+        event,
+        apc,
+        apc_context,
+        source,
+        dest,
+        data,
+        size,
+        options,
+        reply,
+        reply_size,
+        timeout,
+    )
+}
+
+pub extern "system" fn Icmp6SendEcho2(
+    icmp: Handle,
+    event: Handle,
+    apc: *const c_void,
+    apc_context: *const c_void,
+    source: *const u8,
+    dest: *const u8,
+    data: *const c_void,
+    size: u16,
+    options: *const c_void,
+    reply: *mut c_void,
+    reply_size: u32,
+    timeout: u32,
+) -> u32 {
+    if !icmp_allowed("echo blocked", ipv6(dest)) {
+        return icmp_refused(event);
+    }
+    host!("iphlpapi.dll", "Icmp6SendEcho2": extern "system" fn(Handle, Handle, *const c_void, *const c_void, *const u8, *const u8, *const c_void, u16, *const c_void, *mut c_void, u32, u32) -> u32)(
+        icmp,
+        event,
+        apc,
+        apc_context,
+        source,
+        dest,
+        data,
+        size,
+        options,
+        reply,
+        reply_size,
+        timeout,
+    )
+}
+
 /// Winsock imports by ordinal; the Winsock 1.1 numbers are fixed.
 fn ordinal(name: &'static str, f: usize) -> HleExport {
     HleExport { name, address: f }
@@ -2198,7 +2356,7 @@ pub(crate) fn module() -> HleModule {
     read_own_early();
     HleModule {
         name: "net",
-        dlls: &["ws2_32.dll", "winhttp.dll"],
+        dlls: &["ws2_32.dll", "winhttp.dll", "iphlpapi.dll"],
         exports: vec![
             hle_export!(connect),
             hle_export!(WSAConnect),
@@ -2231,6 +2389,10 @@ pub(crate) fn module() -> HleModule {
             hle_export!(WinHttpGetProxyForUrlEx),
             hle_export!(WinHttpGetProxyForUrlEx2),
             hle_export!(WinHttpGetProxySettingsEx),
+            hle_export!(IcmpSendEcho),
+            hle_export!(IcmpSendEcho2),
+            hle_export!(IcmpSendEcho2Ex),
+            hle_export!(Icmp6SendEcho2),
             ordinal("#2", bind as *const () as usize),
             ordinal("#4", connect as *const () as usize),
             ordinal("#20", sendto as *const () as usize),
@@ -2598,7 +2760,10 @@ mod tests {
             let mut lookup: Handle = std::ptr::dangling_mut::<c_void>().cast();
             assert_eq!(begin(std::ptr::null(), 0, &mut lookup), SOCKET_ERROR);
             assert!(lookup.is_null());
-            assert_eq!(begin(std::ptr::null(), 0, std::ptr::null_mut()), SOCKET_ERROR);
+            assert_eq!(
+                begin(std::ptr::null(), 0, std::ptr::null_mut()),
+                SOCKET_ERROR
+            );
         }
     }
 
@@ -3807,6 +3972,113 @@ mod tests {
         }
     }
 
+    const NET_UNREACHABLE: u32 = 1231;
+    const WAIT_OBJECT_0: u32 = 0;
+
+    fn icmp_v4(a: [u8; 4]) -> u32 {
+        u32::from_le_bytes(a)
+    }
+
+    fn sockaddr_in6(ip: [u8; 16]) -> [u8; 28] {
+        let mut sa = [0u8; 28];
+        sa[..2].copy_from_slice(&AF_INET6.to_le_bytes());
+        sa[8..24].copy_from_slice(&ip);
+        sa
+    }
+
+    fn last_error() -> u32 {
+        // SAFETY: plain call.
+        unsafe { windows_sys::Win32::Foundation::GetLastError() }
+    }
+
+    fn event() -> Handle {
+        // SAFETY: a fresh manual-reset unsignaled event.
+        unsafe {
+            windows_sys::Win32::System::Threading::CreateEventW(
+                std::ptr::null(),
+                1,
+                0,
+                std::ptr::null(),
+            )
+        }
+    }
+
+    fn signaled(event: Handle) -> bool {
+        // SAFETY: our own event handle.
+        let wait = unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(event, 0) };
+        wait == WAIT_OBJECT_0
+    }
+
+    /// Every ICMP shim, called with a destination off the machine and a
+    /// null ICMP handle (so a call that got through to the host would fail
+    /// loudly instead of pinging anything).
+    fn refused_calls(dest4: u32, dest6: *const u8, event: Handle) -> [(&'static str, u32); 4] {
+        let null = std::ptr::null();
+        let null_mut = std::ptr::null_mut();
+        let none = std::ptr::null_mut();
+        [
+            (
+                "IcmpSendEcho",
+                IcmpSendEcho(none, dest4, null, 0, null, null_mut, 0, 0),
+            ),
+            (
+                "IcmpSendEcho2",
+                IcmpSendEcho2(
+                    none, event, null, null, dest4, null, 0, null, null_mut, 0, 0,
+                ),
+            ),
+            (
+                "IcmpSendEcho2Ex",
+                IcmpSendEcho2Ex(
+                    none, event, null, null, 0, dest4, null, 0, null, null_mut, 0, 0,
+                ),
+            ),
+            (
+                "Icmp6SendEcho2",
+                Icmp6SendEcho2(
+                    none,
+                    event,
+                    null,
+                    null,
+                    std::ptr::null::<u8>(),
+                    dest6,
+                    null,
+                    0,
+                    null,
+                    null_mut,
+                    0,
+                    0,
+                ),
+            ),
+        ]
+    }
+
+    #[test]
+    fn icmp_is_routed_by_import_to_our_shims() {
+        let resolver = crate::HleResolver::default();
+        for name in [
+            "IcmpSendEcho",
+            "IcmpSendEcho2",
+            "IcmpSendEcho2Ex",
+            "Icmp6SendEcho2",
+        ] {
+            let symbol = leonida_pe::ImportSymbol::Name {
+                hint: 0,
+                name: name.into(),
+            };
+            assert_eq!(
+                resolver.classify("iphlpapi.dll", &symbol),
+                Some(leonida_loader::Provenance::Hle),
+                "{name}"
+            );
+            assert_eq!(
+                resolver.classify("IPHLPAPI.DLL", &symbol),
+                Some(leonida_loader::Provenance::Hle),
+                "{name} (upper case)"
+            );
+        }
+    }
+
     /// Four numbers with leading zeros make an address to Windows, whose
     /// `inet_addr` reads `010` as octal 8 and `0300` as 192: a destination
     /// written so is judged as one, in both readings, as `scrub` judges it,
@@ -3931,6 +4203,27 @@ mod tests {
                 shareable_among(destination.into(), &own),
                 shown,
                 "{destination}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_iphlpapi_functions_stay_on_the_host() {
+        let resolver = crate::HleResolver::default();
+        for name in [
+            "GetAdaptersInfo",
+            "GetIpNetTable",
+            "IcmpCreateFile",
+            "IcmpCloseHandle",
+        ] {
+            let symbol = leonida_pe::ImportSymbol::Name {
+                hint: 0,
+                name: name.into(),
+            };
+            assert_eq!(
+                resolver.classify("iphlpapi.dll", &symbol),
+                Some(leonida_loader::Provenance::Host),
+                "{name}"
             );
         }
     }
@@ -5263,5 +5556,111 @@ mod tests {
             assert!(matches!(scrubbed, Cow::Borrowed(t) if t == text), "{text}");
             assert_eq!(scrub_among(text, &unread), "peer (address not checked) up");
         }
+    }
+
+    #[test]
+    fn get_proc_address_gets_the_shims_and_leaves_the_rest_to_the_host() {
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+        // SAFETY: System32's own DLL, NUL-terminated names.
+        let module = unsafe { LoadLibraryA(c"iphlpapi.dll".as_ptr().cast()) };
+        assert!(!module.is_null());
+        for name in [
+            c"IcmpSendEcho",
+            c"IcmpSendEcho2",
+            c"IcmpSendEcho2Ex",
+            c"Icmp6SendEcho2",
+        ] {
+            let ours = crate::modules::kernel::GetProcAddress(module, name.as_ptr().cast());
+            let expected = crate::registry::lookup("iphlpapi.dll", name.to_str().unwrap());
+            assert_eq!(Some(ours as usize), expected, "{name:?}");
+        }
+        for name in [c"GetAdaptersInfo", c"IcmpCreateFile"] {
+            let routed = crate::modules::kernel::GetProcAddress(module, name.as_ptr().cast());
+            // SAFETY: as above.
+            let host = unsafe { GetProcAddress(module, name.as_ptr().cast()) };
+            assert_eq!(
+                Some(routed as usize),
+                host.map(|f| f as *const () as usize),
+                "{name:?}"
+            );
+            assert!(!routed.is_null());
+        }
+    }
+
+    #[test]
+    fn icmp_off_the_machine_is_refused_without_sending() {
+        let _serial = crate::tracing_test_lock();
+        let off4 = [
+            icmp_v4([8, 8, 8, 8]),
+            icmp_v4([192, 168, 1, 1]),
+            icmp_v4([0, 0, 0, 0]),
+        ];
+        let mut off6 = vec![
+            sockaddr_in6([
+                0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0x88,
+            ]),
+            sockaddr_in6([0; 16]),
+        ];
+        // An IPv4-mapped address of a public host is still off the machine.
+        off6.push(sockaddr_in6([
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 8, 8, 8, 8,
+        ]));
+        for dest4 in off4 {
+            for sa in &off6 {
+                for (name, result) in refused_calls(dest4, sa.as_ptr(), std::ptr::null_mut()) {
+                    assert_eq!(result, 0, "{name} must fail");
+                    assert_eq!(last_error(), NET_UNREACHABLE, "{name} error code");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn icmp_to_a_missing_address_is_refused() {
+        let _serial = crate::tracing_test_lock();
+        let none = std::ptr::null_mut();
+        let null = std::ptr::null();
+        let result = Icmp6SendEcho2(
+            none,
+            none,
+            null,
+            null,
+            std::ptr::null::<u8>(),
+            std::ptr::null::<u8>(),
+            null,
+            0,
+            null,
+            std::ptr::null_mut(),
+            0,
+            0,
+        );
+        assert_eq!(result, 0);
+        assert_eq!(last_error(), NET_UNREACHABLE);
+    }
+
+    #[test]
+    fn a_refused_async_echo_does_not_leave_its_event_waiting() {
+        let _serial = crate::tracing_test_lock();
+        for (name, result) in refused_calls(icmp_v4([8, 8, 8, 8]), std::ptr::null(), event()) {
+            assert_eq!(result, 0, "{name}");
+        }
+        for index in 1..4 {
+            let e = event();
+            let sa = sockaddr_in6([0x20, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+            let calls = refused_calls(icmp_v4([8, 8, 8, 8]), sa.as_ptr(), e);
+            assert_eq!(calls[index].1, 0);
+            assert!(signaled(e), "{} left its event unsignaled", calls[index].0);
+        }
+    }
+
+    #[test]
+    fn loopback_destinations_are_the_only_ones_let_through() {
+        let _serial = crate::tracing_test_lock();
+        assert!(icmp_allowed("t", Some(IpAddr::from([127, 0, 0, 1]))));
+        assert!(icmp_allowed("t", Some(IpAddr::from([127, 9, 9, 9]))));
+        assert!(icmp_allowed("t", Some("::1".parse().unwrap())));
+        assert!(icmp_allowed("t", Some("::ffff:127.0.0.1".parse().unwrap())));
+        assert!(!icmp_allowed("t", Some(IpAddr::from([10, 0, 0, 1]))));
+        assert!(!icmp_allowed("t", None));
     }
 }
