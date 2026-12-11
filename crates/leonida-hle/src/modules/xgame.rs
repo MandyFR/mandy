@@ -80,7 +80,13 @@ extern "system" fn launch_new_game(
         .and_then(runtime::image_path)
         .unwrap_or_default();
     let ours: Vec<_> = std::env::args_os().skip(1).collect();
-    let command = relaunch_args(ours, current.as_os_str(), &exe, &args);
+    let target = relaunch_target(&exe, current.as_os_str(), |p| p.is_file());
+    if target != std::ffi::OsStr::new(&exe) {
+        tracing::warn!(
+            "XLaunchNewGame: path read back from the ANSI page is not a file, relaunching the current executable"
+        );
+    }
+    let command = relaunch_args(ours, current.as_os_str(), target, &args);
     super::lifecycle::end_title(
         "XLaunchNewGame",
         Box::new(move || super::lifecycle::relaunch(command)),
@@ -101,19 +107,35 @@ fn launch_text(s: *const c_char) -> String {
     super::kernel::code_page_to_string(bytes, windows_sys::Win32::Globalization::CP_ACP)
 }
 
+/// The executable to relaunch: `exe` as read back in the ANSI code page, unless
+/// it is not an existing file (a character the page lacks comes back as `?`),
+/// in which case the current executable, whose path never left UTF-16.
+fn relaunch_target<'a>(
+    exe: &'a str,
+    current: &'a std::ffi::OsStr,
+    is_file: impl Fn(&std::path::Path) -> bool,
+) -> &'a std::ffi::OsStr {
+    let read = std::ffi::OsStr::new(exe);
+    if exe.is_empty() || current.is_empty() || is_file(std::path::Path::new(read)) {
+        read
+    } else {
+        current
+    }
+}
+
 /// Our own arguments for the relaunch: the title's executable replaced by
 /// `exe`, earlier title arguments dropped, `args` after `--`.
 fn relaunch_args(
     ours: Vec<std::ffi::OsString>,
     current: &std::ffi::OsStr,
-    exe: &str,
+    exe: &std::ffi::OsStr,
     args: &str,
 ) -> Vec<std::ffi::OsString> {
     let mut out: Vec<_> = ours.into_iter().take_while(|a| a != "--").collect();
     if !exe.is_empty()
         && let Some(slot) = out.iter_mut().find(|a| a.as_os_str() == current)
     {
-        *slot = exe.into();
+        *slot = exe.to_os_string();
     }
     if !args.trim().is_empty() {
         out.push("--".into());
@@ -179,7 +201,7 @@ fn split_windows_args(raw: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{launch_text, relaunch_args};
+    use super::{launch_text, relaunch_args, relaunch_target};
     use std::ffi::{OsStr, OsString};
 
     #[test]
@@ -196,7 +218,7 @@ mod tests {
         let relaunched = relaunch_args(
             ours,
             OsStr::new(r"C:\Games\old.exe"),
-            r"C:\Games\new.exe",
+            OsStr::new(r"C:\Games\new.exe"),
             r#"--world "saved games" --note "say \"hi\"" """#,
         );
         let actual: Vec<_> = relaunched
@@ -217,6 +239,15 @@ mod tests {
                 "",
             ]
         );
+    }
+
+    #[test]
+    fn relaunch_falls_back_to_current_exe_when_read_path_is_missing() {
+        let current = OsStr::new("C:\\Games\\\u{30b2}\\game.exe");
+        let lossy = r"C:\Games\?\game.exe";
+        assert_eq!(relaunch_target(lossy, current, |_| false), current);
+        assert_eq!(relaunch_target(lossy, current, |_| true), OsStr::new(lossy));
+        assert_eq!(relaunch_target("", current, |_| false), OsStr::new(""));
     }
 
     #[test]
