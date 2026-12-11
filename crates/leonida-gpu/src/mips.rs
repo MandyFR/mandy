@@ -1967,14 +1967,16 @@ struct Loading {
 
 /// A loaded handle's upload memory, kept until its upload is on the queue.
 struct Unsent {
-    /// Keeps the memory mapped.
-    _buffer: ID3D12Resource,
+    /// Keeps the memory mapped; [`level_image`] takes a reference of its
+    /// own to read it after the handles' lock is let go.
+    buffer: ID3D12Resource,
     /// The mapping's start: the footprints' offsets are from there.
     base: *const u8,
     copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
 }
-// SAFETY: the mapping of a live upload buffer the card only reads; it is
-// read under the handles' lock.
+// SAFETY: the mapping of a live upload buffer, written once by the
+// detiling before the handle is published and only read after (by the card
+// and by [`level_image`]).
 unsafe impl Send for Unsent {}
 
 thread_local! {
@@ -2052,7 +2054,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
                 && let Some(loading) = record.loaded.as_mut()
             {
-                loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
+                loading.unsent = Some(Unsent { buffer: buffer.clone(), base: d.base, copies: copies.clone() });
             }
             ops.extend(d.upload);
             ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
@@ -2341,7 +2343,10 @@ pub(crate) fn sent(handle: u64) {
 pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     let _zone = leonida_tracy::zone!("mips: a loaded level's image");
     enum Got {
-        Image(CpuImage),
+        /// The level's pieces in the upload memory, read after the lock:
+        /// a reference to the buffer, the mapping's start, the pieces'
+        /// footprints there, and the level's plan.
+        Upload(ID3D12Resource, *const u8, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>, Plan),
         Card(Arc<Hosted>, Plan),
     }
     let got = with_mips(|m| {
@@ -2372,24 +2377,17 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
             return None;
         };
         match &l.unsent {
-            Some(u) => {
-                // Each piece where the detiling put it.
-                let mut at = Vec::with_capacity(plan.parts.len());
-                for &(sub, _) in &plan.parts {
-                    let Some(&(_, f)) = u.copies.iter().find(|c| c.0 == sub) else {
-                        premise(NOT_READ, || {
-                            format!("level {level} of loaded handle {handle:#x} asked for: subresource {sub} was not detiled")
-                        });
-                        return None;
-                    };
-                    at.push((sub, f));
+            Some(u) => match pieces_in_upload(&plan.parts, &u.copies) {
+                // Only where the pieces are is decided here; their bytes are
+                // copied after the lock (below).
+                Ok(at) => Some(Got::Upload(u.buffer.clone(), u.base, at, plan)),
+                Err(sub) => {
+                    premise(NOT_READ, || {
+                        format!("level {level} of loaded handle {handle:#x} asked for: subresource {sub} was not detiled")
+                    });
+                    None
                 }
-                // SAFETY: the upload memory's mapping holds each footprint
-                // (the buffer is kept under the lock held here).
-                let bytes = unsafe { tight(u.base, &at, plan.rows, plan.row_bytes) };
-                add(IMAGES_UPLOAD, 1);
-                Some(Got::Image(plan.image(bytes)))
-            }
+            },
             None if l.sent => Some(Got::Card(hosted, plan)),
             None => {
                 premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it had no upload memory"));
@@ -2398,7 +2396,38 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
         }
     })?;
     let (hosted, plan) = match got {
-        Got::Image(image) => return Some(image),
+        Got::Upload(buffer, base, at, plan) => {
+            // Read with `MIPS` let go, so that a large level (megabytes of
+            // write-combined upload memory) does not hold up every other
+            // thread's handle lookup meanwhile.
+            //
+            // What the lock protects: the handles' records, among them
+            // whether this handle is live and still has its `Unsent` (the
+            // drain's `sent` and the handle's release take it away). What
+            // may change once it is let go: the handle may be sent or
+            // released, which drops its `Unsent` and that reference to the
+            // buffer; other uploads may be cut from the same arena. Why the
+            // bytes read here are those a read under the lock gave:
+            // - the reference taken under the lock (`buffer`) keeps the
+            //   resource, its memory and its mapping: a piece of a heap of
+            //   ours goes back only when its resource is destroyed
+            //   (`crate::heaps`), a committed buffer is freed only then,
+            //   and upload memory is not unmapped before;
+            // - the pieces were written once, by the detiling in
+            //   `hand_out_loaded`, before the handle was published under
+            //   `MIPS`, which this thread took after: the writes are seen;
+            // - nothing writes them after: the cut is the handle's alone (an
+            //   arena only cuts past what it has cut and a full one is
+            //   replaced, a large upload has a buffer of its own), and the
+            //   card only reads it (the upload's copy source).
+            // SAFETY: `base` is the start of `buffer`'s mapping, alive until
+            // the drop below, and holds each footprint of `at` (the
+            // detiling's, for this cut).
+            let bytes = unsafe { tight(base, &at, plan.rows, plan.row_bytes) };
+            drop(buffer);
+            add(IMAGES_UPLOAD, 1);
+            return Some(plan.image(bytes));
+        }
         Got::Card(hosted, plan) => (hosted, plan),
     };
     let began = std::time::Instant::now();
@@ -2555,6 +2584,62 @@ unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRI
         }
     }
     out
+}
+
+/// Each subresource of `parts` (a level's, in its slices' order) where the
+/// detiling put it in the upload memory (`copies`, the upload's footprints),
+/// in the order of `parts`; the first subresource not detiled as the error.
+fn pieces_in_upload(
+    parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    copies: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+) -> Result<Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>, u32> {
+    parts.iter().map(|&(sub, _)| copies.iter().find(|c| c.0 == sub).copied().ok_or(sub)).collect()
+}
+
+#[cfg(test)]
+mod upload_read_tests {
+    use super::*;
+
+    fn at(offset: u64, pitch: u32, depth: u32) -> D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: offset,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { RowPitch: pitch, Depth: depth, ..Default::default() },
+        }
+    }
+
+    /// A level of two slices (subresources 1 and 4) whose pieces the
+    /// detiling put in the upload memory in the other order and with other
+    /// pitches: the level's image is its slices in its own order, each read
+    /// at the upload's footprint, as when it was read under the lock.
+    #[test]
+    fn a_levels_pieces_are_read_where_the_detiling_put_them_in_the_levels_order() {
+        // The plan's own footprints (the card's) must not be the ones read.
+        let parts = [(1, at(0, 256, 1)), (4, at(512, 256, 1))];
+        let copies = [(9, at(64, 8, 1)), (4, at(0, 4, 1)), (1, at(16, 5, 1))];
+        let pieces = pieces_in_upload(&parts, &copies).unwrap();
+        assert_eq!(pieces.iter().map(|p| (p.0, p.1.Offset, p.1.Footprint.RowPitch)).collect::<Vec<_>>(), [(1, 16, 5), (4, 0, 4)]);
+
+        // Two rows of three bytes per slice; the bytes between are padding.
+        let mut upload = [0xeeu8; 32];
+        upload[0..3].copy_from_slice(&[40, 41, 42]);
+        upload[4..7].copy_from_slice(&[43, 44, 45]);
+        upload[16..19].copy_from_slice(&[10, 11, 12]);
+        upload[21..24].copy_from_slice(&[13, 14, 15]);
+        // SAFETY: every footprint of `pieces` lies in `upload`.
+        let image = unsafe { tight(upload.as_ptr(), &pieces, 2, 3) };
+        assert_eq!(image, [10, 11, 12, 13, 14, 15, 40, 41, 42, 43, 44, 45]);
+    }
+
+    /// A subresource the detiling did not put there: no image, and the
+    /// first one missing is named.
+    #[test]
+    fn a_piece_not_detiled_is_named() {
+        let parts = [(2, at(0, 4, 1)), (3, at(8, 4, 1)), (5, at(16, 4, 1))];
+        let copies = [(2, at(0, 4, 1))];
+        assert_eq!(pieces_in_upload(&parts, &copies), Err(3));
+        assert_eq!(pieces_in_upload(&parts, &[]), Err(2));
+        assert_eq!(pieces_in_upload(&[], &copies), Ok(Vec::new()));
+    }
 }
 
 /// At the end of a place on this thread (`crate::streamed::placed`, with
