@@ -81,7 +81,8 @@ extern "system" fn launch_new_game(
         .unwrap_or_default();
     let ours: Vec<_> = std::env::args_os().skip(1).collect();
     let target = relaunch_target(&exe, current.as_os_str(), |p| p.is_file());
-    if target != std::ffi::OsStr::new(&exe) {
+    let target = target.as_os_str();
+    if target == current {
         tracing::warn!(
             "XLaunchNewGame: path read back from the ANSI page is not a file, relaunching the current executable"
         );
@@ -110,16 +111,25 @@ fn launch_text(s: *const c_char) -> String {
 /// The executable to relaunch: `exe` as read back in the ANSI code page, unless
 /// it is not an existing file (a character the page lacks comes back as `?`),
 /// in which case the current executable, whose path never left UTF-16.
-fn relaunch_target<'a>(
-    exe: &'a str,
-    current: &'a std::ffi::OsStr,
+/// A relative `exe` is resolved against the directory of the current
+/// executable (not the working directory) before the test and in the result.
+fn relaunch_target(
+    exe: &str,
+    current: &std::ffi::OsStr,
     is_file: impl Fn(&std::path::Path) -> bool,
-) -> &'a std::ffi::OsStr {
-    let read = std::ffi::OsStr::new(exe);
-    if exe.is_empty() || current.is_empty() || is_file(std::path::Path::new(read)) {
-        read
+) -> std::ffi::OsString {
+    let read = std::path::Path::new(exe);
+    if exe.is_empty() || current.is_empty() {
+        return read.as_os_str().to_owned();
+    }
+    let resolved = match std::path::Path::new(current).parent() {
+        Some(dir) if read.is_relative() => dir.join(read),
+        _ => read.to_path_buf(),
+    };
+    if is_file(&resolved) {
+        resolved.into_os_string()
     } else {
-        current
+        current.to_owned()
     }
 }
 
@@ -251,12 +261,39 @@ mod tests {
     }
 
     #[test]
+    fn relative_exe_is_resolved_against_the_current_exe_directory() {
+        let current = OsStr::new(r"C:\Games\old.exe");
+        let next_to_it = std::path::PathBuf::from(r"C:\Games\new.exe");
+        let target = relaunch_target("new.exe", current, |p| p == next_to_it);
+        assert_eq!(target, next_to_it.as_os_str());
+        // Not found next to the exe: the current executable, not the cwd.
+        assert_eq!(relaunch_target("new.exe", current, |_| false), current);
+    }
+
+    /// The first character that survives a round trip through the machine's
+    /// ANSI code page, so the test does not depend on that page (`\u{e9}`
+    /// comes back as `?` under 932, 936 or 949). With none, ASCII only.
+    fn surviving_char(code_page: u32) -> Option<char> {
+        [
+            '\u{e9}', '\u{fc}', '\u{f1}', '\u{e4}', '\u{df}', '\u{30b2}', '\u{4e2d}', '\u{d55c}',
+        ]
+        .into_iter()
+        .find(|c| {
+            let s = c.to_string();
+            let bytes = crate::modules::kernel::wide_to_code_page(&s, code_page);
+            !bytes.is_empty()
+                && !bytes.contains(&b'?')
+                && crate::modules::kernel::code_page_to_string(&bytes, code_page) == s
+        })
+    }
+
+    #[test]
     fn launch_text_reads_back_what_get_module_file_name_a_wrote() {
-        let path = "C:\\Leonida\\caf\u{e9}.exe";
-        let mut bytes = crate::modules::kernel::wide_to_code_page(
-            path,
-            windows_sys::Win32::Globalization::CP_ACP,
-        );
+        let code_page = windows_sys::Win32::Globalization::CP_ACP;
+        // No candidate survives this page: the ASCII path below is the check.
+        let name = surviving_char(code_page).map_or_else(|| "cafe".into(), |c| format!("caf{c}"));
+        let path = format!("C:\\Leonida\\{name}.exe");
+        let mut bytes = crate::modules::kernel::wide_to_code_page(&path, code_page);
         bytes.push(0);
         assert_eq!(launch_text(bytes.as_ptr().cast()), path);
     }
