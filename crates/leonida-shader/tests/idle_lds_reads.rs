@@ -8,3 +8,8 @@ const IDLE_LDS_READS: &[u64] = include!("../src/emit/by_hash/idle_lds_reads.rs")
 fn plane_shot_uses_idle_lds_guard() {
     assert!(IDLE_LDS_READS.contains(&0xbad01f53f53248e5));
 }
+
+#[test]
+fn cull_water_patches_calming_info_uses_idle_lds_guard() {
+    assert!(IDLE_LDS_READS.contains(&0xcbf9b65f2249ba96));
+}
