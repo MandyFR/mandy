@@ -906,7 +906,9 @@ impl Game {
         let missing = "the title's code for it was not found";
         match *request {
             Request::Cheat(number) => {
-                forget_kept_ids(&mut SPAWN_WAITS.lock().unwrap_or_else(|e| e.into_inner()));
+                if (CHEAT_VEHICLES..CHEAT_VEHICLES + SPAWNS.len() as u32).contains(&number) {
+                    forget_kept_ids(&mut SPAWN_WAITS.lock().unwrap_or_else(|e| e.into_inner()));
+                }
                 if number >= places::CHEATS {
                     return Err(format!(
                         "cheat {number}: the title's table has {} cheats",
