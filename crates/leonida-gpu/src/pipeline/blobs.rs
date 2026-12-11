@@ -132,6 +132,10 @@ pub(super) enum Found {
 
 type Waiting = Mutex<HashMap<String, Arc<[u8]>>>;
 
+/// Leonida: the prints of the blobs written, by name ([`Store::written_prints`]): read from
+/// [`INDEX`] at the first refusal, then kept up by the writer.
+type Written = Mutex<Option<HashMap<String, Option<Prints>>>>;
+
 /// The blobs of one card and driver.
 pub(crate) struct Store {
     /// Their folder; `None`: kept in this process only (no cache folder, or
@@ -139,11 +143,16 @@ pub(crate) struct Store {
     dir: Option<PathBuf>,
     /// Blobs not written yet (all of them without a folder), by name.
     waiting: Arc<Waiting>,
+    written: Arc<Written>,
 }
 
 impl Store {
     pub(super) fn new(dir: Option<PathBuf>) -> Store {
-        Store { dir, waiting: Arc::default() }
+        Store {
+            dir,
+            waiting: Arc::default(),
+            written: Arc::default(),
+        }
     }
 
     fn waiting(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<[u8]>>> {
@@ -179,9 +188,17 @@ impl Store {
     /// Keeps `blob` under `name`: waiting in the map, and handed to the
     /// writer if there is a folder. `replace`: the file there was refused by
     /// the driver or damaged, and is written over; otherwise a file there is
-    /// left as it is. `shape`: for [`INDEX`]. False if it is not kept: the
-    /// writer has [`QUEUED_MOST`] bytes waiting already (counted).
-    pub(super) fn keep(&self, name: &str, blob: Arc<[u8]>, replace: bool, shape: Option<[u8; 16]>) -> bool {
+    /// left as it is. `shape`: for [`INDEX`], and `prints` (Leonida) with it.
+    /// False if it is not kept: the writer has [`QUEUED_MOST`] bytes waiting
+    /// already (counted).
+    pub(super) fn keep(
+        &self,
+        name: &str,
+        blob: Arc<[u8]>,
+        replace: bool,
+        shape: Option<[u8; 16]>,
+        prints: Option<Prints>,
+    ) -> bool {
         let mut waiting = self.waiting();
         if !replace && waiting.contains_key(name) {
             return true;
@@ -201,13 +218,36 @@ impl Store {
         waiting.insert(name.to_owned(), blob.clone());
         let queued = STATS.queued.fetch_add(1, Ordering::Relaxed) + 1;
         STATS.queued_most.fetch_max(queued, Ordering::Relaxed);
-        let job = Job { dir: dir.clone(), name: name.to_owned(), blob, replace, shape, waiting: self.waiting.clone() };
+        let job = Job {
+            dir: dir.clone(),
+            name: name.to_owned(),
+            blob,
+            replace,
+            shape,
+            prints,
+            waiting: self.waiting.clone(),
+            written: self.written.clone(),
+        };
         if !send(job) {
             waiting.remove(name);
             STATS.queued.fetch_sub(1, Ordering::Relaxed);
             STATS.queued_bytes.fetch_sub(len, Ordering::Relaxed);
         }
         true
+    }
+
+    /// Leonida: the prints of the blob kept under `name` as its making noted them ([`INDEX`]);
+    /// `None` when not known (no folder, no line, or the line of an older build). The index is
+    /// read at the first call, a refusal; the writer adds what it writes after.
+    pub(super) fn written_prints(&self, name: &str) -> Option<Prints> {
+        let mut written = self.written.lock().unwrap_or_else(|e| e.into_inner());
+        let written = written.get_or_insert_with(|| {
+            self.dir
+                .as_ref()
+                .and_then(|dir| std::fs::read_to_string(dir.join(INDEX)).ok())
+                .map_or_else(HashMap::new, |text| written_prints_in(&text))
+        });
+        written.get(name).copied().flatten()
     }
 
     /// Of the misses' `(shape, name)`, how many have a blob of the same shape
@@ -375,7 +415,9 @@ struct Job {
     blob: Arc<[u8]>,
     replace: bool,
     shape: Option<[u8; 16]>,
+    prints: Option<Prints>,
     waiting: Arc<Waiting>,
+    written: Arc<Written>,
 }
 
 /// Hands `job` to the writer, started the first time; false if there is
@@ -392,10 +434,14 @@ fn send(job: Job) -> bool {
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             }
             for job in jobs {
-                if write(&job.dir, &job.name, &job.blob, job.replace)
-                    && let Some(shape) = job.shape
-                {
-                    index(&job.dir, &job.name, &shape);
+                if write(&job.dir, &job.name, &job.blob, job.replace) {
+                    if let Some(shape) = job.shape {
+                        index(&job.dir, &job.name, &shape, job.prints);
+                    }
+                    // Leonida: the prints of the file now under the name, if the index has been read.
+                    if let Some(written) = job.written.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                        written.insert(job.name.clone(), job.shape.and(job.prints));
+                    }
                 }
                 {
                     let mut waiting = job.waiting.lock().unwrap_or_else(|e| e.into_inner());
@@ -456,10 +502,11 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) -> bool {
 }
 
 /// Adds the line of the blob `name` of `shape` to [`INDEX`] under `dir` (on
-/// the writer's thread): whole, at the file's end.
-fn index(dir: &Path, name: &str, shape: &[u8; 16]) {
+/// the writer's thread): whole, at the file's end; with `prints` (Leonida,
+/// [`index_line`]).
+fn index(dir: &Path, name: &str, shape: &[u8; 16], prints: Option<Prints>) {
     use std::io::Write;
-    let line = format!("{name} {} {}\n", hex(shape), std::process::id());
+    let line = index_line(name, shape, std::process::id(), prints);
     let _ = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -698,6 +745,283 @@ pub(super) fn made_without_during<T>(f: impl FnOnce() -> T) -> (T, Option<MadeWi
     (made, take_made_without())
 }
 
+/// Leonida: three hashes of what a pipeline's making handed the driver, kept with its blob
+/// ([`index_line`]) and compared when the driver refuses the blob ([`refusal_line`]):
+/// - `raw`: the description's parts as they lay in memory, padding and NaN payloads as they were
+///   (the blend and depth-stencil states are copied whole from the title's stream);
+/// - `canon`: the same parts' values, without padding and with every NaN alike;
+/// - `samplers`: its static samplers' places as its name takes them and this run's fixed list
+///   ([`samplers_print`]); 0 without static samplers.
+///
+/// Pointers are in neither: what they point at (shader code, the root signature's bytes, input
+/// names) is hashed by content in their place, and the cached blob is left out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Prints {
+    pub(crate) raw: u64,
+    pub(crate) canon: u64,
+    pub(crate) samplers: u64,
+}
+
+/// Leonida: builds [`Prints`] from the parts of a description, one pass over each part.
+pub(crate) struct Printer {
+    raw: blake3::Hasher,
+    canon: blake3::Hasher,
+}
+
+impl Printer {
+    pub(crate) fn new() -> Printer {
+        Printer {
+            raw: blake3::Hasher::new(),
+            canon: blake3::Hasher::new(),
+        }
+    }
+
+    /// A part with no pointer in it, where it lies in what is handed to the driver: its bytes,
+    /// padding included, for `raw`; its fields' values for `canon` (`Debug`: no padding, and every
+    /// NaN printed alike).
+    pub(crate) fn plain<T: std::fmt::Debug>(&mut self, part: &T) {
+        let at = std::ptr::from_ref(part).cast::<u8>();
+        let len = size_of::<T>();
+        self.raw.update(&(len as u64).to_le_bytes());
+        let mut chunk = [0u8; 64];
+        for start in (0..len).step_by(chunk.len()) {
+            let n = (len - start).min(chunk.len());
+            for (i, byte) in chunk[..n].iter_mut().enumerate() {
+                // SAFETY: within `part`. Read volatile, byte by byte: its padding as it lies in
+                // memory, which is what the driver reads, not a value the compiler assumes.
+                *byte = unsafe { at.add(start + i).read_volatile() };
+            }
+            self.raw.update(&chunk[..n]);
+        }
+        let text = format!("{part:?}");
+        self.canon.update(&(text.len() as u64).to_le_bytes());
+        self.canon.update(text.as_bytes());
+    }
+
+    /// Bytes a description points at (shader code, a root signature, an input's name): hashed
+    /// once by content, the same into both.
+    pub(crate) fn bytes(&mut self, bytes: &[u8]) {
+        let hash = blake3::hash(bytes);
+        for h in [&mut self.raw, &mut self.canon] {
+            h.update(&(bytes.len() as u64).to_le_bytes());
+            h.update(hash.as_bytes());
+        }
+    }
+
+    pub(crate) fn finish(self, samplers: u64) -> Prints {
+        Prints {
+            raw: first_word(&self.raw),
+            canon: first_word(&self.canon),
+            samplers,
+        }
+    }
+}
+
+/// The first 8 bytes of a hash, little-endian.
+fn first_word(h: &blake3::Hasher) -> u64 {
+    u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().unwrap_or_default())
+}
+
+/// Leonida: the samplers print of a pipeline with `count` static samplers, `places` as its name
+/// takes them (`super::samplers::places`) and `primed` samplers made first in the fixed order this
+/// run (`super::samplers::primed`); 0 without static samplers. The place the driver gave each
+/// is not seen by D3D12's callers, so not here either.
+pub(crate) fn samplers_print(count: usize, places: &[u8], primed: usize) -> u64 {
+    if count == 0 {
+        return 0;
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(&(count as u64).to_le_bytes());
+    h.update(&(primed as u64).to_le_bytes());
+    h.update(places);
+    first_word(&h).max(1)
+}
+
+std::thread_local! {
+    /// Leonida: the prints of what the last making on this thread handed the driver
+    /// ([`note_handed`]), taken by [`make`] after each try. Plain data, no destructor (a
+    /// `thread_local` with one breaks the title's own thread-exit callback).
+    static HANDED: std::cell::Cell<Option<Prints>> = const { std::cell::Cell::new(None) };
+}
+
+/// Leonida: notes the prints of what a making on this thread just handed the driver: by the
+/// host pipeline's creation, after a making without a blob (its blob is to be kept) or a refused
+/// one.
+pub(crate) fn note_handed(prints: Prints) {
+    HANDED.with(|h| h.set(Some(prints)));
+}
+
+/// Leonida: [`HANDED`], which goes back to none.
+fn take_handed() -> Option<Prints> {
+    HANDED.with(std::cell::Cell::take)
+}
+
+/// Leonida: the line in [`INDEX`] of the blob `name` of `shape` written by the process `pid`: the
+/// three words earlier builds wrote, then its prints if its making noted them.
+fn index_line(name: &str, shape: &[u8; 16], pid: u32, prints: Option<Prints>) -> String {
+    use std::fmt::Write;
+    let mut line = format!("{name} {} {pid}", hex(shape));
+    if let Some(p) = prints {
+        let _ = write!(
+            line,
+            " raw={:016x} canon={:016x} samplers={:016x}",
+            p.raw, p.canon, p.samplers
+        );
+    }
+    line.push('\n');
+    line
+}
+
+/// Leonida: the prints of each name's last line in the index `text`; `None` for a line without
+/// them (an older build's).
+fn written_prints_in(text: &str) -> HashMap<String, Option<Prints>> {
+    let mut written = HashMap::new();
+    for line in text.lines() {
+        let mut words = line.split(' ');
+        let (Some(name), Some(_), Some(_)) = (words.next(), words.next(), words.next()) else {
+            continue;
+        };
+        let (mut raw, mut canon, mut samplers) = (None, None, None);
+        for (key, value) in words.filter_map(|word| word.split_once('=')) {
+            let value = u64::from_str_radix(value, 16).ok();
+            match key {
+                "raw" => raw = value,
+                "canon" => canon = value,
+                "samplers" => samplers = value,
+                _ => {}
+            }
+        }
+        let prints = match (raw, canon, samplers) {
+            (Some(raw), Some(canon), Some(samplers)) => Some(Prints {
+                raw,
+                canon,
+                samplers,
+            }),
+            _ => None,
+        };
+        written.insert(name.to_owned(), prints);
+    }
+    written
+}
+
+/// Leonida: what the line of a refusal says ([`refusal_line`]).
+#[derive(Debug, PartialEq)]
+pub(super) struct RefusalLine {
+    pub(super) code: String,
+    pub(super) raw: String,
+    pub(super) canon: String,
+    pub(super) samplers: String,
+    pub(super) verdict: &'static str,
+}
+
+/// Leonida: the line of a refusal with `code`: each of the prints the refused making handed the
+/// driver (`now`) against those of the blob's writing (`then`; unknown for a blob an older build
+/// wrote), and what differs first: the sampler places, the values, or only padding or NaN
+/// payloads; all the same leaves the driver's side.
+fn refusal_line(code: i32, now: Option<Prints>, then: Option<Prints>) -> RefusalLine {
+    let word = |v: u64, samplers: bool| {
+        if samplers && v == 0 {
+            "none".to_owned()
+        } else {
+            format!("{v:016x}")
+        }
+    };
+    let versus = |now: Option<u64>, then: Option<u64>, samplers: bool| match (now, then) {
+        (Some(a), Some(b)) if a == b => format!("same {}", word(a, samplers)),
+        (Some(a), Some(b)) => format!(
+            "differs: now {}, at write {}",
+            word(a, samplers),
+            word(b, samplers)
+        ),
+        (a, b) => {
+            let known =
+                |v: Option<u64>| v.map_or_else(|| "unknown".to_owned(), |v| word(v, samplers));
+            format!("now {}, at write {}", known(a), known(b))
+        }
+    };
+    let verdict = match (now, then) {
+        (None, _) => "unknown: not measured now",
+        (_, None) => "unknown: written by an older build",
+        (Some(n), Some(t)) if n.samplers != t.samplers => "static sampler places differ",
+        (Some(n), Some(t)) if n.canon != t.canon => "description values differ under one name",
+        (Some(n), Some(t)) if n.raw != t.raw => "padding or NaN payload differs",
+        (Some(n), _) if n.samplers == 0 => "same description, no static samplers: driver side",
+        _ => {
+            "same description and sampler places as named: driver side, or the places the driver gave"
+        }
+    };
+    RefusalLine {
+        code: format!("{:#010x}", code as u32),
+        raw: versus(now.map(|p| p.raw), then.map(|p| p.raw), false),
+        canon: versus(now.map(|p| p.canon), then.map(|p| p.canon), false),
+        samplers: versus(now.map(|p| p.samplers), then.map(|p| p.samplers), true),
+        verdict,
+    }
+}
+
+/// Leonida: the line of the refusal with `code` of the blob `name` in `store`: the prints the
+/// refused making handed the driver ([`note_handed`]) against those of the blob's writing
+/// ([`Store::written_prints`]).
+fn refusal_of(store: &Store, name: &str, code: i32) -> RefusalLine {
+    refusal_line(code, take_handed(), store.written_prints(name))
+}
+
+/// Leonida: the refusals said by name in a run, at most ([`say_refusal`]).
+const REFUSALS_LISTED: u32 = 100;
+/// Leonida: the refusals met since the start, said or not ([`say_refusal`]).
+static REFUSALS_SAID: AtomicU32 = AtomicU32::new(0);
+
+/// Leonida: says the refusal with `code` of the blob `name` ([`refusal_of`]), the first
+/// [`REFUSALS_LISTED`] of the run; then one line that further ones are not listed (the summary
+/// line counts them all, by code).
+fn say_refusal(store: &Store, name: &str, code: i32) {
+    let n = REFUSALS_SAID
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+    match say(n, REFUSALS_LISTED) {
+        Say::Line => {
+            let line = refusal_of(store, name, code);
+            tracing::warn!(
+                name,
+                code = %line.code,
+                raw = %line.raw,
+                canon = %line.canon,
+                samplers = %line.samplers,
+                verdict = line.verdict,
+                "pipeline blobs: the driver refused a blob: what its making handed the driver now and at the blob's writing"
+            );
+        }
+        Say::NotListed => tracing::warn!(
+            listed = REFUSALS_LISTED,
+            "pipeline blobs: further refusals are not listed (the summary line counts them by code)"
+        ),
+        Say::Nothing => {}
+    }
+}
+
+/// Leonida: how a capped line says its `n`th case (from 1, [`say`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Say {
+    /// Its own line.
+    Line,
+    /// The line that says further ones are not listed.
+    NotListed,
+    /// Nothing: counted only.
+    Nothing,
+}
+
+/// Leonida: how a line capped at `listed` says its `n`th case (from 1): a line each up to
+/// `listed`, one notice after them, then nothing.
+pub(super) fn say(n: u32, listed: u32) -> Say {
+    if n <= listed {
+        Say::Line
+    } else if n == listed.saturating_add(1) {
+        Say::NotListed
+    } else {
+        Say::Nothing
+    }
+}
+
 /// Leonida: the pipelines title threads made themselves without a usable blob since the start
 /// (`super::make::make_here`): all of them, listed by name or not, in the [`summary`] line.
 static MADE_HERE_WITHOUT: AtomicU32 = AtomicU32::new(0);
@@ -723,6 +1047,7 @@ pub(super) fn make<T>(
 ) -> windows::core::Result<(T, Came)> {
     let (why, replace, without) = match store.read(name) {
         Found::Blob(blob) => {
+            let _ = take_handed();
             let began = Instant::now();
             match create(Some(&blob)) {
                 Ok(made) => {
@@ -733,6 +1058,7 @@ pub(super) fn make<T>(
                     if note_refused(e.code()) {
                         tracing::info!(error = %e, "pipeline blobs: the driver refused a blob (another driver or card, or another description): its pipeline is made without it and the blob replaced; the summary line counts them by code");
                     }
+                    say_refusal(store, name, e.code().0);
                     ("its blob was refused", true, Without::Refused(e.code().0))
                 }
             }
@@ -746,15 +1072,18 @@ pub(super) fn make<T>(
             ("its blob was damaged", true, Without::Damaged)
         }
     };
+    let _ = take_handed();
     let began = Instant::now();
     let made = create(None)?;
     let took = began.elapsed();
     STATS.without.add(took);
+    // Leonida: what this making handed the driver, kept with its blob.
+    let handed = take_handed();
     let asked = Instant::now();
     let blob = blob_of(&made);
     STATS.get_blob.add(asked.elapsed());
     let kept = match blob {
-        Ok(blob) if !blob.is_empty() => store.keep(name, Arc::from(blob), replace, shape),
+        Ok(blob) if !blob.is_empty() => store.keep(name, Arc::from(blob), replace, shape, handed),
         Ok(_) => {
             STATS.no_blob.fetch_add(1, Ordering::Relaxed);
             false
@@ -885,7 +1214,7 @@ mod tests {
     fn the_writer_renames_a_whole_file_and_keeps_what_is_there() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(Some(dir.path().to_owned()));
-        assert!(store.keep(NAME, Arc::from(&b"first"[..]), false, None));
+        assert!(store.keep(NAME, Arc::from(&b"first"[..]), false, None, None));
         written(dir.path(), NAME, b"first");
         assert!(store.has(NAME));
         // No temporary file is left beside it.
@@ -900,10 +1229,10 @@ mod tests {
             assert!(began.elapsed() < Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(5));
         }
-        store.keep(NAME, Arc::from(&b"second"[..]), false, None);
+        store.keep(NAME, Arc::from(&b"second"[..]), false, None, None);
         assert!(flush(Duration::from_secs(10)));
         assert_eq!(std::fs::read(file_of(dir.path(), NAME)).unwrap(), file_bytes(b"first"));
-        store.keep(NAME, Arc::from(&b"third"[..]), true, None);
+        store.keep(NAME, Arc::from(&b"third"[..]), true, None, None);
         written(dir.path(), NAME, b"third");
     }
 
@@ -912,7 +1241,7 @@ mod tests {
         // No folder: the blob only ever waits.
         let store = Store::new(None);
         assert!(!store.has(NAME));
-        store.keep(NAME, Arc::from(&b"kept"[..]), false, None);
+        store.keep(NAME, Arc::from(&b"kept"[..]), false, None, None);
         assert!(store.has(NAME));
         assert!(matches!(store.read(NAME), Found::Blob(b) if &*b == b"kept"));
     }
@@ -1136,7 +1465,7 @@ mod tests {
     fn the_writer_lists_what_it_wrote_and_temporaries_of_others_go() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(Some(dir.path().to_owned()));
-        assert!(store.keep(NAME, Arc::from(&b"listed"[..]), false, Some([7; 16])));
+        assert!(store.keep(NAME, Arc::from(&b"listed"[..]), false, Some([7; 16]), None));
         written(dir.path(), NAME, b"listed");
         assert!(flush(Duration::from_secs(10)));
         let began = Instant::now();
@@ -1157,5 +1486,264 @@ mod tests {
         assert!(!theirs.exists());
         assert!(mine.exists());
         assert!(file_of(dir.path(), NAME).is_file());
+    }
+
+    /// The prints of one part alone.
+    fn print_of<T: std::fmt::Debug>(part: &T) -> Prints {
+        let mut p = Printer::new();
+        p.plain(part);
+        p.finish(0)
+    }
+
+    /// Leonida: the padding bytes of a part copied whole from the title (a blend target's three
+    /// after its write mask, the depth-stencil state's two after its stencil masks) change the
+    /// raw print and leave the canonical one; a value changes both.
+    #[test]
+    fn padding_changes_the_raw_print_and_not_the_canonical_one() {
+        use std::mem::offset_of;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_BLEND_DESC, D3D12_DEPTH_STENCIL_DESC, D3D12_RENDER_TARGET_BLEND_DESC,
+        };
+        let mask = offset_of!(D3D12_RENDER_TARGET_BLEND_DESC, RenderTargetWriteMask);
+        assert_eq!(size_of::<D3D12_RENDER_TARGET_BLEND_DESC>(), mask + 4);
+        // SAFETY: plain data, every byte zero (padding included).
+        let a: D3D12_BLEND_DESC = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
+        let mut b: D3D12_BLEND_DESC = unsafe { std::mem::zeroed() };
+        let pad = offset_of!(D3D12_BLEND_DESC, RenderTarget) + mask + 1;
+        // SAFETY: a padding byte inside `b`.
+        unsafe { std::ptr::from_mut(&mut b).cast::<u8>().add(pad).write(0xa5) };
+        let (pa, pb) = (print_of(&a), print_of(&b));
+        assert_ne!(pa.raw, pb.raw);
+        assert_eq!(pa.canon, pb.canon);
+        // SAFETY: as above.
+        let mut c: D3D12_BLEND_DESC = unsafe { std::mem::zeroed() };
+        c.RenderTarget[3].BlendEnable = true.into();
+        let pc = print_of(&c);
+        assert_ne!(pa.raw, pc.raw);
+        assert_ne!(pa.canon, pc.canon);
+
+        let masks = offset_of!(D3D12_DEPTH_STENCIL_DESC, StencilWriteMask);
+        assert_eq!(offset_of!(D3D12_DEPTH_STENCIL_DESC, FrontFace), masks + 3);
+        // SAFETY: as above.
+        let a: D3D12_DEPTH_STENCIL_DESC = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
+        let mut b: D3D12_DEPTH_STENCIL_DESC = unsafe { std::mem::zeroed() };
+        // SAFETY: a padding byte inside `b`.
+        unsafe {
+            std::ptr::from_mut(&mut b)
+                .cast::<u8>()
+                .add(masks + 2)
+                .write(0x5a)
+        };
+        let (pa, pb) = (print_of(&a), print_of(&b));
+        assert_ne!(pa.raw, pb.raw);
+        assert_eq!(pa.canon, pb.canon);
+    }
+
+    /// Leonida: a NaN's payload or sign in the rasterizer's floats changes the raw print and
+    /// leaves the canonical one; a number in their place changes both.
+    #[test]
+    fn a_nan_payload_changes_the_raw_print_and_not_the_canonical_one() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RASTERIZER_DESC;
+        let clamp = |bits: u32| D3D12_RASTERIZER_DESC {
+            DepthBiasClamp: f32::from_bits(bits),
+            ..Default::default()
+        };
+        let quiet = print_of(&clamp(0x7fc0_0000));
+        let payload = print_of(&clamp(0x7fc0_0001));
+        let negative = print_of(&clamp(0xffc0_0000));
+        assert_ne!(quiet.raw, payload.raw);
+        assert_ne!(quiet.raw, negative.raw);
+        assert_eq!(quiet.canon, payload.canon);
+        assert_eq!(quiet.canon, negative.canon);
+        let one = print_of(&clamp(0x3f80_0000));
+        assert_ne!(one.raw, quiet.raw);
+        assert_ne!(one.canon, quiet.canon);
+    }
+
+    /// Leonida: bytes a description points at are hashed by content, the same in both prints;
+    /// the samplers print is 0 without static samplers and follows the places and the fixed list.
+    #[test]
+    fn pointed_bytes_count_by_content_and_samplers_by_places() {
+        let print = |bytes: &[u8]| {
+            let mut p = Printer::new();
+            p.bytes(bytes);
+            p.finish(0)
+        };
+        let code = vec![1u8, 2, 3];
+        assert_eq!(print(&code), print(&code.clone()));
+        let other = print(&[1, 2, 4]);
+        assert_ne!(print(&code).raw, other.raw);
+        assert_ne!(print(&code).canon, other.canon);
+        assert_eq!(samplers_print(0, b"", 25), 0);
+        let some = samplers_print(2, b"places 1 2", 25);
+        assert_ne!(some, 0);
+        assert_eq!(samplers_print(2, b"places 1 2", 25), some);
+        assert_ne!(samplers_print(2, b"places 2 1", 25), some);
+        assert_ne!(samplers_print(2, b"places 1 2", 0), some);
+    }
+
+    /// Leonida: a written blob's prints go on its index line after the three words earlier builds
+    /// wrote and read back; a line without them (an older build's) reads as unknown, and the last
+    /// line of a name is its blob's.
+    #[test]
+    fn a_blobs_prints_round_trip_through_its_index_line() {
+        let p = Prints {
+            raw: 0x0123_4567_89ab_cdef,
+            canon: 1,
+            samplers: 0,
+        };
+        let line = index_line(NAME, &[7; 16], 42, Some(p));
+        assert_eq!(
+            line,
+            format!(
+                "{NAME} {} 42 raw=0123456789abcdef canon=0000000000000001 samplers=0000000000000000\n",
+                hex(&[7; 16])
+            )
+        );
+        let old = index_line("aaaa", &[1; 16], 41, None);
+        assert_eq!(old, format!("aaaa {} 41\n", hex(&[1; 16])));
+        let read = written_prints_in(&format!("{old}{line}not a line\n"));
+        assert_eq!(read.get(NAME), Some(&Some(p)));
+        assert_eq!(read.get("aaaa"), Some(&None));
+        let again = index_line(NAME, &[7; 16], 43, None);
+        assert_eq!(
+            written_prints_in(&format!("{line}{again}")).get(NAME),
+            Some(&None)
+        );
+        // Earlier builds' reader takes the first three words only.
+        let (n, _) = elsewhere(&line, "99", &[([7; 16], "other".to_owned())]);
+        assert_eq!(n, 1);
+    }
+
+    /// Leonida: what a refusal line says: each print now and at the writing, and which one
+    /// differs first (sampler places, then values, then padding or NaN payloads).
+    #[test]
+    fn a_refusal_line_says_what_differs_since_the_writing() {
+        let code = E_INVALIDARG.0;
+        let then = Prints {
+            raw: 0xa,
+            canon: 0xb,
+            samplers: 0,
+        };
+        assert_eq!(
+            refusal_line(code, Some(Prints { raw: 0xc, ..then }), Some(then)),
+            RefusalLine {
+                code: "0x80070057".to_owned(),
+                raw: "differs: now 000000000000000c, at write 000000000000000a".to_owned(),
+                canon: "same 000000000000000b".to_owned(),
+                samplers: "same none".to_owned(),
+                verdict: "padding or NaN payload differs",
+            }
+        );
+        let verdict =
+            |now: Prints, then: Option<Prints>| refusal_line(code, Some(now), then).verdict;
+        let values = Prints {
+            raw: 0xc,
+            canon: 0xd,
+            ..then
+        };
+        assert_eq!(
+            verdict(values, Some(then)),
+            "description values differ under one name"
+        );
+        let placed = Prints {
+            samplers: 0x5,
+            ..then
+        };
+        let moved = Prints {
+            samplers: 0x6,
+            ..placed
+        };
+        assert_eq!(verdict(moved, Some(placed)), "static sampler places differ");
+        assert_eq!(
+            verdict(then, Some(then)),
+            "same description, no static samplers: driver side"
+        );
+        assert_eq!(
+            verdict(placed, Some(placed)),
+            "same description and sampler places as named: driver side, or the places the driver gave"
+        );
+        let unknown = refusal_line(code, Some(then), None);
+        assert_eq!(unknown.raw, "now 000000000000000a, at write unknown");
+        assert_eq!(unknown.verdict, "unknown: written by an older build");
+        assert_eq!(
+            refusal_line(code, None, Some(then)).verdict,
+            "unknown: not measured now"
+        );
+        assert_eq!(REFUSALS_LISTED, 100);
+        assert_eq!(say(REFUSALS_LISTED, REFUSALS_LISTED), Say::Line);
+        assert_eq!(say(REFUSALS_LISTED + 1, REFUSALS_LISTED), Say::NotListed);
+        assert_eq!(say(REFUSALS_LISTED + 2, REFUSALS_LISTED), Say::Nothing);
+    }
+
+    /// Leonida: a blob kept after a making carries the prints that making handed the driver to
+    /// its index line; a later run finds them, and a refusal there compares them with its own
+    /// (and is said: counted).
+    #[test]
+    fn a_refusal_finds_the_prints_of_the_blobs_writing() {
+        let _ = take_handed();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(Some(dir.path().to_owned()));
+        let at_write = Prints {
+            raw: 1,
+            canon: 2,
+            samplers: 3,
+        };
+        let made = |store: &Store, now: Prints, own: &'static [u8]| {
+            make(
+                store,
+                NAME,
+                Some([7; 16]),
+                |blob| {
+                    note_handed(now);
+                    match blob {
+                        Some(b) if b != own => Err(E_INVALIDARG.into()),
+                        _ => Ok(()),
+                    }
+                },
+                |_| Ok(own.to_vec()),
+            )
+            .unwrap()
+        };
+        made(&store, at_write, b"driver A");
+        let began = Instant::now();
+        while !std::fs::read_to_string(dir.path().join(INDEX))
+            .unwrap_or_default()
+            .contains("raw=")
+        {
+            assert!(
+                began.elapsed() < Duration::from_secs(10),
+                "no prints in the index"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let later = Store::new(Some(dir.path().to_owned()));
+        assert_eq!(later.written_prints(NAME), Some(at_write));
+        assert_eq!(
+            later.written_prints("ffffffffffffffffffffffffffffffff"),
+            None
+        );
+        assert_eq!(Store::new(None).written_prints(NAME), None);
+        // The refusal's own prints are those its making handed the driver.
+        let now = Prints { raw: 9, ..at_write };
+        note_handed(now);
+        assert_eq!(
+            refusal_of(&later, NAME, E_INVALIDARG.0),
+            refusal_line(E_INVALIDARG.0, Some(now), Some(at_write))
+        );
+        assert_eq!(take_handed(), None);
+        // A refusal in `make` is said.
+        let before = REFUSALS_SAID.load(Ordering::Relaxed);
+        let (_, came) = made(&Store::new(Some(dir.path().to_owned())), now, b"driver B");
+        assert!(matches!(
+            came,
+            Came::Made {
+                why: "its blob was refused",
+                ..
+            }
+        ));
+        assert!(REFUSALS_SAID.load(Ordering::Relaxed) > before);
     }
 }

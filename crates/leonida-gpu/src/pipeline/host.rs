@@ -15,6 +15,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::PCSTR;
 
+use super::blobs::{Printer, Prints};
 use super::{Shader, Translated};
 use crate::host::host;
 
@@ -846,8 +847,21 @@ impl HostPipeline {
                 return None;
             }
         };
+        // Leonida: the samplers print and the root signature's own bytes, for the prints of what
+        // is handed to the driver (`super::blobs::Prints`).
+        let primed = if samplers.is_empty() {
+            0
+        } else {
+            super::samplers::primed()
+        };
+        let samplers_print = super::blobs::samplers_print(samplers.len(), &places, primed);
+        let root_len = root_blob.len();
         // Only names the cached blobs from here on.
         root_blob.extend(places);
+        let handed = Handed {
+            root: &root_blob[..root_len],
+            samplers: samplers_print,
+        };
         let code = |i: usize| {
             stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
                 D3D12_SHADER_BYTECODE::default(),
@@ -876,7 +890,13 @@ impl HostPipeline {
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |cached| unsafe {
-                    host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                    let d = with_cached(&desc, cached, |d, c| d.CachedPSO = c);
+                    let made = host.device.CreateComputePipelineState(&*d);
+                    // Leonida: what was handed, when its blob is to be kept or was refused.
+                    if cached.is_none() || made.is_err() {
+                        super::blobs::note_handed(compute_prints(&d, handed));
+                    }
+                    made
                 },
             );
             let pso = match made {
@@ -936,7 +956,7 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let pso = match mesh_pipeline(&host.device, &root, [code(0), code(1)], g, sample_mask, depth_bounds, &name, handed) {
                 Ok(pso) => pso,
                 // Its blob is on disk, or it is named only: not made now (`super::library::naming`).
                 Err(_) if super::library::naming() => return None,
@@ -1019,14 +1039,27 @@ impl HostPipeline {
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
-                return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
+                return graphics_depth_bounds_pipeline(
+                    &host.device,
+                    &root,
+                    desc,
+                    g.depth1(),
+                    name,
+                    handed,
+                );
             }
             super::library::pipeline(
                 Some(name),
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |cached| unsafe {
-                    host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
+                    let d = with_cached(desc, cached, |d, c| d.CachedPSO = c);
+                    let made = host.device.CreateGraphicsPipelineState(&*d);
+                    // Leonida: what was handed, when its blob is to be kept or was refused.
+                    if cached.is_none() || made.is_err() {
+                        super::blobs::note_handed(graphics_prints(&d, handed));
+                    }
+                    made
                 },
             )
         };
@@ -1156,15 +1189,121 @@ fn with_cached<D>(
     copy
 }
 
+/// Leonida: what a pipeline's making hands the driver besides its description's own parts, for
+/// its prints (`super::blobs::Prints`): its root signature's serialized bytes (without the
+/// sampler places its blob's name adds) and its samplers print (`super::blobs::samplers_print`).
+#[derive(Clone, Copy)]
+struct Handed<'a> {
+    root: &'a [u8],
+    samplers: u64,
+}
+
+/// Leonida: the code `code` points at, by content.
+///
+/// # Safety
+/// `code` points at live bytes, or nowhere.
+unsafe fn code_part(p: &mut Printer, code: &D3D12_SHADER_BYTECODE) {
+    let bytes = if code.pShaderBytecode.is_null() {
+        &[][..]
+    } else {
+        // SAFETY: the caller's.
+        unsafe {
+            std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength)
+        }
+    };
+    p.bytes(bytes);
+}
+
+/// Leonida: the input elements `layout` points at: each one's name by content and its other
+/// fields (an element has no padding).
+///
+/// # Safety
+/// `layout` points at live elements, their names at live strings.
+unsafe fn inputs_part(p: &mut Printer, layout: &D3D12_INPUT_LAYOUT_DESC) {
+    let elements = if layout.pInputElementDescs.is_null() {
+        &[][..]
+    } else {
+        // SAFETY: the caller's.
+        unsafe {
+            std::slice::from_raw_parts(layout.pInputElementDescs, layout.NumElements as usize)
+        }
+    };
+    p.plain(&layout.NumElements);
+    for e in elements {
+        let name = if e.SemanticName.is_null() {
+            &[][..]
+        } else {
+            // SAFETY: the caller's.
+            unsafe { CStr::from_ptr(e.SemanticName.0.cast()).to_bytes() }
+        };
+        p.bytes(name);
+        p.plain(&[
+            e.SemanticIndex,
+            e.Format.0 as u32,
+            e.InputSlot,
+            e.AlignedByteOffset,
+            e.InputSlotClass.0 as u32,
+            e.InstanceDataStepRate,
+        ]);
+    }
+}
+
+/// Leonida: the prints of a graphics description as it is handed to the driver: each part
+/// where it lies in it, what its pointers point at by content, its cached blob left out.
+///
+/// # Safety
+/// `d` points at live code and input elements.
+unsafe fn graphics_prints(d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, h: Handed) -> Prints {
+    let mut p = Printer::new();
+    p.bytes(h.root);
+    for code in [&d.VS, &d.PS, &d.DS, &d.HS, &d.GS] {
+        // SAFETY: the caller's.
+        unsafe { code_part(&mut p, code) };
+    }
+    let out = &d.StreamOutput;
+    p.plain(&[out.NumEntries, out.NumStrides, out.RasterizedStream]);
+    p.plain(&d.BlendState);
+    p.plain(&d.SampleMask);
+    p.plain(&d.RasterizerState);
+    p.plain(&d.DepthStencilState);
+    // SAFETY: the caller's.
+    unsafe { inputs_part(&mut p, &d.InputLayout) };
+    p.plain(&d.IBStripCutValue);
+    p.plain(&d.PrimitiveTopologyType);
+    p.plain(&d.NumRenderTargets);
+    p.plain(&d.RTVFormats);
+    p.plain(&d.DSVFormat);
+    p.plain(&d.SampleDesc);
+    p.plain(&d.NodeMask);
+    p.plain(&d.Flags);
+    p.finish(h.samplers)
+}
+
+/// Leonida: as [`graphics_prints`], for a compute description.
+///
+/// # Safety
+/// `d` points at live code.
+unsafe fn compute_prints(d: &D3D12_COMPUTE_PIPELINE_STATE_DESC, h: Handed) -> Prints {
+    let mut p = Printer::new();
+    p.bytes(h.root);
+    // SAFETY: the caller's.
+    unsafe { code_part(&mut p, &d.CS) };
+    p.plain(&d.NodeMask);
+    p.plain(&d.Flags);
+    p.finish(h.samplers)
+}
+
 /// A stream subobject: its type, then its description, pointer-aligned.
 #[repr(C, align(8))]
 struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
 
 // Leonida (this base): no `kind` (beta's blobs counted by kind; Mandy's `library::pipeline` does not).
+// Leonida: `prints`, of the stream as it is handed (`super::blobs::note_handed`).
 fn stream_pipeline<S>(
     device: &ID3D12Device,
     stream: &mut S,
     name: &str,
+    prints: impl Fn(&S) -> Prints,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     /// The stream with a cached pipeline after its subobjects
@@ -1189,8 +1328,13 @@ fn stream_pipeline<S>(
     super::library::pipeline(
         Some(name),
         |cached| match cached {
-            // SAFETY: the stream holds whole subobjects pointing at live data.
-            None => unsafe { device.CreatePipelineState(&desc) },
+            None => {
+                // SAFETY: the stream holds whole subobjects pointing at live data.
+                let made = unsafe { device.CreatePipelineState(&desc) };
+                // Leonida: what was handed, its blob to be kept.
+                super::blobs::note_handed(prints(&*stream));
+                made
+            }
             Some(_) => {
                 let mut with = Cached {
                     // SAFETY: subobjects of plain data and borrowed
@@ -1203,7 +1347,12 @@ fn stream_pipeline<S>(
                     pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
                 };
                 // SAFETY: as above; the cached blob outlives the call.
-                unsafe { device.CreatePipelineState(&desc) }
+                let made = unsafe { device.CreatePipelineState(&desc) };
+                // Leonida: what was handed, its blob refused.
+                if made.is_err() {
+                    super::blobs::note_handed(prints(&*with.stream));
+                }
+                made
             }
         },
     )
@@ -1236,6 +1385,7 @@ fn graphics_depth_bounds_pipeline(
     d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
     depth: D3D12_DEPTH_STENCIL_DESC1,
     name: &str,
+    handed: Handed,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     #[repr(C)]
@@ -1278,15 +1428,42 @@ fn graphics_depth_bounds_pipeline(
         dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, d.DSVFormat),
         samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, d.SampleDesc),
     };
+    // Leonida: the stream's parts as handed, for its prints (`super::blobs::Prints`).
+    // SAFETY: the stream points at live code and input elements while it is handed.
+    let parts = |s: &Stream, p: &mut Printer| unsafe {
+        p.bytes(handed.root);
+        code_part(p, &s.vs.1);
+        code_part(p, &s.ps.1);
+        p.plain(&s.blend.1);
+        p.plain(&s.mask.1);
+        p.plain(&s.raster.1);
+        p.plain(&s.depth.1);
+        inputs_part(p, &s.input.1);
+        p.plain(&s.strip_cut.1);
+        p.plain(&s.topology.1);
+        p.plain(&s.targets.1);
+        p.plain(&s.dsv.1);
+        p.plain(&s.samples.1);
+    };
     if d.GS.pShaderBytecode.is_null() {
         let mut stream = base;
-        stream_pipeline(device, &mut stream, name)
+        stream_pipeline(device, &mut stream, name, |s: &Stream| {
+            let mut p = Printer::new();
+            parts(s, &mut p);
+            p.finish(handed.samplers)
+        })
     } else {
         let mut stream = StreamGs {
             base,
             gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, d.GS),
         };
-        stream_pipeline(device, &mut stream, name)
+        stream_pipeline(device, &mut stream, name, |s: &StreamGs| {
+            let mut p = Printer::new();
+            parts(&s.base, &mut p);
+            // SAFETY: as above.
+            unsafe { code_part(&mut p, &s.gs.1) };
+            p.finish(handed.samplers)
+        })
     }
 }
 
@@ -1297,15 +1474,17 @@ fn graphics_depth_bounds_pipeline(
 /// mesh shader but the debug layer wants to agree with the shader (1323).
 /// The translation makes triangle mesh shaders only (`mesh_prologue`
 /// refuses others).
+///
+/// Leonida: `[ms, ps]`, its two stages' code, in one argument beside `handed` (for the prints).
 fn mesh_pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
-    ms: D3D12_SHADER_BYTECODE,
-    ps: D3D12_SHADER_BYTECODE,
+    [ms, ps]: [D3D12_SHADER_BYTECODE; 2],
     g: &GraphicsState,
     sample_mask: u32,
     depth_bounds: bool,
     name: &str,
+    handed: Handed,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     #[repr(C)]
@@ -1321,6 +1500,25 @@ fn mesh_pipeline(
         dsv: Sub<DXGI_FORMAT>,
         samples: Sub<DXGI_SAMPLE_DESC>,
         topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
+    }
+    /// Leonida: the stream's parts as handed, its prints (`super::blobs::Prints`).
+    fn prints<D: std::fmt::Debug>(s: &Stream<D>, handed: Handed) -> Prints {
+        let mut p = Printer::new();
+        p.bytes(handed.root);
+        // SAFETY: the stream points at live code while it is handed.
+        unsafe {
+            code_part(&mut p, &s.ms.1);
+            code_part(&mut p, &s.ps.1);
+        }
+        p.plain(&s.blend.1);
+        p.plain(&s.mask.1);
+        p.plain(&s.raster.1);
+        p.plain(&s.depth.1);
+        p.plain(&s.targets.1);
+        p.plain(&s.dsv.1);
+        p.plain(&s.samples.1);
+        p.plain(&s.topology.1);
+        p.finish(handed.samplers)
     }
     let build = |depth: Sub<_>| {
         let mut stream = Stream {
@@ -1339,7 +1537,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name)
+        stream_pipeline(device, &mut stream, name, |s| prints(s, handed))
     };
     if depth_bounds {
         let mut stream = Stream {
@@ -1358,7 +1556,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name)
+        stream_pipeline(device, &mut stream, name, |s| prints(s, handed))
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }

@@ -175,6 +175,24 @@ fn encode(places: &[(u32, Option<u128>)]) -> Vec<u8> {
     name
 }
 
+/// Leonida: how many samplers [`prime`] made first, in their fixed order, this run: all of
+/// [`TITLE`], or none (not NVIDIA, Wine, one refused, or not primed yet). For the samplers print
+/// of a blob (`super::blobs::samplers_print`).
+pub(crate) fn primed() -> usize {
+    MADE.get().map_or(0, |made| {
+        primed_in(&made.lock().unwrap_or_else(|e| e.into_inner()).samplers)
+    })
+}
+
+/// [`primed`] of the samplers made, by place.
+fn primed_in(made: &[Words]) -> usize {
+    if made.starts_with(&TITLE) {
+        TITLE.len()
+    } else {
+        0
+    }
+}
+
 /// A number of this run's own.
 fn run() -> u128 {
     static RUN: OnceLock<u128> = OnceLock::new();
@@ -251,6 +269,21 @@ mod tests {
             min_lod: f32::from_bits(w[8]),
             max_lod: f32::from_bits(w[9]),
         }
+    }
+
+    /// Leonida: how many samplers [`prime`] made first in their fixed order: all of [`TITLE`]
+    /// when its list starts with them (unlisted ones appended after), else none.
+    #[test]
+    fn the_fixed_list_counts_only_when_made_whole_and_first() {
+        assert_eq!(primed_in(&TITLE), TITLE.len());
+        let mut later = TITLE.to_vec();
+        later.push([0x15, 0x2, 0x2, 0x2, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000]);
+        assert_eq!(primed_in(&later), TITLE.len());
+        assert_eq!(primed_in(&TITLE[..3]), 0);
+        assert_eq!(primed_in(&[]), 0);
+        let mut swapped = TITLE.to_vec();
+        swapped.swap(0, 1);
+        assert_eq!(primed_in(&swapped), 0);
     }
 
     #[test]

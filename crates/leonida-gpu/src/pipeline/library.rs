@@ -434,7 +434,8 @@ impl Kept {
         if let Ok(blob) = super::blobs::blob_of(pso).map(Vec::into_boxed_slice)
             && !blob.is_empty()
         {
-            self.0.keep(name, std::sync::Arc::from(blob), true, None);
+            self.0
+                .keep(name, std::sync::Arc::from(blob), true, None, None);
         }
     }
 }

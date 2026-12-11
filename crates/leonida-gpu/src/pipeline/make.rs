@@ -1524,27 +1524,15 @@ fn made_without_line(made: &super::blobs::MadeWithout, whole: Duration) -> MadeW
 /// Leonida: the title threads' makings without a usable blob listed by name, at most.
 const MADE_WITHOUT_LISTED: u32 = 100;
 
-/// Leonida: how [`make_here`] says a making without a usable blob ([`say_made_without`]).
-#[derive(Debug, PartialEq, Eq)]
-enum SayWithout {
-    /// Its own line ([`made_without_line`]).
-    Line,
-    /// The line that says further ones are not listed.
-    NotListed,
-    /// Nothing: counted in the pipeline blobs summary line only.
-    Nothing,
-}
+/// Leonida: how [`make_here`] says a making without a usable blob ([`say_made_without`]): its
+/// own line ([`made_without_line`]), the notice that further ones are not listed, or nothing
+/// (counted in the pipeline blobs summary line only).
+type SayWithout = super::blobs::Say;
 
 /// Leonida: how [`make_here`] says the `n`th making without a usable blob (from 1): a line each
 /// up to [`MADE_WITHOUT_LISTED`], one notice after them, then nothing.
 fn say_made_without(n: u32) -> SayWithout {
-    if n <= MADE_WITHOUT_LISTED {
-        SayWithout::Line
-    } else if n == MADE_WITHOUT_LISTED + 1 {
-        SayWithout::NotListed
-    } else {
-        SayWithout::Nothing
-    }
+    super::blobs::say(n, MADE_WITHOUT_LISTED)
 }
 
 /// In-play creations of one kind (from its blob or made without one): how many, their total and longest time.
