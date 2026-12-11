@@ -352,6 +352,17 @@ pub(crate) enum N {
     Carries,
     Carried,
     CarriesInPlace,
+    /// Entries made due again by a moved count (a `Lasts::Counts` entry not
+    /// due already, when the buffers' or the textures' bits emptied), and
+    /// those of them due only because the other sort's count moved (a
+    /// texture entry with only buffers emptied, a buffer entry with only
+    /// textures emptied): the ones a `Lasts` split by sort would not owe.
+    DueByCounts,
+    DueByOtherSort,
+    /// Rebuilds from the list before (`Carries`) in which every entry was
+    /// carried (so no word was written), and the entries in those.
+    AllCarried,
+    AllCarriedEntries,
     /// Diagnostics builds' check: carried entries
     /// whose word was found again as a build finds it, and those found
     /// another.
@@ -429,6 +440,12 @@ pub(crate) fn add(n: N, by: u64) {
     });
 }
 
+/// Whether [`add`] counts (a report is printed): for a caller that does
+/// work only to count.
+pub(crate) fn counting() -> bool {
+    cfg!(feature = "diagnostics") || crate::cardzones::times()
+}
+
 /// The counts since the last call with `seen`, per frame.
 fn since(seen: &Mutex<[u64; COUNTS]>, frames: f64) -> [f64; COUNTS] {
     let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
@@ -453,7 +470,9 @@ fn text(v: &[f64; COUNTS]) -> String {
          chunk; {:.1} draws or dispatches dropped for a table nothing described; {:.1} fills whose layout has +10 or +12 \
          set; {:.0} transient lists built from the list of the fill before at their root slot, {:.0} entries carried \
          from it, {:.0} of those lists in its place (no word changed); root arguments at a bind, sent and not sent as \
-         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}{}",
+         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}; \
+         entries made due again by a moved count {:.0}, {:.0} of them only by the other sort's count; rebuilds from \
+         the list before with every entry carried {:.0} ({:.0} entries){}",
         at(N::Fills),
         at(N::BuiltTransient),
         at(N::BuiltPersistent),
@@ -480,6 +499,10 @@ fn text(v: &[f64; COUNTS]) -> String {
         at(N::RootViewsSame),
         at(N::RootConstants),
         at(N::RootConstantsSame),
+        at(N::DueByCounts),
+        at(N::DueByOtherSort),
+        at(N::AllCarried),
+        at(N::AllCarriedEntries),
         carry_check_text(v),
     )
 }

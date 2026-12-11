@@ -5849,6 +5849,7 @@ impl State {
             // draws recorded before read that list where it lies).
             let mut changed = !from_before;
             let (mut carried, mut next_bytes) = (0u64, 0);
+            let mut due = DueCount::new(built.counts, now);
             built.found.clear();
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
@@ -5876,6 +5877,9 @@ impl State {
                     Some(old) if carries(old) => {
                         #[cfg(feature = "diagnostics")]
                         self.carry_checked(list, title(k), host, heap_key, staged_here, handle(k), old, built.words[k as usize], was_bytes);
+                        if emptied && old & OWED == 0 && Lasts::of(old) == Lasts::Counts {
+                            due.entry(handle(k));
+                        }
                         built.entries[i] = match Lasts::of(old) {
                             Lasts::Counts if emptied => old | OWED,
                             Lasts::Opening if opened => old | OWED,
@@ -5927,6 +5931,11 @@ impl State {
             tablefill::add(N::Carries, 1);
             tablefill::add(N::Carried, carried);
             tablefill::add(N::CarriesInPlace, u64::from(!changed));
+            due.add();
+            if carried == built.entries.len() as u64 {
+                tablefill::add(N::AllCarried, 1);
+                tablefill::add(N::AllCarriedEntries, carried);
+            }
             // (The work owed by the carried entries this stage reads: below,
             // as a standing list's; not that of the entries found anew,
             // whose work this build did.)
@@ -5980,13 +5989,18 @@ impl State {
             if opened {
                 tablefill::add(N::Opened, 1);
             }
+            let mut due = DueCount::new(built.counts, now);
             for e in &mut built.entries {
+                if emptied && *e & OWED == 0 && Lasts::of(*e) == Lasts::Counts {
+                    due.entry(handle(*e & tablefill::INDEX));
+                }
                 match Lasts::of(*e) {
                     Lasts::Counts if emptied => *e |= OWED,
                     Lasts::Opening if opened => *e |= OWED,
                     _ => {}
                 }
             }
+            due.add();
             built.owe();
             built.counts = now;
         }
@@ -7497,6 +7511,54 @@ fn walked(entry: u32, found: &Entry) -> u32 {
         | (found.lasts as u32) << LASTS_SHIFT
 }
 
+/// Counts, for the report, the entries a moved count makes due again and
+/// those due only because the other sort's count moved (`N::DueByCounts`,
+/// `N::DueByOtherSort`). Does nothing unless the report is printed.
+struct DueCount {
+    on: bool,
+    buffers: bool,
+    textures: bool,
+    due: u64,
+    other: u64,
+}
+
+/// Whether an entry of a sort (`texture`) is due again only because the
+/// other sort's count moved.
+fn due_by_other_sort(buffers_moved: bool, textures_moved: bool, texture: bool) -> bool {
+    buffers_moved != textures_moved && texture != textures_moved
+}
+
+impl DueCount {
+    fn new(before: Counts, now: Counts) -> DueCount {
+        DueCount {
+            on: crate::tablefill::counting(),
+            buffers: before.buffers != now.buffers,
+            textures: before.textures != now.textures,
+            due: 0,
+            other: 0,
+        }
+    }
+
+    /// An entry whose record is at `handle` becomes due.
+    fn entry(&mut self, handle: u64) {
+        if !self.on {
+            return;
+        }
+        self.due += 1;
+        if self.buffers != self.textures {
+            let texture = crate::descriptor::view(handle).is_some_and(|v| crate::descriptor::host::is_texture_view(&v));
+            self.other += u64::from(due_by_other_sort(self.buffers, self.textures, texture));
+        }
+    }
+
+    fn add(&self) {
+        if self.due != 0 {
+            crate::tablefill::add(crate::tablefill::N::DueByCounts, self.due);
+            crate::tablefill::add(crate::tablefill::N::DueByOtherSort, self.other);
+        }
+    }
+}
+
 impl Built {
     /// Sets `owed` and `owing` by the entries that are [`OWED`].
     fn owe(&mut self) {
@@ -8190,6 +8252,24 @@ mod fixed_state_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sort rule of the due-by-other-sort counter: only an entry whose
+    /// sort did not move, while the other did, is counted.
+    #[test]
+    fn due_by_other_sort_counts_only_the_unmoved_sort() {
+        // (buffers moved, textures moved, entry is a texture) -> counted
+        for (b, t, texture, want) in [
+            (true, false, true, true),
+            (true, false, false, false),
+            (false, true, false, true),
+            (false, true, true, false),
+            (true, true, true, false),
+            (true, true, false, false),
+            (false, false, true, false),
+        ] {
+            assert_eq!(due_by_other_sort(b, t, texture), want, "b={b} t={t} texture={texture}");
+        }
+    }
 
     /// Valid draws keep the exact products the unchecked code computed:
     /// `rects * 3 * stride` (vertices) and `rects * 6 * stride` (scratch).
