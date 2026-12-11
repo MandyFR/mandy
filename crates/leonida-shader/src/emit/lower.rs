@@ -8685,7 +8685,7 @@ impl<'a> Lower<'a> {
                             }
                         };
                         let x = self.s.m.extract(c, row, (byte >> 2) & 3);
-                        self.as_int(x)
+                        if super::shader::uniform_words() { x } else { self.as_int(x) }
                     }
                     None => {
                         let off = self.s.m.i32(4 * k);
@@ -9873,8 +9873,36 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let zero = self.s.m.i32(0);
         let (in_heap, slot, offset) = self.in_heap(entry);
-        let at = self.s.m.select(c, in_heap, offset, zero);
-        let h = self.s.heap_handle(c, slot, false, per_lane, (11, 0));
+        let (h, at) = if super::shader::uniform_words() {
+            // A constant buffer view: the window their offset lies in, or
+            // the slot behind the one the entry names; the null one for an
+            // entry outside the single slots, which names no place for
+            // constants (the slot behind it may show anything).
+            use super::shader::{CONSTANT_WINDOW, SINGLE_SLOTS, constant_window_slot, heap_view_slot, null_constants_slot};
+            let [log, inside, first, one, singles, count, null] = [
+                CONSTANT_WINDOW.trailing_zeros(),
+                CONSTANT_WINDOW - 1,
+                constant_window_slot(),
+                1,
+                heap_view_slot(),
+                SINGLE_SLOTS,
+                null_constants_slot(),
+            ]
+            .map(|k| self.s.m.i32(k));
+            let window = self.s.m.bin(c, Bin::LShr, offset, log);
+            let window = self.s.m.bin(c, Bin::Add, window, first);
+            let behind = self.s.m.bin(c, Bin::Add, entry, one);
+            let place = self.s.m.bin(c, Bin::Sub, entry, singles);
+            let placed = self.s.m.cmp(c, pred::IULT, place, count);
+            let behind = self.s.m.select(c, placed, behind, null);
+            let slot = self.s.m.select(c, in_heap, window, behind);
+            let offset = self.s.m.bin(c, Bin::And, offset, inside);
+            let at = self.s.m.select(c, in_heap, offset, zero);
+            (self.s.heap_handle(c, slot, false, per_lane, (13, 0x1_0000)), at)
+        } else {
+            let at = self.s.m.select(c, in_heap, offset, zero);
+            (self.s.heap_handle(c, slot, false, per_lane, (11, 0)), at)
+        };
         if let Source::Loaded { load, first } = src {
             self.constants.insert((c, *load, *first), (h, at));
         }
@@ -9886,6 +9914,13 @@ impl<'a> Lower<'a> {
     /// floats to read as integers.
     fn constants_row(&mut self, h: V, at: V, row: u32) -> V {
         let c = self.cur;
+        if super::shader::uniform_words() {
+            let four = self.s.m.i32(4);
+            let at = self.s.m.bin(c, Bin::LShr, at, four);
+            let row = self.s.m.i32(row);
+            let row = self.s.m.bin(c, Bin::Add, at, row);
+            return self.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[h, row]);
+        }
         let k = self.s.m.i32(row << 4);
         let byte = self.s.m.bin(c, Bin::Add, at, k);
         let iu = self.s.m.undef(self.s.t.i32);
@@ -9906,6 +9941,10 @@ impl<'a> Lower<'a> {
     /// of raw buffer `h` ([`Self::table_constants`]).
     fn constants_dword(&mut self, h: V, at: V, a: V) -> V {
         let c = self.cur;
+        if super::shader::uniform_words() {
+            let a = self.s.m.bin(c, Bin::Add, at, a);
+            return self.cbuffer_dword(h, a);
+        }
         let whole = self.s.m.i32(!3);
         let a = self.s.m.bin(c, Bin::And, a, whole);
         let byte = self.s.m.bin(c, Bin::Add, at, a);

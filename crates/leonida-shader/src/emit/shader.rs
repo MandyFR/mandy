@@ -90,6 +90,13 @@ pub const SHIFT_STRUCTURE: u32 = 0x80;
 /// heap slot [`heap_view_slot`]; otherwise at byte 0 of the raw view at the
 /// heap slot the dword names.
 ///
+/// With [`uniform_words`] the same dword, unchanged (hand-written
+/// replacements read it as above), says where a constant buffer view of
+/// them is: with [`CONSTANTS_IN_HEAP`] set, in window `offset /
+/// CONSTANT_WINDOW` ([`constant_window_slot`]), at `offset %
+/// CONSTANT_WINDOW`; otherwise at byte 0 of the view in the slot after the
+/// one the dword names.
+///
 /// The dword of a buffer view may say the same of the view's bytes
 /// ([`BYTES_IN_HEAP`]), except where the shader takes the dword as a slot
 /// alone ([`super::HostShader::slot_views`]): the host then makes no view
@@ -122,6 +129,55 @@ pub const CONSTANTS_REACH: u64 = 0x7fff_0000;
 /// there once and never again.
 pub fn heap_view_slot() -> u32 {
     view_title_limit() + 1
+}
+
+/// Whether the constants of a table's constant view are read through
+/// constant buffer views, not raw ones (`LEONIDA_UNIFORM_WORDS=1`, off
+/// otherwise; one of [`crate::SWITCHES`]). The console reads them once per
+/// wave; a raw load is one per lane on hosts that cannot tell it is the
+/// same for all, and goes through the memory path of buffers, where a
+/// constant buffer has a cache and a path of its own.
+pub fn uniform_words() -> bool {
+    #[cfg(test)]
+    if let Some(on) = UNIFORM_WORDS_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_UNIFORM_WORDS").is_ok_and(|v| matches!(v.trim(), "1" | "on")))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: what [`uniform_words`] answers on this thread.
+    pub(crate) static UNIFORM_WORDS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// With [`uniform_words`], the constant buffer views over the memory that
+/// [`heap_view_slot`] shows raw: view `i`, at heap slot
+/// [`constant_window_slot`] + `i`, shows the 64 KiB (the most a constant
+/// buffer view may) from byte `i * CONSTANT_WINDOW` on. Constants that begin
+/// in a view's first [`CONSTANT_WINDOW`] bytes and take no more than that
+/// many lie in the view whole.
+pub const CONSTANT_WINDOW: u32 = 1 << 15;
+/// The windows there is room for (256 MiB of memory).
+pub const CONSTANT_WINDOWS: u32 = 1 << 13;
+
+/// The host's single slots, from [`heap_view_slot`] on (the host makes as
+/// many): those a list names for constants that lie elsewhere than in the
+/// heap view.
+pub const SINGLE_SLOTS: u32 = 1 << 17;
+
+/// The view-heap slot of the first of [`CONSTANT_WINDOWS`]: behind
+/// [`loop_report_slot`]'s, whether or not the host shows that buffer.
+pub fn constant_window_slot() -> u32 {
+    heap_view_slot() + 2
+}
+
+/// The view-heap slot of a null constant buffer view, behind the windows:
+/// what the constants of an entry that names no place for them are read
+/// through (zeros).
+pub fn null_constants_slot() -> u32 {
+    constant_window_slot() + CONSTANT_WINDOWS
 }
 
 /// Entries of the loop report's buffer ([`loop_report_slot`]), a power of
