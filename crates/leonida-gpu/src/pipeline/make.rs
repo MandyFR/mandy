@@ -625,6 +625,7 @@ struct SystemCommit {
     limit: u64,
     /// The commit limit the page files can grow to: the limit and what
     /// they can still grow ([`page_file_growth`]), read at one moment.
+    /// Growth is counted only beyond [`PAGEFILE_DISK_RESERVE`] of free disk.
     /// Windows extends a page file below its maximum on demand, so part of
     /// it is commit the limit does not show yet (upstream #2446); and as a file
     /// grows, the limit takes what the growth gives up, so the sum stays
@@ -641,8 +642,20 @@ struct PageFile {
     volume_free: u64,
 }
 
+/// Free disk space on a page file's volume that its growth does not count
+/// on: a nearly full disk is what makes a 16 GiB machine fail to commit, so
+/// growth is counted only beyond this much free space.
+const PAGEFILE_DISK_RESERVE: u64 = 8 << 30;
+
+/// The growth of one volume's page files the commit guard counts: what they
+/// may grow, never more than the volume's free space less
+/// [`PAGEFILE_DISK_RESERVE`].
+fn counted_growth(grows: u64, volume_free: u64) -> u64 {
+    grows.min(volume_free.saturating_sub(PAGEFILE_DISK_RESERVE))
+}
+
 /// How much `files` can still grow: per file, its maximum less its size
-/// now, never more than its volume's free space (a volume shared by two
+/// now, as [`counted_growth`] allows on its volume (a volume shared by two
 /// files is counted once).
 fn growth_of(files: &[(PageFile, char)]) -> u64 {
     let mut per_volume: Vec<(char, u64, u64)> = Vec::new();
@@ -654,7 +667,7 @@ fn growth_of(files: &[(PageFile, char)]) -> u64 {
         }
     }
     per_volume.iter().fold(0u64, |sum, &(_, grows, free)| {
-        sum.saturating_add(grows.min(free))
+        sum.saturating_add(counted_growth(grows, free))
     })
 }
 
@@ -2966,30 +2979,48 @@ mod tests {
                 },
                 'C'
             )]),
-            3 * GIB
+            0
+        );
+        assert_eq!(
+            growth_of(&[(
+                PageFile {
+                    volume_free: 12 * GIB,
+                    ..pf
+                },
+                'C'
+            )]),
+            4 * GIB
         );
         // Two files on one volume share its free space; another volume adds its own.
         let d = PageFile {
             size: GIB,
             most: 5 * GIB,
-            volume_free: 2 * GIB,
+            volume_free: 10 * GIB,
         };
         assert_eq!(
             growth_of(&[
                 (
                     PageFile {
-                        volume_free: 10 * GIB,
+                        volume_free: 14 * GIB,
                         ..pf
                     },
                     'C'
                 ),
                 (d, 'C')
             ]),
-            10 * GIB
+            6 * GIB
         );
         assert_eq!(growth_of(&[(pf, 'C'), (d, 'D')]), 18 * GIB);
         // Nothing read: nothing added.
         assert_eq!(growth_of(&[]), 0);
+    }
+
+    #[test]
+    fn page_file_growth_leaves_8_gib_of_free_disk_uncounted() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(counted_growth(30 * GIB, 4 * GIB), 0);
+        assert_eq!(counted_growth(30 * GIB, 20 * GIB), 12 * GIB);
+        assert_eq!(counted_growth(2 * GIB, 50 * GIB), 2 * GIB);
     }
 
     #[test]
