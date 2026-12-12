@@ -1912,4 +1912,760 @@ mod gpu {
         }
         assert!(saw_own_positive, "expected at least one wave64>32 on wave32-host case to run own_bits::find");
     }
+
+    /// Buffer accesses past the end of a view the program picks from the view heap, translated
+    /// with the clamp of their offsets and indices off (`shader::unclamped_heap_views`, tests
+    /// only), so that what the host's own bounds checks do with them shows: loads read zeros,
+    /// stores and atomics write nothing (inside the views, before and after them in their
+    /// buffer, nor in another buffer), and the device stays. On the hardware adapter and WARP.
+    /// Run alone: `cargo test -p leonida-shader --target x86_64-pc-windows-msvc --lib --
+    /// --ignored --test-threads=1 --nocapture heap_bounds::`.
+    ///
+    /// What D3D promises (quoted from the specifications and the shader model 5 reference):
+    /// - A view picked from the heap is volatile: "the descriptor and data for a resource or
+    ///   sampler created from `ResourceDescriptorHeap` [...] must both be considered volatile -
+    ///   equivalent to `DESCRIPTORS_VOLATILE | DATA_VOLATILE`" (HLSL SM 6.6 Dynamic Resources,
+    ///   "Descriptor and Data Volatility"). Without `DESCRIPTORS_VOLATILE`, "Out of bounds
+    ///   accesses to any Buffer views [...] are invalid and produce undefined results, including
+    ///   possible device reset" (Resource Binding, "Descriptor Range Flags").
+    /// - Root views have no bounds: "Root descriptors don't support any out of bounds checking"
+    ///   (the same section), "it is up to the application to stay within the bounds of the
+    ///   underlying allocation" ("Using Descriptors Directly in the Root Arguments").
+    /// - `ld_raw`: "Out of bounds addressing on u#/t# of any given 32-bit component returns 0
+    ///   for that component." `store_raw`: "nothing is written to the out of bounds memory; any
+    ///   part that is in bounds is written correctly." `ld` (and `ld_uav_typed`, "the same as
+    ///   the ld instruction"): "returns 0 in all non-missing components of the format".
+    ///   `store_uav_typed`: "Out of bounds addressing means nothing gets written to memory."
+    ///   `imm_atomic_iadd`, `imm_atomic_cmp_exch`: "Out of bounds addressing on u# causes
+    ///   nothing to be written to memory" (unless the view is structured and the byte offset
+    ///   in the structure is what is out of bounds: the host's buffer views are raw), and
+    ///   "causes an undefined result to be returned to the shader": what an atomic past the
+    ///   view returns is shown, not checked.
+    mod heap_bounds {
+        use super::*;
+        use crate::emit::shader::{recording, unclamped_heap_views};
+        use crate::emit::{SLOT_STRIDES, VIEW_INTEGER};
+
+        /// The data buffer's bytes; the views show `VIEW_BYTES` of them from `VIEW_START`.
+        const DATA_BYTES: u32 = 4096;
+        const VIEW_START: u32 = 1024;
+        const VIEW_BYTES: u32 = 256;
+        /// Elements of the typed views of `R32G32B32A32_FLOAT` (16 bytes each).
+        const ELEMENTS: u32 = VIEW_BYTES / 16;
+        /// Heap slots: the table's raw view of the results, then views of the data buffer's
+        /// bytes `VIEW_START..VIEW_START + VIEW_BYTES` (raw: read, written; `R32G32B32A32_FLOAT`:
+        /// read, written; `R32_UINT`, written, which the table of strides marks a 32-bit integer
+        /// view), last a raw view of the whole other buffer, which no program addresses.
+        const SLOT_OUT: u32 = 0;
+        const SLOT_RAW_READ: u32 = 1;
+        const SLOT_RAW_WRITE: u32 = 2;
+        const SLOT_TYPED_READ: u32 = 3;
+        const SLOT_TYPED_WRITE: u32 = 4;
+        const SLOT_UINT: u32 = 5;
+        const SLOT_OTHER: u32 = 6;
+        const SLOTS: u32 = 7;
+        /// What every program stores at byte 0 of its results (`v0`): it ran.
+        const RAN: u32 = 0x600D_F00D;
+        /// `v4..v7` before the access: what a load leaves where it loads nothing, what a store
+        /// writes.
+        const MARK: [u32; 4] = [0x3F80_00A0, 0x3F80_00A1, 0x3F80_00A2, 0x3F80_00A3];
+        /// What `buffer_atomic_add` adds; what `buffer_atomic_cmpswap` swaps in.
+        const ADD: u32 = 0x10;
+        const NEW: u32 = 0x3F80_00B0;
+        /// Byte offsets past the views: at and just after their end, around 2^31, and up to
+        /// just below 2^32 (an offset computed below 0).
+        const PAST_BYTES: [u32; 8] = [
+            VIEW_BYTES,
+            VIEW_BYTES + 4,
+            0x7FFF_FFC0,
+            0x7FFF_FFFC,
+            0x8000_0000,
+            0xC000_0000,
+            0xFFFF_FFF0,
+            0xFFFF_FFFC,
+        ];
+        /// Element indices past the typed views.
+        const PAST_ELEMENTS: [u32; 6] = [
+            ELEMENTS,
+            ELEMENTS + 1,
+            0x07FF_FFFF,
+            0x0800_0000,
+            0x8000_0000,
+            0xFFFF_FFFF,
+        ];
+
+        /// The data buffer's dword `k` before each case: normal floats, all different, none 0.
+        fn data_word(k: u32) -> u32 {
+            0x4100_0000 | k << 4
+        }
+
+        /// The other buffer's dword `k`.
+        fn other_word(k: u32) -> u32 {
+            0x4200_0000 | k << 4
+        }
+
+        /// The data buffer's dword at byte `at` of the views.
+        fn view_word(at: u32) -> u32 {
+            data_word((VIEW_START + at) / 4)
+        }
+
+        /// The data buffer's dwords before each case.
+        fn initial() -> Vec<u32> {
+            (0..DATA_BYTES / 4).map(data_word).collect()
+        }
+
+        /// MUBUF `op vdata, vaddr, s[srsrc:srsrc+3], 0 offen [glc]`: the byte in `vaddr`.
+        const fn mubuf_offen(op: u8, vdata: u8, vaddr: u8, srsrc: u8, glc: bool) -> [u32; 2] {
+            let [w0, w1] = mubuf(op, vdata, vaddr, srsrc, false, 0);
+            [w0 | 1 << 12 | (glc as u32) << 14, w1]
+        }
+
+        /// `v_mov_b32 v<vdst>, literal`.
+        const fn v_mov_literal(vdst: u8, literal: u32) -> [u32; 2] {
+            [vop1(0x001, vdst, 255), literal]
+        }
+
+        /// A one-thread program for the cases below (root constants `[offset or index, value,
+        /// 0, 32 * heap slot]`, in `v1..v4`): `s[12:15]` the descriptor at byte `s3` of the view
+        /// heap, `v0` = [`RAN`], `v4..v7` = [`MARK`], then `access`, then `v4..v7` stored at
+        /// byte 16 of the table's view (and `v0` at byte 0, [`build_cs`]). Translated with the
+        /// clamps of heap-view accesses off. Its translation by default has exactly `accesses`
+        /// clamps more: those of the program's accesses through heap views, the two stores of
+        /// the results among them. Root-view reads (the host's tables) keep theirs.
+        fn program(access: &[u32], accesses: usize) -> HostShader {
+            let mut body = vec![s_mov_b32(7, 0x80)];
+            body.extend(s_load_dwordx4_at(12, 6, 3));
+            body.extend(v_mov_literal(0, RAN));
+            for (k, mark) in (4u8..).zip(MARK) {
+                body.extend(v_mov_literal(k, mark));
+            }
+            body.extend_from_slice(access);
+            // buffer_store_dwordx4 v[4:7], off, s[8:11], 0 offset:16
+            body.extend(mubuf(0x1E, 4, 0, 8, false, 16));
+            let clamps = |ops: &[String]| ops.iter().filter(|o| *o == "binary.i32").count();
+            let (clamped, by_default) = recording(|| build_cs(&body, true));
+            let (unclamped, ops) = {
+                let _unclamped = unclamped_heap_views();
+                recording(|| build_cs(&body, true))
+            };
+            assert_eq!(
+                clamps(&by_default),
+                clamps(&ops) + accesses,
+                "the clamps the test switch takes out"
+            );
+            assert!(
+                clamped.dxil != unclamped.dxil,
+                "the test switch left the translation as it was"
+            );
+            unclamped
+        }
+
+        /// `buffer_load_dword`, `_dwordx2` or `_dwordx4 v4.., v1, s[12:15], 0 offen`.
+        fn raw_load(width: u32) -> HostShader {
+            let op = match width {
+                1 => 0x0C,
+                2 => 0x0D,
+                _ => 0x0E,
+            };
+            program(&mubuf_offen(op, 4, 1, 12, false), 3)
+        }
+
+        /// `buffer_store_dword`, `_dwordx2` or `_dwordx4 v4.., v1, s[12:15], 0 offen`.
+        fn raw_store(width: u32) -> HostShader {
+            let op = match width {
+                1 => 0x1C,
+                2 => 0x1D,
+                _ => 0x1E,
+            };
+            program(&mubuf_offen(op, 4, 1, 12, false), 3)
+        }
+
+        /// `buffer_load_format_xyzw v[4:7], v1, s[12:15], 0 idxen`.
+        fn typed_load() -> HostShader {
+            program(&mubuf(0x03, 4, 1, 12, true, 0), 3)
+        }
+
+        /// `buffer_store_format_xyzw v[4:7], v1, s[12:15], 0 idxen`.
+        fn typed_store() -> HostShader {
+            program(&mubuf(0x07, 4, 1, 12, true, 0), 3)
+        }
+
+        /// `buffer_atomic_add v4, v1, s[12:15], 0 offen glc`, `v4` = [`ADD`]. Through a view the
+        /// table of strides marks a 32-bit integer one a typed atomic at the element (the byte
+        /// over 4), through any other a raw one: three atomics through heap views, one taken.
+        fn atomic_add() -> HostShader {
+            let mut access = v_mov_literal(4, ADD).to_vec();
+            access.extend(mubuf_offen(0x32, 4, 1, 12, true));
+            program(&access, 5)
+        }
+
+        /// `buffer_atomic_cmpswap v[4:5], v1, s[12:15], 0 offen glc`: `v4` = [`NEW`], `v5` the
+        /// value compared (`v2`, root constant 1). As [`atomic_add`], three atomics.
+        fn atomic_cmpswap() -> HostShader {
+            let mut access = v_mov_literal(4, NEW).to_vec();
+            access.push(vop1(0x001, 5, vgpr(2)));
+            access.extend(mubuf_offen(0x31, 4, 1, 12, true));
+            program(&access, 5)
+        }
+
+        /// The programs translate (validated where `dxil.dll` is), each without the clamps of
+        /// its heap-view accesses and with those of its root-view reads ([`program`] checks
+        /// both). No device: this one is not ignored.
+        #[test]
+        fn heap_bounds_programs_lose_only_their_heap_view_clamps() {
+            for width in [1, 2, 4] {
+                raw_load(width);
+                raw_store(width);
+            }
+            typed_load();
+            typed_store();
+            atomic_add();
+            atomic_cmpswap();
+        }
+
+        /// What one case left: the results' first 8 dwords (`v0` at 0, `v4..v7` at 4..8) and
+        /// the data buffer.
+        struct Left {
+            out: [u32; 8],
+            data: Vec<u32>,
+        }
+
+        /// An upload buffer holding `words`.
+        fn filled(device: &ID3D12Device, words: &[u32]) -> Result<ID3D12Resource, String> {
+            let b = buffer(
+                device,
+                4 * words.len() as u64,
+                D3D12_HEAP_TYPE_UPLOAD,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            );
+            // SAFETY: the mapping covers the buffer's whole length; written, then unmapped.
+            unsafe {
+                let mut p = std::ptr::null_mut();
+                b.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+                std::ptr::copy_nonoverlapping(words.as_ptr(), p.cast::<u32>(), words.len());
+                b.Unmap(0, None);
+            }
+            Ok(b)
+        }
+
+        /// The description of `host`'s adapter.
+        fn adapter_name(host: &Host) -> String {
+            // SAFETY: plain DXGI calls with the device's own adapter LUID.
+            unsafe {
+                let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                else {
+                    return "?".to_owned();
+                };
+                match factory
+                    .EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid())
+                    .and_then(|a| a.GetDesc1())
+                {
+                    Ok(desc) => String::from_utf16_lossy(&desc.Description)
+                        .trim_end_matches('\0')
+                        .to_owned(),
+                    Err(_) => "?".to_owned(),
+                }
+            }
+        }
+
+        /// Runs `shader` once per case on `host`, the data buffer set to [`initial`] before
+        /// each: what each case left, and the other buffer after them all. An error if the
+        /// device is removed (`GetDeviceRemovedReason`) or the work does not complete.
+        fn run_bounds(
+            host: &Host,
+            shader: &HostShader,
+            cases: &[[u32; 4]],
+        ) -> Result<(Vec<Left>, Vec<u32>), String> {
+            let (root, pso) = host.compute_pipeline(shader)?;
+            let device = &host.device;
+            let e = |e: windows::core::Error| e.to_string();
+            let n = cases.len() as u64;
+            let data_bytes = u64::from(DATA_BYTES);
+            // (each case's data buffer then its results, in the readback buffer)
+            let stride = data_bytes + 32;
+            // SAFETY: D3D12 calls on live objects with valid descriptions; the list's resources
+            // outlive its execution (waited for below).
+            unsafe {
+                let queue: ID3D12CommandQueue = device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        ..Default::default()
+                    })
+                    .map_err(e)?;
+                let alloc: ID3D12CommandAllocator = device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                    .map_err(e)?;
+                let list: ID3D12GraphicsCommandList = device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                    .map_err(e)?;
+                let (common, copy_dest, copy_source, uav) = (
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                );
+                let target = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, common);
+                let zeros = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, common);
+                let data = buffer(device, data_bytes, D3D12_HEAP_TYPE_DEFAULT, common);
+                let other = buffer(device, data_bytes, D3D12_HEAP_TYPE_DEFAULT, common);
+                let init = filled(device, &initial())?;
+                let init_other = filled(
+                    device,
+                    &(0..DATA_BYTES / 4).map(other_word).collect::<Vec<_>>(),
+                )?;
+                let mut by_slot = vec![0u32; 1 << 14];
+                by_slot[SLOT_TYPED_READ as usize] = 16;
+                by_slot[SLOT_TYPED_WRITE as usize] = 16;
+                by_slot[SLOT_UINT as usize] = 4 | VIEW_INTEGER;
+                let strides = filled(device, &by_slot)?;
+                let back = buffer(
+                    device,
+                    n * stride + data_bytes,
+                    D3D12_HEAP_TYPE_READBACK,
+                    copy_dest,
+                );
+                let heap: ID3D12DescriptorHeap = device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: SLOTS,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                    .map_err(e)?;
+                let samplers: ID3D12DescriptorHeap = device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                        NumDescriptors: 1,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                    .map_err(e)?;
+                let step = device
+                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                    as usize;
+                let cpu = heap.GetCPUDescriptorHandleForHeapStart();
+                let at = |slot: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: cpu.ptr + slot as usize * step,
+                };
+                let unordered =
+                    |format: DXGI_FORMAT, first: u64, count: u32, flags: D3D12_BUFFER_UAV_FLAGS| {
+                        D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                            Format: format,
+                            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                                Buffer: D3D12_BUFFER_UAV {
+                                    FirstElement: first,
+                                    NumElements: count,
+                                    Flags: flags,
+                                    ..Default::default()
+                                },
+                            },
+                        }
+                    };
+                let resource =
+                    |format: DXGI_FORMAT, first: u64, count: u32, flags: D3D12_BUFFER_SRV_FLAGS| {
+                        D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format: format,
+                            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                Buffer: D3D12_BUFFER_SRV {
+                                    FirstElement: first,
+                                    NumElements: count,
+                                    StructureByteStride: 0,
+                                    Flags: flags,
+                                },
+                            },
+                        }
+                    };
+                let (raw, typed) = (DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G32B32A32_FLOAT);
+                let (dword0, dwords) = (u64::from(VIEW_START / 4), VIEW_BYTES / 4);
+                let (element0, raw_uav, no_uav) = (
+                    u64::from(VIEW_START / 16),
+                    D3D12_BUFFER_UAV_FLAG_RAW,
+                    D3D12_BUFFER_UAV_FLAG_NONE,
+                );
+                let view = unordered(raw, 0, 64, raw_uav);
+                device.CreateUnorderedAccessView(&target, None, Some(&view), at(SLOT_OUT));
+                let view = resource(raw, dword0, dwords, D3D12_BUFFER_SRV_FLAG_RAW);
+                device.CreateShaderResourceView(&data, Some(&view), at(SLOT_RAW_READ));
+                let view = unordered(raw, dword0, dwords, raw_uav);
+                device.CreateUnorderedAccessView(&data, None, Some(&view), at(SLOT_RAW_WRITE));
+                let view = resource(typed, element0, ELEMENTS, D3D12_BUFFER_SRV_FLAG_NONE);
+                device.CreateShaderResourceView(&data, Some(&view), at(SLOT_TYPED_READ));
+                let view = unordered(typed, element0, ELEMENTS, no_uav);
+                device.CreateUnorderedAccessView(&data, None, Some(&view), at(SLOT_TYPED_WRITE));
+                let view = unordered(DXGI_FORMAT_R32_UINT, dword0, dwords, no_uav);
+                device.CreateUnorderedAccessView(&data, None, Some(&view), at(SLOT_UINT));
+                let view = unordered(raw, 0, DATA_BYTES / 4, raw_uav);
+                device.CreateUnorderedAccessView(&other, None, Some(&view), at(SLOT_OTHER));
+                list.ResourceBarrier(&[
+                    transition(&data, common, copy_dest),
+                    transition(&other, common, copy_dest),
+                    transition(&target, common, uav),
+                ]);
+                list.CopyBufferRegion(&other, 0, &init_other, 0, data_bytes);
+                list.ResourceBarrier(&[transition(&other, copy_dest, uav)]);
+                list.SetDescriptorHeaps(&[Some(heap.clone()), Some(samplers.clone())]);
+                list.SetComputeRootSignature(&root);
+                list.SetPipelineState(&pso);
+                // Root views after the user data, by slot then kind, as `Host::root_signature_for`
+                // declares them: the table of strides, zeros for the other reads.
+                let mut views: Vec<(u8, u8)> = shader
+                    .root_cbvs
+                    .iter()
+                    .map(|&r| (r, 0))
+                    .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
+                    .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
+                    .collect();
+                views.sort_unstable();
+                views.dedup();
+                let zero_va = zeros.GetGPUVirtualAddress();
+                let mut scratch = Vec::new();
+                for (k, &(slot, kind)) in views.iter().enumerate() {
+                    let param = 1 + k as u32;
+                    match kind {
+                        0 => list.SetComputeRootConstantBufferView(param, zero_va),
+                        1 if slot == SLOT_STRIDES => list.SetComputeRootShaderResourceView(
+                            param,
+                            strides.GetGPUVirtualAddress(),
+                        ),
+                        1 => list.SetComputeRootShaderResourceView(param, zero_va),
+                        _ => {
+                            let b = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, uav);
+                            list.SetComputeRootUnorderedAccessView(param, b.GetGPUVirtualAddress());
+                            scratch.push(b);
+                        }
+                    }
+                }
+                let user_dwords = shader.user_data_dwords().max(1) as usize;
+                for (i, case) in cases.iter().enumerate() {
+                    let state = match case[3] / 32 {
+                        SLOT_RAW_READ | SLOT_TYPED_READ => {
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                        }
+                        _ => uav,
+                    };
+                    list.CopyBufferRegion(&data, 0, &init, 0, data_bytes);
+                    list.ResourceBarrier(&[transition(&data, copy_dest, state)]);
+                    let mut ud = vec![0u32; user_dwords];
+                    for u in &shader.user_data {
+                        ud[u.index as usize] = match (u.root, u.slot) {
+                            (RootType::Constants, 0) => case[u.dword as usize],
+                            (RootType::Table, 1) | (RootType::ResourceHeap, 2) => 0,
+                            (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
+                            other => return Err(format!("unexpected user data {other:?}")),
+                        };
+                    }
+                    list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+                    list.Dispatch(1, 1, 1);
+                    list.ResourceBarrier(&[
+                        transition(&data, state, copy_source),
+                        transition(&target, uav, copy_source),
+                    ]);
+                    let place = i as u64 * stride;
+                    list.CopyBufferRegion(&back, place, &data, 0, data_bytes);
+                    list.CopyBufferRegion(&back, place + data_bytes, &target, 0, 32);
+                    list.ResourceBarrier(&[
+                        transition(&data, copy_source, copy_dest),
+                        transition(&target, copy_source, uav),
+                    ]);
+                }
+                list.ResourceBarrier(&[transition(&other, uav, copy_source)]);
+                list.CopyBufferRegion(&back, n * stride, &other, 0, data_bytes);
+                list.Close().map_err(e)?;
+                queue.ExecuteCommandLists(&[Some(list.cast().map_err(e)?)]);
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(e)?;
+                queue.Signal(&fence, 1).map_err(e)?;
+                let start = std::time::Instant::now();
+                while fence.GetCompletedValue() < 1 {
+                    if let Err(e) = device.GetDeviceRemovedReason() {
+                        return Err(format!("device removed: {e}"));
+                    }
+                    if start.elapsed().as_secs() > 60 {
+                        return Err("the dispatches did not complete".to_owned());
+                    }
+                    std::thread::yield_now();
+                }
+                device
+                    .GetDeviceRemovedReason()
+                    .map_err(|e| format!("device removed after the dispatches: {e}"))?;
+                let mut p = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut p)).map_err(e)?;
+                let words = std::slice::from_raw_parts(
+                    p.cast::<u32>(),
+                    ((n * stride + data_bytes) / 4) as usize,
+                )
+                .to_vec();
+                back.Unmap(0, None);
+                let (per_case, data_words) = ((stride / 4) as usize, (DATA_BYTES / 4) as usize);
+                let left = (0..cases.len())
+                    .map(|i| {
+                        let case = &words[i * per_case..(i + 1) * per_case];
+                        let mut out = [0u32; 8];
+                        out.copy_from_slice(&case[data_words..]);
+                        Left {
+                            out,
+                            data: case[..data_words].to_vec(),
+                        }
+                    })
+                    .collect();
+                Ok((left, words[cases.len() * per_case..].to_vec()))
+            }
+        }
+
+        /// Where byte `byte` of the data buffer lies, for messages.
+        fn place(byte: u32) -> String {
+            if byte < VIEW_START {
+                format!("{} bytes before the views", VIEW_START - byte)
+            } else if byte >= VIEW_START + VIEW_BYTES {
+                format!(
+                    "{} bytes past the views' end",
+                    byte - VIEW_START - VIEW_BYTES
+                )
+            } else {
+                format!("view byte {}", byte - VIEW_START)
+            }
+        }
+
+        /// The first dwords of `got` that are not `want`'s, each where it lies (`place` of its
+        /// byte).
+        fn changed(got: &[u32], want: &[u32], place: impl Fn(u32) -> String) -> Vec<String> {
+            let mut out: Vec<String> = (0..)
+                .zip(got.iter().zip(want))
+                .filter(|(_, (g, w))| g != w)
+                .take(8)
+                .map(|(k, (g, w))| format!("{} {g:#010x}, want {w:#010x}", place(4 * k)))
+                .collect();
+            if got.len() != want.len() {
+                out.push(format!("{} dwords, want {}", got.len(), want.len()));
+            }
+            out
+        }
+
+        /// What a case must leave: `v4..v7` (`None`: undefined, shown, not checked) and the
+        /// data buffer.
+        type Want = ([Option<u32>; 4], Vec<u32>);
+
+        /// Runs `shader` on the hardware adapter and on WARP (both must be there) and checks
+        /// each case against `want(case)`; then that every case ran ([`RAN`]), that the other
+        /// buffer is as it was and that the device was not removed ([`run_bounds`]).
+        fn check_cases(
+            what: &str,
+            shader: &HostShader,
+            cases: &[[u32; 4]],
+            want: impl Fn([u32; 4]) -> Want,
+        ) {
+            let _one = crate::emit::host::GPU_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut wrong = Vec::new();
+            for (backend, warp) in [("hardware", false), ("WARP", true)] {
+                let host = checked_device(warp)
+                    .unwrap_or_else(|e| panic!("{what}: no {backend} device of SM 6.6: {e}"));
+                clear_debug_messages(&host);
+                let name = adapter_name(&host);
+                let (left, other) = run_bounds(&host, shader, cases)
+                    .unwrap_or_else(|e| panic!("{what}: {backend} ({name}): {e}"));
+                for (case, left) in cases.iter().zip(&left) {
+                    let (out, data) = want(*case);
+                    let tag = format!("{what}: {backend} ({name}), case {case:x?}");
+                    if left.out[0] != RAN {
+                        wrong.push(format!("{tag}: did not run ({:#010x})", left.out[0]));
+                    }
+                    for (k, want) in out.iter().enumerate() {
+                        let got = left.out[4 + k];
+                        match want {
+                            Some(w) if got != *w => {
+                                wrong.push(format!("{tag}: v{} {got:#010x}, want {w:#010x}", 4 + k))
+                            }
+                            None => {
+                                eprintln!("{tag}: v{} {got:#010x} (undefined past the view)", 4 + k)
+                            }
+                            _ => {}
+                        }
+                    }
+                    for c in changed(&left.data, &data, place) {
+                        wrong.push(format!("{tag}: data buffer, {c}"));
+                    }
+                }
+                let before: Vec<u32> = (0..DATA_BYTES / 4).map(other_word).collect();
+                for c in changed(&other, &before, |b| format!("byte {b}")) {
+                    wrong.push(format!(
+                        "{what}: {backend} ({name}): the other buffer changed, {c}"
+                    ));
+                }
+                if let Ok(messages) = debug_messages(&host) {
+                    for (severity, m) in messages {
+                        eprintln!("{what}: {backend} debug layer ({severity}): {m}");
+                    }
+                }
+                eprintln!("{what}: {backend} ({name}): {} cases run", cases.len());
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        }
+
+        /// Raw loads of 1, 2 and 4 dwords through a raw view picked from the heap: past its
+        /// end, at offsets around 2^31 and just below 2^32, every dword reads 0 and nothing
+        /// changes; inside (its first, a middle and its last place) they read the view's bytes.
+        #[test]
+        #[ignore = "requires a D3D12 hardware adapter and WARP"]
+        fn heap_raw_loads_past_the_view_read_zeros() {
+            for width in [1u32, 2, 4] {
+                let shader = raw_load(width);
+                let last = VIEW_BYTES - 4 * width;
+                let cases: Vec<[u32; 4]> = [0, 8, last]
+                    .into_iter()
+                    .chain(PAST_BYTES)
+                    .map(|at| [at, 0, 0, 32 * SLOT_RAW_READ])
+                    .collect();
+                check_cases(
+                    &format!("raw load x{width}"),
+                    &shader,
+                    &cases,
+                    |[at, ..]| {
+                        let out = std::array::from_fn(|k| {
+                            let k = k as u32;
+                            Some(if k >= width {
+                                MARK[k as usize]
+                            } else if at <= last {
+                                view_word(at + 4 * k)
+                            } else {
+                                0
+                            })
+                        });
+                        (out, initial())
+                    },
+                );
+            }
+        }
+
+        /// Raw stores of 1, 2 and 4 dwords through a raw view picked from the heap: past its
+        /// end nothing changes, in the views, before or after them; inside, the dwords stored.
+        #[test]
+        #[ignore = "requires a D3D12 hardware adapter and WARP"]
+        fn heap_raw_stores_past_the_view_write_nothing() {
+            for width in [1u32, 2, 4] {
+                let shader = raw_store(width);
+                let last = VIEW_BYTES - 4 * width;
+                let cases: Vec<[u32; 4]> = [8, last]
+                    .into_iter()
+                    .chain(PAST_BYTES)
+                    .map(|at| [at, 0, 0, 32 * SLOT_RAW_WRITE])
+                    .collect();
+                check_cases(
+                    &format!("raw store x{width}"),
+                    &shader,
+                    &cases,
+                    |[at, ..]| {
+                        let mut data = initial();
+                        if at <= last {
+                            for k in 0..width {
+                                data[((VIEW_START + at) / 4 + k) as usize] = MARK[k as usize];
+                            }
+                        }
+                        (MARK.map(Some), data)
+                    },
+                );
+            }
+        }
+
+        /// Typed loads of 4 channels through an `R32G32B32A32_FLOAT` view picked from the heap:
+        /// past its last element every channel reads 0; inside, the element's.
+        #[test]
+        #[ignore = "requires a D3D12 hardware adapter and WARP"]
+        fn heap_typed_loads_past_the_view_read_zeros() {
+            let shader = typed_load();
+            let cases: Vec<[u32; 4]> = [0, 1, ELEMENTS - 1]
+                .into_iter()
+                .chain(PAST_ELEMENTS)
+                .map(|i| [i, 0, 0, 32 * SLOT_TYPED_READ])
+                .collect();
+            check_cases("typed load", &shader, &cases, |[i, ..]| {
+                let out = std::array::from_fn(|k| {
+                    Some(if i < ELEMENTS {
+                        view_word(16 * i + 4 * k as u32)
+                    } else {
+                        0
+                    })
+                });
+                (out, initial())
+            });
+        }
+
+        /// Typed stores of 4 channels through an `R32G32B32A32_FLOAT` view picked from the heap:
+        /// past its last element nothing changes; inside, the element's channels.
+        #[test]
+        #[ignore = "requires a D3D12 hardware adapter and WARP"]
+        fn heap_typed_stores_past_the_view_write_nothing() {
+            let shader = typed_store();
+            let cases: Vec<[u32; 4]> = [1, ELEMENTS - 1]
+                .into_iter()
+                .chain(PAST_ELEMENTS)
+                .map(|i| [i, 0, 0, 32 * SLOT_TYPED_WRITE])
+                .collect();
+            check_cases("typed store", &shader, &cases, |[i, ..]| {
+                let mut data = initial();
+                if i < ELEMENTS {
+                    for k in 0..4 {
+                        data[(VIEW_START / 4 + 4 * i + k) as usize] = MARK[k as usize];
+                    }
+                }
+                (MARK.map(Some), data)
+            });
+        }
+
+        /// Atomic add and compare-exchange through a raw view picked from the heap and through
+        /// an `R32_UINT` one (a typed atomic at the element): past the view's end nothing
+        /// changes (what they return there is undefined: shown); inside, add adds and returns
+        /// what was there, compare-exchange swaps where the value matches and returns it.
+        #[test]
+        #[ignore = "requires a D3D12 hardware adapter and WARP"]
+        fn heap_atomics_past_the_view_write_nothing() {
+            let last = VIEW_BYTES - 4;
+            let (add, cmpswap) = (atomic_add(), atomic_cmpswap());
+            for (kind, slot) in [("raw", SLOT_RAW_WRITE), ("R32_UINT", SLOT_UINT)] {
+                let s = 32 * slot;
+                let cases: Vec<[u32; 4]> = [8, last]
+                    .into_iter()
+                    .chain(PAST_BYTES)
+                    .map(|at| [at, 0, 0, s])
+                    .collect();
+                check_cases(&format!("{kind} atomic add"), &add, &cases, |[at, ..]| {
+                    let mut data = initial();
+                    let old = (at <= last).then(|| {
+                        let k = ((VIEW_START + at) / 4) as usize;
+                        let old = data[k];
+                        data[k] = old.wrapping_add(ADD);
+                        old
+                    });
+                    ([old, Some(MARK[1]), Some(MARK[2]), Some(MARK[3])], data)
+                });
+                // inside: two that match (the first and last places), one that does not
+                let mut cases = vec![
+                    [8, view_word(8), 0, s],
+                    [last, view_word(last), 0, s],
+                    [12, 0, 0, s],
+                ];
+                cases.extend(PAST_BYTES.map(|at| [at, 0, 0, s]));
+                check_cases(
+                    &format!("{kind} atomic compare-exchange"),
+                    &cmpswap,
+                    &cases,
+                    |[at, compare, ..]| {
+                        let mut data = initial();
+                        let old = (at <= last).then(|| {
+                            let k = ((VIEW_START + at) / 4) as usize;
+                            let old = data[k];
+                            if old == compare {
+                                data[k] = NEW;
+                            }
+                            old
+                        });
+                        ([old, Some(compare), Some(MARK[2]), Some(MARK[3])], data)
+                    },
+                );
+            }
+        }
+    }
 }
