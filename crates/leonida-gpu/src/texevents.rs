@@ -456,6 +456,10 @@ pub(crate) struct Hosted {
     /// it: the shader-read state ([`SHADER_READ`]); with a copy source too
     /// for a loaded handle's texture ([`Hosted::for_loaded`]).
     rest: D3D12_RESOURCE_STATES,
+    /// The heap of `crate::texheap`'s its texture lies in, once made (0:
+    /// none of the pools'): which textures a compaction moves
+    /// (`crate::mips`).
+    heap: AtomicU64,
     /// Diagnostics: the first title level from which every level's bytes
     /// were there at its last read that went into a copy
     /// (`crate::texlevels::NEVER_READ`, `NONE_THERE`), for `crate::texlevels`.
@@ -480,6 +484,15 @@ const SIZES: [u64; 7] = [16 << 10, 32 << 10, 64 << 10, 128 << 10, 256 << 10, 1 <
 /// The class of [`ALIVE_BY`] a texture of `bytes` is in.
 fn size_class(bytes: u64) -> usize {
     SIZES.iter().position(|&most| bytes <= most).unwrap_or(SIZES.len())
+}
+/// Of [`ALIVE`], the mip handles' textures (`crate::mips`): the ones a
+/// compaction can move; the rest are textures placed at an address.
+static ALIVE_HANDLES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The registry's textures alive and their bytes, and of them the mip
+/// handles': `[count, bytes, handles' count, handles' bytes]`.
+pub(crate) fn alive() -> [u64; 4] {
+    [ALIVE[0].load(Relaxed), ALIVE[1].load(Relaxed), ALIVE_HANDLES[0].load(Relaxed), ALIVE_HANDLES[1].load(Relaxed)]
 }
 static MADE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -520,6 +533,7 @@ impl Hosted {
             left: AtomicBool::new(false),
             entries: Default::default(),
             rest: SHADER_READ,
+            heap: AtomicU64::new(0),
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
         })
@@ -598,17 +612,61 @@ impl Hosted {
                          footprints were worked out from (said once; counted)"
                     );
                 }
-                ALIVE[0].fetch_add(1, Relaxed);
-                ALIVE[1].fetch_add(bytes, Relaxed);
-                let sized = &ALIVE_BY[size_class(bytes)];
-                sized[0].fetch_add(1, Relaxed);
-                sized[1].fetch_add(bytes, Relaxed);
+                self.heap.store(crate::texheap::heap_of(&texture), Relaxed);
+                self.alive(bytes);
                 MADE[self.kind].fetch_add(1, Relaxed);
                 MADE_BY[by as usize].fetch_add(1, Relaxed);
                 Some((texture, bytes))
             })
             .as_ref()
             .map(|(texture, _)| texture)
+    }
+
+    /// Counts a texture of `bytes` of it made: alive, and by kind.
+    fn alive(&self, bytes: u64) {
+        ALIVE[0].fetch_add(1, Relaxed);
+        ALIVE[1].fetch_add(bytes, Relaxed);
+        let sized = &ALIVE_BY[size_class(bytes)];
+        sized[0].fetch_add(1, Relaxed);
+        sized[1].fetch_add(bytes, Relaxed);
+        if self.kind == MIP_HANDLE {
+            ALIVE_HANDLES[0].fetch_add(1, Relaxed);
+            ALIVE_HANDLES[1].fetch_add(bytes, Relaxed);
+        }
+    }
+
+    /// The heap its texture lies in ([`Hosted::heap`]'s field): 0 before
+    /// it is made, or for one of no pool's heap.
+    pub(crate) fn heap(&self) -> u64 {
+        self.heap.load(Relaxed)
+    }
+
+    /// A mip handle's texture like this one, made already as `texture` of
+    /// `bytes` (`crate::texheap::relocate`, in the copy destination state),
+    /// for `crate::mips`' compaction to copy this one into and show in its
+    /// place: no drain has had it yet.
+    pub(crate) fn moved(&self, texture: ID3D12Resource, bytes: u64) -> Arc<Hosted> {
+        let made = OnceLock::new();
+        let heap = crate::texheap::heap_of(&texture);
+        let _ = made.set(Some((texture, bytes)));
+        let hosted = Hosted {
+            desc: self.desc,
+            title: self.title,
+            made,
+            kind: self.kind,
+            ready: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            queued: Default::default(),
+            left: AtomicBool::new(false),
+            entries: Default::default(),
+            rest: self.rest,
+            heap: AtomicU64::new(heap),
+            #[cfg(feature = "diagnostics")]
+            present: std::sync::atomic::AtomicU32::new(self.present.load(Relaxed)),
+        };
+        hosted.alive(bytes);
+        MADE[hosted.kind].fetch_add(1, Relaxed);
+        Arc::new(hosted)
     }
 
     /// The texture if it was made.
@@ -671,6 +729,10 @@ impl Drop for Hosted {
         let by = &ALIVE_BY[size_class(bytes)];
         by[0].fetch_sub(1, Relaxed);
         by[1].fetch_sub(bytes, Relaxed);
+        if self.kind == MIP_HANDLE {
+            ALIVE_HANDLES[0].fetch_sub(1, Relaxed);
+            ALIVE_HANDLES[1].fetch_sub(bytes, Relaxed);
+        }
         RETIRED[self.kind].fetch_add(1, Relaxed);
         // A running submission may still read it.
         crate::host::retire(texture);

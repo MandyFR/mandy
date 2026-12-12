@@ -1528,8 +1528,14 @@ fn make_feature(
         }
     };
     memory("right before the DLSS feature is made");
+    // The card's own memory in use by the system's count around the
+    // creation: what the feature takes (NGX allocates it then), said with
+    // the feature (other threads may allocate meanwhile: an estimate).
+    let own_used = || crate::host::host().and_then(|h| h.video_memory_groups()).map(|[own, _]| own[1]);
+    let before = own_used();
     // SAFETY: an open host list, a map of the core's and its out pointer.
     let result = unsafe { (ngx.create)(list, NGX_FEATURE_SUPER_SAMPLING, params, &mut handle) };
+    let took = before.zip(own_used()).map(|(b, a)| a as i64 - b as i64);
     memory("right after the DLSS feature is made");
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.
@@ -1545,7 +1551,8 @@ fn make_feature(
         perf_quality = quality,
         preset = preset_name(ngx.preset),
         flags = format_args!("{flags:#x}"),
-        "DLSS: feature made"
+        card_mb = took.map(|t| t >> 20),
+        "DLSS: feature made (card_mb: the card's own memory in use by the system's count, after its making less before)"
     );
     Some(Feature {
         handle: handle as usize,
