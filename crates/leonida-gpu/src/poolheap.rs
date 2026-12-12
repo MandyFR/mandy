@@ -188,15 +188,18 @@ pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
 }
 
+/// The private data under which a resource placed in a heap holds it
+/// ([`hold`]). {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
+const HELD_HEAP: windows::core::GUID =
+    windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+
 /// `resource`, placed in `heap`, holds it until the host destroys it.
 /// `false` where it cannot be made to (said once): the caller lets the
 /// resource go and makes the copy on its own.
 pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
-    // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
-    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the resource.
-    match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
+    match unsafe { resource.SetPrivateDataInterface(&HELD_HEAP, heap) } {
         Ok(()) => true,
         Err(e) => {
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -204,6 +207,21 @@ pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
             false
         }
     }
+}
+
+/// The heap `resource` holds through [`hold`], if it holds one: the tests'
+/// check that a placed buffer keeps its heap.
+#[cfg(test)]
+pub(crate) fn held_heap(resource: &ID3D12Resource) -> Option<ID3D12Heap> {
+    use windows::core::Interface;
+    let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut size = std::mem::size_of_val(&raw) as u32;
+    // SAFETY: a plain query on a live object into a pointer of ours; data
+    // set as an interface comes back as that interface, with a reference
+    // of its own.
+    unsafe { resource.GetPrivateData(&HELD_HEAP, &mut size, Some((&raw mut raw).cast())) }.ok()?;
+    // SAFETY: the reference the query gave us.
+    (!raw.is_null()).then(|| unsafe { ID3D12Heap::from_raw(raw) })
 }
 
 /// The description of a host buffer of `size` bytes, as

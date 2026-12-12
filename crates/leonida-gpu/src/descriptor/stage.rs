@@ -2646,6 +2646,15 @@ pub(crate) fn line(frames: f64) {
     ways::line(frames);
 }
 
+/// Without `LEONIDA_STREAM_HISTORY` (unset in the tests unless asked) the
+/// log of copy changes keeps 4,096 entries, as before the switch; with it
+/// 262,144.
+#[test]
+fn the_copy_change_log_keeps_its_old_length_without_the_switch() {
+    let asked = crate::perf_flags::asked_in_env("LEONIDA_STREAM_HISTORY");
+    assert_eq!(log_len(), if asked { 1 << 18 } else { 4096 });
+}
+
 /// `LEONIDA_STREAM_HISTORY`'s check of one view over the long log.
 #[test]
 fn long_log_check_bounds_its_walk_and_misses_no_change() {

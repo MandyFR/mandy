@@ -1433,10 +1433,23 @@ fn read_parking<const N: usize>(handle: u64, stripe: &std::sync::atomic::AtomicU
     }
 }
 
+/// The longest a parked reader sleeps before it looks at its stripe's word
+/// again ([`wait_for_writer`]): 1 ms. In this crate's tests 10 s, so that a
+/// reader the last writer did not wake shows
+/// (`stream_tests::a_parked_reader_is_woken_by_the_last_writer`): at 1 ms
+/// the timeout woke it as well.
+const PARK_TIMEOUT_MS: u32 = if cfg!(test) { 10_000 } else { 1 };
+
 /// Sleeps on `stripe`'s word while it still is `observed` (a write under
 /// way) with [`STRIPE_PARKED`] set, the bit that tells the last writer to
-/// wake the sleepers; at most 1 ms. Whether it slept: if the word changed
-/// before the bit was set, it returns at once and the caller reads again.
+/// wake the sleepers; at most [`PARK_TIMEOUT_MS`]. `false`: the word changed
+/// before the bit was set, and the caller reads again at once. `true`: the
+/// bit was set and the wait entered, which is what the `zoom stalls` line
+/// counts as `readers parked`. That is not proof of a sleep: if the write
+/// ended between the bit and the wait, `WaitOnAddress` finds the word
+/// changed and returns at once, which it does not tell apart from a wake.
+/// So the count is of readers that went to sleep or were about to, at
+/// least as many as slept.
 #[cold]
 fn wait_for_writer(stripe: &std::sync::atomic::AtomicU64, observed: u64) -> bool {
     use std::sync::atomic::Ordering;
@@ -1448,7 +1461,12 @@ fn wait_for_writer(stripe: &std::sync::atomic::AtomicU64, observed: u64) -> bool
     }
     // SAFETY: two aligned live u64 for the length of the wait.
     unsafe {
-        crate::fence::wait_on_address(stripe.as_ptr().cast(), std::ptr::from_ref(&expected).cast(), 8, 1);
+        crate::fence::wait_on_address(
+            stripe.as_ptr().cast(),
+            std::ptr::from_ref(&expected).cast(),
+            8,
+            PARK_TIMEOUT_MS,
+        );
     }
     true
 }
@@ -2239,6 +2257,66 @@ mod stream_tests {
         });
         // The last writer took the bit away.
         assert_eq!(word.load(Ordering::Acquire) & (STRIPE_PARKED | STRIPE_WRITERS), 0);
+    }
+
+    /// A parked reader is woken by the last writer, not by its timeout: in
+    /// the tests a reader sleeps up to [`PARK_TIMEOUT_MS`] (10 s), so
+    /// readers asleep when the write ends finish long before that only if
+    /// the write's end wakes them. (A stripe of the test's own: no other
+    /// test's write can wake them.)
+    #[test]
+    fn a_parked_reader_is_woken_by_the_last_writer() {
+        use std::time::{Duration, Instant};
+        #[repr(align(32))]
+        struct Slot([u32; 8]);
+        let slot = Slot([VIEW_TAG, 5, 7, 1, 2, 3, 4, 5]);
+        let handle = slot.0.as_ptr() as u64;
+        let word: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
+        let write = writing_in(word);
+        std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..4)
+                .map(|_| scope.spawn(move || read_parking::<8>(handle, word)))
+                .collect();
+            let until = Instant::now() + Duration::from_secs(5);
+            while word.load(Ordering::Acquire) & STRIPE_PARKED == 0 && Instant::now() < until {
+                std::thread::yield_now();
+            }
+            assert_ne!(
+                word.load(Ordering::Acquire) & STRIPE_PARKED,
+                0,
+                "no reader parked"
+            );
+            // Time for the readers to be asleep in the wait, not between
+            // the bit and the wait.
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(
+                readers.iter().all(|r| !r.is_finished()),
+                "a reader read while the write was under way"
+            );
+            let ended = Instant::now();
+            drop(write);
+            for reader in readers {
+                assert_eq!(reader.join().unwrap(), slot.0);
+            }
+            let took = ended.elapsed();
+            assert!(
+                took < Duration::from_secs(5),
+                "the readers went on {took:?} after the write ended: their timeout woke them, not the writer"
+            );
+        });
+        assert_eq!(
+            word.load(Ordering::Acquire) & (STRIPE_PARKED | STRIPE_WRITERS),
+            0
+        );
+    }
+
+    /// Without `LEONIDA_STREAM_HISTORY` (unset in the tests unless asked)
+    /// the log of ended views keeps 16,384 entries, as before the switch;
+    /// with it 262,144.
+    #[test]
+    fn the_ended_log_keeps_its_old_length_without_the_switch() {
+        let asked = crate::perf_flags::asked_in_env("LEONIDA_STREAM_HISTORY");
+        assert_eq!(ended_log(), if asked { 1 << 18 } else { 16_384 });
     }
 
     /// A write that ends before the reader sets the bit leaves no sleeper

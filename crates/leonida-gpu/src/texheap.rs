@@ -299,6 +299,38 @@ mod tests {
             change(&mut other);
             assert!(!same(&base, &other), "{field}");
         }
+        // Two fields at once: another key than the base and than either
+        // change alone, so no field's change is lost in another's (a key
+        // that folded fields together could cancel two changes out).
+        for (i, (first, one)) in changes.iter().enumerate() {
+            for (second, two) in &changes[i + 1..] {
+                let (mut a, mut b, mut both) = (base, base, base);
+                one(&mut a);
+                two(&mut b);
+                one(&mut both);
+                two(&mut both);
+                if both == a || both == b {
+                    // The same field changed twice ("width", "width high bits").
+                    continue;
+                }
+                assert!(!same(&base, &both), "{first} and {second}");
+                assert!(
+                    !same(&a, &both),
+                    "{first} and {second}, against {first} alone"
+                );
+                assert!(
+                    !same(&b, &both),
+                    "{first} and {second}, against {second} alone"
+                );
+            }
+        }
+        // The width and the height swapped.
+        let swapped = D3D12_RESOURCE_DESC {
+            Width: u64::from(base.Height),
+            Height: base.Width as u32,
+            ..base
+        };
+        assert!(!same(&base, &swapped), "width and height swapped");
     }
 
     /// The cache with no device (`d3d12ma/shim.cpp` `cached_info`, the

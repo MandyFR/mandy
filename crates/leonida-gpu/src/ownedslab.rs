@@ -31,6 +31,14 @@
 //! buffers, loose windows) of 1 MiB or less are placed the same way, each
 //! kind in heaps and counts of its own, at the residency priority their
 //! committed buffers had ([`card_copy`], [`shared_copy`]).
+//!
+//! **Counts.** A placed copy, of any set, is not one of the host's buffers
+//! made (`crate::host::MADE`, `crate::made::at`): those count buffers made
+//! on their own, each an allocation of the kernel's. Its heap is counted in
+//! `crate::hostmem` (`Pool::Copies`), and the `zoom stalls` line counts the
+//! card and mapped copies placed and committed (`crate::stallcost`). So
+//! with `LEONIDA_SHADOW_SLABS` the buffers made the memory line says fall
+//! by the copies placed instead.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -354,6 +362,81 @@ mod tests {
             assert!(card_copy(ALIGN).is_none());
             assert!(shared_copy(ALIGN).is_none());
         }
+    }
+
+    /// On a device, with `LEONIDA_SHADOW_SLABS=1` (said skipped without): a
+    /// card copy and a mapped copy are placed in the heap their set places
+    /// in now, of that set's memory, and each holds that heap
+    /// (`crate::poolheap::hold`), so the heap stays with the copy once the
+    /// set has let it go; the mapped copy starts zeroed and is written
+    /// through its mapping.
+    #[test]
+    #[ignore = "requires a D3D12 device and LEONIDA_SHADOW_SLABS=1"]
+    fn placed_copies_hold_their_heaps_on_a_device() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::Interface;
+        if !crate::perf_flags::shadow_slabs() {
+            eprintln!("skipped: LEONIDA_SHADOW_SLABS is not set");
+            return;
+        }
+        crate::host::host().expect("a D3D12 device");
+        let now = |set: &Mutex<Slabs<ID3D12Heap>>| {
+            set.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .now
+                .as_ref()
+                .map(|n| n.heap.as_raw())
+        };
+
+        let (card, card_placed) = card_copy(ALIGN).expect("a card copy placed");
+        let held = crate::poolheap::held_heap(&card).expect("the card copy holds its heap");
+        assert_eq!(
+            Some(held.as_raw()),
+            now(&CARD),
+            "the heap held is the one the card copy was placed in"
+        );
+        // SAFETY: a plain query on a live heap.
+        let desc = unsafe { held.GetDesc() };
+        assert_eq!(
+            (desc.SizeInBytes, desc.Properties.Type),
+            (HEAP, D3D12_HEAP_TYPE_DEFAULT)
+        );
+        drop(held);
+        // The set lets its heap go (as when a copy no longer fits): the
+        // copy still holds it.
+        CARD.lock().unwrap_or_else(|e| e.into_inner()).now = None;
+        let held = crate::poolheap::held_heap(&card).expect("the card copy still holds its heap");
+        // SAFETY: as above; the heap is alive through the copy's reference.
+        assert_eq!(unsafe { held.GetDesc() }.SizeInBytes, HEAP);
+        drop((held, card, card_placed));
+
+        let (shared, data, shared_placed) = shared_copy(ALIGN).expect("a mapped copy placed");
+        let held = crate::poolheap::held_heap(&shared).expect("the mapped copy holds its heap");
+        assert_eq!(
+            Some(held.as_raw()),
+            now(&SHARED),
+            "the heap held is the one the mapped copy was placed in"
+        );
+        // SAFETY: a plain query on a live heap.
+        let props = unsafe { held.GetDesc() }.Properties;
+        assert_eq!(
+            (
+                props.Type,
+                props.CPUPageProperty,
+                props.MemoryPoolPreference
+            ),
+            (
+                D3D12_HEAP_TYPE_CUSTOM,
+                D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                D3D12_MEMORY_POOL_L0
+            )
+        );
+        // SAFETY: the copy's mapping, `ALIGN` bytes, live while the copy is.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(data, ALIGN as usize) };
+        assert!(bytes.iter().all(|&b| b == 0), "a placed copy starts zeroed");
+        bytes.fill(0x5A);
+        assert!(bytes.iter().all(|&b| b == 0x5A));
+        drop((held, shared, shared_placed));
     }
 
     #[test]

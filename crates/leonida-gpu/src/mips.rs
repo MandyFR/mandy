@@ -1225,6 +1225,13 @@ pub fn landed(into: Destination, ok: bool) {
             });
             return None;
         };
+        // Its own count, from `destination` (a hold of some bytes: one of
+        // none returned above). At 0 it would take another request's count,
+        // and a pooled buffer could complete while that one still writes.
+        debug_assert!(
+            b.unlanded > 0,
+            "a request of {len:#x} bytes at {from:#x} landed with no request counted unlanded"
+        );
         b.unlanded = b.unlanded.saturating_sub(1);
         let size = b.memory.len;
         if from + len > size {
@@ -3357,6 +3364,87 @@ mod read_pool_tests {
         assert_eq!(after[4..8], [0; 4]);
         assert_eq!(after[8..16], [0xBB; 8]);
         assert_eq!(after[16..], [0; 48]);
+        drop(memory);
+    }
+
+    /// The other half of "a hold of no bytes is not counted": [`landed`]
+    /// ends an empty request before the count. Three holds on one pooled
+    /// buffer: a whole request lands first and covers every byte, a part
+    /// request that overlaps it still writes, then an empty request lands.
+    /// The buffer stays until the part request has landed; an empty landing
+    /// that took the part request's count would complete it, zero it and
+    /// let it go while the part request still writes.
+    #[test]
+    fn an_empty_landing_leaves_the_count_of_a_request_still_writing() {
+        let _one = pool_tests();
+        let (_, block) = ReadPool::class_of(64).unwrap();
+        let layout = ReadPool::layout(block);
+        // SAFETY: a layout of non-zero size.
+        let at = unsafe { std::alloc::alloc(layout) };
+        // SAFETY: the block's bytes, ours; stale bytes of an earlier read.
+        unsafe { std::ptr::write_bytes(at, 0xEE, 64) };
+        let memory = Arc::new(Memory { at, len: 64, block });
+        super::with_mips(|m| {
+            m.buffers.insert(
+                at as usize,
+                super::Buffer {
+                    // No handle: its bytes are zeroed and dropped, nothing detiled.
+                    handle: 0,
+                    change: None,
+                    offset: 0,
+                    memory: memory.clone(),
+                    landed: BTreeMap::new(),
+                    covered: 0,
+                    failed: false,
+                    brought: BTreeMap::new(),
+                    unlanded: 0,
+                    check: None,
+                },
+            )
+        });
+        super::BUFFERS.fetch_add(1, Relaxed);
+        let whole = super::destination(at as usize, 64);
+        let part = super::destination(at as usize + 8, 8);
+        let empty = super::destination(at as usize + 16, 0);
+        let (super::Destination::Buffer(a), super::Destination::Buffer(b)) = (&whole, &part) else {
+            panic!("two buffer destinations")
+        };
+        // SAFETY: the buffer's bytes, held by the requests.
+        let bytes = || unsafe { std::slice::from_raw_parts(at, 64) }.to_vec();
+        // Whether the buffer is still registered: a probe request that
+        // brought nothing, landed at once (every hold ends in `landed`).
+        let registered = || {
+            let probe = super::destination(at as usize, 1);
+            let is = matches!(&probe, super::Destination::Buffer(_));
+            if let super::Destination::Buffer(hold) = &probe {
+                hold.brought(0);
+            }
+            super::landed(probe, true);
+            is
+        };
+        unsafe { std::ptr::write_bytes(at, 0xAA, 4) };
+        a.brought(4);
+        super::landed(whole, true);
+        super::landed(empty, true);
+        assert!(
+            registered(),
+            "the empty request's landing completed the buffer while the part request still writes"
+        );
+        assert_eq!(
+            bytes()[4..8],
+            [0xEE; 4],
+            "nothing zeroed while a request still writes"
+        );
+        unsafe { std::ptr::write_bytes(at.add(8), 0xBB, 8) };
+        b.brought(8);
+        super::landed(part, true);
+        assert!(!registered(), "complete once the part request has landed");
+        let after = bytes();
+        assert_eq!(after[..4], [0xAA; 4]);
+        assert_eq!(after[4..8], [0; 4]);
+        assert_eq!(after[8..16], [0xBB; 8], "the part request's bytes stay");
+        assert_eq!(after[16..], [0; 48]);
+        assert_eq!(Arc::strong_count(&memory), 1, "no hold left on the memory");
         drop(memory);
     }
 }

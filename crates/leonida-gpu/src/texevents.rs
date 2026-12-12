@@ -587,6 +587,27 @@ impl Hosted {
                     // the device's answer for the description it was placed
                     // with (`made`), not asked again.
                     let bytes = if crate::perf_flags::texheap_info_cache() && placed != 0 {
+                        // Diagnostics builds: the piece's bytes stand for the
+                        // device's answer (they feed the bytes kept,
+                        // `crate::mips`): checked against it, said once if
+                        // they differ. (One more query per texture, in these
+                        // builds only.)
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            let asked = host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes;
+                            static SAID: std::sync::Once = std::sync::Once::new();
+                            if asked != placed {
+                                SAID.call_once(|| {
+                                    tracing::warn!(
+                                        placed,
+                                        asked,
+                                        desc = ?made,
+                                        "texture events: a host texture's bytes taken from its placing differ from \
+                                         the device's answer for its description (said once)"
+                                    )
+                                });
+                            }
+                        }
                         placed
                     } else {
                         host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes

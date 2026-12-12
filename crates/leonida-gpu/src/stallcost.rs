@@ -88,7 +88,10 @@ pub(crate) enum Count {
     Placed,
     /// Host copy buffers committed on their own.
     Committed,
-    /// Descriptor readers that slept on their stripe's word.
+    /// Descriptor readers that set the parked bit of their stripe's word
+    /// and entered the wait (`crate::descriptor`'s `wait_for_writer`): at
+    /// least as many as slept, since a write that ended just before the
+    /// wait makes it return at once, which is counted too.
     Parked,
 }
 

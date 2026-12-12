@@ -40,6 +40,14 @@ fn flag_asked(value: Option<&std::ffi::OsStr>) -> bool {
     })
 }
 
+/// Whether the test process's environment asks for the switch `var` that
+/// is off by default: what its function must answer. For the tests that
+/// pin a path without the switch, which run with it too when it is set.
+#[cfg(test)]
+pub(crate) fn asked_in_env(var: &str) -> bool {
+    flag_asked(std::env::var_os(var).as_deref())
+}
+
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -207,6 +215,30 @@ pub(crate) fn descriptor_read_park() -> bool {
 mod tests {
     use super::{flag_asked, flag_on};
     use std::ffi::OsStr;
+
+    /// Each switch that is off by default answers what its own variable
+    /// asks: with none of them set (as in CI) every one is off, so the
+    /// tests run the paths without them, and a switch read from another
+    /// variable or always on fails here.
+    #[test]
+    fn the_switches_off_by_default_follow_their_own_variables() {
+        let switches: [(&str, fn() -> bool); 8] = [
+            ("LEONIDA_OPT_PAGER_PARK", super::opt_pager_park),
+            (
+                "LEONIDA_TEXHEAP_NARROW_SEARCH",
+                super::texheap_narrow_search,
+            ),
+            ("LEONIDA_TEXHEAP_INFO_CACHE", super::texheap_info_cache),
+            ("LEONIDA_ASYNC_RESIDENT", super::async_resident),
+            ("LEONIDA_MIPS_READ_POOL", super::mips_read_pool),
+            ("LEONIDA_STREAM_HISTORY", super::stream_history),
+            ("LEONIDA_SHADOW_SLABS", super::shadow_slabs),
+            ("LEONIDA_DESCRIPTOR_READ_PARK", super::descriptor_read_park),
+        ];
+        for (var, on) in switches {
+            assert_eq!(on(), super::asked_in_env(var), "{var}");
+        }
+    }
 
     #[test]
     fn unset_or_other_values_leave_the_optimization_on() {

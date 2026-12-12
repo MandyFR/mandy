@@ -2522,6 +2522,11 @@ fn host_texture(
         D3D12_HEAP_FLAG_NONE
     });
     let timed = read_only.then(std::time::Instant::now);
+    // Whether a refusal of the pool's heap is counted: at the first making
+    // and at the one without the castable formats, as without the switch.
+    // The switch's makings again below (the texture made resident) try the
+    // pool's heap again but do not count its refusal a second time.
+    let count_refusal = std::cell::Cell::new(true);
     let make = |casts: &[u32]| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
@@ -2547,7 +2552,9 @@ fn host_texture(
                     return Ok(Some(t));
                 }
                 (made, _) => {
-                    crate::poolheap::refused();
+                    if count_refusal.get() {
+                        crate::poolheap::refused();
+                    }
                     static SAID: std::sync::Once = std::sync::Once::new();
                     SAID.call_once(|| {
                         tracing::warn!(
@@ -2580,10 +2587,17 @@ fn host_texture(
         made.map(|()| texture)
     };
     let mut made = make(&casts);
+    // The switch's making again, its refusal of the pool's heap not counted.
+    let again = |casts: &[u32]| {
+        count_refusal.set(false);
+        let made = make(casts);
+        count_refusal.set(true);
+        made
+    };
     // A host that refuses a texture made not resident makes it resident.
     if heap_flags.get() != D3D12_HEAP_FLAG_NONE && !pooled.get() && !matches!(made, Ok(Some(_))) {
         heap_flags.set(D3D12_HEAP_FLAG_NONE);
-        made = make(&casts);
+        made = again(&casts);
     }
     if !casts.is_empty() && !matches!(made, Ok(Some(_))) {
         crate::formatviews::add(crate::formatviews::N::Failed, 1);
@@ -2618,7 +2632,7 @@ fn host_texture(
     {
         drop(made);
         heap_flags.set(D3D12_HEAP_FLAG_NONE);
-        made = make(&casts);
+        made = again(&casts);
     }
     if let Some(start) = timed
         && !pooled.get()
