@@ -441,6 +441,10 @@ fn translate(
     // "shader does not translate", "host pipeline refused").
     let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
     let _zone = leonida_tracy::zone!("translate (offline)", "{hash}");
+    // `LEONIDA_TRANSLATE_ONLY=<file>`: only the programs whose hash the file lists (one per line).
+    if only_listed().is_some_and(|list| !list.contains(&hash)) {
+        return;
+    }
     let example = || format!("{}{} #{hash}", path.display(), source.label());
     t.containers += 1;
     let Ok(container) = Container::parse(&bytes) else {
@@ -952,4 +956,15 @@ mod host_max_wave_tests {
             assert_eq!(host_max_wave_from_env(value), None, "{value:?}");
         }
     }
+}
+
+/// The hashes of `LEONIDA_TRANSLATE_ONLY`'s file (the first word of each line), if it is set.
+fn only_listed() -> Option<&'static std::collections::HashSet<String>> {
+    static ONLY: std::sync::OnceLock<Option<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    ONLY.get_or_init(|| {
+        let path = std::env::var_os("LEONIDA_TRANSLATE_ONLY").filter(|p| !p.is_empty())?;
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        Some(text.lines().filter_map(|l| l.split_whitespace().next()).map(str::to_owned).collect())
+    })
+    .as_ref()
 }

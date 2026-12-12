@@ -143,7 +143,8 @@ fn translation_of(
             build(),
             leonida_shader::emit::host_uses_wave32(),
             leonida_shader::emit::differs_by_diagnostics(container),
-            &leonida_shader::emit::rules_for(container),
+            // (a program the exact legacy product forms act on is kept apart, `LEONIDA_LEGACY_MUL`)
+            &leonida_shader::emit::lmul::keyed(container, leonida_shader::emit::rules_for(container)),
             container,
             translate,
         ),

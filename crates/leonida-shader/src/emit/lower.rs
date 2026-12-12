@@ -65,6 +65,10 @@ pub(crate) struct Lowered {
     /// (constant row, the value added to it if any; see `bitcode::Module::cbuffer_rows`).
     #[cfg(test)]
     pub(super) user_rows: Vec<(i64, Option<V>)>,
+    /// For tests: the float instructions of the lowered IR, before clean-up, by kind
+    /// (`bitcode::Module::float_census`).
+    #[cfg(test)]
+    pub(super) float_census: [usize; 6],
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -3961,6 +3965,8 @@ impl<'a> Lower<'a> {
             .collect();
         #[cfg(test)]
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
+        #[cfg(test)]
+        let float_census = self.s.m.float_census();
         let dxil = {
             let _zone = leonida_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -3970,6 +3976,8 @@ impl<'a> Lower<'a> {
             typed_buffer_accesses,
             #[cfg(test)]
             user_rows,
+            #[cfg(test)]
+            float_census,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -5548,6 +5556,9 @@ impl<'a> Lower<'a> {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
+        if let Some(r) = self.legacy_mul_exact(a, b, m) {
+            return r;
+        }
         let zero = self.s.m.f32(0);
         // NVIDIA host float fast-path (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4):
         // check only the non-constant factor when one factor is a finite non-zero constant;
@@ -5571,6 +5582,54 @@ impl<'a> Lower<'a> {
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);
         self.s.m.select(c, z, zero, m)
+    }
+
+    /// `LEONIDA_LEGACY_MUL` ([`super::lmul`]): the legacy product of `a` and `b` (`m` their
+    /// plain product) in a cheaper form that gives the bits [`Self::legacy_mul`] gives
+    /// without it, if one applies; each is proven on the CPU over every class of value in
+    /// both denormal modes (`legacy_mul_tests`).
+    ///
+    /// - [`super::lmul::FOLD`], the plain product `m`, where the factors' instructions prove
+    ///   it (`bitcode::Module::float_sign`):
+    ///   - `k` a positive normal constant and `x` never -0 nor a negative denormal: for
+    ///     `x = +0`, `k × +0 = +0`, the legacy product; a positive denormal `x` is +0 to both
+    ///     the compare and the product on a host that flushes, a number to both on one that
+    ///     does not; any other `x` is not zero, and `k` is not either, so the legacy product
+    ///     is the plain one.
+    ///   - both factors finite numbers >= +0 (never -0, never denormal): a zero factor gives
+    ///     `+0 × y = +0`; otherwise neither is zero.
+    /// - [`super::lmul::MIN_TEST`], for two factors that are not constants: the zero test
+    ///   `FMin(|a|, |b|) == 0`. `FMin` of a NaN and a number is the number, so with one factor
+    ///   zero the minimum is +0 (or -0) whatever the other; with neither zero it is a
+    ///   non-zero magnitude or a NaN, unequal to 0; a denormal is flushed by the minimum and
+    ///   the compare alike, or by neither. `FAbs` is left out for a factor that is never
+    ///   below -0 (its value is its magnitude, or a NaN, or -0, which compares as 0).
+    fn legacy_mul_exact(&mut self, a: V, b: V, m: V) -> Option<V> {
+        use super::lmul::{FOLD, MIN_TEST, on};
+        if !on(FOLD | MIN_TEST) {
+            return None;
+        }
+        let c = self.cur;
+        let (sa, sb) = (self.s.m.float_sign(a), self.s.m.float_sign(b));
+        let (ka, kb) = (self.s.m.float_k(a), self.s.m.float_k(b));
+        if on(FOLD) {
+            let plus_normal = |k: Option<f32>| k.is_some_and(|k| k.is_normal() && k.is_sign_positive());
+            if (plus_normal(ka) && sb.no_minus_zero)
+                || (plus_normal(kb) && sa.no_minus_zero)
+                || (sa.finite_plus && sb.finite_plus)
+            {
+                return Some(m);
+            }
+        }
+        if on(MIN_TEST) && ka.is_none() && kb.is_none() {
+            let x = if sa.not_negative { a } else { self.unary(6, a) };
+            let y = if sb.not_negative { b } else { self.unary(6, b) };
+            let least = self.binary(36, x, y);
+            let zero = self.s.m.f32(0);
+            let z = self.s.m.cmp(c, pred::OEQ, least, zero);
+            return Some(self.s.m.select(c, z, zero, m));
+        }
+        None
     }
 
     // ---- lane booleans ----
@@ -15941,7 +16000,7 @@ mod int_image_load_tests {
         ]
     }
 
-    const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
+    pub(super) const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
         0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
     }
 
@@ -15964,7 +16023,7 @@ mod int_image_load_tests {
         0xBF80_0000 | 0x04 << 16 | (rel_dwords as u16) as u32
     }
 
-    const fn image_load_2d(vdata: u8, vaddr: u8, srsrc: u8, dmask: u8) -> [u32; 2] {
+    pub(super) const fn image_load_2d(vdata: u8, vaddr: u8, srsrc: u8, dmask: u8) -> [u32; 2] {
         [
             0x3C << 26 | (dmask as u32 & 0xF) << 8 | 1 << 3,
             ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
@@ -15989,7 +16048,7 @@ mod int_image_load_tests {
         lower_image_load_cs_with(load, body).dxil
     }
 
-    fn lower_image_load_cs_with(load: [u32; 2], body: &[u32]) -> super::Lowered {
+    pub(super) fn lower_image_load_cs_with(load: [u32; 2], body: &[u32]) -> super::Lowered {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -16812,5 +16871,361 @@ mod walked_tests {
         // no condition: new once, then every walk from that join is old
         assert!(walked.first(Value(1), &[]));
         assert!(!walked.first(Value(1), &[(0, false)]));
+    }
+}
+
+/// The exact legacy product forms (`LEONIDA_LEGACY_MUL`, [`super::lmul`]): proven on the CPU
+/// against the form made without them, bit for bit, over every pair of special and random
+/// values in both denormal modes, the DXIL operations modelled one by one; and the forms the
+/// lowering makes for hand-written programs.
+#[cfg(test)]
+mod legacy_mul_tests {
+    use super::super::bitcode::{FloatSign, Module};
+    use super::super::lmul;
+    use super::int_image_load_tests::{image_load_2d, lower_image_load_cs_with, vop1};
+
+    /// How the host treats f32 denormals: kept, or flushed to a zero of their sign on the way
+    /// in and out of every operation (fmul, fadd, fcmp, FMin), as DXIL's "any" allows; a
+    /// program is compiled one way.
+    #[derive(Clone, Copy, Debug)]
+    enum Mode {
+        Keep,
+        Flush,
+    }
+
+    fn flush(m: Mode, x: u32) -> u32 {
+        match m {
+            Mode::Flush if x & 0x7F80_0000 == 0 => x & 0x8000_0000,
+            _ => x,
+        }
+    }
+
+    fn f(x: u32) -> f32 {
+        f32::from_bits(x)
+    }
+
+    /// `fmul float` (IEEE, to nearest).
+    fn fmul(m: Mode, a: u32, b: u32) -> u32 {
+        flush(m, (f(flush(m, a)) * f(flush(m, b))).to_bits())
+    }
+
+    /// `fadd float`.
+    fn fadd(m: Mode, a: u32, b: u32) -> u32 {
+        flush(m, (f(flush(m, a)) + f(flush(m, b))).to_bits())
+    }
+
+    /// `fcmp oeq float x, 0.0`.
+    fn is_zero(m: Mode, x: u32) -> bool {
+        f(flush(m, x)) == 0.0
+    }
+
+    /// `FAbs`: the sign bit cleared.
+    fn fabs(x: u32) -> u32 {
+        x & 0x7FFF_FFFF
+    }
+
+    /// `FMin` (D3D's minNum): of a NaN and a number the number; of two equal zeros either
+    /// (`first`: the first one).
+    fn fmin(m: Mode, a: u32, b: u32, first: bool) -> u32 {
+        let (a, b) = (flush(m, a), flush(m, b));
+        match (f(a).is_nan(), f(b).is_nan()) {
+            (true, _) => b,
+            (_, true) => a,
+            _ if f(a) < f(b) => a,
+            _ if f(b) < f(a) => b,
+            _ if first => a,
+            _ => b,
+        }
+    }
+
+    fn select(z: bool, t: u32, e: u32) -> u32 {
+        if z { t } else { e }
+    }
+
+    /// RDNA's `v_mul_legacy_f32`: +0 if either factor is zero (a denormal is one where the
+    /// host flushes), else the product.
+    fn console(m: Mode, a: u32, b: u32) -> u32 {
+        if is_zero(m, a) || is_zero(m, b) { 0 } else { fmul(m, a, b) }
+    }
+
+    /// The form made without the switch: `select(a == 0 || b == 0, +0, a * b)`.
+    fn old(m: Mode, a: u32, b: u32) -> u32 {
+        select(is_zero(m, a) || is_zero(m, b), 0, fmul(m, a, b))
+    }
+
+    /// [`lmul::MIN_TEST`]: `select(FMin(|a|, |b|) == 0, +0, a * b)`, `FAbs` left out where
+    /// asked.
+    fn min_test(m: Mode, a: u32, b: u32, abs_a: bool, abs_b: bool, first: bool) -> u32 {
+        let x = if abs_a { fabs(a) } else { a };
+        let y = if abs_b { fabs(b) } else { b };
+        select(is_zero(m, fmin(m, x, y, first)), 0, fmul(m, a, b))
+    }
+
+    /// ±0, ±the least and greatest denormals, ±the least normal, ±1, ±2, ±0.5, ±the
+    /// greatest, ±infinity, quiet and signalling NaNs of both signs with payloads, and
+    /// random bit patterns (denormals among them).
+    fn values() -> Vec<u32> {
+        let mut v: Vec<u32> = vec![
+            0x0000_0000, 0x0000_0001, 0x007F_FFFF, 0x0040_0000, 0x0080_0000, 0x3F80_0000, 0x4000_0000,
+            0x3F00_0000, 0x7F7F_FFFF, 0x7F80_0000, 0x7FC0_0000, 0x7FC1_2345, 0x7FFF_FFFF, 0x7F80_0001,
+            0x7FA0_0000, 0x3380_0000, 0x0C00_0000, 0x1F80_0000, 0x5F80_0000, 0x4B80_0001,
+        ];
+        let negatives: Vec<u32> = v.iter().map(|x| x | 0x8000_0000).collect();
+        v.extend(negatives);
+        let mut s = 0x2545_F491_4F6C_DD1Du64;
+        for _ in 0..96 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let x = (s >> 16) as u32;
+            v.push(x);
+            // and a denormal
+            v.push(x & 0x807F_FFFF);
+        }
+        v
+    }
+
+    /// What the translation knows of the constant `x` ([`Module::float_sign`]).
+    fn sign_of(x: u32) -> FloatSign {
+        let mut m = Module::default();
+        let k = m.f32(x);
+        m.float_sign(k)
+    }
+
+    /// The constants [`super::Lower::legacy_mul_exact`] takes as `k` for [`lmul::FOLD`].
+    fn plus_normal(x: u32) -> bool {
+        f(x).is_normal() && f(x).is_sign_positive()
+    }
+
+    const MODES: [Mode; 2] = [Mode::Keep, Mode::Flush];
+
+    #[test]
+    fn the_form_made_without_the_switch_is_the_consoles() {
+        let v = values();
+        for m in MODES {
+            for &a in &v {
+                for &b in &v {
+                    assert_eq!(old(m, a, b), console(m, a, b), "{m:?} {a:#010x} {b:#010x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_plus_normal_constant_times_a_factor_never_minus_zero_is_the_plain_product() {
+        let v = values();
+        let mut checked = 0;
+        for m in MODES {
+            for &k in v.iter().filter(|&&k| plus_normal(k)) {
+                for &x in v.iter().filter(|&&x| sign_of(x).no_minus_zero) {
+                    assert_eq!(fmul(m, k, x), old(m, k, x), "{m:?} k {k:#010x} x {x:#010x}");
+                    assert_eq!(fmul(m, x, k), old(m, x, k), "{m:?} x {x:#010x} k {k:#010x}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 10_000, "{checked}");
+        // Where it does not hold: -0, a negative denormal (flushed: -0), a negative constant
+        // (`k × +0 = -0`), an infinite one (`∞ × 0 = NaN`). None of them takes the form.
+        let m = Mode::Flush;
+        assert_ne!(fmul(m, 0x3F80_0000, 0x8000_0000), old(m, 0x3F80_0000, 0x8000_0000));
+        assert_ne!(fmul(m, 0x3F80_0000, 0x8000_0001), old(m, 0x3F80_0000, 0x8000_0001));
+        assert_ne!(fmul(m, 0xBF80_0000, 0), old(m, 0xBF80_0000, 0));
+        assert_ne!(fmul(m, 0x7F80_0000, 0), old(m, 0x7F80_0000, 0));
+        for x in [0x8000_0000, 0x8000_0001, 0x807F_FFFF] {
+            assert!(!sign_of(x).no_minus_zero, "{x:#010x}");
+        }
+        for k in [0xBF80_0000, 0x7F80_0000, 0x7FC0_0000, 0x0000_0001, 0] {
+            assert!(!plus_normal(k), "{k:#010x}");
+        }
+    }
+
+    #[test]
+    fn two_finite_factors_at_least_plus_zero_give_the_plain_product() {
+        let v = values();
+        let plus: Vec<u32> = v.iter().copied().filter(|&x| sign_of(x).finite_plus).collect();
+        assert!(plus.len() > 40 && plus.contains(&0), "{}", plus.len());
+        for m in MODES {
+            for &a in &plus {
+                for &b in &plus {
+                    assert_eq!(fmul(m, a, b), old(m, a, b), "{m:?} {a:#010x} {b:#010x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_fmin_zero_test_is_the_two_compares() {
+        let v = values();
+        for m in MODES {
+            for first in [true, false] {
+                for &a in &v {
+                    let skip_a = sign_of(a).not_negative;
+                    for &b in &v {
+                        let want = old(m, a, b);
+                        assert_eq!(min_test(m, a, b, true, true, first), want, "{m:?} {a:#010x} {b:#010x}");
+                        // `FAbs` left out for a factor never below -0
+                        let skip_b = sign_of(b).not_negative;
+                        assert_eq!(min_test(m, a, b, !skip_a, !skip_b, first), want, "{m:?} {a:#010x} {b:#010x}");
+                    }
+                }
+            }
+        }
+        // Without the magnitudes it would not hold: FMin(-1, +0) = -1, so -1 × +0 would be -0.
+        let m = Mode::Keep;
+        assert_ne!(min_test(m, 0xBF80_0000, 0, false, false, true), old(m, 0xBF80_0000, 0));
+    }
+
+    #[test]
+    fn the_add_of_a_legacy_mad_is_the_same_on_the_same_product() {
+        // `v_mac_legacy_f32` / `v_mad_legacy_f32`: the forms change only the product; the add
+        // after it is the same `fadd`, not fused.
+        let v = values();
+        for m in MODES {
+            for &a in v.iter().step_by(3) {
+                for &b in v.iter().step_by(2) {
+                    for &c in v.iter().step_by(7) {
+                        let want = fadd(m, old(m, a, b), c);
+                        assert_eq!(fadd(m, min_test(m, a, b, true, true, true), c), want);
+                        if plus_normal(a) && sign_of(b).no_minus_zero {
+                            assert_eq!(fadd(m, fmul(m, a, b), c), want);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_instructions_taken_as_facts_make_what_they_are_taken_for() {
+        // `uitofp`: finite, >= +0, never -0 nor denormal; `sitofp`: never -0 nor denormal.
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        let mut ints: Vec<u32> = vec![0, 1, 2, 0x00FF_FFFF, 0x0100_0001, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF];
+        for _ in 0..4096 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            ints.push(s as u32);
+        }
+        for &i in &ints {
+            let u = sign_of((i as f32).to_bits());
+            assert!(u.finite_plus && u.no_minus_zero && u.not_negative, "uitofp {i}");
+            assert!(sign_of((i as i32 as f32).to_bits()).no_minus_zero, "sitofp {i}");
+        }
+        // `FAbs` and a square, in both modes (a square that flushes is +0).
+        for m in MODES {
+            for &x in &values() {
+                for y in [fabs(x), fmul(m, x, x)] {
+                    let k = sign_of(y);
+                    assert!(k.no_minus_zero && k.not_negative, "{m:?} {x:#010x} -> {y:#010x}");
+                }
+            }
+        }
+    }
+
+    /// The lowering of `body` (after `v1..v4` = root constants `s0..s3`, before the store of
+    /// `v0`) with the forms `bits`: its float instructions (`Module::float_census`: fmul,
+    /// fcmp, select, or, FAbs, FMin) and DXIL.
+    fn lowered(bits: Option<u32>, body: &[u32]) -> ([usize; 6], Vec<u8>) {
+        let before = lmul::set_test(bits);
+        let l = lower_image_load_cs_with(image_load_2d(7, 1, 16, 1), body);
+        lmul::set_test(before);
+        (l.float_census, l.dxil)
+    }
+
+    const fn vop2(op: u8, vdst: u8, vsrc1: u8, src0: u16) -> u32 {
+        (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    /// VOP3 `v_mul_legacy_f32` with `abs` (bit k: source k).
+    const fn mul_legacy_vop3(vdst: u8, src0: u16, src1: u16, abs: u32) -> [u32; 2] {
+        [0x35 << 26 | 0x107 << 16 | abs << 8 | vdst as u32, (src1 as u32 & 0x1FF) << 9 | (src0 as u32 & 0x1FF)]
+    }
+
+    const V: u16 = 256;
+    const MUL_LEGACY: u8 = 0x07;
+    const MAC_LEGACY: u8 = 0x06;
+    const CVT_F32_U32: u16 = 0x06;
+    const CVT_F32_I32: u16 = 0x05;
+    /// Inline constants 2.0 and -2.0.
+    const TWO: u16 = 244;
+    const MINUS_TWO: u16 = 245;
+
+    const FMUL: usize = 0;
+    const FCMP: usize = 1;
+    const SELECT: usize = 2;
+    const OR: usize = 3;
+    const FABS: usize = 4;
+    const FMIN: usize = 5;
+
+    #[test]
+    fn without_the_switch_the_lowering_is_unchanged() {
+        let bodies: [&[u32]; 3] = [
+            &[vop2(MUL_LEGACY, 0, 2, V + 1)],
+            &[vop1(CVT_F32_U32, 6, V + 1), vop2(MUL_LEGACY, 0, 6, TWO)],
+            &[vop1(0x001, 0, V + 3), vop2(MAC_LEGACY, 0, 2, V + 1)],
+        ];
+        for body in bodies {
+            let (_, plain) = lowered(None, body);
+            assert_eq!(lowered(Some(0), body).1, plain);
+        }
+    }
+
+    #[test]
+    fn two_unknown_factors_take_one_fmin_test() {
+        let body = [vop2(MUL_LEGACY, 0, 2, V + 1)];
+        let (old, old_dxil) = lowered(Some(0), &body);
+        assert_eq!((old[FMUL], old[FCMP], old[OR], old[SELECT], old[FABS], old[FMIN]), (1, 2, 1, 1, 0, 0), "{old:?}");
+        // FOLD alone proves nothing of them: the same program.
+        assert_eq!(lowered(Some(lmul::FOLD), &body).1, old_dxil);
+        let (new, _) = lowered(Some(lmul::MIN_TEST), &body);
+        assert_eq!((new[FMUL], new[FCMP], new[OR], new[SELECT], new[FABS], new[FMIN]), (1, 1, 0, 1, 2, 1), "{new:?}");
+        // A factor that is never below -0 goes in without its FAbs.
+        let body = [vop1(CVT_F32_U32, 6, V + 1), vop2(MUL_LEGACY, 0, 6, V + 2)];
+        let (new, _) = lowered(Some(lmul::MIN_TEST), &body);
+        assert_eq!((new[FCMP], new[OR], new[FABS], new[FMIN]), (1, 0, 1, 1), "{new:?}");
+        // A constant factor keeps the one test it had.
+        let body = [vop2(MUL_LEGACY, 0, 2, MINUS_TWO)];
+        assert_eq!(lowered(Some(lmul::MIN_TEST), &body).1, lowered(Some(0), &body).1);
+    }
+
+    #[test]
+    fn proven_factors_take_the_plain_product() {
+        let plain = |body: &[u32]| {
+            let (n, _) = lowered(Some(lmul::FOLD), body);
+            (n[FMUL], n[FCMP], n[SELECT])
+        };
+        // 2.0 × float(u32), either order; float(u32) × float(u32); 2.0 × float(i32); 2.0 × |x|.
+        assert_eq!(plain(&[vop1(CVT_F32_U32, 6, V + 1), vop2(MUL_LEGACY, 0, 6, TWO)]), (1, 0, 0));
+        let [w0, w1] = mul_legacy_vop3(0, V + 6, TWO, 0);
+        assert_eq!(plain(&[vop1(CVT_F32_U32, 6, V + 1), w0, w1]), (1, 0, 0));
+        assert_eq!(
+            plain(&[vop1(CVT_F32_U32, 5, V + 1), vop1(CVT_F32_U32, 6, V + 2), vop2(MUL_LEGACY, 0, 6, V + 5)]),
+            (1, 0, 0)
+        );
+        assert_eq!(plain(&[vop1(CVT_F32_I32, 6, V + 1), vop2(MUL_LEGACY, 0, 6, TWO)]), (1, 0, 0));
+        let [w0, w1] = mul_legacy_vop3(0, TWO, V + 2, 0b10);
+        assert_eq!(plain(&[w0, w1]), (1, 0, 0));
+        // Not proven: -2.0 × float(u32) (+0 × -2 is -0), 2.0 × x, float(i32) × float(i32).
+        let kept = |body: &[u32]| {
+            let (with, dxil) = lowered(Some(lmul::FOLD), body);
+            assert_eq!(dxil, lowered(Some(0), body).1);
+            with[SELECT]
+        };
+        assert_eq!(kept(&[vop1(CVT_F32_U32, 6, V + 1), vop2(MUL_LEGACY, 0, 6, MINUS_TWO)]), 1);
+        assert_eq!(kept(&[vop2(MUL_LEGACY, 0, 2, TWO)]), 1);
+        assert_eq!(
+            kept(&[vop1(CVT_F32_I32, 5, V + 1), vop1(CVT_F32_I32, 6, V + 2), vop2(MUL_LEGACY, 0, 6, V + 5)]),
+            1
+        );
+    }
+
+    #[test]
+    fn a_legacy_mac_keeps_its_add_after_the_product() {
+        let body = [vop1(0x001, 0, V + 3), vop2(MAC_LEGACY, 0, 2, V + 1)];
+        let (old, _) = lowered(Some(0), &body);
+        let (new, _) = lowered(Some(lmul::ALL), &body);
+        assert_eq!((old[FCMP], old[OR], old[SELECT]), (2, 1, 1), "{old:?}");
+        assert_eq!((new[FMUL], new[FCMP], new[OR], new[SELECT], new[FMIN]), (1, 1, 0, 1, 1), "{new:?}");
     }
 }
