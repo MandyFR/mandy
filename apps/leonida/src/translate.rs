@@ -445,6 +445,14 @@ fn translate(
     if only_listed().is_some_and(|list| !list.contains(&hash)) {
         return;
     }
+    // `LEONIDA_DIAG_KEY_CACHE=<shader cache folder>`: no translation, the path this build's
+    // shader cache gives the container's translation there and whether it is there (as
+    // `LEONIDA_HOST_*`, `LEONIDA_VIEW_LIMIT` and the switches set the host; no device).
+    if let Some(root) = std::env::var_os("LEONIDA_DIAG_KEY_CACHE").filter(|d| !d.is_empty()) {
+        let path = leonida_gpu::shader_cache::diag_entry_path(Path::new(&root), &bytes);
+        println!("key {hash} {} {}", path.display(), if path.is_file() { "present" } else { "absent" });
+        return;
+    }
     // `LEONIDA_TRANSLATE_SAVE=<folder>` with it: each such container as `<hash>.dxbc` there
     // (a slice another build can translate the same way; game data: never to commit).
     if only_listed().is_some()

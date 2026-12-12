@@ -58,7 +58,9 @@ fn build() -> &'static [u8; 32] {
             );
         }
         let mut hash = blake3::Hasher::new();
-        for source in leonida_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
+        // Diagnostic build: the base's sources, so programs no diagnostic switch acts on keep
+        // the base build's entries (`leonida_shader::base_sources`).
+        for source in leonida_shader::base_sources().iter().copied().chain([include_str!("../diag-base/shader_cache.rs")]) {
             hash.update(&(source.len() as u64).to_le_bytes());
             hash.update(source.as_bytes());
         }
@@ -68,6 +70,13 @@ fn build() -> &'static [u8; 32] {
         // host's own regions, `descriptor/host.rs`): a translation cached
         // with another clamp must not be served.
         crate::descriptor::host::probe_view_limit();
+        build_settled(hash)
+    })
+}
+
+/// [`build`] past the sources, the host's settings already known.
+fn build_settled(mut hash: blake3::Hasher) -> [u8; 32] {
+    {
         hash.update(&leonida_shader::emit::view_heap_limit().to_le_bytes());
         hash.update(&leonida_shader::emit::view_title_limit().to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
@@ -91,7 +100,33 @@ fn build() -> &'static [u8; 32] {
         // And which clean-up passes ran over the translated code.
         hash.update(&leonida_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()
-    })
+    }
+}
+
+/// Diagnostic build: the path of `container`'s translation (`shader.dxil`) in a shader cache
+/// at `root`, keyed as [`host_shader`] keys it, for the host settings already set
+/// (`leonida_shader::emit::set_host_*`, `set_view_*_limit`): no device is made. For checking
+/// that this build shares the base build's entries.
+pub fn diag_entry_path(root: &std::path::Path, container: &[u8]) -> PathBuf {
+    let mut hash = blake3::Hasher::new();
+    for source in leonida_shader::base_sources().iter().copied().chain([include_str!("../diag-base/shader_cache.rs")]) {
+        hash.update(&(source.len() as u64).to_le_bytes());
+        hash.update(source.as_bytes());
+    }
+    hash.update(&leonida_shader::emit::loop_limit().to_le_bytes());
+    let build = build_settled(hash);
+    let rules = leonida_shader::emit::diag::keyed(container, leonida_shader::emit::rules_for(container));
+    let input = [
+        &build[..],
+        &[u8::from(leonida_shader::emit::host_uses_wave32())],
+        &[u8::from(leonida_shader::emit::differs_by_diagnostics(container))],
+        &rules[..],
+        container,
+    ]
+    .concat();
+    let probe = Translate { id: "shader.dxil", translate: |_: &[u8]| Err(String::new()), ran: AtomicBool::new(false) };
+    let key = leonida_pipeline::CacheKey::new(&probe, &input).to_hex();
+    root.join(&key[..2]).join(&key[2..])
 }
 
 /// What tells one set of translations from another ([`build`]).
