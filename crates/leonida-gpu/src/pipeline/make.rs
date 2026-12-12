@@ -2779,9 +2779,42 @@ pub(super) fn release_line() {
 }
 
 /// Breakable-glass alpha prepass pixel shader that crashes AMD's `amdxc64`
-/// shader compiler on RX 9060 XT / 9070 XT (RDNA 3/4). Skipped automatically
-/// on AMD GPUs unless `LEONIDA_AMD_GLASS_PREPASS=1`.
+/// shader compiler on RX 9060 XT / 9070 XT (RDNA 4). Left out on AMD GPUs but
+/// the RX 6000 and 7000 cards where it is known to compile
+/// ([`glass_known_good`]); `LEONIDA_AMD_GLASS_PREPASS` `1` keeps it, `0` leaves
+/// it out, on any AMD card.
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
+
+/// Whether the AMD card with this PCI device id compiles [`AMD_GLASS_PREPASS`]:
+/// the RX 6000 (RDNA 2) and RX 7000 (RDNA 3) desktop cards on which players of
+/// other ports ran it, by the ids the public PCI id lists give them. Left out
+/// there, car glass can show black or flicker. An id not listed (RX 9000, an
+/// APU's graphics, a card not seen yet) keeps the workaround.
+fn glass_known_good(device: u32) -> bool {
+    matches!(
+        device,
+        // Navi 21: RX 6950 XT, 6900 XT, 6800 / 6800 XT
+        0x73A5 | 0x73AF | 0x73BF
+        // Navi 22: RX 6700 / 6700 XT / 6750 XT
+        | 0x73DF
+        // Navi 23: RX 6600 / 6600 XT / 6650 XT
+        | 0x73EF | 0x73FF
+        // Navi 24: RX 6400 / 6500 XT
+        | 0x7424 | 0x743F
+        // Navi 31: RX 7900 GRE / XT / XTX
+        | 0x744C
+        // Navi 32: RX 7700 XT / 7800 XT
+        | 0x747E
+        // Navi 33: RX 7600 / 7600 XT and their mobile parts
+        | 0x73F0 | 0x7480 | 0x7483 | 0x7499 | 0x749F
+    )
+}
+
+/// Whether the glass prepass is left out on a card that is AMD's (`amd`) or not,
+/// known to compile it (`good`) or not, `LEONIDA_AMD_GLASS_PREPASS` saying `asked`.
+fn glass_left_out_on(amd: bool, good: bool, asked: Option<bool>) -> bool {
+    amd && !asked.unwrap_or(good)
+}
 
 /// Parses `LEONIDA_LEAVE_OUT` hashes (with an optional `0x` prefix) and invalid entries.
 fn parse_leave_out(value: Option<&str>) -> (Vec<String>, Vec<String>) {
@@ -2826,13 +2859,21 @@ fn leave_out() -> &'static [String] {
 }
 
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    if *KEEP.get_or_init(|| std::env::var_os("LEONIDA_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
+    if !shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS)) {
         return false;
     }
-    static IS_AMD: OnceLock<bool> = OnceLock::new();
-    let is_amd = *IS_AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()));
-    is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
+    static LEFT_OUT: OnceLock<bool> = OnceLock::new();
+    *LEFT_OUT.get_or_init(|| {
+        let host = crate::host::host();
+        let amd = host.is_some_and(|h| h.is_amd());
+        let good = host.and_then(|h| h.device_id()).is_some_and(glass_known_good);
+        let asked = leonida_shader::emit::amd::switch_word(std::env::var("LEONIDA_AMD_GLASS_PREPASS").ok().as_deref());
+        let left_out = glass_left_out_on(amd, good, asked);
+        if amd {
+            tracing::info!(known_good = good, ?asked, left_out, "AMD card: the breakable-glass prepass");
+        }
+        left_out
+    })
 }
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
@@ -2848,6 +2889,29 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The glass prepass is left out on an AMD card unless it is one known to compile it;
+    /// the switch wins on any AMD card; another card always keeps it.
+    #[test]
+    fn the_glass_prepass_is_kept_on_known_rx_6000_and_7000_cards() {
+        // RX 6800 XT, 6700 XT, 6600, 6500 XT, 7900 XTX, 7800 XT, 7600.
+        for id in [0x73BF, 0x73DF, 0x73FF, 0x743F, 0x744C, 0x747E, 0x7480] {
+            assert!(glass_known_good(id), "{id:#06x}");
+            assert!(!glass_left_out_on(true, glass_known_good(id), None), "{id:#06x}");
+        }
+        // RX 9070 XT, RX 5700 XT, an APU's graphics, an unknown id.
+        for id in [0x7550, 0x731F, 0x164E, 0x0000] {
+            assert!(!glass_known_good(id), "{id:#06x}");
+            assert!(glass_left_out_on(true, glass_known_good(id), None), "{id:#06x}");
+        }
+        for good in [false, true] {
+            assert!(!glass_left_out_on(true, good, Some(true)));
+            assert!(glass_left_out_on(true, good, Some(false)));
+            for asked in [None, Some(false), Some(true)] {
+                assert!(!glass_left_out_on(false, good, asked));
+            }
+        }
+    }
 
     #[test]
     fn a_paused_guard_is_sampled_with_every_retention_setting_off() {
