@@ -711,6 +711,21 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        // a pixel program's index alike in every lane, not a constant: read from the first
+        // lane, on an AMD host (`super::amd::HEAP_FIRST_LANE`)
+        let index = if first_lane_index(
+            self.pixel,
+            nonuniform,
+            self.m.int_value(index).is_some(),
+            super::lower::in_lane_pairs(),
+            super::amd::HEAP_FIRST_LANE.on(),
+        ) {
+            self.flags |= flags::WAVE_OPS;
+            let i32t = self.t.i32;
+            self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index])
+        } else {
+            index
+        };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
@@ -760,6 +775,28 @@ impl Shader {
         self.annotate(block, h, props0, props.1)
     }
 
+}
+
+/// Whether a view index is read from the wave's first lane before its handle is made
+/// ([`super::amd::HEAP_FIRST_LANE`], `on`): in a pixel program, an index alike in every lane
+/// (not `nonuniform`) that is not a `constant`, outside lane pairs.
+fn first_lane_index(pixel: bool, nonuniform: bool, constant: bool, pairs: bool, on: bool) -> bool {
+    on && pixel && !nonuniform && !constant && !pairs
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_pixel_programs_uniform_variable_index_is_read_from_the_first_lane() {
+    assert!(first_lane_index(true, false, false, false, true));
+    // the form off (another host), a compute program, a per-lane index, a constant, lane pairs
+    assert!(!first_lane_index(true, false, false, false, false));
+    assert!(!first_lane_index(false, false, false, false, true));
+    assert!(!first_lane_index(true, true, false, false, true));
+    assert!(!first_lane_index(true, false, true, false, true));
+    assert!(!first_lane_index(true, false, false, true, true));
+}
+
+impl Shader {
     /// Stores, in `block`, the loop report's entry of the loop at console
     /// offset `offset` of program `hash` ([`loop_report_entry`]) through the
     /// view at [`loop_report_slot`]. Every lane that gets here stores the

@@ -111,8 +111,17 @@ pub fn form_on(asked: Option<bool>, amd: bool) -> bool {
 /// Globally coherent views write through to the shared cache.
 pub static COHERENT_VIEWS: AmdForm = AmdForm::new("LEONIDA_COHERENT_VIEWS");
 
+/// `LEONIDA_HEAP_FIRST_LANE`: in a pixel program, a view index that is the same in every
+/// lane (a handle not marked non-uniform) but not a constant is read from the wave's first
+/// lane before it is clamped and the handle made. The index is one value for the console
+/// wave (scalar registers), so every lane reads the same; said so, AMD's compiler keeps it
+/// in a scalar register. Without it, AMD's Windows compiler (RDNA 2 to 4) was seen to make
+/// an address outside the view heap of such an index and lose the device (`0x887A0006`),
+/// other ports found.
+pub static HEAP_FIRST_LANE: AmdForm = AmdForm::new("LEONIDA_HEAP_FIRST_LANE");
+
 /// Every form of this module ([`forms`]).
-static FORMS: [&AmdForm; 1] = [&COHERENT_VIEWS];
+static FORMS: [&AmdForm; 2] = [&COHERENT_VIEWS, &HEAP_FIRST_LANE];
 
 /// The forms of this module, for the translation cache's key and the log.
 pub fn forms() -> &'static [&'static AmdForm] {

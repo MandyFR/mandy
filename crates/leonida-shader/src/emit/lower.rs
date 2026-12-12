@@ -2548,6 +2548,11 @@ pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Whether this thread lowers for lane pairs ([`with_lane_pairs`]).
+pub(super) fn in_lane_pairs() -> bool {
+    LANE_PAIRS.get()
+}
+
 /// Runs `f` with console wave64 compute programs lowered as for a host of 64-lane waves and
 /// then rewritten so that every host thread carries console lanes `n` and `n + 32`
 /// ([`super::shader::Shader::pair_lanes`]): a host wave of 32 then is a whole console wave.
