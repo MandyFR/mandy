@@ -1538,12 +1538,20 @@ fn into_destination(
     let _zone = leonida_tracy::zone!("dstorage: into the destination");
     match into {
         Some(Destination::Title) => {}
-        Some(Destination::Buffer(_)) => {
+        Some(Destination::Buffer(hold)) => {
             // SAFETY: the buffer holds the request's `destination_size`
             // bytes, at least `len`, and the request's hold keeps them until
             // it has run.
             let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-            return fill(out).map(drop);
+            let written = fill(out)?;
+            // With `LEONIDA_MIPS_READ_POOL` the buffer's bytes are not zeroed
+            // when it is made (a reused block holds an earlier read's): the
+            // bytes no request brought are zeroed once every request into it
+            // has landed (`leonida_gpu::mips` `zero_unbrought`), not here,
+            // where they may be bytes another request that overlaps this one
+            // brought. Without it, unused.
+            hold.brought(written);
+            return Ok(());
         }
         // (None: a page destination, which `execute` fails before.)
         Some(Destination::Refused) | None => return Err(E_INVALIDARG),
@@ -2191,6 +2199,45 @@ mod queue_tests {
             Destination::Buffer(_)
         ));
         (handle, ptr)
+    }
+
+    /// A request into a mip buffer writes only what it brings and says how
+    /// many bytes that was: the bytes past them are left for the buffer's
+    /// landing (`leonida_gpu::mips` `zero_unbrought`, with
+    /// `LEONIDA_MIPS_READ_POOL`), where they may be another request's.
+    #[test]
+    fn a_buffer_destination_says_what_it_brought() {
+        let _one = mip_buffers();
+        let (handle, ptr) = mip_handle_with_buffer(64);
+        // SAFETY: the buffer's 64 bytes, ours until the hold lands.
+        unsafe { std::ptr::write_bytes(ptr, 0x5A, 64) };
+        let into = leonida_gpu::mips::destination(ptr as usize, 64);
+        let req = Request {
+            options: MEMORY_SOURCE,
+            destination: ptr.cast(),
+            _page_offset: 0,
+            destination_size: 64,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size: 64,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        into_destination(&req, Some(&into), 64, |out| {
+            out[..10].fill(0x11);
+            Ok(10)
+        })
+        .expect("written");
+        let Destination::Buffer(hold) = &into else { panic!("a buffer destination") };
+        assert_eq!(hold.brought_said(), 10);
+        // SAFETY: as above.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, 64) };
+        assert_eq!(bytes[..10], [0x11; 10]);
+        assert_eq!(bytes[10..], [0x5A; 54], "nothing written past what it brought");
+        leonida_gpu::mips::landed(into, false);
+        assert!(!leonida_gpu::mips::reads_pending(handle));
+        leonida_gpu::mips::release(handle);
     }
 
     #[test]

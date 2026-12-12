@@ -227,7 +227,7 @@
 //! texture (`LEONIDA_KEPT_CHECK`); no budget reported for the card.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -422,6 +422,11 @@ struct Buffer {
     landed: BTreeMap<usize, usize>,
     covered: usize,
     failed: bool,
+    /// A pooled buffer's (`LEONIDA_MIPS_READ_POOL`): the bytes the requests
+    /// said landed actually brought ([`Hold::brought`]), disjoint ranges as
+    /// in `landed`. Once every request has landed, the bytes none brought
+    /// are zeroed ([`zero_unbrought`]): those a zeroed buffer held there.
+    brought: BTreeMap<usize, usize>,
     /// With [`kept_check`], a read of a change answered from the store:
     /// what its bytes are compared with.
     check: Option<Box<Check>>,
@@ -430,9 +435,23 @@ struct Buffer {
 /// A transient buffer's bytes, freed with the last reference to them: the
 /// map's, and one per storage request that names memory in them, from the
 /// request's enqueue to its end ([`Hold`]).
+///
+/// With `LEONIDA_MIPS_READ_POOL` ([`ReadPool`]) the bytes are a block of a
+/// power-of-two class, one an earlier buffer gave back where there is one,
+/// given back at the end; such a block is not zeroed when it is taken. That
+/// is safe because each request says how many bytes of its destination it
+/// brought (`leonida_hle` dstorage `into_destination`, [`Hold::brought`]),
+/// a buffer is detiled only once every byte of it has landed from requests
+/// none of which failed ([`landed`]), and then, before it is read, the
+/// bytes no request brought are zeroed ([`zero_unbrought`]): the bytes read
+/// are those the old zeroed buffer would have held, the bytes requests that
+/// overlap brought included. Off: zeroed bytes of their own, as before.
 struct Memory {
     at: *mut u8,
     len: usize,
+    /// The class's block size of a pooled block; 0 for zeroed bytes of its
+    /// own.
+    block: usize,
 }
 
 // SAFETY: plain heap memory, written by the storage workers through their
@@ -445,7 +464,36 @@ impl Memory {
     /// `len` zeroed bytes.
     fn zeroed(len: usize) -> Arc<Memory> {
         let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
-        Arc::new(Memory { at, len })
+        Arc::new(Memory { at, len, block: 0 })
+    }
+
+    /// `len` bytes (not 0) for a read: a block of the pool with
+    /// `LEONIDA_MIPS_READ_POOL` (not zeroed when reused: [`Memory`]), else
+    /// zeroed bytes of their own. Made with no lock of this module's held.
+    fn for_read(len: usize) -> Arc<Memory> {
+        if crate::perf_flags::mips_read_pool()
+            && let Some((class, block)) = ReadPool::class_of(len)
+        {
+            let reused = READ_POOL.lock().unwrap_or_else(|e| e.into_inner()).take(class, block);
+            let at = match reused {
+                Some(at) => {
+                    READ_POOL_COUNTS[0].fetch_add(1, Relaxed);
+                    at as *mut u8
+                }
+                None => {
+                    READ_POOL_COUNTS[1].fetch_add(1, Relaxed);
+                    let layout = ReadPool::layout(block);
+                    // SAFETY: a layout of non-zero size.
+                    let at = unsafe { std::alloc::alloc_zeroed(layout) };
+                    if at.is_null() {
+                        std::alloc::handle_alloc_error(layout);
+                    }
+                    at
+                }
+            };
+            return Arc::new(Memory { at, len, block });
+        }
+        Memory::zeroed(len)
     }
 
     /// The bytes, to read.
@@ -461,9 +509,86 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
+        if self.block != 0 {
+            // No request holds the bytes any more (this was the last
+            // reference): the block goes back for a later read, or is freed
+            // past the pool's cap.
+            let Some((class, _)) = ReadPool::class_of(self.block) else { return };
+            if READ_POOL.lock().unwrap_or_else(|e| e.into_inner()).give(class, self.block, self.at as usize) {
+                return;
+            }
+            // SAFETY: the block `for_read` allocated with this layout, freed
+            // only here.
+            unsafe { std::alloc::dealloc(self.at, ReadPool::layout(self.block)) };
+            return;
+        }
         // SAFETY: the box `zeroed` made, freed only here.
         drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.len)) });
     }
+}
+
+/// The blocks mip read buffers gave back (`LEONIDA_MIPS_READ_POOL`), by
+/// power-of-two class from 4 KiB, and their bytes, at most
+/// [`ReadPool::CAP`]. Adapted from skuza-oss/vodka v0.6.1 (`a3afc7a`).
+struct ReadPool {
+    free: [Vec<usize>; ReadPool::CLASSES],
+    bytes: usize,
+}
+
+impl ReadPool {
+    /// The smallest class: 4 KiB.
+    const MIN_SHIFT: u32 = 12;
+    /// Classes of 4 KiB to 2 GiB; a larger read is not pooled.
+    const CLASSES: usize = 20;
+    /// The most bytes kept for later reads (the PC's memory).
+    const CAP: usize = 128 << 20;
+    /// The alignment of a block.
+    const ALIGN: usize = 64;
+
+    const fn new() -> ReadPool {
+        ReadPool { free: [const { Vec::new() }; ReadPool::CLASSES], bytes: 0 }
+    }
+
+    /// The class of a read of `len` bytes and its blocks' size; `None` past
+    /// the largest.
+    fn class_of(len: usize) -> Option<(usize, usize)> {
+        let block = len.max(1).checked_next_power_of_two()?.max(1 << Self::MIN_SHIFT);
+        let class = (block.trailing_zeros() - Self::MIN_SHIFT) as usize;
+        (class < Self::CLASSES).then_some((class, block))
+    }
+
+    fn layout(block: usize) -> std::alloc::Layout {
+        std::alloc::Layout::from_size_align(block, Self::ALIGN).expect("a class's layout")
+    }
+
+    /// A block of `class` given back before.
+    fn take(&mut self, class: usize, block: usize) -> Option<usize> {
+        let at = self.free.get_mut(class)?.pop()?;
+        self.bytes -= block;
+        Some(at)
+    }
+
+    /// Keeps the block at `at` for a later read; `false` (the caller frees
+    /// it) past the cap.
+    fn give(&mut self, class: usize, block: usize, at: usize) -> bool {
+        if self.bytes + block > Self::CAP {
+            return false;
+        }
+        let Some(free) = self.free.get_mut(class) else { return false };
+        free.push(at);
+        self.bytes += block;
+        true
+    }
+}
+
+static READ_POOL: Mutex<ReadPool> = Mutex::new(ReadPool::new());
+
+/// Read buffers given a block of the pool, and given a new one.
+static READ_POOL_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Blocks reused and made since the start (`crate::stallcost`'s line).
+pub(crate) fn read_pool_counts() -> [u64; 2] {
+    READ_POOL_COUNTS.each_ref().map(|c| c.load(Relaxed))
 }
 
 /// What a storage request whose destination lies in a transient buffer
@@ -474,6 +599,25 @@ pub struct Hold {
     memory: Arc<Memory>,
     from: usize,
     len: usize,
+    /// The bytes from `from` the request brought (its read or decode), at
+    /// most `len`; `usize::MAX` until it says ([`Hold::brought`]): all.
+    brought: AtomicUsize,
+}
+
+impl Hold {
+    /// The request brought its destination's first `n` bytes (`leonida_hle`
+    /// dstorage `into_destination`, once its read or decode is written).
+    /// Only a pooled buffer goes by it ([`Memory`]): the bytes no request
+    /// brought are zeroed before its detiling.
+    pub fn brought(&self, n: usize) {
+        self.brought.store(n, Relaxed);
+    }
+
+    /// What the request said it brought ([`Hold::brought`]; `usize::MAX`
+    /// before it says), for tests of the storage queue.
+    pub fn brought_said(&self) -> usize {
+        self.brought.load(Relaxed)
+    }
 }
 
 /// A read made only for [`kept_check`]: the found texture and what filled
@@ -728,7 +872,11 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     }
     add(READS, 1);
     add(READ_BYTES, len);
-    with_mips(|m| {
+    let start = std::time::Instant::now();
+    // With the pool: made before the handles' lock, which other threads
+    // wait for. Without: made under it, as before.
+    let early = crate::perf_flags::mips_read_pool().then(|| Memory::for_read(len as usize));
+    let at = with_mips(|m| {
         let mut check = None;
         let change = match mip_record(m, handle) {
             Err(kind) => {
@@ -779,15 +927,27 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 }
             }
         };
-        let memory = Memory::zeroed(len as usize);
+        let memory = early.unwrap_or_else(|| Memory::zeroed(len as usize));
         let at = memory.at;
         m.buffers.insert(
             at as usize,
-            Buffer { handle, change, offset, memory, landed: BTreeMap::new(), covered: 0, failed: false, check },
+            Buffer {
+                handle,
+                change,
+                offset,
+                memory,
+                landed: BTreeMap::new(),
+                covered: 0,
+                failed: false,
+                brought: BTreeMap::new(),
+                check,
+            },
         );
         BUFFERS.fetch_add(1, Relaxed);
         at
-    })
+    });
+    crate::stallcost::add(crate::stallcost::Kind::MipRead, start.elapsed());
+    at
 }
 
 /// Every read of the handle's open change has been asked for
@@ -940,7 +1100,12 @@ pub fn destination(at: usize, len: usize) -> Destination {
         let after = m.buffers.range(at..end).next().filter(|&(&a, _)| a > at);
         match (before, after) {
             (Some((&a, b)), None) if end <= a + b.memory.len => {
-                Some(Destination::Buffer(Hold { memory: b.memory.clone(), from: at - a, len }))
+                Some(Destination::Buffer(Hold {
+                    memory: b.memory.clone(),
+                    from: at - a,
+                    len,
+                    brought: AtomicUsize::new(usize::MAX),
+                }))
             }
             (None, None) => Some(Destination::Title),
             _ => None,
@@ -968,6 +1133,41 @@ fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize,
     }
     landed.insert(start, end);
     (end - start - before, twice)
+}
+
+/// Notes in `brought` (a pooled buffer's [`Buffer::brought`]) the bytes a
+/// request into `[from, from + len)` brought: its first `n` (`usize::MAX`:
+/// all of them).
+fn note_brought(brought: &mut BTreeMap<usize, usize>, from: usize, len: usize, n: usize) {
+    let n = n.min(len);
+    if n > 0 {
+        cover(brought, from, from + n);
+    }
+}
+
+/// Zeroes the bytes of `memory` outside `brought` (disjoint ranges, start to
+/// end): those no request brought, which a zeroed buffer held as zeros. A
+/// pooled block is not zeroed when taken, and a request zeroing past what it
+/// brought could overwrite what another request that overlaps it brought
+/// there; this runs once every request has landed, so it zeroes only what
+/// none wrote.
+///
+/// # Safety
+///
+/// No request may still write `memory` (every one into it has landed).
+unsafe fn zero_unbrought(memory: &Memory, brought: &BTreeMap<usize, usize>) {
+    let mut at = 0;
+    for (&start, &end) in brought.range(..memory.len) {
+        if start > at {
+            // SAFETY: `[at, start)` lies in the bytes; the caller's promise.
+            unsafe { std::ptr::write_bytes(memory.at.add(at), 0, start - at) };
+        }
+        at = at.max(end);
+    }
+    if at < memory.len {
+        // SAFETY: as above.
+        unsafe { std::ptr::write_bytes(memory.at.add(at), 0, memory.len - at) };
+    }
 }
 
 /// A storage request into `into` ended, `ok` or failed (`leonida_hle`
@@ -1013,6 +1213,9 @@ pub fn landed(into: Destination, ok: bool) {
         let (added, twice) = cover(&mut b.landed, from, from + len);
         b.covered += added;
         b.failed |= !ok;
+        if b.memory.block != 0 {
+            note_brought(&mut b.brought, from, len, hold.brought.load(Relaxed));
+        }
         if twice {
             let handle = b.handle;
             premise(OUTSIDE, || {
@@ -1056,6 +1259,11 @@ pub fn landed(into: Destination, ok: bool) {
     });
     let Some((b, work)) = complete else { return };
     let handle = b.handle;
+    if b.memory.block != 0 {
+        // SAFETY: every request into it has landed: the bytes are ours to
+        // write until they are read below.
+        unsafe { zero_unbrought(&b.memory, &b.brought) };
+    }
     let shifted_image = |image: Image| match image {
         Some((Some(layout), first)) => Some((layout, first)),
         Some((None, first)) => {
@@ -2871,5 +3079,114 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod read_pool_tests {
+    use super::{Memory, ReadPool, note_brought, zero_unbrought};
+    use std::collections::BTreeMap;
+
+    /// A pooled buffer read by two requests that overlap: the bytes either
+    /// brought stay whichever landed last, and only the bytes neither
+    /// brought are zeroed, whatever the reused block held there. (Zeroing
+    /// past what each brought at its landing overwrote, with the larger
+    /// request landing last, the bytes the other had brought.)
+    #[test]
+    fn only_the_bytes_no_request_brought_are_zeroed() {
+        let mut bytes = vec![0xEEu8; 32];
+        let memory = Memory { at: bytes.as_mut_ptr(), len: bytes.len(), block: 0 };
+        let mut brought = BTreeMap::new();
+        // Request B: [8, 16) of the buffer, brought whole.
+        // SAFETY: our own bytes.
+        unsafe { std::ptr::write_bytes(memory.at.add(8), 0xBB, 8) };
+        note_brought(&mut brought, 8, 8, 8);
+        // Request A: [0, 24), lands after B, brought its first 4 bytes.
+        unsafe { std::ptr::write_bytes(memory.at, 0xAA, 4) };
+        note_brought(&mut brought, 0, 24, 4);
+        // Request C: [26, 30), said nothing (all of it brought).
+        unsafe { std::ptr::write_bytes(memory.at.add(26), 0xCC, 4) };
+        note_brought(&mut brought, 26, 4, usize::MAX);
+        // SAFETY: no request writes the bytes any more.
+        unsafe { zero_unbrought(&memory, &brought) };
+        std::mem::forget(memory);
+        assert_eq!(bytes[..4], [0xAA; 4]);
+        assert_eq!(bytes[4..8], [0; 4]);
+        assert_eq!(bytes[8..16], [0xBB; 8], "the bytes B brought stay though A, which covers them, landed after");
+        assert_eq!(bytes[16..26], [0; 10]);
+        assert_eq!(bytes[26..30], [0xCC; 4]);
+        assert_eq!(bytes[30..], [0; 2]);
+        // A request that brought nothing notes nothing; none at all: all zeroed.
+        let mut none = BTreeMap::new();
+        note_brought(&mut none, 0, 16, 0);
+        assert!(none.is_empty());
+        let mut stale = vec![0x77u8; 8];
+        let memory = Memory { at: stale.as_mut_ptr(), len: stale.len(), block: 0 };
+        // SAFETY: as above.
+        unsafe { zero_unbrought(&memory, &none) };
+        std::mem::forget(memory);
+        assert_eq!(stale, [0; 8]);
+    }
+
+    /// A read takes the smallest power-of-two class from 4 KiB that holds
+    /// it; past 2 GiB it is not pooled.
+    #[test]
+    fn a_read_takes_the_smallest_class_that_holds_it() {
+        assert_eq!(ReadPool::class_of(1), Some((0, 4096)));
+        assert_eq!(ReadPool::class_of(4096), Some((0, 4096)));
+        assert_eq!(ReadPool::class_of(4097), Some((1, 8192)));
+        assert_eq!(ReadPool::class_of(3 << 20), Some((10, 4 << 20)));
+        let largest = 1usize << (ReadPool::MIN_SHIFT as usize + ReadPool::CLASSES - 1);
+        assert_eq!(ReadPool::class_of(largest), Some((ReadPool::CLASSES - 1, largest)));
+        assert_eq!(ReadPool::class_of(largest + 1), None);
+    }
+
+    /// Blocks given back are taken again by their class only, last in
+    /// first out, and the pool keeps no more than its cap.
+    #[test]
+    fn blocks_come_back_by_class_up_to_the_cap() {
+        let mut pool = ReadPool::new();
+        assert_eq!(pool.take(3, 32 << 10), None);
+        assert!(pool.give(3, 32 << 10, 0x1000));
+        assert!(pool.give(3, 32 << 10, 0x2000));
+        assert_eq!(pool.bytes, 64 << 10);
+        assert_eq!(pool.take(4, 64 << 10), None);
+        assert_eq!(pool.take(3, 32 << 10), Some(0x2000));
+        assert_eq!(pool.take(3, 32 << 10), Some(0x1000));
+        assert_eq!(pool.bytes, 0);
+        let half = ReadPool::CAP / 2;
+        assert!(pool.give(15, half, 0x10_0000));
+        assert!(pool.give(15, half, 0x20_0000));
+        assert!(!pool.give(0, 4096, 0x3000), "past the cap the caller frees it");
+        assert_eq!(pool.bytes, ReadPool::CAP);
+    }
+
+    /// A pooled buffer's bytes stay while a request holds them and go back
+    /// with the last reference; a buffer made without the pool is zeroed.
+    #[test]
+    fn a_block_goes_back_with_its_last_reference() {
+        let plain = Memory::zeroed(5000);
+        // SAFETY: freshly made bytes, ours.
+        assert!(unsafe { plain.bytes() }.iter().all(|&b| b == 0));
+        drop(plain);
+        let (class, block) = ReadPool::class_of(10_000).unwrap();
+        assert_eq!(block, 16 << 10);
+        let layout = ReadPool::layout(block);
+        // SAFETY: a layout of non-zero size.
+        let at = unsafe { std::alloc::alloc_zeroed(layout) };
+        let memory = std::sync::Arc::new(Memory { at, len: 10_000, block });
+        let held = memory.clone();
+        drop(memory);
+        // SAFETY: the held reference keeps the block; ours to write.
+        unsafe { std::ptr::write_bytes(held.at, 0x5A, held.len) };
+        drop(held);
+        // Back in the pool (unless other tests filled it to the cap): a
+        // read of the class may take it again, not zeroed.
+        let taken = super::READ_POOL.lock().unwrap().take(class, block);
+        if let Some(at) = taken {
+            // SAFETY: the block given back above, of `block` bytes.
+            assert_eq!(unsafe { *(at as *const u8) }, 0x5A);
+            unsafe { std::alloc::dealloc(at as *mut u8, layout) };
+        }
     }
 }
