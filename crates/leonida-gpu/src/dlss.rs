@@ -1147,8 +1147,9 @@ struct Remake {
     /// The feature given up: made anew only once it is gone.
     old: Option<Weak<Feature>>,
     /// A feature that outlived [`REMAKE_MAX_WAIT`] and was replaced anyway:
-    /// while it is alive no further feature is made, so at most two
-    /// (the current one and this one) exist at once.
+    /// while it is alive no further feature is made for up to
+    /// [`remake_hold`], so at most two (the current one and this one) exist
+    /// at once unless lists keep both past that bound.
     survivor: Option<Weak<Feature>>,
     /// What the title asked last (render and output size, auto exposure),
     /// and since when.
@@ -1173,6 +1174,26 @@ fn remake_settle() -> Duration {
 /// The longest a replacement waits for the old feature's last share to go.
 const REMAKE_MAX_WAIT: Duration = Duration::from_secs(3);
 
+/// The default of [`remake_hold`].
+const REMAKE_HOLD_MAX: Duration = Duration::from_secs(10);
+
+/// `LEONIDA_DLSS_REMAKE_HOLD_MS`: the longest a creation is held back while
+/// both the feature given up and an earlier one that outlived
+/// [`REMAKE_MAX_WAIT`] are still held by lists (default 10000, never under
+/// [`REMAKE_MAX_WAIT`]). Without a bound, lists that never let go of them
+/// would leave the upscaler's output frozen; past it the new feature is made
+/// anyway, with one WARN a run. Read once.
+fn remake_hold() -> Duration {
+    static MS: OnceLock<u64> = OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        std::env::var("LEONIDA_DLSS_REMAKE_HOLD_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(REMAKE_HOLD_MAX.as_millis() as u64)
+    });
+    Duration::from_millis(ms).max(REMAKE_MAX_WAIT)
+}
+
 /// What to do with a feature that no longer fits, when one was made before.
 #[derive(Debug, PartialEq, Eq)]
 enum RemakeStep {
@@ -1189,21 +1210,35 @@ enum RemakeStep {
 /// how long since it was given up.
 /// `survivor_alive`: an earlier feature that outlived the timeout still
 /// has a share; with the old one alive too, a new one would be the third, so
-/// the creation is held back without a timeout until one of them retires.
+/// the creation is held back until one of them retires, or for `hold` at
+/// most ([`remake_hold`]): past it the new one is made anyway, so the output
+/// never stays frozen.
 fn remake_step(
     stable: Duration,
     settle: Duration,
     old_alive: bool,
     survivor_alive: bool,
     waited: Duration,
+    hold: Duration,
 ) -> RemakeStep {
+    let wait = if survivor_alive { hold } else { REMAKE_MAX_WAIT };
     if stable < settle {
         RemakeStep::Settling
-    } else if old_alive && (survivor_alive || waited < REMAKE_MAX_WAIT) {
+    } else if old_alive && waited < wait {
         RemakeStep::Releasing
     } else {
         RemakeStep::Make
     }
+}
+
+/// Gives up the context's share of `old` (the feature is released here
+/// when no list holds it any more) and only then calls `make`: a mode change
+/// never has the old and the new feature alive at once when the old one could
+/// already go. `make` takes the NGX lock that a release also takes, so the
+/// release must not happen inside it.
+fn release_then_make<F>(old: Option<Arc<F>>, make: impl FnOnce() -> Option<F>) -> Option<Arc<F>> {
+    drop(old);
+    make().map(Arc::new)
 }
 
 /// A context the title made.
@@ -1836,7 +1871,19 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     if !survivor_alive {
                         remake.survivor = None;
                     }
-                    let step = remake_step(now - since, remake_settle(), alive, survivor_alive, waited);
+                    let step = remake_step(now - since, remake_settle(), alive, survivor_alive, waited, remake_hold());
+                    if step == RemakeStep::Make && alive && survivor_alive {
+                        // Lists still hold both earlier features past the bound: a third is
+                        // made rather than leave the output frozen.
+                        static SAID: AtomicBool = AtomicBool::new(false);
+                        if !SAID.swap(true, Relaxed) {
+                            tracing::warn!(
+                                waited_ms = waited.as_millis() as u64,
+                                "DLSS: two earlier features are still held by command lists past LEONIDA_DLSS_REMAKE_HOLD_MS; \
+                                 a new one is made anyway so the picture does not freeze (said once)"
+                            );
+                        }
+                    }
                     if step == RemakeStep::Make && alive {
                         // The timeout fires: the old feature stays alive next to the new one.
                         remake.survivor = remake.old.clone();
@@ -1866,16 +1913,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     remake.old = None;
                     remake.gave_up = None;
                     remake.asked = None;
-                    // The old feature goes first: released now if no list holds it.
-                    drop(old.take());
                     made_here = true;
                     crate::cardzones::own(list, CARD_UPSCALING);
-                    let made = {
+                    // The old feature goes first: released now if no list holds it.
+                    let feature = release_then_make(old.take(), || {
                         let _held = lock();
                         make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure)
-                    };
-                    *refused = made.is_none().then_some(asked);
-                    let feature = made.map(Arc::new);
+                    });
+                    *refused = feature.is_none().then_some(asked);
                     *slot = feature.clone();
                     (feature, old)
                 }
@@ -1979,7 +2024,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, REMAKE_MAX_WAIT, RemakeStep, newer_model_of, parse_negate_jitter, parse_preset, remake_step};
+    use super::{
+        History, REMAKE_HOLD_MAX, REMAKE_MAX_WAIT, RemakeStep, newer_model_of, parse_negate_jitter, parse_preset,
+        release_then_make, remake_step,
+    };
     use std::time::Duration;
 
     const NGX_SUCCESS: u32 = 1;
@@ -1988,32 +2036,69 @@ mod tests {
     #[test]
     fn a_remake_waits_for_the_title_to_settle_then_for_the_release() {
         let ms = Duration::from_millis;
-        assert_eq!(remake_step(ms(0), ms(1000), false, false, ms(0)), RemakeStep::Settling);
-        assert_eq!(remake_step(ms(999), ms(1000), true, false, ms(999)), RemakeStep::Settling);
-        assert_eq!(remake_step(ms(1000), ms(1000), true, false, ms(1000)), RemakeStep::Releasing);
-        assert_eq!(remake_step(ms(1000), ms(1000), false, false, ms(1000)), RemakeStep::Make);
+        assert_eq!(remake_step(ms(0), ms(1000), false, false, ms(0), REMAKE_HOLD_MAX), RemakeStep::Settling);
+        assert_eq!(remake_step(ms(999), ms(1000), true, false, ms(999), REMAKE_HOLD_MAX), RemakeStep::Settling);
+        assert_eq!(remake_step(ms(1000), ms(1000), true, false, ms(1000), REMAKE_HOLD_MAX), RemakeStep::Releasing);
+        assert_eq!(remake_step(ms(1000), ms(1000), false, false, ms(1000), REMAKE_HOLD_MAX), RemakeStep::Make);
         // Never waits for ever on a share that stays.
-        assert_eq!(remake_step(ms(0), ms(0), true, false, REMAKE_MAX_WAIT), RemakeStep::Make);
+        assert_eq!(remake_step(ms(0), ms(0), true, false, REMAKE_MAX_WAIT, REMAKE_HOLD_MAX), RemakeStep::Make);
     }
 
     #[test]
     fn a_zero_settle_makes_at_once_when_nothing_holds_the_old_feature() {
         let ms = Duration::from_millis;
-        assert_eq!(remake_step(ms(0), ms(0), false, false, ms(0)), RemakeStep::Make);
-        assert_eq!(remake_step(ms(0), ms(0), true, false, ms(10)), RemakeStep::Releasing);
+        assert_eq!(remake_step(ms(0), ms(0), false, false, ms(0), REMAKE_HOLD_MAX), RemakeStep::Make);
+        assert_eq!(remake_step(ms(0), ms(0), true, false, ms(10), REMAKE_HOLD_MAX), RemakeStep::Releasing);
     }
 
     #[test]
     fn a_survivor_of_the_timeout_holds_back_the_next_creation() {
         let ms = Duration::from_millis;
-        assert_eq!(remake_step(ms(1000), ms(1000), true, true, REMAKE_MAX_WAIT), RemakeStep::Releasing);
-        assert_eq!(remake_step(ms(1000), ms(1000), false, true, ms(0)), RemakeStep::Make);
+        assert_eq!(remake_step(ms(1000), ms(1000), true, true, REMAKE_MAX_WAIT, REMAKE_HOLD_MAX), RemakeStep::Releasing);
+        assert_eq!(remake_step(ms(1000), ms(1000), false, true, ms(0), REMAKE_HOLD_MAX), RemakeStep::Make);
     }
 
-    /// Three size changes in a row, every list keeping its feature alive:
-    /// never more than two features live (the review's repeated timeout).
+    /// The order of a replacement: the old feature's last share goes before
+    /// the new one is made; a share a list still holds keeps it alive past
+    /// the creation (the wait for it is [`remake_step`]'s).
     #[test]
-    fn repeated_timeouts_never_leave_more_than_two_features_alive() {
+    fn the_old_feature_is_released_before_the_new_one_is_made() {
+        use std::sync::{Arc, Mutex};
+        struct Probe(&'static str, Arc<Mutex<Vec<String>>>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                // A failed assertion may hold the log while it unwinds: no second panic here.
+                self.1.lock().unwrap_or_else(|e| e.into_inner()).push(format!("release {}", self.0));
+            }
+        }
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let make = |name: &'static str| {
+            let log = log.clone();
+            move || {
+                log.lock().unwrap().push(format!("make {name}"));
+                Some(Probe(name, log.clone()))
+            }
+        };
+        // Only the context holds the old one: released first.
+        let made = release_then_make(Some(Arc::new(Probe("a", log.clone()))), make("b"));
+        assert_eq!(*log.lock().unwrap(), ["release a", "make b"]);
+        // A list still holds the old one: made anyway, released when the list retires.
+        let held = made.clone().unwrap();
+        let made = release_then_make(made, make("c"));
+        assert_eq!(log.lock().unwrap()[2..], ["make c"]);
+        drop(held);
+        assert_eq!(log.lock().unwrap()[3..], ["release b"]);
+        // A refused creation leaves nothing.
+        assert!(release_then_make(made, || None::<Probe>).is_none());
+        assert_eq!(log.lock().unwrap()[4..], ["release c"]);
+    }
+
+    /// `changes` size changes in a row, every list keeping its feature alive
+    /// for ever, each change followed for `horizon`: when each new feature was
+    /// made after the feature last made was given up (`None`: not within
+    /// `horizon`), the most features alive at once, and what decides after
+    /// the first list retires.
+    fn changes_with_every_list_kept(changes: u32, horizon: Duration) -> (Vec<Option<Duration>>, usize, RemakeStep) {
         use std::sync::{Arc, Weak};
         let settle = Duration::from_millis(1000);
         let tick = Duration::from_millis(250);
@@ -2025,22 +2110,24 @@ mod tests {
         let mut gave_up = Duration::ZERO;
         let mut now = Duration::ZERO;
         let mut peak = 0;
-        for change in 1..=3u32 {
-            // The title asks a new size: the current feature is given up.
+        let mut made_after = Vec::new();
+        for change in 1..=changes {
+            // The title asks a new size: the current feature is given up (none
+            // while a creation is held: the give-up time stays the first one's).
             if let Some(c) = current.take() {
                 old = Some(Arc::downgrade(&c));
                 gave_up = now;
             }
             let since = now;
-            let mut made = false;
-            for _ in 0..(12_000 / 250) {
+            let mut made = None;
+            for _ in 0..(horizon.as_millis() / tick.as_millis()) {
                 now += tick;
-                if made {
+                if made.is_some() {
                     break;
                 }
                 let alive = old.as_ref().is_some_and(|w| w.strong_count() > 0);
                 let sv = survivor.as_ref().is_some_and(|w| w.strong_count() > 0);
-                if remake_step(now - since, settle, alive, sv, now - gave_up) == RemakeStep::Make {
+                if remake_step(now - since, settle, alive, sv, now - gave_up, REMAKE_HOLD_MAX) == RemakeStep::Make {
                     if alive {
                         survivor = old.clone();
                     }
@@ -2048,20 +2135,51 @@ mod tests {
                     all.push(Arc::downgrade(&f));
                     lists.push(f.clone());
                     current = Some(f);
-                    made = true;
+                    made = Some(now - gave_up);
                 }
                 peak = peak.max(all.iter().filter(|w| w.strong_count() > 0).count());
             }
             peak = peak.max(all.iter().filter(|w| w.strong_count() > 0).count());
-            // Only the first change is answered: from then on two older features are alive.
-            assert_eq!(made, change == 1, "change {change}");
+            made_after.push(made);
         }
-        assert!(peak <= 2, "peak {peak}");
-        // One list retires: the held creation goes ahead, still within two.
+        // One list retires.
         lists.remove(0);
         let alive = old.as_ref().is_some_and(|w| w.strong_count() > 0);
         let sv = survivor.as_ref().is_some_and(|w| w.strong_count() > 0);
-        assert_eq!(remake_step(settle, settle, alive, sv, REMAKE_MAX_WAIT), RemakeStep::Make);
+        (made_after, peak, remake_step(settle, settle, alive, sv, REMAKE_MAX_WAIT, REMAKE_HOLD_MAX))
+    }
+
+    /// Under the hold bound, never more than two features live (the
+    /// review's repeated timeout): the second change is held, and goes ahead
+    /// once a list retires.
+    #[test]
+    fn repeated_timeouts_never_leave_more_than_two_features_alive() {
+        let (made, peak, after_retire) = changes_with_every_list_kept(2, REMAKE_HOLD_MAX - Duration::from_secs(1));
+        assert_eq!(made, [Some(REMAKE_MAX_WAIT), None]);
+        assert!(peak <= 2, "peak {peak}");
+        assert_eq!(after_retire, RemakeStep::Make);
+    }
+
+    /// The hold has a bound: with both earlier features kept by lists, a
+    /// creation is held back until [`REMAKE_HOLD_MAX`] after its change and
+    /// then made anyway, so the upscaler's output never stays frozen.
+    #[test]
+    fn a_held_back_creation_goes_ahead_at_the_hold_bound() {
+        let ms = Duration::from_millis;
+        let settle = ms(1000);
+        let just_under = REMAKE_HOLD_MAX - ms(1);
+        assert_eq!(remake_step(settle, settle, true, true, just_under, REMAKE_HOLD_MAX), RemakeStep::Releasing);
+        assert_eq!(remake_step(settle, settle, true, true, REMAKE_HOLD_MAX, REMAKE_HOLD_MAX), RemakeStep::Make);
+        // The bound is the one given (`LEONIDA_DLSS_REMAKE_HOLD_MS`), not the release wait.
+        assert_eq!(remake_step(settle, settle, true, true, ms(5_999), ms(6_000)), RemakeStep::Releasing);
+        assert_eq!(remake_step(settle, settle, true, true, ms(6_000), ms(6_000)), RemakeStep::Make);
+        // Followed past the bound, every change is answered, the held ones at the bound.
+        let (made, _, _) = changes_with_every_list_kept(3, REMAKE_HOLD_MAX + Duration::from_secs(2));
+        assert_eq!(made, [Some(REMAKE_MAX_WAIT), Some(REMAKE_HOLD_MAX), Some(REMAKE_HOLD_MAX)]);
+        // A further change while one is held does not restart the bound: it counts from
+        // the give-up.
+        let (made, _, _) = changes_with_every_list_kept(3, Duration::from_secs(6));
+        assert_eq!(made, [Some(REMAKE_MAX_WAIT), None, Some(REMAKE_HOLD_MAX)]);
     }
 
     #[test]
