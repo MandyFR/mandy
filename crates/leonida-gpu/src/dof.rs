@@ -196,11 +196,13 @@ mod tests {
     }
 
     /// The picture's own composite (`PS_Composite_97148495`, which the layer
-    /// replaces) shares a name with the effect's and is not one of its
-    /// passes; nor is any program the layer replaces.
+    /// replaces, and the program drawn in its place with the title's motion
+    /// blur on, which it replaces too) shares a name with the effect's and is
+    /// not one of its passes; nor is any program the layer replaces.
     #[test]
     fn other_programs_are_not_the_effects() {
         assert_eq!(program("7c649c422f6208e4"), None);
+        assert_eq!(program("6318f669e4f17d65"), None);
         assert_eq!(program("a1bf269d5b19f025"), None);
         assert_eq!(program("8BDF68156179F2A0"), None);
         assert_eq!(program(""), None);

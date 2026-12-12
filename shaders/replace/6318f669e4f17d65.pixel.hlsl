@@ -1,9 +1,10 @@
 // 6318f669e4f17d65, pixel: the final picture's full-screen pass, in the program the title draws with its motion
 // blur setting on, its default: one triangle (vertex program 7affbd5bbaa830f3, which stays the translation) over
-// the output, no depth test, no blend. 7c649c422f6208e4 is the pass's other program, drawn with that setting off,
-// with the same vertex program (seen in runs with the setting on and off); this file is that one's replacement
-// (7c649c422f6208e4.pixel.hlsl) but for the one stretch where the two programs differ (below, "The other
-// program"). What the values mean is not read here; the arithmetic is the translation's, which is the console's.
+// the output, no depth test, no blend. 7c649c422f6208e4 is the pass's other program, drawn with that setting
+// off, with the same vertex program (seen in runs with the setting on and off); this file is that one's
+// replacement (7c649c422f6208e4.pixel.hlsl) but for the one stretch where the two programs differ (below, "The
+// other program"). What the values mean is not read here; the arithmetic is the translation's, which is the
+// console's.
 //
 // What it reads. User data dword 8 is table A (root parameter 0), dword 9 table B (root parameter 1). The
 // program's constants are in the constant view at table B +0x540 (console s[52:55], s_load_dwordx4 at 0x78,
@@ -17,17 +18,18 @@
 // 0x1178, 0x1188), and the raw views A +0x80 (0x558), A +0xc0 (0xb48, 0x15a0) and B +0x60 (0xf08, 0xf74,
 // 0xfa4) by s_buffer_load. It writes target 0 (0x1680 exp mrt0) and nothing else.
 //
-// The other program. The console code of the two is the same but for one stretch at the top: this one also
-// loads the descriptor at B +0x140 (0x40; B +0x4c0 and B +0x400 go to s[12:19] and s[20:27] here, to s[0:7]
-// and s[12:19] there), samples it at the pixel at level 0 (0x180 image_sample_lz, all four channels, with the
-// sampler words set at 0x160-0x174: the translation's immediate sampler s2) and puts it over the colour of
-// B +0x4c0 (0x198-0x1ac v_sub_f32 1.0 and three v_fma_f32: rgb + (1 - a) * colour). That colour is then read
-// where the other program reads B +0x4c0's (0x420-0x444; there 0x3f0-0x404), and nowhere else. Everything else
-// is the other program's, in another order and other registers: the two translations, numbered value by value
-// with this colour taken for B +0x4c0's, give the same four outputs and the same 36 branch conditions. So the
-// code below is 7c649c422f6208e4.pixel.hlsl's with its three reads of B +0x4c0's colour made six lines that
-// sample B +0x140 and put it over (t140, c140, rest140, _761 to _763); a test holds the two files to that
-// (leonida-gpu shader_replace.rs, the_two_final_composites_differ_only_where_their_programs_do).
+// The other program. This program computes what the other computes but for one stretch at the top (the code
+// itself is in another order, with other registers, and 64 bytes longer): this one also loads the descriptor at
+// B +0x140 (0x40; B +0x4c0 and B +0x400 go to s[12:19] and s[20:27] here, to s[0:7] and s[12:19] there), samples
+// it at the pixel at level 0 (0x180 image_sample_lz, all four channels, with the sampler words set at
+// 0x160-0x174: the translation's immediate sampler s2) and puts it over the colour of B +0x4c0 (0x198-0x1ac
+// v_sub_f32 1.0 and three v_fma_f32: rgb + (1 - a) * colour). That colour is then read where the other program
+// reads B +0x4c0's (0x420-0x444; there 0x3f0-0x404), and nowhere else. Everything else is the other program's,
+// in another order and other registers: the two translations, numbered value by value with this colour taken for
+// B +0x4c0's, give the same four outputs and the same 36 branch conditions. So the code below is
+// 7c649c422f6208e4.pixel.hlsl's with its three reads of B +0x4c0's colour made six lines that sample B +0x140
+// and put it over (t140, c140, rest140, _761 to _763); a test holds the two files to that (leonida-gpu
+// shader_replace.rs, the_two_final_composites_differ_only_where_their_programs_do).
 //
 // The code: the other program's translation as the game made it,
 // decompiled in two steps (dxil-spirv, then SPIRV-Cross), with one change to the SPIR-V between them:
@@ -40,17 +42,19 @@
 //
 // The interface is the translation's (README "The one rule"): user data b0 space0, 12 dwords (8: table A, 9:
 // table B; 10 the dword the host sets to 0, leonida-shader emit USER_ZERO, which the translation adds to the row
-// of every other user-data read: here, as in the other file, the rows are read at their place, the same dwords
-// while it is 0); t252 and t253 space1; the immediate samplers s0..s2; views from the heap typed as the
-// translation's handles. The signature is the translation's, part for part (ISG1, OSG1, the interpolation
-// modes): SV_Position (register 0, xyzw, x and y read, noperspective), TEXCOORD0 (register 1, xyzw, xyz read,
-// linear), TEXCOORD1 (register 2, x, linear); SV_Target0 (register 0, xyzw). The vertex program's outputs are
-// SV_Position, TEXCOORD0 and TEXCOORD1 at the same registers and masks. The two programs' translations have
-// the same signature and the same interface (user data, t252 and t253, the three immediate samplers' words),
-// but for their list of the table entries they make views of, which has B +0x140 more here; a replacement's is
-// every entry (leonida-gpu shader_replace.rs, apply). The
-// outputs are 32-bit floats, as the translation's: the console packs them to f16 rounding toward zero (0x1678
-// v_cvt_pkrtz_f16_f32); the host's output merger converts the 32-bit value to the target's format.
+// of every other user-data read: here, as in the other file, row 2 is read at its place, the same dwords while
+// it is 0. The added row guards against stale root constants that NVIDIA drivers gave in pixel programs of
+// mesh-shader pipelines; this pass's pipeline has a vertex program, as the other's has, which reads row 2 so and
+// was drawn so on NVIDIA in measured runs); t252 and t253 space1; the immediate samplers s0..s2; views from the
+// heap typed as the translation's handles. The signature is the translation's, part for part (ISG1, OSG1, the
+// interpolation modes): SV_Position (register 0, xyzw, x and y read, noperspective), TEXCOORD0 (register 1,
+// xyzw, xyz read, linear), TEXCOORD1 (register 2, x, linear); SV_Target0 (register 0, xyzw). The vertex
+// program's outputs are SV_Position, TEXCOORD0 and TEXCOORD1 at the same registers and masks. The two programs'
+// translations have the same signature and the same interface (user data, t252 and t253, the three immediate
+// samplers' words), but for their list of the table entries they make views of, which has B +0x140 more here; a
+// replacement's is every entry (leonida-gpu shader_replace.rs, apply). The outputs are 32-bit floats, as the
+// translation's: the console packs them to f16 rounding toward zero (0x1678 v_cvt_pkrtz_f16_f32); the host's
+// output merger converts the 32-bit value to the target's format.
 //
 // No wave operation. The console's twelve v_readfirstlane are each lane's own value: each reads a value that
 // is the same in every lane, written under the EXEC the read runs under (whole-quad mode from 0x20; the only
@@ -115,7 +119,8 @@
 //   0.04 + x, max(1e-6, x), log2(c + x) (log2 of either zero is -inf), r * x - 10 and 1e-8 + x; by 0.5149,
 //   0.2654 and 0.0248 (0x1428-0x1438), whose sums are read only by max(0.01, x) and max_zero.
 // The operands only those forms read are gone. The stretch of this program alone (0x198-0x1ac) is a subtract
-// and three fused multiply-adds, kept: 1.0 - a, precise, and mad.
+// and three fused multiply-adds (v_fma_f32): 1.0 - a, precise, and mad (compiled precise: not fused by the
+// host, below).
 //
 // Not established:
 // - The other file's code is taken to compute what its translation computes (its header), and this file is
@@ -131,9 +136,13 @@
 //   the other is infinite or NaN; the sign of a zero is not shown unread. max_zero and the plain forms are taken
 //   to treat a denormal as the translation's selects do.
 // - v_rcp_f32, v_log_f32, v_exp_f32, v_sqrt_f32 and the conversions are the host's, which may differ from the
-//   console's in the last bits and out of range; the console's fused multiply-adds are mad, which the host may
-//   round as a multiply and an add; the host's samplers filter their own way; the f16 packing rounding toward
-//   zero (above) is not made.
+//   console's in the last bits and out of range; the host's samplers filter their own way; the f16 packing
+//   rounding toward zero (above) is not made.
+// - The console's fused multiply-adds are mad. A precise statement downstream makes dxc mark the mads it reads
+//   precise too (173 of the 180 compiled, the stretch's three among them; the other file: 170 of 177), and DXIL
+//   does not fuse a precise FMad, so the host rounds those as a multiply and an add. The translation's FMads are
+//   not precise, so the driver may fuse them. This file and the translation are therefore not bit-exact: expect
+//   sparse differences of 1 in the last bit of the 10-bit output, with no spatial structure.
 //
 // Names are the decompile's; what the title calls the values is not known.
 
@@ -181,7 +190,7 @@ struct SPIRV_Cross_Output
 
 void frag_main()
 {
-    uint4 _498 = ud[2];
+    uint4 _498 = ud[2];   // row 2 at its place, not at 2 + dword 10 (header, "The interface")
     uint _499 = _498.y;
     uint _502 = ((_499 >> 5u) << 2u);
     uint _515 = _498.x;
