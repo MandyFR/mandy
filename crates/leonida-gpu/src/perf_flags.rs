@@ -139,6 +139,34 @@ pub(crate) fn opt_rt_counters_card() -> bool {
     env_bool(&ON, "LEONIDA_OPT_RT_COUNTERS_CARD", "ray-tracing counters in the card's memory")
 }
 
+/// Whether the logs of ended views and of host copy changes keep 262,144
+/// entries each instead of 16,384 and 4,096, read by direct index
+/// (`LEONIDA_STREAM_HISTORY`, `crate::descriptor::history_window`; off by
+/// default). A burst of releases that overflowed the short logs made the
+/// next heap pass look at every slot of the heap.
+pub(crate) fn stream_history() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_STREAM_HISTORY", "long logs of ended views and copy changes")
+}
+
+/// Whether the host copies of buffer objects and of title buffers up to
+/// 1 MiB are placed in 16 MiB heaps shared by many instead of each being
+/// committed on its own (`LEONIDA_SHADOW_SLABS`, `crate::ownedslab`; off by
+/// default).
+pub(crate) fn shadow_slabs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_SHADOW_SLABS", "small host copies placed in shared heaps")
+}
+
+/// Whether descriptor record readers use 4,096 hashed stripes and sleep on
+/// the stripe's word (`WaitOnAddress`) after 32 spins, instead of 64 stripes
+/// and 2,048 spins then 1 ms sleeps (`LEONIDA_DESCRIPTOR_READ_PARK`,
+/// `crate::descriptor::read_record`; off by default).
+pub(crate) fn descriptor_read_park() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_DESCRIPTOR_READ_PARK", "descriptor readers on 4,096 stripes, parked on the writer")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{flag_asked, flag_on};

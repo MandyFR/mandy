@@ -81,6 +81,7 @@ pub mod descriptor;
 pub mod device;
 mod draw;
 mod perf_flags;
+mod zoomcost;
 pub use perf_flags::{opt_fence_wait, opt_pager_park};
 pub mod dxgi;
 pub mod fence;

@@ -15726,6 +15726,9 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         // (F3's panel counts on `copystat::log` running here only then.)
         if logged_report {
+            // The zoom's walks, copy buffers and descriptor waits over the
+            // window (`crate::zoomcost`), beside the times between presents.
+            crate::zoomcost::line(now.saturating_duration_since(self.logged).as_secs_f64());
             self.logged = now;
             // Counts taken only here span the frames since the last logged
             // line, not the last second's `frames`.

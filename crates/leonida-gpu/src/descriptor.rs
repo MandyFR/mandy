@@ -1260,15 +1260,34 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// stores it reads the record before or after, never a mix.
 #[repr(align(128))]
 struct Stripe(std::sync::atomic::AtomicU64);
-const STRIPES: usize = 64;
+/// Stripes there are: all of them with `LEONIDA_DESCRIPTOR_READ_PARK`
+/// (`crate::perf_flags::descriptor_read_park`), the first
+/// [`NARROW_STRIPES`] without (512 KiB of words, most never touched).
+const STRIPES: usize = 4096;
+/// Stripes used without the switch: slot `i` in stripe `i % 64`.
+const NARROW_STRIPES: usize = 64;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
-/// A stripe's word: the writes under way below this, the writes done in
-/// units of it.
-const STRIPE_DONE: u64 = 1 << 16;
+/// A stripe's word: the writes under way below [`STRIPE_PARKED`]; that bit
+/// set by a reader asleep on the word (only with the switch), for the last
+/// writer to wake it; the writes done in units of [`STRIPE_DONE`].
+const STRIPE_PARKED: u64 = 1 << 16;
+const STRIPE_WRITERS: u64 = STRIPE_PARKED - 1;
+const STRIPE_DONE: u64 = STRIPE_PARKED << 1;
 
 /// The stripe of the record at `handle`: by its 32-byte slot.
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    &STRIPE[(handle >> 5) as usize % STRIPES].0
+    stripe_in(handle, crate::perf_flags::descriptor_read_park())
+}
+
+/// [`stripe`], `wide` the switch: without it slots 2 KiB apart share a
+/// stripe; with it the slot's number is folded with its 128 KiB and
+/// 512 MiB pages before 4,096 stripes, so the same offset in two heaps
+/// does not share one either. (Adapted from VODKA v0.6.2,
+/// GPL-3.0-or-later.)
+fn stripe_in(handle: u64, wide: bool) -> &'static std::sync::atomic::AtomicU64 {
+    let slot = (handle >> 5) as usize;
+    let i = if wide { (slot ^ (slot >> 12) ^ (slot >> 24)) % STRIPES } else { slot % NARROW_STRIPES };
+    &STRIPE[i].0
 }
 
 /// A write of the record at a handle under way ([`writing`]).
@@ -1276,8 +1295,15 @@ pub(crate) struct Writing(&'static std::sync::atomic::AtomicU64);
 
 impl Drop for Writing {
     fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
         // The record's words are stored before the write counts done.
-        self.0.fetch_add(STRIPE_DONE - 1, std::sync::atomic::Ordering::Release);
+        let old = self.0.fetch_add(STRIPE_DONE - 1, Ordering::Release);
+        // The last write under way, with a reader asleep: it is woken.
+        // (Never so without the switch: no reader sets the bit.)
+        if old & (STRIPE_PARKED | STRIPE_WRITERS) == STRIPE_PARKED | 1 {
+            self.0.fetch_and(!STRIPE_PARKED, Ordering::Release);
+            crate::fence::wake_address(self.0.as_ptr().cast());
+        }
     }
 }
 
@@ -1286,8 +1312,11 @@ impl Drop for Writing {
 /// is done ([`Stripe`]). Holds no lock; nothing is to be waited for while
 /// a guard is held.
 pub(crate) fn writing(handle: u64) -> Writing {
+    writing_in(stripe(handle))
+}
+
+fn writing_in(stripe: &'static std::sync::atomic::AtomicU64) -> Writing {
     use std::sync::atomic::{Ordering, fence};
-    let stripe = stripe(handle);
     stripe.fetch_add(1, Ordering::Relaxed);
     // The count is seen before any of the record's words.
     fence(Ordering::Release);
@@ -1303,22 +1332,31 @@ pub(crate) fn writing(handle: u64) -> Writing {
 /// still backing off to 1 ms when a writer is genuinely preempted.
 const READ_SPINS: u32 = 2048;
 
+/// With `LEONIDA_DESCRIPTOR_READ_PARK`: spins on a stripe with a write under
+/// way before the reader sleeps on the stripe's word ([`wait_for_writer`]).
+const PARK_SPINS: u32 = 32;
+
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
+    if crate::perf_flags::descriptor_read_park() {
+        return read_parking::<N>(handle, stripe_in(handle, true));
+    }
     #[cfg(test)]
     use read_tests::{read_words, sleep, spin_loop};
     #[cfg(not(test))]
     use std::{hint::spin_loop, thread::sleep};
     use std::sync::atomic::{Ordering, fence};
-    let stripe = stripe(handle);
+    let stripe = stripe_in(handle, false);
     let mut spins_left = READ_SPINS;
+    // From the first read that had to be read again (`crate::zoomcost`).
+    let mut waited: Option<std::time::Instant> = None;
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     loop {
         let before = stripe.load(Ordering::Acquire);
-        if before.is_multiple_of(STRIPE_DONE) {
+        if before & STRIPE_WRITERS == 0 {
             let words = read_words::<N>(handle);
             // The words are read before the stripe is read again.
             fence(Ordering::Acquire);
@@ -1327,6 +1365,9 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
                 if again {
                     RECORDS[READS_RETRIED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
+                if let Some(since) = waited {
+                    crate::zoomcost::add(crate::zoomcost::Kind::RecordWait, since.elapsed());
+                }
                 return words;
             }
         }
@@ -1334,6 +1375,7 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
         {
             again = true;
         }
+        waited.get_or_insert_with(std::time::Instant::now);
         // A preempted lower-priority writer needs a runnable CPU to finish.
         // Yielding only to other runnable peers can keep all cores busy.
         if spins_left > 0 {
@@ -1343,6 +1385,72 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
             sleep(std::time::Duration::from_millis(1));
         }
     }
+}
+
+/// [`read_record`] with `LEONIDA_DESCRIPTOR_READ_PARK`, on `stripe`: the same
+/// check of the stripe's word before and after the words, but a reader that
+/// has met a write under way [`PARK_SPINS`] times sleeps on the word until
+/// the last writer wakes it (or 1 ms), instead of spinning 2,048 times and
+/// then sleeping 1 ms a time: a writer the system took off its CPU gets one
+/// back sooner. Adapted from VODKA v0.6.2 (GPL-3.0-or-later).
+fn read_parking<const N: usize>(handle: u64, stripe: &std::sync::atomic::AtomicU64) -> [u32; N] {
+    #[cfg(test)]
+    use read_tests::read_words;
+    use std::sync::atomic::{Ordering, fence};
+    let mut spins = 0;
+    let mut waited: Option<std::time::Instant> = None;
+    #[cfg(feature = "diagnostics")]
+    let mut again = false;
+    loop {
+        let before = stripe.load(Ordering::Acquire);
+        if before & STRIPE_WRITERS == 0 {
+            let words = read_words::<N>(handle);
+            // The words are read before the stripe is read again.
+            fence(Ordering::Acquire);
+            if stripe.load(Ordering::Relaxed) == before {
+                #[cfg(feature = "diagnostics")]
+                if again {
+                    RECORDS[READS_RETRIED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if let Some(since) = waited {
+                    crate::zoomcost::add(crate::zoomcost::Kind::RecordWait, since.elapsed());
+                }
+                return words;
+            }
+        } else if spins >= PARK_SPINS {
+            if wait_for_writer(stripe, before) {
+                crate::zoomcost::count(crate::zoomcost::Count::Parked);
+            }
+            spins = 0;
+        }
+        spins += 1;
+        #[cfg(feature = "diagnostics")]
+        {
+            again = true;
+        }
+        waited.get_or_insert_with(std::time::Instant::now);
+        std::hint::spin_loop();
+    }
+}
+
+/// Sleeps on `stripe`'s word while it still is `observed` (a write under
+/// way) with [`STRIPE_PARKED`] set, the bit that tells the last writer to
+/// wake the sleepers; at most 1 ms. Whether it slept: if the word changed
+/// before the bit was set, it returns at once and the caller reads again.
+#[cold]
+fn wait_for_writer(stripe: &std::sync::atomic::AtomicU64, observed: u64) -> bool {
+    use std::sync::atomic::Ordering;
+    let expected = observed | STRIPE_PARKED;
+    if expected != observed
+        && stripe.compare_exchange(observed, expected, Ordering::Relaxed, Ordering::Relaxed).is_err()
+    {
+        return false;
+    }
+    // SAFETY: two aligned live u64 for the length of the wait.
+    unsafe {
+        crate::fence::wait_on_address(stripe.as_ptr().cast(), std::ptr::from_ref(&expected).cast(), 8, 1);
+    }
+    true
 }
 
 /// The first `N` words at `handle`: at a 16-byte boundary (a slot of the
@@ -1413,6 +1521,32 @@ static ENDED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// the asker is told that it does not have them all.
 const ENDED_LOG: usize = 1 << 14;
 
+/// Entries each of [`ENDED`] and `stage`'s log of copy changes keeps with
+/// `LEONIDA_STREAM_HISTORY` (`crate::perf_flags::stream_history`). A zoom
+/// can end tens of thousands of views in one frame: past the short logs the
+/// next heap pass (`crate::draw`) looks at every slot of the heap. The
+/// logs grow as entries come, to 4 MiB and 6 MiB at most. Adapted from
+/// VODKA v0.6.2 (GPL-3.0-or-later).
+pub(crate) const STREAM_HISTORY: usize = 1 << 18;
+
+/// Entries [`ENDED`] keeps with the switch as it is.
+fn ended_log() -> usize {
+    if crate::perf_flags::stream_history() { STREAM_HISTORY } else { ENDED_LOG }
+}
+
+/// The places in a log of `len` entries whose first entry has count
+/// `first` (counts given one after another under the log's lock) of the
+/// entries with counts in `(after, upto]`; `None` if the log does not have
+/// them all, which the asker takes as "look at everything".
+pub(crate) fn history_window(first: u64, len: usize, after: u64, upto: u64) -> Option<std::ops::Range<usize>> {
+    if upto <= after {
+        return Some(0..0);
+    }
+    let start = usize::try_from((after + 1).checked_sub(first)?).ok()?;
+    let end = usize::try_from(upto.checked_sub(first)?).ok()?.checked_add(1)?;
+    (end <= len).then_some(start..end)
+}
+
 /// How many table entries releases have ended so far. A record read after
 /// this count names a view a later release ends only with a later count.
 pub(crate) fn ended_count() -> u64 {
@@ -1426,6 +1560,12 @@ pub(crate) fn ended_in(after: u64, upto: u64) -> Option<Vec<u32>> {
         return Some(Vec::new());
     }
     let log = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::perf_flags::stream_history() {
+        // The same entries, newest first, found by index instead of by a
+        // walk from the newest.
+        let range = history_window(log.front()?.0, log.len(), after, upto)?;
+        return Some(log.range(range).rev().map(|e| e.1).collect());
+    }
     if log.front().is_none_or(|e| e.0 > after + 1) {
         return None;
     }
@@ -1469,7 +1609,7 @@ pub(crate) fn forget(resource: usize) {
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
-        if ended.len() == ENDED_LOG {
+        if ended.len() >= ended_log() {
             ended.pop_front();
         }
         // (The count is given under the log's lock: the log's are in order.)
@@ -2016,5 +2156,106 @@ mod tests {
         assert_eq!(norm_uav[10], uav[10]);
         assert_eq!(norm_uav[11], uav[11]);
         assert_eq!(&norm_uav[12..], &[0; 4]);
+    }
+}
+
+/// `LEONIDA_STREAM_HISTORY` and `LEONIDA_DESCRIPTOR_READ_PARK`, without a
+/// device: the window into the logs and the stripes' parking.
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// The window takes exactly the entries asked for, and says `None`
+    /// (look at everything) when one of them is gone or not there yet.
+    #[test]
+    fn history_window_keeps_a_burst_and_finds_gaps() {
+        assert_eq!(history_window(1, STREAM_HISTORY, 0, 48_000), Some(0..48_000));
+        assert_eq!(history_window(101, STREAM_HISTORY, 100, 104), Some(0..4));
+        // The entry of count 100 is gone.
+        assert_eq!(history_window(101, STREAM_HISTORY, 99, 104), None);
+        // Count 104 is not in a log of 101..=103.
+        assert_eq!(history_window(101, 3, 100, 104), None);
+        assert_eq!(history_window(101, 3, 100, 103), Some(0..3));
+        assert_eq!(history_window(101, 3, 102, 103), Some(2..3));
+        assert_eq!(history_window(101, 3, 103, 103), Some(0..0));
+        assert_eq!(history_window(u64::MAX, 1, u64::MAX - 1, u64::MAX), Some(0..1));
+    }
+
+    /// Over a log the short walk can answer, the window gives the same
+    /// entries in the same order (newest first).
+    #[test]
+    fn history_window_answers_as_the_walk_does() {
+        let log: std::collections::VecDeque<(u64, u32)> = (40..=90).map(|c| (c, c as u32 * 7)).collect();
+        for after in 39..=90 {
+            for upto in after..=90 {
+                let walk: Vec<u32> =
+                    log.iter().rev().skip_while(|e| e.0 > upto).take_while(|e| e.0 > after).map(|e| e.1).collect();
+                let range = history_window(log.front().unwrap().0, log.len(), after, upto).unwrap();
+                let window: Vec<u32> = log.range(range).rev().map(|e| e.1).collect();
+                assert_eq!(walk, window, "({after}, {upto}]");
+            }
+        }
+    }
+
+    /// Without the switch slots 2 KiB apart share a stripe, as before; with
+    /// it they do not, and the two 16-byte halves of a slot still do.
+    #[test]
+    fn wide_stripes_split_slots_the_narrow_ones_share() {
+        let base = 0x1234_0000;
+        assert!(std::ptr::eq(stripe_in(base, false), stripe_in(base + 2048, false)));
+        for step in [32, 2048, 4096, 131_072, 1_048_576] {
+            assert!(!std::ptr::eq(stripe_in(base, true), stripe_in(base + step, true)), "{step}");
+        }
+        assert!(std::ptr::eq(stripe_in(base, true), stripe_in(base + 16, true)));
+    }
+
+    /// Readers that park on a stripe stay asleep while one of two writes is
+    /// under way, and all read the whole record once the last one ends.
+    #[test]
+    fn parked_readers_wait_for_the_last_writer() {
+        use std::time::{Duration, Instant};
+        #[repr(align(32))]
+        struct Slot([u32; 8]);
+        let slot = Slot([VIEW_TAG, 17, 23, 1, 2, 3, 4, 5]);
+        let handle = slot.0.as_ptr() as u64;
+        let word = stripe_in(handle, true);
+        let a = writing_in(word);
+        let b = writing_in(word);
+        std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..6).map(|_| scope.spawn(move || read_parking::<8>(handle, word))).collect();
+            let until = Instant::now() + Duration::from_secs(5);
+            while word.load(Ordering::Acquire) & STRIPE_PARKED == 0 && Instant::now() < until {
+                std::thread::yield_now();
+            }
+            let parked = word.load(Ordering::Acquire) & STRIPE_PARKED != 0;
+            drop(a);
+            let still_blocked = readers.iter().all(|r| !r.is_finished());
+            drop(b);
+            assert!(parked && still_blocked);
+            for reader in readers {
+                assert_eq!(reader.join().unwrap(), slot.0);
+            }
+        });
+        // The last writer took the bit away.
+        assert_eq!(word.load(Ordering::Acquire) & (STRIPE_PARKED | STRIPE_WRITERS), 0);
+    }
+
+    /// A write that ends before the reader sets the bit leaves no sleeper
+    /// and no bit behind.
+    #[test]
+    fn a_write_done_before_the_park_leaves_no_bit() {
+        let word = AtomicU64::new(STRIPE_DONE);
+        assert!(!wait_for_writer(&word, 1));
+        assert_eq!(word.load(Ordering::Acquire), STRIPE_DONE);
+    }
+
+    /// A write's end without a sleeper changes the word as before: one
+    /// write done, none under way.
+    #[test]
+    fn a_write_without_sleepers_counts_done_only() {
+        let word: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
+        drop(writing_in(word));
+        assert_eq!(word.load(Ordering::Acquire), STRIPE_DONE);
     }
 }

@@ -25,6 +25,12 @@
 //! copy is committed on its own until copies are let go. So the heaps
 //! kept never pass twice the most bytes of copies alive at once, the slack
 //! and the heap being filled; a committed buffer each kept the bytes alive.
+//!
+//! **Other copies** (`LEONIDA_SHADOW_SLABS`, off by default). The copies of
+//! buffer objects in the card's memory and the copies the CPU maps (title
+//! buffers, loose windows) of 1 MiB or less are placed the same way, each
+//! kind in heaps and counts of its own, at the residency priority their
+//! committed buffers had ([`card_copy`], [`shared_copy`]).
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -163,6 +169,34 @@ static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
     now: None,
 });
 
+/// The heaps of `LEONIDA_SHADOW_SLABS` (`crate::perf_flags::shadow_slabs`),
+/// each set with its own counts so that one kind of memory never holds the
+/// other back: copies of buffer objects in the card's memory
+/// ([`card_copy`]), and copies of title buffers and loose windows in the
+/// PC's memory the CPU maps ([`shared_copy`]). Adapted from VODKA v0.6.2
+/// (GPL-3.0-or-later).
+static CARD_COUNTS: Counts = Counts {
+    live: AtomicU64::new(0),
+    kept: AtomicU64::new(0),
+};
+static SHARED_COUNTS: Counts = Counts {
+    live: AtomicU64::new(0),
+    kept: AtomicU64::new(0),
+};
+static CARD: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &CARD_COUNTS, now: None });
+static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &SHARED_COUNTS, now: None });
+
+/// Which heaps a buffer is placed in.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Set {
+    /// Copies of memory the GPU owns ([`place`]).
+    Owned,
+    /// Copies of buffer objects (`LEONIDA_SHADOW_SLABS`).
+    Card,
+    /// Copies the CPU maps (`LEONIDA_SHADOW_SLABS`).
+    Shared,
+}
+
 /// A heap and an offset in it, never placed before, for a buffer of
 /// `size` bytes, and the place to keep with the copy; `None` for a copy to
 /// commit on its own.
@@ -170,17 +204,85 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     SLABS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .place(size, make)
+        .place(size, || make(Set::Owned))
 }
 
-fn make() -> Option<ID3D12Heap> {
-    let host = crate::host::host()?;
-    let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
-        Properties: D3D12_HEAP_PROPERTIES {
+/// With `LEONIDA_SHADOW_SLABS`, the buffer of a host copy of `size` bytes
+/// in the card's memory that shaders may write, as `Host::uav_buffer`
+/// makes it but placed in a heap shared with other copies: zeroed (a range
+/// never placed before of a heap made zeroed), the same description and
+/// state, the heap at the committed buffer's residency priority. `None`
+/// without the switch, past [`LARGEST`] or on a refusal: the caller
+/// commits it as before.
+pub(crate) fn card_copy(size: u64) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Placed)> {
+    if size == 0 || size > LARGEST || !crate::perf_flags::shadow_slabs() {
+        return None;
+    }
+    let (heap, offset, placed) = CARD.lock().unwrap_or_else(|e| e.into_inner()).place(size, || make(Set::Card))?;
+    let buffer = crate::host::host()?.uav_buffer_from(&heap, offset, size)?;
+    // The buffer holds its heap: the heap goes after the last buffer in it.
+    if !crate::poolheap::hold(&buffer, &heap) {
+        return None;
+    }
+    crate::host::note_buffer("unordered access", &buffer, size);
+    Some((buffer, placed))
+}
+
+/// With `LEONIDA_SHADOW_SLABS`, the buffer of a host copy of `size` bytes
+/// in the PC's memory, mapped whole, as `Host::shared_buffer` makes it but
+/// placed in a heap shared with other copies (custom heap, write-back
+/// pages, L0: the same memory; zeroed as [`card_copy`]'s). `None` as there.
+pub(crate) fn shared_copy(size: u64) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, *mut u8, Placed)> {
+    if size == 0 || size > LARGEST || !crate::perf_flags::shadow_slabs() {
+        return None;
+    }
+    let (heap, offset, placed) = SHARED.lock().unwrap_or_else(|e| e.into_inner()).place(size, || make(Set::Shared))?;
+    let buffer = crate::host::host()?.uav_buffer_from(&heap, offset, size)?;
+    if !crate::poolheap::hold(&buffer, &heap) {
+        return None;
+    }
+    let mut data = std::ptr::null_mut();
+    // SAFETY: a live buffer in a heap the CPU maps, mapped whole. On a
+    // refusal the buffer goes here, and its place with it.
+    unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
+    if data.is_null() {
+        return None;
+    }
+    crate::host::note_buffer("shared", &buffer, size);
+    Some((buffer, data.cast(), placed))
+}
+
+/// The properties of a heap of `set`: the card's memory, or for
+/// [`Set::Shared`] the PC's memory with write-back pages, as
+/// `Host::shared_buffer`'s committed buffers.
+fn properties(set: Set) -> D3D12_HEAP_PROPERTIES {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0,
+    };
+    match set {
+        Set::Owned | Set::Card => D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
         },
+        Set::Shared => D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        },
+    }
+}
+
+fn make(set: Set) -> Option<ID3D12Heap> {
+    let host = crate::host::host()?;
+    let counts = match set {
+        Set::Owned => &COUNTS,
+        Set::Card => &CARD_COUNTS,
+        Set::Shared => &SHARED_COUNTS,
+    };
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: HEAP,
+        Properties: properties(set),
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
@@ -188,18 +290,37 @@ fn make() -> Option<ID3D12Heap> {
     // SAFETY: plain creation.
     let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
     let Some(heap) = made.as_ref().ok().and(heap) else {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(error = ?made.err(), "host copies: no heap to place them in: each is made on its own (said once)")
+        static SAID: [std::sync::Once; 3] = [const { std::sync::Once::new() }; 3];
+        SAID[set as usize].call_once(|| {
+            tracing::warn!(error = ?made.err(), ?set, "host copies: no heap to place them in: each is made on its own (said once)")
         });
         return None;
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
-    crate::host::name(&heap, || "host copies of memory the GPU owns".to_owned());
+    // The priority the committed buffers of the set had (`Host::uav_buffer`,
+    // `Host::shared_buffer`); the owned copies' heaps keep the default.
+    match set {
+        Set::Owned => {}
+        Set::Card => {
+            crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Elevated);
+        }
+        Set::Shared => {
+            crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Low);
+        }
+    }
+    crate::host::name(&heap, || {
+        match set {
+            Set::Owned => "host copies of memory the GPU owns",
+            Set::Card => "host copies of buffer objects",
+            Set::Shared => "host copies the CPU maps",
+        }
+        .to_owned()
+    });
     tracing::debug!(
-        live_mb = COUNTS.live.load(Relaxed) >> 20,
-        kept_mb = (COUNTS.kept.load(Relaxed) + HEAP) >> 20,
-        "host copies: a heap made for copies of memory the GPU owns"
+        ?set,
+        live_mb = counts.live.load(Relaxed) >> 20,
+        kept_mb = (counts.kept.load(Relaxed) + HEAP) >> 20,
+        "host copies: a heap made for copies"
     );
     Some(heap)
 }
@@ -210,6 +331,29 @@ mod tests {
 
     fn counts() -> &'static Counts {
         Box::leak(Box::default())
+    }
+
+    /// The shared heaps are the committed shared buffers' memory; each set
+    /// has its own counts; nothing is placed without the switch (unset in
+    /// tests) or past the largest size.
+    #[test]
+    fn shadow_sets_match_the_committed_buffers_and_count_apart() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let shared = properties(Set::Shared);
+        assert_eq!(shared.Type, D3D12_HEAP_TYPE_CUSTOM);
+        assert_eq!(shared.CPUPageProperty, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK);
+        assert_eq!(shared.MemoryPoolPreference, D3D12_MEMORY_POOL_L0);
+        assert_eq!(properties(Set::Card).Type, D3D12_HEAP_TYPE_DEFAULT);
+        assert_eq!(properties(Set::Owned).Type, D3D12_HEAP_TYPE_DEFAULT);
+        assert!(!std::ptr::eq(&COUNTS, &CARD_COUNTS));
+        assert!(!std::ptr::eq(&COUNTS, &SHARED_COUNTS));
+        assert!(!std::ptr::eq(&CARD_COUNTS, &SHARED_COUNTS));
+        assert!(card_copy(0).is_none());
+        assert!(shared_copy(LARGEST + 1).is_none());
+        if !crate::perf_flags::shadow_slabs() {
+            assert!(card_copy(ALIGN).is_none());
+            assert!(shared_copy(ALIGN).is_none());
+        }
     }
 
     #[test]
