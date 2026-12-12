@@ -184,8 +184,11 @@ fn check(at: usize, len: usize, use_: Use) -> bool {
     let now = now_us();
     if ttl > 0
         && let Some(r) = kept(at, end, use_, now, ttl)
+        && answers(&r, use_)
     {
-        return answers(&r, use_);
+        // Only a positive kept answer is believed: a page protected since
+        // is asked again, so a region kept as read-only never refuses a write.
+        return true;
     }
     match query(at, now, ttl) {
         Some(r) => end <= r.end && answers(&r, use_),
@@ -604,6 +607,30 @@ mod tests {
         );
         assert_eq!(get::<u32>(base), Some(5), "nothing written");
         assert!(!put::<u32>(base, 6), "asked again: read-only");
+        // SAFETY: our own allocation.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+        forget(base);
+    }
+
+    #[test]
+    fn a_page_made_writable_since_is_asked_again_not_refused_from_the_kept_answer() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: a fresh allocation of ours.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY) } as usize;
+        assert_ne!(base, 0);
+        assert_eq!(get::<u32>(base), Some(0), "read-only: kept as readable");
+        assert!(!put::<u32>(base, 7), "read-only: refused");
+        let mut old = 0u32;
+        // SAFETY: our own page.
+        assert_ne!(
+            unsafe { VirtualProtect(base as *const _, 0x1000, PAGE_READWRITE, &mut old) },
+            0
+        );
+        assert!(
+            put::<u32>(base, 7),
+            "the kept answer says read-only but the page is writable now: ask again"
+        );
+        assert_eq!(get::<u32>(base), Some(7));
         // SAFETY: our own allocation.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
         forget(base);
