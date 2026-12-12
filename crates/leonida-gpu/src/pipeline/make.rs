@@ -2297,7 +2297,7 @@ fn next(worker: usize) -> Arc<Pending> {
 fn worker_count() -> usize {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
-    let default = default_workers_for(logical, ram_gib);
+    let default = default_workers_for(logical, ram_gib).min(vendor_cap(amd_card()));
     let env_val = std::env::var("LEONIDA_PRELOAD_THREADS")
         .or_else(|_| std::env::var("LEONIDA_PRELOAD_CPU"))
         .ok();
@@ -2310,8 +2310,27 @@ fn worker_count() -> usize {
         None => None,
     };
     let workers = asked.unwrap_or(default);
-    tracing::info!(workers, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
+    tracing::info!(workers, logical, ram_gib = ?ram_gib, amd = amd_card(), "host pipeline workers: started");
     workers
+}
+
+/// The most driver compiles at once on an AMD card: AMD's compiler (`amdxc64.dll`) has
+/// crashed with more in flight in one process, other ports found (a fault inside the
+/// driver, not a refusal). Asked counts (`LEONIDA_PRELOAD_THREADS`) are kept as asked.
+const AMD_COMPILES: usize = 8;
+
+/// [`AMD_COMPILES`] on an AMD card (`amd`), no cap elsewhere.
+fn vendor_cap(amd: bool) -> usize {
+    if amd { AMD_COMPILES } else { usize::MAX }
+}
+
+/// Whether this process compiles for an AMD card: the host device's adapter once it is
+/// made (`leonida_shader::emit::host_amd`), else the card DXGI puts first
+/// (`crate::hwinfo`), as a precompile that starts its processes before any device asks.
+fn amd_card() -> bool {
+    static AMD: OnceLock<bool> = OnceLock::new();
+    leonida_shader::emit::host_amd()
+        || *AMD.get_or_init(|| crate::hwinfo::detect().vendor == crate::hwinfo::Vendor::Amd)
 }
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
@@ -2346,7 +2365,7 @@ fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
 /// its installed memory): the precompile before the title caps its
 /// processes by it (`super::precompile::compile_memory_cap`).
 pub(super) fn compile_memory_cap() -> usize {
-    memory_cap(total_ram_gib())
+    memory_cap(total_ram_gib()).min(vendor_cap(amd_card()))
 }
 
 /// The most workers a PC's memory lets compile at once.
@@ -3151,6 +3170,10 @@ mod tests {
         // Never fewer than 2, and memory never raises the count.
         assert_eq!(default_workers_for(1, Some(7)), 2);
         assert_eq!(default_workers_for(4, Some(127)), 3);
+        // An AMD card compiles 8 at most, whatever the PC; another card is not capped.
+        assert_eq!(default_workers_for(32, Some(127)).min(vendor_cap(true)), 8);
+        assert_eq!(default_workers_for(12, Some(15)).min(vendor_cap(true)), 4);
+        assert_eq!(default_workers_for(32, Some(127)).min(vendor_cap(false)), 24);
     }
 
     fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
