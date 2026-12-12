@@ -94,6 +94,16 @@ unsafe extern "C" {
         cap: u32,
         narrowed: *mut u64,
     ) -> u32;
+    fn leonida_d3d12ma_pools(heaps: *mut c_void, most: u32, out: *mut u64);
+    fn leonida_d3d12ma_sparse(heaps: *mut c_void, most: u32, sparse: *mut u64, cap: u64, count: *mut u64, room: *mut u64);
+    fn leonida_d3d12ma_heap_of(texture: *mut c_void) -> u64;
+    fn leonida_d3d12ma_relocate(
+        heaps: *mut c_void,
+        device: *mut c_void,
+        old: *mut c_void,
+        texture: *mut *mut c_void,
+        bytes: *mut u64,
+    ) -> HRESULT;
 }
 
 /// `leonida_d3d12ma_create`'s flags (`d3d12ma/shim.cpp`): the device's
@@ -109,9 +119,31 @@ fn allocator_flags() -> u32 {
         | u32::from(crate::perf_flags::texheap_narrow_search()) * NARROW_SEARCH
 }
 
-/// The size of a heap of the pools': textures of up to this are cut from
-/// such heaps (the allocator's own default size for its heaps).
+/// The size of a heap of the pools' by default: textures of up to this are
+/// cut from such heaps (the allocator's own default size for its heaps).
 pub(crate) const BLOCK: u64 = 64 << 20;
+
+/// The heaps' size for the run: [`BLOCK`], or what
+/// `LEONIDA_TEXHEAP_BLOCK_MB` (16, 32, 64 or 128) names. Smaller heaps empty
+/// sooner as the title's textures come and go, and an empty heap goes back
+/// to the system; a texture larger than a heap has one of its own. Where
+/// each texture lies changes, not what it holds.
+pub(crate) fn block() -> u64 {
+    static SIZE: OnceLock<u64> = OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let asked = leonida_core::switch::word("LEONIDA_TEXHEAP_BLOCK_MB", &["16", "32", "64", "128"]);
+        let size = block_of(asked);
+        if asked.is_some() {
+            tracing::info!(mb = size >> 20, "placed textures: heaps of this size (LEONIDA_TEXHEAP_BLOCK_MB)");
+        }
+        size
+    })
+}
+
+/// The heaps' size a word of `LEONIDA_TEXHEAP_BLOCK_MB` names ([`block`]).
+fn block_of(asked: Option<&str>) -> u64 {
+    asked.and_then(|w| w.parse::<u64>().ok()).map_or(BLOCK, |mb| mb << 20)
+}
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
@@ -133,7 +165,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    leonida_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, allocator_flags(), &mut allocator)
+                    leonida_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block(), allocator_flags(), &mut allocator)
                         .ok()?;
                     Ok(Allocator(allocator))
                 })()
@@ -143,7 +175,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     tracing::info!(
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                          layer's pools, a heap made while the card's budget allows",
-                        BLOCK >> 20
+                        block() >> 20
                     );
                     Some(allocator)
                 }
@@ -171,7 +203,7 @@ pub(crate) fn texture(
     let start = std::time::Instant::now();
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
+    let grow = crate::cardmem::may_grow(block());
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -251,6 +283,84 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         leonida_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+/// How full a heap is to count as thin, in thousandths of its size: the
+/// pools' line ([`pools_line`]) and the heaps the compaction empties
+/// (`crate::mips`, [`sparse`]).
+pub(crate) const THIN_MILLI: u32 = 500;
+
+/// The pools' heaps, for the budget's line: per pool (no targets, targets,
+/// on 4 KiB) its heaps, their bytes, the bytes taken, and the free bytes of
+/// the heaps at most half full and how many those are. That free space is
+/// what moving the textures out of those heaps could give back. Empty
+/// before the first texture.
+pub(crate) fn pools_line() -> String {
+    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return String::new() };
+    let mut out = [0u64; 12];
+    // SAFETY: the allocator is live for the run; `out` has the twelve
+    // numbers the call writes.
+    unsafe { leonida_d3d12ma_pools(allocator.0, THIN_MILLI, out.as_mut_ptr()) };
+    pools_text(&out)
+}
+
+/// [`pools_line`]'s text of the shim's twelve numbers.
+fn pools_text(out: &[u64; 12]) -> String {
+    let mb = |b: u64| b >> 20;
+    let names = ["no targets", "targets", "on 4 KiB"];
+    let parts: Vec<String> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let [heaps, bytes, taken, thin] = [out[i * 4], out[i * 4 + 1], out[i * 4 + 2], out[i * 4 + 3]];
+            let (count, free) = (thin >> 48, thin & ((1 << 48) - 1));
+            format!(
+                "{name} {heaps} heaps, {} MB of them taken of {}, {} MB free in the {count} at most half full",
+                mb(taken),
+                mb(bytes),
+                mb(free)
+            )
+        })
+        .collect();
+    format!("; the streamed textures' pools: {}", parts.join("; "))
+}
+
+/// The heap `texture`'s piece lies in, as a number; 0 for one not placed
+/// in a pool's heap here.
+pub(crate) fn heap_of(texture: &ID3D12Resource) -> u64 {
+    // SAFETY: a live resource; the shim takes no reference it keeps.
+    unsafe { leonida_d3d12ma_heap_of(texture.as_raw()) }
+}
+
+/// The heaps of the pools of textures that are no targets holding at most
+/// [`THIN_MILLI`] of their size, the emptiest first, at most `cap`, and the
+/// free bytes of the other heaps of those pools; `None` before the first
+/// texture or with none.
+pub(crate) fn sparse(cap: usize) -> Option<(Vec<u64>, u64)> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let mut heaps = vec![0u64; cap];
+    let (mut count, mut room) = (0u64, 0u64);
+    // SAFETY: the allocator is live; `heaps` has `cap` entries.
+    unsafe { leonida_d3d12ma_sparse(allocator.0, THIN_MILLI, heaps.as_mut_ptr(), cap as u64, &mut count, &mut room) };
+    heaps.truncate(count as usize);
+    (!heaps.is_empty()).then_some((heaps, room))
+}
+
+/// A host texture like `old` (description, alignment, pool) in the copy
+/// destination state, in the free space of a heap fuller than `old`'s, and
+/// its bytes; `None` where there is no such room (no heap is made for it).
+pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option<(ID3D12Resource, u64)> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let (mut texture, mut bytes) = (std::ptr::null_mut(), 0u64);
+    // SAFETY: the allocator, the device and `old` are live; the out
+    // pointers are ours.
+    let made = unsafe { leonida_d3d12ma_relocate(allocator.0, host.device.as_raw(), old.as_raw(), &mut texture, &mut bytes) };
+    if made.is_err() || texture.is_null() {
+        return None;
+    }
+    crate::made::at("texture moved to a fuller heap", bytes);
+    // SAFETY: a reference the call gave us.
+    Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
 }
 
 #[cfg(test)]
@@ -421,5 +531,26 @@ mod tests {
         {
             assert_eq!(allocator_flags(), 0);
         }
+    }
+
+    #[test]
+    fn the_heaps_are_64_mb_unless_asked_otherwise() {
+        assert_eq!(block_of(None), BLOCK);
+        assert_eq!(BLOCK, 64 << 20);
+        assert_eq!(block_of(Some("16")), 16 << 20);
+        assert_eq!(block_of(Some("32")), 32 << 20);
+        assert_eq!(block_of(Some("128")), 128 << 20);
+    }
+
+    #[test]
+    fn the_pools_line_names_the_thin_heaps_and_their_free_space() {
+        let mut out = [0u64; 12];
+        // No targets: 21 heaps of 64 MB, 440 MB taken, 12 heaps at most half
+        // full with 600 MB free.
+        out[..4].copy_from_slice(&[21, 21 * (64 << 20), 440 << 20, 12 << 48 | 600 << 20]);
+        let text = pools_text(&out);
+        assert!(text.contains("no targets 21 heaps, 440 MB of them taken of 1344, 600 MB free in the 12 at most half full"), "{text}");
+        assert!(text.contains("targets 0 heaps"), "{text}");
+        assert!(text.contains("on 4 KiB 0 heaps"), "{text}");
     }
 }

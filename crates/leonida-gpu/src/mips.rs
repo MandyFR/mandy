@@ -1938,6 +1938,30 @@ impl Store {
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
+        self.drop_named(frame, name)
+    }
+
+    /// The kept textures `which` picks leave the store (counted as
+    /// [`Store::drop_oldest`]'s): how many.
+    fn drop_kept_where(&mut self, frame: u64, which: impl Fn(&Stored) -> bool) -> u64 {
+        let picked: Vec<u64> = self
+            .kept
+            .iter()
+            .filter(|(_, name)| self.by_name.get(name).is_some_and(|s| s.users == 0 && which(s)))
+            .map(|(&since, _)| since)
+            .collect();
+        let mut dropped = 0;
+        for since in picked {
+            if let Some(name) = self.kept.remove(&since) {
+                dropped += u64::from(self.drop_named(frame, name).is_some());
+            }
+        }
+        dropped
+    }
+
+    /// Kept texture `name`, out of [`Store::kept`] already, leaves the store
+    /// (counted): its bytes.
+    fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
@@ -2026,6 +2050,325 @@ static SUBMISSION_TRIMMED: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn submission() {
     if SUBMISSION_TRIMMED.load(Relaxed) <= crate::frame::current() {
         trim_store_for_submission(&MIPS, &SUBMISSION_TRIMMED, crate::frame::current, Store::trim);
+    }
+    compaction();
+}
+
+// Compaction (`LEONIDA_TEX_COMPACT`).
+//
+// A heap of `crate::texheap`'s goes back to the system only when it is
+// empty, and the title's streamed textures come and go a few at a time: a
+// drive at 4K output with DLSS on a card of 8 GB held 21 heaps of 64 MB
+// with 440 to 500 MB of textures in them, 700 to 900 MB of the card's
+// memory free in those heaps while the card was 600 to 700 MB past its
+// target (`run-logs/rtA/20261212-051816`, the budget's line). Dropping kept
+// textures (`Store::trim`) makes more free space in the heaps, not less
+// use.
+//
+// So, while the card's use with the heaps' reserve is past the target (as
+// the trim's ask), the textures shown by mip handles in the heaps that hold
+// at most half their size (`crate::texheap::sparse`, the emptiest first)
+// are moved into the free space of fuller heaps: a texture like it is
+// placed there (`crate::texheap::relocate`, never a new heap), every
+// subresource copied on the card into it, and the handles that show it
+// exchanged to it as a change's completion exchanges them ([`exchange`]:
+// the copy goes ahead of the submission whose drain has it, and the slots
+// showing the handles are made again after it). The kept textures in those
+// heaps are dropped: nothing shows them. A heap left empty goes back to the
+// system (D3D12 Memory Allocator frees an empty heap while the process is
+// past its budget, or when another is empty).
+//
+// The copy is of the same texture, byte for byte, and what a slot shows
+// changes only after it: the picture is the same. What moves: a texture
+// whose handles have no change open, that a drain has had, of no loaded
+// handle (a title object may hold that one), shown by every user the store
+// counts for it. A pass moves at most [`COMPACT_BYTES`] and
+// [`COMPACT_TEXTURES`], once a frame.
+
+/// The most a pass moves, in bytes and textures, and the refusals (no room
+/// in a fuller heap) after which it ends.
+const COMPACT_BYTES: u64 = 32 << 20;
+const COMPACT_TEXTURES: usize = 64;
+const COMPACT_REFUSED: u32 = 8;
+/// The most sparse heaps a pass looks at.
+const COMPACT_HEAPS: usize = 64;
+
+/// When the compaction runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Compact {
+    /// Never (the default).
+    Off,
+    /// While the card's use with the heaps' reserve is past the target.
+    Near,
+    /// At every frame (to test it on a card with room).
+    Always,
+}
+
+/// `LEONIDA_TEX_COMPACT`: `1`/`on` (while near the target), `always`, or
+/// off (unset, `0`, `off`); read once.
+fn compact_mode() -> Compact {
+    static MODE: std::sync::OnceLock<Compact> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_compact(leonida_core::switch::word(
+            "LEONIDA_TEX_COMPACT",
+            &["0", "off", "false", "no", "1", "on", "true", "yes", "always"],
+        ));
+        if mode != Compact::Off {
+            tracing::info!(
+                ?mode,
+                "streamed textures: the mip handles' textures are moved out of heaps at most half full, so that \
+                 those heaps empty and go back (LEONIDA_TEX_COMPACT)"
+            );
+        }
+        mode
+    })
+}
+
+fn parse_compact(word: Option<&str>) -> Compact {
+    match word.map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "on" | "true" | "yes") => Compact::Near,
+        Some("always") => Compact::Always,
+        _ => Compact::Off,
+    }
+}
+
+/// Whether a pass runs with the card's figures `(used, reserve, target)`
+/// (none: the system reports none).
+fn compact_pressed(mode: Compact, figures: Option<(u64, u64, u64)>) -> bool {
+    match (mode, figures) {
+        (Compact::Off, _) => false,
+        (Compact::Always, _) => true,
+        (Compact::Near, Some((used, reserve, target))) => used.saturating_add(reserve) > target,
+        (Compact::Near, None) => false,
+    }
+}
+
+/// The frame of the last pass, plus one.
+static COMPACT_FRAME: AtomicU64 = AtomicU64::new(0);
+/// Since the start: passes, textures moved, their bytes, kept textures
+/// dropped from sparse heaps, moves refused for room.
+static COMPACTED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// A pass of the compaction, at most once a frame, where its switch and the
+/// card's figures ask for one. Never waits for the handles' lock.
+fn compaction() {
+    let mode = compact_mode();
+    if mode == Compact::Off {
+        return;
+    }
+    let next = crate::frame::current() + 1;
+    if COMPACT_FRAME.swap(next, Relaxed) == next {
+        return;
+    }
+    let figures = crate::cardmem::figures().map(|f| (f.used, f.reserve(), f.target()));
+    if !compact_pressed(mode, figures) {
+        return;
+    }
+    let Some((sparse, _room)) = crate::texheap::sparse(COMPACT_HEAPS) else { return };
+    let Ok(mut guard) = MIPS.try_lock() else { return };
+    let Some(m) = guard.as_mut() else { return };
+    COMPACTED[0].fetch_add(1, Relaxed);
+    compact(m, &sparse);
+}
+
+/// The subresources of a texture of `desc` with one plane; none for a
+/// format of several (depth with stencil, video).
+fn single_plane_subresources(desc: &D3D12_RESOURCE_DESC) -> Option<u32> {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    const PLANES: [DXGI_FORMAT; 13] = [
+        DXGI_FORMAT_R32G8X24_TYPELESS,
+        DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+        DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+        DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
+        DXGI_FORMAT_R24G8_TYPELESS,
+        DXGI_FORMAT_D24_UNORM_S8_UINT,
+        DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+        DXGI_FORMAT_X24_TYPELESS_G8_UINT,
+        DXGI_FORMAT_NV12,
+        DXGI_FORMAT_P010,
+        DXGI_FORMAT_P016,
+        DXGI_FORMAT_420_OPAQUE,
+        DXGI_FORMAT_NV11,
+    ];
+    if PLANES.contains(&desc.Format) || desc.SampleDesc.Count != 1 {
+        return None;
+    }
+    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize) };
+    Some(u32::from(desc.MipLevels.max(1)) * slices)
+}
+
+/// A shown texture in a sparse heap and the handles that show it.
+struct Moving {
+    rank: usize,
+    hosted: Arc<Hosted>,
+    name: Option<Name>,
+    handles: Vec<u64>,
+}
+
+/// One pass: the kept textures in the `sparse` heaps (the emptiest first)
+/// leave the store, and the textures shown there move, the emptiest heap's
+/// first (comment above).
+fn compact(m: &mut Mips, sparse: &[u64]) {
+    let Some(host) = crate::host::host() else { return };
+    let rank = |heap: u64| if heap == 0 { None } else { sparse.iter().position(|&h| h == heap) };
+    let frame = crate::frame::current();
+    let dropped = m.store.drop_kept_where(frame, |s| rank(s.hosted.heap()).is_some());
+    COMPACTED[3].fetch_add(dropped, Relaxed);
+    let mut moving: HashMap<*const Hosted, Moving> = HashMap::new();
+    let mut blocked: std::collections::HashSet<*const Hosted> = std::collections::HashSet::new();
+    for (index, slot) in m.slots.iter().enumerate() {
+        let Some(r) = slot.record.as_ref() else { continue };
+        let Some((_, _, hosted)) = r.shown.as_ref() else { continue };
+        let Some(at) = rank(hosted.heap()) else { continue };
+        let key = Arc::as_ptr(hosted);
+        if !r.changes.is_empty() || r.loaded.is_some() || !hosted.ready() {
+            blocked.insert(key);
+            continue;
+        }
+        moving
+            .entry(key)
+            .or_insert_with(|| Moving { rank: at, hosted: hosted.clone(), name: r.shown_name, handles: Vec::new() })
+            .handles
+            .push(handle_of(index as u32, slot.generation));
+    }
+    let mut order: Vec<Moving> = moving
+        .into_iter()
+        .filter(|(key, g)| !blocked.contains(key) && movable(&m.store, g))
+        .map(|(_, g)| g)
+        .collect();
+    order.sort_by_key(|g| g.rank);
+    let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);
+    for g in order {
+        if moved >= COMPACT_TEXTURES || bytes >= COMPACT_BYTES || refused >= COMPACT_REFUSED {
+            break;
+        }
+        let Some(old) = g.hosted.made() else { continue };
+        let Some(count) = single_plane_subresources(g.hosted.desc()) else { continue };
+        // Every handle's shown levels, before anything is placed.
+        let shown: Vec<(u64, u32, Arc<Shape>)> = g
+            .handles
+            .iter()
+            .filter_map(|&h| {
+                let r = record_in(&mut m.slots, h).ok()?;
+                let (first, shape, hosted) = r.shown.as_ref()?;
+                Arc::ptr_eq(hosted, &g.hosted).then(|| (h, *first, shape.clone()))
+            })
+            .collect();
+        if shown.len() != g.handles.len() {
+            continue;
+        }
+        let Some((texture, size)) = crate::texheap::relocate(host, old) else {
+            refused += 1;
+            COMPACTED[4].fetch_add(1, Relaxed);
+            continue;
+        };
+        let new = g.hosted.moved(texture, size);
+        let mut ops = vec![Op::Copy { from: g.hosted.clone(), into: new.clone(), subresources: (0..count).map(|i| (i, i)).collect() }];
+        for (handle, first, shape) in shown {
+            let Ok(r) = record_in(&mut m.slots, handle) else { continue };
+            // The copy goes with the first exchange; the others follow it in
+            // the same queue.
+            exchange(handle, r, first, shape.clone(), new.clone(), std::mem::take(&mut ops));
+            r.shown = Some((first, shape, new.clone()));
+        }
+        if let Some(s) = g.name.and_then(|name| m.store.by_name.get_mut(&name))
+            && Arc::ptr_eq(&s.hosted, &g.hosted)
+        {
+            s.hosted = new;
+        }
+        moved += 1;
+        bytes += size;
+    }
+    COMPACTED[1].fetch_add(moved as u64, Relaxed);
+    COMPACTED[2].fetch_add(bytes, Relaxed);
+}
+
+/// Whether `g`'s texture may move: every user the store counts for it shows
+/// it (no open change took it); one the store does not have is shown by one
+/// handle.
+fn movable(store: &Store, g: &Moving) -> bool {
+    match g.name {
+        Some(name) => store
+            .by_name
+            .get(&name)
+            .is_some_and(|s| Arc::ptr_eq(&s.hosted, &g.hosted) && s.users as usize == g.handles.len()),
+        None => g.handles.len() == 1,
+    }
+}
+
+/// The budget's line's part on the registry's textures (how much of them
+/// a compaction can move) and on the compaction since the start.
+pub(crate) fn compaction_line() -> String {
+    let mb = |b: u64| b >> 20;
+    let [all, all_bytes, handles, handle_bytes] = crate::texevents::alive();
+    let c: [u64; 5] = std::array::from_fn(|i| COMPACTED[i].load(Relaxed));
+    let mode = compact_mode();
+    let compaction = if mode == Compact::Off {
+        "the compaction off (LEONIDA_TEX_COMPACT)".to_owned()
+    } else {
+        format!(
+            "the compaction ({mode:?}) since the start: {} passes, {} textures moved ({} MB), {} kept textures \
+             dropped from sparse heaps, {} moves refused for room",
+            c[0],
+            c[1],
+            mb(c[2]),
+            c[3],
+            c[4]
+        )
+    };
+    format!(
+        "; the registry's textures alive {all} ({} MB), of them the mip handles' {handles} ({} MB); {compaction}",
+        mb(all_bytes),
+        mb(handle_bytes)
+    )
+}
+
+#[cfg(test)]
+mod compact_tests {
+    use super::{Compact, compact_pressed, parse_compact, single_plane_subresources};
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    #[test]
+    fn the_compaction_is_off_unless_asked() {
+        assert_eq!(parse_compact(None), Compact::Off);
+        assert_eq!(parse_compact(Some("0")), Compact::Off);
+        assert_eq!(parse_compact(Some("off")), Compact::Off);
+        assert_eq!(parse_compact(Some("1")), Compact::Near);
+        assert_eq!(parse_compact(Some("ON")), Compact::Near);
+        assert_eq!(parse_compact(Some("always")), Compact::Always);
+    }
+
+    #[test]
+    fn a_pass_runs_only_past_the_target_with_the_reserve() {
+        let mb = |n: u64| n << 20;
+        // The 4070 Laptop's line: use 7420, reserve 445, target 6684.
+        assert!(compact_pressed(Compact::Near, Some((mb(7420), mb(445), mb(6684)))));
+        // Room: use 5000.
+        assert!(!compact_pressed(Compact::Near, Some((mb(5000), mb(445), mb(6684)))));
+        assert!(!compact_pressed(Compact::Near, None));
+        assert!(!compact_pressed(Compact::Off, Some((mb(7420), mb(445), mb(6684)))));
+        assert!(compact_pressed(Compact::Always, None));
+    }
+
+    #[test]
+    fn every_subresource_of_a_one_plane_texture_is_copied() {
+        let mut d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1024,
+            Height: 1024,
+            DepthOrArraySize: 6,
+            MipLevels: 11,
+            Format: DXGI_FORMAT_BC7_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        assert_eq!(single_plane_subresources(&d), Some(66));
+        d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        d.DepthOrArraySize = 32;
+        assert_eq!(single_plane_subresources(&d), Some(11));
+        d.Format = DXGI_FORMAT_R24G8_TYPELESS;
+        assert_eq!(single_plane_subresources(&d), None);
     }
 }
 
