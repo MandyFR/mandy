@@ -583,6 +583,89 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     Some(structure)
 }
 
+/// A top level's instance buffer, the structures its instances name, and their copies' ranges.
+type InstanceTable = (ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>);
+
+/// A buffer kept from one list to the next, with the capacity (bytes) it was made for. An entry is
+/// free when the pool holds the only reference to it: every list that uses it holds another
+/// (`HostList::hold`) until the GPU has run it, so a buffer a list in flight still reads is never
+/// handed out again, with no fence of our own.
+type Kept<T> = Vec<(u64, Arc<T>)>;
+
+/// The most buffers a pool keeps: one for each list in flight with a top-level build; past that
+/// a buffer is made for the one use, as before.
+const KEPT_MOST: usize = 16;
+
+/// A free buffer of `kept` of at least `len` bytes (the smallest such), else a new one made by
+/// `make` (given its capacity) that takes the place of a free one too small for it or, with none
+/// such, is added. The capacity of a new buffer is `len` rounded to 256, or 1.5 times the largest
+/// free one when that is more (growth by a factor: a run of ever larger jobs makes a few buffers,
+/// not one each). `make` runs with no lock of the pool held.
+fn take_kept<T>(
+    kept: &Mutex<Kept<T>>,
+    len: u64,
+    mut make: impl FnMut(u64) -> Option<T>,
+) -> Option<Arc<T>> {
+    let lock = || kept.lock().unwrap_or_else(|e| e.into_inner());
+    let mut largest = 0;
+    {
+        let k = lock();
+        let fit = k
+            .iter()
+            .filter(|(cap, b)| *cap >= len && Arc::strong_count(b) == 1)
+            .min_by_key(|(cap, _)| *cap);
+        if let Some((_, b)) = fit {
+            return Some(b.clone());
+        }
+        for (cap, b) in k.iter() {
+            if Arc::strong_count(b) == 1 {
+                largest = largest.max(*cap);
+            }
+        }
+    }
+    let cap = len.max(largest + largest / 2).next_multiple_of(256);
+    let made = Arc::new(make(cap)?);
+    let mut k = lock();
+    let free_small = k.iter().position(|(c, b)| *c < len && Arc::strong_count(b) == 1);
+    match free_small {
+        Some(at) => k[at] = (cap, made.clone()),
+        None if k.len() < KEPT_MOST => k.push((cap, made.clone())),
+        None => {}
+    }
+    Some(made)
+}
+
+/// The top-level builds' instance buffers ([`take_kept`]).
+static INSTANCE_BUFFERS: Mutex<Kept<ID3D12Resource>> = Mutex::new(Vec::new());
+
+/// A buffer for `count` instances, in unordered access, for the pass of [`INSTANCES`] to write and
+/// the top level's build to read: one kept from an earlier list when one is free and large enough.
+/// It comes back in unordered access ([`restore_instances`] puts it there at the end of every list
+/// that uses it), the state a new one starts in. The list holds the returned reference for as long
+/// as the buffer is in use.
+fn instance_buffer(count: u32) -> Option<Arc<ID3D12Resource>> {
+    take_kept(&INSTANCE_BUFFERS, u64::from(count) * 64, |cap| {
+        buffer(cap, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing instances")
+    })
+}
+
+/// The instance buffers `tables` took, back in unordered access after their builds read them
+/// (as a pass reading them as shader resources left them), so that the next list to take one
+/// finds it where a new one starts, whatever list ran before.
+fn restore_instances(l: &HostList, tables: &[(usize, InstanceTable)]) {
+    if tables.is_empty() {
+        return;
+    }
+    let barriers: Vec<_> = tables
+        .iter()
+        .map(|(_, t)| {
+            transition(&t.0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+        })
+        .collect();
+    // SAFETY: an open list; the buffers are live (the list holds them).
+    unsafe { l.list.ResourceBarrier(&barriers) };
+}
+
 /// A device-local buffer that shaders may write, starting in `state`; `what` it is for, as
 /// `crate::host::note_buffer` logs it. Counted as ray tracing's (`crate::hostmem`): every
 /// caller is.
@@ -3183,7 +3266,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array. Entries stay in job-index order for the cursor below.
-    type InstanceTable = (ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>);
     let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
@@ -3196,10 +3278,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // No room for its instance array: the top level gets no host structure.
             continue;
         };
-        let Some(out) = buffer(u64::from(job.count) * 64, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing instances")
-        else {
+        let Some(kept) = instance_buffer(job.count) else {
             continue;
         };
+        let out = kept.as_ref().clone();
         let live = live();
         let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
         let ranges = live.ranges.clone();
@@ -3213,6 +3295,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
         ready.copies.instances.bind(l);
         l.hold(Box::new(array.clone()));
+        // (the list holds the buffer until it has run: until then it is not handed out again)
+        l.hold(Box::new(kept));
         #[cfg(feature = "diagnostics")]
         count_instances(&job.described, table, offsets);
         let array_gpu = ready.copies.gpu + array.at;
@@ -3517,6 +3601,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
     }
     if descs.is_empty() {
+        restore_instances(l, &tables);
         return passes;
     }
     // The layer's scratch, for a rehydrate call's builds.
@@ -3530,6 +3615,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             for (_, k, _) in &descs {
                 m.as_mut().and_then(|m| gone(m, jobs[*k].dest));
             }
+            restore_instances(l, &tables);
             return passes;
         };
         Some(scratch)
@@ -3583,6 +3669,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         l4.ResourceBarrier(&[uav_barrier()]);
     }
+    restore_instances(l, &tables);
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
     }
@@ -5635,5 +5722,38 @@ mod counts_tests {
         // (the rest is the same: what the title's instances become does not depend on the counter)
         assert!(release.contains("d3.zw = uint2(0u, 0u);") && diagnostics.contains("d3.zw = uint2(0u, 0u);"));
         assert!(release.contains("arrayb.Store(4u * i, copy);"));
+    }
+
+    /// The instance buffers a pool hands out: a free one that is large enough is used again, a
+    /// larger job grows the pool's buffer by a factor, and one a list still holds is not given out.
+    #[test]
+    fn kept_buffer_is_reused_and_grows() {
+        let kept: Mutex<Kept<u64>> = Mutex::new(Vec::new());
+        let made = std::cell::RefCell::new(Vec::new());
+        let take = |len: u64, kept: &Mutex<Kept<u64>>| {
+            take_kept(kept, len, |cap| {
+                made.borrow_mut().push(cap);
+                Some(cap)
+            })
+            .expect("a buffer")
+        };
+        // two jobs of the same size, one list after the other: one buffer
+        let a = take(64 * 100, &kept);
+        drop(a);
+        let b = take(64 * 100, &kept);
+        drop(b);
+        assert_eq!(*made.borrow(), [6400]);
+        // a smaller one fits in it
+        drop(take(64 * 10, &kept));
+        assert_eq!(made.borrow().len(), 1);
+        // a larger one makes one, 1.5 times the free one at least, replacing it
+        drop(take(64 * 101, &kept));
+        assert_eq!(*made.borrow(), [6400, 9728]);
+        assert_eq!(kept.lock().unwrap().len(), 1);
+        // one a list still holds is not handed out: a second job in the same list gets its own
+        let held = take(64 * 100, &kept);
+        let second = take(64 * 100, &kept);
+        assert!(!Arc::ptr_eq(&held, &second));
+        assert_eq!(kept.lock().unwrap().len(), 2);
     }
 }
