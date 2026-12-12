@@ -2595,6 +2595,18 @@ pub(super) fn lane_reads(p: &Program, stage: HwStage, wave64: bool) -> [usize; 3
     n
 }
 
+/// Whether a compute program of these instructions hands data from thread to thread
+/// through views ([`super::amd::COHERENT_VIEWS`]): it has a group barrier, a view read
+/// and a view write or atomic (buffer or image instructions).
+fn hands_over_views<'a>(insts: impl Iterator<Item = &'a Inst> + Clone) -> bool {
+    let view = |i: &Inst| matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. });
+    let mut all = insts;
+    let barrier = all.clone().any(|i| i.name() == "s_barrier");
+    let read = all.clone().any(|i| view(i) && i.name().contains("load"));
+    let write = all.any(|i| view(i) && (i.name().contains("store") || i.name().contains("atomic")));
+    barrier && read && write
+}
+
 /// Whether lowering uses the forms for an adapter limited to 32 lanes.
 pub fn host_uses_wave32() -> bool {
     // (lane pairs: lowered for waves of 64, which the pairing then makes of the host's)
@@ -2860,6 +2872,9 @@ impl<'a> Lower<'a> {
         }
         s.ordered_views = super::by_hash::current_lowering().ordered_views;
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+        if matches!(x.native.stage, HwStage::Cs) && super::amd::COHERENT_VIEWS.on() {
+            s.coherent_views = hands_over_views(insts());
+        }
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
@@ -16243,6 +16258,27 @@ mod int_image_load_tests {
 
     fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
         emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), body)
+    }
+
+    /// [`emit_image_load_cs`] on a host that is AMD's (`amd`) or not.
+    fn emit_image_load_cs_on(amd: bool, body: &[u32]) -> Vec<u8> {
+        crate::emit::amd::TEST_HOST_AMD.set(Some(amd));
+        let dxil = emit_image_load_cs(body);
+        crate::emit::amd::TEST_HOST_AMD.set(None);
+        dxil
+    }
+
+    /// A compute program that reads a view, meets at a group barrier and writes a view gets
+    /// globally coherent UAVs on an AMD host (`amd::COHERENT_VIEWS`): its DXIL is another
+    /// host's but for them. Without the barrier it is the same on both hosts.
+    #[test]
+    fn coherent_views_on_an_amd_host_only_for_programs_that_meet() {
+        const S_BARRIER: u32 = 0xBF8A_0000;
+        if crate::emit::amd::COHERENT_VIEWS.asked().is_some() {
+            return; // (the switch set where the tests run decides for both hosts)
+        }
+        assert_ne!(emit_image_load_cs_on(true, &[S_BARRIER]), emit_image_load_cs_on(false, &[S_BARRIER]));
+        assert_eq!(emit_image_load_cs_on(true, &[]), emit_image_load_cs_on(false, &[]));
     }
 
     /// Calls `record` with the enclosing block's id, the code and the operands of

@@ -102,9 +102,21 @@ pub fn form_on(asked: Option<bool>, amd: bool) -> bool {
     asked.unwrap_or(amd)
 }
 
+/// `LEONIDA_COHERENT_VIEWS`: in a compute program whose threads hand data to each other
+/// through views over group barriers (a group barrier, a view read and a view write or
+/// atomic), every UAV taken from the heap is globally coherent. The console runs a thread
+/// group on one compute unit, whose vector cache all its waves share; an RDNA host may run
+/// it on a work-group processor of two compute units with a vector cache each, where a
+/// write one wave made may not be seen by a wave on the other unit after the barrier.
+/// Globally coherent views write through to the shared cache.
+pub static COHERENT_VIEWS: AmdForm = AmdForm::new("LEONIDA_COHERENT_VIEWS");
+
+/// Every form of this module ([`forms`]).
+static FORMS: [&AmdForm; 1] = [&COHERENT_VIEWS];
+
 /// The forms of this module, for the translation cache's key and the log.
 pub fn forms() -> &'static [&'static AmdForm] {
-    &[]
+    &FORMS
 }
 
 #[cfg(test)]
