@@ -170,15 +170,30 @@ pub const CBV_UNGUARDED: u32 = 2;
 /// [`constants_cbv`] bit: no `UMin` bound on the byte offset of a raw load or
 /// store of 32-bit components through a view of the descriptor heap (not a
 /// root view) that is one dword, or whose offset the code bounds by 2^32 less
-/// its width ([`Shader::heap_access_bounded`]). Such a view is bounds-checked:
-/// D3D12 gives 0 for a read past it and drops a write (root views are not
-/// checked, so they keep the bound). Every raw view the host makes in the heap
-/// is smaller than the bound's 0x7fff_ffc0 bytes: at most the 2^27 elements
-/// D3D12 lets a buffer view have, 512 MiB (`leonida_gpu` `buffer_view_ok`
-/// refuses a title's raw view of more; `raw_at` and the heap view stop
-/// there), so a bounded and
-/// an unbounded offset past it both read 0 and write nothing; below it the
-/// bound gives the offset back. No such access wraps around 2^32 within itself.
+/// its width ([`Shader::heap_access_bounded`]).
+///
+/// The heap's views are read by direct heap indexing (`createHandleFromHeap`,
+/// the root signature flagged `CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`:
+/// `leonida_gpu` `pipeline/host.rs`, and `super::host` for the tests), through
+/// no descriptor range, so no range flag applies: such a view is a descriptor
+/// view, which D3D12 bounds-checks (a read past it gives 0, a write is
+/// dropped); root views are not checked, so they keep the bound. Every raw
+/// view the host makes in the heap is smaller than the bound's 0x7fff_ffc0
+/// bytes: at most the 2^27 elements D3D12 lets a buffer view have, 512 MiB
+/// (`leonida_gpu` `buffer_view_ok` refuses a title's raw view of more;
+/// `raw_at` and the heap view stop there). So a bounded and an unbounded
+/// offset past the view both read 0 and write nothing; below it the bound
+/// gives the offset back.
+///
+/// An access of several dwords keeps its bound unless the code bounds its
+/// offset: at an offset within its width of 2^32 the hardware wraps inside the
+/// access. Measured by the heap-bounds conformance test
+/// (`heap_bounds_programs_lose_only_their_heap_view_clamps`, head 7855b3c33 of
+/// `test/heap-view-bounds`, on an RTX 4070 and WARP): 240 of 244 cases read and
+/// write the same bits with and without the bound; the 4 that do not are raw
+/// stores of 2 and 4 dwords at 0xffff_fffc (the card writes the view's first
+/// dwords, WARP removes the device), which this rule leaves bounded. A single
+/// dword, and loads of 2 and 4 dwords there too, gave the same everywhere.
 pub const CBV_HEAP_UNGUARDED: u32 = 4;
 
 /// Whether [`CBV_VIEWS`] is set: the host makes the views (whatever
