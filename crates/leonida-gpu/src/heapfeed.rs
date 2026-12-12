@@ -275,7 +275,7 @@ pub(crate) fn check_on() -> bool {
 }
 
 fn feed() -> Held<'static, Feed> {
-    Held::new(FEED.lock().unwrap_or_else(|e| e.into_inner()))
+    Held::new(crate::phasestats::lock(&FEED, crate::phasestats::Wait::Feed))
 }
 
 /// The feed's lock held (or, in the tests, a lock standing for it): in

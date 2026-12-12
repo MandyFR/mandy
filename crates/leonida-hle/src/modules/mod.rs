@@ -12,6 +12,7 @@ pub mod apu;
 pub mod audio;
 pub mod bink;
 pub mod d3d12x;
+pub mod dbghelp;
 pub mod display;
 pub mod dsp;
 pub mod dstorage;
@@ -61,7 +62,9 @@ pub(crate) fn all_with(title_memory: bool) -> Vec<HleModule> {
         dstorage::module(),
         files::module(),
         lifecycle::module(),
+        dbghelp::module(),
         net::module(),
+        net::crypt32(),
         placement::module(),
         waits::module(),
         xmem::module(),

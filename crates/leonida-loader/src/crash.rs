@@ -58,6 +58,11 @@ pub fn log_crash(text: &str) {
     append_to_log(&text);
 }
 
+/// Appends one line to the crash log, nothing else: no print, no debug output.
+pub fn log_note(line: &str) {
+    append_to_log(line);
+}
+
 fn append_to_log(text: &str) {
     use std::io::Write;
     let Some(file) = LOG.get() else { return };
@@ -103,6 +108,7 @@ pub fn report_crashes() {
         unsafe { report_unhandled(info) };
         EXCEPTION_CONTINUE_SEARCH
     }
+    crate::console_insn::configure();
     // SAFETY: registers handlers that only read the exception they are
     // given; the title's own filter, once it sets one, takes the place of
     // ours and calls `report_unhandled` first.
