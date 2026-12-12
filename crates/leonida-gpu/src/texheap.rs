@@ -115,8 +115,8 @@ const INFO_CACHE: u32 = 1;
 const NARROW_SEARCH: u32 = 2;
 
 fn allocator_flags() -> u32 {
-    u32::from(crate::perf_flags::texheap_info_cache()) * INFO_CACHE
-        | u32::from(crate::perf_flags::texheap_narrow_search()) * NARROW_SEARCH
+    (u32::from(crate::perf_flags::texheap_info_cache()) * INFO_CACHE)
+        | (u32::from(crate::perf_flags::texheap_narrow_search()) * NARROW_SEARCH)
 }
 
 /// The size of a heap of the pools' by default: textures of up to this are

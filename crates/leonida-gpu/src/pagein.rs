@@ -312,14 +312,16 @@ mod tests {
 
     /// Every `ExecuteCommandLists` of the workspace's sources (`src` of each
     /// crate and `apps`; test code aside) has its queue gated first:
-    /// `crate::pagein::gate(` on one of the eight lines before it. A
-    /// submission without it would let a list read a texture whose memory
-    /// is still paged in with `LEONIDA_ASYNC_RESIDENT` on (a page fault, or
-    /// a removed device). A site that sends no list able to name a title
-    /// texture says so on one of those lines with `pagein: not gated:` and
-    /// why. Test code: an item under a `#[cfg(test)]`-like attribute (to
-    /// its closing brace at its indentation), and a module file declared
-    /// under one, with the files below it.
+    /// `crate::pagein::gate(` in the code (not a comment) of one of the
+    /// eight lines of code before it. A submission without it would let a
+    /// list read a texture whose memory is still paged in with
+    /// `LEONIDA_ASYNC_RESIDENT` on (a page fault, or a removed device). A
+    /// site that sends no list able to name a title texture says so in a
+    /// comment among those lines with `pagein: not gated:` and why. Test
+    /// code: an item under a `#[cfg(test)]`-like attribute (to its closing
+    /// brace at its indentation), and a module file declared under one,
+    /// with the files below it. The 15 submissions of `crate::host` at
+    /// least must be found: a scan that sees fewer is broken.
     #[test]
     fn every_host_submission_is_gated() {
         use std::path::{Path, PathBuf};
@@ -341,6 +343,56 @@ mod tests {
                 && !t.contains("not(test")
                 && !t.contains("any(")
         }
+        /// Each line's code: comments (`//` to its end, `/* */` across
+        /// lines) taken out, string literals kept.
+        fn code_lines(lines: &[String]) -> Vec<String> {
+            let mut out = Vec::with_capacity(lines.len());
+            let mut in_block = false;
+            for line in lines {
+                let mut code = String::new();
+                let mut chars = line.chars().peekable();
+                let mut in_string = false;
+                while let Some(c) = chars.next() {
+                    if in_block {
+                        if c == '*' && chars.peek() == Some(&'/') {
+                            chars.next();
+                            in_block = false;
+                        }
+                        continue;
+                    }
+                    if in_string {
+                        code.push(c);
+                        if c == '\\' {
+                            if let Some(n) = chars.next() {
+                                code.push(n);
+                            }
+                        } else if c == '"' {
+                            in_string = false;
+                        }
+                        continue;
+                    }
+                    match (c, chars.peek()) {
+                        // A char literal of a quote starts no string.
+                        ('\'', Some('"')) => {
+                            code.push(c);
+                            code.extend(chars.next());
+                        }
+                        ('/', Some('/')) => break,
+                        ('/', Some('*')) => {
+                            chars.next();
+                            in_block = true;
+                        }
+                        ('"', _) => {
+                            in_string = true;
+                            code.push(c);
+                        }
+                        _ => code.push(c),
+                    }
+                }
+                out.push(code);
+            }
+            out
+        }
         fn declared_module(line: &str) -> Option<&str> {
             let t = line.trim();
             let t = t.strip_prefix("pub(crate) ").or_else(|| t.strip_prefix("pub ")).unwrap_or(t);
@@ -357,7 +409,7 @@ mod tests {
         // Each file's lines outside test items, and the module paths (a
         // file without `.rs`, or a directory) declared under a test
         // attribute.
-        let mut kept: Vec<(PathBuf, Vec<String>, Vec<usize>)> = Vec::new();
+        let mut kept: Vec<(PathBuf, Vec<String>, Vec<String>, Vec<usize>)> = Vec::new();
         let mut test_modules: Vec<PathBuf> = Vec::new();
         for path in &files {
             let text = std::fs::read_to_string(path).expect("a source");
@@ -399,31 +451,40 @@ mod tests {
                 outside.push(i);
                 i += 1;
             }
-            kept.push((path.clone(), lines, outside));
+            let code = code_lines(&lines);
+            kept.push((path.clone(), lines, code, outside));
         }
         let in_test_module =
             |path: &Path| test_modules.iter().any(|m| path == m.with_extension("rs") || path.starts_with(m));
         let mut sites = 0;
         let mut ungated = Vec::new();
-        for (path, lines, outside) in &kept {
+        for (path, lines, code, outside) in &kept {
             if in_test_module(path) {
                 continue;
             }
             for &i in outside {
-                let code = lines[i].split("//").next().unwrap_or("");
-                if !code.contains("ExecuteCommandLists(") {
+                if !code[i].contains("ExecuteCommandLists(") {
                     continue;
                 }
                 sites += 1;
-                let gated = lines[i.saturating_sub(8)..i]
-                    .iter()
-                    .any(|l| l.contains("crate::pagein::gate(") || l.contains("pagein: not gated:"));
+                // The eight lines of code before it (blank and comment-only
+                // lines not counted), and the comments among them.
+                let mut seen = 0;
+                let mut from = i;
+                while from > 0 && seen < 8 {
+                    from -= 1;
+                    if !code[from].trim().is_empty() {
+                        seen += 1;
+                    }
+                }
+                let gated = (from..i).any(|j| code[j].contains("crate::pagein::gate("))
+                    || (from..i).any(|j| lines[j].contains("pagein: not gated:"));
                 if !gated {
                     ungated.push(format!("{}:{}", path.display(), i + 1));
                 }
             }
         }
-        assert!(sites > 0, "no submission found: the scan no longer sees them");
+        assert!(sites >= 15, "{sites} submissions found, at least 15 expected: the scan no longer sees them");
         assert!(ungated.is_empty(), "ExecuteCommandLists with no crate::pagein::gate( before it: {ungated:#?}");
     }
 
