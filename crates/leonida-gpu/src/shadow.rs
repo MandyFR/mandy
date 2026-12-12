@@ -2248,7 +2248,20 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        // Placed with other copies with `LEONIDA_SHADOW_SLABS`, else
+        // committed (`crate::ownedslab::card_copy`; timed, `crate::stallcost`).
+        let (buffer, slab) = crate::stallcost::timed(crate::stallcost::Kind::CopyBuffer, || {
+            match crate::ownedslab::card_copy(size) {
+                Some((buffer, placed)) => {
+                    crate::stallcost::count(crate::stallcost::Count::Placed);
+                    Some((buffer, Some(placed)))
+                }
+                None => {
+                    crate::stallcost::count(crate::stallcost::Count::Committed);
+                    Some((host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None))
+                }
+            }
+        })?;
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2256,6 +2269,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        shadow.slab = slab;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)
@@ -4909,7 +4923,7 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
 /// see, the one in the PC's memory then the CPU's side ([`card_for`]).
 fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
-    let (buffer, data) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
+    let (buffer, data, slab) = shared_copy_buffer(size)?;
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
     let (buffer, card) = match card_for(size) {
         Some(on_card) => {
@@ -4939,7 +4953,27 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
         SMALL[0].fetch_add(1, Ordering::Relaxed);
     }
     shadow.card = card;
+    shadow.slab = slab;
     Some(shadow)
+}
+
+/// A buffer of `size` bytes in the PC's memory the CPU maps, for a host
+/// copy: placed with other copies with `LEONIDA_SHADOW_SLABS`
+/// (`crate::ownedslab::shared_copy`), else committed
+/// (`Host::shared_buffer`); the same memory, zeroed either way. Timed and
+/// counted (`crate::stallcost`).
+fn shared_copy_buffer(size: u64) -> Option<(ID3D12Resource, *mut u8, Option<crate::ownedslab::Placed>)> {
+    crate::stallcost::timed(crate::stallcost::Kind::CopyBuffer, || match crate::ownedslab::shared_copy(size) {
+        Some((buffer, data, placed)) => {
+            crate::stallcost::count(crate::stallcost::Count::Placed);
+            Some((buffer, data, Some(placed)))
+        }
+        None => {
+            crate::stallcost::count(crate::stallcost::Count::Committed);
+            let (buffer, data) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
+            Some((buffer, data, None))
+        }
+    })
 }
 
 /// An ask that no registered title buffer holds (`map`, the table as the
@@ -5122,9 +5156,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
     let mapped = window_mapped_for(len);
     let is_mapped = mapped.is_some();
-    let (buffer, data) = match mapped {
-        Some(made) => made,
-        None => host()?.shared_buffer(crate::hostmem::Pool::Copies, len)?,
+    let (buffer, data, slab) = match mapped {
+        Some((buffer, data)) => (buffer, data, None),
+        None => shared_copy_buffer(len)?,
     };
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // SAFETY: a live buffer.
@@ -5141,6 +5175,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.mapped = is_mapped;
+    shadow.slab = slab;
     let shadow = Arc::new(shadow);
     note(&shadow);
     map.insert((start, len), shadow.clone());
