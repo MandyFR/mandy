@@ -2603,6 +2603,14 @@ fn host_texture(
     // Made not resident (committed: one placed in the alias pool's heap
     // follows its heap's residency): to the paging queue before anything
     // else can see it; if that is refused, made again resident.
+    //
+    // No second enqueue: `pagein::enqueue` is refused only when no fence
+    // could be made or the paging queue refused it (out of memory, a
+    // removed device), which a second call at once meets again. The texture
+    // made again resident is the texture made without the switch, its wait
+    // for its memory on this thread as before; the refusals are counted
+    // (`streaming stalls` line) and the first is said. The not-resident
+    // texture is let go first: nothing saw it, and it never was resident.
     if heap_flags.get() != D3D12_HEAP_FLAG_NONE
         && !pooled.get()
         && let Ok(Some(t)) = &made

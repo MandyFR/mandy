@@ -168,8 +168,8 @@ pub(crate) fn async_resident() -> bool {
 
 /// Whether the mip reads' transient buffers are blocks of power-of-two
 /// classes kept for later reads, not zeroed, made before the handles' lock
-/// (`LEONIDA_MIPS_READ_POOL`, `crate::mips`; off by default). The storage
-/// queue then writes every byte of a read's destination.
+/// (`LEONIDA_MIPS_READ_POOL`, `crate::mips`; off by default). The bytes no
+/// storage request brought are zeroed once all have landed.
 pub fn mips_read_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_asked(&ON, "LEONIDA_MIPS_READ_POOL", "mip read buffers kept and reused")

@@ -227,7 +227,7 @@
 //! texture (`LEONIDA_KEPT_CHECK`); no budget reported for the card.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -422,6 +422,11 @@ struct Buffer {
     landed: BTreeMap<usize, usize>,
     covered: usize,
     failed: bool,
+    /// A pooled buffer's (`LEONIDA_MIPS_READ_POOL`): the bytes the requests
+    /// said landed actually brought ([`Hold::brought`]), disjoint ranges as
+    /// in `landed`. Once every request has landed, the bytes none brought
+    /// are zeroed ([`zero_unbrought`]): those a zeroed buffer held there.
+    brought: BTreeMap<usize, usize>,
     /// With [`kept_check`], a read of a change answered from the store:
     /// what its bytes are compared with.
     check: Option<Box<Check>>,
@@ -433,13 +438,14 @@ struct Buffer {
 ///
 /// With `LEONIDA_MIPS_READ_POOL` ([`ReadPool`]) the bytes are a block of a
 /// power-of-two class, one an earlier buffer gave back where there is one,
-/// given back at the end; such a block is not zeroed. That is safe because
-/// the storage queue writes every byte of a request's destination in a
-/// buffer, those its read or decode does not bring as zeros (`leonida_hle`
-/// dstorage `into_destination`), and a buffer is detiled only once every
-/// byte of it has landed from requests none of which failed ([`landed`]):
-/// the bytes read are those the old zeroed buffer would have held. Off:
-/// zeroed bytes of their own, as before.
+/// given back at the end; such a block is not zeroed when it is taken. That
+/// is safe because each request says how many bytes of its destination it
+/// brought (`leonida_hle` dstorage `into_destination`, [`Hold::brought`]),
+/// a buffer is detiled only once every byte of it has landed from requests
+/// none of which failed ([`landed`]), and then, before it is read, the
+/// bytes no request brought are zeroed ([`zero_unbrought`]): the bytes read
+/// are those the old zeroed buffer would have held, the bytes requests that
+/// overlap brought included. Off: zeroed bytes of their own, as before.
 struct Memory {
     at: *mut u8,
     len: usize,
@@ -593,6 +599,25 @@ pub struct Hold {
     memory: Arc<Memory>,
     from: usize,
     len: usize,
+    /// The bytes from `from` the request brought (its read or decode), at
+    /// most `len`; `usize::MAX` until it says ([`Hold::brought`]): all.
+    brought: AtomicUsize,
+}
+
+impl Hold {
+    /// The request brought its destination's first `n` bytes (`leonida_hle`
+    /// dstorage `into_destination`, once its read or decode is written).
+    /// Only a pooled buffer goes by it ([`Memory`]): the bytes no request
+    /// brought are zeroed before its detiling.
+    pub fn brought(&self, n: usize) {
+        self.brought.store(n, Relaxed);
+    }
+
+    /// What the request said it brought ([`Hold::brought`]; `usize::MAX`
+    /// before it says), for tests of the storage queue.
+    pub fn brought_said(&self) -> usize {
+        self.brought.load(Relaxed)
+    }
 }
 
 /// A read made only for [`kept_check`]: the found texture and what filled
@@ -906,7 +931,17 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
         let at = memory.at;
         m.buffers.insert(
             at as usize,
-            Buffer { handle, change, offset, memory, landed: BTreeMap::new(), covered: 0, failed: false, check },
+            Buffer {
+                handle,
+                change,
+                offset,
+                memory,
+                landed: BTreeMap::new(),
+                covered: 0,
+                failed: false,
+                brought: BTreeMap::new(),
+                check,
+            },
         );
         BUFFERS.fetch_add(1, Relaxed);
         at
@@ -1065,7 +1100,12 @@ pub fn destination(at: usize, len: usize) -> Destination {
         let after = m.buffers.range(at..end).next().filter(|&(&a, _)| a > at);
         match (before, after) {
             (Some((&a, b)), None) if end <= a + b.memory.len => {
-                Some(Destination::Buffer(Hold { memory: b.memory.clone(), from: at - a, len }))
+                Some(Destination::Buffer(Hold {
+                    memory: b.memory.clone(),
+                    from: at - a,
+                    len,
+                    brought: AtomicUsize::new(usize::MAX),
+                }))
             }
             (None, None) => Some(Destination::Title),
             _ => None,
@@ -1093,6 +1133,41 @@ fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize,
     }
     landed.insert(start, end);
     (end - start - before, twice)
+}
+
+/// Notes in `brought` (a pooled buffer's [`Buffer::brought`]) the bytes a
+/// request into `[from, from + len)` brought: its first `n` (`usize::MAX`:
+/// all of them).
+fn note_brought(brought: &mut BTreeMap<usize, usize>, from: usize, len: usize, n: usize) {
+    let n = n.min(len);
+    if n > 0 {
+        cover(brought, from, from + n);
+    }
+}
+
+/// Zeroes the bytes of `memory` outside `brought` (disjoint ranges, start to
+/// end): those no request brought, which a zeroed buffer held as zeros. A
+/// pooled block is not zeroed when taken, and a request zeroing past what it
+/// brought could overwrite what another request that overlaps it brought
+/// there; this runs once every request has landed, so it zeroes only what
+/// none wrote.
+///
+/// # Safety
+///
+/// No request may still write `memory` (every one into it has landed).
+unsafe fn zero_unbrought(memory: &Memory, brought: &BTreeMap<usize, usize>) {
+    let mut at = 0;
+    for (&start, &end) in brought.range(..memory.len) {
+        if start > at {
+            // SAFETY: `[at, start)` lies in the bytes; the caller's promise.
+            unsafe { std::ptr::write_bytes(memory.at.add(at), 0, start - at) };
+        }
+        at = at.max(end);
+    }
+    if at < memory.len {
+        // SAFETY: as above.
+        unsafe { std::ptr::write_bytes(memory.at.add(at), 0, memory.len - at) };
+    }
 }
 
 /// A storage request into `into` ended, `ok` or failed (`leonida_hle`
@@ -1138,6 +1213,9 @@ pub fn landed(into: Destination, ok: bool) {
         let (added, twice) = cover(&mut b.landed, from, from + len);
         b.covered += added;
         b.failed |= !ok;
+        if b.memory.block != 0 {
+            note_brought(&mut b.brought, from, len, hold.brought.load(Relaxed));
+        }
         if twice {
             let handle = b.handle;
             premise(OUTSIDE, || {
@@ -1181,6 +1259,11 @@ pub fn landed(into: Destination, ok: bool) {
     });
     let Some((b, work)) = complete else { return };
     let handle = b.handle;
+    if b.memory.block != 0 {
+        // SAFETY: every request into it has landed: the bytes are ours to
+        // write until they are read below.
+        unsafe { zero_unbrought(&b.memory, &b.brought) };
+    }
     let shifted_image = |image: Image| match image {
         Some((Some(layout), first)) => Some((layout, first)),
         Some((None, first)) => {
@@ -2998,7 +3081,49 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod read_pool_tests {
-    use super::{Memory, ReadPool};
+    use super::{Memory, ReadPool, note_brought, zero_unbrought};
+    use std::collections::BTreeMap;
+
+    /// A pooled buffer read by two requests that overlap: the bytes either
+    /// brought stay whichever landed last, and only the bytes neither
+    /// brought are zeroed, whatever the reused block held there. (Zeroing
+    /// past what each brought at its landing overwrote, with the larger
+    /// request landing last, the bytes the other had brought.)
+    #[test]
+    fn only_the_bytes_no_request_brought_are_zeroed() {
+        let mut bytes = vec![0xEEu8; 32];
+        let memory = Memory { at: bytes.as_mut_ptr(), len: bytes.len(), block: 0 };
+        let mut brought = BTreeMap::new();
+        // Request B: [8, 16) of the buffer, brought whole.
+        // SAFETY: our own bytes.
+        unsafe { std::ptr::write_bytes(memory.at.add(8), 0xBB, 8) };
+        note_brought(&mut brought, 8, 8, 8);
+        // Request A: [0, 24), lands after B, brought its first 4 bytes.
+        unsafe { std::ptr::write_bytes(memory.at, 0xAA, 4) };
+        note_brought(&mut brought, 0, 24, 4);
+        // Request C: [26, 30), said nothing (all of it brought).
+        unsafe { std::ptr::write_bytes(memory.at.add(26), 0xCC, 4) };
+        note_brought(&mut brought, 26, 4, usize::MAX);
+        // SAFETY: no request writes the bytes any more.
+        unsafe { zero_unbrought(&memory, &brought) };
+        std::mem::forget(memory);
+        assert_eq!(bytes[..4], [0xAA; 4]);
+        assert_eq!(bytes[4..8], [0; 4]);
+        assert_eq!(bytes[8..16], [0xBB; 8], "the bytes B brought stay though A, which covers them, landed after");
+        assert_eq!(bytes[16..26], [0; 10]);
+        assert_eq!(bytes[26..30], [0xCC; 4]);
+        assert_eq!(bytes[30..], [0; 2]);
+        // A request that brought nothing notes nothing; none at all: all zeroed.
+        let mut none = BTreeMap::new();
+        note_brought(&mut none, 0, 16, 0);
+        assert!(none.is_empty());
+        let mut stale = vec![0x77u8; 8];
+        let memory = Memory { at: stale.as_mut_ptr(), len: stale.len(), block: 0 };
+        // SAFETY: as above.
+        unsafe { zero_unbrought(&memory, &none) };
+        std::mem::forget(memory);
+        assert_eq!(stale, [0; 8]);
+    }
 
     /// A read takes the smallest power-of-two class from 4 KiB that holds
     /// it; past 2 GiB it is not pooled.
