@@ -16,7 +16,27 @@
 //! a copy made on a title thread costs no call into the system. The launch
 //! may name a lower budget (`leonida run --card-budget`, [`ask`]): for a
 //! card other programs share, and for a run on a large card that is to
-//! behave as a small one.
+//! behave as a small one. It does not bring the small card's margin below
+//! with it: the margin goes by what the card is, and is not taken off
+//! this budget, so such a run names a budget with the margin taken off.
+//! That makes the planners match a small card's, not the rest: what goes
+//! by the budget before the margin (the account's line over the budget,
+//! how long copies of windows in the card's memory are kept, the alias
+//! pool's sharing) then goes by that lower budget, where a real small card
+//! goes by the system's, and the title's automatic stream budget goes by
+//! the card's own memory, so a large card gets none.
+//!
+//! **A small card's margin.** On a card with under [`LARGE_CARD_MEMORY`]
+//! of its own memory (8 GB cards and smaller, [`small_card`]), the budget
+//! the layer plans with is the system's less [`margin`] (512 MB,
+//! `LEONIDA_VRAM_MARGIN_MB`; [`planned`]), taken off each budget the system
+//! gives, never under 2 GiB, on top of the target's own margin: more room
+//! on the cards that run nearest their budget. The title's automatic
+//! stream budget (`crate::pager`, [`Figures::unplanned`]), the account's
+//! line over the budget ([`Figures::over_budget`]), how long copies of
+//! windows in the card's memory are kept (`crate::shadow`,
+//! [`Figures::before_margin`]), the alias pool's sharing ([`share_pool`]),
+//! `Host::video_memory` and the panel keep the figures before it.
 //!
 //! **The target** is the budget less a margin ([`Figures::target`]): the
 //! system's budget moves by hundreds of MB while a title runs, and what no
@@ -93,22 +113,38 @@ pub(crate) fn class(pool: Pool) -> Class {
 static ASKED: AtomicU64 = AtomicU64::new(0);
 
 /// The launch names a budget of the card's memory (`leonida run
-/// --card-budget`), in bytes: it takes the place of the system's where it
-/// is lower. Call before the title runs.
+/// --card-budget`), in bytes: it takes the place of the system's (less a
+/// small card's margin, [`planned`]) where it is lower. Call before the
+/// title runs.
 pub fn ask(budget: Option<u64>) {
     ASKED.store(budget.unwrap_or(0), Relaxed);
     if let Some(b) = budget {
-        tracing::info!("card memory: budget {} MB (--card-budget); the lower of it and the system's holds", b >> 20);
+        tracing::info!(
+            "card memory: budget {} MB (--card-budget); the lower of it and the system's (less a small card's margin) \
+             holds",
+            b >> 20
+        );
     }
 }
 
 /// The card's memory as the layer goes by it, in bytes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Figures {
-    /// The budget: the system's, or the launch's where that is lower.
+    /// The budget: the system's less a small card's margin ([`planned`]),
+    /// or the launch's where that is lower.
     pub(crate) budget: u64,
+    /// The budget before a small card's margin: the system's, or the
+    /// launch's where that is lower. What the margin is not to move goes by
+    /// it, as it did before the margin: the title's automatic stream budget
+    /// (`crate::pager`), the account's line over the budget
+    /// ([`Self::over_budget`]), how long copies of windows in the card's
+    /// memory are kept ([`Self::before_margin`], `crate::shadow`) and the
+    /// alias pool's sharing ([`share_pool`]).
+    pub(crate) unplanned: u64,
     /// The system's own budget.
     pub(crate) system: u64,
+    /// What a small card's margin took off the system's budget (0: none).
+    pub(crate) margin: u64,
     /// The card's own memory in use, by the system's count.
     pub(crate) used: u64,
 }
@@ -127,6 +163,26 @@ impl Figures {
     pub(crate) fn reserve(&self) -> u64 {
         (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
     }
+
+    /// Whether the card's use is over its budget before a small card's
+    /// margin ([`Self::unplanned`]: the system's, or the launch's where
+    /// that is lower), as `crate::hostmem`'s line says it: that line shows
+    /// the system's figures beside it, and a use over the planned budget
+    /// but under the system's is not over the budget it shows.
+    pub(crate) fn over_budget(&self) -> bool {
+        self.used > self.unplanned
+    }
+
+    /// These figures with the budget before a small card's margin
+    /// ([`Self::unplanned`]), for what the margin is not to move: their
+    /// [`Self::target`] and [`Self::reserve`] are what they were without it.
+    pub(crate) fn before_margin(&self) -> Figures {
+        Figures {
+            budget: self.unplanned,
+            margin: 0,
+            ..*self
+        }
+    }
 }
 
 /// The least margin between the budget and the target.
@@ -134,6 +190,175 @@ const MARGIN_LEAST: u64 = 256 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
+
+/// Cards with less dedicated memory than this are small ([`small_card`])
+/// and planned under their budget by [`margin`]: 8 GB cards and smaller.
+/// 9,000 MiB, the line between 8 GB cards and 10-12 GB ones in
+/// `docs/recommended-settings.md` (drivers report a little under the
+/// nominal size: a 10 GB card some 9.8 GiB). The card's own memory, not
+/// the system's budget, which moves with other programs and as a title
+/// runs: a 10 GB card started while other programs hold some of it is not
+/// an 8 GB one, an 8 GB card whose first budget is 7.5 GiB or more is one,
+/// and a card does not go in and out of the margin as its budget moves.
+const LARGE_CARD_MEMORY: u64 = 9000 << 20;
+
+/// The card memory taken off a small card's budget ([`small_card`]) before
+/// the planners use it, in bytes: `LEONIDA_VRAM_MARGIN_MB` in MiB
+/// ([`margin_mb`]), 512 when unset, empty or not a number, at most 2048;
+/// `0`, `off`, `false` or `no` turns it off. Larger cards keep the
+/// system's budget. On by default, as the players it is for set no
+/// variable.
+///
+/// The planners here (the target, the copies placed in the card's memory,
+/// the streamed textures' heaps, the unused mips kept) weigh the process's
+/// whole use, the upscaler's and the swap chain's included, against the
+/// budget, and the target already keeps a sixteenth of it (at least
+/// 256 MB) free. The margin adds room on the cards that run nearest their
+/// budget, which the system can lower as a title runs (from 11,242 MB to
+/// some 10,300 MB with the first world frame in seven runs on a large
+/// card, `Host::video_memory`; not measured on an 8 GB card): what is made
+/// after a planner's look and such drops then have room under it.
+/// What it costs there: more of the title's buffers kept in the PC's
+/// memory, unused mips let go sooner, heaps made past the target sooner.
+/// Not measured on this base.
+///
+/// After Darner (TrustNo1/Darner, GPL-3.0-or-later,
+/// `crates/darner-gpu/src/host.rs`, `small_card_headroom` and
+/// `planned_budget`, itself from a community patch), as Mandy had it.
+/// Darner's planners counted only what they made: an RTX 4050 Laptop 6 GB
+/// sat over its budget for the rest of a run with 419-436 MB they did not
+/// count, and frames fell to about 12 a second; with 512 MB off, 10-18
+/// instead of 3-13 fps (their numbers, one card). Those do not carry over.
+fn margin() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| margin_bytes(std::env::var("LEONIDA_VRAM_MARGIN_MB").ok().as_deref()))
+}
+
+/// [`margin`] in bytes for the variable's text `given`: [`margin_mb`] MiB.
+fn margin_bytes(given: Option<&str>) -> u64 {
+    margin_mb(given) << 20
+}
+
+/// [`margin`]'s value in MiB for the variable's text `given`, trimmed: 0
+/// for `0`, `off`, `false` or `no` (any case); a number of MiB, at most
+/// 2048 (so `1` is a 1 MiB margin, not "on"); 512 when unset, empty or not
+/// a number. Not `leonida_core::switch`'s reading, where an empty value is
+/// off and `1` on: this variable is a number with a default.
+fn margin_mb(given: Option<&str>) -> u64 {
+    let Some(v) = given.map(str::trim) else {
+        return 512;
+    };
+    let off = ["off", "false", "no"];
+    if off.iter().any(|w| v.eq_ignore_ascii_case(w)) {
+        return 0;
+    }
+    v.parse::<u64>().unwrap_or(512).min(2048)
+}
+
+/// Whether a card with `physical` bytes of dedicated memory is small: under
+/// [`LARGE_CARD_MEMORY`]. Not known (0): not small, no margin.
+fn small_card(physical: u64) -> bool {
+    physical != 0 && physical < LARGE_CARD_MEMORY
+}
+
+/// The budget planned with for a system budget of `system` bytes, on a card
+/// found `small` ([`small_card`]), with a margin of `margin` bytes: `system`
+/// less `margin`, never under 2 GiB nor over `system`; on other cards (or
+/// with no budget known, or no margin) `system`. Asked at every look with
+/// the system's budget then, so the planned budget follows it by the same
+/// steps.
+fn planned(system: u64, small: bool, margin: u64) -> u64 {
+    if !small || system == 0 || margin == 0 {
+        return system;
+    }
+    system.saturating_sub(margin).max(2048 << 20).min(system)
+}
+
+/// Whether this card is small ([`small_card`]), for a system budget of
+/// `system` bytes and the card's dedicated memory as `physical` gives it.
+/// Said once in the log.
+fn small(system: u64, physical: impl FnOnce() -> u64) -> bool {
+    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    small_at(&SMALL, system, physical, margin())
+}
+
+/// [`small`] with its answer kept in `decided`: decided once, by the card's
+/// own memory, which does not move in a run, at the first budget the
+/// system gives (0 decides nothing), which the log's line says with it.
+/// The margin is then taken off every budget the system gives ([`planned`]).
+fn small_at(
+    decided: &std::sync::OnceLock<bool>,
+    system: u64,
+    physical: impl FnOnce() -> u64,
+    margin: u64,
+) -> bool {
+    if system == 0 {
+        return false;
+    }
+    *decided.get_or_init(|| {
+        let physical = physical();
+        let small = small_card(physical);
+        tracing::info!("{}", margin_said(system, physical, small, margin));
+        small
+    })
+}
+
+/// The log's line for [`small`]'s answer: the margin taken off a system
+/// budget of `system` bytes on a card with `physical` bytes of its own
+/// (0: not known) found `small`, or why none is.
+fn margin_said(system: u64, physical: u64, small: bool, margin: u64) -> String {
+    let budget = planned(system, small, margin);
+    let mb = |b: u64| b >> 20;
+    if !small && physical == 0 {
+        format!(
+            "card memory margin: none, the card's own memory is not known (the system's budget is {} MB)",
+            mb(system)
+        )
+    } else if !small {
+        format!(
+            "card memory margin: none, not a small card (the system's budget is {} MB, the card's own memory \
+             {} MB; LEONIDA_VRAM_MARGIN_MB is for cards with under {} MB of their own)",
+            mb(system),
+            mb(physical),
+            mb(LARGE_CARD_MEMORY)
+        )
+    } else if margin == 0 {
+        format!(
+            "card memory margin: none, turned off (LEONIDA_VRAM_MARGIN_MB); the layer plans with the system's \
+             budget of {} MB",
+            mb(system)
+        )
+    } else if budget == system {
+        format!(
+            "card memory margin: none, the system's budget of {} MB is at or under the 2048 MB the margin keeps",
+            mb(system)
+        )
+    } else {
+        format!(
+            "card memory margin: {} MB taken from the system's budget of {} MB, the layer plans with {} MB unless \
+             --card-budget is lower (LEONIDA_VRAM_MARGIN_MB, 512 by default on a small card, 0 turns it off)",
+            mb(system - budget),
+            mb(system),
+            mb(budget)
+        )
+    }
+}
+
+/// The figures for the system's `system` budget and `used` bytes, with the
+/// launch's `asked` budget (0: none), on a card found `small` with a margin
+/// of `margin` bytes: the planned budget ([`planned`]), or the launch's
+/// where that is lower.
+fn figures_of(system: u64, used: u64, asked: u64, small: bool, margin: u64) -> Figures {
+    let budget = planned(system, small, margin);
+    let lower = |b: u64| if asked == 0 { b } else { b.min(asked) };
+    Figures {
+        budget: lower(budget),
+        unplanned: lower(system),
+        system,
+        margin: system - budget,
+        used,
+    }
+}
 
 /// How long figures are held when no frame begins (a load).
 const HELD: Duration = Duration::from_millis(50);
@@ -165,10 +390,14 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = host.video_memory().map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
+    l.figures = host.video_memory().map(|[system, used, ..]| {
+        figures_of(
+            system,
+            used,
+            asked,
+            small(system, || host.adapter_memory()),
+            margin(),
+        )
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     PLACED_SINCE.store(0, Relaxed);
@@ -256,8 +485,9 @@ pub(crate) fn may_place(bytes: u64) -> bool {
 
 /// Whether the host copies of the title's alias pool share memory as the
 /// title's resources share pages (`crate::poolheap`): on a card whose
-/// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
-/// so a card with room keeps a host copy of its own for each resource.
+/// budget before a small card's margin is under [`SHARE_UNDER`]
+/// ([`shares`]). Sharing saves memory and nothing else, so a card with room
+/// keeps a host copy of its own for each resource.
 /// `LEONIDA_ALIAS_SHARE=1` or `0` (also `true`/`on`/`yes` or `false`/`off`/`no`)
 /// says it for the run, whatever the card.
 pub(crate) fn share_pool() -> bool {
@@ -268,8 +498,18 @@ pub(crate) fn share_pool() -> bool {
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
         Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| shares_under(f.budget))),
+        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| shares(&f))),
     })
+}
+
+/// Whether the alias pool's host copies share memory by `f`
+/// ([`share_pool`]): by the budget before a small card's margin
+/// ([`Figures::unplanned`], the system's or the launch's lower one), as
+/// before the margin. A card small by its own memory whose budget is over
+/// the line (an integrated one can be) keeps a host copy for each
+/// resource.
+fn shares(f: &Figures) -> bool {
+    shares_under(f.unplanned)
 }
 
 /// Parses `LEONIDA_ALIAS_SHARE` using the shared switch words (case-insensitive,
@@ -358,7 +598,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
          placed {} on 4 KiB, {} MB less than at 64 KiB",
         mb(f.target()),
         mb(f.budget),
-        if f.budget < f.system { " (--card-budget)" } else { "" },
+        budget_why(&f),
         if f.used > f.target() { "over" } else { "under" },
         mb(f.used.abs_diff(f.target())),
         c[LOOKS_OVER],
@@ -373,9 +613,300 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     )
 }
 
+/// Why the line's budget is not the system's: the launch's, or a small
+/// card's margin; nothing where it is the system's.
+fn budget_why(f: &Figures) -> String {
+    if f.budget < f.system.saturating_sub(f.margin) {
+        " (--card-budget)".to_owned()
+    } else if f.margin > 0 {
+        format!(
+            " (the system's {} MB less a small card's margin)",
+            f.system >> 20
+        )
+    } else {
+        String::new()
+    }
+}
+
+#[cfg(test)]
+mod margin_tests {
+    use super::{
+        Figures, budget_why, figures_of, margin_bytes, margin_mb, margin_said, planned, small_at,
+        small_card,
+    };
+    use std::sync::OnceLock;
+    const MB: u64 = 1 << 20;
+    /// The dedicated memory of an 8 GB card, of a 10 GB one as drivers
+    /// report it (a little under), and of a 16 GB card.
+    const GB8: u64 = 8 << 30;
+    const GB10: u64 = 10_040 * MB;
+    const GB16: u64 = 16 << 30;
+
+    #[test]
+    fn the_planners_go_by_the_planned_budget_and_the_launchs_lower_one() {
+        // An 8 GB card: the budget, and the target under it, 512 MB lower.
+        let f = figures_of(7300 * MB, 5000 * MB, 0, true, 512 * MB);
+        assert_eq!(
+            (f.budget, f.unplanned, f.system, f.margin, f.used),
+            (6788 * MB, 7300 * MB, 7300 * MB, 512 * MB, 5000 * MB)
+        );
+        assert_eq!(f.target(), figures_of(6788 * MB, 0, 0, false, 0).target());
+        // --card-budget lower still wins; one higher does not undo the margin.
+        let f = figures_of(7300 * MB, 0, 6000 * MB, true, 512 * MB);
+        assert_eq!((f.budget, f.unplanned), (6000 * MB, 6000 * MB));
+        let f = figures_of(7300 * MB, 0, 7200 * MB, true, 512 * MB);
+        assert_eq!((f.budget, f.unplanned), (6788 * MB, 7200 * MB));
+        let f = figures_of(7300 * MB, 0, 9000 * MB, true, 512 * MB);
+        assert_eq!((f.budget, f.unplanned), (6788 * MB, 7300 * MB));
+        // A large card: as the system says, or the launch's.
+        let f = figures_of(15_000 * MB, 0, 0, false, 512 * MB);
+        assert_eq!(
+            (f.budget, f.unplanned, f.margin),
+            (15_000 * MB, 15_000 * MB, 0)
+        );
+        let f = figures_of(15_000 * MB, 0, 8192 * MB, false, 512 * MB);
+        assert_eq!((f.budget, f.unplanned), (8192 * MB, 8192 * MB));
+    }
+
+    #[test]
+    fn the_use_is_over_the_budget_before_the_margin_not_the_planned_one() {
+        // An 8 GB card at 6,900 MB of a 7,300 MB budget: over the planned
+        // 6,788 MB, not over the budget the account's line shows.
+        assert!(!figures_of(7300 * MB, 6900 * MB, 0, true, 512 * MB).over_budget());
+        assert!(!figures_of(7300 * MB, 7300 * MB, 0, true, 512 * MB).over_budget());
+        assert!(figures_of(7300 * MB, 7301 * MB, 0, true, 512 * MB).over_budget());
+        // A lower --card-budget still makes a large card show it as a small
+        // one would.
+        assert!(figures_of(15_000 * MB, 6001 * MB, 6000 * MB, false, 512 * MB).over_budget());
+        assert!(!figures_of(15_000 * MB, 6000 * MB, 6000 * MB, false, 512 * MB).over_budget());
+    }
+
+    #[test]
+    fn before_the_margin_is_the_launchs_lower_budget_where_it_asked_for_one() {
+        // --card-budget 6000 on a 15,000 MB card: the target of 6,000 MB.
+        let f = figures_of(15_000 * MB, 0, 6000 * MB, false, 512 * MB);
+        assert_eq!(
+            f.before_margin().target(),
+            figures_of(6000 * MB, 0, 0, false, 0).target()
+        );
+        // --card-budget 7000 on an 8 GB card's 7,300: 7,000, neither the
+        // system's 7,300 nor the planned 6,788.
+        let f = figures_of(7300 * MB, 0, 7000 * MB, true, 512 * MB);
+        assert_eq!(
+            (f.before_margin().budget, f.before_margin().margin),
+            (7000 * MB, 0)
+        );
+    }
+
+    #[test]
+    fn a_margin_over_the_budget_leaves_it_or_takes_it_to_the_floor() {
+        // LEONIDA_VRAM_MARGIN_MB=2048 on budgets at or under it: they stay.
+        assert_eq!(planned(1500 * MB, true, 2048 * MB), 1500 * MB);
+        assert_eq!(planned(2047 * MB, true, 2048 * MB), 2047 * MB);
+        // On one over it but under the floor plus the margin: the floor.
+        assert_eq!(planned(3000 * MB, true, 2048 * MB), 2048 * MB);
+    }
+
+    #[test]
+    fn the_margin_is_in_mib() {
+        assert_eq!(margin_bytes(None), 512 << 20);
+        assert_eq!(margin_bytes(Some("1")), 1 << 20);
+        assert_eq!(margin_bytes(Some("2048")), 2048 << 20);
+        assert_eq!(margin_bytes(Some("off")), 0);
+    }
+
+    #[test]
+    fn the_lines_reason_takes_figures_built_by_hand() {
+        // More margin than budget, which `figures_of` never gives: no
+        // overflow, and the reason is the margin.
+        let f = Figures {
+            budget: 0,
+            unplanned: 100 * MB,
+            system: 100 * MB,
+            margin: 200 * MB,
+            used: 0,
+        };
+        assert_eq!(
+            budget_why(&f),
+            " (the system's 100 MB less a small card's margin)"
+        );
+    }
+
+    #[test]
+    fn small_cards_are_planned_under_their_budget() {
+        // RTX 4050 Laptop 6 GB (Darner's reading): 5,116 MB less 512.
+        assert_eq!(planned(5116 * MB, true, 512 * MB), 4604 * MB);
+        // An 8 GB card's budget of some 7.2 GB.
+        assert_eq!(planned(7300 * MB, true, 512 * MB), 6788 * MB);
+        // A small card whose budget rose to 7,800 MB keeps its margin.
+        assert_eq!(planned(7800 * MB, true, 512 * MB), 7288 * MB);
+        // Never under 2 GiB, nor over the system's.
+        assert_eq!(planned(2200 * MB, true, 512 * MB), 2048 * MB);
+        assert_eq!(planned(1500 * MB, true, 512 * MB), 1500 * MB);
+    }
+
+    #[test]
+    fn large_cards_no_budget_and_no_margin_keep_the_systems() {
+        assert_eq!(planned(15_000 * MB, false, 512 * MB), 15_000 * MB);
+        // A large card whose budget fell to 7,000 MB keeps it whole.
+        assert_eq!(planned(7000 * MB, false, 512 * MB), 7000 * MB);
+        assert_eq!(planned(0, true, 512 * MB), 0);
+        assert_eq!(planned(7300 * MB, true, 0), 7300 * MB);
+    }
+
+    #[test]
+    fn a_card_is_small_with_under_9000_mib_of_its_own() {
+        assert!(small_card(6 << 30));
+        assert!(small_card(GB8));
+        assert!(small_card(8999 * MB));
+        assert!(!small_card(9000 * MB));
+        // A 10 GB card as drivers report it, and a 16 GB card.
+        assert!(!small_card(GB10));
+        assert!(!small_card(GB16));
+        // Its memory not known: no margin.
+        assert!(!small_card(0));
+    }
+
+    #[test]
+    fn whether_a_card_is_small_is_decided_once_at_its_first_budget() {
+        let decided = OnceLock::new();
+        // No budget yet decides nothing, and does not ask the card's memory.
+        assert!(!small_at(&decided, 0, || unreachable!(), 512 * MB));
+        assert!(small_at(&decided, 7300 * MB, || GB8, 512 * MB));
+        // Later budgets, or a larger card's figure, change nothing.
+        assert!(small_at(&decided, 7800 * MB, || GB16, 512 * MB));
+        let decided = OnceLock::new();
+        assert!(!small_at(&decided, 9400 * MB, || GB10, 512 * MB));
+        assert!(!small_at(&decided, 7000 * MB, || GB8, 512 * MB));
+    }
+
+    #[test]
+    fn a_card_is_small_by_its_own_memory_whatever_budget_the_system_gives() {
+        // An 8 GB card whose first budget is at or over 7,680 MiB is small.
+        assert!(small_at(&OnceLock::new(), 7680 * MB, || GB8, 512 * MB));
+        assert!(small_at(&OnceLock::new(), 7900 * MB, || GB8, 512 * MB));
+        // A card whose own memory is not known is not.
+        assert!(!small_at(&OnceLock::new(), 7300 * MB, || 0, 512 * MB));
+        // The margin then comes off each budget the system gives, up or
+        // down: the planned budget follows it by the same steps.
+        for system in [7900, 7680, 7300, 6100] {
+            let f = figures_of(system * MB, 0, 0, true, 512 * MB);
+            assert_eq!((f.budget, f.margin), ((system - 512) * MB, 512 * MB));
+        }
+    }
+
+    #[test]
+    fn the_log_says_a_card_is_not_small_by_its_own_memory() {
+        assert_eq!(
+            margin_said(9400 * MB, GB10, false, 512 * MB),
+            "card memory margin: none, not a small card (the system's budget is 9400 MB, the card's own memory \
+             10040 MB; LEONIDA_VRAM_MARGIN_MB is for cards with under 9000 MB of their own)"
+        );
+        assert_eq!(
+            margin_said(7300 * MB, 0, false, 512 * MB),
+            "card memory margin: none, the card's own memory is not known (the system's budget is 7300 MB)"
+        );
+    }
+
+    #[test]
+    fn the_margin_is_512_mb_unless_set_and_at_most_2048() {
+        assert_eq!(margin_mb(None), 512);
+        assert_eq!(margin_mb(Some("x")), 512);
+        assert_eq!(margin_mb(Some("-1")), 512);
+        assert_eq!(margin_mb(Some(" 256 ")), 256);
+        assert_eq!(margin_mb(Some("0")), 0);
+        assert_eq!(margin_mb(Some(" Off ")), 0);
+        assert_eq!(margin_mb(Some("9000")), 2048);
+    }
+
+    #[test]
+    fn every_off_word_turns_the_margin_off() {
+        // The off words other switches take, in any case.
+        for off in ["0", "off", "false", "no", " OFF ", "False", " no "] {
+            assert_eq!(margin_mb(Some(off)), 0, "{off:?}");
+        }
+        // An on word is not a number, and empty is as unset: the default.
+        assert_eq!(margin_mb(Some("on")), 512);
+        assert_eq!(margin_mb(Some("")), 512);
+        assert_eq!(margin_mb(Some("  ")), 512);
+        // `1` is a number: a 1 MiB margin, not "on".
+        assert_eq!(margin_mb(Some("1")), 1);
+    }
+
+    #[test]
+    fn the_log_says_the_margin_or_why_there_is_none() {
+        assert_eq!(
+            margin_said(7300 * MB, GB8, true, 512 * MB),
+            "card memory margin: 512 MB taken from the system's budget of 7300 MB, the layer plans with 6788 MB \
+             unless --card-budget is lower (LEONIDA_VRAM_MARGIN_MB, 512 by default on a small card, 0 turns it \
+             off)"
+        );
+        assert!(
+            margin_said(15_000 * MB, GB16, false, 512 * MB).starts_with(
+                "card memory margin: none, not a small card (the system's budget is 15000 MB, the card's own \
+                 memory 16384 MB;"
+            )
+        );
+        assert!(
+            margin_said(7300 * MB, GB8, true, 0)
+                .starts_with("card memory margin: none, turned off")
+        );
+        assert!(
+            margin_said(2000 * MB, 3 << 30, true, 512 * MB)
+                .starts_with("card memory margin: none, the system's budget of 2000 MB is at")
+        );
+    }
+
+    #[test]
+    fn the_line_says_why_the_budget_is_not_the_systems() {
+        let f = |budget: u64, system: u64, margin: u64| Figures {
+            budget,
+            unplanned: system,
+            system,
+            margin,
+            used: 0,
+        };
+        assert_eq!(budget_why(&f(7300 * MB, 7300 * MB, 0)), "");
+        assert_eq!(
+            budget_why(&f(6788 * MB, 7300 * MB, 512 * MB)),
+            " (the system's 7300 MB less a small card's margin)"
+        );
+        assert_eq!(
+            budget_why(&f(6000 * MB, 7300 * MB, 512 * MB)),
+            " (--card-budget)"
+        );
+        assert_eq!(
+            budget_why(&f(8192 * MB, 15_000 * MB, 0)),
+            " (--card-budget)"
+        );
+        // From the figures themselves: the launch's lower budget, or the margin.
+        assert_eq!(
+            budget_why(&figures_of(7300 * MB, 0, 6000 * MB, true, 512 * MB)),
+            " (--card-budget)"
+        );
+        assert_eq!(
+            budget_why(&figures_of(7300 * MB, 0, 7200 * MB, true, 512 * MB)),
+            " (the system's 7300 MB less a small card's margin)"
+        );
+    }
+}
+
 #[cfg(test)]
 mod share_tests {
-    use super::{SHARE_UNDER, shares_under};
+    use super::{SHARE_UNDER, figures_of, shares, shares_under};
+
+    #[test]
+    fn the_alias_pool_shares_by_the_budget_before_a_small_cards_margin() {
+        const MB: u64 = 1 << 20;
+        // A card small by its own memory with a budget of 10,400 MB (an
+        // integrated one can have it): planned 9,888 MB, under the line,
+        // but 10,400 before the margin, as before it, is not.
+        assert!(!shares(&figures_of(10_400 * MB, 0, 0, true, 512 * MB)));
+        assert!(shares(&figures_of(10_200 * MB, 0, 0, true, 512 * MB)));
+        // A lower --card-budget still decides where it is under the line.
+        let launch = figures_of(15_000 * MB, 0, 8192 * MB, false, 512 * MB);
+        assert!(shares(&launch));
+    }
 
     #[test]
     fn the_alias_pool_is_shared_under_a_budget_of_10_gib() {

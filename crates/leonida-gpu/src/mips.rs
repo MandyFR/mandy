@@ -2825,8 +2825,11 @@ pub(crate) fn line(frames: f64) {
                         (f.used + f.reserve()).saturating_sub(f.target()) >> 20
                     )
                 });
+                // The budget the layer plans with: on a small card the
+                // system's less its margin (`crate::cardmem`), which the
+                // account's line says beside the system's.
                 format!(
-                    "{} MB in use against a target of {} MB (a budget of {} MB, the reserve {} MB){heaps}",
+                    "{} MB in use against a target of {} MB (a planned budget of {} MB, the reserve {} MB){heaps}",
                     f.used >> 20,
                     f.target() >> 20,
                     f.budget >> 20,

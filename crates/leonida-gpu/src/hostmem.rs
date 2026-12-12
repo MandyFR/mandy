@@ -388,16 +388,19 @@ static PASS_UNSAID: AtomicBool = AtomicBool::new(false);
 /// (which pool holds the memory, and which grows), and release builds log
 /// at info at most. The first line after a pass says so.
 ///
-/// The budget is `crate::cardmem`'s: the system's, or `--card-budget`'s
-/// where that is lower, so a large card is made to show the line as a
-/// small one would. Whether the use is over it is read from the figures
-/// `cardmem` asks the system for at most once a frame (no extra call into
-/// the system when the frame already looked); the system's two counts the
-/// line shows are asked only when it is written.
+/// The budget is `crate::cardmem`'s before a small card's margin
+/// (`Figures::over_budget`): the system's, or `--card-budget`'s where that
+/// is lower, so a large card is made to show the line as a small one
+/// would, and an 8 GB card under the system's budget but over the planned
+/// one writes no line at info that contradicts the system's count it
+/// shows. Whether the use is over it is read from the figures `cardmem`
+/// asks the system for at most once a frame (no extra call into the system
+/// when the frame already looked); the system's two counts the line shows
+/// are asked only when it is written.
 pub(crate) fn second() {
     let start = *START.get_or_init(Instant::now);
     let now = (start.elapsed().as_millis() as u64).max(1);
-    let over = crate::cardmem::figures().is_some_and(|f| f.used > f.budget);
+    let over = over_budget(crate::cardmem::figures());
     if over && !OVER.swap(over, Ordering::Relaxed) {
         PASS_UNSAID.store(true, Ordering::Relaxed);
     } else {
@@ -410,6 +413,13 @@ pub(crate) fn second() {
     let passed = take_pass(over, &PASS_UNSAID);
     let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
     line(groups, over, passed);
+}
+
+/// Whether the card's use is over its budget for [`second`], by the
+/// `figures` of this frame (`None`: the system reports none, never over):
+/// the budget before a small card's margin (`Figures::over_budget`).
+fn over_budget(figures: Option<crate::cardmem::Figures>) -> bool {
+    figures.is_some_and(|f| f.over_budget())
 }
 
 /// Whether [`second`] writes the line (`now` and `written`, the last
@@ -555,10 +565,30 @@ fn continued(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{EVERY, MOST, continued, take_pass, wanted};
+    use super::{EVERY, MOST, continued, over_budget, take_pass, wanted};
+    use crate::cardmem::Figures;
     use std::sync::atomic::AtomicBool;
 
     const E: u64 = EVERY.as_millis() as u64;
+
+    #[test]
+    fn the_line_is_over_the_budget_before_a_small_cards_margin() {
+        const MB: u64 = 1 << 20;
+        // An 8 GB card's figures with 512 MB of margin.
+        let at = |used: u64| Figures {
+            budget: 6788 * MB,
+            unplanned: 7300 * MB,
+            system: 7300 * MB,
+            margin: 512 * MB,
+            used,
+        };
+        // 6,900 MB in use: over the planned 6,788, not over the 7,300 the
+        // line shows.
+        assert!(!over_budget(Some(at(6900 * MB))));
+        assert!(over_budget(Some(at(7301 * MB))));
+        // No figures: never over.
+        assert!(!over_budget(None));
+    }
 
     #[test]
     fn a_use_over_the_budget_is_written_without_debug() {
