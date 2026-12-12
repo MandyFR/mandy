@@ -47,6 +47,41 @@ struct Status {
     failed: bool,
     /// PLAY in diagnostic mode (device-removed data on; the logs folder opens at the end).
     diagnostic: bool,
+    /// Why a failed run (not the NVIDIA profile step) ended, for the interface to word; `None` otherwise.
+    reason: Option<CrashReason>,
+    /// PLAY only, set at every end: seconds from the end of the precompile (or from the start when there was none).
+    played_secs: Option<u64>,
+}
+
+/// The cause of a failed run, as a code the interface words itself (the English message stays in `message`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CrashReason {
+    AccessViolation,
+    DeviceLost,
+    CppException,
+    /// 0xC0000409: the process ended itself at once (a fail-fast: `__fastfail`, a stack buffer check, `abort`, a panic
+    /// that cannot unwind). Running out of video or virtual memory and the integrated GPU are common causes, not the
+    /// only ones: the code says no more.
+    FailFast,
+    UnsupportedGpu,
+    InternalError,
+    Other,
+}
+
+/// Sorts an exit code into a [`CrashReason`], the same way `diagnose_exit_code` words it; a Rust panic wins.
+pub(crate) fn crash_reason(code: Option<i32>, panicked: bool) -> CrashReason {
+    if panicked {
+        return CrashReason::InternalError;
+    }
+    match code.map(|raw| raw as u32) {
+        Some(0xC000_0005) => CrashReason::AccessViolation,
+        Some(0x887A_0005 | 0x887A_0006) => CrashReason::DeviceLost,
+        Some(0xE06D_7363) => CrashReason::CppException,
+        Some(0xC000_0409) => CrashReason::FailFast,
+        Some(78) => CrashReason::UnsupportedGpu,
+        _ => CrashReason::Other,
+    }
 }
 
 #[derive(Serialize, Clone)]
@@ -220,14 +255,14 @@ fn mfg_menu_marked_seen(text: &str) -> Option<String> {
         }
         if section == "[overlay]" {
             overlay_end = Some(i + 1);
-            if let Some((key, value)) = trimmed.split_once('=') {
-                if key.trim().eq_ignore_ascii_case("FirstLaunchMenuShown") {
-                    if value.trim() == "1" {
-                        return None;
-                    }
-                    *line = "FirstLaunchMenuShown=1".to_owned();
-                    return Some(lines.join("\r\n") + "\r\n");
+            if let Some((key, value)) = trimmed.split_once('=')
+                && key.trim().eq_ignore_ascii_case("FirstLaunchMenuShown")
+            {
+                if value.trim() == "1" {
+                    return None;
                 }
+                *line = "FirstLaunchMenuShown=1".to_owned();
+                return Some(lines.join("\r\n") + "\r\n");
             }
         }
     }
@@ -315,8 +350,7 @@ fn prepare_env(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
 }
 
 /// PLAY's environment for a question asked of leonida.exe (`fg-tools`, `recommend`), with nothing written: no shader
-/// cache folder made, no bindings.ini created when it is missing (only an existing one is named), the MFG Unlocker's
-/// first-launch menu left as it is.
+/// cache folder made, the MFG Unlocker's first-launch menu left as it is.
 fn question_env(config: &Config, root: &Path) -> Result<Command> {
     env_for(config, root, Kind::Play, false)
 }
@@ -354,7 +388,7 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     }
     child
         .env("LEONIDA_GAME_DIR", &paths.game_dir)
-        .env("LEONIDA_CACHE_DIR", &paths.cache_dir);
+        .env("LEONIDA_CACHE_DIR", run_cache_dir(config));
     let source_shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
     let shader_replace = if !paths.shader_replace.as_os_str().is_empty() {
         if !paths.shader_replace.is_dir() {
@@ -384,7 +418,6 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
         return Ok(child);
     }
 
-    config::validate_path("bindings", &paths.bindings)?;
     let language = game_language(config, &data);
     let dlss_dir = resolve_runtime_dir(root, &paths.game_dir, "dlss", "nvngx_dlss.dll")
         .unwrap_or_else(|| root.join("dlss"));
@@ -403,28 +436,6 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     if let Some(ref dir) = streamline_dir {
         child.env("LEONIDA_STREAMLINE_DIR", dir);
     }
-    let bindings_file = if !paths.bindings.as_os_str().is_empty() {
-        Some(paths.bindings.clone())
-    } else {
-        let candidate = paths.game_dir.join("bindings.ini");
-        let fallback = paths.data_dir.join("bindings.ini");
-        if candidate.is_file() {
-            Some(candidate)
-        } else if !writes {
-            fallback.is_file().then_some(fallback)
-        } else if crate::bindings::save(&candidate, crate::bindings::Bindings::default()).is_ok() {
-            Some(candidate)
-        } else if fallback.is_file()
-            || crate::bindings::save(&fallback, crate::bindings::Bindings::default()).is_ok()
-        {
-            Some(fallback)
-        } else {
-            None
-        }
-    };
-    if let Some(bindings) = bindings_file {
-        child.env("LEONIDA_MNK_BINDINGS", bindings);
-    }
     child.env("LEONIDA_OVERLAY_THEME", overlay_theme_env(&config.theme));
 
     let launch = &config.launch;
@@ -434,10 +445,10 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
         // Mandy already configures the unlocker: keep its first-launch menu closed.
         let ini = root.join(MFG_UI_INI);
         let text = fs::read_to_string(&ini).unwrap_or_default();
-        if let Some(seen) = mfg_menu_marked_seen(&text).filter(|_| writes) {
-            if let Err(error) = fs::write(&ini, seen) {
-                eprintln!("could not write {}: {error}", ini.display());
-            }
+        if let Some(seen) = mfg_menu_marked_seen(&text).filter(|_| writes)
+            && let Err(error) = fs::write(&ini, seen)
+        {
+            eprintln!("could not write {}: {error}", ini.display());
         }
     } else if !launch.use_mfg_unlocker {
         // The player's "off" is said to the game: it finds an unlocker in `mfg\` by itself and would turn it on
@@ -489,12 +500,52 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     if let Some(language) = language {
         child.env("LEONIDA_LANGUAGE", language);
     }
-    // The advanced options last, so a variable typed there wins over the launcher's own (as in Mandy).
+    // Display mode and HDR only when chosen here: a variable set makes the game hold the option fixed, so at "default"
+    // nothing is passed and the choice made in the game (F1, Alt+Enter) is kept.
+    if let mode @ ("borderless" | "windowed") = launch.display_mode.as_str() {
+        child.env("LEONIDA_DISPLAY_MODE", mode);
+    }
+    match launch.hdr.as_str() {
+        "on" => {
+            child.env("LEONIDA_HDR", "1");
+        }
+        "off" => {
+            child.env("LEONIDA_HDR", "0");
+        }
+        _ => {}
+    }
+    // The advanced options last, so a variable typed there wins over the launcher's own (as in Mandy). The cache
+    // folder is set above already, from them too (`run_cache_dir`: an empty one is not passed).
     for (name, value) in parse_advanced(&launch.advanced).0 {
-        child.env(name, value);
+        if name != "LEONIDA_CACHE_DIR" {
+            child.env(name, value);
+        }
     }
 
     Ok(child)
+}
+
+/// The cache folder a run of leonida.exe uses: a LEONIDA_CACHE_DIR typed in the advanced options wins over the
+/// configured one (an empty one counts as unset). PLAY and Compile only get it, a run's record is marked made for it,
+/// and the pipelines' state is read in it (`prepare_status`).
+pub(crate) fn run_cache_dir(config: &Config) -> PathBuf {
+    parse_advanced(&config.launch.advanced)
+        .0
+        .into_iter()
+        .find(|(name, dir)| name == "LEONIDA_CACHE_DIR" && !dir.is_empty())
+        .map_or_else(|| config.paths.cache_dir.clone(), |(_, dir)| PathBuf::from(dir))
+}
+
+/// Whether this exe has its pipelines made for this card and driver in the cache folder a run of `config` uses
+/// ([`run_cache_dir`]), from the launcher's record in `base`; `read` reads the identity (`stats::Identity::of`: it
+/// hashes the exe). What `prepare_status` answers.
+pub(crate) fn prepare_state_now(
+    base: &Path,
+    config: &Config,
+    read: impl FnOnce(&Path, &Path) -> stats::Identity,
+) -> stats::PrepareState {
+    let now = read(&config.paths.leonida_exe, &run_cache_dir(config));
+    stats::prepare_state(&stats::load(base), &now)
 }
 
 /// How long the launcher waits for a question it asks leonida.exe (`fg-tools`, `recommend`) before it gives up.
@@ -719,17 +770,214 @@ fn precompile_start(text: &str) -> Option<u64> {
     count.trim().parse().ok()
 }
 
+/// The first start's own end: "The pipeline list is made", after its precompile and the pipeline-blob step.
+fn list_made(text: &str) -> bool {
+    text.contains("The pipeline list is made")
+}
+
 /// The precompile's end: its summary ("<n> made in <s> s (...)"), the first start's "The pipeline list is made",
 /// or a start with nothing to make.
 fn precompile_end(text: &str) -> bool {
     let text = text.trim();
-    if text.contains("The pipeline list is made") || precompile_start(text) == Some(0) {
-        return true;
+    list_made(text) || precompile_start(text) == Some(0) || summary_made(text).is_some()
+}
+
+/// Of the precompile's summary ("<n> made in <s> s (<r> have no host pipeline, <c> ended their process); ..."), the
+/// pipelines that ended their process: answered as the game counts them (warm.rs: noted in `warm-bad.txt`, never made
+/// again). 0 when the line does not say.
+fn summary_ended(text: &str) -> u64 {
+    text.split_once(" ended their process")
+        .and_then(|(head, _)| head.rsplit([' ', '(']).next())
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(0)
+}
+
+/// The precompile's summary, "<n> made in <s> s (...)" (warm.rs): how many it made.
+fn summary_made(text: &str) -> Option<u64> {
+    let (made, rest) = text.trim().split_once(" made in ")?;
+    let seconds = rest.split_once(" s").map(|(s, _)| s)?;
+    let digits = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    let made = made.rsplit(' ').next().filter(|n| digits(n))?;
+    if !digits(seconds) {
+        return None;
     }
-    let Some((made, rest)) = text.split_once(" made in ") else { return false };
-    let seconds = rest.split_once(" s").map(|(s, _)| s);
-    made.rsplit(' ').next().is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-        && seconds.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+    made.parse().ok()
+}
+
+/// A first start's notes that its precompile failed or was stopped (first_start.rs `note_end`): its end, with the
+/// list not made. ("… failed twice on this PC" is not one of them: no precompile ran.)
+fn list_not_made(text: &str) -> bool {
+    matches!(unmade(text), Some(Unmade::Failed | Unmade::Stopped))
+}
+
+/// How a first start left its list unmade ([`unmade`]). A Prepare shaders run says it at its end ([`run_end`]): its
+/// process exits well all the same.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Unmade {
+    /// Its precompile failed (first_start.rs `note_end`): the next start tries again.
+    Failed,
+    /// Its precompile was stopped (`note_end`): the next start goes on.
+    Stopped,
+    /// It failed twice before for this list (first_start.rs `Due::GaveUp`): no precompile ran, and none is tried again
+    /// until the list's id changes (the driver, the pipeline list shipped beside leonida.exe) or its note goes with the
+    /// shader cache. Compile now would only repeat the skip: the end message says what makes it try again.
+    GaveUp,
+    /// It could not be set up (first_start.rs `ensure`: the identity the list is made for could not be read) or its
+    /// process not started (`start_and_wait`, in PLAY's own process): no precompile ran; the next start tries again.
+    NotStarted,
+}
+
+/// The end of a Prepare shaders run whose first start left its list unmade, one per [`Unmade`]. The interface words
+/// each one (`launcher/src/lib/state/progress.ts`, `SHADERS_ENDS`).
+const SHADERS_FAILED: &str = "Prepare Shaders ended: the pipeline list's precompile failed";
+const SHADERS_STOPPED: &str = "Prepare Shaders ended: the pipeline list's precompile was stopped";
+const SHADERS_GAVE_UP: &str = "Prepare Shaders ended: the pipeline list's precompile failed twice on this PC; it is not tried again until the driver or the pipeline list changes, or the shader cache is cleared";
+const SHADERS_NOT_STARTED: &str = "Prepare Shaders ended: the pipeline list's precompile could not start";
+
+impl Unmade {
+    /// What a Prepare shaders run says at its end.
+    fn message(self) -> &'static str {
+        match self {
+            Self::Failed => SHADERS_FAILED,
+            Self::Stopped => SHADERS_STOPPED,
+            Self::GaveUp => SHADERS_GAVE_UP,
+            Self::NotStarted => SHADERS_NOT_STARTED,
+        }
+    }
+}
+
+/// A first start's note that its list is left unmade: its precompile failed or was stopped ([`list_not_made`]), it
+/// gave up before ("… failed twice on this PC"), or it could not be set up or started ("… could not be set up (",
+/// "… could not be started (": the game starts without it).
+fn unmade(text: &str) -> Option<Unmade> {
+    let rest = text.trim().strip_prefix("The pipeline list's precompile ")?;
+    if rest.starts_with("failed twice on this PC") {
+        Some(Unmade::GaveUp)
+    } else if rest.starts_with("failed (") {
+        Some(Unmade::Failed)
+    } else if rest.starts_with("was stopped") {
+        Some(Unmade::Stopped)
+    } else if rest.starts_with("could not be set up (") || rest.starts_with("could not be started (") {
+        Some(Unmade::NotStarted)
+    } else {
+        None
+    }
+}
+
+/// Where a run's precompile ends, from the lines it said so far ([`Precompile::ends`]).
+#[derive(Default)]
+struct Precompile {
+    /// A PLAY or Prepare shaders run (both run the first-start step) said a first-start note: its precompile ends at
+    /// "The pipeline list is made", which comes after the pipeline-blob step that follows the summary.
+    first_start: bool,
+    /// Outside a first start: the pipelines the precompile planned, from its known line ("... ; <n> to make, ...").
+    to_make: Option<u64>,
+}
+
+/// How a line ends a run's precompile ([`Precompile::ends`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum End {
+    /// It does not end it.
+    No,
+    /// It ends it with the pipelines made: the record is marked made ([`note_prepared`]).
+    Made,
+    /// It ends it with the list not made: a first start's precompile failed or was stopped ([`list_not_made`]), or,
+    /// outside a first start, a summary short of the list ([`Precompile::made_whole`]). Over, the game goes on, nothing
+    /// is marked made.
+    NotMade,
+}
+
+impl Precompile {
+    /// Takes in a line of a run of `kind`: how it ends the precompile (the game goes on, play counts from there). After
+    /// a first-start note (PLAY, or Prepare shaders, which runs the same step) that is "The pipeline list is made", or
+    /// its failed or stopped note (nothing made); otherwise [`precompile_end`], made or not as
+    /// [`Precompile::made_whole`] says.
+    fn ends(&mut self, kind: Kind, text: &str) -> End {
+        self.first_start |= matches!(kind, Kind::Play | Kind::Shaders) && first_start_note(text);
+        if !self.first_start {
+            if let Some(to_make) = precompile_start(text) {
+                self.to_make = Some(to_make);
+            }
+            return match (precompile_end(text), self.made_whole(text)) {
+                (false, _) => End::No,
+                (true, true) => End::Made,
+                (true, false) => End::NotMade,
+            };
+        }
+        if list_made(text) {
+            End::Made
+        } else if list_not_made(text) {
+            End::NotMade
+        } else {
+            End::No
+        }
+    }
+
+    /// Outside a first start, whether a line that ends the precompile ([`precompile_end`]) says its list made as the
+    /// game counts it (warm.rs `ended`: no planned pipeline left unanswered): "The pipeline list is made", nothing to
+    /// make, or a summary whose pipelines made (those with no host pipeline among them) and ended their process
+    /// ([`summary_ended`]) reach the known line's count to make. The summary is printed whatever the count (after a
+    /// round whose processes ended early, and before an interrupted precompile says so); one with no known line before
+    /// it has nothing to be compared with: not made.
+    fn made_whole(&self, text: &str) -> bool {
+        if list_made(text) || precompile_start(text) == Some(0) {
+            return true;
+        }
+        match (summary_made(text), self.to_make) {
+            (Some(made), Some(to_make)) => made.saturating_add(summary_ended(text)) >= to_make,
+            _ => false,
+        }
+    }
+}
+
+/// A line that says the pipelines are made (`made`: the precompile's end in this run with its list made as the game
+/// counts it, [`Precompile::ends`]; or the list checked, nothing left to make) marks the record as made for
+/// `identity`'s exe, card and driver, in its cache folder ("" when none is configured); true when it did. An identity
+/// with the exe, card or driver missing marks nothing.
+pub(crate) fn note_prepared(
+    record: &mut stats::Stats,
+    identity: Option<&stats::Identity>,
+    made: bool,
+    text: &str,
+) -> bool {
+    let Some(stats::Identity { exe_sha256: Some(exe_sha256), gpu: Some(gpu), driver: Some(driver), cache_dir, .. }) =
+        identity
+    else {
+        return false;
+    };
+    if !(made || matches!(stats::parse(text), Some(stats::Event::Checked { .. }))) {
+        return false;
+    }
+    record.prepared_for = Some(stats::PreparedFor {
+        exe_sha256: exe_sha256.clone(),
+        gpu: gpu.clone(),
+        driver: driver.clone(),
+        cache_dir: cache_dir.as_deref().map(|dir| dir.to_string_lossy().into_owned()).unwrap_or_default(),
+    });
+    true
+}
+
+/// What a first start's note says of a precompile (first_start.rs `ensure`): `Some(true)` when one starts now (the
+/// first one with this list, one made again, one for pipelines met while playing), `Some(false)` when none runs
+/// (nothing to make, given up, not set up or not started) or none yet (it waits for another first start); `None` for
+/// any other line (where a precompile ends is [`Precompile::ends`]'s).
+fn precompile_note(text: &str) -> Option<bool> {
+    let text = text.trim();
+    let starts = [
+        "First start with this pipeline list",
+        "The pipeline list's precompile runs again",
+        "pipelines: the game met pipelines while playing",
+    ];
+    let none = ["pipelines: the list was made before", "Another first start is making"];
+    if starts.iter().any(|prefix| text.starts_with(prefix)) {
+        Some(true)
+    } else if none.iter().any(|prefix| text.starts_with(prefix))
+        || matches!(unmade(text), Some(Unmade::GaveUp | Unmade::NotStarted))
+    {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// The first start's own lines, shown as they are under PLAY (first_start.rs).
@@ -745,6 +993,53 @@ fn first_start_note(text: &str) -> bool {
     ]
     .iter()
     .any(|prefix| text.starts_with(prefix))
+}
+
+/// The status message a line of leonida.exe gives the interface, with `done` and `total` set on `status`; None when
+/// the line changes nothing. Under PLAY (`launcher/src/lib/state/run.ts` reads them): "@note <line>", "@pipelines 0"
+/// when the list is known, "@<phase> <seconds left>" for each progress line, and "" only at the precompile's end
+/// (`ended`, [`Precompile::ends`]).
+fn line_status(status: &mut Status, ended: bool, text: &str) -> Option<String> {
+    if ended {
+        status.done = None;
+        status.total = None;
+        Some(String::new())
+    } else if first_start_note(text) {
+        Some(format!("@note {}", text.trim()))
+    } else if let Some(total) = precompile_start(text) {
+        status.done = Some(0);
+        status.total = Some(total);
+        Some("@pipelines 0".to_owned())
+    } else if let Some(made) = summary_made(text) {
+        // A first start's summary, not its end: nothing left to make, and the pipeline-blob step follows. The bar shows
+        // the count the summary made, at most the list (full after a whole precompile, the count made after a cut-short
+        // one). The progress lines count the same pipelines (warm.rs: both are the pipelines made; one that ended its
+        // process is in neither), but their last tick can be throttled, a few behind the summary.
+        if let Some(total) = status.total {
+            status.done = Some(made.min(total));
+        }
+        Some("@pipelines 0".to_owned())
+    } else if let Some((phase, done, total, left)) = precompile_progress(text) {
+        // The bar under PLAY: "@<phase> <seconds left>" for the interface to word. A full bar stays in its phase
+        // (leonida.exe says 0 s left there): the shaders end before the pipelines start, and only the precompile's end
+        // above says "".
+        status.done = Some(done);
+        status.total = Some(total);
+        Some(format!("@{phase} {left}"))
+    } else if status.kind == Kind::Shaders {
+        let lower = text.to_ascii_lowercase();
+        if let Some((done, total)) = progress(text) {
+            status.done = Some(done);
+            status.total = Some(total);
+            Some(text.to_owned())
+        } else if lower.starts_with("containers ") || lower.starts_with("programs ") {
+            Some(text.to_owned())
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 fn progress(text: &str) -> Option<(u64, u64)> {
@@ -791,6 +1086,54 @@ fn read_lines(stream: impl Read, source: &'static str, output: mpsc::Sender<Line
     }
 }
 
+/// The message a run's end shows; a failed run also sets `status.failed`, and `status.reason` unless it is the NVIDIA
+/// profile step (the interface words that step's failures from its message). A Prepare shaders run whose first start
+/// left the list unmade (`unmade`, [`Taken::line`]) ends well with its own message ([`Unmade::message`]).
+fn run_end(
+    kind: Kind,
+    cancelled: bool,
+    result: Result<RunReport>,
+    unmade: Option<Unmade>,
+    status: &mut Status,
+    root: &Path,
+    data_dir: &Path,
+) -> String {
+    if cancelled {
+        return if kind == Kind::Play { "Game stopped".into() } else { "Operation canceled".into() };
+    }
+    match result {
+        Ok(report) if report.exit.success() && report.compatibility_mode => {
+            "Shader translation finished in compatibility mode".into()
+        }
+        // A Prepare shaders run whose first start left the list unmade exits well: its end says how.
+        Ok(report) if report.exit.success() => match unmade {
+            Some(how) if kind == Kind::Shaders => how.message().into(),
+            _ => format!("{} finished", kind.label()),
+        },
+        Ok(report) if kind == Kind::Profile && report.exit.code() == Some(3) => {
+            "NVIDIA shader profile needs no changes".into()
+        }
+        Ok(report) => {
+            status.failed = true;
+            if kind != Kind::Profile {
+                status.reason = Some(crash_reason(report.exit.code(), report.panic.is_some()));
+            }
+            if kind == Kind::Profile && report.exit.code() == Some(2) {
+                "NVIDIA shader profile requires administrator rights".into()
+            } else {
+                diagnose_exit(kind, &report, root, data_dir)
+            }
+        }
+        Err(error) => {
+            status.failed = true;
+            if kind != Kind::Profile {
+                status.reason = Some(CrashReason::Other);
+            }
+            format!("{error:#}")
+        }
+    }
+}
+
 struct RunReport {
     exit: ExitStatus,
     unknown_prepare: bool,
@@ -806,8 +1149,123 @@ struct Output {
     app: AppHandle,
     log: File,
     status: Status,
-    /// PLAY only: the launcher's record of the runs (stats.rs), with its folder and this run's state.
-    stats: Option<(PathBuf, stats::Stats, stats::Run)>,
+    /// What the run's lines change besides its status.
+    taken: Taken,
+}
+
+/// What a run keeps from its lines besides its status: the record, when play began, where the precompile ends.
+/// [`Taken::line`] is the loop's own step for each line, apart from the interface (so it is tested as the loop
+/// drives it).
+struct Taken {
+    /// PLAY and Prepare shaders (Compile only, PC SETUP's Compile now: the same first-start step): the launcher's
+    /// record of the runs (stats.rs), with its folder. Both mark it made ([`note_prepared`]) and record the precompile
+    /// they ran (its counts, its time, its end); only PLAY records the game's times ([`Taken::time`]).
+    record: Option<(PathBuf, stats::Stats)>,
+    /// With the record: this run's state for the precompile's counts and times ([`stats::Stats::apply`]).
+    run: Option<stats::Run>,
+    /// A PLAY run: the game starts after the precompile, so the record takes its start and end ([`Taken::time`]) and
+    /// the run counts the time played ([`Taken::played_secs`]).
+    play: bool,
+    /// With the record: this exe, card, driver and cache folder, read when the run starts (what a finished precompile
+    /// is recorded for).
+    identity: Option<stats::Identity>,
+    /// When play began: the start, moved to the end of the run's first precompile when it has one (for
+    /// `played_secs`). A later line that would end a precompile (a summary printed while playing) leaves it.
+    play_from: Instant,
+    /// The run's first precompile ended: play began at `play_from`, and nothing moves it again.
+    play_began: bool,
+    /// A precompile started before play began and has not ended: the game is not playing. Still set at the run's end
+    /// (stopped or crashed while it ran), the run played nothing.
+    precompiling: bool,
+    /// Where this run's precompile ends.
+    precompile: Precompile,
+    /// The first start left its list unmade ([`unmade`]): what a Prepare shaders run says at its end ([`run_end`]).
+    unmade: Option<Unmade>,
+}
+
+impl Taken {
+    /// A run of `kind` starting at `now`, with the launcher's record in `base` (PLAY and Prepare shaders).
+    fn new(kind: Kind, base: &Path, now: Instant) -> Self {
+        let recorded = matches!(kind, Kind::Play | Kind::Shaders);
+        Self {
+            record: recorded.then(|| (base.to_owned(), stats::load(base))),
+            run: recorded.then(stats::Run::default),
+            play: kind == Kind::Play,
+            identity: None,
+            play_from: now,
+            play_began: false,
+            precompiling: false,
+            precompile: Precompile::default(),
+            unmade: None,
+        }
+    }
+
+    /// Reads this exe, card, driver and cache folder with `read` (`stats::Identity::of`: it hashes the exe) for a run of
+    /// `config` with a record to mark made: PLAY and Prepare shaders. The folder is the one the run uses
+    /// ([`run_cache_dir`]). `start` and the tests both set the identity here.
+    fn read_identity(&mut self, config: &Config, read: impl FnOnce(&Path, &Path) -> stats::Identity) {
+        if self.record.is_some() {
+            self.identity = Some(read(&config.paths.leonida_exe, &run_cache_dir(config)));
+        }
+    }
+
+    /// Takes in a line of leonida.exe, seen at `now`, in a run shown by `status`: how it ends the precompile
+    /// ([`Precompile::ends`]) is what marks the record made, takes in what a first start held of its precompile
+    /// ([`stats::Stats::ended`]) and starts the play time. Gives the status message
+    /// ([`line_status`], which sets `status`'s done and total; None when the line changes nothing) and whether the
+    /// record changed (to save and tell).
+    fn line(&mut self, status: &mut Status, now: Instant, text: &str) -> (Option<String>, bool) {
+        let end = self.precompile.ends(status.kind, text);
+        let ended = end != End::No;
+        let changed = self.record.as_mut().is_some_and(|(_, record)| {
+            let marked = note_prepared(record, self.identity.as_ref(), end == End::Made, text);
+            let Some(run) = self.run.as_mut() else { return marked };
+            // What a first start's precompile says (its counts, its check, its full precompile) reaches the record
+            // only when its list is made: held from the note that starts it; a note that starts none holds nothing.
+            match precompile_note(text) {
+                Some(true) => run.until_made(),
+                Some(false) => run.release(),
+                None => {}
+            }
+            let applied = stats::parse(text).is_some_and(|event| record.apply(run, event, stats::now()));
+            let held = ended && record.ended(run, end == End::Made, stats::now());
+            marked || applied || held
+        });
+        if !self.play_began {
+            // A first start's note that starts a precompile, or the precompile's known line with pipelines to make.
+            if precompile_note(text) == Some(true) || precompile_start(text).is_some_and(|to_make| to_make > 0) {
+                self.precompiling = true;
+            }
+            if ended {
+                self.play_began = true;
+                self.precompiling = false;
+                self.play_from = now;
+            }
+        }
+        if let Some(how) = unmade(text) {
+            self.unmade = Some(how);
+        }
+        (line_status(status, ended, text), changed)
+    }
+
+    /// The game's start or end (`start`) at Unix time `now`, into the record: PLAY only (a Prepare shaders run starts
+    /// no game). True when it was taken (to save and tell).
+    fn time(&mut self, start: bool, now: u64) -> bool {
+        let Some((_, record)) = self.record.as_mut().filter(|_| self.play) else { return false };
+        if start {
+            record.last_start_at = Some(now);
+        } else {
+            record.last_stop_at = Some(now);
+        }
+        true
+    }
+
+    /// PLAY only (the game ran): the seconds played at `now`, the run's end, counted from the end of its first
+    /// precompile (or from the start when it had none). None when a precompile started and never ended: the run was
+    /// stopped or crashed before the game played.
+    fn played_secs(&self, now: Instant) -> Option<u64> {
+        (self.play && !self.precompiling).then(|| now.duration_since(self.play_from).as_secs())
+    }
 }
 
 impl Output {
@@ -823,27 +1281,29 @@ impl Output {
         let _ = self.app.emit("process-log", lines);
     }
 
-    /// Takes a line of leonida.exe into the record (PLAY only) and tells the interface when it changed.
-    fn record(&mut self, text: &str) {
-        let Some((base, record, run)) = self.stats.as_mut() else { return };
-        let Some(event) = stats::parse(text) else { return };
-        if record.apply(run, event, stats::now()) {
-            let _ = stats::save(base, record);
-            let _ = self.app.emit("launcher-stats", &*record);
+    /// Takes a line of leonida.exe in ([`Taken::line`]): saves the record and tells the interface when it changed, and
+    /// gives the line's status message.
+    fn take(&mut self, text: &str) -> Option<String> {
+        let (message, changed) = self.taken.line(&mut self.status, Instant::now(), text);
+        if changed {
+            self.save_record();
+        }
+        message
+    }
+
+    /// The game's start or end (PLAY only, [`Taken::time`]), as Unix time.
+    fn record_time(&mut self, start: bool) {
+        if self.taken.time(start, stats::now()) {
+            self.save_record();
         }
     }
 
-    /// The game's start or end (PLAY only), as Unix time.
-    fn record_time(&mut self, start: bool) {
-        let Some((base, record, _)) = self.stats.as_mut() else { return };
-        let now = Some(stats::now());
-        if start {
-            record.last_start_at = now;
-        } else {
-            record.last_stop_at = now;
+    /// Saves the record and tells the interface.
+    fn save_record(&self) {
+        if let Some((base, record)) = &self.taken.record {
+            let _ = stats::save(base, record);
+            let _ = self.app.emit("launcher-stats", record);
         }
-        let _ = stats::save(base, record);
-        let _ = self.app.emit("launcher-stats", &*record);
     }
 
     fn note(&mut self, text: impl Into<String>) {
@@ -920,8 +1380,10 @@ impl Runner {
                 total: None,
                 failed: false,
                 diagnostic,
+                reason: None,
+                played_secs: None,
             },
-            stats: (kind == Kind::Play).then(|| (base.to_owned(), stats::load(base), stats::Run::default())),
+            taken: Taken::new(kind, base, Instant::now()),
         };
         *active = Active {
             kind: Some(kind),
@@ -944,38 +1406,22 @@ impl Runner {
             if diagnostic {
                 output.note("Diagnostic mode: device-removed data on (LEONIDA_D3D12_DRED=1) for this start only; the logs folder opens when the game ends.");
             }
+            output
+                .taken
+                .read_identity(&config, stats::Identity::of);
             let result = runner.run(first, &config, &root, &mut output);
             let mut active = runner.active.lock().unwrap();
             output.status.active = false;
-            let message = if active.cancelled {
-                if kind == Kind::Play {
-                    "Game stopped".into()
-                } else {
-                    "Operation canceled".into()
-                }
-            } else {
-                match result {
-                    Ok(report) if report.exit.success() && report.compatibility_mode => {
-                        "Shader translation finished in compatibility mode".into()
-                    }
-                    Ok(report) if report.exit.success() => format!("{} finished", kind.label()),
-                    Ok(report) if kind == Kind::Profile && report.exit.code() == Some(3) => {
-                        "NVIDIA shader profile needs no changes".into()
-                    }
-                    Ok(report) => {
-                        output.status.failed = true;
-                        if kind == Kind::Profile && report.exit.code() == Some(2) {
-                            "NVIDIA shader profile requires administrator rights".into()
-                        } else {
-                            diagnose_exit(kind, &report, &root, &config.paths.data_dir)
-                        }
-                    }
-                    Err(error) => {
-                        output.status.failed = true;
-                        format!("{error:#}")
-                    }
-                }
-            };
+            let message = run_end(
+                kind,
+                active.cancelled,
+                result,
+                output.taken.unmade,
+                &mut output.status,
+                &root,
+                &config.paths.data_dir,
+            );
+            output.status.played_secs = output.taken.played_secs(Instant::now());
             output.note(&message);
             output.record_time(false);
             output.message(message);
@@ -1094,7 +1540,9 @@ impl Runner {
             }
             let mut update = None;
             for line in &lines {
-                output.record(&line.text);
+                if let Some(message) = output.take(&line.text) {
+                    update = Some(message);
+                }
                 let lower = line.text.to_ascii_lowercase();
                 if panic.is_none()
                     && let Some(at) = lower.find("panicked at ")
@@ -1107,36 +1555,6 @@ impl Runner {
                     fault.push(line.text.trim().trim_start_matches("leonida: ").to_owned());
                 }
                 unknown_prepare |= unknown_prepare_line(&lower);
-                if first_start_note(&line.text) && !precompile_end(&line.text) {
-                    update = Some(format!("@note {}", line.text.trim()));
-                } else if precompile_end(&line.text) {
-                    output.status.done = None;
-                    output.status.total = None;
-                    update = Some(String::new());
-                } else if let Some(total) = precompile_start(&line.text) {
-                    output.status.done = Some(0);
-                    output.status.total = Some(total);
-                    update = Some("@pipelines 0".to_owned());
-                } else if let Some((phase, done, total, left)) = precompile_progress(&line.text) {
-                    // The bar under PLAY: "@<phase> <seconds left>" for the interface to word; done = total ends it.
-                    if done >= total {
-                        output.status.done = None;
-                        output.status.total = None;
-                        update = Some(String::new());
-                    } else {
-                        output.status.done = Some(done);
-                        output.status.total = Some(total);
-                        update = Some(format!("@{phase} {left}"));
-                    }
-                } else if output.status.kind == Kind::Shaders {
-                    if let Some((done, total)) = progress(&line.text) {
-                        output.status.done = Some(done);
-                        output.status.total = Some(total);
-                        update = Some(line.text.clone());
-                    } else if lower.starts_with("containers ") || lower.starts_with("programs ") {
-                        update = Some(line.text.clone());
-                    }
-                }
             }
             // The progress lines feed the bar only, never the Output panel (one per pipeline: tens of thousands).
             lines.retain(|line| precompile_progress(&line.text).is_none());
@@ -1256,7 +1674,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
             "GPU Driver Reset / Device Removed (0x887A0005): On NVIDIA, raise the NVIDIA shader heap in Prepare the PC (PLAY asks for it once). On 8 GB GPUs, use Series S and close browsers/overlays.".into()
         }
         0xC000_0409 => {
-            "Out of VRAM / Pagefile or Integrated GPU selected (0xC0000409): Set leonida.exe to High Performance GPU in Windows Graphics Settings, use Series S, and ensure Windows Virtual Memory (pagefile) is System Managed.".into()
+            "Fail-fast stop (0xC0000409): the game ended itself on a fatal error. Common causes: out of VRAM or of virtual memory (pagefile), or the integrated GPU selected. Set leonida.exe to High Performance GPU in Windows Graphics Settings, use Series S, and ensure Windows Virtual Memory (pagefile) is System Managed.".into()
         }
         0x8000_0003 => {
             if lower.contains("+0x3e42541") {
@@ -1353,6 +1771,61 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_run_is_given_a_reason_from_its_exit_code() {
+        let r = |code: u32, panicked| crash_reason(Some(code as i32), panicked);
+        assert_eq!(r(0xC000_0005, false), CrashReason::AccessViolation);
+        assert_eq!(r(0x887A_0005, false), CrashReason::DeviceLost);
+        assert_eq!(r(0x887A_0006, false), CrashReason::DeviceLost);
+        assert_eq!(r(0xE06D_7363, false), CrashReason::CppException);
+        assert_eq!(r(0xC000_0409, false), CrashReason::FailFast);
+        assert_eq!(r(78, false), CrashReason::UnsupportedGpu);
+        assert_eq!(r(0xC000_0409, true), CrashReason::InternalError);
+        assert_eq!(r(0x8000_0003, false), CrashReason::Other);
+        assert_eq!(crash_reason(None, false), CrashReason::Other);
+    }
+
+    /// 0xC0000409 is a fail-fast: the process ended itself at once (`__fastfail`: a stack buffer check, `abort`, a
+    /// panic that cannot unwind). Running out of video or virtual memory and the integrated GPU are common causes, not
+    /// the only ones: the reason the interface words is the code's own ("fail_fast"), not a certain "out of memory",
+    /// and the message names the code with the common causes as hints and what to try.
+    #[test]
+    fn a_fail_fast_is_told_as_one_with_its_common_causes_as_hints() {
+        let code = Some(0xC000_0409_u32 as i32);
+        assert_eq!(serde_json::to_value(crash_reason(code, false)).unwrap(), "fail_fast");
+        let message = diagnose_exit_code(Kind::Play, code, "");
+        assert!(message.contains("0xC0000409"), "{message}");
+        assert!(!message.starts_with("Out of"), "{message}");
+        assert!(message.contains("Common causes"), "{message}");
+        for hint in ["High Performance GPU", "Series S", "System Managed"] {
+            assert!(message.contains(hint), "{hint}: {message}");
+        }
+    }
+
+    #[test]
+    fn the_status_carries_the_reason_and_the_time_played() {
+        let mut status = Status {
+            kind: Kind::Play,
+            active: false,
+            message: String::new(),
+            done: None,
+            total: None,
+            failed: false,
+            diagnostic: false,
+            reason: None,
+            played_secs: None,
+        };
+        let fresh = serde_json::to_value(&status).unwrap();
+        assert!(fresh["reason"].is_null());
+        assert!(fresh["playedSecs"].is_null());
+        status.failed = true;
+        status.reason = Some(CrashReason::DeviceLost);
+        status.played_secs = Some(754);
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["reason"], "device_lost");
+        assert_eq!(json["playedSecs"], 754);
+    }
+
+    #[test]
     fn a_refused_recommend_answer_carries_the_last_stderr_line() {
         let error = answer_failed("--apply", Some(1), b"INFO reading settings\r\nerror: settings.ini is read-only\r\n\r\n");
         assert_eq!(error.to_string(), "leonida.exe recommend --apply failed: error: settings.ini is read-only");
@@ -1401,26 +1874,83 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(5), "returned at the limit, not when the child ended: {:?}", start.elapsed());
     }
 
+    /// The sleeper of [`a_process_left_holding_the_pipes_does_not_hold_the_answer_past_the_limit`] works in the
+    /// folder `work` and stops within a second once a file `stop` is beside that folder. Dropped (the test's end, a
+    /// failed assertion included), it writes that file and waits until `work` can be removed (Windows keeps a
+    /// process's working folder): the sleeper is gone.
+    struct Sleeper(tempfile::TempDir);
+
+    impl Sleeper {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            fs::create_dir(dir.path().join("work")).unwrap();
+            Self(dir)
+        }
+
+        fn work(&self) -> PathBuf {
+            self.0.path().join("work")
+        }
+    }
+
+    impl Drop for Sleeper {
+        fn drop(&mut self) {
+            let _ = fs::write(self.0.path().join("stop"), b"");
+            for _ in 0..100 {
+                if fs::remove_dir(self.work()).is_ok() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+
+    /// The limit covers the shell's own run too (its start, its echo): under load (many test threads, a build beside
+    /// them) a shell can take more than a second to end, so the limit is a long one, and the test lasts it: it is
+    /// meant to. What the test proves is in the bound: the answer comes at the limit (a few seconds' slack), long
+    /// before the sleeper, which would live four times as long, lets the pipes go. The sleeper is stopped when the
+    /// test ends ([`Sleeper`]).
     #[test]
     fn a_process_left_holding_the_pipes_does_not_hold_the_answer_past_the_limit() {
-        // The shell ends at once; the sleeper it starts in the background keeps its stdout and stderr open.
+        const LIMIT: Duration = Duration::from_secs(10);
+        const SLEEPER: Duration = Duration::from_secs(40);
+        let sleeper = Sleeper::new();
+        let work = sleeper.work();
+        // The shell ends at once; the sleeper it starts in the background keeps its stderr open (one second a turn,
+        // nothing more to do once `stop` is there).
         #[cfg(windows)]
         let mut child = {
             let mut child = Command::new("cmd");
-            child.args(["/C", "echo hello & start /B ping -n 11 127.0.0.1 >nul"]);
+            let turns = SLEEPER.as_secs();
+            child.args([
+                "/C",
+                &format!(
+                    "echo hello & start /B cmd /C for /L %i in (1,1,{turns}) do @if not exist ..\\stop ping -n 2 127.0.0.1 >nul"
+                ),
+            ]);
+            child.current_dir(sleeper.work());
             child
         };
         #[cfg(not(windows))]
         let mut child = {
             let mut child = Command::new("sh");
-            child.args(["-c", "echo hello; sleep 10 &"]);
+            let turns = SLEEPER.as_secs();
+            child.args([
+                "-c",
+                &format!("echo hello; (i=0; while [ $i -lt {turns} ] && [ ! -e ../stop ]; do sleep 1; i=$((i+1)); done) &"),
+            ]);
+            child.current_dir(sleeper.work());
             child
         };
         let start = Instant::now();
-        let out = output_within(&mut child, Duration::from_secs(1)).unwrap().expect("the shell ended");
-        assert!(start.elapsed() < Duration::from_secs(5), "held until the sleeper ended: {:?}", start.elapsed());
+        let out = output_within(&mut child, LIMIT).unwrap().expect("the shell ended within the limit");
+        let took = start.elapsed();
+        assert!(took < LIMIT + Duration::from_secs(5), "held past the limit, until the sleeper ended: {took:?}");
         assert!(out.status.success());
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello");
+        // Dropped, the guard stops the sleeper, and its working folder goes with the test's: Windows keeps the folder
+        // a process works in, so a sleeper left running would keep it.
+        drop(sleeper);
+        assert!(!work.exists(), "the sleeper still works in {}", work.display());
     }
 
     #[test]
@@ -1481,12 +2011,870 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
     }
 
     #[test]
+    fn note_prepared_marks_the_record_for_this_exe_card_driver_and_cache_folder() {
+        let now = stats::Identity {
+            exe_sha256: Some("aa".into()),
+            gpu: Some("RTX".into()),
+            driver: Some("572.16".into()),
+            cache_dir: Some(PathBuf::from(r"C:\Games\cache")),
+            card: None,
+        };
+        let expected = Some(stats::PreparedFor {
+            exe_sha256: "aa".into(),
+            gpu: "RTX".into(),
+            driver: "572.16".into(),
+            cache_dir: r"C:\Games\cache".into(),
+        });
+        for line in [
+            "12400 made in 678 s (3 have no host pipeline, 0 ended their process); ms each: 4",
+            "The pipeline list is made: later starts make only what is missing.",
+            "pipelines: the list was made before, nothing to make (12 ms)",
+        ] {
+            let mut record = stats::Stats::default();
+            assert!(note_prepared(&mut record, Some(&now), precompile_end(line), line), "{line}");
+            assert_eq!(record.prepared_for, expected, "{line}");
+        }
+        // Other lines, and an identity that is not whole, leave the record alone.
+        let mut record = stats::Stats::default();
+        assert!(!note_prepared(&mut record, Some(&now), false, "57 fps"));
+        assert!(!note_prepared(&mut record, None, true, "The pipeline list is made"));
+        for partial in [
+            stats::Identity { exe_sha256: None, ..now.clone() },
+            stats::Identity { gpu: None, ..now.clone() },
+            stats::Identity { driver: None, ..now.clone() },
+        ] {
+            assert!(!note_prepared(&mut record, Some(&partial), true, "The pipeline list is made"));
+        }
+        assert_eq!(record, stats::Stats::default());
+        // No cache folder configured: the record is made and names none.
+        let unknown_cache = stats::Identity { cache_dir: None, ..now.clone() };
+        assert!(note_prepared(&mut record, Some(&unknown_cache), true, "The pipeline list is made"));
+        assert_eq!(record.prepared_for.map(|made| made.cache_dir), Some(String::new()));
+    }
+
+    #[test]
+    fn a_run_that_could_not_run_gives_a_reason_except_the_profile_step() {
+        let temp = tempfile::tempdir().unwrap();
+        for (kind, reason) in
+            [(Kind::Play, Some(CrashReason::Other)), (Kind::Shaders, Some(CrashReason::Other)), (Kind::Profile, None)]
+        {
+            let mut status = Status {
+                kind,
+                active: false,
+                message: String::new(),
+                done: None,
+                total: None,
+                failed: false,
+                diagnostic: false,
+                reason: None,
+                played_secs: None,
+            };
+            let failure = Err(anyhow::anyhow!("Starting leonida.exe"));
+            let message = run_end(kind, false, failure, None, &mut status, temp.path(), temp.path());
+            assert_eq!(message, "Starting leonida.exe", "{kind:?}");
+            assert!(status.failed, "{kind:?}");
+            assert_eq!(status.reason, reason, "{kind:?}");
+        }
+    }
+
+    /// What a line shows: the status message with done and total after it, or None when the line changes nothing.
+    type Shown = Option<(String, Option<u64>, Option<u64>)>;
+
+    /// The status of a run of `kind` under way, before its first line.
+    fn active(kind: Kind) -> Status {
+        Status {
+            kind,
+            active: true,
+            message: String::new(),
+            done: None,
+            total: None,
+            failed: false,
+            diagnostic: false,
+            reason: None,
+            played_secs: None,
+        }
+    }
+
+    /// An exe, card and driver read whole (no cache folder configured): what a finished precompile is recorded for.
+    fn identity() -> stats::Identity {
+        stats::Identity {
+            exe_sha256: Some("aa".into()),
+            gpu: Some("RTX".into()),
+            driver: Some("572.16".into()),
+            cache_dir: None,
+            card: None,
+        }
+    }
+
+    /// What a run of `kind` shows for each of `lines` in turn.
+    fn statuses(kind: Kind, lines: &[&str]) -> Vec<Shown> {
+        let mut status = active(kind);
+        let mut precompile = Precompile::default();
+        lines
+            .iter()
+            .map(|line| {
+                let ended = precompile.ends(kind, line) != End::No;
+                line_status(&mut status, ended, line).map(|message| (message, status.done, status.total))
+            })
+            .collect()
+    }
+
+    /// Which of `lines` mark the record as made, in turn, in a PLAY run.
+    fn marks(lines: &[&str]) -> Vec<bool> {
+        let now = identity();
+        let mut record = stats::Stats::default();
+        let mut precompile = Precompile::default();
+        lines
+            .iter()
+            .map(|line| {
+                let made = precompile.ends(Kind::Play, line) == End::Made;
+                note_prepared(&mut record, Some(&now), made, line)
+            })
+            .collect()
+    }
+
+    /// What one line did in the loop's step ([`Taken::line`]): what it shows, whether the record changed (saved and
+    /// told), whether the record is marked made after it, and when play began (seconds from the run's start).
+    type Played = (Shown, bool, bool, u64);
+
+    /// A run of `kind`'s `lines` through the loop's step, one a second from the run's start, as `start` sets the run
+    /// up (its record read from an empty folder, the identity read through [`Taken::read_identity`]); and the run after
+    /// them.
+    fn played(kind: Kind, lines: &[&str]) -> (Vec<Played>, Taken) {
+        played_over(kind, &stats::Stats::default(), lines)
+    }
+
+    /// [`played`] over the launcher's record `record` (saved in the run's folder before it starts).
+    fn played_over(kind: Kind, record: &stats::Stats, lines: &[&str]) -> (Vec<Played>, Taken) {
+        played_from(kind, record, lines, false)
+    }
+
+    /// [`played_over`]; with `timed`, the run first takes the game's start time as `start` does before any line
+    /// ([`Taken::time`], `Output::record_time(true)`: PLAY only).
+    fn played_from(kind: Kind, record: &stats::Stats, lines: &[&str], timed: bool) -> (Vec<Played>, Taken) {
+        let folder = tempfile::tempdir().unwrap();
+        stats::save(folder.path(), record).unwrap();
+        let start = Instant::now();
+        let mut status = active(kind);
+        let mut taken = Taken::new(kind, folder.path(), start);
+        taken.read_identity(&Config::default(), |_, _| identity());
+        if timed {
+            taken.time(true, 1_000);
+        }
+        let got: Vec<Played> = (1..)
+            .zip(lines)
+            .map(|(second, line)| {
+                let (message, changed) = taken.line(&mut status, start + Duration::from_secs(second), line);
+                let marked = taken.record.as_ref().is_some_and(|(_, record)| record.prepared_for.is_some());
+                let from = taken.play_from.duration_since(start).as_secs();
+                (message.map(|message| (message, status.done, status.total)), changed, marked, from)
+            })
+            .collect();
+        (got, taken)
+    }
+
+    /// PLAY and Prepare shaders (Compile only, Compile now) mark the record made, so both read the identity it is
+    /// marked for when they start; the NVIDIA profile step has no record and reads nothing (the exe is not hashed).
+    #[test]
+    fn play_and_compile_only_runs_read_the_identity_the_profile_step_does_not() {
+        let folder = tempfile::tempdir().unwrap();
+        for (kind, reads) in [(Kind::Play, true), (Kind::Shaders, true), (Kind::Profile, false)] {
+            let mut taken = Taken::new(kind, folder.path(), Instant::now());
+            let mut read = false;
+            taken.read_identity(&Config::default(), |_, _| {
+                read = true;
+                identity()
+            });
+            assert_eq!((read, taken.identity.is_some()), (reads, reads), "{kind:?}");
+        }
+    }
+
+    /// A config whose advanced options name a cache folder other than the configured one.
+    fn typed_cache_config() -> Config {
+        let mut config = Config::default();
+        config.paths.leonida_exe = PathBuf::from(r"C:\game\leonida.exe");
+        config.paths.cache_dir = PathBuf::from(r"C:\configured");
+        config.launch.advanced = r"LEONIDA_CACHE_DIR=D:\typed".to_owned();
+        config
+    }
+
+    /// A run's record is marked made for the cache folder the run uses: the identity is read for the folder typed in
+    /// the advanced options, not the configured one.
+    #[test]
+    fn a_runs_record_is_marked_for_the_cache_folder_the_run_uses() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut taken = Taken::new(Kind::Play, folder.path(), Instant::now());
+        let mut asked = None;
+        taken.read_identity(&typed_cache_config(), |exe, cache| {
+            asked = Some((exe.to_owned(), cache.to_owned()));
+            identity()
+        });
+        assert_eq!(asked, Some((PathBuf::from(r"C:\game\leonida.exe"), PathBuf::from(r"D:\typed"))));
+    }
+
+    /// `prepare_status` reads the pipelines' state in the cache folder the run uses: its identity is asked for the
+    /// folder typed in the advanced options, and the state is the record's against that identity.
+    #[test]
+    fn the_pipelines_state_is_read_in_the_cache_folder_the_run_uses() {
+        let base = tempfile::tempdir().unwrap();
+        let record = stats::Stats {
+            prepared_for: Some(stats::PreparedFor {
+                exe_sha256: "aa".into(),
+                gpu: "RTX".into(),
+                driver: "572.16".into(),
+                cache_dir: r"D:\typed".into(),
+            }),
+            ..Default::default()
+        };
+        stats::save(base.path(), &record).unwrap();
+        let mut asked = None;
+        let state = prepare_state_now(base.path(), &typed_cache_config(), |exe, cache| {
+            asked = Some((exe.to_owned(), cache.to_owned()));
+            stats::Identity { cache_dir: Some(cache.to_owned()), ..identity() }
+        });
+        assert_eq!(asked, Some((PathBuf::from(r"C:\game\leonida.exe"), PathBuf::from(r"D:\typed"))));
+        // The typed folder does not exist here: nothing a first start leaves is in it.
+        assert_eq!(state, stats::PrepareState::NotPrepared);
+        let configured = prepare_state_now(base.path(), &Config::default(), |_, _| identity());
+        assert_eq!(configured, stats::PrepareState::Prepared, "no folder known: the record decides");
+    }
+
+    /// Whether the record is marked made after each line, then when play began after each.
+    fn marked_and_from(got: &[Played]) -> (Vec<bool>, Vec<u64>) {
+        got.iter().map(|(_, _, marked, from)| (*marked, *from)).unzip()
+    }
+
+    /// The recorded first start's shape on to its end: after the summary leonida.exe keeps the pipelines just made as
+    /// pipeline blobs (one more process), then says "The pipeline list is made".
+    const FIRST_START_TO_ITS_END: [&str; 9] = [
+        "First start with this pipeline list: every pipeline is made now.",
+        "@progress shaders 54321 54321 0",
+        "12345 pipelines known, 0 made before (a list), 0 bad; 12345 to make, 14 processes",
+        "@progress pipelines 12345 12345 0",
+        "12345 made in 678 s (3 have no host pipeline, 0 ended their process); ms each: median 4.0",
+        "12345 pipelines through the pipeline blobs (kept there, or passed over: kept already)",
+        "1000 of 12345 through the pipeline blobs, 12 s",
+        "12345 of 12345 kept as pipeline blobs, in 36 s",
+        "The pipeline list is made: later starts make only what is missing.",
+    ];
+
+    /// The summary's count is the list's: the whole list made, and the bar full.
+    #[test]
+    fn a_first_starts_bar_stays_full_through_its_blob_step_until_the_list_is_made() {
+        let full = Some(("@pipelines 0".to_owned(), Some(12345), Some(12345)));
+        assert_eq!(
+            statuses(Kind::Play, &FIRST_START_TO_ITS_END),
+            vec![
+                Some(("@note First start with this pipeline list: every pipeline is made now.".to_owned(), None, None)),
+                Some(("@shaders 0".to_owned(), Some(54321), Some(54321))),
+                Some(("@pipelines 0".to_owned(), Some(0), Some(12345))),
+                // The last progress line: the bar full.
+                full.clone(),
+                // The summary: nothing left to make, its own count (the whole list).
+                full,
+                None,
+                None,
+                None,
+                Some((String::new(), None, None)),
+            ]
+        );
+    }
+
+    /// A first start whose precompile made fewer than its list (a round its processes ended early, an interrupt): the
+    /// bar shows the count its summary gives (warm.rs), not a full bar, and not the last progress line's count, which
+    /// can be a throttled tick behind (both count the pipelines made: one that ended its process is in neither).
+    #[test]
+    fn a_first_starts_summary_shows_the_count_it_made() {
+        let got = statuses(
+            Kind::Play,
+            &[
+                "First start with this pipeline list: every pipeline is made now.",
+                "12345 pipelines known, 0 made before (a list), 0 bad; 12345 to make, 14 processes",
+                "@progress pipelines 6100 12345 900",
+                "6200 made in 700 s (3 have no host pipeline, 2 ended their process); ms each: median 4.0",
+                "6200 pipelines through the pipeline blobs (kept there, or passed over: kept already)",
+            ],
+        );
+        assert_eq!(
+            got[2..],
+            [
+                Some(("@pipelines 900".to_owned(), Some(6100), Some(12345))),
+                Some(("@pipelines 0".to_owned(), Some(6200), Some(12345))),
+                None,
+            ]
+        );
+    }
+
+    /// A whole precompile whose last progress tick was throttled still ends with a full bar: its summary's count is the
+    /// list's. A count past the list (never written) is held at the list's.
+    #[test]
+    fn a_whole_precompiles_summary_fills_the_bar_and_never_goes_past_it() {
+        let run = |made: &str| {
+            let summary =
+                format!("{made} made in 678 s (3 have no host pipeline, 0 ended their process); ms each: median 4.0");
+            let lines = [
+                "First start with this pipeline list: every pipeline is made now.",
+                "12345 pipelines known, 0 made before (a list), 0 bad; 12345 to make, 14 processes",
+                "@progress pipelines 12212 12345 1",
+                summary.as_str(),
+            ];
+            statuses(Kind::Play, &lines)[3].clone()
+        };
+        let full = Some(("@pipelines 0".to_owned(), Some(12345), Some(12345)));
+        assert_eq!(run("12345"), full);
+        assert_eq!(run("13000"), full);
+    }
+
+    #[test]
+    fn a_first_start_is_marked_made_when_the_list_is_made_not_at_its_summary() {
+        assert_eq!(marks(&FIRST_START_TO_ITS_END), [false, false, false, false, false, false, false, false, true]);
+    }
+
+    /// The loop's step for each line ([`Taken::line`]) on the recorded first start to its end: the record is marked
+    /// made (and saved and told) and play begins at "The pipeline list is made", not at the summary before the
+    /// pipeline-blob step.
+    #[test]
+    fn the_loop_marks_a_first_start_made_and_begins_its_play_when_the_list_is_made() {
+        let (got, _) = played(Kind::Play, &FIRST_START_TO_ITS_END);
+        let (marked, from) = marked_and_from(&got);
+        assert_eq!(marked, [false, false, false, false, false, false, false, false, true]);
+        assert_eq!(from, [0, 0, 0, 0, 0, 0, 0, 0, 9]);
+        assert_eq!(got[8], (Some((String::new(), None, None)), true, true, 9));
+    }
+
+    /// Outside a first start the loop's step still ends at the summary: marked made there, and play begins there.
+    #[test]
+    fn outside_a_first_start_the_loop_begins_play_at_the_summary() {
+        let (got, _) = played(
+            Kind::Play,
+            &[
+                "12345 pipelines known, 0 made before (a list), 0 bad; 12345 to make, 14 processes",
+                "@progress pipelines 12345 12345 0",
+                "12345 made in 678 s (3 have no host pipeline, 0 ended their process); ms each: median 4.0",
+                "12345 pipelines through the pipeline blobs (kept there, or passed over: kept already)",
+            ],
+        );
+        assert_eq!(marked_and_from(&got), (vec![false, false, true, true], vec![0, 0, 3, 3]));
+    }
+
+    /// Play begins at the end of the run's first precompile: a later line that would end one (a summary the game
+    /// prints while playing) does not move it, or the time played before it would be lost.
+    #[test]
+    fn play_counts_from_the_first_precompile_end_only() {
+        let (got, _) = played(
+            Kind::Play,
+            &[
+                "12345 pipelines known, 0 made before (a list), 0 bad; 12345 to make, 14 processes",
+                "12345 made in 678 s (3 have no host pipeline, 0 ended their process); ms each: median 4.0",
+                "60 fps, 16.6 ms/frame",
+                "120 made in 3 s (0 have no host pipeline, 0 ended their process); ms each: median 4.0",
+            ],
+        );
+        assert_eq!(marked_and_from(&got).1, vec![0, 2, 2, 2]);
+        let again = ["The pipeline list is made: later starts make only what is missing."];
+        let (got, _) = played(Kind::Play, &[&FIRST_START_TO_ITS_END[..], &again[..]].concat());
+        assert_eq!(got.last().map(|(_, _, _, from)| *from), Some(9));
+    }
+
+    /// A run stopped or crashed while its precompile ran never played: it gives no time played (the precompile is not
+    /// play), whichever note started that precompile, or its known line outside a first start. A run with nothing to
+    /// make plays from its start.
+    #[test]
+    fn a_run_whose_precompile_never_ended_played_nothing() {
+        let end = Instant::now() + Duration::from_secs(600);
+        let known = "12345 pipelines known, 0 made before (a list), 0 bad; 12345 to make, 14 processes";
+        for first in PRECOMPILE_NOTES {
+            let (_, taken) = played(Kind::Play, &[first, known, "@progress pipelines 6200 12345 900"]);
+            assert_eq!(taken.played_secs(end), None, "{first}");
+        }
+        let (_, taken) = played(Kind::Play, &[known, "@progress pipelines 6200 12345 900"]);
+        assert_eq!(taken.played_secs(end), None);
+        for nothing in [
+            "pipelines: the list was made before, nothing to make (12 ms)",
+            "12345 pipelines known, 12345 made before (a list), 0 bad; 0 to make, 14 processes",
+        ] {
+            let (_, taken) = played(Kind::Play, &[nothing]);
+            assert!(taken.played_secs(end).is_some_and(|secs| secs >= 590), "{nothing}");
+        }
+    }
+
+    /// The lines of a first start whose precompile made part of its list, then ended on `note`.
+    fn cut_short(note: &str) -> [&str; 5] {
+        cut_short_after(PRECOMPILE_NOTES[0], note)
+    }
+
+    /// first_start.rs `ensure`'s notes that start a precompile (made-up endings): the first one with this list, the
+    /// one made again (a new driver, among others), and the one for pipelines the game met while playing.
+    const PRECOMPILE_NOTES: [&str; 3] = [
+        "First start with this pipeline list: every pipeline is made now.",
+        "The pipeline list's precompile runs again (made here for another driver).",
+        "pipelines: the game met pipelines while playing that are not made yet: 12",
+    ];
+
+    /// [`cut_short`] after the note `first` (one of [`PRECOMPILE_NOTES`]).
+    fn cut_short_after<'a>(first: &'a str, note: &'a str) -> [&'a str; 5] {
+        [
+            first,
+            "12345 pipelines known, 0 made before (a list), 0 bad; 12345 to make, 14 processes",
+            "@progress pipelines 6200 12345 900",
+            "6200 made in 700 s (3 have no host pipeline, 0 ended their process); ms each: median 4.0",
+            note,
+        ]
+    }
+
+    /// first_start.rs `note_end`'s two notes when a first start's precompile did not make its list.
+    const NOT_MADE: [&str; 2] = [
+        "The pipeline list's precompile failed (3 pipelines not made); the next start tries again.",
+        "The pipeline list's precompile was stopped: the next start goes on.",
+    ];
+
+    /// A first start whose precompile failed or was stopped: its note ends the precompile (the game goes on: the
+    /// interface stops saying compiling, and a crash after the title's first frame does not count the precompile as
+    /// played), but nothing is marked made.
+    #[test]
+    fn a_failed_or_stopped_first_start_ends_at_its_note_with_nothing_made() {
+        for note in NOT_MADE {
+            let (got, _) = played(Kind::Play, &cut_short(note));
+            assert_eq!(marked_and_from(&got), (vec![false; 5], vec![0, 0, 0, 0, 5]), "{note}");
+            assert_eq!(got[4].0, Some((String::new(), None, None)), "{note}");
+        }
+    }
+
+    /// Compile only and PC SETUP's Compile now (Prepare shaders) run the same first-start step: the record is marked
+    /// made when the list is made (not at the summary, before the pipeline-blob step), and its "" changes nothing on
+    /// screen (the interface reads "" under PLAY only).
+    #[test]
+    fn a_compile_only_run_marks_the_pipelines_made_when_the_list_is_made() {
+        let (got, _) = played(Kind::Shaders, &FIRST_START_TO_ITS_END);
+        let (marked, _) = marked_and_from(&got);
+        assert_eq!(marked, [false, false, false, false, false, false, false, false, true]);
+        assert_eq!(got[4].0, Some(("@pipelines 0".to_owned(), Some(12345), Some(12345))));
+        assert_eq!(got[8].0, Some((String::new(), None, None)));
+    }
+
+    /// A Compile only run that finds the list made before marks the record (the check line).
+    #[test]
+    fn a_compile_only_run_with_nothing_to_make_marks_the_pipelines_made() {
+        let (got, _) = played(Kind::Shaders, &["pipelines: the list was made before, nothing to make (12 ms)"]);
+        assert!(got[0].2);
+    }
+
+    /// A Compile only run whose precompile failed or was stopped before the list was made marks nothing.
+    #[test]
+    fn a_compile_only_run_failed_or_stopped_marks_nothing() {
+        for note in NOT_MADE {
+            let (got, _) = played(Kind::Shaders, &cut_short(note));
+            assert!(got.iter().all(|(_, _, marked, _)| !marked), "{note}");
+        }
+    }
+
+    /// A run whose leonida.exe exited with `code` (nothing else said).
+    fn exited(code: u32) -> RunReport {
+        #[cfg(windows)]
+        let exit = std::os::windows::process::ExitStatusExt::from_raw(code);
+        #[cfg(unix)]
+        let exit = std::os::unix::process::ExitStatusExt::from_raw((code as i32) << 8);
+        RunReport { exit, unknown_prepare: false, compatibility_mode: false, panic: None, fault: Vec::new() }
+    }
+
+    /// What a run of `kind` whose leonida.exe said `lines` then exited with code 0 says at its end (`cancelled`: the
+    /// player stopped it), and whether the run is a failed one.
+    fn end_after(kind: Kind, lines: &[&str], cancelled: bool) -> (String, bool) {
+        let (_, taken) = played(kind, lines);
+        let temp = tempfile::tempdir().unwrap();
+        let mut status = active(kind);
+        let message = run_end(kind, cancelled, Ok(exited(0)), taken.unmade, &mut status, temp.path(), temp.path());
+        (message, status.failed)
+    }
+
+    /// first_start.rs's note when the list failed twice before: no precompile runs.
+    const GAVE_UP: &str = "The pipeline list's precompile failed twice on this PC: the game starts without it (some pipelines are made while playing).";
+
+    /// first_start.rs's notes when the list's precompile could not be set up (`ensure`) or its process not started
+    /// (`start_and_wait`, PLAY's own), with made-up reasons: no precompile ran, the game starts without it.
+    const NOT_STARTED: [&str; 2] = [
+        "The pipeline list's precompile could not be set up (no sample device); the game starts without it.",
+        "The pipeline list's precompile could not be started (sample error); the game starts without it.",
+    ];
+
+    /// Compile only and Compile now whose first start left the list unmade: leonida.exe exits well all the same, and
+    /// the end says how (failed, stopped, given up) in place of "finished". It is not a failed run: nothing crashed,
+    /// and a stop is not a failure.
+    #[test]
+    fn a_compile_only_run_that_left_the_list_unmade_ends_saying_how() {
+        assert_eq!(end_after(Kind::Shaders, &cut_short(NOT_MADE[0]), false), (SHADERS_FAILED.to_owned(), false));
+        assert_eq!(end_after(Kind::Shaders, &cut_short(NOT_MADE[1]), false), (SHADERS_STOPPED.to_owned(), false));
+        // Given up: it says what makes the game try again (first_start.rs returns before any precompile until the list's
+        // id changes: the driver, the pipeline list; or the note goes with the shader cache).
+        let gave_up = "Prepare Shaders ended: the pipeline list's precompile failed twice on this PC; it is not tried \
+                       again until the driver or the pipeline list changes, or the shader cache is cleared";
+        assert_eq!(end_after(Kind::Shaders, &[GAVE_UP], false), (gave_up.to_owned(), false));
+        let not_started = "Prepare Shaders ended: the pipeline list's precompile could not start";
+        for note in NOT_STARTED {
+            assert_eq!(end_after(Kind::Shaders, &[note], false), (not_started.to_owned(), false), "{note}");
+        }
+    }
+
+    /// A Compile only run that made the list still says it finished, and one the player stopped says so first.
+    #[test]
+    fn a_compile_only_run_that_made_the_list_or_that_the_player_stopped_ends_as_before() {
+        let finished = ("Prepare Shaders finished".to_owned(), false);
+        assert_eq!(end_after(Kind::Shaders, &FIRST_START_TO_ITS_END, false), finished);
+        assert_eq!(end_after(Kind::Shaders, &cut_short(NOT_MADE[0]), true), ("Operation canceled".to_owned(), false));
+    }
+
+    /// PLAY keeps its own end: after the note the game ran (the precompile's word stays in the Output panel).
+    #[test]
+    fn a_play_run_whose_first_start_left_the_list_unmade_ends_as_play() {
+        for lines in [&cut_short(NOT_MADE[0])[..], &[GAVE_UP], &NOT_STARTED[..1], &NOT_STARTED[1..]] {
+            assert_eq!(end_after(Kind::Play, lines, false), ("Play finished".to_owned(), false));
+        }
+    }
+
+    /// A Compile only run starts no game: PLAY's times (the game's start and end) are not taken.
+    #[test]
+    fn a_compile_only_run_never_takes_plays_times() {
+        let (_, mut taken) = played(Kind::Shaders, &MADE_UP_FIRST_START);
+        assert!(!taken.time(true, 1_000));
+        assert!(!taken.time(false, 2_000));
+        let record = taken.record.map(|(_, record)| record).unwrap_or_default();
+        assert_eq!((record.last_start_at, record.last_stop_at), (None, None));
+        // PLAY takes them.
+        let (_, mut taken) = played(Kind::Play, &MADE_UP_FIRST_START);
+        assert!(taken.time(true, 1_000));
+        let record = taken.record.map(|(_, record)| record).unwrap_or_default();
+        assert_eq!(record.last_start_at, Some(1_000));
+    }
+
+    /// A first start to its end, with made-up counts: 61234 pipelines made in 845 s, their blobs kept in 21 s.
+    const MADE_UP_FIRST_START: [&str; 7] = [
+        "First start with this pipeline list: every pipeline is made now.",
+        "@progress shaders 3000 3000 0",
+        "61234 pipelines known, 0 made before (a list), 0 bad; 61234 to make, 8 processes",
+        "@progress pipelines 61234 61234 0",
+        "61234 made in 845 s (2 have no host pipeline, 0 ended their process); ms each: median 3.0",
+        "61234 of 61234 kept as pipeline blobs, in 21 s",
+        "The pipeline list is made: later starts make only what is missing.",
+    ];
+
+    /// An older record, with made-up counts and times: 1234 pipelines, a first preparation of 1000 s that ended at 100,
+    /// a game from 500 to 600.
+    fn older_record() -> stats::Stats {
+        stats::Stats {
+            known: Some(1234),
+            made_before: Some(1234),
+            bad: Some(0),
+            ready: Some(1234),
+            last_check_secs: Some(3.0),
+            last_full_precompile_secs: Some(1000.0),
+            last_full_precompile_at: Some(100),
+            last_full_precompile_made: Some(1234),
+            last_start_at: Some(500),
+            last_stop_at: Some(600),
+            prepared_for: None,
+        }
+    }
+
+    /// A Compile only run records the precompile it ran, as a PLAY whose first start said the same lines does: the
+    /// pipelines known and ready, how long the whole precompile took and when it ended. An older record's counts and
+    /// first preparation are replaced (PC SETUP's Shaders row reads them); PLAY's times, from an earlier game, stay.
+    #[test]
+    fn a_compile_only_run_records_the_precompile_it_ran() {
+        let older = older_record();
+        let record = |kind| played_over(kind, &older, &MADE_UP_FIRST_START).1.record.map(|(_, record)| record);
+        let compiled = record(Kind::Shaders).unwrap_or_default();
+        assert_eq!((compiled.known, compiled.made_before, compiled.ready), (Some(61234), Some(0), Some(61234)));
+        assert_eq!((compiled.last_full_precompile_secs, compiled.last_full_precompile_made), (Some(845.0), Some(61234)));
+        assert!(compiled.last_full_precompile_at.is_some_and(|at| at > 100), "{compiled:?}");
+        assert_eq!((compiled.last_start_at, compiled.last_stop_at), (Some(500), Some(600)));
+        assert!(compiled.prepared_for.is_some());
+        // The same as PLAY's first start over the same lines (its game's times come later, from `time`); the ends'
+        // Unix times are left out (the two runs may straddle a second).
+        let without_end = |record: stats::Stats| stats::Stats { last_full_precompile_at: None, ..record };
+        assert_eq!(without_end(compiled), without_end(record(Kind::Play).unwrap_or_default()));
+    }
+
+    /// A first start cut short prints its summary ("6200 made in 700 s") before its failed or stopped note: the summary
+    /// is not the full precompile, and its count is not the pipelines ready. PLAY and Compile only keep the older
+    /// record's pipelines ready and first preparation (PC SETUP's Shaders row reads them), whichever note started the
+    /// precompile (the first with this list, a new driver's, one for pipelines met while playing); a whole first start
+    /// records them when its list is made, not at its summary (nothing is saved or told there).
+    #[test]
+    fn a_first_start_cut_short_keeps_the_older_pipelines_ready_and_first_preparation() {
+        let older = older_record();
+        let kept = |record: &stats::Stats| {
+            let full = (record.last_full_precompile_secs, record.last_full_precompile_at, record.last_full_precompile_made);
+            (record.ready, full)
+        };
+        for kind in [Kind::Play, Kind::Shaders] {
+            for (first, note) in PRECOMPILE_NOTES.iter().flat_map(|first| NOT_MADE.map(|note| (*first, note))) {
+                let (_, taken) = played_over(kind, &older, &cut_short_after(first, note));
+                let record = taken.record.map(|(_, record)| record).unwrap_or_default();
+                assert_eq!(kept(&record), kept(&older), "{kind:?}: {first} / {note}");
+            }
+            let (got, taken) = played_over(kind, &older, &MADE_UP_FIRST_START);
+            assert!(!got[4].1, "{kind:?}: the summary is saved");
+            let record = taken.record.map(|(_, record)| record).unwrap_or_default();
+            assert_eq!((record.ready, record.last_full_precompile_secs), (Some(61234), Some(845.0)), "{kind:?}");
+            assert_eq!(record.last_full_precompile_made, Some(61234), "{kind:?}");
+            assert!(record.last_full_precompile_at.is_some_and(|at| at > 100), "{kind:?}: {record:?}");
+        }
+    }
+
+    /// first_start.rs `ensure`'s notes after which no precompile runs (nothing to make, given up, not set up, not
+    /// started), or none yet (another first start is making the folder's pipelines: this one waits for it).
+    const NO_PRECOMPILE_NOTES: [&str; 5] = [
+        "pipelines: the list was made before, nothing to make (12 ms)",
+        GAVE_UP,
+        NOT_STARTED[0],
+        NOT_STARTED[1],
+        "Another first start is making this folder's pipelines: this one waits for it.",
+    ];
+
+    /// The record after a run of `kind`'s `lines` over [`older_record`].
+    fn record_after(kind: Kind, lines: &[&str]) -> stats::Stats {
+        played_over(kind, &older_record(), lines).1.record.map(|(_, record)| record).unwrap_or_default()
+    }
+
+    /// A note after which no precompile runs holds nothing: a precompile's line after it (none comes today) is taken at
+    /// once, not held for an end that never comes. One that waits for another first start still lets the first start
+    /// that may follow hold its values.
+    #[test]
+    fn a_note_that_starts_no_precompile_holds_nothing() {
+        let known = "12345 pipelines known, 0 made before (a list), 0 bad; 12345 to make, 14 processes";
+        let summary = "6200 made in 700 s (3 have no host pipeline, 0 ended their process); ms each: median 4.0";
+        for kind in [Kind::Play, Kind::Shaders] {
+            for note in NO_PRECOMPILE_NOTES {
+                let record = record_after(kind, &[note, known, summary]);
+                assert_eq!((record.known, record.ready), (Some(12345), Some(6200)), "{kind:?}: {note}");
+            }
+            let waited = [NO_PRECOMPILE_NOTES[4]].into_iter().chain(cut_short(NOT_MADE[0])).collect::<Vec<_>>();
+            assert_eq!(record_after(kind, &waited).ready, older_record().ready, "{kind:?}: waited");
+        }
+    }
+
+    /// Once the run's precompile reached its end, nothing is held again: a line after "The pipeline list is made" is
+    /// taken at once, also after a repeated first-start note.
+    #[test]
+    fn after_its_end_a_first_start_holds_nothing_again() {
+        let summary = "6200 made in 700 s (3 have no host pipeline, 0 ended their process); ms each: median 4.0";
+        for kind in [Kind::Play, Kind::Shaders] {
+            let lines = [
+                PRECOMPILE_NOTES[0],
+                "12345 pipelines known, 0 made before (a list), 0 bad; 12345 to make, 14 processes",
+                "The pipeline list is made: later starts make only what is missing.",
+                PRECOMPILE_NOTES[0],
+                summary,
+            ];
+            assert_eq!(record_after(kind, &lines).ready, Some(6200), "{kind:?}");
+        }
+    }
+
+    /// What `prepare_state` says after a run of `kind`'s `lines` over the launcher's record `record`, for the identity
+    /// the run read; a PLAY run has taken the game's start time first, as a real one does.
+    fn prepared_after(kind: Kind, record: &stats::Stats, lines: &[&str]) -> stats::PrepareState {
+        let (_, taken) = played_from(kind, record, lines, true);
+        stats::prepare_state(&taken.record.map(|(_, record)| record).unwrap_or_default(), &identity())
+    }
+
+    /// On a fresh install (no record yet), a first start that never reported its list made leaves no count behind, so
+    /// PLAY and PC SETUP still say the pipelines are not compiled (and offer Compile only): whether it was cancelled
+    /// (its process ended after the known line or after its summary, with no note), failed or was stopped, whichever
+    /// note started it, for PLAY and Compile only alike. One that made its list is prepared. An older launcher's record
+    /// (counts and a game's start, nothing on what they were made for) stays unknown, also after a first start cut
+    /// short.
+    #[test]
+    fn a_first_start_that_never_made_its_list_leaves_a_fresh_install_not_compiled() {
+        use stats::PrepareState::{NotPrepared, Prepared, Unknown};
+        let empty = stats::Stats::default();
+        for kind in [Kind::Play, Kind::Shaders] {
+            for first in PRECOMPILE_NOTES {
+                let (failed, stopped) = (cut_short_after(first, NOT_MADE[0]), cut_short_after(first, NOT_MADE[1]));
+                for lines in [&failed[..2], &failed[..4], &failed[..], &stopped[..]] {
+                    assert_eq!(prepared_after(kind, &empty, lines), NotPrepared, "{kind:?}: {lines:?}");
+                }
+            }
+            let failed = cut_short(NOT_MADE[0]);
+            assert_eq!(prepared_after(kind, &empty, &MADE_UP_FIRST_START), Prepared, "{kind:?}");
+            assert_eq!(prepared_after(kind, &older_record(), &failed), Unknown, "{kind:?}");
+        }
+        assert_eq!(stats::prepare_state(&older_record(), &identity()), Unknown);
+    }
+
+    /// A first start that finds nothing to make (its list made here for another driver, every blob still there) still
+    /// has its summary and pipeline-blob step: "0 to make" is not its end either.
+    #[test]
+    fn a_first_start_with_nothing_to_make_ends_when_the_list_is_made() {
+        let run = [
+            "The pipeline list's precompile runs again (made here for another driver).",
+            "@progress shaders 54321 54321 0",
+            "12345 pipelines known, 12345 made before (a list), 0 bad; 0 to make, 14 processes",
+            "0 made in 0 s (0 have no host pipeline, 0 ended their process); ms each: median 0.0",
+            "12345 pipelines through the pipeline blobs (kept there, or passed over: kept already)",
+            "The pipeline list is made: later starts make only what is missing.",
+        ];
+        let shown = statuses(Kind::Play, &run);
+        assert_eq!(
+            shown[2..],
+            [
+                Some(("@pipelines 0".to_owned(), Some(0), Some(0))),
+                Some(("@pipelines 0".to_owned(), Some(0), Some(0))),
+                None,
+                Some((String::new(), None, None)),
+            ]
+        );
+        assert_eq!(marks(&run), [false, false, false, false, false, true]);
+    }
+
+    #[test]
+    fn outside_a_first_start_the_summary_still_ends_the_precompile_and_marks_it() {
+        let warm = [
+            "12345 pipelines known, 0 made before (a list), 0 bad; 12345 to make, 14 processes",
+            "@progress pipelines 12345 12345 0",
+            "12345 made in 678 s (3 have no host pipeline, 0 ended their process); ms each: median 4.0",
+            "12345 pipelines through the pipeline blobs (kept there, or passed over: kept already)",
+        ];
+        assert_eq!(
+            statuses(Kind::Play, &warm),
+            vec![
+                Some(("@pipelines 0".to_owned(), Some(0), Some(12345))),
+                Some(("@pipelines 0".to_owned(), Some(12345), Some(12345))),
+                Some((String::new(), None, None)),
+                None,
+            ]
+        );
+        assert_eq!(marks(&warm), [false, false, true, false]);
+        // Prepare shaders without a first-start note (an older build): its summary stays the end.
+        assert_eq!(statuses(Kind::Shaders, &warm)[2], Some((String::new(), None, None)));
+    }
+
+    /// Outside a first start the summary ends the precompile, but it marks the pipelines made only when its counts
+    /// make the list as the game counts it (warm.rs `ended`: no planned pipeline left unanswered; one with no host
+    /// pipeline is among those made, one that ended its process is answered too): what was made plus what ended its
+    /// process reaches the known line's "to make". A summary short of it (a round whose processes ended early, an
+    /// interrupted precompile: both print their summary) marks nothing, and neither does one with no known line before
+    /// it (nothing to compare with). "Nothing to make" and the check line still mark.
+    #[test]
+    fn outside_a_first_start_a_summary_marks_made_only_when_its_count_makes_the_list() {
+        let known = "12345 pipelines known, 0 made before (a list), 0 bad; 12345 to make, 14 processes";
+        let short = "6200 made in 700 s (3 have no host pipeline, 0 ended their process); ms each: median 4.0";
+        let whole = "12343 made in 700 s (3 have no host pipeline, 2 ended their process); ms each: median 4.0";
+        assert_eq!(statuses(Kind::Play, &[known, short])[1], Some((String::new(), None, None)), "still the end");
+        assert_eq!(marks(&[known, short]), [false, false], "a short count");
+        assert_eq!(marks(&[known, whole]), [false, true], "made and ended their process: the list");
+        assert_eq!(marks(&[short]), [false], "no known line");
+        assert_eq!(marks(&[whole]), [false], "no known line");
+        let nothing = "12345 pipelines known, 12345 made before (a list), 0 bad; 0 to make, 14 processes";
+        assert_eq!(marks(&[nothing]), [true], "nothing to make");
+        assert_eq!(marks(&["pipelines: the list was made before, nothing to make (12 ms)"]), [true], "checked");
+        // The loop's step: the short summary still begins play, and the record is not marked made.
+        let (got, _) = played(Kind::Play, &[known, short]);
+        assert_eq!(marked_and_from(&got), (vec![false, false], vec![0, 2]));
+    }
+
+    /// A recorded first start (beta 01d606c54): leonida.exe writes the shaders' full
+    /// line three times (its last tick, its last file, then "the bar full"), then its pipeline list. Between them the
+    /// bar stays full on the shaders: no "" (to the interface: the game is playing) before the pipelines start.
+    #[test]
+    fn a_full_shader_bar_stays_on_the_shaders_until_the_pipelines_start() {
+        let got = statuses(
+            Kind::Play,
+            &[
+                "First start with this pipeline list: every pipeline is made now.",
+                "@progress shaders 53000 54321 2",
+                "@progress shaders 54321 54321 0",
+                "@progress shaders 54321 54321 0",
+                "@progress shaders 54321 54321 0",
+                "25689 shaders in the cache, 200 do not translate, 106 s",
+                "12345 pipelines known, 0 made before (a list), 0 bad; 12345 to make, 14 processes",
+            ],
+        );
+        let full = Some(("@shaders 0".to_owned(), Some(54321), Some(54321)));
+        assert_eq!(
+            got,
+            vec![
+                Some((
+                    "@note First start with this pipeline list: every pipeline is made now.".to_owned(),
+                    None,
+                    None
+                )),
+                Some(("@shaders 2".to_owned(), Some(53000), Some(54321))),
+                full.clone(),
+                full.clone(),
+                full,
+                None,
+                Some(("@pipelines 0".to_owned(), Some(0), Some(12345))),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_full_pipeline_bar_stays_on_the_pipelines_until_the_summary() {
+        let got = statuses(
+            Kind::Play,
+            &[
+                "@progress pipelines 12344 12345 1",
+                "@progress pipelines 12345 12345 0",
+                "12345 made in 678 s (3 have no host pipeline, 0 ended their process); ms each: median 4.0",
+            ],
+        );
+        assert_eq!(
+            got,
+            vec![
+                Some(("@pipelines 1".to_owned(), Some(12344), Some(12345))),
+                Some(("@pipelines 0".to_owned(), Some(12345), Some(12345))),
+                Some((String::new(), None, None)),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_precompiles_end_still_says_the_preparation_is_over() {
+        for end in [
+            "12345 made in 678 s (3 have no host pipeline, 0 ended their process); ms each: median 4.0",
+            "The pipeline list is made: later starts make only what is missing.",
+            "12345 pipelines known, 12345 made before (a list), 0 bad; 0 to make, 14 processes",
+        ] {
+            let got = statuses(Kind::Play, &["@progress pipelines 120 12345 340", end]);
+            assert_eq!(got[1], Some((String::new(), None, None)), "{end}");
+        }
+    }
+
+    /// A full bar is not the list made: the summary after it is (its count compared with the known line's).
+    #[test]
+    fn a_full_progress_line_does_not_mark_the_pipelines_made() {
+        assert_eq!(
+            marks(&[
+                "12345 pipelines known, 0 made before (a list), 0 bad; 12345 to make, 14 processes",
+                "@progress shaders 54321 54321 0",
+                "@progress pipelines 12345 12345 0",
+                "12345 made in 678 s (3 have no host pipeline, 0 ended their process); ms each: median 4.0",
+            ]),
+            [false, false, false, true]
+        );
+    }
+
+    #[test]
+    fn a_shader_preparation_shows_its_own_lines_and_play_does_not() {
+        let lines = ["PROGRESS 4/12 compiling", "containers   10 (1 duplicates skipped)", "57 fps"];
+        assert_eq!(
+            statuses(Kind::Shaders, &lines),
+            vec![
+                Some(("PROGRESS 4/12 compiling".to_owned(), Some(4), Some(12))),
+                Some(("containers   10 (1 duplicates skipped)".to_owned(), Some(4), Some(12))),
+                None,
+            ]
+        );
+        assert_eq!(statuses(Kind::Play, &lines), vec![None, None, None]);
+    }
+
+    #[test]
         fn precompile_start_end_and_notes() {
-        let start = "94112 pipelines known, 36709 made before (a list), 0 bad; 94112 to make, 14 processes";
-        assert_eq!(precompile_start(start), Some(94112));
+        let start = "12400 pipelines known, 4000 made before (a list), 0 bad; 12400 to make, 14 processes";
+        assert_eq!(precompile_start(start), Some(12400));
         assert!(!precompile_end(start));
-        assert!(precompile_end("94112 pipelines known, 94112 made before (a list), 0 bad; 0 to make, 14 processes"));
-        assert!(precompile_end("94112 made in 377 s (3 have no host pipeline, 0 ended their process); ms each: 4"));
+        assert!(precompile_end("12400 pipelines known, 12400 made before (a list), 0 bad; 0 to make, 14 processes"));
+        assert!(precompile_end("12400 made in 91 s (3 have no host pipeline, 0 ended their process); ms each: 4"));
         assert!(precompile_end("The pipeline list is made: later starts make only what is missing."));
         assert!(!precompile_end("made in heaven"));
         assert!(!precompile_end("12 made in a hurry"));
@@ -1604,6 +2992,34 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         );
     }
 
+    /// A PLAY config on a temporary game folder, and the launcher folder to start it from.
+    fn play_config(temp: &Path) -> (Config, PathBuf) {
+        let root = temp.join("launcher");
+        let game = temp.join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                leonida_exe: root.join("leonida.exe"),
+                data_dir: temp.join("data"),
+                cache_dir: temp.join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        (config, root)
+    }
+
+    /// The value PLAY gives the game for `name`; None when it gives none (never set, or the launcher's own cleared).
+    fn passed(config: &Config, root: &Path, name: &str) -> Option<String> {
+        prepare_command(config, root, Kind::Play)
+            .unwrap()
+            .get_envs()
+            .find(|(key, _)| key.to_str() == Some(name))
+            .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+    }
+
     /// A launcher folder (`bin`, with shader-replace), a game folder with its executable and a data folder under
     /// `temp`, and the config naming them.
     fn fixture(temp: &Path) -> (PathBuf, PathBuf, PathBuf, Config) {
@@ -1636,6 +3052,49 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             .get_envs()
             .find(|(key, _)| key.to_str() == Some(name))
             .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+    }
+
+    #[test]
+    fn display_mode_is_passed_only_when_chosen_in_the_launcher() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut config, root) = play_config(temp.path());
+        // Game default: no variable, so the choice made in the game (F1, Alt+Enter) is kept.
+        assert_eq!(config.launch.display_mode, "default");
+        assert_eq!(passed(&config, &root, "LEONIDA_DISPLAY_MODE"), None);
+        for mode in ["borderless", "windowed"] {
+            config.launch.display_mode = mode.into();
+            assert_eq!(passed(&config, &root, "LEONIDA_DISPLAY_MODE").as_deref(), Some(mode));
+        }
+        // A value the launcher does not offer (a hand-edited file) is not passed.
+        config.launch.display_mode = "fullscreen".into();
+        assert_eq!(passed(&config, &root, "LEONIDA_DISPLAY_MODE"), None);
+    }
+
+    #[test]
+    fn hdr_is_passed_only_when_chosen_in_the_launcher() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut config, root) = play_config(temp.path());
+        assert_eq!(config.launch.hdr, "default");
+        assert_eq!(passed(&config, &root, "LEONIDA_HDR"), None);
+        for (hdr, value) in [("on", "1"), ("off", "0")] {
+            config.launch.hdr = hdr.into();
+            assert_eq!(passed(&config, &root, "LEONIDA_HDR").as_deref(), Some(value), "{hdr}");
+        }
+        config.launch.hdr = "1".into();
+        assert_eq!(passed(&config, &root, "LEONIDA_HDR"), None);
+    }
+
+    #[test]
+    fn the_players_raw_options_win_over_display_mode_and_hdr() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut config, root) = play_config(temp.path());
+        config.launch.advanced = "LEONIDA_DISPLAY_MODE=borderless; LEONIDA_HDR=0".into();
+        for (mode, hdr) in [("windowed", "on"), ("default", "default")] {
+            config.launch.display_mode = mode.into();
+            config.launch.hdr = hdr.into();
+            assert_eq!(passed(&config, &root, "LEONIDA_DISPLAY_MODE").as_deref(), Some("borderless"), "{mode}");
+            assert_eq!(passed(&config, &root, "LEONIDA_HDR").as_deref(), Some("0"), "{hdr}");
+        }
     }
 
     #[test]
@@ -1756,27 +3215,131 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         let child = question_env(&config, &root).unwrap();
         assert_eq!(tree(temp.path()), before, "a question leaves the folders as they were");
         // env_value, not get_envs: a LEONIDA_ variable of this machine's own is listed there too, as removed.
-        assert_eq!(env_value(&child, "LEONIDA_MNK_BINDINGS"), None, "no bindings.ini to name");
         assert_eq!(
             env_value(&child, "LEONIDA_MFG_UNLOCKER"),
             Some(root.join("mfg").join("MFGUnlocker.dll").to_string_lossy().into_owned()),
             "the same unlocker as PLAY"
         );
 
-        // An existing bindings.ini is named, as PLAY names it.
-        fs::write(data.join("bindings.ini"), b"").unwrap();
-        let child = question_env(&config, &root).unwrap();
-        assert_eq!(
-            env_value(&child, "LEONIDA_MNK_BINDINGS"),
-            Some(data.join("bindings.ini").to_string_lossy().into_owned())
-        );
-        fs::remove_file(data.join("bindings.ini")).unwrap();
-
         // PLAY itself still makes what the game needs.
         prepare_env(&config, &root, Kind::Play).unwrap();
-        assert!(game.join("bindings.ini").is_file());
         assert!(root.join(MFG_UI_INI).is_file());
         assert!(temp.path().join("cache").is_dir());
+    }
+
+    /// The keys are set in the game's own menu (F1), which keeps them in controls.ini: PLAY and the questions make no
+    /// bindings.ini and name none, not even one that is there from an older launcher.
+    #[test]
+    fn play_makes_and_names_no_bindings_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("bin");
+        let game = temp.path().join("game");
+        let data = temp.path().join("data");
+        for dir in [&game, &data, &root.join("shader-replace")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let config = Config {
+            paths: config::Paths {
+                game_dir: game.clone(),
+                leonida_exe: root.join("leonida.exe"),
+                data_dir: data.clone(),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let play = prepare_env(&config, &root, Kind::Play).unwrap();
+        assert!(!game.join("bindings.ini").exists(), "PLAY makes no bindings.ini");
+        assert!(!data.join("bindings.ini").exists(), "PLAY makes no bindings.ini");
+        assert_eq!(env_value(&play, "LEONIDA_MNK_BINDINGS"), None);
+
+        fs::write(data.join("bindings.ini"), b"").unwrap();
+        fs::write(game.join("bindings.ini"), b"").unwrap();
+        assert_eq!(env_value(&prepare_env(&config, &root, Kind::Play).unwrap(), "LEONIDA_MNK_BINDINGS"), None);
+        assert_eq!(env_value(&question_env(&config, &root).unwrap(), "LEONIDA_MNK_BINDINGS"), None);
+    }
+
+    /// A LEONIDA_CACHE_DIR typed in the advanced options wins over the configured cache folder, as PLAY passes them
+    /// last: it is the folder the run uses, the one its record is marked for and the one the pipelines' state is read
+    /// in. A name PLAY would not pass (not upper case) changes nothing.
+    #[test]
+    fn the_cache_folder_of_a_run_is_the_one_typed_in_the_advanced_options() {
+        let mut config = Config::default();
+        config.paths.cache_dir = PathBuf::from(r"C:\cache");
+        assert_eq!(run_cache_dir(&config), PathBuf::from(r"C:\cache"));
+        config.launch.advanced = r"LEONIDA_X=1; LEONIDA_CACHE_DIR=D:\other cache".to_owned();
+        assert_eq!(run_cache_dir(&config), PathBuf::from(r"D:\other cache"));
+        config.launch.advanced = r"leonida_cache_dir=D:\wrong".to_owned();
+        assert_eq!(run_cache_dir(&config), PathBuf::from(r"C:\cache"));
+    }
+
+    /// An empty LEONIDA_CACHE_DIR typed in the advanced options counts as unset: the run uses the configured folder,
+    /// PLAY passes that one (not an empty value, with which the game would pick its own default folder), and the
+    /// pipelines' state is read there.
+    #[test]
+    fn an_empty_cache_folder_in_the_advanced_options_counts_as_unset() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("bin");
+        let game = temp.path().join("game");
+        let data = temp.path().join("data");
+        for dir in [&game, &data, &root.join("shader-replace")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let cache = temp.path().join("cache");
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                leonida_exe: root.join("leonida.exe"),
+                data_dir: data,
+                cache_dir: cache.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for typed in ["LEONIDA_CACHE_DIR=", "LEONIDA_CACHE_DIR=D:\\x; LEONIDA_CACHE_DIR=\"\""] {
+            config.launch.advanced = typed.to_owned();
+            assert_eq!(run_cache_dir(&config), cache, "{typed}");
+            for kind in [Kind::Play, Kind::Shaders] {
+                let child = prepare_env(&config, &root, kind).unwrap();
+                assert_eq!(
+                    env_value(&child, "LEONIDA_CACHE_DIR"),
+                    Some(cache.to_string_lossy().into_owned()),
+                    "{typed} {kind:?}"
+                );
+            }
+        }
+    }
+
+    /// Compile only fills the cache PLAY reads: with a LEONIDA_CACHE_DIR typed in the advanced options, both runs get it.
+    #[test]
+    fn compile_only_uses_the_cache_folder_play_uses() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("bin");
+        let game = temp.path().join("game");
+        let data = temp.path().join("data");
+        let other = temp.path().join("other cache");
+        for dir in [&game, &data, &root.join("shader-replace")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                leonida_exe: root.join("leonida.exe"),
+                data_dir: data,
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        config.launch.advanced = format!("LEONIDA_CACHE_DIR={}", other.display());
+        for kind in [Kind::Play, Kind::Shaders] {
+            let child = prepare_env(&config, &root, kind).unwrap();
+            assert_eq!(env_value(&child, "LEONIDA_CACHE_DIR"), Some(other.to_string_lossy().into_owned()), "{kind:?}");
+        }
     }
 
     #[test]
@@ -1833,7 +3396,9 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
 /// tests fails.
 #[cfg(test)]
 mod launcher_contract {
-    use super::{first_start_note, precompile_end, precompile_progress, precompile_start};
+    use super::{
+        Unmade, first_start_note, list_not_made, precompile_end, precompile_progress, precompile_start, unmade,
+    };
 
     #[test]
     fn the_progress_line_is_read() {
@@ -1849,21 +3414,21 @@ mod launcher_contract {
 
     #[test]
     fn the_known_line_is_read_and_counts_what_is_left() {
-        let line = "94112 pipelines known, 36709 made before (a list), 0 bad; 57403 to make, 14 processes";
-        assert_eq!(precompile_start(line), Some(57403));
-        let done = "94112 pipelines known, 94112 made before (a list), 0 bad; 0 to make, 14 processes";
+        let line = "12400 pipelines known, 4000 made before (a list), 0 bad; 8400 to make, 14 processes";
+        assert_eq!(precompile_start(line), Some(8400));
+        let done = "12400 pipelines known, 12400 made before (a list), 0 bad; 0 to make, 14 processes";
         assert_eq!(precompile_start(done), Some(0));
     }
 
     #[test]
     fn the_summary_line_ends_a_precompile() {
         assert!(precompile_end(
-            "94112 made in 377 s (3 have no host pipeline, 0 ended their process); ms each: median 4.0"
+            "12400 made in 91 s (3 have no host pipeline, 0 ended their process); ms each: median 4.0"
         ));
         // Written by warm.rs, but no launcher parser reads it today: kept
         // false here so that adding a reader is a visible change on both sides.
         assert!(!precompile_end(
-            "90000 of 94112 kept as pipeline blobs, in 36 s"
+            "12000 of 12400 kept as pipeline blobs, in 36 s"
         ));
         assert!(precompile_end(
             "The pipeline list is made: later starts make only what is missing."
@@ -1878,5 +3443,163 @@ mod launcher_contract {
         assert!(first_start_note(
             "pipelines: the list was made before, nothing to make (605 ms)"
         ));
+    }
+
+    /// The first start's notes when its precompile failed or was stopped
+    /// (first_start.rs `note_end`, pinned by `the_failed_note_is_the_one_the_launcher_reads`
+    /// and `the_stopped_note_is_the_one_the_launcher_reads`): `list_not_made`
+    /// reads both. The gave-up note and the "runs again" note are not ends.
+    #[test]
+    fn the_failed_and_stopped_notes_are_read() {
+        assert!(list_not_made(
+            "The pipeline list's precompile failed (3 pipelines not made); the next start tries again."
+        ));
+        assert!(list_not_made(
+            "The pipeline list's precompile was stopped: the next start goes on."
+        ));
+        assert!(!list_not_made(
+            "The pipeline list's precompile failed twice on this PC: the game starts without it."
+        ));
+        assert!(!list_not_made(
+            "The pipeline list's precompile runs again (made here for another driver)."
+        ));
+    }
+
+    /// The first start's notes that leave the list unmade (the failed and
+    /// stopped notes, and the gave-up note pinned by
+    /// `the_other_first_start_notes_are_the_ones_the_launcher_reads`): `unmade`
+    /// reads each, and a Prepare shaders run ends saying which.
+    #[test]
+    fn the_notes_that_leave_the_list_unmade_are_read() {
+        assert_eq!(
+            unmade("The pipeline list's precompile failed (3 pipelines not made); the next start tries again."),
+            Some(Unmade::Failed)
+        );
+        assert_eq!(
+            unmade("The pipeline list's precompile was stopped: the next start goes on."),
+            Some(Unmade::Stopped)
+        );
+        assert_eq!(
+            unmade("The pipeline list's precompile failed twice on this PC: the game starts without it (some pipelines are made while playing)."),
+            Some(Unmade::GaveUp)
+        );
+        assert_eq!(unmade("The pipeline list's precompile runs again (made here for another driver)."), None);
+        assert_eq!(unmade("The pipeline list is made: later starts make only what is missing."), None);
+    }
+
+    /// The first start's notes when no precompile ran because it could not
+    /// be set up (first_start.rs `ensure`) or its process not started
+    /// (`start_and_wait`), with made-up reasons (pinned by
+    /// `the_could_not_be_set_up_note_is_the_one_the_launcher_reads` and
+    /// `the_could_not_be_started_note_is_the_one_the_launcher_reads`):
+    /// `unmade` reads both (a Prepare shaders run ends saying it could not
+    /// start), and neither is the end of a precompile.
+    #[test]
+    fn the_not_set_up_and_not_started_notes_are_read() {
+        for note in [
+            "The pipeline list's precompile could not be set up (no sample device); the game starts without it.",
+            "The pipeline list's precompile could not be started (sample error); the game starts without it.",
+        ] {
+            assert_eq!(unmade(note), Some(Unmade::NotStarted), "{note}");
+            assert!(!list_not_made(note), "{note}");
+        }
+    }
+}
+
+/// How a run's end is told (`run_end`) and where its precompile ends (`precompile_end`, `first_start_note`): rules
+/// a test in the module above does not reach.
+#[cfg(all(test, windows))]
+mod run_end_and_precompile_lines {
+    use std::os::windows::process::ExitStatusExt;
+
+    use super::*;
+
+    /// A run that ended with the exit code `code`, with the panic `panic` in its output.
+    fn ended(code: u32, panic: Option<&str>) -> Result<RunReport> {
+        Ok(RunReport {
+            exit: ExitStatus::from_raw(code),
+            unknown_prepare: false,
+            compatibility_mode: false,
+            panic: panic.map(str::to_owned),
+            fault: Vec::new(),
+        })
+    }
+
+    /// The status of a run of `kind`, `active` or not, before anything set it.
+    fn fresh(kind: Kind, active: bool) -> Status {
+        Status {
+            kind,
+            active,
+            message: String::new(),
+            done: None,
+            total: None,
+            failed: false,
+            diagnostic: false,
+            reason: None,
+            played_secs: None,
+        }
+    }
+
+    /// The status `run_end` leaves for a run of `kind` that ended with `code` and `panic`.
+    fn after(kind: Kind, code: u32, panic: Option<&str>) -> Status {
+        let temp = tempfile::tempdir().unwrap();
+        let mut status = fresh(kind, false);
+        run_end(kind, false, ended(code, panic), None, &mut status, temp.path(), temp.path());
+        status
+    }
+
+    /// A Rust panic in the run's output wins over its exit code: the reason is the internal error.
+    #[test]
+    fn a_failed_run_that_panicked_ends_as_an_internal_error() {
+        let panic = Some("panicked at src/main.rs:1:1: boom");
+        for kind in [Kind::Play, Kind::Shaders] {
+            let status = after(kind, 0xC000_0005, panic);
+            assert!(status.failed, "{kind:?}");
+            assert_eq!(status.reason, Some(CrashReason::InternalError), "{kind:?}");
+            assert_eq!(after(kind, 0xC000_0005, None).reason, Some(CrashReason::AccessViolation), "{kind:?}");
+        }
+    }
+
+    /// The NVIDIA profile step's failures are worded from its message: failed, with no reason.
+    #[test]
+    fn a_failed_profile_step_has_no_reason() {
+        for code in [1, 2, 0xC000_0005] {
+            let status = after(Kind::Profile, code, None);
+            assert!(status.failed, "{code:#x}");
+            assert_eq!(status.reason, None, "{code:#x}");
+        }
+    }
+
+    /// A PLAY run's end gives the seconds played, counted from the precompile's end (from the start when it had
+    /// none); a Compile only run gives none.
+    #[test]
+    fn a_play_runs_end_counts_the_time_played_from_the_precompiles_end() {
+        let folder = tempfile::tempdir().unwrap();
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut status = fresh(Kind::Play, true);
+        let mut precompiled = Taken::new(Kind::Play, folder.path(), start);
+        let summary = "12345 made in 678 s (3 have no host pipeline, 0 ended their process); ms each: median 4.0";
+        precompiled.line(&mut status, at(5), summary);
+        assert_eq!(precompiled.played_secs(at(65)), Some(60));
+        assert_eq!(Taken::new(Kind::Play, folder.path(), start).played_secs(at(30)), Some(30));
+        assert_eq!(Taken::new(Kind::Shaders, folder.path(), start).played_secs(at(30)), None);
+    }
+
+    /// warm.rs writes the summary as `"{} made in {:.0} s ("` (a count, then whole seconds; the launcher contract on
+    /// the game's side pins it): a line without the count, or with seconds that are not whole, is not that summary.
+    #[test]
+    fn the_summary_needs_its_count_and_whole_seconds() {
+        assert!(precompile_end("12 made in 3 s (0 have no host pipeline, 0 ended their process); ms each: median 4.0"));
+        assert!(!precompile_end("pipelines made in 3 s (0 have no host pipeline, 0 ended their process)"));
+        assert!(!precompile_end("12 made in 3.5 s (0 have no host pipeline, 0 ended their process)"));
+    }
+
+    /// A first start's note is read at the start of the line (after its blanks), not anywhere in it.
+    #[test]
+    fn a_first_start_note_is_read_at_the_start_of_the_line_only() {
+        assert!(first_start_note("  The pipeline list is made: later starts make only what is missing."));
+        assert!(!first_start_note("INFO The pipeline list is made: later starts make only what is missing."));
+        assert!(!first_start_note("title said: First start with this pipeline list"));
     }
 }

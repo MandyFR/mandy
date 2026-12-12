@@ -97,6 +97,12 @@ pub fn read_optional(path: &Path) -> Result<String> {
     }
 }
 
+/// `bytes` without a leading UTF-8 BOM, which an editor may put at the start of a file it saves ("UTF-8 with BOM"): a
+/// JSON reader takes it for a value it does not expect. The launcher never writes one.
+pub fn without_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
+}
+
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     use std::io::Write;
     let parent = path

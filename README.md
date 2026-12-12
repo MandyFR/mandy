@@ -30,7 +30,8 @@ The configuration, folders and switches are described under [`docs/`](docs/).
   its `v1.3.0` release (`f2d29fe`), renamed. Used with its maintainer's written agreement.
 - **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GPL-3.0), by skuza: the desktop launcher in
   `launcher/` comes from its `v0.4.13` launcher, renamed and put in Mandy's look. Its fonts (Archivo) are under
-  the SIL Open Font License, kept beside them (`launcher/src/fonts/OFL.txt`).
+  the SIL Open Font License, kept beside them (`launcher/src/assets/fonts/OFL.txt`). The launcher's monospace font,
+  JetBrains Mono, is under the same license (`launcher/src/assets/fonts/OFL-JetBrainsMono.txt`).
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a

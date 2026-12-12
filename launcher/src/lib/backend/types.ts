@@ -1,0 +1,266 @@
+export type ProcessKind = 'play' | 'shaders' | 'profile'
+export type CrashReason =
+  'access_violation' | 'device_lost' | 'cpp_exception' | 'fail_fast' | 'internal_error' | 'unsupported_gpu' | 'other'
+export type PrepareState = 'prepared' | 'not_prepared' | 'new_driver' | 'unknown'
+
+export type Values = Record<string, string>
+
+export interface Paths {
+  gameDir: string
+  leonidaExe: string
+  dataDir: string
+  cacheDir: string
+  shaderReplace: string
+}
+
+export interface LaunchOptions {
+  console: string
+  resolution: string
+  skipIntro: boolean
+  streamBudget: number | null
+  cardBudget: number | null
+  ultimateEdition: boolean
+  viceCityPack: boolean
+  dlssPreset: string
+  dlssInt8: string
+  rt: string
+  mipBias: number | null
+  subrenderWorkers: number
+  lazyPipelines: boolean
+  ultrawide: boolean
+  dstorageCacheGb: number | null
+  useMfgUnlocker: boolean
+  mfgUnlocker: string
+  /** `default` (nothing passed: the game keeps its own choice, F1 or Alt+Enter), `borderless` or `windowed`. */
+  displayMode: string
+  /** `default` (nothing passed: the game decides), `on` or `off` (LEONIDA_HDR=1 or 0). */
+  hdr: string
+  /** Mandy's advanced options: LEONIDA_* variables, NAME=value separated by ; or new lines. */
+  advanced: string
+}
+
+export interface Theme {
+  preset: string
+  colors: Values
+}
+
+export interface Config {
+  paths: Paths
+  launch: LaunchOptions
+  theme: Theme
+  /** The launcher's language (en, fr, es, pt, de), "" to follow Windows'. */
+  language: string
+}
+
+export interface Definition {
+  key: string
+  label: string
+  description: string
+  choices: string[]
+  defaultDetail: string | null
+  advanced: boolean
+  launchOnly: boolean
+}
+
+export interface Bootstrap {
+  appVersion: string
+  config: Config
+  configPath: string
+  defaultLaunch: LaunchOptions
+  definitions: Definition[]
+  notice: string | null
+}
+
+export interface UpdateInfo {
+  currentVersion: string
+  latestVersion: string
+  updateAvailable: boolean
+  releaseName: string
+  releaseUrl: string
+  notes: string
+  assetUrl: string | null
+  assetSize: number | null
+  checksumsUrl: string | null
+  source?: string
+}
+
+export interface UpdateProgress {
+  stage: string
+  message: string
+  bytes: number
+  total: number | null
+}
+
+export interface Hardware {
+  gpu: string | null
+  vramBytes: number | null
+  logicalCores: number
+  os: string
+  /** The display driver's version (NVIDIA's own numbering on NVIDIA cards). */
+  driver?: string | null
+}
+
+/** The launcher's record of the last runs (launcher-stats.json, stats.rs): Unix times in seconds. */
+
+export interface LogLine {
+  source: string
+  text: string
+}
+
+export interface Package {
+  id: string
+  title: string
+  detail: string
+  folder: string
+  status: 'Verified' | 'Installed' | 'Missing'
+  missing: string[]
+  mismatched: string[]
+}
+
+export interface RuntimeProgress {
+  id: string
+  message: string
+  bytes: number
+  total: number | null
+}
+
+export interface PathCheckState {
+  state: 'ok' | 'missing' | 'optional' | 'error'
+  detail: string
+}
+
+/** A Mesuré / Attendu value: an English template, translated, then filled from `vars`. */
+export interface SetupFact {
+  text: string
+  vars: Record<string, string>
+}
+
+export interface SetupCheck {
+  id: string
+  title: string
+  status: 'ok' | 'warn' | 'bad' | 'info'
+  detail: string
+  fix?: string | null
+  admin: boolean
+  reboot: boolean
+  measured?: SetupFact | null
+  expected?: SetupFact | null
+}
+
+export interface SaveSource {
+  dataDir: string
+  label: string
+  slots: number
+  newest: number
+}
+
+/** A file of the game folder that does not match the package's manifest (diagnostics.rs). */
+export interface GameFileProblem {
+  name: string
+  kind: 'missing' | 'size' | 'changed' | 'unreadable'
+  found: number | null
+  expected: number
+}
+
+/** The full check's progress (`gamefiles-progress` events). */
+export interface GameFilesProgress {
+  doneFiles: number
+  totalFiles: number
+  doneBytes: number
+  totalBytes: number
+  file: string
+}
+
+/** The full check of the game's files: every SHA-256 against the manifest. */
+export interface GameFilesCheck {
+  state: 'ok' | 'bad' | 'cancelled' | 'noFolder'
+  total: number
+  problems: GameFileProblem[]
+  bytes: number
+  seconds: number
+  checkedAt: number
+}
+
+export interface SavedLogs {
+  path: string
+  warning: string | null
+}
+
+/** The pipelines on record were made for this exe, card and driver, in this cache folder (stats.rs `PreparedFor`). */
+export interface PreparedFor {
+  exeSha256: string
+  gpu: string
+  driver: string
+  /** The cache folder as configured; "" in records from before it was kept (and when none was configured). */
+  cacheDir: string
+}
+
+/** The launcher's record of the last runs (launcher-stats.json, stats.rs): Unix times in seconds. */
+export interface LauncherStats {
+  known?: number | null
+  madeBefore?: number | null
+  bad?: number | null
+  ready?: number | null
+  lastCheckSecs?: number | null
+  lastFullPrecompileSecs?: number | null
+  lastFullPrecompileAt?: number | null
+  lastFullPrecompileMade?: number | null
+  lastStartAt?: number | null
+  lastStopAt?: number | null
+  preparedFor: PreparedFor | null
+}
+
+/** A `process-status` event (process.rs `Status`). */
+export interface ProcessStatus {
+  kind: ProcessKind
+  active: boolean
+  message: string
+  done: number | null
+  total: number | null
+  failed: boolean
+  /** PLAY in diagnostic mode (device-removed data on; the logs folder opens at the end). */
+  diagnostic: boolean
+  /** Why a failed run ended; null otherwise. */
+  reason: CrashReason | null
+  /** PLAY only, set at every end: seconds played. */
+  playedSecs: number | null
+}
+
+/** `prepare_status`: whether the pipelines on record fit this exe, card and driver. */
+export interface PrepareStatus {
+  state: PrepareState
+}
+
+/** `leonida recommend`: one proposed setting beside what is set now. */
+export interface RecommendLine {
+  key: string
+  launcher_option: string | null
+  current: string
+  proposed: string
+  change: boolean
+  reason: string
+}
+
+/** `leonida recommend`: the settings that work best on this PC beside what is set now. */
+export interface RecommendReport {
+  new_install: boolean
+  answer: string | null
+  settings: RecommendLine[]
+  changes: number
+  hardware: { summary: string }
+}
+
+/** A tool found beside the game (an MFG Unlocker or OptiScaler). */
+export interface FgTool {
+  path: string
+  version: string | null
+}
+
+/** `leonida fg-tools --json`: what the game would find for frame generation and what it would do with it. */
+export interface FgTools {
+  card: string
+  mfg_unlocker: FgTool | null
+  optiscaler: FgTool | null
+  lines: { level: 'info' | 'warn'; text: string }[]
+  summary: string
+}

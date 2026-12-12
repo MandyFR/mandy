@@ -1,0 +1,467 @@
+import { beforeEach, describe, expect, test } from 'vitest'
+import type { Definition, Hardware, LaunchOptions, Package, Values } from '../backend/types'
+import {
+  advancedCacheDir,
+  advancedWrongParts,
+  applyMfgDefault,
+  autoInstallIds,
+  dlssFgStackState,
+  runtimeNeeded,
+  getFieldDimState,
+  isFieldModified,
+  isLaunchModified,
+  isNvidiaOrUnknown,
+  isRtx20or30,
+  isTitleModified,
+  mfgUnlockerWrites,
+  type RuleState,
+} from './rules'
+
+const defaultLaunch: LaunchOptions = {
+  console: 'series-s',
+  resolution: 'default',
+  skipIntro: true,
+  streamBudget: null,
+  cardBudget: null,
+  ultimateEdition: false,
+  viceCityPack: false,
+  dlssPreset: 'default',
+  dlssInt8: 'off',
+  rt: 'hardware',
+  mipBias: null,
+  subrenderWorkers: 8,
+  lazyPipelines: false,
+  ultrawide: false,
+  dstorageCacheGb: null,
+  useMfgUnlocker: false,
+  mfgUnlocker: '',
+  displayMode: 'default',
+  hdr: 'default',
+  advanced: '',
+}
+
+const def = (key: string, extra: Partial<Definition> = {}): Definition => ({
+  key,
+  label: key,
+  description: '',
+  choices: [],
+  defaultDetail: null,
+  advanced: false,
+  launchOnly: false,
+  ...extra,
+})
+
+function state(
+  launch: Partial<LaunchOptions> = {},
+  values: Record<string, string> = {},
+  definitions: Definition[] = [],
+): RuleState {
+  return { launch: { ...defaultLaunch, ...launch }, defaultLaunch, values, definitions }
+}
+
+const gpu = (name: string | null): Hardware => ({ gpu: name, vramBytes: null, logicalCores: 8, os: 'Windows' })
+
+describe('isTitleModified / isLaunchModified / isFieldModified', () => {
+  test('a title setting is modified when it is set to anything but default; absent is default', () => {
+    expect(isTitleModified({}, 'upscaler')).toBe(false)
+    expect(isTitleModified({ upscaler: 'default' }, 'upscaler')).toBe(false)
+    expect(isTitleModified({ upscaler: 'dlss' }, 'upscaler')).toBe(true)
+  })
+  test('a launch option is modified when it differs from the default launch options', () => {
+    expect(isLaunchModified(state().launch, defaultLaunch, 'console')).toBe(false)
+    expect(isLaunchModified(state({ console: 'series-x' }).launch, defaultLaunch, 'console')).toBe(true)
+    expect(isLaunchModified(state({ streamBudget: 2048 }).launch, defaultLaunch, 'streamBudget')).toBe(true)
+  })
+  test('resolution is always a launch option', () => {
+    const s = state({ resolution: '2560x1440' }, {}, [def('resolution', { launchOnly: true })])
+    expect(isFieldModified(s, 'resolution')).toBe(true)
+    expect(isFieldModified(state({}, { resolution: 'x' }, [def('resolution')]), 'resolution')).toBe(false)
+  })
+  test('a key with a definition that is not launch-only is a title setting', () => {
+    const s = state({}, { gamma: '12' }, [def('gamma')])
+    expect(isFieldModified(s, 'gamma')).toBe(true)
+    expect(isFieldModified(state({}, {}, [def('gamma')]), 'gamma')).toBe(false)
+  })
+  test('a launch-only definition, or no definition, falls to the launch options', () => {
+    expect(isFieldModified(state({ ultrawide: true }), 'ultrawide')).toBe(true)
+    expect(
+      isFieldModified(state({ skipIntro: false }, {}, [def('skipIntro', { launchOnly: true })]), 'skipIntro'),
+    ).toBe(true)
+  })
+})
+
+describe('dlssFgStackState', () => {
+  const pkg = (id: string, status: Package['status']): Package => ({
+    id,
+    title: id,
+    detail: '',
+    folder: '',
+    status,
+    missing: [],
+    mismatched: [],
+  })
+
+  test('not checked while there is no list', () => {
+    expect(dlssFgStackState(null)).toEqual({
+      checked: false,
+      dlssReady: false,
+      streamlineReady: false,
+      mfgReady: false,
+      missingIds: [],
+    })
+    expect(dlssFgStackState([]).checked).toBe(false)
+  })
+  test('everything present', () => {
+    expect(dlssFgStackState([pkg('dlss', 'Verified'), pkg('streamline', 'Installed'), pkg('mfg', 'Verified')])).toEqual(
+      {
+        checked: true,
+        dlssReady: true,
+        streamlineReady: true,
+        mfgReady: true,
+        missingIds: [],
+      },
+    )
+  })
+  test('a missing or absent package is listed, in dlss, streamline, mfg order', () => {
+    const result = dlssFgStackState([pkg('dlss', 'Missing'), pkg('mfg', 'Verified'), pkg('other', 'Verified')])
+    expect(result.checked).toBe(true)
+    expect(result.dlssReady).toBe(false)
+    expect(result.streamlineReady).toBe(false)
+    expect(result.mfgReady).toBe(true)
+    expect(result.missingIds).toEqual(['dlss', 'streamline'])
+  })
+})
+
+describe('getFieldDimState', () => {
+  const dim = (key: string, values: Record<string, string>) => getFieldDimState(key, values)
+
+  test('nothing is dimmed by default', () => {
+    for (const key of [
+      'upscaler_mode',
+      'upscaler_sharpening',
+      'dlssPreset',
+      'dlssInt8',
+      'ray_reconstruction',
+      'upscaler_sharpener',
+      'frame_generator',
+      'useMfgUnlocker',
+      'gamma',
+    ]) {
+      expect(dim(key, {}).disabled).toBe(key === 'frame_generator')
+    }
+  })
+  test('mode and sharpening follow the upscaler being off', () => {
+    expect(dim('upscaler_mode', { upscaler: 'off' })).toEqual({ disabled: true, reason: 'upscaler-off' })
+    expect(dim('upscaler_sharpening', { upscaler: 'off' })).toEqual({ disabled: true, reason: 'upscaler-off' })
+    expect(dim('upscaler_mode', { upscaler: 'fsr' }).disabled).toBe(false)
+    expect(dim('upscaler_mode', { upscaler: 'dlss' }).disabled).toBe(false)
+  })
+  test('the DLSS-only settings are dimmed with the upscaler off or on FSR', () => {
+    for (const key of ['dlssPreset', 'ray_reconstruction', 'dlssInt8']) {
+      expect(dim(key, { upscaler: 'off' })).toEqual({ disabled: true, reason: 'dlss-only' })
+      expect(dim(key, { upscaler: 'fsr' })).toEqual({ disabled: true, reason: 'dlss-only' })
+      expect(dim(key, { upscaler: 'dlss' }).disabled).toBe(false)
+      expect(dim(key, { upscaler: 'default' }).disabled).toBe(false)
+      expect(dim(key, { upscaler: 'dittosr' }).disabled).toBe(false)
+    }
+  })
+  test('the sharpener needs DLSS, then a sharpening that is not off', () => {
+    expect(dim('upscaler_sharpener', { upscaler: 'fsr' })).toEqual({ disabled: true, reason: 'dlss-only-fsr-rcas' })
+    expect(dim('upscaler_sharpener', { upscaler: 'off' })).toEqual({ disabled: true, reason: 'dlss-only-fsr-rcas' })
+    expect(dim('upscaler_sharpener', { upscaler: 'dlss', upscaler_sharpening: 'off' })).toEqual({
+      disabled: true,
+      reason: 'sharpening-off',
+    })
+    expect(dim('upscaler_sharpener', { upscaler: 'dlss', upscaler_sharpening: '0.5' }).disabled).toBe(false)
+  })
+  test('the generator follows frame generation', () => {
+    for (const fg of [undefined, 'default', 'off']) {
+      const values: Record<string, string> = fg ? { frame_generation: fg } : {}
+      expect(dim('frame_generator', values)).toEqual({ disabled: true, reason: 'frame-generation-off' })
+    }
+    expect(dim('frame_generator', { frame_generation: '2x' }).disabled).toBe(false)
+  })
+  test('the MFG Unlocker is never dimmed: turning it on sets the generator and frame generation itself', () => {
+    for (const fg of [undefined, 'default', 'off', '2x', '3x']) {
+      for (const generator of [undefined, 'default', 'dlss', 'fsr', 'mvfg', 'ditto']) {
+        const values: Record<string, string> = {}
+        if (fg) values.frame_generation = fg
+        if (generator) values.frame_generator = generator
+        expect(dim('useMfgUnlocker', values)).toEqual({ disabled: false })
+      }
+    }
+  })
+})
+
+describe('mfgUnlockerWrites', () => {
+  test('on with frame generation off or default: DLSS generator and 2x', () => {
+    for (const values of [{}, { frame_generation: 'default' }, { frame_generation: 'off' }] as Values[]) {
+      expect(mfgUnlockerWrites(true, values)).toEqual({
+        useMfgUnlocker: true,
+        settings: [
+          { key: 'frame_generator', value: 'dlss' },
+          { key: 'frame_generation', value: '2x' },
+        ],
+      })
+    }
+  })
+  test('on with 3x and FSR: the generator becomes DLSS and the 3x stays', () => {
+    expect(mfgUnlockerWrites(true, { frame_generation: '3x', frame_generator: 'fsr' })).toEqual({
+      useMfgUnlocker: true,
+      settings: [{ key: 'frame_generator', value: 'dlss' }],
+    })
+  })
+  test('on with the generator at default (not written): DLSS is written explicitly', () => {
+    expect(mfgUnlockerWrites(true, { frame_generation: '4x', frame_generator: 'default' }).settings).toEqual([
+      { key: 'frame_generator', value: 'dlss' },
+    ])
+  })
+  test('on when it is already DLSS with frame generation on: no setting write', () => {
+    expect(mfgUnlockerWrites(true, { frame_generation: '2x', frame_generator: 'dlss' })).toEqual({
+      useMfgUnlocker: true,
+      settings: [],
+    })
+  })
+  test('on is the same on every card: the hardware does not matter', () => {
+    const values = { frame_generation: '3x', frame_generator: 'fsr' }
+    expect(mfgUnlockerWrites(true, values, gpu('AMD Radeon RX 7900 XTX'))).toEqual(mfgUnlockerWrites(true, values))
+  })
+
+  const turnOff = { useMfgUnlocker: false, settings: [{ key: 'frame_generation', value: 'off' }] }
+  const nvidia = gpu('NVIDIA GeForce RTX 3090')
+
+  test('off with DLSS frame generation on: frame generation goes off, the generator stays', () => {
+    for (const frame_generation of ['2x', '3x', '4x']) {
+      expect(mfgUnlockerWrites(false, { frame_generation, frame_generator: 'dlss' }, nvidia)).toEqual(turnOff)
+    }
+    expect(mfgUnlockerWrites(false, { frame_generation: '2x', frame_generator: 'dlss' })).toEqual(turnOff)
+  })
+  test('off with the generator at default on an NVIDIA card (the common RTX 20/30 case): frame generation goes off', () => {
+    expect(mfgUnlockerWrites(false, { frame_generation: '2x' }, nvidia)).toEqual(turnOff)
+    expect(mfgUnlockerWrites(false, { frame_generation: '2x', frame_generator: 'default' }, nvidia)).toEqual(turnOff)
+    for (const bare of ['RTX3090', 'GTX1080 Ti', 'RTX 4070']) {
+      expect(mfgUnlockerWrites(false, { frame_generation: '2x' }, gpu(bare))).toEqual(turnOff)
+    }
+  })
+  test('off with the generator at default and a card that is not known: frame generation goes off', () => {
+    expect(mfgUnlockerWrites(false, { frame_generation: '2x' })).toEqual(turnOff)
+    expect(mfgUnlockerWrites(false, { frame_generation: '2x' }, null)).toEqual(turnOff)
+    expect(mfgUnlockerWrites(false, { frame_generation: '2x' }, gpu(null))).toEqual(turnOff)
+  })
+  test('off with the generator at default on an AMD or Intel card: nothing else is written', () => {
+    for (const name of ['AMD Radeon RX 7900 XTX', 'Intel(R) Arc(TM) A770 Graphics']) {
+      expect(mfgUnlockerWrites(false, { frame_generation: '2x' }, gpu(name))).toEqual({
+        useMfgUnlocker: false,
+        settings: [],
+      })
+    }
+  })
+  test('off with another generator (FSR and the rest): frame generation stays', () => {
+    for (const frame_generator of ['fsr', 'mvfg', 'ditto']) {
+      expect(mfgUnlockerWrites(false, { frame_generation: '2x', frame_generator }, nvidia)).toEqual({
+        useMfgUnlocker: false,
+        settings: [],
+      })
+    }
+  })
+  test('off with frame generation already off or default: nothing is written', () => {
+    for (const values of [
+      {},
+      { frame_generation: 'off', frame_generator: 'dlss' },
+      { frame_generation: 'default', frame_generator: 'dlss' },
+      { frame_generation: 'off' },
+    ] as Values[]) {
+      expect(mfgUnlockerWrites(false, values, nvidia)).toEqual({ useMfgUnlocker: false, settings: [] })
+    }
+  })
+})
+
+describe('advancedCacheDir', () => {
+  test('the cache folder the advanced options name, read as PLAY reads them (process.rs run_cache_dir): the last one passed, quotes off; none when unset or empty', () => {
+    expect(advancedCacheDir('')).toBe('')
+    expect(advancedCacheDir('LEONIDA_X=1')).toBe('')
+    expect(advancedCacheDir('LEONIDA_X=1; LEONIDA_CACHE_DIR = "D:/other cache"')).toBe('D:/other cache')
+    expect(advancedCacheDir('LEONIDA_CACHE_DIR=D:/a\nLEONIDA_CACHE_DIR=D:/b')).toBe('D:/b')
+    expect(advancedCacheDir('LEONIDA_CACHE_DIR=D:/a; LEONIDA_CACHE_DIR=')).toBe('')
+    expect(advancedCacheDir('leonida_cache_dir=D:/a')).toBe('')
+    expect(advancedCacheDir('LEONIDA_CACHE_DIR=D:/a"b')).toBe('')
+  })
+})
+
+describe('advancedWrongParts', () => {
+  test('good parts give nothing', () => {
+    expect(advancedWrongParts('LEONIDA_A=1; LEONIDA_B = "two words"\nLEONIDA_C=\'x\'')).toEqual([])
+    expect(advancedWrongParts('')).toEqual([])
+    expect(advancedWrongParts(' ; \n ;')).toEqual([])
+  })
+  test('a part without = is wrong', () => {
+    expect(advancedWrongParts('LEONIDA_A')).toEqual(['LEONIDA_A'])
+  })
+  test('a name not starting with LEONIDA_, or with bad characters, is wrong', () => {
+    expect(advancedWrongParts('FOO=1; LEONIDA_a=1; LEONIDA_=1')).toEqual(['FOO=1', 'LEONIDA_a=1', 'LEONIDA_=1'])
+    expect(advancedWrongParts(`LEONIDA_${'A'.repeat(64)}=1`)).toEqual([])
+    expect(advancedWrongParts(`LEONIDA_${'A'.repeat(65)}=1`)).toHaveLength(1)
+  })
+  test('a double quote or NUL inside a value is wrong (quotes around it are not)', () => {
+    expect(advancedWrongParts('LEONIDA_A=a"b')).toEqual(['LEONIDA_A=a"b'])
+    expect(advancedWrongParts('LEONIDA_A="ok"')).toEqual([])
+    expect(advancedWrongParts('LEONIDA_A=a\0b')).toEqual(['LEONIDA_A=a\0b'])
+  })
+})
+
+describe('isRtx20or30', () => {
+  test.each([
+    ['NVIDIA GeForce RTX 3090', true],
+    ['NVIDIA GeForce RTX 2080 Ti', true],
+    ['NVIDIA GeForce RTX 3060', true],
+    ['NVIDIA GeForce RTX 4090', false],
+    ['NVIDIA GeForce RTX 5070 Ti', false],
+    ['NVIDIA GeForce GTX 1080', false],
+    ['AMD Radeon RX 7900 XTX', false],
+    ['NVIDIA GeForce RTX 3050', true],
+  ])('%s', (name, expected) => {
+    expect(isRtx20or30(gpu(name))).toBe(expected)
+  })
+  test('no card, or no hardware yet, is false', () => {
+    expect(isRtx20or30(gpu(null))).toBe(false)
+    expect(isRtx20or30(null)).toBe(false)
+    expect(isRtx20or30(undefined)).toBe(false)
+  })
+})
+
+describe('applyMfgDefault (once per PC)', () => {
+  beforeEach(() => localStorage.clear())
+
+  test('on for an RTX 20/30 that has it off, and never again', () => {
+    expect(applyMfgDefault(gpu('NVIDIA GeForce RTX 3090'), false)).toBe(true)
+    expect(localStorage.getItem('mfgDefaultApplied')).toBe('1')
+    expect(applyMfgDefault(gpu('NVIDIA GeForce RTX 3090'), false)).toBeNull()
+  })
+  test('off for another card that has it on', () => {
+    expect(applyMfgDefault(gpu('NVIDIA GeForce RTX 4080'), true)).toBe(false)
+  })
+  test('nothing to change when the option already is what the card wants, but the decision is still recorded', () => {
+    expect(applyMfgDefault(gpu('NVIDIA GeForce RTX 3080'), true)).toBeNull()
+    expect(applyMfgDefault(gpu('NVIDIA GeForce RTX 3080'), false)).toBeNull()
+  })
+  test('waits for a card name: nothing is recorded without one', () => {
+    expect(applyMfgDefault(gpu(null), true)).toBeNull()
+    expect(applyMfgDefault(null, true)).toBeNull()
+    expect(localStorage.getItem('mfgDefaultApplied')).toBeNull()
+    expect(applyMfgDefault(gpu('NVIDIA GeForce RTX 2070'), false)).toBe(true)
+  })
+  test('an unavailable storage changes nothing', () => {
+    const broken = {
+      getItem: () => {
+        throw new Error('no storage')
+      },
+      setItem: () => {
+        throw new Error('no storage')
+      },
+    }
+    expect(applyMfgDefault(gpu('NVIDIA GeForce RTX 3090'), false, broken)).toBeNull()
+  })
+})
+
+describe('runtimeNeeded (the one rule for the packages a card uses)', () => {
+  const ids = ['agility', 'sdl', 'fsr', 'dlss', 'dlss-rr', 'dlss-int8', 'streamline', 'mfg']
+  const needed = (name: string | null) => ids.filter((id) => runtimeNeeded(id, name === null ? null : gpu(name)))
+
+  test('an RTX 4070 uses all but the MFG Unlocker', () => {
+    expect(needed('NVIDIA GeForce RTX 4070')).toEqual([
+      'agility',
+      'sdl',
+      'fsr',
+      'dlss',
+      'dlss-rr',
+      'dlss-int8',
+      'streamline',
+    ])
+  })
+  test('an RTX 3090 uses all of them', () => {
+    expect(needed('NVIDIA GeForce RTX 3090')).toEqual(ids)
+  })
+  test('an AMD card uses no DLSS, Streamline or MFG package', () => {
+    expect(needed('AMD Radeon RX 7900 XTX')).toEqual(['agility', 'sdl', 'fsr'])
+  })
+  test('a card not known yet counts as NVIDIA without the MFG Unlocker', () => {
+    expect(needed(null)).toEqual(['agility', 'sdl', 'fsr', 'dlss', 'dlss-rr', 'dlss-int8', 'streamline'])
+  })
+})
+
+describe('autoInstallIds (legacy autoInstallRuntimes)', () => {
+  const pkg = (id: string, status: Package['status'] = 'Missing'): Package => ({
+    id,
+    title: id,
+    detail: '',
+    folder: '',
+    status,
+    missing: [],
+    mismatched: [],
+  })
+  // runtimes.rs's packages, all missing.
+  const all = ['agility', 'sdl', 'dlss', 'dlss-rr', 'dlss-int8', 'fsr', 'streamline', 'mfg'].map((id) => pkg(id))
+
+  test('an RTX 30 gets every missing package, the MFG Unlocker included', () => {
+    expect(autoInstallIds(all, gpu('NVIDIA GeForce RTX 3090'))).toEqual([
+      'agility',
+      'sdl',
+      'dlss',
+      'dlss-rr',
+      'dlss-int8',
+      'fsr',
+      'streamline',
+      'mfg',
+    ])
+  })
+
+  test('an RTX 40 gets the NVIDIA packages but not the MFG Unlocker', () => {
+    expect(autoInstallIds(all, gpu('NVIDIA GeForce RTX 4070'))).toEqual([
+      'agility',
+      'sdl',
+      'dlss',
+      'dlss-rr',
+      'dlss-int8',
+      'fsr',
+      'streamline',
+    ])
+  })
+
+  test('a card that is not NVIDIA gets no DLSS, Streamline or MFG package', () => {
+    expect(autoInstallIds(all, gpu('AMD Radeon RX 7900 XTX'))).toEqual(['agility', 'sdl', 'fsr'])
+  })
+
+  test('a card not known yet counts as NVIDIA, but the MFG Unlocker waits for an RTX 20/30 name', () => {
+    const expected = ['agility', 'sdl', 'dlss', 'dlss-rr', 'dlss-int8', 'fsr', 'streamline']
+    expect(autoInstallIds(all, null)).toEqual(expected)
+    expect(autoInstallIds(all, gpu(null))).toEqual(expected)
+  })
+
+  test('only Missing packages: one on disk with other files (Installed) or Verified is left alone', () => {
+    const list = [pkg('agility', 'Verified'), pkg('sdl', 'Installed'), pkg('fsr')]
+    expect(autoInstallIds(list, gpu('NVIDIA GeForce RTX 3090'))).toEqual(['fsr'])
+  })
+})
+
+describe('isNvidiaOrUnknown (the one NVIDIA rule: runtime packages, driver profile, upscaling preset)', () => {
+  test.each([
+    ['NVIDIA GeForce RTX 3090', true],
+    ['NVIDIA GeForce GTX 1080 Ti', true],
+    ['GeForce RTX 4070', true],
+    ['RTX 2060', true],
+    ['NVIDIA Quadro P2000', true],
+    ['Quadro RTX 4000', true],
+    ['TITAN Xp', true],
+    ['AMD Radeon RX 7900 XTX', false],
+    ['Intel(R) Arc(TM) A770 Graphics', false],
+    ['Microsoft Basic Render Driver', false],
+  ])('%s: %s', (gpu, nvidia) => {
+    expect(isNvidiaOrUnknown({ gpu })).toBe(nvidia)
+  })
+
+  test('a card whose name is not known yet is taken for NVIDIA (legacy isNvidiaGpu)', () => {
+    expect(isNvidiaOrUnknown(null)).toBe(true)
+    expect(isNvidiaOrUnknown(undefined)).toBe(true)
+    expect(isNvidiaOrUnknown({ gpu: '' })).toBe(true)
+  })
+})

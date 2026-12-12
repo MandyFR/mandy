@@ -33,7 +33,6 @@ pub struct Paths {
     pub leonida_exe: PathBuf,
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
-    pub bindings: PathBuf,
     pub shader_replace: PathBuf,
 }
 
@@ -57,6 +56,10 @@ pub struct LaunchOptions {
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
+    /// "default" (the game's own choice: F1, Alt+Enter), "borderless" or "windowed": LEONIDA_DISPLAY_MODE.
+    pub display_mode: String,
+    /// "default" (the game decides), "on" or "off": LEONIDA_HDR.
+    pub hdr: String,
     /// Mandy's advanced options: LEONIDA_* variables as NAME=value, separated by ; or new lines, passed last at
     /// PLAY (they win over the launcher's own).
     pub advanced: String,
@@ -82,6 +85,8 @@ impl Default for LaunchOptions {
             dstorage_cache_gb: None,
             use_mfg_unlocker: false,
             mfg_unlocker: PathBuf::new(),
+            display_mode: DEFAULT.into(),
+            hdr: DEFAULT.into(),
             advanced: String::new(),
         }
     }
@@ -103,8 +108,8 @@ impl Default for Theme {
     }
 }
 
-/// The languages the launcher's window is translated into (launcher/src/i18n/<code>.json; English is the source
-/// text). The game takes each of them as LEONIDA_LANGUAGE too (pt as its pt-BR).
+/// The languages the launcher's window is translated into (launcher/src/lib/i18n/locales/<code>.json; English is the
+/// source text). The game takes each of them as LEONIDA_LANGUAGE too (pt as its pt-BR).
 pub const LANGUAGES: &[&str] = &["en", "fr", "es", "pt", "de"];
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -147,14 +152,6 @@ impl Config {
             })
             .find(|file| file.is_file() && !is_this_launcher(file))
             .unwrap_or_default();
-        let bindings = from_env("LEONIDA_MNK_BINDINGS").unwrap_or_else(|| {
-            let file = game_dir.join("bindings.ini");
-            if file.is_absolute() && file.is_file() {
-                file
-            } else {
-                PathBuf::new()
-            }
-        });
         let data_dir = from_env("LEONIDA_DATA_DIR")
             .unwrap_or_else(|| default_data_dir(beside, &game_dir, base));
         Self {
@@ -162,7 +159,6 @@ impl Config {
                 game_dir,
                 leonida_exe,
                 data_dir,
-                bindings,
                 cache_dir: from_env("LEONIDA_CACHE_DIR").unwrap_or_else(|| default_cache_dir(beside, base)),
                 shader_replace: from_env("LEONIDA_SHADER_REPLACE").unwrap_or_default(),
             },
@@ -174,7 +170,7 @@ impl Config {
         let path = base.join("launcher-config.json");
         match fs::read(&path) {
             Ok(bytes) => {
-                let mut config: Self = serde_json::from_slice(&bytes)
+                let mut config: Self = serde_json::from_slice(settings::without_bom(&bytes))
                     .with_context(|| format!("Reading {}", path.display()))?;
                 let beside = env::current_exe()
                     .ok()
@@ -249,6 +245,14 @@ impl Config {
         ensure!(
             matches!(options.rt.as_str(), "hardware" | "off"),
             "Choose a ray tracing mode"
+        );
+        ensure!(
+            matches!(options.display_mode.as_str(), "default" | "borderless" | "windowed"),
+            "Choose a display mode"
+        );
+        ensure!(
+            matches!(options.hdr.as_str(), "default" | "on" | "off"),
+            "Choose an HDR mode"
         );
         ensure!(
             options.mip_bias.is_none_or(f32::is_finite),
@@ -393,8 +397,8 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
                 "Select a shader replacement folder"
             );
         }
-        "bindings" | "mfgUnlocker" => {
-            let ext = if key == "bindings" { "ini" } else { "dll" };
+        "mfgUnlocker" => {
+            let ext = "dll";
             ensure!(
                 path.as_os_str().is_empty()
                     || (absolute(path)?.is_file()
@@ -418,115 +422,6 @@ pub fn migrate_core_exe(paths: &mut Paths, _beside: Option<&Path>) -> bool {
         return true;
     }
     false
-}
-
-#[cfg(test)]
-mod tests {
-
-    #[test]
-    fn cache_folder_is_the_packages_one_the_bat_files_use() {
-        let root = tempfile::tempdir().unwrap();
-        let bin = root.path().join("pkg").join("bin");
-        let base = root.path().join("base");
-        std::fs::create_dir_all(&bin).unwrap();
-        // No package data yet: the launcher's own.
-        assert_eq!(super::default_cache_dir(Some(&bin), &base), base.join("cache"));
-        std::fs::create_dir_all(root.path().join("pkg").join("data").join("7952987A")).unwrap();
-        assert_eq!(super::default_cache_dir(Some(&bin), &base), root.path().join("pkg").join("cache"));
-        assert_eq!(super::default_cache_dir(None, &base), base.join("cache"));
-    }
-
-    #[test]
-    fn data_folder_is_the_packages_never_the_game_dumps_own() {
-        let root = tempfile::tempdir().unwrap();
-        let bin = root.path().join("pkg").join("bin");
-        let game = root.path().join("game");
-        let base = root.path().join("base");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::create_dir_all(game.join("data").join("ttdb")).unwrap();
-        // The game dump's data (ttdb) is not taken; nothing else: the launcher's own.
-        assert_eq!(super::default_data_dir(Some(&bin), &game, &base), base.join("data"));
-        // The package's data with the game's id wins.
-        std::fs::create_dir_all(root.path().join("pkg").join("data").join("7952987A")).unwrap();
-        assert_eq!(super::default_data_dir(Some(&bin), &game, &base), root.path().join("pkg").join("data"));
-        // Without a package, a game data folder that already holds the id is taken.
-        std::fs::create_dir_all(game.join("data").join("7952987A")).unwrap();
-        assert_eq!(super::default_data_dir(None, &game, &base), game.join("data"));
-    }
-
-    use super::*;
-
-    #[test]
-    fn dlss_int8_defaults_to_off_and_validates_modes() {
-        let mut config: Config =
-            serde_json::from_str(r#"{"launch": {"dlssPreset": "K"}}"#).unwrap();
-        assert_eq!(config.launch.dlss_int8, "off");
-        for mode in [
-            "off",
-            "auto-precision",
-            "auto-performance",
-            "m-int8",
-            "m-perf",
-            "l-int8",
-            "l-perf",
-        ] {
-            config.launch.dlss_int8 = mode.into();
-            config.validate().unwrap();
-        }
-        config.launch.dlss_int8 = "unsupported".into();
-        assert_eq!(
-            config.validate().unwrap_err().to_string(),
-            "Choose a supported DLSS INT8 mode"
-        );
-    }
-
-
-    #[test]
-    fn language_is_kept_validated_and_an_unknown_one_follows_windows() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = Config::initial(dir.path());
-        assert_eq!(config.language, "");
-        for code in LANGUAGES {
-            config.language = (*code).into();
-            config.save(dir.path()).unwrap();
-            assert_eq!(Config::load(dir.path()).unwrap().language, *code);
-        }
-        config.language = "xx".into();
-        assert_eq!(
-            config.validate().unwrap_err().to_string(),
-            "Unknown language"
-        );
-        let path = dir.path().join("launcher-config.json");
-        let text = fs::read_to_string(&path)
-            .unwrap()
-            .replace("\"language\": \"de\"", "\"language\": \"xx\"");
-        fs::write(&path, text).unwrap();
-        assert_eq!(Config::load(dir.path()).unwrap().language, "");
-    }
-
-    #[test]
-    fn config_round_trips_paths_launch_and_palette() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = Config::initial(dir.path());
-        config.launch.resolution = "2560x1440".into();
-        config.launch.card_budget = Some(6144);
-        config.theme.preset = "paper".into();
-        config
-            .theme
-            .colors
-            .insert("accent".into(), "#333333".into());
-        config.save(dir.path()).unwrap();
-        assert_eq!(Config::load(dir.path()).unwrap(), config);
-        config
-            .theme
-            .colors
-            .insert("accent".into(), "#xyzxyz".into());
-        assert!(config.save(dir.path()).is_err());
-        assert_eq!(
-            Config::load(dir.path()).unwrap().theme.colors["accent"],
-            "#333333"
-        );
-    }
 }
 
 /// Whether `file` is this launcher's own exe (Mandy.exe): it must never be taken for the game's runtime, which
@@ -593,4 +488,183 @@ pub fn find_game_dir() -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+
+    #[test]
+    fn cache_folder_is_the_packages_one_the_bat_files_use() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("pkg").join("bin");
+        let base = root.path().join("base");
+        std::fs::create_dir_all(&bin).unwrap();
+        // No package data yet: the launcher's own.
+        assert_eq!(super::default_cache_dir(Some(&bin), &base), base.join("cache"));
+        std::fs::create_dir_all(root.path().join("pkg").join("data").join("7952987A")).unwrap();
+        assert_eq!(super::default_cache_dir(Some(&bin), &base), root.path().join("pkg").join("cache"));
+        assert_eq!(super::default_cache_dir(None, &base), base.join("cache"));
+    }
+
+    #[test]
+    fn data_folder_is_the_packages_never_the_game_dumps_own() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("pkg").join("bin");
+        let game = root.path().join("game");
+        let base = root.path().join("base");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(game.join("data").join("ttdb")).unwrap();
+        // The game dump's data (ttdb) is not taken; nothing else: the launcher's own.
+        assert_eq!(super::default_data_dir(Some(&bin), &game, &base), base.join("data"));
+        // The package's data with the game's id wins.
+        std::fs::create_dir_all(root.path().join("pkg").join("data").join("7952987A")).unwrap();
+        assert_eq!(super::default_data_dir(Some(&bin), &game, &base), root.path().join("pkg").join("data"));
+        // Without a package, a game data folder that already holds the id is taken.
+        std::fs::create_dir_all(game.join("data").join("7952987A")).unwrap();
+        assert_eq!(super::default_data_dir(None, &game, &base), game.join("data"));
+    }
+
+    use super::*;
+
+    #[test]
+    fn dlss_int8_defaults_to_off_and_validates_modes() {
+        let mut config: Config =
+            serde_json::from_str(r#"{"launch": {"dlssPreset": "K"}}"#).unwrap();
+        assert_eq!(config.launch.dlss_int8, "off");
+        for mode in [
+            "off",
+            "auto-precision",
+            "auto-performance",
+            "m-int8",
+            "m-perf",
+            "l-int8",
+            "l-perf",
+        ] {
+            config.launch.dlss_int8 = mode.into();
+            config.validate().unwrap();
+        }
+        config.launch.dlss_int8 = "unsupported".into();
+        assert_eq!(
+            config.validate().unwrap_err().to_string(),
+            "Choose a supported DLSS INT8 mode"
+        );
+    }
+
+
+    #[test]
+    fn display_mode_and_hdr_read_as_game_default_when_missing_and_validate_their_choices() {
+        // A config saved before the two rows existed.
+        let mut config: Config =
+            serde_json::from_str(r#"{"launch": {"console": "series-x"}}"#).unwrap();
+        assert_eq!(config.launch.display_mode, "default");
+        assert_eq!(config.launch.hdr, "default");
+        let json = serde_json::to_value(&config.launch).unwrap();
+        assert_eq!(json["displayMode"], "default");
+        assert_eq!(json["hdr"], "default");
+        for mode in ["default", "borderless", "windowed"] {
+            config.launch.display_mode = mode.into();
+            config.validate().unwrap();
+        }
+        config.launch.display_mode = "fullscreen".into();
+        assert_eq!(config.validate().unwrap_err().to_string(), "Choose a display mode");
+        config.launch.display_mode = "default".into();
+        for hdr in ["default", "on", "off"] {
+            config.launch.hdr = hdr.into();
+            config.validate().unwrap();
+        }
+        config.launch.hdr = "1".into();
+        assert_eq!(config.validate().unwrap_err().to_string(), "Choose an HDR mode");
+    }
+
+    #[test]
+    fn language_is_kept_validated_and_an_unknown_one_follows_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::initial(dir.path());
+        assert_eq!(config.language, "");
+        for code in LANGUAGES {
+            config.language = (*code).into();
+            config.save(dir.path()).unwrap();
+            assert_eq!(Config::load(dir.path()).unwrap().language, *code);
+        }
+        config.language = "xx".into();
+        assert_eq!(
+            config.validate().unwrap_err().to_string(),
+            "Unknown language"
+        );
+        let path = dir.path().join("launcher-config.json");
+        let text = fs::read_to_string(&path)
+            .unwrap()
+            .replace("\"language\": \"de\"", "\"language\": \"xx\"");
+        fs::write(&path, text).unwrap();
+        assert_eq!(Config::load(dir.path()).unwrap().language, "");
+    }
+
+    #[test]
+    fn config_round_trips_paths_launch_and_palette() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::initial(dir.path());
+        config.launch.resolution = "2560x1440".into();
+        config.launch.card_budget = Some(6144);
+        config.theme.preset = "paper".into();
+        config
+            .theme
+            .colors
+            .insert("accent".into(), "#333333".into());
+        config.save(dir.path()).unwrap();
+        assert_eq!(Config::load(dir.path()).unwrap(), config);
+        config
+            .theme
+            .colors
+            .insert("accent".into(), "#xyzxyz".into());
+        assert!(config.save(dir.path()).is_err());
+        assert_eq!(
+            Config::load(dir.path()).unwrap().theme.colors["accent"],
+            "#333333"
+        );
+    }
+
+    /// A config an older launcher saved, with the bindings file path it kept (`paths.bindings`, gone since the keys
+    /// are set in the game's own menu), loads with its other values; saved back, it has no bindings path.
+    #[test]
+    fn an_older_config_with_a_bindings_path_loads_and_is_saved_back_without_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("Game");
+        let mut config = Config::initial(dir.path());
+        config.paths.game_dir = game.clone();
+        config.launch.resolution = "2560x1440".into();
+        config.save(dir.path()).unwrap();
+        let path = dir.path().join("launcher-config.json");
+        let mut json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        json["paths"]["bindings"] = serde_json::Value::String(game.join("bindings.ini").to_string_lossy().into_owned());
+        fs::write(&path, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+
+        let loaded = Config::load(dir.path()).unwrap();
+        assert_eq!(loaded, config);
+        loaded.save(dir.path()).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(saved["paths"].get("bindings").is_none(), "{saved}");
+        assert_eq!(saved["paths"]["gameDir"], game.to_string_lossy().as_ref());
+    }
+
+    /// A config an editor saved as UTF-8 with a BOM (Notepad's "UTF-8 with BOM") loads with its values; the launcher
+    /// writes it back without one.
+    #[test]
+    fn a_config_saved_with_a_utf8_bom_loads_and_is_written_back_without_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::initial(dir.path());
+        config.paths.game_dir = dir.path().join("Game");
+        config.launch.resolution = "2560x1440".into();
+        config.language = "fr".into();
+        config.save(dir.path()).unwrap();
+        let path = dir.path().join("launcher-config.json");
+        let with_bom = |text: &str| [b"\xEF\xBB\xBF".as_slice(), text.as_bytes()].concat();
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, with_bom(&text)).unwrap();
+        assert_eq!(Config::load(dir.path()).unwrap(), config);
+        // A load that writes the file back (here: a language this launcher does not have) writes no BOM.
+        fs::write(&path, with_bom(&text.replace("\"language\": \"fr\"", "\"language\": \"xx\""))).unwrap();
+        assert_eq!(Config::load(dir.path()).unwrap().language, "");
+        let written = fs::read(&path).unwrap();
+        assert!(written.starts_with(b"{"), "{:?}", &written[..3]);
+    }
 }

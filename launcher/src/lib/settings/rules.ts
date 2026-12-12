@@ -1,0 +1,220 @@
+import type { Definition, Hardware, LaunchOptions, Package, Values } from '../backend/types'
+
+/** What the rules read: the launch options as they are and by default, the title settings, the definitions. */
+export interface RuleState {
+  launch: LaunchOptions
+  defaultLaunch: LaunchOptions
+  /** The title settings as they show (an absent key is `default`). */
+  values: Values
+  definitions: readonly Definition[]
+}
+
+/** The value of a title setting; a setting that is not in the file is at `default`. */
+export function settingValue(values: Values, key: string): string {
+  return values[key] ?? 'default'
+}
+
+export function isTitleModified(values: Values, key: string): boolean {
+  return settingValue(values, key) !== 'default'
+}
+
+export function isLaunchModified(
+  launch: LaunchOptions,
+  defaultLaunch: LaunchOptions,
+  key: keyof LaunchOptions,
+): boolean {
+  return launch[key] !== defaultLaunch[key]
+}
+
+/** A definition that is not launch-only is a title setting; anything else (resolution too) is a launch option. */
+export function isFieldModified(state: RuleState, key: string): boolean {
+  if (key === 'resolution') return state.launch.resolution !== state.defaultLaunch.resolution
+  const definition = state.definitions.find((d) => d.key === key)
+  if (definition && !definition.launchOnly) return isTitleModified(state.values, key)
+  return isLaunchModified(state.launch, state.defaultLaunch, key as keyof LaunchOptions)
+}
+
+export interface DlssFgStack {
+  checked: boolean
+  dlssReady: boolean
+  streamlineReady: boolean
+  mfgReady: boolean
+  missingIds: string[]
+}
+
+/** Which of the packages DLSS frame generation needs are there; `packages` null (or empty) is "not checked yet". */
+export function dlssFgStackState(packages: readonly Package[] | null): DlssFgStack {
+  if (!packages || packages.length === 0) {
+    return { checked: false, dlssReady: false, streamlineReady: false, mfgReady: false, missingIds: [] }
+  }
+  const ok = (id: string) => {
+    const found = packages.find((pkg) => pkg.id === id)
+    return !!found && found.status !== 'Missing'
+  }
+  const dlssReady = ok('dlss')
+  const streamlineReady = ok('streamline')
+  const mfgReady = ok('mfg')
+  const missingIds: string[] = []
+  if (!dlssReady) missingIds.push('dlss')
+  if (!streamlineReady) missingIds.push('streamline')
+  if (!mfgReady) missingIds.push('mfg')
+  return { checked: true, dlssReady, streamlineReady, mfgReady, missingIds }
+}
+
+/** Why a setting is greyed out; the texts are the rows' `off` ids (layout.ts). */
+export type DimReason = 'upscaler-off' | 'dlss-only' | 'dlss-only-fsr-rcas' | 'sharpening-off' | 'frame-generation-off'
+
+/** Contextual dimming of the upscaling and frame generation settings (legacy `getFieldDimState`). */
+export function getFieldDimState(key: string, values: Values): { disabled: boolean; reason?: DimReason } {
+  const upscaler = settingValue(values, 'upscaler')
+  const frameGeneration = settingValue(values, 'frame_generation')
+  const frameGenerationOff = frameGeneration === 'default' || frameGeneration === 'off'
+
+  if (key === 'upscaler_mode' || key === 'upscaler_sharpening') {
+    if (upscaler === 'off') return { disabled: true, reason: 'upscaler-off' }
+  }
+  if (key === 'dlssPreset' || key === 'ray_reconstruction' || key === 'dlssInt8') {
+    if (upscaler === 'off' || upscaler === 'fsr') return { disabled: true, reason: 'dlss-only' }
+  }
+  if (key === 'upscaler_sharpener') {
+    if (upscaler === 'off' || upscaler === 'fsr') return { disabled: true, reason: 'dlss-only-fsr-rcas' }
+    if (settingValue(values, 'upscaler_sharpening') === 'off') return { disabled: true, reason: 'sharpening-off' }
+  }
+  if (key === 'frame_generator') {
+    if (frameGenerationOff) return { disabled: true, reason: 'frame-generation-off' }
+  }
+  return { disabled: false }
+}
+
+/**
+ * The advanced options as PLAY reads them (src-tauri/src/process.rs `parse_advanced`, Mandy's rules): the variables it
+ * passes, the last value of each, and the parts it does not pass: not NAME=value, a NAME that is not LEONIDA_ then 1-64
+ * of A-Z 0-9 _, or a value with a double quote. A value's surrounding quotes are taken off.
+ */
+function parseAdvanced(text: string): { values: Map<string, string>; wrong: string[] } {
+  const values = new Map<string, string>()
+  const wrong: string[] = []
+  for (const raw of text.split(/[;\r\n]+/)) {
+    const part = raw.trim()
+    if (!part) continue
+    const at = part.indexOf('=')
+    const name = at < 0 ? part : part.slice(0, at).trim()
+    let value = at < 0 ? '' : part.slice(at + 1).trim()
+    if (value.length >= 2 && value[0] === value[value.length - 1] && (value[0] === '"' || value[0] === "'")) {
+      value = value.slice(1, -1)
+    }
+    if (at < 0 || !/^LEONIDA_[A-Z0-9_]{1,64}$/.test(name) || /["\0]/.test(value)) wrong.push(part)
+    else values.set(name, value)
+  }
+  return { values, wrong }
+}
+
+/** The parts of the advanced options that are not passed (`parseAdvanced`). */
+export function advancedWrongParts(text: string): string[] {
+  return parseAdvanced(text).wrong
+}
+
+/**
+ * The cache folder a LEONIDA_CACHE_DIR in the advanced options names, as a run takes it (process.rs `run_cache_dir`):
+ * the last one passed; '' when there is none or it is empty (the configured folder is used then).
+ */
+export function advancedCacheDir(text: string): string {
+  return parseAdvanced(text).values.get('LEONIDA_CACHE_DIR') ?? ''
+}
+
+/** An RTX 20 or 30 card: the only ones without DLSS frame generation of their own, where the MFG Unlocker is worth having. */
+export function isRtx20or30(hardware: Pick<Hardware, 'gpu'> | null | undefined): boolean {
+  return !!hardware?.gpu && /rtx\s*(20|30)\d0/i.test(hardware.gpu)
+}
+
+/** What turning the MFG Unlocker on or off writes: the option itself and the game settings that go with it. */
+export interface MfgUnlockerWrites {
+  useMfgUnlocker: boolean
+  settings: { key: string; value: string }[]
+}
+
+/**
+ * The one NVIDIA rule (the runtime packages, the driver profile row, the upscaling preset): an NVIDIA card by its name, or
+ * a card whose name is not known yet (legacy `isNvidiaGpu`).
+ */
+export function isNvidiaOrUnknown(hardware: Pick<Hardware, 'gpu'> | null | undefined): boolean {
+  return !hardware?.gpu || /nvidia|geforce|\b(rtx|gtx)|\bquadro\b|\btitan\b/i.test(hardware.gpu)
+}
+
+/** A card named and not an NVIDIA one (AMD, Intel...): no DLSS there. No name yet is not "known". */
+function isKnownNonNvidia(hardware: Pick<Hardware, 'gpu'> | null | undefined): boolean {
+  return !isNvidiaOrUnknown(hardware)
+}
+
+/** The packages only an NVIDIA card can use: DLSS (its variants), Streamline and the MFG Unlocker. */
+const NVIDIA_PACKAGES = /^(dlss|streamline|mfg)/
+
+/**
+ * The one rule for the runtime packages a card uses (legacy `autoInstallRuntimes`' filter): DLSS, Streamline and the
+ * MFG Unlocker only on an NVIDIA card or one not known yet, the MFG Unlocker only on an RTX 20 or 30, the others
+ * (Agility SDK, SDL, FSR) everywhere. What the card does not use is neither installed by itself nor counted as a
+ * problem.
+ */
+export function runtimeNeeded(id: string, hardware: Pick<Hardware, 'gpu'> | null | undefined): boolean {
+  return (!NVIDIA_PACKAGES.test(id) || !isKnownNonNvidia(hardware)) && (id !== 'mfg' || isRtx20or30(hardware))
+}
+
+/**
+ * The missing runtime packages that install themselves (legacy `autoInstallRuntimes`): the Missing ones this card
+ * uses (`runtimeNeeded`). A package on disk (Verified, or Installed with other files) is not touched.
+ */
+export function autoInstallIds(packages: Package[], hardware: Pick<Hardware, 'gpu'> | null | undefined): string[] {
+  return packages.filter((p) => p.status === 'Missing' && runtimeNeeded(p.id, hardware)).map((p) => p.id)
+}
+
+/**
+ * The one rule for the MFG Unlocker switch (the PLAY drawer's card and SETTINGS › Upscaling share it), symmetric.
+ * On: selects DLSS as the frame generator and, when frame generation is off or default, turns it on at 2x (a 3x or
+ * more the player chose stays). Off: when frame generation is on (neither off nor default) and the generator is DLSS,
+ * turns frame generation off; the generator itself is not changed. The generator is DLSS when `frame_generator` is
+ * `dlss`, or when it is `default` ("DLSS where the card has it", the common case on an RTX 20/30 after the boot-time
+ * default) and the card is not known to be non-NVIDIA (`hardware` null or without a name: it is DLSS). An FSR or other
+ * non-DLSS frame generation stays. A setting that already has the value is not written.
+ */
+export function mfgUnlockerWrites(
+  on: boolean,
+  values: Values,
+  hardware?: Pick<Hardware, 'gpu'> | null,
+): MfgUnlockerWrites {
+  const settings: MfgUnlockerWrites['settings'] = []
+  const frameGeneration = settingValue(values, 'frame_generation')
+  const generator = settingValue(values, 'frame_generator')
+  if (on) {
+    if (generator !== 'dlss') settings.push({ key: 'frame_generator', value: 'dlss' })
+    if (frameGeneration === 'default' || frameGeneration === 'off') {
+      settings.push({ key: 'frame_generation', value: '2x' })
+    }
+  } else if (frameGeneration !== 'default' && frameGeneration !== 'off') {
+    const dlss = generator === 'dlss' || (generator === 'default' && !isKnownNonNvidia(hardware))
+    if (dlss) settings.push({ key: 'frame_generation', value: 'off' })
+  }
+  return { useMfgUnlocker: on, settings }
+}
+
+const MFG_DEFAULT_KEY = 'mfgDefaultApplied'
+
+/**
+ * Once per PC: what the MFG Unlocker option should be set to (on for an RTX 20/30, off for every other card), or null
+ * when nothing is to be done: no card name yet (the decision waits), it was made before (the player's own choice after
+ * that is kept), the storage is unavailable, or the option already is what the card wants.
+ */
+export function applyMfgDefault(
+  hardware: Pick<Hardware, 'gpu'> | null | undefined,
+  current: boolean,
+  storage: Pick<Storage, 'getItem' | 'setItem'> = window.localStorage,
+): boolean | null {
+  if (!hardware?.gpu) return null
+  try {
+    if (storage.getItem(MFG_DEFAULT_KEY) === '1') return null
+    storage.setItem(MFG_DEFAULT_KEY, '1')
+  } catch {
+    return null
+  }
+  const want = isRtx20or30(hardware)
+  return current !== want ? want : null
+}

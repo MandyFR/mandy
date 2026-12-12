@@ -202,10 +202,10 @@ pub(crate) fn facts() -> Facts {
                 facts.gpu = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_owned();
                 facts.vendor = desc.VendorId;
                 facts.vram_gb = desc.DedicatedVideoMemory as f64 / (1u64 << 30) as f64;
-                if desc.VendorId == 0x10de {
-                    if let Ok(umd) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID) {
-                        facts.nvidia_driver = Some(nvidia_version(umd as u64));
-                    }
+                if desc.VendorId == 0x10de
+                    && let Ok(umd) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID)
+                {
+                    facts.nvidia_driver = Some(nvidia_version(umd as u64));
                 }
             }
         }
@@ -386,7 +386,7 @@ fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<Check> {
         return None;
     }
     let title = "NVIDIA shader heap";
-    let expected = fact("{mb} MiB", [("mb", crate::process::nv_heap_mb_for((facts.vram_gb > 0.0).then(|| (facts.vram_gb * (1u64 << 30) as f64) as usize)).to_string())]);
+    let expected = fact("{mb} MiB", [("mb", crate::process::nv_heap_mb_for((facts.vram_gb > 0.0).then_some((facts.vram_gb * (1u64 << 30) as f64) as usize)).to_string())]);
     Some(match crate::process::nv_heap_check(exe, root) {
         Some(0) => Check::new("nvprofile", title, Status::Ok, "Raised for leonida.exe (no 0x887A0005 device resets from a full heap).")
             .facts(Some(fact("Raised", [])), expected),
@@ -558,7 +558,13 @@ fn free_gb(_path: &Path) -> Option<f64> {
     None
 }
 
-fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
+/// The memory and disk check for a run of `config`, the free space read with `free` (`free_gb`) on the cache folder a
+/// run uses ([`crate::process::run_cache_dir`]).
+fn memory_for(facts: &Facts, config: &Config, free: impl FnOnce(&Path) -> Option<f64>) -> Check {
+    check_memory(facts, &crate::process::run_cache_dir(config), free)
+}
+
+fn check_memory(facts: &Facts, cache_dir: &Path, free: impl FnOnce(&Path) -> Option<f64>) -> Check {
     let title = "Memory and disk";
     let mut notes = Vec::new();
     let mut status = Status::Ok;
@@ -572,7 +578,7 @@ fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
             notes.push(format!("{:.0} GB RAM.", facts.ram_gb));
         }
     }
-    if let Some(free) = (!cache_dir.as_os_str().is_empty()).then(|| free_gb(cache_dir)).flatten() {
+    if let Some(free) = (!cache_dir.as_os_str().is_empty()).then(|| free(cache_dir)).flatten() {
         free_text = Some(format!("{free:.0}"));
         if free < 20.0 {
             status = Status::Warn;
@@ -611,7 +617,7 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     checks.push(check_game_files(&config.paths.game_dir, &config.launch.advanced));
     checks.push(check_controllers(&procs));
     checks.extend(check_overlays(&procs));
-    checks.push(check_memory(&facts, &config.paths.cache_dir));
+    checks.push(memory_for(&facts, config, free_gb));
     checks
 }
 
@@ -741,7 +747,7 @@ pub fn find_saves(current: &Path, extra: Option<&Path>) -> Vec<SaveSource> {
             found.push(SaveSource { data_dir: dir, label, slots, newest });
         }
     }
-    found.sort_by(|a, b| b.newest.cmp(&a.newest));
+    found.sort_by_key(|a| std::cmp::Reverse(a.newest));
     found
 }
 
@@ -810,12 +816,27 @@ mod tests {
         assert_eq!(pagefile_wanted_mb(64.0), 4096);
     }
 
+    /// The free space is read on the cache folder the run uses: a LEONIDA_CACHE_DIR typed in Advanced wins.
+    #[test]
+    fn the_free_space_is_read_on_the_cache_folder_the_run_uses() {
+        let mut config = Config::default();
+        config.paths.cache_dir = PathBuf::from(r"C:\configured");
+        config.launch.advanced = r"LEONIDA_CACHE_DIR=D:\typed".to_owned();
+        let mut asked = None;
+        let check = memory_for(&Facts::default(), &config, |path| {
+            asked = Some(path.to_owned());
+            Some(42.0)
+        });
+        assert_eq!(asked, Some(PathBuf::from(r"D:\typed")));
+        assert_eq!(check.measured, Some(fact("{free} GB free", [("free", "42".into())])));
+    }
+
     #[test]
     fn checks_say_what_they_measured_and_expect() {
         let off = hags_check("t", Some(1));
         assert_eq!(off.measured, Some(fact("Off", [])));
         assert_eq!(off.expected, Some(fact("On or Windows default", [])));
-        let memory = check_memory(&Facts { ram_gb: 31.8, ..Facts::default() }, Path::new(""));
+        let memory = check_memory(&Facts { ram_gb: 31.8, ..Facts::default() }, Path::new(""), |_| None);
         assert_eq!(memory.measured, Some(fact("{ram} GB RAM", [("ram", "32".into())])));
         let files = check_game_files(Path::new("Z:/no/such/folder"), "");
         assert_eq!(files.measured, Some(fact("{found} of {all} files", [("found", "0".into()), ("all", "109".into())])));

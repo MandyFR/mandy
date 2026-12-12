@@ -1,0 +1,176 @@
+{
+  "events": [
+    { "type": "start-requested" },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "Starting Play",
+        "done": null,
+        "total": null,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "Game running",
+        "done": null,
+        "total": null,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@note pipelines: the game met pipelines while playing (sample note)",
+        "done": null,
+        "total": null,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@shaders 9384",
+        "done": 15,
+        "total": 54321,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@shaders 32",
+        "done": 7342,
+        "total": 54321,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@shaders 5",
+        "done": 40000,
+        "total": 54321,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@shaders 0",
+        "done": 54321,
+        "total": 54321,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 0",
+        "done": 0,
+        "total": 20,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 109",
+        "done": 1,
+        "total": 20,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 0",
+        "done": 20,
+        "total": 20,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "",
+        "done": null,
+        "total": null,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    { "type": "stop-requested" },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": false,
+        "message": "Game stopped",
+        "done": null,
+        "total": null,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": 120
+      }
+    }
+  ],
+  "kinds": ["ready", "starting", "preparing", "playing", "stopping", "ready"],
+  "final": { "kind": "ready" }
+}

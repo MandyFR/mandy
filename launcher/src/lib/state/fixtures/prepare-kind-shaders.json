@@ -1,0 +1,134 @@
+{
+  "events": [
+    { "type": "start-requested" },
+    {
+      "type": "status",
+      "status": {
+        "kind": "shaders",
+        "active": true,
+        "message": "Starting Prepare Shaders",
+        "done": null,
+        "total": null,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "shaders",
+        "active": true,
+        "message": "Preparing shaders",
+        "done": null,
+        "total": null,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "shaders",
+        "active": true,
+        "message": "PROGRESS 120/500 translated",
+        "done": 120,
+        "total": 500,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    { "type": "log", "lines": [{ "source": "stdout", "text": "programs 130 translated of 500" }] },
+    {
+      "type": "status",
+      "status": {
+        "kind": "shaders",
+        "active": true,
+        "message": "programs 500 translated of 500",
+        "done": 500,
+        "total": 500,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "shaders",
+        "active": true,
+        "message": "@pipelines 0",
+        "done": 0,
+        "total": 94,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "shaders",
+        "active": true,
+        "message": "@note The pipeline list is a sample note, shown beside the bar",
+        "done": null,
+        "total": null,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "shaders",
+        "active": true,
+        "message": "@pipelines 20",
+        "done": 40,
+        "total": 94,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "shaders",
+        "active": true,
+        "message": "",
+        "done": null,
+        "total": null,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "shaders",
+        "active": false,
+        "message": "Prepare Shaders finished",
+        "done": null,
+        "total": null,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    }
+  ],
+  "kinds": ["ready", "starting", "preparing", "ready"],
+  "final": { "kind": "ready" }
+}

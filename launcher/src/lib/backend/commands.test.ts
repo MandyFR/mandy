@@ -1,0 +1,201 @@
+import { describe, expect, test } from 'vitest'
+import { BackendError, COMMAND_NAMES, createCommands, type Commands, type InvokeFn } from './commands'
+import type { Config, ProcessKind } from './types'
+
+const config = { language: 'en' } as unknown as Config
+const kind: ProcessKind = 'play'
+
+type Call = [command: string, args: Record<string, unknown> | undefined]
+
+interface Row {
+  method: keyof Commands
+  run: (c: Commands) => Promise<unknown>
+  command: string
+  args: Record<string, unknown> | undefined
+}
+
+const rows: Row[] = [
+  { method: 'bootstrap', run: (c) => c.bootstrap(), command: 'bootstrap', args: undefined },
+  {
+    method: 'startProcess',
+    run: (c) => c.startProcess(config, kind, true),
+    command: 'start_process',
+    args: { config, kind: 'play', changes: {}, diagnostic: true },
+  },
+  { method: 'stopProcess', run: (c) => c.stopProcess(), command: 'stop_process', args: undefined },
+  {
+    method: 'windowIsForeground',
+    run: (c) => c.windowIsForeground(),
+    command: 'window_is_foreground',
+    args: undefined,
+  },
+  {
+    method: 'pcChecks',
+    run: (c) => c.pcChecks(config, 'Console', 'High'),
+    command: 'pc_checks',
+    args: { config, console: 'Console', texture: 'High' },
+  },
+  { method: 'pcFix', run: (c) => c.pcFix(config, 'vram'), command: 'pc_fix', args: { config, id: 'vram' } },
+  {
+    method: 'loadSettings',
+    run: (c) => c.loadSettings('data'),
+    command: 'load_settings',
+    args: { dataDir: 'data' },
+  },
+  {
+    method: 'saveSettings',
+    run: (c) => c.saveSettings('data', { a: 'b' }),
+    command: 'save_settings',
+    args: { dataDir: 'data', changes: { a: 'b' } },
+  },
+  { method: 'saveConfig', run: (c) => c.saveConfig(config), command: 'save_config', args: { config } },
+  {
+    method: 'checkPath',
+    run: (c) => c.checkPath('gameDir', 'x'),
+    command: 'check_path',
+    args: { key: 'gameDir', path: 'x' },
+  },
+  { method: 'checkUpdate', run: (c) => c.checkUpdate(), command: 'check_update', args: undefined },
+  {
+    method: 'installUpdate',
+    run: (c) => c.installUpdate('exe'),
+    command: 'install_update',
+    args: { leonidaExe: 'exe' },
+  },
+  {
+    method: 'checkGameFiles',
+    run: (c) => c.checkGameFiles(config),
+    command: 'check_game_files',
+    args: { config },
+  },
+  {
+    method: 'cancelGameFilesCheck',
+    run: (c) => c.cancelGameFilesCheck(),
+    command: 'cancel_game_files_check',
+    args: undefined,
+  },
+  { method: 'hardwareInfo', run: (c) => c.hardwareInfo(), command: 'hardware_info', args: undefined },
+  { method: 'launcherStats', run: (c) => c.launcherStats(), command: 'launcher_stats', args: undefined },
+  {
+    method: 'runtimeStatus',
+    run: (c) => c.runtimeStatus('exe'),
+    command: 'runtime_status',
+    args: { leonidaExe: 'exe' },
+  },
+  {
+    method: 'installRuntimes',
+    run: (c) => c.installRuntimes('exe', null),
+    command: 'install_runtimes',
+    args: { leonidaExe: 'exe', id: null },
+  },
+  {
+    method: 'importRuntime',
+    run: (c) => c.importRuntime('exe', 'dlss', ['a.zip']),
+    command: 'import_runtime',
+    args: { leonidaExe: 'exe', id: 'dlss', files: ['a.zip'] },
+  },
+  {
+    method: 'findSaves',
+    run: (c) => c.findSaves('data', 'extra'),
+    command: 'find_saves',
+    args: { dataDir: 'data', extra: 'extra' },
+  },
+  {
+    method: 'importSaves',
+    run: (c) => c.importSaves('src', 'data'),
+    command: 'import_saves',
+    args: { source: 'src', dataDir: 'data' },
+  },
+  {
+    method: 'clearShaderCache',
+    run: (c) => c.clearShaderCache(config),
+    command: 'clear_shader_cache',
+    args: { config },
+  },
+  {
+    method: 'copyInfo',
+    run: (c) => c.copyInfo(config, false),
+    command: 'copy_info',
+    args: { config, diagnostic: false },
+  },
+  {
+    method: 'saveLogs',
+    run: (c) => c.saveLogs(config, true),
+    command: 'save_logs',
+    args: { config, diagnostic: true },
+  },
+  { method: 'openLogs', run: (c) => c.openLogs(), command: 'open_logs', args: undefined },
+  { method: 'openLink', run: (c) => c.openLink('site'), command: 'open_link', args: { name: 'site' } },
+  { method: 'fgTools', run: (c) => c.fgTools(config), command: 'fg_tools', args: { config } },
+  {
+    method: 'recommend',
+    run: (c) => c.recommend(config, 'read'),
+    command: 'recommend',
+    args: { config, action: 'read' },
+  },
+  {
+    method: 'prepareStatus',
+    run: (c) => c.prepareStatus(config),
+    command: 'prepare_status',
+    args: { config },
+  },
+]
+
+function recorder(): { invoke: InvokeFn; calls: Call[] } {
+  const calls: Call[] = []
+  const invoke: InvokeFn = <T>(command: string, args?: Record<string, unknown>) => {
+    calls.push([command, args])
+    return Promise.resolve(undefined as T)
+  }
+  return { invoke, calls }
+}
+
+describe('commands', () => {
+  test('the table covers every command exactly once', () => {
+    expect(rows.map((r) => r.command).sort()).toEqual([...COMMAND_NAMES].sort())
+    expect(new Set(rows.map((r) => r.method)).size).toBe(rows.length)
+    expect(COMMAND_NAMES).toHaveLength(29)
+  })
+
+  test.each(rows)('$method sends $command with the exact arguments', async (row) => {
+    const { invoke, calls } = recorder()
+    await row.run(createCommands(invoke))
+    expect(calls).toHaveLength(1)
+    const [command, args] = calls[0]!
+    expect(command).toBe(row.command)
+    expect(args).toEqual(row.args)
+    if (row.args === undefined) expect(args).toBeUndefined()
+  })
+
+  test.each(rows)('$method rejects with a BackendError carrying the command and the message', async (row) => {
+    const invoke: InvokeFn = () => Promise.reject('Unknown theme')
+    const error = await row.run(createCommands(invoke)).then(
+      () => null,
+      (e: unknown) => e,
+    )
+    expect(error).toBeInstanceOf(BackendError)
+    expect((error as BackendError).message).toBe('Unknown theme')
+    expect((error as BackendError).command).toBe(row.command)
+  })
+
+  test('save_config names its command in the error', async () => {
+    const invoke: InvokeFn = () => Promise.reject('Unknown theme')
+    await expect(createCommands(invoke).saveConfig(config)).rejects.toMatchObject({
+      message: 'Unknown theme',
+      command: 'save_config',
+    })
+  })
+
+  test('an Error rejection keeps its message', async () => {
+    const invoke: InvokeFn = () => Promise.reject(new Error('boom'))
+    await expect(createCommands(invoke).stopProcess()).rejects.toMatchObject({
+      message: 'boom',
+      command: 'stop_process',
+    })
+  })
+
+  test('the resolved value is passed through', async () => {
+    const invoke: InvokeFn = <T>() => Promise.resolve({ state: 'prepared' } as T)
+    await expect(createCommands(invoke).prepareStatus(config)).resolves.toEqual({ state: 'prepared' })
+  })
+})

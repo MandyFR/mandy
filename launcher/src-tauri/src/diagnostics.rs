@@ -75,10 +75,10 @@ pub fn parse_manifest(text: &str) -> Result<Vec<ManifestFile>> {
         .into_iter()
         .map(|(name, entry)| ManifestFile { name: name.replace('\\', "/"), size: entry.size, sha256: entry.sha256.to_ascii_lowercase() })
         .collect();
-    if let (Some(name), Some(size), Some(sha256)) = (doc.expected_exe, doc.expected_exe_size, doc.expected_exe_sha256) {
-        if !files.iter().any(|f| f.name == name) {
-            files.push(ManifestFile { name, size, sha256: sha256.to_ascii_lowercase() });
-        }
+    if let (Some(name), Some(size), Some(sha256)) = (doc.expected_exe, doc.expected_exe_size, doc.expected_exe_sha256)
+        && !files.iter().any(|f| f.name == name)
+    {
+        files.push(ManifestFile { name, size, sha256: sha256.to_ascii_lowercase() });
     }
     for file in &files {
         if file.sha256.len() != 64 || !file.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -215,7 +215,7 @@ pub struct FullCheck {
     pub checked_at: u64,
 }
 
-fn sha256_file(path: &Path, cancel: &AtomicBool, mut read: impl FnMut(u64)) -> std::io::Result<Option<String>> {
+pub(crate) fn sha256_file(path: &Path, cancel: &AtomicBool, mut read: impl FnMut(u64)) -> std::io::Result<Option<String>> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 4 << 20];
@@ -614,17 +614,24 @@ fn run_zip_logs(config: &Config) -> Result<PathBuf> {
         }
     }
     child.env("NO_COLOR", "1");
-    if let Ok(data) = config::data_dir(&config.paths.data_dir) {
-        child.env("LEONIDA_DATA_DIR", data);
-    }
-    if !config.paths.cache_dir.as_os_str().is_empty() {
-        child.env("LEONIDA_CACHE_DIR", &config.paths.cache_dir);
-    }
+    zip_logs_folders(&mut child, config);
     let out = child.arg("zip-logs").stdin(std::process::Stdio::null()).output().context("Starting leonida.exe zip-logs")?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     match parse_zip_path(&stdout) {
         Some(path) if out.status.success() && path.is_file() => Ok(path),
         _ => bail!("leonida.exe zip-logs made no zip ({})", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("no message")),
+    }
+}
+
+/// The data and cache folders PLAY passes, for `leonida.exe zip-logs` (`child`): the cache folder is the one a run
+/// uses ([`process::run_cache_dir`]).
+fn zip_logs_folders(child: &mut std::process::Command, config: &Config) {
+    if let Ok(data) = config::data_dir(&config.paths.data_dir) {
+        child.env("LEONIDA_DATA_DIR", data);
+    }
+    let cache = &process::run_cache_dir(config);
+    if !cache.as_os_str().is_empty() {
+        child.env("LEONIDA_CACHE_DIR", cache);
     }
 }
 
@@ -667,6 +674,21 @@ pub fn reveal(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The log zip reads the cache folder the run uses: a LEONIDA_CACHE_DIR typed in Advanced wins.
+    #[test]
+    fn the_log_zip_reads_the_cache_folder_the_run_uses() {
+        let mut config = Config::default();
+        config.paths.cache_dir = PathBuf::from(r"C:\configured");
+        config.launch.advanced = r"LEONIDA_CACHE_DIR=D:\typed".to_owned();
+        let mut child = std::process::Command::new("leonida.exe");
+        zip_logs_folders(&mut child, &config);
+        let cache = child
+            .get_envs()
+            .find(|(key, _)| key.to_str() == Some("LEONIDA_CACHE_DIR"))
+            .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()));
+        assert_eq!(cache.as_deref(), Some(r"D:\typed"));
+    }
 
     fn file(name: &str, data: &[u8]) -> ManifestFile {
         ManifestFile { name: name.into(), size: data.len() as u64, sha256: Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect() }

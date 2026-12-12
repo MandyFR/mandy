@@ -1,0 +1,265 @@
+import type { Backend } from '../index'
+import type { Commands } from '../commands'
+import type { Dialogs } from '../dialogs'
+import type { Events, Unlisten } from '../events'
+import type {
+  GameFilesProgress,
+  LauncherStats,
+  LogLine,
+  Package,
+  ProcessStatus,
+  RuntimeProgress,
+  UpdateProgress,
+} from '../types'
+import type { WindowControls } from '../window'
+import { isScenarioName, scenarios, type ScenarioName, type StatusStep } from './scenarios'
+
+/**
+ * The scenario named by `?scenario=` in the page's query string; `ready` when absent or unknown.
+ * `?gpu=<name>` (see `gpuFromSearch`) swaps the mock's card, to preview card-dependent screens.
+ */
+export function scenarioFromSearch(search: string): ScenarioName {
+  const name = new URLSearchParams(search).get('scenario')
+  return isScenarioName(name) ? name : 'ready'
+}
+
+const GPU_ALIASES: Record<string, string> = {
+  rtx3090: 'NVIDIA GeForce RTX 3090',
+  rtx2080: 'NVIDIA GeForce RTX 2080',
+  rtx4070: 'NVIDIA GeForce RTX 4070',
+  rx7900: 'AMD Radeon RX 7900 XTX',
+}
+
+/** The card named by `?gpu=` (a short alias such as `rtx3090`, or a raw name); null when absent or blank. */
+export function gpuFromSearch(search: string): string | null {
+  const raw = new URLSearchParams(search).get('gpu')?.trim()
+  if (!raw) return null
+  // Own keys only: `constructor` or `toString` is a raw name, not a lookup into Object's prototype.
+  const alias = raw.toLowerCase()
+  return Object.hasOwn(GPU_ALIASES, alias) ? GPU_ALIASES[alias]! : raw
+}
+
+export interface MockOptions {
+  /** Replaces the scenario's `hardware.gpu` (and the prepared-for card); the prepare state stays the scenario's. */
+  gpu?: string | null
+}
+
+/** The inactive, not failed status that ends a shader preparation (its kind and flag are set per run). */
+const ended: ProcessStatus = {
+  kind: 'shaders',
+  active: false,
+  message: '',
+  done: null,
+  total: null,
+  failed: false,
+  diagnostic: false,
+  reason: null,
+  playedSecs: null,
+}
+
+function bus<T>(): { on(h: (p: T) => void): Unlisten; emit(p: T): void } {
+  const handlers = new Set<(p: T) => void>()
+  return {
+    on(h) {
+      handlers.add(h)
+      return () => {
+        handlers.delete(h)
+      }
+    },
+    emit(p) {
+      for (const h of [...handlers]) h(p)
+    },
+  }
+}
+
+/** A backend that plays one scenario's sample data: all state lives inside the returned object. */
+export function createMockBackend(name: ScenarioName, options: MockOptions = {}): Backend {
+  const base = scenarios[name]
+  const gpu = options.gpu
+  const scenario = gpu
+    ? {
+        ...base,
+        hardware: { ...base.hardware, gpu },
+        stats: {
+          ...base.stats,
+          preparedFor: base.stats.preparedFor && { ...base.stats.preparedFor, gpu },
+        },
+      }
+    : base
+
+  const statusBus = bus<ProcessStatus>()
+  const logBus = bus<LogLine[]>()
+  const filesBus = bus<GameFilesProgress>()
+  const runtimeBus = bus<RuntimeProgress>()
+  const updateBus = bus<UpdateProgress>()
+  const statsBus = bus<LauncherStats>()
+
+  let timers: ReturnType<typeof setTimeout>[] = []
+  let lastKind: ProcessStatus['kind'] = 'play'
+  let loaded = false
+  let packages: Package[] = scenario.packages
+  let settings = scenario.settings
+
+  const clearTimers = (): void => {
+    for (const t of timers) clearTimeout(t)
+    timers = []
+  }
+
+  const runScript = (script: StatusStep[]): void => {
+    clearTimers()
+    let at = 0
+    for (const step of script) {
+      at += step.delayMs
+      timers.push(
+        setTimeout(() => {
+          if (step.status) {
+            lastKind = step.status.kind
+            statusBus.emit(step.status)
+          }
+          if (step.log) logBus.emit(step.log)
+        }, at),
+      )
+    }
+  }
+
+  const listenStatus = (h: (s: ProcessStatus) => void): Promise<Unlisten> => {
+    const off = statusBus.on(h)
+    if (scenario.startOnLoad && !loaded) {
+      loaded = true
+      runScript(scenario.statusScript)
+    }
+    return Promise.resolve(off)
+  }
+
+  const commands: Commands = {
+    bootstrap: () => Promise.resolve(scenario.bootstrap),
+    startProcess: (_config, kind, diagnostic) => {
+      loaded = true
+      const script = scenario.statusScript.map((s) =>
+        s.status ? { ...s, status: { ...s.status, kind, diagnostic } } : s,
+      )
+      // A shader preparation ("Compile only") ends with its own inactive status; a PLAY run goes on into the game.
+      if (kind === 'shaders') script.push({ delayMs: 600, status: { ...ended, kind, diagnostic } })
+      runScript(script)
+      return Promise.resolve()
+    },
+    stopProcess: () => {
+      clearTimers()
+      statusBus.emit({
+        kind: lastKind,
+        active: true,
+        message: 'Stopping',
+        done: null,
+        total: null,
+        failed: false,
+        diagnostic: false,
+        reason: null,
+        playedSecs: null,
+      })
+      timers.push(
+        setTimeout(() => {
+          statusBus.emit({
+            kind: lastKind,
+            active: false,
+            message: 'Stopped',
+            done: null,
+            total: null,
+            failed: false,
+            diagnostic: false,
+            reason: null,
+            playedSecs: 754,
+          })
+        }, scenario.stopDelayMs),
+      )
+      return Promise.resolve()
+    },
+    pcChecks: () => Promise.resolve(scenario.checks),
+    pcFix: (_config, id) => Promise.resolve(`Fixed ${id} (sample).`),
+    loadSettings: () => Promise.resolve(settings),
+    saveSettings: (_dataDir, changes) => {
+      settings = { ...settings, ...changes }
+      return Promise.resolve(settings)
+    },
+    saveConfig: () => Promise.resolve(),
+    checkPath: () => Promise.resolve(),
+    checkUpdate: () => Promise.resolve(scenario.update),
+    installUpdate: () => {
+      updateBus.emit({ stage: 'downloading', message: 'Downloading (sample)', bytes: 1_048_576, total: 12_582_912 })
+      return Promise.resolve({
+        ...scenario.update,
+        currentVersion: scenario.update.latestVersion,
+        updateAvailable: false,
+      })
+    },
+    checkGameFiles: () => {
+      filesBus.emit({ doneFiles: 1, totalFiles: 2, doneBytes: 512, totalBytes: 1024, file: 'sample.bin' })
+      return Promise.resolve({ state: 'ok', total: 2, problems: [], bytes: 1024, seconds: 1, checkedAt: 1_765_000_000 })
+    },
+    cancelGameFilesCheck: () => Promise.resolve(),
+    hardwareInfo: () => Promise.resolve(scenario.hardware),
+    launcherStats: () => Promise.resolve(scenario.stats),
+    runtimeStatus: () => Promise.resolve(packages),
+    installRuntimes: (_exe, id) => {
+      runtimeBus.emit({ id: id ?? 'all', message: 'Installing (sample)', bytes: 1024, total: 2048 })
+      packages = packages.map((p) =>
+        id === null || p.id === id ? { ...p, status: 'Verified', missing: [], mismatched: [] } : p,
+      )
+      return Promise.resolve(packages)
+    },
+    importRuntime: (_exe, id) => {
+      packages = packages.map((p) => (p.id === id ? { ...p, status: 'Verified', missing: [], mismatched: [] } : p))
+      return Promise.resolve(packages)
+    },
+    findSaves: () =>
+      Promise.resolve([{ dataDir: 'C:\\Example\\OtherData', label: 'Sample saves', slots: 3, newest: 1_765_000_000 }]),
+    importSaves: () => Promise.resolve('Imported 3 slots (sample).'),
+    clearShaderCache: () => Promise.resolve(1234),
+    copyInfo: () => Promise.resolve('Sample diagnostics text.'),
+    saveLogs: () => Promise.resolve({ path: 'C:\\Example\\Logs\\sample.zip', warning: null }),
+    openLogs: () => Promise.resolve(),
+    openLink: () => Promise.resolve(),
+    fgTools: () => Promise.resolve(scenario.fgTools),
+    recommend: () => Promise.resolve(null),
+    prepareStatus: () => Promise.resolve({ state: scenario.prepareState }),
+    // A browser tab has no foreground window to ask: the page's own focus.
+    windowIsForeground: () => Promise.resolve(document.hasFocus()),
+  }
+
+  const events: Events = {
+    onProcessStatus: listenStatus,
+    onProcessLog: (h) => Promise.resolve(logBus.on(h)),
+    onGameFilesProgress: (h) => Promise.resolve(filesBus.on(h)),
+    onRuntimeProgress: (h) => Promise.resolve(runtimeBus.on(h)),
+    onUpdateProgress: (h) => Promise.resolve(updateBus.on(h)),
+    onLauncherStats: (h) => Promise.resolve(statsBus.on(h)),
+  }
+
+  const window: WindowControls = {
+    minimize: () => Promise.resolve(),
+    toggleMaximize: () => Promise.resolve(),
+    close: () => Promise.resolve(),
+    startDragging: () => Promise.resolve(),
+    isMaximized: () => Promise.resolve(false),
+    isMinimized: () => Promise.resolve(false),
+    onResized: () => Promise.resolve(() => {}),
+    // In a browser tab (`pnpm dev:mock`) the page's own focus is the truth: there is no Tauri window to ask.
+    isFocused: () => Promise.resolve(document.hasFocus()),
+    onFocusChanged(h) {
+      const onFocus = (): void => h(true)
+      const onBlur = (): void => h(false)
+      globalThis.addEventListener('focus', onFocus)
+      globalThis.addEventListener('blur', onBlur)
+      return Promise.resolve(() => {
+        globalThis.removeEventListener('focus', onFocus)
+        globalThis.removeEventListener('blur', onBlur)
+      })
+    },
+  }
+
+  const dialogs: Dialogs = {
+    pickFolder: () => Promise.resolve('C:\\Example\\Picked'),
+    pickFiles: () => Promise.resolve(['C:\\Example\\Picked\\sample.zip']),
+  }
+
+  return { commands, events, window, dialogs }
+}

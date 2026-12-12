@@ -1,0 +1,15 @@
+{
+  "events": [
+    { "type": "start-requested" },
+    { "type": "start-failed", "message": "An operation is already running", "kind": "play" }
+  ],
+  "kinds": ["ready", "starting", "failed"],
+  "final": {
+    "kind": "failed",
+    "processKind": "play",
+    "reason": "other",
+    "message": "An operation is already running",
+    "playedSecs": null,
+    "refused": true
+  }
+}
