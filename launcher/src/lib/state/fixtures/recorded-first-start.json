@@ -1,0 +1,2346 @@
+{
+  "events": [
+    { "type": "start-requested" },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "Starting Play",
+        "done": null,
+        "total": null,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "Game running",
+        "done": null,
+        "total": null,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@note First start with this pipeline list (sample note)",
+        "done": null,
+        "total": null,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@shaders 8819",
+        "done": 15,
+        "total": 54321,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@shaders 34",
+        "done": 6720,
+        "total": 54321,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@shaders 3",
+        "done": 45000,
+        "total": 54321,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@shaders 0",
+        "done": 54321,
+        "total": 54321,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 0",
+        "done": 0,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 722294",
+        "done": 1,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 3281",
+        "done": 468,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 3990",
+        "done": 808,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 4218",
+        "done": 1228,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 3718",
+        "done": 1732,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 3770",
+        "done": 2104,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 5346",
+        "done": 2498,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 4987",
+        "done": 2939,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 4378",
+        "done": 3326,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 4167",
+        "done": 3780,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 3969",
+        "done": 4259,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 4737",
+        "done": 4619,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 4211",
+        "done": 5067,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 4512",
+        "done": 5469,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 3945",
+        "done": 5867,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 4272",
+        "done": 6251,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 3194",
+        "done": 6821,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 3542",
+        "done": 7234,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 4216",
+        "done": 7803,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 3988",
+        "done": 8240,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 7185",
+        "done": 8578,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 5483",
+        "done": 8907,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 4622",
+        "done": 9224,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 3865",
+        "done": 9669,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 4580",
+        "done": 10045,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 5738",
+        "done": 10407,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 4213",
+        "done": 10938,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 4710",
+        "done": 11254,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 4452",
+        "done": 11682,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 2905",
+        "done": 12205,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 4184",
+        "done": 12566,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 3959",
+        "done": 13027,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 4252",
+        "done": 13428,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 3711",
+        "done": 13841,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 5231",
+        "done": 14246,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 3874",
+        "done": 14672,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 3799",
+        "done": 15118,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 4226",
+        "done": 15566,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 3703",
+        "done": 15999,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 3686",
+        "done": 16401,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 2991",
+        "done": 16932,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 2492",
+        "done": 17563,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 3184",
+        "done": 18119,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 2310",
+        "done": 18693,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 3207",
+        "done": 19204,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 3569",
+        "done": 19521,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 3606",
+        "done": 20027,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 2796",
+        "done": 20436,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 2762",
+        "done": 20933,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 2306",
+        "done": 21475,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 1914",
+        "done": 22168,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 2259",
+        "done": 22700,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 2761",
+        "done": 23388,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 2050",
+        "done": 23900,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 2360",
+        "done": 24375,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 2464",
+        "done": 24876,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 2685",
+        "done": 25367,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 2928",
+        "done": 25829,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 2599",
+        "done": 26303,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 2177",
+        "done": 26900,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 2585",
+        "done": 27322,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 2277",
+        "done": 27911,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 1685",
+        "done": 28593,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 2101",
+        "done": 29032,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 1993",
+        "done": 29663,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 1923",
+        "done": 30279,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 2110",
+        "done": 30716,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 3080",
+        "done": 31198,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 2081",
+        "done": 31901,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 2211",
+        "done": 32283,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 1624",
+        "done": 33083,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 1543",
+        "done": 33754,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 2001",
+        "done": 34342,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 1676",
+        "done": 35055,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 1438",
+        "done": 35824,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 2095",
+        "done": 36234,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 1881",
+        "done": 36922,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 1476",
+        "done": 37572,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 1590",
+        "done": 38157,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 1903",
+        "done": 38679,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 1241",
+        "done": 39495,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 1036",
+        "done": 40285,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 1231",
+        "done": 40821,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 1208",
+        "done": 41605,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 1029",
+        "done": 42380,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 1159",
+        "done": 42966,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 1165",
+        "done": 43726,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 824",
+        "done": 44688,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 758",
+        "done": 45607,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 949",
+        "done": 46189,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 933",
+        "done": 47120,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 780",
+        "done": 47950,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 664",
+        "done": 49081,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 833",
+        "done": 49526,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 954",
+        "done": 50550,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 821",
+        "done": 51362,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 1055",
+        "done": 51976,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 869",
+        "done": 52879,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 686",
+        "done": 53757,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 774",
+        "done": 54691,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 1085",
+        "done": 55230,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 958",
+        "done": 56126,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 788",
+        "done": 56865,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 1481",
+        "done": 57394,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 1081",
+        "done": 58169,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 756",
+        "done": 58895,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 882",
+        "done": 59562,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 1085",
+        "done": 60133,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 958",
+        "done": 60666,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 1246",
+        "done": 61276,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 1419",
+        "done": 61613,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 2076",
+        "done": 61878,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 1205",
+        "done": 62560,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 832",
+        "done": 63374,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 977",
+        "done": 63940,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 1082",
+        "done": 64530,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 1547",
+        "done": 64984,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 866",
+        "done": 65589,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 608",
+        "done": 66375,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 765",
+        "done": 67309,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 532",
+        "done": 68223,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 425",
+        "done": 69131,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 450",
+        "done": 69803,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 975",
+        "done": 70441,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 731",
+        "done": 71191,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 711",
+        "done": 71822,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 439",
+        "done": 72778,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 479",
+        "done": 73540,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 674",
+        "done": 73957,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 458",
+        "done": 74786,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 302",
+        "done": 75675,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 501",
+        "done": 76083,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 1000",
+        "done": 76707,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 409",
+        "done": 77236,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 892",
+        "done": 77943,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 440",
+        "done": 78452,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 465",
+        "done": 79211,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 393",
+        "done": 79813,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 396",
+        "done": 80293,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 243",
+        "done": 81133,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 223",
+        "done": 81837,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 335",
+        "done": 82411,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 244",
+        "done": 83013,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 392",
+        "done": 83597,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 299",
+        "done": 84263,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 301",
+        "done": 84777,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 328",
+        "done": 85100,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 205",
+        "done": 85662,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 343",
+        "done": 86027,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 232",
+        "done": 86563,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 100",
+        "done": 87206,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 142",
+        "done": 87828,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 69",
+        "done": 88462,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 32",
+        "done": 89384,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 29",
+        "done": 90029,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 13",
+        "done": 90613,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 0",
+        "done": 91040,
+        "total": 91040,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "",
+        "done": null,
+        "total": null,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    { "type": "stop-requested" },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": false,
+        "message": "Game stopped",
+        "done": null,
+        "total": null,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": 121
+      }
+    }
+  ],
+  "kinds": ["ready", "starting", "preparing", "playing", "stopping", "ready"],
+  "final": { "kind": "ready" }
+}

@@ -1,0 +1,56 @@
+{
+  "events": [
+    { "type": "start-requested" },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "Starting Play",
+        "done": null,
+        "total": null,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "Game running",
+        "done": null,
+        "total": null,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    { "type": "log", "lines": [{ "source": "stdout", "text": "frame 61.0 fps, 16.4 ms/frame" }] },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": false,
+        "message": "The graphics device was lost (sample message)",
+        "done": null,
+        "total": null,
+        "failed": true,
+        "diagnostic": false,
+        "reason": "device_lost",
+        "playedSecs": 754
+      }
+    }
+  ],
+  "kinds": ["ready", "starting", "playing", "failed"],
+  "final": {
+    "kind": "failed",
+    "processKind": "play",
+    "reason": "device_lost",
+    "message": "The graphics device was lost (sample message)",
+    "playedSecs": 754
+  }
+}

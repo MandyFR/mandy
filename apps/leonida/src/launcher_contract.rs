@@ -1,6 +1,7 @@
 //! The contract with the launcher: the exact lines `leonida.exe` writes that
 //! `launcher/src-tauri/src/process.rs` reads (`precompile_progress`,
-//! `precompile_start`, `precompile_end`, `first_start_note`).
+//! `precompile_start`, `precompile_end`, `first_start_note`, `list_not_made`,
+//! `unmade`).
 //!
 //! These assertions read this crate's own sources (`include_str!`), not a
 //! copy of the text: a word changed in `warm.rs` or `first_start.rs` fails
@@ -13,10 +14,26 @@
 //! `precompile_start` reads `<n> pipelines known, … bad; <n> to make, <n>
 //! processes`; `precompile_end` reads `<n> made in <s> s (` and `The pipeline
 //! list is made`; `first_start_note` reads six prefixes, fixed below with the
-//! `say!` that writes each.
+//! `say!` that writes each; `list_not_made` reads the first start's notes when
+//! its precompile failed (`The pipeline list's precompile failed (`) or was
+//! stopped (`The pipeline list's precompile was stopped`), fixed below whole;
+//! `unmade` reads those two, the gave-up note, and the notes when no
+//! precompile ran because it could not be set up (`The pipeline list's
+//! precompile could not be set up (`) or started (`The pipeline list's
+//! precompile could not be started (`), also fixed below whole.
 
 const WARM: &str = include_str!("warm.rs");
 const FIRST_START: &str = include_str!("first_start.rs");
+
+/// Whether `source` writes `text` with `say!`: the literal, in its quotes,
+/// right after `say!(`, on the same line or (rustfmt breaks a long one) on the
+/// next.
+fn says(source: &str, text: &str) -> bool {
+    let literal = format!("\"{text}\"");
+    source
+        .match_indices(&literal)
+        .any(|(at, _)| source[..at].trim_end().ends_with("say!("))
+}
 
 /// The `@progress` line's shape, from [`crate::warm::progress_line`].
 #[test]
@@ -114,5 +131,56 @@ fn the_other_first_start_notes_are_the_ones_the_launcher_reads() {
     assert!(
         FIRST_START.contains("say!(\"Another first start is making this folder's pipelines"),
         "first_start.rs no longer writes the waiting-for-another-start note"
+    );
+}
+
+/// The note when a first start's precompile failed: `list_not_made` reads it
+/// (`launcher/src-tauri/src/process.rs`: the first start's end, with the list
+/// not made), whole, with the error's text in its parentheses.
+#[test]
+fn the_failed_note_is_the_one_the_launcher_reads() {
+    assert!(
+        FIRST_START.contains("say!(\"The pipeline list's precompile failed ({e:#}); the next start tries again.\")"),
+        "first_start.rs no longer writes the failed note list_not_made reads"
+    );
+}
+
+/// The note when a first start's precompile was stopped: `list_not_made`
+/// reads it (`launcher/src-tauri/src/process.rs`: the first start's end, with
+/// the list not made).
+#[test]
+fn the_stopped_note_is_the_one_the_launcher_reads() {
+    assert!(
+        FIRST_START.contains("say!(\"The pipeline list's precompile was stopped: the next start goes on.\")"),
+        "first_start.rs no longer writes the stopped note list_not_made reads"
+    );
+}
+
+/// The note when a first start could not be set up (first_start.rs `ensure`:
+/// the identity the list is made for could not be read): `unmade` reads it
+/// (`launcher/src-tauri/src/process.rs`: no precompile ran, and a Compile
+/// only ends saying it could not start), whole, with the error's text in its
+/// parentheses.
+#[test]
+fn the_could_not_be_set_up_note_is_the_one_the_launcher_reads() {
+    assert!(
+        says(
+            FIRST_START,
+            "The pipeline list's precompile could not be set up ({e:#}); the game starts without it."
+        ),
+        "first_start.rs no longer writes the could-not-be-set-up note unmade reads"
+    );
+}
+
+/// The note when PLAY's first start could not start its process
+/// (first_start.rs `start_and_wait`): `unmade` reads it, as the one above.
+#[test]
+fn the_could_not_be_started_note_is_the_one_the_launcher_reads() {
+    assert!(
+        says(
+            FIRST_START,
+            "The pipeline list's precompile could not be started ({e}); the game starts without it."
+        ),
+        "first_start.rs no longer writes the could-not-be-started note unmade reads"
     );
 }

@@ -10,6 +10,10 @@ pub struct Hardware {
     /// The display driver's version: NVIDIA's own numbering (572.16) on NVIDIA cards, Windows' user-mode driver
     /// version (a.b.c.d) on the others.
     driver: Option<String>,
+    /// The card's vendor and device ids and Windows' user-mode driver version, as the game names the folder of the
+    /// card's pipeline blobs (stats.rs `Card`); not sent to the interface.
+    #[serde(skip)]
+    ids: Option<(u32, u32, u64)>,
 }
 
 /// The driver version as the card's maker numbers it, from Windows' user-mode driver version.
@@ -36,6 +40,11 @@ impl Hardware {
     /// The display driver's version, when it could be read.
     pub fn driver(&self) -> Option<&str> {
         self.driver.as_deref()
+    }
+
+    /// The card's vendor and device ids and its user-mode driver version, when they could be read.
+    pub fn ids(&self) -> Option<(u32, u32, u64)> {
+        self.ids
     }
 }
 
@@ -84,12 +93,14 @@ pub fn detect() -> Hardware {
             })
     };
     // The user-mode driver version DXGI reports for the device interface.
-    let driver = adapter.as_ref().and_then(|(adapter, desc)| {
+    let umd = adapter.as_ref().and_then(|(adapter, _)| {
         unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
             .ok()
-            .map(|umd| driver_text(desc.VendorId, umd as u64))
+            .map(|umd| umd as u64)
     });
     let adapter = adapter.map(|(_, desc)| desc);
+    let driver = adapter.as_ref().zip(umd).map(|(desc, umd)| driver_text(desc.VendorId, umd));
+    let ids = adapter.as_ref().zip(umd).map(|(desc, umd)| (desc.VendorId, desc.DeviceId, umd));
     let os = if unsafe { RtlGetVersion(&mut version) }.is_ok() {
         let name = if version.dwBuildNumber >= 22000 {
             "Windows 11"
@@ -113,6 +124,7 @@ pub fn detect() -> Hardware {
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
         os,
         driver,
+        ids,
     }
 }
 
@@ -124,6 +136,7 @@ pub fn detect() -> Hardware {
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
         os: std::env::consts::OS.to_owned(),
         driver: None,
+        ids: None,
     }
 }
 

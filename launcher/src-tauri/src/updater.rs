@@ -608,10 +608,10 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Res
 
     // Migrate saved launcher-config.json from legacy leonida.exe -> mandy.exe if applicable.
     if installed_mandy_exe {
-        if let Ok(mut cfg) = Config::load(base) {
-            if crate::config::migrate_core_exe(&mut cfg.paths, Some(&install_dir)) {
-                let _ = cfg.save(base);
-            }
+        if let Ok(mut cfg) = Config::load(base)
+            && crate::config::migrate_core_exe(&mut cfg.paths, Some(&install_dir))
+        {
+            let _ = cfg.save(base);
         }
         // Best-effort cleanup of stale leonida.exe when mandy.exe is now installed alongside it.
         let legacy = install_dir.join("leonida.exe");

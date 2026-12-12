@@ -1,0 +1,98 @@
+<script lang="ts">
+  import { statusChip } from '../lib/state/chip'
+  import { mmss, shownRun } from '../lib/state/playView'
+  import { t } from '../lib/i18n/index.svelte'
+  import { useStores } from '../lib/state/context'
+
+  const stores = useStores()
+  const chip = $derived(
+    statusChip(stores.screen, shownRun(stores.run.state, stores.prepare.state), stores.session.secs),
+  )
+  /**
+   * While playing with the window not seen the chip says "Playing" without its time. Its words with the time, hidden,
+   * keep the chip as wide as when the time shows: the chip opens the top bar's right-anchored group, so a narrower chip
+   * would move its dot and words. Read once when the time goes (`peek` makes no timer), not again until it comes back.
+   */
+  const holder = $derived(
+    stores.screen === 'playing' && stores.session.secs === null
+      ? t('chip.playing', { time: mmss(stores.session.peek() ?? 0) })
+      : null,
+  )
+  /** What a screen reader hears when the run changes state: the chip's words, without its clock or percentage. */
+  const spoken = $derived(
+    stores.screen === 'playing'
+      ? t('play.headline.playing')
+      : stores.screen === 'compiling-shaders'
+        ? t('chip.compiling_unknown')
+        : stores.screen === 'compiling-pipelines'
+          ? t('chip.compiling_pipelines_unknown')
+          : chip.text,
+  )
+</script>
+
+<!--
+  The children let presses through, so a drag that starts on the text moves the window. A screen reader gets the chip's
+  words once, from the live region (no ticking clock or percentage): the visible text is hidden from it.
+-->
+<span class="chip" data-testid="status-chip" data-tone={chip.tone} data-tauri-drag-region>
+  <span class="dot" class:loop={chip.tone === 'busy'}></span>
+  <span class="words" aria-hidden="true">
+    <span data-testid="chip-text">{chip.text}</span>
+    {#if holder}<span class="holder" data-testid="chip-holder">{holder}</span>{/if}
+  </span>
+  <span class="sr" role="status">{spoken}</span>
+</span>
+
+<style>
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: var(--fs-control);
+    font-weight: var(--fw-semi);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .chip > * {
+    pointer-events: none;
+  }
+  /* The words and their hidden width holder share one grid cell: the cell is as wide as the wider of the two. */
+  .words {
+    display: grid;
+  }
+  .words > * {
+    grid-area: 1 / 1;
+  }
+  .holder {
+    visibility: hidden;
+  }
+  /* Heard, not seen: the live region that announces a change of state. */
+  .sr {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: var(--r-round);
+    background: var(--ok);
+    transition: background-color var(--dur-chip-dot) ease;
+  }
+  .chip[data-tone='busy'] .dot {
+    background: var(--pink);
+  }
+  .chip[data-tone='warn'] .dot {
+    background: var(--warn);
+  }
+  .chip[data-tone='idle'] .dot {
+    background: var(--sub);
+  }
+  /* Zero specificity (:where): the motion rules of base.css on .loop (paused, reduced motion) always win. */
+  :where(.dot.loop) {
+    animation: loop-blink var(--dur-blink-chip) ease-in-out infinite;
+  }
+</style>

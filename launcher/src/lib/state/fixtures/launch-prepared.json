@@ -1,0 +1,78 @@
+{
+  "events": [
+    { "type": "start-requested" },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "Starting Play",
+        "done": null,
+        "total": null,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "Game running",
+        "done": null,
+        "total": null,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@note pipelines: the list was made before (sample note)",
+        "done": null,
+        "total": null,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "",
+        "done": null,
+        "total": null,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    { "type": "log", "lines": [{ "source": "stdout", "text": "frame 120.0 fps, 8.3 ms/frame" }] },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": false,
+        "message": "Play finished",
+        "done": null,
+        "total": null,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": 95
+      }
+    }
+  ],
+  "kinds": ["ready", "starting", "playing", "ready"],
+  "final": { "kind": "ready" }
+}

@@ -1,0 +1,122 @@
+/*
+ * The View Transitions of a page change (INVENTORY 1.7 and 2.3): the scene dollies, the page fades and slides, the
+ * logo and the tabs travel to their new place. Names are set on the elements by the shell's components.
+ * Durations and curves come from the tokens; these run once per page change, so none of them is a `loop`.
+ */
+::view-transition-group(logo),
+::view-transition-group(tabs) {
+  animation-duration: var(--dur-morph);
+  animation-timing-function: var(--ease-io);
+}
+
+::view-transition-group(logo) {
+  z-index: 50;
+}
+
+::view-transition-old(logo),
+::view-transition-new(logo) {
+  animation-duration: var(--dur-morph);
+  height: 100%;
+}
+
+::view-transition-group(scene),
+::view-transition-group(shade),
+::view-transition-group(page),
+::view-transition-group(topbar) {
+  animation: none;
+}
+
+::view-transition-group(scene),
+::view-transition-group(shade) {
+  overflow: clip;
+}
+
+::view-transition-old(topbar) {
+  display: none;
+}
+
+::view-transition-new(topbar) {
+  animation: none;
+}
+
+/*
+ * The scene goes dim to dim: the old image stays opaque (it only grows and blurs) and the new one fades in over it,
+ * so the pair never lets the black window through. These animations replace the UA's plus-lighter blend: the new
+ * image is drawn over the old one.
+ */
+::view-transition-old(scene) {
+  animation: vt-dolly-out var(--dur-dolly-out) var(--ease-dolly-out) both;
+}
+
+::view-transition-new(scene) {
+  animation: vt-dolly-in var(--dur-dolly-in) var(--ease-out) var(--dur-dolly-in-delay) both;
+}
+
+/*
+ * The shade does not move, but its two images must cross-fade: with no fade of their own both stay at full strength
+ * and the shade doubles until the transition ends. Same timing as the new scene; plus-lighter adds the two halves
+ * into one shade.
+ */
+::view-transition-old(shade),
+::view-transition-new(shade) {
+  mix-blend-mode: plus-lighter;
+}
+
+::view-transition-old(shade) {
+  animation: vt-shade-out var(--dur-dolly-in) var(--ease-out) var(--dur-dolly-in-delay) both;
+}
+
+::view-transition-new(shade) {
+  animation: vt-shade-in var(--dur-dolly-in) var(--ease-out) var(--dur-dolly-in-delay) both;
+}
+
+::view-transition-old(page) {
+  animation: vt-page-out var(--dur-page-out) ease-in both;
+}
+
+::view-transition-new(page) {
+  animation: vt-page-in var(--dur-page-in) var(--ease-out) var(--dur-page-in-delay) both;
+}
+
+@keyframes vt-dolly-out {
+  to {
+    transform: scale(1.16);
+    filter: blur(12px);
+  }
+}
+
+@keyframes vt-dolly-in {
+  from {
+    transform: scale(1.1);
+    opacity: 0;
+    filter: blur(14px);
+  }
+}
+
+@keyframes vt-shade-out {
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes vt-shade-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes vt-page-out {
+  to {
+    opacity: 0;
+    transform: translateY(-6px);
+    filter: blur(3px);
+  }
+}
+
+@keyframes vt-page-in {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+    filter: blur(4px);
+  }
+}

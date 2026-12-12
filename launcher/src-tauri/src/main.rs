@@ -1,8 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod bindings;
 mod config;
 mod diagnostics;
+mod foreground;
 mod hardware;
 mod pcsetup;
 mod process;
@@ -77,10 +77,34 @@ fn hardware_info() -> hardware::Hardware {
     hardware::detect()
 }
 
+/// Whether the launcher's window, or a window it owns, is the foreground window: the starting focus of the front end's
+/// motion budget and session clock (`foreground.rs`).
+#[tauri::command]
+fn window_is_foreground(window: tauri::WebviewWindow) -> Reply<bool> {
+    foreground::is_foreground(&window)
+}
+
 /// The launcher's record of the last runs (launcher-stats.json): the Play page's Pipelines card.
 #[tauri::command]
 fn launcher_stats(state: State<'_, Launcher>) -> stats::Stats {
     stats::load(&state.base)
+}
+
+#[derive(Serialize)]
+struct PrepareStatus {
+    state: stats::PrepareState,
+}
+
+/// Whether the installed leonida.exe has its pipelines made for this card and driver in the configured cache folder,
+/// from the launcher's own record and that folder (the game has no read-only query for it). Async: it hashes the exe.
+#[tauri::command]
+async fn prepare_status(state: State<'_, Launcher>, config: Config) -> Reply<PrepareStatus> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || {
+        PrepareStatus { state: process::prepare_state_now(&base, &config, stats::Identity::of) }
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -104,40 +128,6 @@ fn load_settings(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values>
 fn save_settings(state: State<'_, Launcher>, data_dir: PathBuf, changes: Values) -> Reply<Values> {
     let _lock = state.settings_io.lock().unwrap();
     reply(config::data_dir(&data_dir).and_then(|dir| settings::save(&dir, &changes)))
-}
-
-#[tauri::command]
-fn load_bindings(
-    state: State<'_, Launcher>,
-    bindings_path: PathBuf,
-    game_dir: PathBuf,
-) -> Reply<bindings::BindingsPayload> {
-    let _lock = state.settings_io.lock().unwrap();
-    let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
-    reply(bindings::load(&target))
-}
-
-#[tauri::command]
-fn save_bindings(
-    state: State<'_, Launcher>,
-    bindings_path: PathBuf,
-    game_dir: PathBuf,
-    bindings: bindings::Bindings,
-) -> Reply<bindings::BindingsPayload> {
-    let _lock = state.settings_io.lock().unwrap();
-    let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
-    reply(bindings::save(&target, bindings))
-}
-
-#[tauri::command]
-fn reset_bindings(
-    state: State<'_, Launcher>,
-    bindings_path: PathBuf,
-    game_dir: PathBuf,
-) -> Reply<bindings::BindingsPayload> {
-    let _lock = state.settings_io.lock().unwrap();
-    let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
-    reply(bindings::save(&target, bindings::Bindings::default()))
 }
 
 #[tauri::command]
@@ -411,39 +401,130 @@ fn open_link(name: String) -> Reply<()> {
     })())
 }
 
-/// Mandy's "Clear shader cache": everything made so far in the cache folder (translated shaders, pipeline blobs,
-/// precompile marks) goes, the saves and settings stay. Refused while the game runs, and for a folder that is
-/// not a cache (the data folder, the game folder, a drive root, one holding the game's saves).
+/// Mandy's "Clear shader cache": what the game made in the cache folder (translated shaders, pipeline blobs,
+/// precompile marks, its DLL images and DirectStorage cache) goes, the saves and settings stay. Refused while the game
+/// runs, and for a folder that is not a cache ([`folder_to_clear`]).
 #[tauri::command]
 fn clear_shader_cache(state: State<'_, Launcher>, config: config::Config) -> Reply<u64> {
     let _guard = state.operations.lock().unwrap_or_else(|e| e.into_inner());
     reply((|| {
         anyhow::ensure!(!state.runner.busy(), "Close the game first: its cache is in use.");
-        let cache = &config.paths.cache_dir;
-        anyhow::ensure!(cache.is_absolute() && cache.parent().is_some(), "The cache folder is not set.");
-        let same = |other: &std::path::Path| {
-            !other.as_os_str().is_empty()
-                && (fs::canonicalize(other).ok() == fs::canonicalize(cache).ok() || other.starts_with(cache))
-        };
-        anyhow::ensure!(
-            !same(&config.paths.data_dir) && !same(&config.paths.game_dir) && !cache.join("7952987A").exists(),
-            "The cache folder holds the saves or the game: nothing was deleted."
-        );
-        if !cache.is_dir() {
-            return Ok(0);
-        }
-        let mut freed = 0u64;
-        for entry in fs::read_dir(cache)?.flatten() {
-            let path = entry.path();
-            freed += dir_size(&path);
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                fs::remove_dir_all(&path).with_context(|| format!("Deleting {}", path.display()))?;
-            } else {
-                fs::remove_file(&path).with_context(|| format!("Deleting {}", path.display()))?;
-            }
-        }
-        Ok(freed)
+        let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+        clear_cache(&config, &state.base, profile.as_deref())
     })())
+}
+
+/// What the game writes in its cache folder (leonida-core `Config::cache_subdir`: the title's DLL images,
+/// DirectStorage's cache, the translated shaders, the pipelines): all that Clear deletes there, in this order. The
+/// shaders and pipelines go last: they are what makes the folder the game's cache ([`folder_to_clear`]), so a Clear
+/// stopped on the way (a file held open) can be done again.
+const CACHE_ENTRIES: [&str; 4] = ["images", "dstorage", "shaders", "pipelines"];
+
+/// Empties the cache folder a run uses ([`folder_to_clear`]) of what the game writes there ([`CACHE_ENTRIES`]),
+/// nothing else in it; the bytes freed come back. `base` is the launcher's own folder, `profile` the user folder.
+fn clear_cache(config: &config::Config, base: &Path, profile: Option<&Path>) -> anyhow::Result<u64> {
+    let Some(cache) = folder_to_clear(config, base, profile)? else { return Ok(0) };
+    let mut freed = 0u64;
+    for name in CACHE_ENTRIES {
+        let path = cache.join(name);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).with_context(|| format!("Reading {}", path.display())),
+        };
+        freed += dir_size(&path);
+        let kind = meta.file_type();
+        let removed = if kind.is_dir() {
+            fs::remove_dir_all(&path)
+        } else if kind.is_symlink() {
+            // The link alone, never what it points to.
+            fs::remove_dir(&path).or_else(|_| fs::remove_file(&path))
+        } else {
+            fs::remove_file(&path)
+        };
+        removed.with_context(|| format!("Deleting {}", path.display()))?;
+    }
+    Ok(freed)
+}
+
+/// Whether a resolved path is on a drive of this PC (`\\?\C:\…`), not on a share (`\\?\UNC\…`, this PC's own admin
+/// share and a mapped network drive too): Clear compares the folders it keeps in their drive form, which a share's
+/// form never matches.
+fn on_a_local_drive(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    cfg!(not(windows))
+        || matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::VerbatimDisk(_) | Prefix::Disk(_)))
+}
+
+/// Whether a resolved path is a drive's or a share's root (`\\?\D:\`, `\\?\UNC\server\share\`, `C:\`): nothing above it.
+fn is_drive_root(path: &Path) -> bool {
+    path.parent().is_none()
+}
+
+/// Whether `inner` is `outer` or a folder inside it, both resolved, compared without letter case as Windows does.
+fn within(inner: &Path, outer: &Path) -> bool {
+    let parts = |path: &Path| -> Vec<String> {
+        path.components().map(|part| part.as_os_str().to_string_lossy().to_lowercase()).collect()
+    };
+    let (inner, outer) = (parts(inner), parts(outer));
+    inner.len() >= outer.len() && inner[..outer.len()] == outer[..]
+}
+
+/// The folder Clear empties: the cache folder a run uses ([`process::run_cache_dir`]: the configured one, or one typed
+/// in Advanced), resolved first (`..`, links, letter case), as the deletion would reach it; None when it does not
+/// exist (nothing to clear). A folder that cannot be read for another reason, or a file in its place, is an error:
+/// Clear must not say "Cleared" for a Clear it could not do. Refused: no folder, a relative one, one written with `..` (whatever it resolves to), one
+/// on a network path ([`on_a_local_drive`]), a drive's root, and a folder that is or holds the game
+/// folder, the data folder (the saves), leonida.exe's folder, the launcher's own folder (`base`) or the user folder
+/// (`profile`), or that is inside the data folder, or that holds saves (`7952987A`) though it is not the data folder.
+/// Each is compared resolved and without letter case. A folder inside
+/// the game folder is taken: Mandy unpacked there keeps its cache there. Last, the folder must look like the game's
+/// cache: a `shaders` or `pipelines` folder in it (every run makes `shaders`), or the player's own `images` or
+/// `dstorage` would go; with none of [`CACHE_ENTRIES`] in it, there is nothing to clear.
+fn folder_to_clear(config: &config::Config, base: &Path, profile: Option<&Path>) -> anyhow::Result<Option<PathBuf>> {
+    let typed = process::run_cache_dir(config);
+    anyhow::ensure!(!typed.as_os_str().is_empty(), "The cache folder is not set: nothing was deleted.");
+    anyhow::ensure!(typed.is_absolute(), "The cache folder is not a full path: nothing was deleted.");
+    anyhow::ensure!(
+        !typed.components().any(|part| part == std::path::Component::ParentDir),
+        "The cache folder is written with `..`: nothing was deleted."
+    );
+    let unread = |error: std::io::Error| anyhow::anyhow!("The cache folder could not be read ({error}): nothing was deleted.");
+    let cache = match fs::canonicalize(&typed) {
+        Ok(cache) => cache,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(unread(error)),
+    };
+    anyhow::ensure!(on_a_local_drive(&cache), "The cache folder is on a network path: nothing was deleted.");
+    anyhow::ensure!(
+        fs::metadata(&cache).map_err(unread)?.is_dir(),
+        "The cache folder is a file, not a folder: nothing was deleted."
+    );
+    anyhow::ensure!(!is_drive_root(&cache), "The cache folder is a drive's root: nothing was deleted.");
+    let resolved = |path: &Path| -> Option<PathBuf> {
+        (!path.as_os_str().is_empty()).then(|| fs::canonicalize(path).ok()).flatten()
+    };
+    let paths = &config.paths;
+    let kept = [Some(paths.game_dir.as_path()), Some(paths.data_dir.as_path()), paths.leonida_exe.parent(), Some(base), profile];
+    let holds_kept = kept.into_iter().flatten().filter_map(resolved).any(|kept| within(&kept, &cache));
+    let in_data = resolved(&paths.data_dir).is_some_and(|data| within(&cache, &data));
+    anyhow::ensure!(
+        !holds_kept && !in_data,
+        "The cache folder is, holds or is inside a folder Clear must not empty (the saves, the game, Mandy's or the launcher's own files, the user folder): nothing was deleted."
+    );
+    anyhow::ensure!(
+        !cache.join("7952987A").exists(),
+        "The cache folder holds the game's saves (a 7952987A folder): nothing was deleted."
+    );
+    let holds = |name: &str| fs::symlink_metadata(cache.join(name)).is_ok();
+    if !CACHE_ENTRIES.into_iter().any(holds) {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        holds("shaders") || holds("pipelines"),
+        "The cache folder has no shaders or pipelines folder, so it is not the game's cache: nothing was deleted."
+    );
+    Ok(Some(cache))
 }
 
 fn dir_size(path: &std::path::Path) -> u64 {
@@ -519,13 +600,11 @@ fn main() {
             clear_shader_cache,
             hardware_info,
             launcher_stats,
+            prepare_status,
             check_path,
             save_config,
             load_settings,
             save_settings,
-            load_bindings,
-            save_bindings,
-            reset_bindings,
             start_process,
             stop_process,
             copy_info,
@@ -545,7 +624,374 @@ fn main() {
             recommend,
             find_saves,
             import_saves,
+            window_is_foreground,
         ])
         .run(tauri::generate_context!())
         .expect("LEONIDA Launcher failed to start");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Clear shader cache empties the cache folder the run uses (a LEONIDA_CACHE_DIR typed in Advanced wins), never the
+    /// configured one PLAY does not use then.
+    #[test]
+    fn clear_empties_the_cache_folder_the_run_uses() {
+        let temp = tempfile::tempdir().unwrap();
+        let configured = temp.path().join("configured");
+        let typed = temp.path().join("typed");
+        for dir in [&configured, &typed] {
+            fs::create_dir_all(dir.join("shaders")).unwrap();
+            fs::write(dir.join("shaders").join("a.bin"), b"1234").unwrap();
+        }
+        let mut config = Config::default();
+        config.paths.cache_dir = configured.clone();
+        config.launch.advanced = format!("LEONIDA_CACHE_DIR={}", typed.display());
+        assert_eq!(clear_cache(&config, Path::new(""), None).unwrap(), 4);
+        assert!(fs::read_dir(&typed).unwrap().next().is_none(), "the typed folder is emptied");
+        assert!(configured.join("shaders").join("a.bin").is_file(), "the configured folder is left as it is");
+    }
+
+    /// Clear's refusal for a folder that is, holds or is inside one it keeps.
+    const KEPT: &str = "The cache folder is, holds or is inside a folder Clear must not empty (the saves, the game, Mandy's or the launcher's own files, the user folder): nothing was deleted.";
+
+    /// A launcher's folders in `root`, as a player has them: the game folder, Mandy's package (its `bin` with
+    /// leonida.exe, its `data` with the saves' folder, its `cache` with what the game writes there and two entries
+    /// it does not), the launcher's own folder and a user folder.
+    struct Layout {
+        root: tempfile::TempDir,
+        config: Config,
+    }
+
+    impl Layout {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let at = |rel: &str| root.path().join(rel);
+            for dir in ["Games/GTA6", "Mandy/bin", "Mandy/data/7952987A", "Launcher", "Profile"] {
+                fs::create_dir_all(at(dir)).unwrap();
+            }
+            for entry in ["shaders", "pipelines", "images", "dstorage", "keep"] {
+                fs::create_dir_all(at("Mandy/cache").join(entry)).unwrap();
+                fs::write(at("Mandy/cache").join(entry).join("a.bin"), b"1234").unwrap();
+            }
+            fs::write(at("Mandy/cache/notes.txt"), b"12").unwrap();
+            fs::write(at("Games/GTA6").join(config::GAME_EXE), b"exe").unwrap();
+            fs::write(at("Mandy/bin/leonida.exe"), b"exe").unwrap();
+            let mut config = Config::default();
+            config.paths.game_dir = at("Games/GTA6");
+            config.paths.leonida_exe = at("Mandy/bin/leonida.exe");
+            config.paths.data_dir = at("Mandy/data");
+            config.paths.cache_dir = at("Mandy/cache");
+            Self { root, config }
+        }
+
+        fn at(&self, rel: &str) -> PathBuf {
+            self.root.path().join(rel)
+        }
+
+        /// The folder Clear would empty with `typed` as the cache folder in Advanced ("" types none). Deletes nothing.
+        fn clear(&self, typed: &str) -> anyhow::Result<Option<PathBuf>> {
+            let mut config = self.config.clone();
+            if !typed.is_empty() {
+                config.launch.advanced = format!("LEONIDA_CACHE_DIR={typed}");
+            }
+            folder_to_clear(&config, &self.at("Launcher"), Some(&self.at("Profile")))
+        }
+
+        /// The refusal Clear gives with `typed`; panics when it would clear something.
+        fn refused(&self, typed: &str) -> String {
+            match self.clear(typed) {
+                Err(error) => error.to_string(),
+                Ok(folder) => panic!("{typed}: Clear would empty {folder:?}"),
+            }
+        }
+    }
+
+    /// Clear refuses a folder written with `..`, wherever it resolves: above the game and the saves, a drive's root,
+    /// or even the cache folder itself.
+    #[test]
+    fn clear_refuses_a_folder_written_with_parent_steps() {
+        let layout = Layout::new();
+        let drive: PathBuf = layout.at("Mandy").components().take(2).collect();
+        for up in [
+            layout.at("Games/GTA6").join("..").join(".."),
+            layout.at("x").join(".."),
+            drive.join(".."),
+            layout.at("Mandy/bin").join("..").join("cache"),
+        ] {
+            let refused = layout.refused(&up.to_string_lossy());
+            assert_eq!(refused, "The cache folder is written with `..`: nothing was deleted.", "{}", up.display());
+        }
+    }
+
+    /// Run whole on a folder that holds the game and the saves (`<root>\x\..`), Clear deletes nothing.
+    #[test]
+    fn clear_run_on_a_folder_above_the_game_and_the_saves_deletes_nothing() {
+        let layout = Layout::new();
+        fs::write(layout.at("Mandy/data/7952987A/save.dat"), b"save").unwrap();
+        fs::create_dir_all(layout.at("shaders")).unwrap();
+        let mut config = layout.config.clone();
+        config.launch.advanced = format!("LEONIDA_CACHE_DIR={}", layout.at("x").join("..").display());
+        assert!(clear_cache(&config, &layout.at("Launcher"), Some(&layout.at("Profile"))).is_err());
+        assert!(layout.at("Games/GTA6").join(config::GAME_EXE).is_file());
+        assert!(layout.at("Mandy/data/7952987A/save.dat").is_file());
+        assert!(layout.at("shaders").is_dir());
+    }
+
+    /// Windows paths ignore letter case: a parent of the saves typed in other letters is still their parent.
+    #[test]
+    fn clear_refuses_a_parent_of_the_saves_typed_in_other_letters() {
+        let layout = Layout::new();
+        let lower = layout.at("Mandy").to_string_lossy().to_lowercase();
+        assert_eq!(layout.refused(&lower), KEPT);
+        let upper = layout.at("Mandy").to_string_lossy().to_uppercase();
+        assert_eq!(layout.refused(&upper), KEPT);
+    }
+
+    /// `path`, on a drive, reached through that drive's admin share on this PC: `host` is `\\localhost`,
+    /// `\\127.0.0.1` or `\\?\UNC\localhost`.
+    #[cfg(windows)]
+    fn through_the_share(path: &Path, host: &str) -> String {
+        let text = path.to_string_lossy().replace('/', "\\");
+        let (drive, rest) = text.split_once(":\\").expect("a path on a drive");
+        format!("{host}\\{drive}$\\{rest}")
+    }
+
+    /// A folder reached through a share (this PC's own admin share too: `\\localhost\C$\…`) is refused: its
+    /// resolved form never matches the drive form of the folders Clear keeps. Asked of the game folder, the saves'
+    /// folder, Mandy's, the launcher's and the cache itself; a form the PC does not resolve (no admin share) is skipped.
+    #[cfg(windows)]
+    #[test]
+    fn clear_refuses_a_folder_reached_through_a_network_path() {
+        let layout = Layout::new();
+        let mut asked = 0;
+        for host in [r"\\localhost", r"\\127.0.0.1", r"\\?\UNC\localhost"] {
+            for rel in ["Games/GTA6", "Mandy/data/7952987A", "Mandy", "Launcher", "Mandy/cache"] {
+                let typed = through_the_share(&layout.at(rel), host);
+                if fs::metadata(&typed).is_err() {
+                    eprintln!("skipped, not reachable here: {typed}");
+                    continue;
+                }
+                asked += 1;
+                assert_eq!(layout.refused(&typed), "The cache folder is on a network path: nothing was deleted.", "{typed}");
+            }
+        }
+        eprintln!("network paths asked: {asked} of 15");
+    }
+
+    /// A drive's root is never a cache folder, refused as a root before any other rule (the root holds the kept
+    /// folders too). The guard is only asked: it deletes nothing.
+    #[test]
+    fn clear_refuses_a_drive_root() {
+        let layout = Layout::new();
+        let root: PathBuf = layout.at("Mandy").components().take(2).collect();
+        let refused = layout.refused(&root.to_string_lossy());
+        assert_eq!(refused, "The cache folder is a drive's root: nothing was deleted.", "{}", root.display());
+    }
+
+    /// A root is a path with nothing above it: a drive's, verbatim or not, and a share's (Windows paths).
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_root_is_a_path_with_nothing_above_it() {
+        for root in [r"\\?\D:\", r"\\?\UNC\server\share\", r"C:\", r"\\server\share\"] {
+            assert!(is_drive_root(Path::new(root)), "{root}");
+        }
+        for folder in [r"\\?\D:\cache", r"\\?\UNC\server\share\cache", r"C:\cache"] {
+            assert!(!is_drive_root(Path::new(folder)), "{folder}");
+        }
+    }
+
+    /// The saves kept apart from Mandy (`Saves\data`, the configured data folder): a cache-looking folder holding it
+    /// is refused by the data-folder rule alone (no other kept folder is in it, and no `7952987A` beside it).
+    #[test]
+    fn clear_refuses_a_folder_holding_a_data_folder_kept_apart() {
+        let layout = Layout::new();
+        fs::create_dir_all(layout.at("Saves/data/7952987A")).unwrap();
+        fs::create_dir_all(layout.at("Saves/shaders")).unwrap();
+        let mut config = layout.config.clone();
+        config.paths.data_dir = layout.at("Saves/data");
+        config.launch.advanced = format!("LEONIDA_CACHE_DIR={}", layout.at("Saves").display());
+        let error = folder_to_clear(&config, &layout.at("Launcher"), Some(&layout.at("Profile"))).unwrap_err();
+        assert_eq!(error.to_string(), KEPT);
+    }
+
+    /// A cache-looking folder that holds the game's saves (`7952987A`) but is not the configured data folder (saves
+    /// copied aside, an older data folder) is refused by that rule alone.
+    #[test]
+    fn clear_refuses_a_folder_holding_saves_that_is_not_the_data_folder() {
+        let layout = Layout::new();
+        fs::create_dir_all(layout.at("OldSaves/7952987A")).unwrap();
+        fs::create_dir_all(layout.at("OldSaves/shaders")).unwrap();
+        let refused = layout.refused(&layout.at("OldSaves").to_string_lossy());
+        assert_eq!(refused, "The cache folder holds the game's saves (a 7952987A folder): nothing was deleted.");
+    }
+
+    /// Clear refuses the game folder, the data folder, the saves' folder, leonida.exe's folder, the launcher's own
+    /// folder and the user folder, and any folder holding one of them.
+    #[test]
+    fn clear_refuses_the_folders_it_must_not_empty_and_their_parents() {
+        let layout = Layout::new();
+        for rel in ["Games/GTA6", "Games", "Mandy/data", "Mandy/data/7952987A", "Mandy", "Mandy/bin", "Launcher", "Profile"]
+        {
+            assert_eq!(layout.refused(&layout.at(rel).to_string_lossy()), KEPT, "{rel}");
+        }
+    }
+
+    /// A folder inside the data folder holds the game's files beside the saves: refused too.
+    #[test]
+    fn clear_refuses_a_folder_inside_the_data_folder() {
+        let layout = Layout::new();
+        fs::create_dir_all(layout.at("Mandy/data/cache")).unwrap();
+        assert_eq!(layout.refused(&layout.at("Mandy/data/cache").to_string_lossy()), KEPT);
+    }
+
+    /// A relative cache folder is refused as not a full path; no folder at all, as not set.
+    #[test]
+    fn clear_refuses_a_relative_or_empty_cache_folder() {
+        let layout = Layout::new();
+        assert_eq!(layout.refused("cache"), "The cache folder is not a full path: nothing was deleted.");
+        let mut none = layout.config.clone();
+        none.paths.cache_dir = PathBuf::new();
+        let error = folder_to_clear(&none, &layout.at("Launcher"), Some(&layout.at("Profile"))).unwrap_err();
+        assert_eq!(error.to_string(), "The cache folder is not set: nothing was deleted.");
+    }
+
+    /// The configured cache folder and one typed in Advanced (in other letters) are cleared, resolved; the package's
+    /// cache inside the game folder too (Mandy unpacked there); a folder that does not exist leaves nothing to clear.
+    #[test]
+    fn clear_takes_a_cache_folder_and_resolves_it() {
+        let layout = Layout::new();
+        let cache = fs::canonicalize(layout.at("Mandy/cache")).unwrap();
+        assert_eq!(layout.clear("").unwrap(), Some(cache.clone()));
+        let typed = layout.at("Mandy/cache").to_string_lossy().to_uppercase();
+        assert_eq!(layout.clear(&typed).unwrap(), Some(cache));
+        fs::create_dir_all(layout.at("Games/GTA6/cache/shaders")).unwrap();
+        assert!(layout.clear(&layout.at("Games/GTA6/cache").to_string_lossy()).unwrap().is_some());
+        assert_eq!(layout.clear(&layout.at("Nowhere").to_string_lossy()).unwrap(), None);
+    }
+
+    /// Clear takes only a folder that looks like the game's cache: a `shaders` or `pipelines` folder in it (every run
+    /// makes `shaders`). A folder of the player's with an `images` or `dstorage` folder of its own is refused and keeps
+    /// them; a folder with none of the game's four is left alone (nothing to clear, as after a first Clear).
+    #[test]
+    fn clear_takes_only_a_folder_that_looks_like_the_games_cache() {
+        let layout = Layout::new();
+        for entry in ["images", "dstorage"] {
+            fs::create_dir_all(layout.at("Photos").join(entry)).unwrap();
+            fs::write(layout.at("Photos").join(entry).join("cat.jpg"), b"cat").unwrap();
+        }
+        let mut config = layout.config.clone();
+        config.launch.advanced = format!("LEONIDA_CACHE_DIR={}", layout.at("Photos").display());
+        let error = clear_cache(&config, &layout.at("Launcher"), Some(&layout.at("Profile"))).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "The cache folder has no shaders or pipelines folder, so it is not the game's cache: nothing was deleted."
+        );
+        assert!(layout.at("Photos/images/cat.jpg").is_file() && layout.at("Photos/dstorage/cat.jpg").is_file());
+        fs::create_dir_all(layout.at("Empty/keep")).unwrap();
+        assert_eq!(layout.clear(&layout.at("Empty").to_string_lossy()).unwrap(), None);
+        for entry in ["shaders", "pipelines"] {
+            fs::create_dir_all(layout.at("Only").join(entry)).unwrap();
+            assert!(layout.clear(&layout.at("Only").to_string_lossy()).unwrap().is_some(), "{entry}");
+            fs::remove_dir(layout.at("Only").join(entry)).unwrap();
+        }
+    }
+
+    /// A junction in the cache (`pipelines` linked to a folder elsewhere; no admin right needed) is removed as a link:
+    /// what it points to stays, and its bytes are not counted as freed.
+    #[cfg(windows)]
+    #[test]
+    fn clear_removes_a_junction_in_the_cache_not_what_it_points_to() {
+        let layout = Layout::new();
+        let link = layout.at("Mandy/cache/pipelines");
+        fs::remove_dir_all(&link).unwrap();
+        fs::create_dir_all(layout.at("Outside")).unwrap();
+        fs::write(layout.at("Outside/keep.dat"), b"keep-me").unwrap();
+        let windows = |path: PathBuf| path.to_string_lossy().replace('/', "\\");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", &windows(link.clone()), &windows(layout.at("Outside"))])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        assert!(layout.at("Mandy/cache/pipelines/keep.dat").is_file(), "the junction leads to the file");
+        let freed = clear_cache(&layout.config, &layout.at("Launcher"), Some(&layout.at("Profile"))).unwrap();
+        assert!(fs::symlink_metadata(&link).is_err(), "the junction is gone");
+        assert!(layout.at("Outside/keep.dat").is_file(), "what it pointed to stays");
+        assert_eq!(freed, 12, "shaders, images and dstorage, 4 bytes each; nothing behind the junction");
+    }
+
+    /// A Clear that cannot be done says why, never "Cleared" with nothing freed: a folder that cannot be read (any
+    /// reason but its absence; here a name Windows refuses), a file where the folder should be, and an entry that
+    /// cannot be deleted (a file another program holds open), which stays.
+    #[cfg(windows)]
+    #[test]
+    fn a_clear_that_fails_says_why() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let layout = Layout::new();
+        let clear = |typed: &Path| {
+            let mut config = layout.config.clone();
+            config.launch.advanced = format!("LEONIDA_CACHE_DIR={}", typed.display());
+            clear_cache(&config, &layout.at("Launcher"), Some(&layout.at("Profile")))
+        };
+        let error = clear(&layout.at("bad<name")).unwrap_err().to_string();
+        assert!(error.starts_with("The cache folder could not be read ("), "{error}");
+        assert!(error.ends_with("): nothing was deleted."), "{error}");
+        fs::write(layout.at("AFile"), b"x").unwrap();
+        let error = clear(&layout.at("AFile")).unwrap_err().to_string();
+        assert_eq!(error, "The cache folder is a file, not a folder: nothing was deleted.");
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(layout.at("Mandy/cache/shaders/a.bin")).unwrap();
+        let error = clear(&layout.at("Mandy/cache")).unwrap_err().to_string();
+        drop(held);
+        assert!(error.starts_with("Deleting "), "{error}");
+        assert!(layout.at("Mandy/cache/shaders/a.bin").is_file());
+    }
+
+    /// A Clear stopped by a file held open in `images` leaves the folder still looking like the game's cache: once the
+    /// file is let go, the next Clear does it all (`shaders` and `pipelines` go last).
+    #[cfg(windows)]
+    #[test]
+    fn a_clear_stopped_by_a_held_file_can_be_done_again() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let layout = Layout::new();
+        let clear = || clear_cache(&layout.config, &layout.at("Launcher"), Some(&layout.at("Profile")));
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(layout.at("Mandy/cache/images/a.bin")).unwrap();
+        let error = clear().unwrap_err().to_string();
+        drop(held);
+        assert!(error.starts_with("Deleting "), "{error}");
+        assert_eq!(clear().unwrap(), 16, "shaders, pipelines, images and dstorage, 4 bytes each");
+        for entry in CACHE_ENTRIES {
+            assert!(fs::symlink_metadata(layout.at("Mandy/cache").join(entry)).is_err(), "{entry}");
+        }
+    }
+
+    /// Clear deletes what the game writes in its cache folder (shaders, pipelines, images, dstorage), nothing else
+    /// that is there.
+    #[test]
+    fn clear_deletes_only_what_the_game_writes_in_its_cache() {
+        let layout = Layout::new();
+        let freed = clear_cache(&layout.config, &layout.at("Launcher"), Some(&layout.at("Profile"))).unwrap();
+        assert_eq!(freed, 16);
+        let left: Vec<String> = fs::read_dir(layout.at("Mandy/cache"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert!(layout.at("Mandy/cache/keep/a.bin").is_file());
+        assert!(layout.at("Mandy/cache/notes.txt").is_file());
+    }
+
+    /// The `prepare_status` command answers through `process::prepare_state_now`, which the process tests cover (it
+    /// reads the cache folder a run uses), and reads no folder of its own. A Tauri command cannot be called without
+    /// the app around it, so its body is read here.
+    #[test]
+    fn the_prepare_status_command_answers_through_the_tested_seam() {
+        let source = include_str!("main.rs");
+        let start = source.find(concat!("async fn ", "prepare_status(")).expect("the prepare_status command");
+        let body = &source[start..];
+        let body = &body[..body.find("\n}").expect("the command's end")];
+        assert!(body.contains("process::prepare_state_now(&base, &config, stats::Identity::of)"), "{body}");
+        assert!(!body.contains("cache_dir") && !body.contains("Identity::of("), "{body}");
+    }
 }
