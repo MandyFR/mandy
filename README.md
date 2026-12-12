@@ -45,6 +45,9 @@ The configuration, folders and switches are described under [`docs/`](docs/).
   wake (`Writing::drop`), `wait_for_writer` and most of these switches' tests. Written here: the switch gate of
   each, the three sets of shared heaps (one per kind of copy, with their bounds and residency priority) and the
   CPU-time line (`crates/leonida-gpu/src/stallcost.rs`).
+- **[Darner](https://git.gtahub.st/TrustNo1/Darner)** (GPL-3.0-or-later), by TrustNo1 and its contributors, another
+  port of the same title on the same base: from its `v2026.12.12.01` release (`09894c2`), the tile figures over the
+  whole console wave in the two local-light shadow tracers (`shaders/replace/`).
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a
