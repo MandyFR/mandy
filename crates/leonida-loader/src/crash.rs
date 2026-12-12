@@ -452,6 +452,9 @@ unsafe fn step_over_frame_stall_break(info: *mut EXCEPTION_POINTERS) -> bool {
     if !always_stepped_over(&site, code[1]) {
         return false;
     }
+    // The title's count of slow frames is left as it is, on purpose: during a long stall the
+    // break comes back at every check and is stepped over each time, said only once. A stall
+    // that never ends is still ended by the title's 30 s watchdog (`hooks::HEARTBEAT`).
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
         tracing::warn!(site = %site, "the title's frame-stall break (int3) was stepped over, as a debugger would");

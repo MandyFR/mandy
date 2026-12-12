@@ -1205,8 +1205,9 @@ fn starved_by_asked_budget(r: Refused, from: u8) -> bool {
 /// The WARN line, said once, of the refusals `r` said `since` the last under
 /// a `budget` (bytes) asked for at launch ([`starved_by_asked_budget`]).
 /// A pool kept full this way also holds the title's scripted prestreams,
-/// and its own streaming deadlock check then ends the run (`0x80000003`
-/// at title+0x2279daa).
+/// and the game stalls on them: the title's frame-stall break there
+/// (title+0x2279daa) is stepped over (`leonida_loader` `crash.rs`), and a
+/// stall that never ends is still ended by the title's 30 s watchdog.
 fn starved_line(r: Refused, since: Option<std::time::Duration>, budget: u64) -> String {
     let since = since.map_or_else(
         || "since the start".to_owned(),
@@ -1215,7 +1216,8 @@ fn starved_line(r: Refused, since: Option<std::time::Duration>, budget: u64) -> 
     format!(
         "streamed memory: the title's budget of {} MB was asked for at launch, and {} streamed loads were \
          refused for it {since}; the title asks for them again, so streamed models and textures stay \
-         lower-detail or missing, and a scripted streaming wait can end the run (0x80000003 at +0x2279daa). \
+         lower-detail or missing, and a scripted streaming wait can stall the game (the title's frame-stall \
+         break at +0x2279daa is stepped over; a stall that never ends is still ended by its 30 s watchdog). \
          If the card has the memory, raise the streaming budget (the launcher's, the settings menu's \
          stream_budget, or --stream-budget) or leave it at default",
         budget >> 20,
