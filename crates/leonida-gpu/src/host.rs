@@ -8416,8 +8416,16 @@ impl Host {
         };
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
+            // The alias pool's reserved copies made since the head of this
+            // submission (`crate::poolheap`, "Tiles and the queues"): their
+            // mappings on the graphics queue, then the copy queue behind
+            // them (and the pieces' mappings) before any copy into them.
+            crate::poolheap::send(self);
+            let pool = crate::poolheap::copies_wait_due();
             if !pieces.is_empty() {
                 crate::sparse::send(self);
+            }
+            if !pieces.is_empty() || pool {
                 self.copies_behind_tiles();
             }
             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
@@ -8558,6 +8566,14 @@ impl Host {
                     len: send.len,
                 })
                 .collect();
+            // A copy may go into a reserved copy of the alias pool made
+            // since the head of this submission: its mappings on the
+            // graphics queue first, and the copy queue behind them
+            // (`crate::poolheap`, "Tiles and the queues").
+            crate::poolheap::send(self);
+            if crate::poolheap::copies_wait_due() {
+                self.copies_behind_tiles();
+            }
             self.copy_send(number, &copies);
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
@@ -11203,6 +11219,9 @@ impl Host {
         submitting(1, 1);
         let number = active.advance_started();
         crate::queues::submitted(crate::queues::GRAPHICS);
+        // The alias pool's tile mappings ahead of every send to the queue
+        // (`crate::poolheap`, "Tiles and the queues").
+        crate::poolheap::send(self);
         self.object_send(number, &mut submitted);
         let from = submitted[crate::queues::GRAPHICS];
         let real = list.list.cast().ok();
@@ -11395,7 +11414,10 @@ impl Host {
         }
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
-        // every list of this submission.
+        // every list of this submission. The alias pool's tile mappings
+        // ahead of them, at the head of the sends (`crate::poolheap`, "Tiles
+        // and the queues").
+        crate::poolheap::send(self);
         self.object_send(this_submission, &mut submitted);
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
@@ -11706,6 +11728,10 @@ impl Host {
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
         crate::sparse::send(self);
+        // Likewise the alias pool's reserved copies made by other threads
+        // while this submission was prepared (`crate::poolheap`), before
+        // the compute queue's mark is signalled (`Host::sends_signal`).
+        crate::poolheap::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
         let card = self.card_before(runs, &back, flown);
@@ -19001,6 +19027,33 @@ impl Host {
             Ok(()) => buffer,
             Err(error) => {
                 tracing::warn!(%error, size, placed = placement.is_some(), "host buffers: no GPU-owned title buffer");
+                None
+            }
+        }
+    }
+
+    /// [`Host::owned_title_buffer`]'s buffer reserved: its memory is the
+    /// tiles of the alias pool's heap its caller maps
+    /// (`crate::poolheap::map`).
+    pub(crate) fn owned_title_buffer_reserved(&self, size: u64) -> Option<ID3D12Resource> {
+        let device = self.device10()?;
+        let desc = crate::poolheap::buffer_desc(size);
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: a plain reserved buffer; the out pointer is ours.
+        let made = unsafe {
+            device.CreateReservedResource2(
+                &desc,
+                D3D12_BARRIER_LAYOUT_UNDEFINED,
+                None,
+                None::<&ID3D12ProtectedResourceSession>,
+                None,
+                &mut buffer,
+            )
+        };
+        match made {
+            Ok(()) => buffer,
+            Err(error) => {
+                tracing::warn!(%error, size, "host buffers: no reserved GPU-owned title buffer");
                 None
             }
         }
