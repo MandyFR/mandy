@@ -48,7 +48,8 @@ The configuration, folders and switches are described under [`docs/`](docs/).
 - **[Darner](https://git.gtahub.st/TrustNo1/Darner)** (GPL-3.0-or-later), by TrustNo1 and its contributors, another
   port of the same title on the same base: from its `v2026.12.12.01` release (`09894c2`), the tile figures over the
   whole console wave in the two local-light shadow tracers (`shaders/replace/`) and the world LOD hold matched
-  to the renamed object detail distance (`crates/leonida-hle/src/settings.rs`).
+  to the renamed object detail distance (`crates/leonida-hle/src/settings.rs`); from its `v2026.12.11.02` release,
+  the title's frame-stall break stepped over (`crates/leonida-loader/src/crash.rs`).
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a

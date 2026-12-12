@@ -376,6 +376,10 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     // SAFETY: as above.
+    if unsafe { step_over_frame_stall_break(info) } {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    // SAFETY: as above.
     if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
         // SAFETY: as above.
         unsafe { report("first-chance exception", info, false) };
@@ -404,6 +408,56 @@ fn stacks_at_kill() -> bool {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     *ON.get_or_init(|| std::env::var_os("LEONIDA_STACKS_AT_KILL").is_some_and(|v| v == "1"))
         && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Title `int3`s that are only a break for a debugger, after which the title's own code
+/// returns as if nothing happened: stepped over as a debugger would. `+0x2279daa` of the
+/// 1.0.2.1 image: when three or more frames in a row were slow and none of the jobs it lists
+/// explains it, the title's frame-stall watchdog breaks, then jumps to its normal return
+/// (`int3; jmp short`). On a console with no debugger attached nothing happens; here the
+/// break ended the run (`0x80000003`). Cards short of memory stall that way while streaming
+/// is refused (6 and 8 GB cards).
+const ALWAYS_STEPPED_OVER: [(&str, &str); 1] = [("leonida-image-b99f876b74d4a77f", "+0x2279daa")];
+
+/// Whether `site` (`module+0xoffset`, [`module_of`]) is one of [`ALWAYS_STEPPED_OVER`],
+/// with the short jump after its `int3` (`next`) that makes it only a break.
+fn always_stepped_over(site: &str, next: u8) -> bool {
+    next == 0xeb
+        && ALWAYS_STEPPED_OVER
+            .iter()
+            .any(|(image, offset)| site.starts_with(image) && site.ends_with(offset))
+}
+
+/// Steps over the `int3` of one of [`ALWAYS_STEPPED_OVER`], said once in the log; every
+/// other breakpoint is left to the handlers after this one (fatal, as before).
+///
+/// # Safety
+/// `info` is the exception pointers the system passed to the handler.
+unsafe fn step_over_frame_stall_break(info: *mut EXCEPTION_POINTERS) -> bool {
+    // SAFETY: the system passes valid exception pointers.
+    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+    if record.ExceptionCode != EXCEPTION_BREAKPOINT {
+        return false;
+    }
+    let at = record.ExceptionAddress as usize;
+    if !readable(at, 2) {
+        return false;
+    }
+    // SAFETY: the two bytes are committed and readable (checked just above).
+    let code = unsafe { (at as *const [u8; 2]).read_unaligned() };
+    if code[0] != 0xcc {
+        return false;
+    }
+    let Some(site) = module_of(at) else { return false };
+    if !always_stepped_over(&site, code[1]) {
+        return false;
+    }
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(site = %site, "the title's frame-stall break (int3) was stepped over, as a debugger would");
+    }
+    context.Rip = at as u64 + 1;
+    true
 }
 
 /// For an unhandled-exception filter: reports the exception that is about
@@ -1047,6 +1101,14 @@ mod tests {
             assert_eq!(words_near(number), None, "{number:#x}");
         }
         assert_eq!(words_near(words_near as fn(usize) -> Option<String> as usize), None);
+    }
+
+    #[test]
+    fn the_frame_stall_break_is_always_stepped_over() {
+        assert!(always_stepped_over("leonida-image-b99f876b74d4a77f.dll+0x2279daa", 0xeb));
+        assert!(!always_stepped_over("leonida-image-b99f876b74d4a77f.dll+0x2279daa", 0xe8));
+        assert!(!always_stepped_over("leonida-image-b99f876b74d4a77f.dll+0x3e42541", 0xeb));
+        assert!(!always_stepped_over("leonida-image-0000000000000000.dll+0x2279daa", 0xeb));
     }
 
     #[test]
