@@ -173,9 +173,10 @@ pub const CBV_UNGUARDED: u32 = 2;
 /// its width ([`Shader::heap_access_bounded`]). Such a view is bounds-checked:
 /// D3D12 gives 0 for a read past it and drops a write (root views are not
 /// checked, so they keep the bound). Every raw view the host makes in the heap
-/// is smaller than the bound's 0x7fff_ffc0 bytes (the heap view is at most
-/// [`CONSTANTS_REACH`]; a title's view lies in its host copy, and the host
-/// says once if one does not, `leonida_gpu` `buffer_view_ok`), so a bounded and
+/// is smaller than the bound's 0x7fff_ffc0 bytes: at most the 2^27 elements
+/// D3D12 lets a buffer view have, 512 MiB (`leonida_gpu` `buffer_view_ok`
+/// refuses a title's raw view of more; `raw_at` and the heap view stop
+/// there), so a bounded and
 /// an unbounded offset past it both read 0 and write nothing; below it the
 /// bound gives the offset back. No such access wraps around 2^32 within itself.
 pub const CBV_HEAP_UNGUARDED: u32 = 4;
