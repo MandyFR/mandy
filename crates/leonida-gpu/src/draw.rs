@@ -4084,6 +4084,9 @@ impl State {
         let entries = crate::descriptor::ended_in(picks.ended, ended);
         let mut slots = host.buffer_changes();
         let mut why = [0u64; 5];
+        // A pass after the first that looks at everything: a log lost what
+        // it was asked for (`crate::zoomcost`).
+        let history_lost = picks.passes > 0 && (changes.is_none() || entries.is_none());
         let all = match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
                 let written = slots.len();
@@ -4260,6 +4263,13 @@ impl State {
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        // Whole passes against passes over named slots, for the A/B of
+        // `LEONIDA_STREAM_HISTORY` (`crate::zoomcost`).
+        let kind = if all { crate::zoomcost::Kind::WholePass } else { crate::zoomcost::Kind::NamedPass };
+        crate::zoomcost::add(kind, started.elapsed());
+        if history_lost {
+            crate::zoomcost::count(crate::zoomcost::Count::HistoryLost);
+        }
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         // The first pass and every growth of the set by half.
         let seen = LOGGED.load(Ordering::Relaxed);

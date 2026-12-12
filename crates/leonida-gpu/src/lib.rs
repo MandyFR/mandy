@@ -84,6 +84,7 @@ mod perf_flags;
 pub use perf_flags::{mips_read_pool, opt_fence_wait, opt_pager_park};
 mod pagein;
 mod stallcost;
+mod zoomcost;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;

@@ -146,7 +146,16 @@ const FRAMED_MOST: usize = 1 << 15;
 /// Changes of host copies kept for those that ask what was told since a
 /// count ([`met_since`], [`changes_in`]).
 const LOG: usize = 4096;
+/// With `LEONIDA_STREAM_HISTORY`, the most changes [`met_since`] looks back
+/// over for one view (the short log's whole length).
+const MET_LOOK: u64 = LOG as u64;
 const BUFFER: u32 = 1;
+
+/// Changes [`CHANGES`] keeps with the switch as it is
+/// (`crate::perf_flags::stream_history`).
+fn log_len() -> usize {
+    if crate::perf_flags::stream_history() { super::STREAM_HISTORY } else { LOG }
+}
 
 /// On lines of memory of its own (64 bytes each): what recording threads
 /// write, kept off the lines of what every one of them reads at each view
@@ -603,7 +612,7 @@ pub(crate) fn changed(start: u64, end: u64) {
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
-        if log.len() == LOG {
+        if log.len() >= log_len() {
             log.pop_front();
         }
         log.push_back((seq, start, end));
@@ -717,6 +726,11 @@ pub(crate) fn changes_in(after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
         return Some(Vec::new());
     }
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::perf_flags::stream_history() {
+        // The same changes, newest first, found by index.
+        let range = super::history_window(log.front()?.0, log.len(), after, upto)?;
+        return Some(log.range(range).rev().map(|c| (c.1, c.2)).collect());
+    }
     if log.front().is_none_or(|c| c.0 > after + 1) {
         return None;
     }
@@ -737,7 +751,21 @@ pub(crate) type Answer<'a> = ((&'a Arc<crate::shadow::Shadow>, u64, u64), u64, (
 /// log no longer has them all.
 pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::perf_flags::stream_history() {
+        return met_in_long(&log, stamp, (start, end));
+    }
     log.front().is_some_and(|c| c.0 > stamp + 1) || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
+}
+
+/// [`met_since`] over the long log (`LEONIDA_STREAM_HISTORY`): a view whose
+/// stamp is more than [`MET_LOOK`] changes old counts as met, and is made
+/// again, rather than walking up to [`super::STREAM_HISTORY`] entries for
+/// one view. Never "not met" for a change that met it: only views that
+/// were not met may be made again needlessly.
+fn met_in_long(log: &VecDeque<(u64, u64, u64)>, stamp: u64, (start, end): (u64, u64)) -> bool {
+    log.back().is_some_and(|c| c.0.saturating_sub(stamp) > MET_LOOK)
+        || log.front().is_some_and(|c| c.0 > stamp.saturating_add(1))
+        || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
 }
 
 /// Hashes a record's two words; and the keys of the per-list maps
@@ -2616,6 +2644,27 @@ pub(crate) fn line(frames: f64) {
         per(N::EndedSets.into()),
     );
     ways::line(frames);
+}
+
+/// `LEONIDA_STREAM_HISTORY`'s check of one view over the long log.
+#[test]
+fn long_log_check_bounds_its_walk_and_misses_no_change() {
+    let log: VecDeque<(u64, u64, u64)> = (10..=10 + MET_LOOK).map(|i| (i, 10, 20)).collect();
+    // Older than the look: met, whatever the range.
+    assert!(met_in_long(&log, 9, (20, 30)));
+    assert!(!met_in_long(&log, 10, (20, 30)));
+    assert!(met_in_long(&log, 10, (19, 21)));
+    assert!(!met_in_long(&log, 10 + MET_LOOK, (19, 21)));
+    // A gap before the log's first entry: met.
+    let gap = VecDeque::from([(5, 10, 20)]);
+    assert!(met_in_long(&gap, 3, (20, 30)));
+    // Within the look, as the short check says.
+    let short: VecDeque<(u64, u64, u64)> = VecDeque::from([(7, 0, 8), (8, 100, 200)]);
+    for (stamp, range) in [(6, (4, 6)), (6, (8, 100)), (7, (150, 160)), (8, (0, 300))] {
+        let walk = short.front().is_some_and(|c| c.0 > stamp + 1)
+            || short.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < range.1 && range.0 < c.2);
+        assert_eq!(met_in_long(&short, stamp, range), walk, "{stamp} {range:?}");
+    }
 }
 
 #[cfg(test)]
