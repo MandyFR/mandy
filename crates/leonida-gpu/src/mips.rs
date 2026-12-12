@@ -1228,6 +1228,8 @@ pub fn landed(into: Destination, ok: bool) {
         // Its own count, from `destination` (a hold of some bytes: one of
         // none returned above). At 0 it would take another request's count,
         // and a pooled buffer could complete while that one still writes.
+        // It panics in debug builds only (the tests among them): release and
+        // diag builds leave it out, and run on as before.
         debug_assert!(
             b.unlanded > 0,
             "a request of {len:#x} bytes at {from:#x} landed with no request counted unlanded"

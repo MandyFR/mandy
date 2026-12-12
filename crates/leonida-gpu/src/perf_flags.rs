@@ -216,28 +216,82 @@ mod tests {
     use super::{flag_asked, flag_on};
     use std::ffi::OsStr;
 
-    /// Each switch that is off by default answers what its own variable
-    /// asks: with none of them set (as in CI) every one is off, so the
-    /// tests run the paths without them, and a switch read from another
-    /// variable or always on fails here.
+    /// The seven stutter switches of `docs/environment-variables.md` ("The
+    /// stutter switches: promote or remove"), with their variables.
+    const STUTTER_SWITCHES: [(&str, fn() -> bool); 7] = [
+        (
+            "LEONIDA_TEXHEAP_NARROW_SEARCH",
+            super::texheap_narrow_search,
+        ),
+        ("LEONIDA_TEXHEAP_INFO_CACHE", super::texheap_info_cache),
+        ("LEONIDA_ASYNC_RESIDENT", super::async_resident),
+        ("LEONIDA_MIPS_READ_POOL", super::mips_read_pool),
+        ("LEONIDA_STREAM_HISTORY", super::stream_history),
+        ("LEONIDA_SHADOW_SLABS", super::shadow_slabs),
+        ("LEONIDA_DESCRIPTOR_READ_PARK", super::descriptor_read_park),
+    ];
+
+    /// In this process, each stutter switch answers what its variable asks:
+    /// with none set (as in CI) every one is off, so the other tests run
+    /// the paths without them. A switch always on fails here; one read from
+    /// another variable is caught by the next test.
     #[test]
-    fn the_switches_off_by_default_follow_their_own_variables() {
-        let switches: [(&str, fn() -> bool); 8] = [
-            ("LEONIDA_OPT_PAGER_PARK", super::opt_pager_park),
-            (
-                "LEONIDA_TEXHEAP_NARROW_SEARCH",
-                super::texheap_narrow_search,
-            ),
-            ("LEONIDA_TEXHEAP_INFO_CACHE", super::texheap_info_cache),
-            ("LEONIDA_ASYNC_RESIDENT", super::async_resident),
-            ("LEONIDA_MIPS_READ_POOL", super::mips_read_pool),
-            ("LEONIDA_STREAM_HISTORY", super::stream_history),
-            ("LEONIDA_SHADOW_SLABS", super::shadow_slabs),
-            ("LEONIDA_DESCRIPTOR_READ_PARK", super::descriptor_read_park),
-        ];
-        for (var, on) in switches {
+    fn the_stutter_switches_answer_what_their_variables_ask() {
+        for (var, on) in STUTTER_SWITCHES {
             assert_eq!(on(), super::asked_in_env(var), "{var}");
         }
+    }
+
+    /// Each stutter switch is read from its own variable and from no other:
+    /// a process of this test binary with that variable alone set to `1`
+    /// (the six others removed) sees that switch on and the six others off,
+    /// and one with none set sees all seven off. A process each, since a
+    /// switch is read once per process ([`stutter_switch_states`]).
+    #[test]
+    fn each_stutter_switch_is_read_from_its_own_variable_only() {
+        let states = |only: Option<&str>| -> String {
+            let exe = std::env::current_exe().expect("the test binary");
+            let mut child = std::process::Command::new(exe);
+            child.args([
+                "--exact",
+                "perf_flags::tests::stutter_switch_states",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ]);
+            for (var, _) in STUTTER_SWITCHES {
+                child.env_remove(var);
+            }
+            if let Some(var) = only {
+                child.env(var, "1");
+            }
+            let out = child.output().expect("the test binary runs");
+            let said = String::from_utf8_lossy(&out.stderr);
+            said.lines()
+                .find_map(|l| l.split_once("stutter switches: "))
+                .map(|(_, s)| s.chars().take_while(|c| matches!(c, '0' | '1')).collect())
+                .unwrap_or_else(|| panic!("no states from the child process ({only:?}): {said}"))
+        };
+        assert_eq!(states(None), "0000000", "none set");
+        for (i, (var, _)) in STUTTER_SWITCHES.into_iter().enumerate() {
+            let want: String = (0..STUTTER_SWITCHES.len())
+                .map(|j| if j == i { '1' } else { '0' })
+                .collect();
+            assert_eq!(states(Some(var)), want, "{var} alone set");
+        }
+    }
+
+    /// Says on stderr the stutter switches as this process reads them, `1`
+    /// for on, in the order of [`STUTTER_SWITCHES`]: the child process of
+    /// [`each_stutter_switch_is_read_from_its_own_variable_only`].
+    #[test]
+    #[ignore = "run in a process of its own by each_stutter_switch_is_read_from_its_own_variable_only"]
+    fn stutter_switch_states() {
+        let states: String = STUTTER_SWITCHES
+            .iter()
+            .map(|(_, on)| if on() { '1' } else { '0' })
+            .collect();
+        eprintln!("stutter switches: {states}");
     }
 
     #[test]

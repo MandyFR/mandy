@@ -218,7 +218,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LEONIDA_*
 
 #### The stutter switches: promote or remove
 
-`LEONIDA_TEXHEAP_NARROW_SEARCH`, `LEONIDA_TEXHEAP_INFO_CACHE`, `LEONIDA_ASYNC_RESIDENT` and `LEONIDA_MIPS_READ_POOL` (the `streaming stalls` line), and `LEONIDA_STREAM_HISTORY`, `LEONIDA_SHADOW_SLABS` and `LEONIDA_DESCRIPTOR_READ_PARK` (the `zoom stalls` line) are off by default and temporary: each is either made the default or removed with its code.
+`LEONIDA_TEXHEAP_NARROW_SEARCH`, `LEONIDA_TEXHEAP_INFO_CACHE`, `LEONIDA_ASYNC_RESIDENT` and `LEONIDA_MIPS_READ_POOL` (the `streaming stalls` line), and `LEONIDA_STREAM_HISTORY`, `LEONIDA_SHADOW_SLABS` and `LEONIDA_DESCRIPTOR_READ_PARK` (the `zoom stalls` line) are off by default and temporary: each is either made the default or removed with its code. The tests of `crates/leonida-gpu/src/perf_flags.rs` hold these seven to that: off unless asked, each read from its own variable only. (`LEONIDA_OPT_PAGER_PARK`, also off by default, is not one of them.)
 
 - **Measured one at a time.** Each switch on alone against all seven off, with the same exe, at least three pairs with the order given (ABBA), time and weather pinned, on the RTX 4070 Laptop and on at least one desktop NVIDIA card and one AMD card. All seven on together does not count for any one of them.
 - **Promoted** when its own kind on its line takes less CPU time and the frame-time p99 is lower on every card measured, with mean fps and memory no worse: default on, `0`/`off` kept for one release, then the old path removed.

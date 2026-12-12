@@ -2407,6 +2407,35 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
     d
 }
 
+/// The refusals of the alias pool's heap that one texture's makings meet
+/// ([`host_texture`]): each is counted (`crate::poolheap::refused`), but not
+/// one met in a making again for `LEONIDA_ASYNC_RESIDENT`
+/// ([`PoolRefusals::again`]), which tries the pool's heap a second time.
+/// So the count with the switch on is the count without it.
+struct PoolRefusals(std::cell::Cell<bool>);
+
+impl PoolRefusals {
+    fn new() -> PoolRefusals {
+        PoolRefusals(std::cell::Cell::new(true))
+    }
+
+    /// A refusal met: `count` is called, unless inside [`PoolRefusals::again`].
+    fn met(&self, count: impl FnOnce()) {
+        if self.0.get() {
+            count();
+        }
+    }
+
+    /// `make` as the switch's making again: a refusal it meets is not
+    /// counted; one met after it is again.
+    fn again<T>(&self, make: impl FnOnce() -> T) -> T {
+        self.0.set(false);
+        let made = make();
+        self.0.set(true);
+        made
+    }
+}
+
 /// A host texture like the title's: same description, in GPU memory,
 /// without the console's layout and flags. With the formats outside its
 /// family it is castable to (`crate::formatviews::casts_for`; `title`: the
@@ -2522,11 +2551,11 @@ fn host_texture(
         D3D12_HEAP_FLAG_NONE
     });
     let timed = read_only.then(std::time::Instant::now);
-    // Whether a refusal of the pool's heap is counted: at the first making
-    // and at the one without the castable formats, as without the switch.
-    // The switch's makings again below (the texture made resident) try the
+    // A refusal of the pool's heap is counted at the first making and at
+    // the one without the castable formats, as without the switch. The
+    // switch's makings again below (the texture made resident) try the
     // pool's heap again but do not count its refusal a second time.
-    let count_refusal = std::cell::Cell::new(true);
+    let refusals = PoolRefusals::new();
     let make = |casts: &[u32]| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
@@ -2552,9 +2581,7 @@ fn host_texture(
                     return Ok(Some(t));
                 }
                 (made, _) => {
-                    if count_refusal.get() {
-                        crate::poolheap::refused();
-                    }
+                    refusals.met(crate::poolheap::refused);
                     static SAID: std::sync::Once = std::sync::Once::new();
                     SAID.call_once(|| {
                         tracing::warn!(
@@ -2588,12 +2615,7 @@ fn host_texture(
     };
     let mut made = make(&casts);
     // The switch's making again, its refusal of the pool's heap not counted.
-    let again = |casts: &[u32]| {
-        count_refusal.set(false);
-        let made = make(casts);
-        count_refusal.set(true);
-        made
-    };
+    let again = |casts: &[u32]| refusals.again(|| make(casts));
     // A host that refuses a texture made not resident makes it resident.
     if heap_flags.get() != D3D12_HEAP_FLAG_NONE && !pooled.get() && !matches!(made, Ok(Some(_))) {
         heap_flags.set(D3D12_HEAP_FLAG_NONE);
@@ -4500,6 +4522,41 @@ mod resource_desc1_tests {
             );
             assert!(placed_out.is_null());
         }
+    }
+}
+
+#[cfg(test)]
+mod pool_refusal_tests {
+    use super::PoolRefusals;
+    use std::cell::Cell;
+
+    /// The makings of one texture in `host_texture`'s order, each meeting a
+    /// refusal of the pool's heap: the first counts it; the switch's making
+    /// again (the texture made resident) does not; the one without the
+    /// castable formats counts it, as without the switch; the switch's
+    /// second making again (the enqueue refused) does not. Two counted,
+    /// as with the switch off.
+    #[test]
+    fn a_refusal_met_in_the_switchs_making_again_is_not_counted() {
+        let counted = Cell::new(0);
+        let refusals = PoolRefusals::new();
+        let make = || refusals.met(|| counted.set(counted.get() + 1));
+        make();
+        assert_eq!(counted.get(), 1, "the first making counts");
+        refusals.again(make);
+        assert_eq!(
+            counted.get(),
+            1,
+            "the making again for the switch does not count"
+        );
+        make();
+        assert_eq!(
+            counted.get(),
+            2,
+            "the making without castable formats counts"
+        );
+        refusals.again(make);
+        assert_eq!(counted.get(), 2, "the second making again does not count");
     }
 }
 

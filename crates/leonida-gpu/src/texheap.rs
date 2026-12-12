@@ -324,13 +324,91 @@ mod tests {
                 );
             }
         }
-        // The width and the height swapped.
-        let swapped = D3D12_RESOURCE_DESC {
-            Width: u64::from(base.Height),
-            Height: base.Width as u32,
-            ..base
+        // Two fields' values swapped, among them those `info_key` packs into
+        // one word (dimension and layout; height, depth and levels; format
+        // and flags; samples and quality): another key, so neither field's
+        // bits fall on the other's.
+        let swaps: [(&str, fn(&mut D3D12_RESOURCE_DESC)); 7] = [
+            ("width and height", |d| {
+                (d.Width, d.Height) = (u64::from(d.Height), d.Width as u32)
+            }),
+            ("dimension and layout", |d| {
+                (d.Dimension, d.Layout) = (
+                    D3D12_RESOURCE_DIMENSION(d.Layout.0),
+                    D3D12_TEXTURE_LAYOUT(d.Dimension.0),
+                )
+            }),
+            ("height and depth", |d| {
+                (d.Height, d.DepthOrArraySize) = (u32::from(d.DepthOrArraySize), d.Height as u16)
+            }),
+            ("height and levels", |d| {
+                (d.Height, d.MipLevels) = (u32::from(d.MipLevels), d.Height as u16)
+            }),
+            ("depth and levels", |d| {
+                (d.DepthOrArraySize, d.MipLevels) = (d.MipLevels, d.DepthOrArraySize)
+            }),
+            ("format and flags", |d| {
+                (d.Format, d.Flags) = (DXGI_FORMAT(d.Flags.0), D3D12_RESOURCE_FLAGS(d.Format.0))
+            }),
+            ("samples and quality", |d| {
+                (d.SampleDesc.Count, d.SampleDesc.Quality) =
+                    (d.SampleDesc.Quality, d.SampleDesc.Count)
+            }),
+        ];
+        for (fields, swap) in swaps {
+            let mut swapped = base;
+            swap(&mut swapped);
+            assert_ne!(
+                swapped, base,
+                "{fields}: the base holds the same value in both"
+            );
+            assert!(!same(&base, &swapped), "{fields} swapped");
+        }
+    }
+
+    /// Each bit of each field has a place of its own in the key: the
+    /// descriptions that set one bit of one field (every other field 0)
+    /// give keys that differ from one another and from the all-zero one. A
+    /// field shifted onto part of another's bits, or cut short, gives two
+    /// of them one key.
+    #[test]
+    fn every_bit_of_every_field_has_its_own_place_in_the_key() {
+        type Set = fn(&mut D3D12_RESOURCE_DESC, u32);
+        let fields: [(&str, u32, Set); 11] = [
+            ("dimension", 32, |d, b| {
+                d.Dimension = D3D12_RESOURCE_DIMENSION(1 << b)
+            }),
+            ("alignment", 64, |d, b| d.Alignment = 1 << b),
+            ("width", 64, |d, b| d.Width = 1 << b),
+            ("height", 32, |d, b| d.Height = 1 << b),
+            ("depth or array size", 16, |d, b| {
+                d.DepthOrArraySize = 1 << b
+            }),
+            ("levels", 16, |d, b| d.MipLevels = 1 << b),
+            ("format", 32, |d, b| d.Format = DXGI_FORMAT(1 << b)),
+            ("samples", 32, |d, b| d.SampleDesc.Count = 1 << b),
+            ("sample quality", 32, |d, b| d.SampleDesc.Quality = 1 << b),
+            ("layout", 32, |d, b| d.Layout = D3D12_TEXTURE_LAYOUT(1 << b)),
+            ("flags", 32, |d, b| d.Flags = D3D12_RESOURCE_FLAGS(1 << b)),
+        ];
+        let zero = D3D12_RESOURCE_DESC::default();
+        let mut all = vec![("no bit".to_owned(), zero)];
+        for (field, bits, set) in fields {
+            for bit in 0..bits {
+                let mut d = zero;
+                set(&mut d, bit);
+                all.push((format!("{field} bit {bit}"), d));
+            }
+        }
+        // SAFETY: two whole descriptions of ours.
+        let same = |a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC| unsafe {
+            leonida_d3d12ma_info_key_equal(a, b) == 1
         };
-        assert!(!same(&base, &swapped), "width and height swapped");
+        for (i, (first, a)) in all.iter().enumerate() {
+            for (second, b) in &all[i + 1..] {
+                assert!(!same(a, b), "{first} and {second} give one key");
+            }
+        }
     }
 
     /// The cache with no device (`d3d12ma/shim.cpp` `cached_info`, the
