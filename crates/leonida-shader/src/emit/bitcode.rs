@@ -429,6 +429,48 @@ impl Module {
         }
     }
 
+    /// An upper bound on the unsigned value of the `i32` value `v`, from how it
+    /// is computed: constants, `and`, `lshr` and `shl` by constants, `add`,
+    /// `mul` and `or` of bounded values that cannot wrap, `select`, and the
+    /// unsigned minimum (`dx.op.binary.i32` 40); `u32::MAX` for anything else.
+    pub fn u32_bound(&self, v: V) -> u32 {
+        self.bound_at(v, 8)
+    }
+
+    fn bound_at(&self, v: V, depth: u32) -> u32 {
+        const ANY: u32 = u32::MAX;
+        if let Some(x) = self.int_value(v) {
+            return x as u32;
+        }
+        let V::Inst(i) = v else { return ANY };
+        if depth == 0 {
+            return ANY;
+        }
+        let b = |x: V| self.bound_at(x, depth - 1);
+        let shift = |s: V| self.int_value(s).filter(|s| (0..32).contains(s));
+        let fit = |x: u64| u32::try_from(x).unwrap_or(ANY);
+        match &self.insts[i as usize].op {
+            Op::Bin(Bin::And, x, y) => b(*x).min(b(*y)),
+            Op::Bin(Bin::LShr, x, s) => shift(*s).map_or(ANY, |s| b(*x) >> s),
+            Op::Bin(Bin::Shl, x, s) => shift(*s).map_or(ANY, |s| fit(u64::from(b(*x)) << s)),
+            Op::Bin(Bin::Add, x, y) => fit(u64::from(b(*x)) + u64::from(b(*y))),
+            Op::Bin(Bin::Mul, x, y) => fit(u64::from(b(*x)) * u64::from(b(*y))),
+            Op::Bin(Bin::Or, x, y) => {
+                let m = b(*x) | b(*y);
+                if m == 0 { 0 } else { ANY >> m.leading_zeros() }
+            }
+            Op::Select(_, t, f) => b(*t).max(b(*f)),
+            Op::Call(f, args)
+                if self.funcs[*f as usize].name == "dx.op.binary.i32"
+                    && args.len() == 3
+                    && self.int_value(args[0]) == Some(40) =>
+            {
+                b(args[1]).min(b(args[2]))
+            }
+            _ => ANY,
+        }
+    }
+
     /// The value of an f32 constant (unwrapping `bitcast` from `i32`); `None` for anything else.
     pub fn float_k(&self, mut v: V) -> Option<f32> {
         loop {

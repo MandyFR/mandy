@@ -90,6 +90,13 @@ pub const SHIFT_STRUCTURE: u32 = 0x80;
 /// heap slot [`heap_view_slot`]; otherwise at byte 0 of the raw view at the
 /// heap slot the dword names.
 ///
+/// With [`constants_cbv_views`] the same dword, unchanged (hand-written
+/// replacements read it as above), also says where a constant buffer view
+/// of them is: with [`CONSTANTS_IN_HEAP`] set, in window `offset /
+/// CONSTANT_WINDOW` ([`constant_window_slot`]), at `offset %
+/// CONSTANT_WINDOW`; otherwise at byte 0 of the view in the slot after the
+/// one the dword names.
+///
 /// The dword of a buffer view may say the same of the view's bytes
 /// ([`BYTES_IN_HEAP`]), except where the shader takes the dword as a slot
 /// alone ([`super::HostShader::slot_views`]): the host then makes no view
@@ -122,6 +129,83 @@ pub const CONSTANTS_REACH: u64 = 0x7fff_0000;
 /// there once and never again.
 pub fn heap_view_slot() -> u32 {
     view_title_limit() + 1
+}
+
+/// `LEONIDA_CONSTANTS_CBV` (a bitmask, 0 when unset; one of
+/// [`crate::SWITCHES`]): [`CBV_VIEWS`], [`CBV_UNGUARDED`].
+pub fn constants_cbv() -> u32 {
+    #[cfg(test)]
+    if let Some(bits) = CONSTANTS_CBV_TEST.get() {
+        return bits;
+    }
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let v = std::env::var("LEONIDA_CONSTANTS_CBV").unwrap_or_default();
+        let v = v.trim();
+        match v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+            Some(hex) => u32::from_str_radix(hex, 16).unwrap_or(0),
+            None => v.parse().unwrap_or(0),
+        }
+    })
+}
+
+/// [`constants_cbv`] bit: a table's constants read at an offset fixed in the
+/// code, in its first [`CONSTANT_WINDOW`] bytes, go through constant buffer
+/// views (`cbufferLoadLegacy`), not the raw ones. The console reads them once
+/// per wave with scalar loads; a raw load goes through the memory path of
+/// buffers, where a constant buffer has a cache and a path of its own. Reads
+/// at offsets the code computes, and fixed ones further on, stay raw. The
+/// host makes the views ([`constant_window_slot`], the slot behind a single
+/// one): this bit is the host's too.
+pub const CBV_VIEWS: u32 = 1;
+
+/// [`constants_cbv`] bit: no `UMin` bound on the byte offset (or element) of
+/// a raw buffer access whose value the code bounds below the limit already
+/// (`super::shader::Shader::op`): the bound then gives that value back, on
+/// every host. The lists' dwords (`t<SLOT_TABLES>`), the host's tables by
+/// heap slot ([`SLOT_SHIFTS`], [`SLOT_STRIDES`]) and fixed offsets are read so.
+pub const CBV_UNGUARDED: u32 = 2;
+
+/// Whether [`CBV_VIEWS`] is set.
+pub fn constants_cbv_views() -> bool {
+    constants_cbv() & CBV_VIEWS != 0
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: what [`constants_cbv`] answers on this thread.
+    pub(crate) static CONSTANTS_CBV_TEST: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// With [`constants_cbv_views`], the constant buffer views over the memory that
+/// [`heap_view_slot`] shows raw: view `i`, at heap slot
+/// [`constant_window_slot`] + `i`, shows the 64 KiB (the most a constant
+/// buffer view may) from byte `i * CONSTANT_WINDOW` on. A row read at byte
+/// `b` < [`CONSTANT_WINDOW`] of constants that begin in a view's first
+/// [`CONSTANT_WINDOW`] bytes lies in the view whole; the host names such a
+/// place in the heap view only where its window shows all 64 KiB
+/// (`leonida_gpu` `HostHeap::window_whole`), so the row is the raw view's
+/// row there, byte for byte.
+pub const CONSTANT_WINDOW: u32 = 1 << 15;
+/// The windows there is room for (256 MiB of memory).
+pub const CONSTANT_WINDOWS: u32 = 1 << 13;
+
+/// The host's single slots, from [`heap_view_slot`] on (the host makes as
+/// many): those a list names for constants that lie elsewhere than in the
+/// heap view.
+pub const SINGLE_SLOTS: u32 = 1 << 17;
+
+/// The view-heap slot of the first of [`CONSTANT_WINDOWS`]: behind
+/// [`loop_report_slot`]'s, whether or not the host shows that buffer.
+pub fn constant_window_slot() -> u32 {
+    heap_view_slot() + 2
+}
+
+/// The view-heap slot of a null constant buffer view, behind the windows:
+/// what the constants of an entry that names no place for them are read
+/// through (zeros).
+pub fn null_constants_slot() -> u32 {
+    constant_window_slot() + CONSTANT_WINDOWS
 }
 
 /// Entries of the loop report's buffer ([`loop_report_slot`]), a power of
@@ -498,7 +582,12 @@ impl Shader {
                 let at = if opcode == 78 { 2 } else { 1 };
                 let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
                 let i32t = self.t.i32;
-                if args.len() > at && self.m.type_of(args[at]) == i32t {
+                // (Where the code bounds the value by `most` already, the
+                // bound would give it back: left out with `CBV_UNGUARDED`.)
+                let bounded = args.len() > at
+                    && constants_cbv() & CBV_UNGUARDED != 0
+                    && self.m.u32_bound(args[at]) <= most;
+                if args.len() > at && self.m.type_of(args[at]) == i32t && !bounded {
                     let last = self.m.i32(most);
                     let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
                     if args.len() <= bounded_stack.len() {
@@ -1337,6 +1426,88 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    /// Hand-written offsets of the forms the translation reads the host's
+    /// tables and fixed offsets with, and their bounds.
+    #[test]
+    fn offsets_the_code_bounds() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let i32t = s.t.i32;
+        let undef = s.m.undef(i32t);
+        let one = s.m.i32(1);
+        // A value nothing bounds.
+        let x = s.m.bin(b, Bin::Add, undef, one);
+        let k = |s: &mut Shader, v: u32| s.m.i32(v);
+        let (five, two, four, mask) = (k(&mut s, 5), k(&mut s, 2), k(&mut s, 4), k(&mut s, 0xff));
+        // A list's dword: ((user + byte) >> 5) << 2.
+        let c = k(&mut s, 1344);
+        let sum = s.m.bin(b, Bin::Add, x, c);
+        let words = s.m.bin(b, Bin::LShr, sum, five);
+        let list = s.m.bin(b, Bin::Shl, words, two);
+        assert_eq!(s.m.u32_bound(list), 0x1FFF_FFFC);
+        // A heap slot's dword in a table of 2^21: min(slot, 2^21 - 1) << 2.
+        let last = k(&mut s, SLOT_STRIDES_COUNT - 1);
+        let slot = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[x, last]);
+        let table = s.m.bin(b, Bin::Shl, slot, two);
+        assert_eq!(s.m.u32_bound(table), 0x7F_FFFC);
+        // Masked, then offset; a choice of two bounded values.
+        let masked = s.m.bin(b, Bin::And, x, mask);
+        let row = k(&mut s, 0x30);
+        let at = s.m.bin(b, Bin::Add, masked, row);
+        assert_eq!(s.m.u32_bound(at), 0x12F);
+        let t = s.m.bool(true);
+        let either = s.m.select(b, t, at, list);
+        assert_eq!(s.m.u32_bound(either), 0x1FFF_FFFC);
+        // Not bounded: a table's constants in the heap view (entry << 4, then
+        // a row), a sum that can wrap, a shift by a computed amount.
+        let entry = s.m.bin(b, Bin::Shl, x, four);
+        let zero = k(&mut s, 0);
+        let heap = s.m.select(b, t, entry, zero);
+        let rowed = s.m.bin(b, Bin::Add, heap, row);
+        assert_eq!(s.m.u32_bound(rowed), u32::MAX);
+        let wraps = s.m.bin(b, Bin::Add, list, list);
+        assert_eq!(s.m.u32_bound(wraps), 0x3FFF_FFF8);
+        let eight = k(&mut s, 8);
+        let more = s.m.bin(b, Bin::Mul, wraps, eight);
+        assert_eq!(s.m.u32_bound(more), u32::MAX);
+        let by = s.m.bin(b, Bin::Shl, one, x);
+        assert_eq!(s.m.u32_bound(by), u32::MAX);
+    }
+
+    /// With `CBV_UNGUARDED` a raw load is emitted without its `UMin` bound
+    /// only at an offset the code bounds below it; without the bit, always
+    /// with it.
+    #[test]
+    fn bounds_left_out_only_where_the_code_bounds_the_offset() {
+        let build = |bits: u32| {
+            CONSTANTS_CBV_TEST.set(Some(bits));
+            let (_, names) = recording(|| {
+                let mut s = Shader::new(false);
+                s.threads = Some([64, 1, 1]);
+                let b = s.entry;
+                let h = s.root_srv_handle(0);
+                let i32t = s.t.i32;
+                let undef = s.m.undef(i32t);
+                let (one, two, five, mask, al) = (s.m.i32(1), s.m.i32(2), s.m.i32(5), s.m.i8(1), s.m.i32(4));
+                let x = s.m.bin(b, Bin::Add, undef, one);
+                let words = s.m.bin(b, Bin::LShr, x, five);
+                let bounded = s.m.bin(b, Bin::Shl, words, two);
+                let res_ret = s.t.res_ret;
+                for off in [bounded, x] {
+                    s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, res_ret, 139, &[h, off, undef, mask, al]);
+                }
+                s.m.terminate(b, Term::Ret);
+            });
+            CONSTANTS_CBV_TEST.set(None);
+            names.into_iter().filter(|n| n.starts_with("rawBufferLoad") || n.starts_with("binary")).collect::<Vec<_>>()
+        };
+        // (A load is recorded before the bound it makes for its offset.)
+        let guarded = ["rawBufferLoad.f32", "binary.i32", "rawBufferLoad.f32", "binary.i32"];
+        assert_eq!(build(0), guarded);
+        assert_eq!(build(CBV_VIEWS), guarded);
+        assert_eq!(build(CBV_UNGUARDED), ["rawBufferLoad.f32", "rawBufferLoad.f32", "binary.i32"]);
     }
 }
 
