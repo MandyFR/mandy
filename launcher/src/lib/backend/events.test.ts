@@ -18,12 +18,13 @@ const table = [
   ['onProcessLog', 'process-log'],
   ['onGameFilesProgress', 'gamefiles-progress'],
   ['onRuntimeProgress', 'runtime-progress'],
+  ['onModProgress', 'mod-progress'],
   ['onUpdateProgress', 'update-progress'],
   ['onLauncherStats', 'launcher-stats'],
 ] as const
 
 describe('events', () => {
-  test('the six names', () => {
+  test('the seven names', () => {
     expect([...EVENT_NAMES].sort()).toEqual(table.map((r) => r[1]).sort())
   })
 

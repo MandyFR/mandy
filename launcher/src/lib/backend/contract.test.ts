@@ -21,7 +21,7 @@ describe('the Rust side matches the front end', () => {
     expect(names).toHaveLength(COMMAND_NAMES.length)
   })
 
-  test('the event names quoted in the Rust sources are exactly the six', () => {
+  test('the event names quoted in the Rust sources are exactly EVENT_NAMES', () => {
     const found = new Set<string>()
     for (const file of rustFiles) {
       const text = readFileSync(join(rustDir, file), 'utf8')

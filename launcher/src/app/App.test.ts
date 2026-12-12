@@ -105,14 +105,15 @@ describe('start', () => {
 })
 
 describe('tabs', () => {
-  test('a tab list with the four pages in order; Play is selected', async () => {
+  test('a tab list with the five pages in order; Play is selected', async () => {
     await startPlain()
     const tabs = screen.getAllByRole('tab')
-    expect(tabs).toHaveLength(4)
+    expect(tabs).toHaveLength(5)
     expect(tabs[0]).toHaveAccessibleName('Play')
     expect(tabs[1]).toHaveAccessibleName(/^PC Setup/)
     expect(tabs[2]).toHaveAccessibleName('Settings')
-    expect(tabs[3]).toHaveAccessibleName('Console')
+    expect(tabs[3]).toHaveAccessibleName('Mods')
+    expect(tabs[4]).toHaveAccessibleName('Console')
     expect(tabs[0]).toHaveAttribute('aria-selected', 'true')
     expect(screen.getByRole('tabpanel')).toHaveAccessibleName('Play')
   })

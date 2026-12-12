@@ -25,6 +25,8 @@
   const STILLS: Record<Exclude<Page, 'play'>, string> = {
     setup: everglades,
     settings: causeway,
+    // The beach still of PLAY's loop, standing still.
+    mods: poster,
     console: nightAvenue,
   }
 

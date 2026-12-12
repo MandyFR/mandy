@@ -124,6 +124,62 @@ export interface RuntimeProgress {
   total: number | null
 }
 
+/** The kinds of the Mods page, in the catalogue's words (src-tauri/catalogue/mods.json). */
+export type ModKind = 'menu' | 'camera' | 'picture' | 'scripts' | 'multiplayer' | 'world'
+
+/** Where a mod is (mods.rs `State`): byHand is a mod whose files are there without the launcher's record of them. */
+export type ModState = 'notInstalled' | 'installed' | 'update' | 'changed' | 'byHand'
+
+/** A catalogue text in the launcher's five languages. */
+export interface ModTexts {
+  en: string
+  fr: string
+  de: string
+  es: string
+  pt: string
+}
+
+export interface ModStatus {
+  id: string
+  name: string
+  author: string
+  kind: ModKind
+  /** The release tag the catalogue installs. */
+  version: string
+  /** The mod's official repository. */
+  repo: string
+  description: ModTexts
+  /** Files the mod needs in the mods folder that another mod brings (ViceHook.dll). */
+  needs: string[]
+  missingNeeds: string[]
+  /** The download, in bytes. */
+  size: number
+  /** No checked SHA-256 in the catalogue yet: shown as coming soon, never downloaded. */
+  pending: boolean
+  state: ModState
+  installedVersion: string | null
+  /** The launcher's files of a changed install that are missing or no longer as written. */
+  changed: string[]
+}
+
+export interface ModsReport {
+  /** The mods folder leonida.exe loads. */
+  folder: string
+  mods: ModStatus[]
+}
+
+/** An install's or a removal's answer: the new state, and the launcher's files it kept because they changed since. */
+export interface ModsOutcome {
+  report: ModsReport
+  kept: string[]
+}
+
+export interface ModProgress {
+  id: string
+  bytes: number
+  total: number | null
+}
+
 export interface PathCheckState {
   state: 'ok' | 'missing' | 'optional' | 'error'
   detail: string

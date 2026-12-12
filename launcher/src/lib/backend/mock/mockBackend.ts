@@ -6,12 +6,15 @@ import type {
   GameFilesProgress,
   LauncherStats,
   LogLine,
+  ModProgress,
+  ModsReport,
   Package,
   ProcessStatus,
   RuntimeProgress,
   UpdateProgress,
 } from '../types'
 import type { WindowControls } from '../window'
+import { sampleMods } from './mods'
 import { isScenarioName, scenarios, type ScenarioName, type StatusStep } from './scenarios'
 
 /**
@@ -93,12 +96,14 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
   const runtimeBus = bus<RuntimeProgress>()
   const updateBus = bus<UpdateProgress>()
   const statsBus = bus<LauncherStats>()
+  const modBus = bus<ModProgress>()
 
   let timers: ReturnType<typeof setTimeout>[] = []
   let lastKind: ProcessStatus['kind'] = 'play'
   let loaded = false
   let packages: Package[] = scenario.packages
   let settings = scenario.settings
+  let mods: ModsReport = sampleMods()
 
   const clearTimers = (): void => {
     for (const t of timers) clearTimeout(t)
@@ -210,6 +215,28 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
       packages = packages.map((p) => (p.id === id ? { ...p, status: 'Verified', missing: [], mismatched: [] } : p))
       return Promise.resolve(packages)
     },
+    modsStatus: () => Promise.resolve(mods),
+    installMod: (_exe, id) => {
+      const found = mods.mods.find((m) => m.id === id)
+      if (!found) return Promise.reject(new Error(`${id} is not in the mods catalogue`))
+      if (found.pending) return Promise.reject(new Error(`${found.name} has no checked SHA-256 yet (sample)`))
+      modBus.emit({ id, bytes: found.size / 2, total: found.size })
+      mods = {
+        ...mods,
+        mods: mods.mods.map((m) =>
+          m.id === id ? { ...m, state: 'installed', installedVersion: m.version, changed: [] } : m,
+        ),
+      }
+      return Promise.resolve({ report: mods, kept: [] })
+    },
+    removeMod: (_exe, id) => {
+      mods = {
+        ...mods,
+        mods: mods.mods.map((m) => (m.id === id ? { ...m, state: 'notInstalled', installedVersion: null } : m)),
+      }
+      return Promise.resolve({ report: mods, kept: [] })
+    },
+    openModPage: () => Promise.resolve(),
     findSaves: () =>
       Promise.resolve([{ dataDir: 'C:\\Example\\OtherData', label: 'Sample saves', slots: 3, newest: 1_765_000_000 }]),
     importSaves: () => Promise.resolve('Imported 3 slots (sample).'),
@@ -230,6 +257,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
     onProcessLog: (h) => Promise.resolve(logBus.on(h)),
     onGameFilesProgress: (h) => Promise.resolve(filesBus.on(h)),
     onRuntimeProgress: (h) => Promise.resolve(runtimeBus.on(h)),
+    onModProgress: (h) => Promise.resolve(modBus.on(h)),
     onUpdateProgress: (h) => Promise.resolve(updateBus.on(h)),
     onLauncherStats: (h) => Promise.resolve(statsBus.on(h)),
   }

@@ -5,6 +5,8 @@ import type {
   GameFilesCheck,
   Hardware,
   LauncherStats,
+  ModsOutcome,
+  ModsReport,
   Package,
   PrepareStatus,
   ProcessKind,
@@ -50,6 +52,10 @@ export const COMMAND_NAMES: readonly string[] = [
   'runtime_status',
   'install_runtimes',
   'import_runtime',
+  'mods_status',
+  'install_mod',
+  'remove_mod',
+  'open_mod_page',
   'check_update',
   'install_update',
   'open_logs',
@@ -83,6 +89,14 @@ export interface Commands {
   /** `id` null installs every package. */
   installRuntimes(leonidaExe: string, id: string | null): Promise<Package[]>
   importRuntime(leonidaExe: string, id: string, files: string[]): Promise<Package[]>
+  /** The catalogue's mods and their state in the mods folder of this leonida.exe. */
+  modsStatus(leonidaExe: string): Promise<ModsReport>
+  /** Installs, updates or repairs a mod: its files are downloaded now and checked against the catalogue. */
+  installMod(leonidaExe: string, id: string): Promise<ModsOutcome>
+  /** Removes the files the launcher wrote for a mod. */
+  removeMod(leonidaExe: string, id: string): Promise<ModsOutcome>
+  /** Opens the mod's official repository in the browser. */
+  openModPage(id: string): Promise<void>
   findSaves(dataDir: string, extra: string | null): Promise<SaveSource[]>
   importSaves(source: string, dataDir: string): Promise<string>
   clearShaderCache(config: Config): Promise<number>
@@ -129,6 +143,10 @@ export function createCommands(invoke: InvokeFn): Commands {
     runtimeStatus: (leonidaExe) => call('runtime_status', { leonidaExe }),
     installRuntimes: (leonidaExe, id) => call('install_runtimes', { leonidaExe, id }),
     importRuntime: (leonidaExe, id, files) => call('import_runtime', { leonidaExe, id, files }),
+    modsStatus: (leonidaExe) => call('mods_status', { leonidaExe }),
+    installMod: (leonidaExe, id) => call('install_mod', { leonidaExe, id }),
+    removeMod: (leonidaExe, id) => call('remove_mod', { leonidaExe, id }),
+    openModPage: (id) => call('open_mod_page', { id }),
     findSaves: (dataDir, extra) => call('find_saves', { dataDir, extra }),
     importSaves: (source, dataDir) => call('import_saves', { source, dataDir }),
     clearShaderCache: (config) => call('clear_shader_cache', { config }),

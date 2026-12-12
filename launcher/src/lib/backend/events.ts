@@ -1,4 +1,12 @@
-import type { GameFilesProgress, LauncherStats, LogLine, ProcessStatus, RuntimeProgress, UpdateProgress } from './types'
+import type {
+  GameFilesProgress,
+  LauncherStats,
+  LogLine,
+  ModProgress,
+  ProcessStatus,
+  RuntimeProgress,
+  UpdateProgress,
+} from './types'
 
 export type ListenFn = <T>(event: string, handler: (payload: T) => void) => Promise<() => void>
 export type Unlisten = () => void
@@ -8,6 +16,7 @@ export const EVENT_NAMES = [
   'process-log',
   'gamefiles-progress',
   'runtime-progress',
+  'mod-progress',
   'update-progress',
   'launcher-stats',
 ] as const
@@ -17,6 +26,7 @@ export interface Events {
   onProcessLog(h: (lines: LogLine[]) => void): Promise<Unlisten>
   onGameFilesProgress(h: (p: GameFilesProgress) => void): Promise<Unlisten>
   onRuntimeProgress(h: (p: RuntimeProgress) => void): Promise<Unlisten>
+  onModProgress(h: (p: ModProgress) => void): Promise<Unlisten>
   onUpdateProgress(h: (p: UpdateProgress) => void): Promise<Unlisten>
   onLauncherStats(h: (s: LauncherStats) => void): Promise<Unlisten>
 }
@@ -27,6 +37,7 @@ export function createEvents(listen: ListenFn): Events {
     onProcessLog: (h) => listen<LogLine[]>('process-log', h),
     onGameFilesProgress: (h) => listen<GameFilesProgress>('gamefiles-progress', h),
     onRuntimeProgress: (h) => listen<RuntimeProgress>('runtime-progress', h),
+    onModProgress: (h) => listen<ModProgress>('mod-progress', h),
     onUpdateProgress: (h) => listen<UpdateProgress>('update-progress', h),
     onLauncherStats: (h) => listen<LauncherStats>('launcher-stats', h),
   }

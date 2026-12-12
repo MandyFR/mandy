@@ -1,0 +1,449 @@
+{
+  "schema": 1,
+  "mods": [
+    {
+      "id": "vicehook",
+      "name": "ViceHook + ViceMenu",
+      "author": "0x000NULL",
+      "kind": "menu",
+      "version": "v0.6.1",
+      "repo": "https://github.com/0x000NULL/vicehook",
+      "description": {
+        "en": "A script hook that loads the .asi plugins beside it, with ViceMenu, a cheat menu on F4 (the same key as Mandy's trainer). Several mods below run on it.",
+        "fr": "Un script hook qui charge les plugins .asi posés à côté de lui, avec ViceMenu, un menu de triche sur F4 (la même touche que le trainer de Mandy). Plusieurs mods plus bas tournent dessus.",
+        "de": "Ein Script-Hook, der die .asi-Plugins neben sich lädt, dazu ViceMenu, ein Cheat-Menü auf F4 (dieselbe Taste wie Mandys Trainer). Mehrere Mods weiter unten laufen darauf.",
+        "es": "Un script hook que carga los plugins .asi que tiene al lado, con ViceMenu, un menú de trucos en F4 (la misma tecla que el trainer de Mandy). Varios mods de abajo funcionan sobre él.",
+        "pt": "Um script hook que carrega os plugins .asi ao lado dele, com o ViceMenu, um menu de trapaças no F4 (a mesma tecla do trainer do Mandy). Vários mods abaixo rodam sobre ele."
+      },
+      "needs": [],
+      "assets": [
+        {
+          "name": "ViceHook-0.6.1-windows-x64.zip",
+          "url": "https://github.com/0x000NULL/vicehook/releases/download/v0.6.1/ViceHook-0.6.1-windows-x64.zip",
+          "size": 1078342,
+          "sha256": "pending",
+          "files": [
+            { "from": "ViceHook.dll", "to": "ViceHook.dll" },
+            { "from": "ViceMenu.asi", "to": "ViceMenu.asi" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "kerosene",
+      "name": "Kerosene",
+      "author": "ACDevkit",
+      "kind": "menu",
+      "version": "v0.11.0-alpha",
+      "repo": "https://github.com/ACDevkit/Kerosene",
+      "description": {
+        "en": "A large story-mode menu: player, vehicles, outfits, teleports and key bindings. It brings its own copy of ViceHook, so install it instead of ViceHook, not as well.",
+        "fr": "Un grand menu pour le mode histoire : joueur, véhicules, tenues, téléportations et raccourcis. Il apporte sa propre copie de ViceHook : installez-le à la place de ViceHook, pas en plus.",
+        "de": "Ein großes Menü für den Story-Modus: Spieler, Fahrzeuge, Outfits, Teleports und Tastenbelegungen. Es bringt eine eigene Kopie von ViceHook mit, also statt ViceHook installieren, nicht zusätzlich.",
+        "es": "Un gran menú para el modo historia: jugador, vehículos, atuendos, teletransportes y atajos. Trae su propia copia de ViceHook, así que instálalo en lugar de ViceHook, no además.",
+        "pt": "Um grande menu para o modo história: jogador, veículos, roupas, teletransportes e atalhos. Ele traz a própria cópia do ViceHook, então instale-o no lugar do ViceHook, não junto."
+      },
+      "needs": [],
+      "assets": [
+        {
+          "name": "Kerosene-0.11.0-alpha-victory-darner.zip",
+          "url": "https://github.com/ACDevkit/Kerosene/releases/download/v0.11.0-alpha/Kerosene-0.11.0-alpha-victory-darner.zip",
+          "size": 4624231,
+          "sha256": "pending",
+          "files": [{ "from": "mods/", "to": "" }]
+        }
+      ]
+    },
+    {
+      "id": "cheat-menu",
+      "name": "Cheat menu (mod SDK)",
+      "author": "KillianG",
+      "kind": "menu",
+      "version": "v0.13.0",
+      "repo": "https://github.com/KillianG/gta6-cheat-menu",
+      "description": {
+        "en": "A small cheat menu drawn by its own mod SDK host. Its author advises turning frame generation off, or using the SDK's separate window.",
+        "fr": "Un petit menu de triche dessiné par son propre hôte de mods (SDK). Son auteur conseille de couper la génération d’images, ou d’utiliser la fenêtre à part du SDK.",
+        "de": "Ein kleines Cheat-Menü, das sein eigener Mod-SDK-Host zeichnet. Der Autor rät, die Frame-Generierung auszuschalten oder das separate Fenster des SDK zu nutzen.",
+        "es": "Un pequeño menú de trucos dibujado por su propio host de mods (SDK). Su autor aconseja desactivar la generación de fotogramas o usar la ventana aparte del SDK.",
+        "pt": "Um pequeno menu de trapaças desenhado pelo próprio host de mods (SDK). O autor recomenda desligar a geração de quadros ou usar a janela separada do SDK."
+      },
+      "needs": [],
+      "assets": [
+        {
+          "name": "gta6-cheat-menu-v0.13.0.zip",
+          "url": "https://github.com/KillianG/gta6-cheat-menu/releases/download/v0.13.0/gta6-cheat-menu-v0.13.0.zip",
+          "size": 444545,
+          "sha256": "pending",
+          "files": [
+            { "from": "gta6-mod-sdk.dll", "to": "gta6-mod-sdk.dll" },
+            { "from": "gta6-mod-sdk/", "to": "gta6-mod-sdk/" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "palmline",
+      "name": "Palmline",
+      "author": "Raxu14",
+      "kind": "menu",
+      "version": "v0.2.1",
+      "repo": "https://github.com/Raxu14/palmline",
+      "description": {
+        "en": "A trainer that opens over the game with F8. Two files: a small loader and its core in a palmline folder.",
+        "fr": "Un trainer qui s’ouvre par-dessus le jeu avec F8. Deux fichiers : un petit chargeur et son cœur dans un dossier palmline.",
+        "de": "Ein Trainer, der sich mit F8 über dem Spiel öffnet. Zwei Dateien: ein kleiner Lader und sein Kern in einem Ordner palmline.",
+        "es": "Un trainer que se abre sobre el juego con F8. Dos archivos: un pequeño cargador y su núcleo en una carpeta palmline.",
+        "pt": "Um trainer que abre por cima do jogo com F8. Dois arquivos: um pequeno carregador e o núcleo numa pasta palmline."
+      },
+      "needs": [],
+      "assets": [
+        {
+          "name": "palmline.dll",
+          "url": "https://github.com/Raxu14/palmline/releases/download/v0.2.1/palmline.dll",
+          "size": 322560,
+          "sha256": "pending",
+          "to": "palmline.dll"
+        },
+        {
+          "name": "palmline_core.dll",
+          "url": "https://github.com/Raxu14/palmline/releases/download/v0.2.1/palmline_core.dll",
+          "size": 2780672,
+          "sha256": "pending",
+          "to": "palmline/palmline_core.dll"
+        }
+      ]
+    },
+    {
+      "id": "vimenu",
+      "name": "VImenu",
+      "author": "PEVsufferer",
+      "kind": "menu",
+      "version": "v1.1.0",
+      "repo": "https://github.com/PEVsufferer/VImenu",
+      "description": {
+        "en": "A single-player trainer in one .asi file: god mode, super jump, weapons, weather, time and teleports, with mouse, keyboard or pad.",
+        "fr": "Un trainer solo en un seul fichier .asi : invincibilité, super saut, armes, météo, heure et téléportations, à la souris, au clavier ou à la manette.",
+        "de": "Ein Einzelspieler-Trainer in einer einzigen .asi-Datei: Unverwundbarkeit, Supersprung, Waffen, Wetter, Uhrzeit und Teleports, mit Maus, Tastatur oder Controller.",
+        "es": "Un trainer para un jugador en un solo archivo .asi: invencibilidad, súper salto, armas, clima, hora y teletransportes, con ratón, teclado o mando.",
+        "pt": "Um trainer single-player em um único arquivo .asi: invencibilidade, super pulo, armas, clima, horário e teletransportes, com mouse, teclado ou controle."
+      },
+      "needs": [],
+      "assets": [
+        {
+          "name": "VImenu-v1.1.0-win64.zip",
+          "url": "https://github.com/PEVsufferer/VImenu/releases/download/v1.1.0/VImenu-v1.1.0-win64.zip",
+          "size": 595029,
+          "sha256": "pending",
+          "files": [{ "from": "VImenu.asi", "to": "VImenu.asi" }]
+        }
+      ]
+    },
+    {
+      "id": "fp-drivecam",
+      "name": "First-person drive camera",
+      "author": "reqlay",
+      "kind": "camera",
+      "version": "v0.5.0",
+      "repo": "https://github.com/reqlay/fp-drivecam",
+      "description": {
+        "en": "A camera from the driver's seat while you drive. One DLL in the mods folder.",
+        "fr": "Une caméra depuis le siège du conducteur quand vous conduisez. Une seule DLL dans le dossier des mods.",
+        "de": "Eine Kamera vom Fahrersitz aus, während du fährst. Eine einzige DLL im Mod-Ordner.",
+        "es": "Una cámara desde el asiento del conductor mientras conduces. Una sola DLL en la carpeta de mods.",
+        "pt": "Uma câmera do banco do motorista enquanto você dirige. Uma única DLL na pasta de mods."
+      },
+      "needs": [],
+      "assets": [
+        {
+          "name": "fp_drivecam.dll",
+          "url": "https://github.com/reqlay/fp-drivecam/releases/download/v0.5.0/fp_drivecam.dll",
+          "size": 289792,
+          "sha256": "pending",
+          "to": "fp_drivecam.dll"
+        }
+      ]
+    },
+    {
+      "id": "vicecam",
+      "name": "ViceCam",
+      "author": "PEVsufferer",
+      "kind": "camera",
+      "version": "v1.1.0",
+      "repo": "https://github.com/PEVsufferer/ViceCam",
+      "description": {
+        "en": "A free camera with saved waypoints and a benchmark route, moved with pad, keyboard and mouse at once.",
+        "fr": "Une caméra libre avec des points de passage enregistrés et un parcours de benchmark, pilotée à la manette, au clavier et à la souris en même temps.",
+        "de": "Eine freie Kamera mit gespeicherten Wegpunkten und einer Benchmark-Route, gleichzeitig mit Controller, Tastatur und Maus steuerbar.",
+        "es": "Una cámara libre con puntos de paso guardados y un recorrido de benchmark, manejada con mando, teclado y ratón a la vez.",
+        "pt": "Uma câmera livre com pontos de passagem salvos e um percurso de benchmark, controlada por controle, teclado e mouse ao mesmo tempo."
+      },
+      "needs": [],
+      "assets": [
+        {
+          "name": "ViceCam-v1.1.0-win64.zip",
+          "url": "https://github.com/PEVsufferer/ViceCam/releases/download/v1.1.0/ViceCam-v1.1.0-win64.zip",
+          "size": 556765,
+          "sha256": "pending",
+          "files": [{ "from": "ViceCam.asi", "to": "ViceCam.asi" }]
+        }
+      ]
+    },
+    {
+      "id": "vicemon",
+      "name": "ViceMon",
+      "author": "PEVsufferer",
+      "kind": "picture",
+      "version": "v1.1.0",
+      "repo": "https://github.com/PEVsufferer/ViceMon",
+      "description": {
+        "en": "An overlay with frame rate, frame times, lows and video memory use, which can also record benchmark logs.",
+        "fr": "Un affichage par-dessus le jeu des images par seconde, des temps d’image, des minimums et de la mémoire vidéo, qui peut aussi enregistrer des journaux de benchmark.",
+        "de": "Ein Overlay mit Bildrate, Frame-Zeiten, Tiefstwerten und Grafikspeicher, das auch Benchmark-Protokolle aufzeichnen kann.",
+        "es": "Una superposición con fotogramas por segundo, tiempos de fotograma, mínimos y memoria de vídeo, que también puede grabar registros de benchmark.",
+        "pt": "Uma sobreposição com quadros por segundo, tempos de quadro, mínimos e memória de vídeo, que também pode gravar registros de benchmark."
+      },
+      "needs": [],
+      "assets": [
+        {
+          "name": "ViceMon-v1.1.0-win64.zip",
+          "url": "https://github.com/PEVsufferer/ViceMon/releases/download/v1.1.0/ViceMon-v1.1.0-win64.zip",
+          "size": 496148,
+          "sha256": "pending",
+          "files": [{ "from": "ViceMon.asi", "to": "ViceMon.asi" }]
+        }
+      ]
+    },
+    {
+      "id": "vice-native-els",
+      "name": "ViceNativeELS",
+      "author": "paulohenriquekavasouza",
+      "kind": "scripts",
+      "version": "v1.0.0",
+      "repo": "https://github.com/paulohenriquekavasouza/vicenativeels",
+      "description": {
+        "en": "Emergency lighting patterns for police cars, ambulances and fire trucks. A ViceHook plugin: it needs ViceHook.dll in the mods folder.",
+        "fr": "Des séquences de gyrophares pour les voitures de police, ambulances et camions de pompiers. Un plugin ViceHook : il lui faut ViceHook.dll dans le dossier des mods.",
+        "de": "Blaulicht-Muster für Polizeiautos, Krankenwagen und Feuerwehr. Ein ViceHook-Plugin: es braucht ViceHook.dll im Mod-Ordner.",
+        "es": "Secuencias de luces de emergencia para coches de policía, ambulancias y bomberos. Un plugin de ViceHook: necesita ViceHook.dll en la carpeta de mods.",
+        "pt": "Padrões de luzes de emergência para viaturas, ambulâncias e bombeiros. Um plugin do ViceHook: precisa do ViceHook.dll na pasta de mods."
+      },
+      "needs": ["ViceHook.dll"],
+      "assets": [
+        {
+          "name": "ViceNativeELS.asi",
+          "url": "https://github.com/paulohenriquekavasouza/vicenativeels/releases/download/v1.0.0/ViceNativeELS.asi",
+          "size": 156160,
+          "sha256": "pending",
+          "to": "ViceNativeELS.asi"
+        }
+      ]
+    },
+    {
+      "id": "imz-map-editor",
+      "name": "IMZ Map Editor",
+      "author": "TheImZguy",
+      "kind": "world",
+      "version": "v1.0.2",
+      "repo": "https://github.com/TheImZguy/IMZMapEditor",
+      "description": {
+        "en": "Places props, vehicles and characters in the world and saves them as maps that can load at every start. A ViceHook plugin.",
+        "fr": "Place des objets, des véhicules et des personnages dans le monde et les enregistre en cartes qui peuvent se charger à chaque démarrage. Un plugin ViceHook.",
+        "de": "Platziert Objekte, Fahrzeuge und Figuren in der Welt und speichert sie als Karten, die bei jedem Start geladen werden können. Ein ViceHook-Plugin.",
+        "es": "Coloca objetos, vehículos y personajes en el mundo y los guarda como mapas que pueden cargarse en cada inicio. Un plugin de ViceHook.",
+        "pt": "Coloca objetos, veículos e personagens no mundo e os salva como mapas que podem carregar a cada início. Um plugin do ViceHook."
+      },
+      "needs": ["ViceHook.dll"],
+      "assets": [
+        {
+          "name": "IMZMapEditor-v1.0.2.zip",
+          "url": "https://github.com/TheImZguy/IMZMapEditor/releases/download/v1.0.2/IMZMapEditor-v1.0.2.zip",
+          "size": 530461,
+          "sha256": "pending",
+          "files": [
+            { "from": "IMZMapEditor.asi", "to": "IMZMapEditor.asi" },
+            { "from": "data/", "to": "IMZMapEditor/" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "persistent-bodyguards",
+      "name": "Persistent Bodyguards",
+      "author": "affifuddin-hazam",
+      "kind": "scripts",
+      "version": "v1.0.2",
+      "repo": "https://github.com/affifuddin-hazam/persistent-bodyguard",
+      "description": {
+        "en": "Bodyguards that follow you, fight for you and stay with you between areas, opened on F3. A ViceHook plugin.",
+        "fr": "Des gardes du corps qui vous suivent, se battent pour vous et restent avec vous d’une zone à l’autre, sur F3. Un plugin ViceHook.",
+        "de": "Leibwächter, die dir folgen, für dich kämpfen und zwischen Gebieten bei dir bleiben, auf F3. Ein ViceHook-Plugin.",
+        "es": "Guardaespaldas que te siguen, luchan por ti y se quedan contigo entre zonas, en F3. Un plugin de ViceHook.",
+        "pt": "Guarda-costas que seguem você, lutam por você e ficam com você entre áreas, no F3. Um plugin do ViceHook."
+      },
+      "needs": ["ViceHook.dll"],
+      "assets": [
+        {
+          "name": "PersistentBodyguard-v1.0.2.zip",
+          "url": "https://github.com/affifuddin-hazam/persistent-bodyguard/releases/download/v1.0.2/PersistentBodyguard-v1.0.2.zip",
+          "size": 973980,
+          "sha256": "pending",
+          "files": [{ "from": "mods/", "to": "" }]
+        }
+      ]
+    },
+    {
+      "id": "spotify-radio",
+      "name": "Spotify radio",
+      "author": "c4k3ss",
+      "kind": "scripts",
+      "version": "v0.3.1",
+      "repo": "https://github.com/c4k3ss/GTA-VI-Spotify-Radio",
+      "description": {
+        "en": "Plays what your Spotify app plays as a station of the car radio. Needs Windows 11 and the Spotify desktop app.",
+        "fr": "Joue ce que joue votre application Spotify comme une station de l’autoradio. Il faut Windows 11 et l’application Spotify pour PC.",
+        "de": "Spielt, was deine Spotify-App spielt, als Sender im Autoradio. Braucht Windows 11 und die Spotify-Desktop-App.",
+        "es": "Reproduce lo que suena en tu aplicación de Spotify como una emisora de la radio del coche. Necesita Windows 11 y la aplicación de escritorio de Spotify.",
+        "pt": "Toca o que o seu app do Spotify está tocando como uma estação do rádio do carro. Precisa do Windows 11 e do app do Spotify para PC."
+      },
+      "needs": [],
+      "assets": [
+        {
+          "name": "vi_radio.asi",
+          "url": "https://github.com/c4k3ss/GTA-VI-Spotify-Radio/releases/download/v0.3.1/vi_radio.asi",
+          "size": 699392,
+          "sha256": "pending",
+          "to": "vi_radio.asi"
+        }
+      ]
+    },
+    {
+      "id": "sumonoir-achievements",
+      "name": "SumoNoir Achievements",
+      "author": "Sumo1433",
+      "kind": "scripts",
+      "version": "v3.1.0",
+      "repo": "https://github.com/Sumo1433/SumoNoir-Achievements",
+      "description": {
+        "en": "Achievements with a notice and a sound when you earn one, and a list on F11. Kept on this PC.",
+        "fr": "Des succès avec une notification et un son quand vous en gagnez un, et une liste sur F11. Gardés sur ce PC.",
+        "de": "Erfolge mit Hinweis und Ton, wenn du einen erreichst, und einer Liste auf F11. Bleiben auf diesem PC.",
+        "es": "Logros con un aviso y un sonido cuando ganas uno, y una lista en F11. Se guardan en este PC.",
+        "pt": "Conquistas com um aviso e um som quando você ganha uma, e uma lista no F11. Ficam neste PC."
+      },
+      "needs": [],
+      "assets": [
+        {
+          "name": "Achievements.dll",
+          "url": "https://github.com/Sumo1433/SumoNoir-Achievements/releases/download/v3.1.0/Achievements.dll",
+          "size": 2525696,
+          "sha256": "pending",
+          "to": "Achievements.dll"
+        }
+      ]
+    },
+    {
+      "id": "local-achievements",
+      "name": "Local Achievements",
+      "author": "Kindeeer",
+      "kind": "scripts",
+      "version": "v1.0.0",
+      "repo": "https://github.com/Kindeeer/local-achievements",
+      "description": {
+        "en": "Achievements kept on your PC only, with a notice when one unlocks and the full list on F7. No account and no network.",
+        "fr": "Des succès gardés sur votre PC uniquement, avec une notification quand l’un se débloque et la liste complète sur F7. Sans compte ni réseau.",
+        "de": "Erfolge, die nur auf deinem PC bleiben, mit Hinweis beim Freischalten und der ganzen Liste auf F7. Kein Konto, kein Netzwerk.",
+        "es": "Logros guardados solo en tu PC, con un aviso cuando se desbloquea uno y la lista completa en F7. Sin cuenta y sin red.",
+        "pt": "Conquistas guardadas só no seu PC, com um aviso quando uma é desbloqueada e a lista completa no F7. Sem conta e sem rede."
+      },
+      "needs": [],
+      "assets": [
+        {
+          "name": "local-achievements-1.0.0.zip",
+          "url": "https://github.com/Kindeeer/local-achievements/releases/download/v1.0.0/local-achievements-1.0.0.zip",
+          "size": 2627197,
+          "sha256": "pending",
+          "files": [{ "from": "mods/", "to": "" }]
+        }
+      ]
+    },
+    {
+      "id": "protagonist-swap",
+      "name": "Protagonist swap",
+      "author": "Sweet-Victory",
+      "kind": "world",
+      "version": "alpha-2.2",
+      "repo": "https://github.com/Sweet-Victory/protagonist-swap-mod",
+      "description": {
+        "en": "Play as other characters of the story, with their outfits, from a menu on F5. An early alpha.",
+        "fr": "Jouez d’autres personnages de l’histoire, avec leurs tenues, depuis un menu sur F5. Une alpha précoce.",
+        "de": "Spiele andere Figuren der Geschichte mit ihren Outfits, über ein Menü auf F5. Eine frühe Alpha.",
+        "es": "Juega como otros personajes de la historia, con sus atuendos, desde un menú en F5. Una alfa temprana.",
+        "pt": "Jogue como outros personagens da história, com as roupas deles, por um menu no F5. Uma versão alfa inicial."
+      },
+      "needs": [],
+      "assets": [
+        {
+          "name": "ProtagonistSwapMod-alpha2.2.zip",
+          "url": "https://github.com/Sweet-Victory/protagonist-swap-mod/releases/download/alpha-2.2/ProtagonistSwapMod-alpha2.2.zip",
+          "size": 696488,
+          "sha256": "pending",
+          "files": [{ "from": "for-Darner/protagonist-swap.dll", "to": "protagonist-swap.dll" }]
+        }
+      ]
+    },
+    {
+      "id": "vicki-mod",
+      "name": "Vicki mod",
+      "author": "Sweet-Victory",
+      "kind": "world",
+      "version": "alpha-5.0",
+      "repo": "https://github.com/Sweet-Victory/vicki-mod",
+      "description": {
+        "en": "Changes Lucia's look with its own menu. Do not use it with another mod that changes her look.",
+        "fr": "Change l’apparence de Lucia avec son propre menu. Ne l’utilisez pas avec un autre mod qui change son apparence.",
+        "de": "Ändert Lucias Aussehen mit einem eigenen Menü. Nicht zusammen mit einer anderen Mod nutzen, die ihr Aussehen ändert.",
+        "es": "Cambia el aspecto de Lucia con su propio menú. No lo uses con otro mod que cambie su aspecto.",
+        "pt": "Muda a aparência da Lucia com um menu próprio. Não use junto com outro mod que mude a aparência dela."
+      },
+      "needs": [],
+      "assets": [
+        {
+          "name": "VickiMod-alpha5.0.zip",
+          "url": "https://github.com/Sweet-Victory/vicki-mod/releases/download/alpha-5.0/VickiMod-alpha5.0.zip",
+          "size": 663398,
+          "sha256": "pending",
+          "files": [{ "from": "for-Darner/vicki-mod.dll", "to": "vicki-mod.dll" }]
+        }
+      ]
+    },
+    {
+      "id": "kerosene-multi",
+      "name": "Kerosene Multi",
+      "author": "Satanas1275",
+      "kind": "multiplayer",
+      "version": "1.1.0",
+      "repo": "https://github.com/Satanas1275/Kerosene-multiplayer",
+      "description": {
+        "en": "Co-op free roam through lobbies, on Kerosene's menu (install Kerosene first). Off until you turn it on there; it then goes through relay servers run by third parties.",
+        "fr": "Du free roam en coopération par salons, dans le menu de Kerosene (installez Kerosene d’abord). Éteint tant que vous ne l’allumez pas là ; il passe alors par des serveurs relais tenus par des tiers.",
+        "de": "Koop-Free-Roam über Lobbys, im Menü von Kerosene (zuerst Kerosene installieren). Aus, bis du es dort einschaltest; dann läuft es über Relay-Server von Dritten.",
+        "es": "Free roam cooperativo por salas, en el menú de Kerosene (instala Kerosene primero). Apagado hasta que lo enciendas allí; entonces pasa por servidores de retransmisión de terceros.",
+        "pt": "Free roam cooperativo por salas, no menu do Kerosene (instale o Kerosene antes). Desligado até você ligá-lo lá; então passa por servidores de retransmissão de terceiros."
+      },
+      "needs": ["ViceHook.dll", "Kerosene.asi"],
+      "assets": [
+        {
+          "name": "kerosene-multiplayer-1.1.0.zip",
+          "url": "https://github.com/Satanas1275/Kerosene-multiplayer/releases/download/1.1.0/kerosene-multiplayer-1.1.0.zip",
+          "size": 407549,
+          "sha256": "pending",
+          "files": [
+            { "from": "Multi.asi", "to": "Multi.asi" },
+            { "from": "Multi/", "to": "Multi/" }
+          ]
+        }
+      ]
+    }
+  ]
+}

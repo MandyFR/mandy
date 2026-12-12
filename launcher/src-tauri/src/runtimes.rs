@@ -316,7 +316,8 @@ fn progress(app: &AppHandle, package: &Package, message: &str, bytes: u64, total
     );
 }
 
-fn hash(source: impl Read) -> Result<String> {
+/// The SHA-256 of what `source` gives, in lowercase hex; more than the download limit is an error.
+pub(crate) fn hash(source: impl Read) -> Result<String> {
     let mut hash = Sha256::new();
     std::io::copy(&mut source.take(MAX_DOWNLOAD + 1), &mut hash).and_then(|bytes| {
         if bytes > MAX_DOWNLOAD {
@@ -328,7 +329,7 @@ fn hash(source: impl Read) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-fn verify(actual: &str, expected: &str, file: &str) -> Result<()> {
+pub(crate) fn verify(actual: &str, expected: &str, file: &str) -> Result<()> {
     ensure!(
         actual.eq_ignore_ascii_case(expected),
         "SHA-256 mismatch for {file}. Expected {expected}, received {actual}"
@@ -399,6 +400,30 @@ fn download(
     url: &str,
     name: &str,
 ) -> Result<NamedTempFile> {
+    fetch(client, url, name, NamedTempFile::new_in(dir)?, &mut |bytes, total| {
+        progress(app, package, name, bytes, total)
+    })
+}
+
+/// The HTTPS client of the launcher's downloads (runtimes, mods).
+pub(crate) fn client() -> Result<Client> {
+    Ok(Client::builder()
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(900))
+        .user_agent("LEONIDA Launcher/0.1")
+        .build()?)
+}
+
+/// Downloads `url` into `file` (at most the download limit), telling `on_progress` the bytes received and the total
+/// the server announced, at most every 100 ms and once at the end; the file is rewound for reading.
+pub(crate) fn fetch<F: Write + Seek>(
+    client: &Client,
+    url: &str,
+    name: &str,
+    mut file: F,
+    on_progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<F> {
     let mut response = client
         .get(url)
         .send()
@@ -410,11 +435,10 @@ fn download(
         total.is_none_or(|bytes| bytes <= MAX_DOWNLOAD),
         "{name} exceeds the download size limit"
     );
-    let mut file = NamedTempFile::new_in(dir)?;
     let mut buffer = vec![0u8; 128 * 1024];
     let mut bytes = 0;
     let mut last = Instant::now();
-    progress(app, package, name, 0, total);
+    on_progress(0, total);
     loop {
         let read = response.read(&mut buffer)?;
         if read == 0 {
@@ -427,11 +451,11 @@ fn download(
         );
         file.write_all(&buffer[..read])?;
         if last.elapsed() >= Duration::from_millis(100) {
-            progress(app, package, name, bytes, total);
+            on_progress(bytes, total);
             last = Instant::now();
         }
     }
-    progress(app, package, name, bytes, total);
+    on_progress(bytes, total);
     file.seek(SeekFrom::Start(0))?;
     Ok(file)
 }
@@ -539,12 +563,7 @@ fn install_one(
 }
 
 pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
-    let client = Client::builder()
-        .https_only(true)
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(900))
-        .user_agent("LEONIDA Launcher/0.1")
-        .build()?;
+    let client = client()?;
     if let Some(id) = id {
         let package = lookup(id)?;
         let current = status(root, package);
