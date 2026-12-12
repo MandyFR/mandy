@@ -120,8 +120,16 @@ pub static COHERENT_VIEWS: AmdForm = AmdForm::new("LEONIDA_COHERENT_VIEWS");
 /// other ports found.
 pub static HEAP_FIRST_LANE: AmdForm = AmdForm::new("LEONIDA_HEAP_FIRST_LANE");
 
+/// `LEONIDA_BVH_FENCES`: in the console's ray tracing structure builder (the compute
+/// programs that read their root parameters from a spilled user-data table,
+/// `crate::spill::is_spilled`), a device memory fence before each buffer or global atomic,
+/// so that the node and leaf writes before it are seen by every thread group that sees the
+/// atomic. The console orders them so; an AMD host was seen to let another group read a
+/// node before its writes landed (other ports' builder fences).
+pub static BVH_FENCES: AmdForm = AmdForm::new("LEONIDA_BVH_FENCES");
+
 /// Every form of this module ([`forms`]).
-static FORMS: [&AmdForm; 2] = [&COHERENT_VIEWS, &HEAP_FIRST_LANE];
+static FORMS: [&AmdForm; 3] = [&COHERENT_VIEWS, &HEAP_FIRST_LANE, &BVH_FENCES];
 
 /// The forms of this module, for the translation cache's key and the log.
 pub fn forms() -> &'static [&'static AmdForm] {

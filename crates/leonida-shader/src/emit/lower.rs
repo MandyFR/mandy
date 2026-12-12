@@ -1960,6 +1960,29 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
 /// a wait for the group with a shared-memory fence.
 const MEETING_MODE: u32 = 1 | 8;
 
+/// `dx.op.barrier`'s mode for a fence of device memory (UAVs, global), no wait for the group.
+const DEVICE_FENCE_MODE: u32 = 2;
+
+/// Whether the instruction `name` gets a device memory fence before it
+/// ([`super::amd::BVH_FENCES`], `on`): a buffer or global atomic of the structure builder
+/// (`builder`: a program of a spilled user-data table).
+fn fence_before_atomic(name: &str, builder: bool, on: bool) -> bool {
+    on && builder && (name.starts_with("buffer_atomic") || name.starts_with("global_atomic"))
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_structure_builders_atomics_get_a_fence_and_only_with_the_form() {
+    for atomic in ["buffer_atomic_add", "global_atomic_cmpswap", "buffer_atomic_umax_x2"] {
+        assert!(fence_before_atomic(atomic, true, true), "{atomic}");
+        assert!(!fence_before_atomic(atomic, false, true), "{atomic}");
+        assert!(!fence_before_atomic(atomic, true, false), "{atomic}");
+    }
+    for other in ["buffer_store_dword", "global_load_dword", "ds_add_u32", "image_atomic_add"] {
+        assert!(!fence_before_atomic(other, true, true), "{other}");
+    }
+}
+
 /// LDS accesses of a console wave run as two host waves, where some sit in blocks that only
 /// some lanes run (`all` is [`all_lane_blocks`]): per IR block, whether the host waves meet (a
 /// group barrier) at its start and before its exit. `None` if barriers cannot keep the
@@ -7724,6 +7747,12 @@ impl<'a> Lower<'a> {
             // half wrote is visible, and what it still reads is not overwritten
             self.meets.push(b);
             let mode = self.s.m.i32(MEETING_MODE);
+            let void = self.s.t.void;
+            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        }
+        if fence_before_atomic(name, crate::spill::is_spilled(self.x.native), super::amd::BVH_FENCES.on()) {
+            // the structure builder's writes before its atomic, seen by every group first
+            let mode = self.s.m.i32(DEVICE_FENCE_MODE);
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         }
