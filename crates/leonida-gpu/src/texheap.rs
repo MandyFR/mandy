@@ -9,8 +9,8 @@
 //! is there already asks the kernel for nothing.
 //!
 //! The heaps and their pieces are D3D12 Memory Allocator's (`d3d12ma/`,
-//! built by `build.rs`), behind the functions here: heaps of [`BLOCK`]
-//! bytes in two pools of the layer's, by what they may hold
+//! built by `build.rs`), behind the functions here: heaps of [`block`]
+//! bytes ([`BLOCK`] unless asked otherwise) in two pools of the layer's, by what they may hold
 //! (`d3d12ma/shim.cpp` has why the pools are the layer's and their heaps of
 //! one size), and a piece taken back when the host destroys the texture
 //! placed in it (the piece is the texture's private data).
@@ -109,9 +109,64 @@ fn allocator_flags() -> u32 {
         | (u32::from(crate::perf_flags::texheap_narrow_search()) * NARROW_SEARCH)
 }
 
-/// The size of a heap of the pools': textures of up to this are cut from
-/// such heaps (the allocator's own default size for its heaps).
+/// The size of a heap of the pools' by default: textures of up to this are
+/// cut from such heaps (the allocator's own default size for its heaps).
 pub(crate) const BLOCK: u64 = 64 << 20;
+
+/// The size of the pools' heaps for this run ([`block_size`]), chosen when the
+/// allocator is made and kept.
+static CHOSEN: OnceLock<u64> = OnceLock::new();
+
+/// The size of a heap of the pools' for this run: [`BLOCK`] unless
+/// `LEONIDA_TEXHEAP_BLOCK_MB` says otherwise ([`block_size`]).
+pub(crate) fn block() -> u64 {
+    *CHOSEN.get_or_init(|| {
+        let asked = std::env::var("LEONIDA_TEXHEAP_BLOCK_MB").ok();
+        let size = block_size(asked.as_deref(), crate::cardmem::figures().map(|f| (f.budget, f.target(), f.used)));
+        if asked.is_some() {
+            tracing::info!(mb = size >> 20, asked = asked.as_deref().unwrap_or(""), "placed textures: heaps of the pools (LEONIDA_TEXHEAP_BLOCK_MB)");
+        }
+        size
+    })
+}
+
+/// The size of the pools' heaps once the allocator is made ([`block`]), else
+/// [`BLOCK`]: for reports, which must not choose it (nor read the card's figures).
+pub(crate) fn block_made() -> u64 {
+    CHOSEN.get().copied().unwrap_or(BLOCK)
+}
+
+/// The pools' heap size for `LEONIDA_TEXHEAP_BLOCK_MB` (`asked`) on a card whose
+/// budget, target and use are `card` (when known). Unset or not understood:
+/// [`BLOCK`], as before the switch. A number: that many MiB, between 16 and 256
+/// and a power of two (the nearest one below). `auto`: smaller heaps where the card's
+/// memory is tight, larger where it is roomy. Each pool keeps one empty heap,
+/// and compaction waits for whole heaps to be free at its top: a smaller heap
+/// leaves less unused memory on a small card, a larger one makes heaps less
+/// often while streaming on a big one. 32 MiB under a 10 GiB budget or with less
+/// than 4 GiB between the use and the target, 128 MiB over a 12 GiB budget,
+/// [`BLOCK`] between. The same texture detail either way: only where textures
+/// are placed changes.
+fn block_size(asked: Option<&str>, card: Option<(u64, u64, u64)>) -> u64 {
+    const GIB: u64 = 1 << 30;
+    let Some(asked) = asked.map(str::trim).filter(|a| !a.is_empty()) else {
+        return BLOCK;
+    };
+    if asked.eq_ignore_ascii_case("auto") {
+        return match card {
+            Some((budget, target, used)) if budget < 10 * GIB || target.saturating_sub(used) < 4 * GIB => 32 << 20,
+            Some((budget, _, _)) if budget > 12 * GIB => 128 << 20,
+            _ => BLOCK,
+        };
+    }
+    match asked.parse::<u64>() {
+        Ok(mb) if (16..=256).contains(&mb) => {
+            let mb = 1u64 << (63 - mb.leading_zeros());
+            mb << 20
+        }
+        _ => BLOCK,
+    }
+}
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
@@ -133,7 +188,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    leonida_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, allocator_flags(), &mut allocator)
+                    leonida_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block(), allocator_flags(), &mut allocator)
                         .ok()?;
                     Ok(Allocator(allocator))
                 })()
@@ -143,7 +198,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     tracing::info!(
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                          layer's pools, a heap made while the card's budget allows",
-                        BLOCK >> 20
+                        block() >> 20
                     );
                     Some(allocator)
                 }
@@ -171,7 +226,7 @@ pub(crate) fn texture(
     let start = std::time::Instant::now();
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
+    let grow = crate::cardmem::may_grow(block());
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -258,6 +313,28 @@ mod tests {
     use super::*;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
+
+    /// Unset, the pools' heaps stay 64 MiB on every card; a number is taken within
+    /// 16-256 MiB on a power of two; `auto` follows the card's budget and room.
+    #[test]
+    fn the_pools_heap_size_is_the_default_unless_asked() {
+        const GIB: u64 = 1 << 30;
+        let card = |budget: u64, used: u64| Some((budget, budget - budget / 16, used));
+        for card in [None, card(8 * GIB, GIB), card(24 * GIB, GIB)] {
+            for asked in [None, Some(""), Some("  "), Some("x"), Some("8"), Some("512"), Some("-64")] {
+                assert_eq!(block_size(asked, card), BLOCK, "{asked:?}");
+            }
+        }
+        assert_eq!(block_size(Some("32"), None), 32 << 20);
+        assert_eq!(block_size(Some(" 128 "), None), 128 << 20);
+        assert_eq!(block_size(Some("100"), None), 64 << 20);
+        assert_eq!(block_size(Some("256"), None), 256 << 20);
+        assert_eq!(block_size(Some("auto"), card(8 * GIB, GIB)), 32 << 20);
+        assert_eq!(block_size(Some("AUTO"), card(11 * GIB, 0)), BLOCK);
+        assert_eq!(block_size(Some("auto"), card(11 * GIB, 7 * GIB)), 32 << 20);
+        assert_eq!(block_size(Some("auto"), card(16 * GIB, GIB)), 128 << 20);
+        assert_eq!(block_size(Some("auto"), None), BLOCK);
+    }
 
     /// The cache's key (`d3d12ma/shim.cpp` `info_key`) holds every field
     /// of a description: a description that differs from another in any
