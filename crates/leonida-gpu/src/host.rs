@@ -8511,7 +8511,7 @@ impl Host {
                     list.Close()?;
                     let cmd: ID3D12CommandList = list.cast()?;
                     self.with_queue(crate::queues::GRAPHICS, |q| {
-                        crate::pagein::gate(&q);
+                        crate::pagein::gate(q);
                         q.ExecuteCommandLists(&[Some(cmd)])
                     });
                     Ok(())
@@ -8593,7 +8593,7 @@ impl Host {
                     list.Close()?;
                     let cmd: ID3D12CommandList = list.cast()?;
                     self.with_queue(crate::queues::GRAPHICS, |q| {
-                        crate::pagein::gate(&q);
+                        crate::pagein::gate(q);
                         q.ExecuteCommandLists(&[Some(cmd)])
                     });
                     Ok(())
@@ -8983,7 +8983,7 @@ impl Host {
                         list.Close()?;
                         let cmd: ID3D12CommandList = list.cast()?;
                         self.with_queue(crate::queues::GRAPHICS, |q| {
-                            crate::pagein::gate(&q);
+                            crate::pagein::gate(q);
                             q.ExecuteCommandLists(&[Some(cmd)])
                         });
                         Ok(())
@@ -9132,7 +9132,7 @@ impl Host {
                     list.Close()?;
                     let cmd: ID3D12CommandList = list.cast()?;
                     self.with_queue(crate::queues::GRAPHICS, |q| {
-                        crate::pagein::gate(&q);
+                        crate::pagein::gate(q);
                         q.ExecuteCommandLists(&[Some(cmd)])
                     });
                     Ok(())
@@ -9239,7 +9239,7 @@ impl Host {
                     list.Close()?;
                     let cmd: ID3D12CommandList = list.cast()?;
                     self.with_queue(crate::queues::GRAPHICS, |q| {
-                        crate::pagein::gate(&q);
+                        crate::pagein::gate(q);
                         q.ExecuteCommandLists(&[Some(cmd)])
                     });
                     Ok(())
@@ -9631,7 +9631,7 @@ impl Host {
                         list.Close()?;
                         let cmd: ID3D12CommandList = list.cast()?;
                         self.with_queue(crate::queues::GRAPHICS, |q| {
-                            crate::pagein::gate(&q);
+                            crate::pagein::gate(q);
                             q.ExecuteCommandLists(&[Some(cmd)])
                         });
                         Ok(())
@@ -9673,7 +9673,7 @@ impl Host {
                         list.Close()?;
                         let cmd: ID3D12CommandList = list.cast()?;
                         self.with_queue(crate::queues::GRAPHICS, |q| {
-                            crate::pagein::gate(&q);
+                            crate::pagein::gate(q);
                             q.ExecuteCommandLists(&[Some(cmd)])
                         });
                         Ok(())
@@ -9926,7 +9926,7 @@ impl Host {
                 }
                 list.Close()?;
                 self.with_queue(crate::queues::GRAPHICS, |graphics| -> windows::core::Result<()> {
-                    crate::pagein::gate(&graphics);
+                    crate::pagein::gate(graphics);
                     graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
                     graphics.Signal(fence, sent)
                 })?;
@@ -10077,7 +10077,7 @@ impl Host {
                     crate::queues::WHY_SEND,
                 );
                 self.with_queue(crate::queues::GRAPHICS, |graphics| -> windows::core::Result<()> {
-                    crate::pagein::gate(&graphics);
+                    crate::pagein::gate(graphics);
                     graphics.ExecuteCommandLists(&lists);
                     graphics.Signal(&fence, sent)
                 })?;
@@ -10519,7 +10519,7 @@ impl Host {
                     list.Close()?;
                     let cmd: ID3D12CommandList = list.cast()?;
                     self.with_queue(crate::queues::GRAPHICS, |q| {
-                        crate::pagein::gate(&q);
+                        crate::pagein::gate(q);
                         q.ExecuteCommandLists(&[Some(cmd)])
                     });
                     self.card_sent(crate::queues::GRAPHICS);
@@ -11160,7 +11160,7 @@ impl Host {
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // SAFETY: a closed list, our queue and the caller's fence.
         self.with_queue(crate::queues::GRAPHICS, |queue| unsafe {
-            crate::pagein::gate(&queue);
+            crate::pagein::gate(queue);
             queue.ExecuteCommandLists(&[Some(list.cast()?)]);
             queue.Signal(fence, value)
         })?;
