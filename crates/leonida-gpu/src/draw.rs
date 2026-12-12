@@ -1722,6 +1722,11 @@ struct Picks<T = crate::shadow::Shadow> {
     by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
     /// The keys of `by_watch` in order of their beginning, for the merged walk.
     watch_index: WatchIndex,
+    /// Whether the merged walk is asked for (`LEONIDA_HEAP_PASS_MERGED`,
+    /// read once when the `Picks` is made): only then does `watch_index`
+    /// keep `pending` and `stale`, and only then is it refreshed. Off, the
+    /// index keeps only its keys, at no unbounded cost on the default path.
+    watch_tracked: bool,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -1748,6 +1753,7 @@ impl<T> Default for Picks<T> {
             by_entry: Default::default(),
             by_watch: Default::default(),
             watch_index: Default::default(),
+            watch_tracked: crate::perf_flags::heap_pass_merged(),
             spans: Default::default(),
             views: 0,
             published: None,
@@ -1848,7 +1854,7 @@ impl<T> Picks<T> {
             at.remove(&slot);
             if at.is_empty() {
                 self.by_watch.remove(&was.watch);
-                self.watch_index.remove(was.watch);
+                self.watch_index.remove(was.watch, self.watch_tracked);
             }
         }
         Some(was)
@@ -1886,7 +1892,7 @@ impl<T> Picks<T> {
         }
         let at = self.by_watch.entry(picked.watch).or_default();
         if at.is_empty() {
-            self.watch_index.insert(picked.watch);
+            self.watch_index.insert(picked.watch, self.watch_tracked);
         }
         at.insert(slot);
         self.slots.insert(slot, picked);
@@ -2046,15 +2052,18 @@ fn slots_of_met_watches(
 }
 
 /// The keys of `Picks::by_watch` in order of their beginning, with the
-/// highest end among each prefix of them. Kept by `put` and `take` (the
-/// ordered set); `sorted` and `max_end` are kept from one rebuild to the
-/// next and are only made again once enough watches changed since the last
-/// rebuild (`pending` insertions plus `stale` removals past
-/// `max(1024, sorted.len() / 16)`): until then the insertions are walked
-/// from `pending`, and a removed watch still in `sorted` is simply not
-/// found by `by_watch`. Not free when the switch is off: `put` and `take`
-/// still pay one `insert` or `remove` of the set, O(log n), per new or
-/// emptied watch.
+/// highest end among each prefix of them. Kept by `put` and `take` through
+/// `keys` always; the rest only when the caller passes `tracked` (the
+/// merged-pass switch, read once where the `Picks` is made): `sorted` and
+/// `max_end` are kept from one rebuild to the next and are only made again
+/// once enough watches changed since the last rebuild (`pending`
+/// insertions plus `stale` removals past `max(1024, sorted.len() / 16)`):
+/// until then the insertions are walked from `pending`, and a removed
+/// watch still in `sorted` is simply not found by `by_watch`. Untracked,
+/// `insert` and `remove` touch only `keys` — one ordered-set operation,
+/// O(log n), per new or emptied watch — and never `pending` or `stale`:
+/// `refresh` is not called on that path, so nothing would drain them and
+/// `remove` would scan a list growing to every live watch.
 #[derive(Default)]
 struct WatchIndex {
     keys: std::collections::BTreeSet<(u64, u64)>,
@@ -2062,8 +2071,9 @@ struct WatchIndex {
     /// `max_end[i]` is the highest end of `sorted[..=i]`.
     max_end: Vec<u64>,
     /// Watches inserted since the last rebuild and absent from `sorted`:
-    /// a watch is never in `sorted` and `pending` at once.
-    pending: Vec<(u64, u64)>,
+    /// a watch is never in `sorted` and `pending` at once. A set, so
+    /// removing one pending watch is O(1), not a scan of the pending list.
+    pending: std::collections::HashSet<(u64, u64)>,
     /// How many watches of `sorted` were removed since the last rebuild.
     stale: usize,
     /// Rebuilds since the start (tests).
@@ -2072,29 +2082,25 @@ struct WatchIndex {
 }
 
 impl WatchIndex {
-    fn insert(&mut self, watch: (u64, u64)) {
-        if self.keys.insert(watch) {
+    fn insert(&mut self, watch: (u64, u64), tracked: bool) {
+        if self.keys.insert(watch) && tracked {
             if self.sorted.binary_search(&watch).is_ok() {
                 // Removed since the rebuild and now back: it was counted
                 // in `stale`, and `by_watch` finds it again.
                 debug_assert!(self.stale > 0);
                 self.stale -= 1;
             } else {
-                self.pending.push(watch);
+                self.pending.insert(watch);
             }
         }
     }
 
-    fn remove(&mut self, watch: (u64, u64)) {
-        if self.keys.remove(&watch) {
-            if let Some(at) = self.pending.iter().position(|&w| w == watch) {
-                self.pending.swap_remove(at);
-            } else {
-                // In `sorted` and now gone from `keys`: counted stale
-                // until the next rebuild; its place in `sorted` finds
-                // nothing, `by_watch.get` having lost it.
-                self.stale += 1;
-            }
+    fn remove(&mut self, watch: (u64, u64), tracked: bool) {
+        if self.keys.remove(&watch) && tracked && !self.pending.remove(&watch) {
+            // In `sorted` and now gone from `keys`: counted stale until
+            // the next rebuild; its place in `sorted` finds nothing,
+            // `by_watch.get` having lost it.
+            self.stale += 1;
         }
     }
 
@@ -8987,7 +8993,7 @@ mod picks_tests {
 #[cfg(test)]
 mod merged_watch_tests {
     use super::{joined, merged_slots_of_met_watches, slots_of_met_watches, Picked, Picks, WatchIndex};
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeSet, HashSet};
 
     type Watches = crate::host::FastMap<(u64, u64), BTreeSet<u32>>;
 
@@ -8997,7 +9003,7 @@ mod merged_watch_tests {
         for (slot, &w) in list.iter().enumerate() {
             let at = by_watch.entry(w).or_default();
             if at.is_empty() {
-                index.insert(w);
+                index.insert(w, true);
             }
             at.insert(slot as u32);
         }
@@ -9073,9 +9079,13 @@ mod merged_watch_tests {
     }
 
     #[test]
-    fn only_the_watches_near_a_change_are_visited() {
-        // Enough watches that the first refresh rebuilds (past the threshold),
-        // leaving `pending` empty for the visit count below.
+    fn after_a_rebuild_sorted_watches_far_from_the_change_are_not_visited() {
+        // Enough watches that the first refresh rebuilds (past the
+        // threshold), leaving `pending` empty, so the visit count below
+        // measures the sorted walk alone: the prefix maximum of the ends
+        // skips every sorted watch that cannot meet the change. Watches
+        // inserted since a rebuild sit in `pending` and are walked whole,
+        // so this count says nothing about them.
         let list: Vec<(u64, u64)> = (0..2_000).map(|i| (i * 10, i * 10 + 5)).collect();
         let (by_watch, index) = build(&list);
         let mut slots = Vec::new();
@@ -9087,20 +9097,20 @@ mod merged_watch_tests {
     #[test]
     fn index_follows_removals() {
         let mut index = WatchIndex::default();
-        index.insert((1, 2));
-        index.insert((0, 9));
+        index.insert((1, 2), true);
+        index.insert((0, 9), true);
         index.refresh();
         // Below the threshold there is no rebuild yet: both watches are
         // pending, and `sorted`/`max_end` are still empty.
-        assert_eq!(index.pending, [(1, 2), (0, 9)]);
+        assert_eq!(index.pending, HashSet::from([(1, 2), (0, 9)]));
         assert!(index.sorted.is_empty() && index.max_end.is_empty());
-        index.remove((0, 9));
+        index.remove((0, 9), true);
         index.refresh();
-        assert_eq!(index.pending, [(1, 2)]);
+        assert_eq!(index.pending, HashSet::from([(1, 2)]));
         assert_eq!(index.keys.iter().copied().collect::<Vec<_>>(), [(1, 2)]);
-        index.insert((0, 9));
+        index.insert((0, 9), true);
         index.refresh();
-        assert_eq!(index.pending, [(1, 2), (0, 9)]);
+        assert_eq!(index.pending, HashSet::from([(1, 2), (0, 9)]));
     }
 
     /// The index is kept by `Picks::put` and `Picks::take` themselves, so
@@ -9111,7 +9121,7 @@ mod merged_watch_tests {
         let mut rng = Rng(0xD1B5_4A32_D192_ED03);
         for case in 0..3_000 {
             let span = [8, 40, 400][case % 3];
-            let mut picks = Picks::<u32>::default();
+            let mut picks = Picks::<u32> { watch_tracked: true, ..Default::default() };
             let mut model: std::collections::BTreeMap<u32, (u64, u64)> = Default::default();
             for _ in 0..rng.next(60) + 1 {
                 let slot = rng.next(10) as u32;
@@ -9175,7 +9185,7 @@ mod merged_watch_tests {
         slot: u32,
     ) {
         if !by_watch.contains_key(&watch) {
-            index.insert(watch);
+            index.insert(watch, true);
             live.push(watch);
         }
         by_watch.entry(watch).or_default().insert(slot);
@@ -9189,7 +9199,7 @@ mod merged_watch_tests {
         watch: (u64, u64),
     ) {
         by_watch.remove(&watch);
-        index.remove(watch);
+        index.remove(watch, true);
         if let Some(pos) = live.iter().position(|&w| w == watch) {
             live.swap_remove(pos);
         }
@@ -9315,7 +9325,7 @@ mod merged_watch_tests {
     fn refresh_below_the_threshold_does_not_rebuild_the_index() {
         let mut index = WatchIndex::default();
         for i in 0..3_000u64 {
-            index.insert((i * 10, i * 10 + 5));
+            index.insert((i * 10, i * 10 + 5), true);
         }
         index.refresh();
         assert_eq!(index.rebuilds, 1);
@@ -9323,13 +9333,13 @@ mod merged_watch_tests {
         let sorted_before = index.sorted.clone();
         // A few insertions and removals, on both sides of the rebuild.
         for i in 0..10u64 {
-            index.insert((100_000 + i * 10, 100_005 + i * 10));
+            index.insert((100_000 + i * 10, 100_005 + i * 10), true);
         }
         for i in 0..5u64 {
-            index.remove((100_000 + i * 10, 100_005 + i * 10));
+            index.remove((100_000 + i * 10, 100_005 + i * 10), true);
         }
         for i in 0..5u64 {
-            index.remove((i * 10, i * 10 + 5));
+            index.remove((i * 10, i * 10 + 5), true);
         }
         index.refresh();
         assert_eq!(index.rebuilds, 1);
@@ -9338,14 +9348,14 @@ mod merged_watch_tests {
         assert_eq!(index.stale, 5);
         // Putting the removed sorted watches back brings `stale` down again.
         for i in 0..5u64 {
-            index.insert((i * 10, i * 10 + 5));
+            index.insert((i * 10, i * 10 + 5), true);
         }
         assert_eq!(index.stale, 0);
         // Many remove-and-reinsert cycles of a sorted watch accumulate
         // nothing: no rebuild, whenever they are refreshed.
         for _ in 0..2_000 {
-            index.remove((5_000, 5_005));
-            index.insert((5_000, 5_005));
+            index.remove((5_000, 5_005), true);
+            index.insert((5_000, 5_005), true);
         }
         index.refresh();
         assert_eq!(index.rebuilds, 1);
@@ -9358,21 +9368,21 @@ mod merged_watch_tests {
     fn refresh_rebuilds_once_pending_and_stale_pass_the_threshold() {
         let mut index = WatchIndex::default();
         for i in 0..3_000u64 {
-            index.insert((i * 10, i * 10 + 5));
+            index.insert((i * 10, i * 10 + 5), true);
         }
         index.refresh();
         assert_eq!(index.rebuilds, 1);
         // The threshold at 3,000 sorted watches is max(1024, 3000 / 16) = 1024:
         // exactly that many pending watches do not rebuild yet.
         for i in 0..1_024u64 {
-            index.insert((100_000 + i * 10, 100_005 + i * 10));
+            index.insert((100_000 + i * 10, 100_005 + i * 10), true);
         }
         index.refresh();
         assert_eq!(index.rebuilds, 1);
         assert_eq!(index.pending.len(), 1_024);
         assert_eq!(index.sorted.len(), 3_000);
         // One more passes it.
-        index.insert((200_000, 200_005));
+        index.insert((200_000, 200_005), true);
         index.refresh();
         assert_eq!(index.rebuilds, 2);
         assert!(index.pending.is_empty());
@@ -9383,18 +9393,48 @@ mod merged_watch_tests {
         // Stale entries count the same way: at 4,025 sorted watches the
         // threshold is still 1024.
         for i in 0..1_024u64 {
-            index.remove((i * 10, i * 10 + 5));
+            index.remove((i * 10, i * 10 + 5), true);
         }
         index.refresh();
         assert_eq!(index.rebuilds, 2);
         assert_eq!(index.stale, 1_024);
         assert_eq!(index.sorted.len(), 4_025);
-        index.remove((10_240, 10_245));
+        index.remove((10_240, 10_245), true);
         index.refresh();
         assert_eq!(index.rebuilds, 3);
         assert_eq!(index.stale, 0);
         assert!(index.pending.is_empty());
         assert_eq!(index.sorted.len(), 3_000);
         assert!(index.sorted.binary_search(&(10_240, 10_245)).is_err());
+    }
+
+    /// With the merged pass off, `refresh` is never called, so nothing
+    /// drains `pending`: thousands of inserts and removals with no refresh
+    /// must leave `pending` and `stale` empty (untracked inserts and
+    /// removals, `tracked: false`, touch only `keys`), or `remove` scans
+    /// an ever-growing list on the default path.
+    #[test]
+    fn untracked_index_without_refresh_keeps_pending_and_stale_empty() {
+        let mut index = WatchIndex::default();
+        for i in 0..5_000u64 {
+            index.insert((i * 10, i * 10 + 5), false);
+        }
+        assert!(index.pending.is_empty(), "pending grew to {} without refresh", index.pending.len());
+        assert_eq!(index.stale, 0);
+        assert_eq!(index.keys.len(), 5_000);
+        for i in 0..5_000u64 {
+            index.remove((i * 10, i * 10 + 5), false);
+        }
+        assert!(index.pending.is_empty());
+        assert_eq!(index.stale, 0);
+        assert!(index.keys.is_empty());
+        // Reinsert cycles accumulate nothing either.
+        for _ in 0..2_000 {
+            index.insert((7, 9), false);
+            index.remove((7, 9), false);
+        }
+        assert!(index.pending.is_empty());
+        assert_eq!(index.stale, 0);
+        assert!(index.keys.is_empty());
     }
 }
