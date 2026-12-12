@@ -106,6 +106,7 @@ pub use by_hash::{code_key, rules_for};
 pub mod sites;
 mod container;
 mod counted;
+pub mod lmul;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;

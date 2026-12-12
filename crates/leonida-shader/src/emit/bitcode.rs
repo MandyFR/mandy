@@ -229,6 +229,15 @@ enum Op {
     CmpXchg(V, V, V),
 }
 
+/// What a float value's instructions prove of it ([`Module::float_sign`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FloatSign {
+    /// Never -0 nor a negative denormal (which a host that flushes denormals makes -0).
+    pub no_minus_zero: bool,
+    /// Always a finite number >= +0 that is not -0 nor a denormal.
+    pub finite_plus: bool,
+}
+
 #[derive(Debug, Clone)]
 struct Inst {
     ty: Ty,
@@ -508,6 +517,111 @@ impl Module {
                 _ => return None,
             }
         }
+    }
+
+    /// What the instructions that make the f32 `v` prove of its sign and class, whatever the
+    /// program's inputs (looked through bitcasts, and through selects whose two values both
+    /// have it, a few deep). For the legacy product's plain form (`Lower::legacy_mul`).
+    pub fn float_sign(&self, v: V) -> FloatSign {
+        self.float_sign_at(v, 4)
+    }
+
+    fn float_sign_at(&self, v: V, depth: u32) -> FloatSign {
+        const NONE: FloatSign = FloatSign {
+            no_minus_zero: false,
+            finite_plus: false,
+        };
+        if let Some(k) = self.float_k(v) {
+            let bits = k.to_bits();
+            let negative = bits >> 31 != 0;
+            let zero_or_denormal = bits & 0x7F80_0000 == 0;
+            return FloatSign {
+                // not -0, and not a negative denormal (a host that flushes makes it -0)
+                no_minus_zero: !(negative && zero_or_denormal),
+                finite_plus: bits == 0 || (!negative && k.is_normal()),
+            };
+        }
+        let V::Inst(i) = v else { return NONE };
+        let op = &self.insts[i as usize].op;
+        if let Op::Cast(Cast::Bitcast, inner) = op {
+            // (f32 to i32 and back: the same bits)
+            return self.float_sign_at(*inner, depth);
+        }
+        if self.types[self.type_of(v).0 as usize] != TypeDef::Float {
+            return NONE;
+        }
+        match op {
+            // Exact for 0 (+0), never a denormal, an infinity or a NaN.
+            Op::Cast(Cast::UiToFp, _) => FloatSign {
+                no_minus_zero: true,
+                finite_plus: true,
+            },
+            Op::Cast(Cast::SiToFp, _) => FloatSign {
+                no_minus_zero: true,
+                finite_plus: false,
+            },
+            // `x * x` (the same bits twice, whatever bitcasts read them): + but for a NaN; one
+            // that flushes rounds to +0.
+            Op::Bin(Bin::Mul, a, b) if self.bits_of(*a) == self.bits_of(*b) => FloatSign {
+                no_minus_zero: true,
+                finite_plus: false,
+            },
+            Op::Call(f, args)
+                if self.funcs[*f as usize].name == "dx.op.unary.f32"
+                    && args.first().and_then(|&k| self.int_value(k)) == Some(6) =>
+            {
+                // `FAbs`: the sign bit cleared.
+                FloatSign {
+                    no_minus_zero: true,
+                    finite_plus: false,
+                }
+            }
+            Op::Select(_, t, f) if depth > 0 => {
+                let (t, f) = (
+                    self.float_sign_at(*t, depth - 1),
+                    self.float_sign_at(*f, depth - 1),
+                );
+                FloatSign {
+                    no_minus_zero: t.no_minus_zero && f.no_minus_zero,
+                    finite_plus: t.finite_plus && f.finite_plus,
+                }
+            }
+            _ => NONE,
+        }
+    }
+
+    /// The value whose bits `v` has: `v` without the bitcasts that make it.
+    fn bits_of(&self, mut v: V) -> V {
+        while let V::Inst(i) = v {
+            match self.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast, inner) => v = inner,
+                _ => break,
+            }
+        }
+        v
+    }
+
+    /// For tests: the float instructions of the module, by kind: `fmul`, float compares,
+    /// float selects and `or` of booleans.
+    #[cfg(test)]
+    pub(super) fn float_census(&self) -> [usize; 4] {
+        let mut n = [0; 4];
+        let float = |s: &Self, v: V| s.types[s.type_of(v).0 as usize] == TypeDef::Float;
+        for inst in &self.insts {
+            let k = match inst.op {
+                Op::Bin(Bin::Mul, a, _) if float(self, a) => 0,
+                Op::Cmp(p, a, _) if p <= pred::TRUE && float(self, a) => 1,
+                Op::Select(_, t, _) if float(self, t) => 2,
+                Op::Bin(Bin::Or, a, _)
+                    if self.types[self.type_of(a).0 as usize] == TypeDef::Int(1) =>
+                {
+                    3
+                }
+                _ => continue,
+            };
+            n[k] += 1;
+        }
+        n
     }
 
     #[cfg(all(test, windows))]

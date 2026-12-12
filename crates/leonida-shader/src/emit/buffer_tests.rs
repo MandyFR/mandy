@@ -778,6 +778,98 @@ mod gpu {
         }
     }
 
+    /// The plain legacy product ([`super::super::lmul`]) runs as the form with the zero test,
+    /// bit for bit, on the hardware adapter and WARP, whatever they do with denormals:
+    /// `v_mul_legacy_f32` of 2.0 and |x|, of 2^100 and x² (`v_mul_f32 x, x`: a denormal, or a
+    /// normal from the square of a denormal-small x), of 2^100 and float(i32 x), and of
+    /// float(u32 x) and float(u32 y), over ±0, denormals, infinities, NaNs and others.
+    #[test]
+    fn plain_legacy_products_run_as_the_zero_test() {
+        use super::super::lmul;
+        const MUL_LEGACY: u32 = 0x07;
+        const fn vop2(op: u32, vdst: u32, vsrc1: u32, src0: u32) -> u32 {
+            op << 25 | vdst << 17 | vsrc1 << 9 | src0
+        }
+        // 2^100, a literal after the instruction.
+        let big = 0x7180_0000;
+        let programs: [(&str, Vec<u32>); 4] = [
+            // VOP3 v_mul_legacy_f32 v0, 2.0, |v1|
+            (
+                "2.0 × |x|",
+                vec![0x35 << 26 | 0x107 << 16 | 0b10 << 8, 257 << 9 | 244],
+            ),
+            (
+                "2^100 × x²",
+                vec![vop2(0x08, 6, 1, 257), vop2(MUL_LEGACY, 0, 6, 0xFF), big],
+            ),
+            (
+                "2^100 × float(i32 x)",
+                vec![vop1(0x05, 6, vgpr(1)), vop2(MUL_LEGACY, 0, 6, 0xFF), big],
+            ),
+            (
+                "float(u32 x) × float(u32 y)",
+                vec![
+                    vop1(0x06, 5, vgpr(1)),
+                    vop1(0x06, 6, vgpr(2)),
+                    vop2(MUL_LEGACY, 0, 6, 256 + 5),
+                ],
+            ),
+        ];
+        let mut values = vec![
+            0x0000_0000,
+            0x0000_0001,
+            0x0000_0002,
+            0x007F_FFFF,
+            0x0040_0000,
+            0x0080_0000,
+            0x1C80_0000,
+            0x1F00_0000,
+            0x2000_0000,
+            0x3F80_0000,
+            0x4000_0000,
+            0x7F7F_FFFF,
+            0x7F80_0000,
+            0x7FC0_0000,
+            0x7F80_0001,
+            0x7FC1_2345,
+            0x0000_0007,
+            0x4B80_0001,
+        ];
+        let negatives: Vec<u32> = values.iter().map(|x| x | 0x8000_0000).collect();
+        values.extend(negatives);
+        let cases: Vec<[u32; 4]> = values
+            .iter()
+            .flat_map(|&x| values.iter().map(move |&y| [x, y, 0, 0]))
+            .collect();
+        for (name, body) in programs {
+            let build = |on| {
+                let before = lmul::set_test(Some(on));
+                let shader = build_valu_cs(&body);
+                lmul::set_test(before);
+                shader
+            };
+            let (plain, tested) = (build(true), build(false));
+            assert_ne!(
+                plain.dxil, tested.dxil,
+                "{name}: the plain product is not taken"
+            );
+            let mut want = Vec::new();
+            run_cases(&tested, &cases, |backend, case, got| {
+                want.push((backend.to_owned(), case, got))
+            });
+            let mut next = want.iter();
+            run_cases(&plain, &cases, |backend, case, got| {
+                let (b, c, w) = next.next().expect("as many results");
+                assert_eq!((b.as_str(), c), (backend, &case));
+                assert_eq!(
+                    got, *w,
+                    "{backend}: {name} of {:#010x}, {:#010x}: {got:#010x} plain, {w:#010x} with the zero test",
+                    case[0], case[1]
+                );
+            });
+        }
+    }
+
     /// d16 data through a typed view the program picks from the view heap,
     /// as the face network keeps its tensors (`R16G16B16A16_UINT`): stored
     /// (`buffer_store_format_d16_xyzw` at element 0 of the unordered view at
