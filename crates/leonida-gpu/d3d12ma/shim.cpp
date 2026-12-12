@@ -23,10 +23,71 @@
 // the texture, whoever held it last.
 #include "D3D12MemAlloc.h"
 
+#include <atomic>
+#include <cstring>
+#include <mutex>
+#include <shared_mutex>
+#include <unordered_map>
+#include <vector>
+
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
 
+namespace D3D12MA {
+// D3D12MemAlloc.cpp: the TLSF worst-case search walks only the lists that can hold the allocation,
+// and the searches it made shorter.
+extern std::atomic<bool> g_LeonidaNarrowSearch;
+extern std::atomic<UINT64> g_LeonidaNarrowed;
+}
+
+// `leonida_d3d12ma_create`'s flags (`texheap.rs`).
+static const UINT32 INFO_CACHE = 1;
+static const UINT32 NARROW_SEARCH = 2;
+
+// A resource description as a key of the answers kept (`allocation_info`): each of its fields in
+// words of its own, so two descriptions are one key only when every field is the same.
+struct InfoKey {
+    UINT64 w[6];
+    bool operator==(const InfoKey& o) const { return std::memcmp(w, o.w, sizeof w) == 0; }
+};
+
+struct InfoKeyHash {
+    size_t operator()(const InfoKey& k) const {
+        // FNV-1a over the words, with a shift to spread the high bits.
+        UINT64 h = 0xcbf29ce484222325ull;
+        for (UINT64 x : k.w) {
+            h = (h ^ x) * 0x100000001b3ull;
+            h ^= h >> 29;
+        }
+        return static_cast<size_t>(h);
+    }
+};
+
+static InfoKey info_key(const D3D12_RESOURCE_DESC* d) {
+    InfoKey k = {};
+    k.w[0] = static_cast<UINT64>(static_cast<UINT32>(d->Dimension)) | static_cast<UINT64>(static_cast<UINT32>(d->Layout)) << 32;
+    k.w[1] = d->Alignment;
+    k.w[2] = d->Width;
+    k.w[3] = static_cast<UINT64>(d->Height) | static_cast<UINT64>(d->DepthOrArraySize) << 32 | static_cast<UINT64>(d->MipLevels) << 48;
+    k.w[4] = static_cast<UINT64>(static_cast<UINT32>(d->Format)) | static_cast<UINT64>(static_cast<UINT32>(d->Flags)) << 32;
+    k.w[5] = static_cast<UINT64>(d->SampleDesc.Count) | static_cast<UINT64>(d->SampleDesc.Quality) << 32;
+    return k;
+}
+
+// The most answers kept; past it they are all let go and kept again from there.
+static const size_t INFO_KEPT = 16384;
+
+// With INFO_CACHE (`on`): the device's answers to `GetResourceAllocationInfo`, by description.
+struct InfoCache {
+    bool on = false;
+    std::shared_mutex lock;
+    std::unordered_map<InfoKey, D3D12_RESOURCE_ALLOCATION_INFO, InfoKeyHash> infos;
+    std::atomic<UINT64> hits{0};
+    std::atomic<UINT64> asked{0};
+};
+
 struct Heaps {
+    InfoCache info;
     D3D12MA::Allocator* allocator;
     // [0] textures that are no targets, [1] targets, [2] textures placed on 4 KiB (no targets).
     D3D12MA::Pool* pools[3];
@@ -38,30 +99,37 @@ static D3D12_HEAP_FLAGS holds(int target) {
 }
 
 // The allocator and its pools of heaps of `block` bytes.
-extern "C" HRESULT leonida_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, Heaps** heaps) {
+extern "C" HRESULT leonida_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, UINT32 flags,
+                                          Heaps** heaps) {
     *heaps = nullptr;
     D3D12MA::ALLOCATOR_DESC desc = {};
     desc.pDevice = device;
     desc.pAdapter = adapter;
     // A heap is not zeroed at its making: a piece holds what the texture before it held anyway.
     desc.Flags = D3D12MA::ALLOCATOR_FLAG_DEFAULT_POOLS_NOT_ZEROED;
-    Heaps made = {};
-    made.block = block;
-    HRESULT hr = D3D12MA::CreateAllocator(&desc, &made.allocator);
+    D3D12MA::Allocator* allocator = nullptr;
+    D3D12MA::Pool* pools[3] = {};
+    HRESULT hr = D3D12MA::CreateAllocator(&desc, &allocator);
     for (int i = 0; SUCCEEDED(hr) && i < 3; ++i) {
         D3D12MA::POOL_DESC pool = {};
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
         pool.BlockSize = block;
-        hr = made.allocator->CreatePool(&pool, &made.pools[i]);
+        hr = allocator->CreatePool(&pool, &pools[i]);
     }
     if (FAILED(hr)) {
-        for (D3D12MA::Pool* pool : made.pools)
+        for (D3D12MA::Pool* pool : pools)
             if (pool) pool->Release();
-        if (made.allocator) made.allocator->Release();
+        if (allocator) allocator->Release();
         return hr;
     }
-    *heaps = new Heaps(made);
+    D3D12MA::g_LeonidaNarrowSearch.store((flags & NARROW_SEARCH) != 0, std::memory_order_relaxed);
+    Heaps* made = new Heaps();
+    made->info.on = (flags & INFO_CACHE) != 0;
+    made->allocator = allocator;
+    for (int i = 0; i < 3; ++i) made->pools[i] = pools[i];
+    made->block = block;
+    *heaps = made;
     return S_OK;
 }
 
@@ -71,7 +139,7 @@ extern "C" HRESULT leonida_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* ad
 static const UINT64 SMALL_MOST = 128 << 10;
 
 // DirectX-Headers exposes the COM return buffer explicitly on Windows GNU.
-static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(ID3D12Device* device, const D3D12_RESOURCE_DESC* desc) {
+static D3D12_RESOURCE_ALLOCATION_INFO ask_device(ID3D12Device* device, const D3D12_RESOURCE_DESC* desc) {
 #if defined(_MSC_VER) || !defined(_WIN32)
     return device->GetResourceAllocationInfo(0, 1, desc);
 #else
@@ -80,19 +148,145 @@ static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(ID3D12Device* device, cons
 #endif
 }
 
+// What `desc` takes, as the device answers. With the cache, the device's first answer for a
+// description is kept and given again (the answer depends on the description and the device
+// alone); an answer of no size (refused) is not kept. Idea from skuza-oss/vodka v0.6.1 (a3afc7a).
+// `ask` is the device (the layer's tests give answers of their own: `leonida_d3d12ma_test_cache_get`).
+template <class Ask>
+static D3D12_RESOURCE_ALLOCATION_INFO cached_info(InfoCache& cache, const D3D12_RESOURCE_DESC* desc, Ask ask) {
+    if (!cache.on) return ask(desc);
+    const InfoKey key = info_key(desc);
+    {
+        std::shared_lock<std::shared_mutex> read(cache.lock);
+        const auto found = cache.infos.find(key);
+        if (found != cache.infos.end()) {
+            cache.hits.fetch_add(1, std::memory_order_relaxed);
+            return found->second;
+        }
+    }
+    cache.asked.fetch_add(1, std::memory_order_relaxed);
+    const D3D12_RESOURCE_ALLOCATION_INFO info = ask(desc);
+    if (info.SizeInBytes == UINT64_MAX) return info;
+    try {
+        std::unique_lock<std::shared_mutex> write(cache.lock);
+        if (cache.infos.size() >= INFO_KEPT) cache.infos.clear();
+        cache.infos.emplace(key, info);
+    } catch (...) {
+        // Not kept (no memory): asked again the next time.
+    }
+    return info;
+}
+
+static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc) {
+    return cached_info(heaps->info, desc, [device](const D3D12_RESOURCE_DESC* d) { return ask_device(device, d); });
+}
+
+// Whether two descriptions are one key of the cache (for the layer's tests).
+extern "C" int leonida_d3d12ma_info_key_equal(const D3D12_RESOURCE_DESC* a, const D3D12_RESOURCE_DESC* b) {
+    return info_key(a) == info_key(b) ? 1 : 0;
+}
+
+// The cache's answers given, and the device's asked through it (0, 0 without the cache).
+extern "C" void leonida_d3d12ma_info_counts(Heaps* heaps, UINT64* hits, UINT64* asked) {
+    *hits = heaps->info.hits.load(std::memory_order_relaxed);
+    *asked = heaps->info.asked.load(std::memory_order_relaxed);
+}
+
+// For the layer's tests (`texheap.rs`), with no device: a cache of its own, switched on; an answer
+// through it (`size`, `alignment`: what the device would answer; `UINT64_MAX`, refused), and
+// whether it asked for it; the answers it keeps; and how many it keeps at most.
+extern "C" InfoCache* leonida_d3d12ma_test_cache_new() {
+    InfoCache* cache = new InfoCache();
+    cache->on = true;
+    return cache;
+}
+
+extern "C" void leonida_d3d12ma_test_cache_free(InfoCache* cache) { delete cache; }
+
+extern "C" int leonida_d3d12ma_test_cache_get(InfoCache* cache, const D3D12_RESOURCE_DESC* desc, UINT64 size,
+                                              UINT64 alignment, D3D12_RESOURCE_ALLOCATION_INFO* out) {
+    int asked = 0;
+    *out = cached_info(*cache, desc, [&](const D3D12_RESOURCE_DESC*) {
+        asked = 1;
+        D3D12_RESOURCE_ALLOCATION_INFO info = {};
+        info.SizeInBytes = size;
+        info.Alignment = alignment;
+        return info;
+    });
+    return asked;
+}
+
+extern "C" UINT64 leonida_d3d12ma_test_cache_len(InfoCache* cache) {
+    std::shared_lock<std::shared_mutex> read(cache->lock);
+    return cache->infos.size();
+}
+
+extern "C" UINT64 leonida_d3d12ma_info_kept() { return INFO_KEPT; }
+
+// For the layer's tests (`texheap.rs`), with no device: a seeded sequence of allocations (sizes of
+// 16 B to 8 MiB, alignments of 1 B to 64 KiB) and frees in a virtual block of 64 MiB, which D3D12MA
+// cuts with the TLSF algorithm of the placed textures' heaps, with `strategy` (its allocation
+// flags) and the narrowed search on or off. Writes each allocation's offset (`UINT64_MAX`:
+// refused) to `out`, up to `cap`; the allocations made; the searches the narrowing made shorter.
+extern "C" UINT32 leonida_d3d12ma_test_replay(int narrow, UINT64 seed, UINT32 strategy, UINT32 steps, UINT64* out,
+                                              UINT32 cap, UINT64* narrowed) {
+    const bool was = D3D12MA::g_LeonidaNarrowSearch.exchange(narrow != 0);
+    const UINT64 narrowed_before = D3D12MA::g_LeonidaNarrowed.load();
+    D3D12MA::VIRTUAL_BLOCK_DESC block_desc = {};
+    block_desc.Size = 64ull << 20;
+    D3D12MA::VirtualBlock* block = nullptr;
+    UINT32 n = 0;
+    if (SUCCEEDED(D3D12MA::CreateVirtualBlock(&block_desc, &block))) {
+        UINT64 x = seed | 1;
+        auto next = [&x]() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            return x;
+        };
+        static const UINT64 ALIGNMENTS[] = {0, 16, 256, 4096, 65536};
+        std::vector<D3D12MA::VirtualAllocation> live;
+        for (UINT32 step = 0; step < steps; ++step) {
+            if (live.empty() || next() % 100 < 60) {
+                const UINT32 shift = 4 + static_cast<UINT32>(next() % 19);
+                D3D12MA::VIRTUAL_ALLOCATION_DESC a = {};
+                a.Flags = static_cast<D3D12MA::VIRTUAL_ALLOCATION_FLAGS>(strategy);
+                a.Size = (1ull << shift) + next() % (1ull << shift);
+                a.Alignment = ALIGNMENTS[next() % 5];
+                D3D12MA::VirtualAllocation alloc = {};
+                UINT64 offset = UINT64_MAX;
+                if (SUCCEEDED(block->Allocate(&a, &alloc, &offset))) live.push_back(alloc);
+                else offset = UINT64_MAX;
+                if (n < cap) out[n] = offset;
+                ++n;
+            } else {
+                const size_t i = static_cast<size_t>(next() % live.size());
+                block->FreeAllocation(live[i]);
+                live[i] = live.back();
+                live.pop_back();
+            }
+        }
+        block->Clear();
+        block->Release();
+    }
+    *narrowed = D3D12MA::g_LeonidaNarrowed.load() - narrowed_before;
+    D3D12MA::g_LeonidaNarrowSearch.store(was);
+    return n;
+}
+
 // What `desc` takes placed on 4 KiB, where that is allowed and is less than `whole` (what it takes
 // at the default alignment): `desc` then names that alignment, as the placed texture's description
 // must. Not for a target (the host allows those only the default) nor a texture of several samples.
 // A host that cannot place on 4 KiB answers with the default alignment, with a size made larger so
 // that it can align the texture itself (vkd3d-proton, where the driver wants more), or with no
 // size: each leaves `desc` as it was.
-static bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_ALLOCATION_INFO* whole) {
+static bool on_4k(Heaps* heaps, ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_ALLOCATION_INFO* whole) {
     if (whole->SizeInBytes > SMALL_MOST || desc->Alignment != 0 || desc->SampleDesc.Count != 1 ||
         desc->Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN || desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
         (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
         return false;
     desc->Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
-    const D3D12_RESOURCE_ALLOCATION_INFO on = allocation_info(device, desc);
+    const D3D12_RESOURCE_ALLOCATION_INFO on = allocation_info(heaps, device, desc);
     if (on.SizeInBytes != UINT64_MAX && on.Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT &&
         on.SizeInBytes < whole->SizeInBytes) {
         *whole = on;
@@ -156,10 +350,10 @@ extern "C" HRESULT leonida_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, c
     *how = 0;
     *saved = 0;
     D3D12_RESOURCE_DESC desc = *asked;
-    const D3D12_RESOURCE_ALLOCATION_INFO whole = allocation_info(device, &desc);
+    const D3D12_RESOURCE_ALLOCATION_INFO whole = allocation_info(heaps, device, &desc);
     if (whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
     D3D12_RESOURCE_ALLOCATION_INFO info = whole;
-    if (on_4k(device, &desc, &info)) {
+    if (on_4k(heaps, device, &desc, &info)) {
         *bytes = info.SizeInBytes;
         if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, how))) {
             *how += 4;

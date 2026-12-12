@@ -1794,7 +1794,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
             _ => 0,
         };
-        let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
+        let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, None) else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -2425,6 +2425,7 @@ fn host_texture(
     clear: *const c_void,
     title: Option<&[u32]>,
     at: usize,
+    placed_bytes: Option<&mut u64>,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
@@ -2475,7 +2476,10 @@ fn host_texture(
     let Some(title) = title else {
         let _zone = leonida_tracy::zone!("host texture: placed in a heap");
         let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
-        let texture = crate::texheap::texture(host, (&raw const d).cast(), state)?;
+        let (texture, bytes) = crate::texheap::texture(host, (&raw const d).cast(), state)?;
+        if let Some(out) = placed_bytes {
+            *out = bytes;
+        }
         name(&texture, false);
         crate::host::note_texture(what, &texture);
         return Some((texture, Box::default()));
@@ -2504,6 +2508,20 @@ fn host_texture(
     };
     let pooled = std::cell::Cell::new(false);
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
+    // A read-only texture (no target, depth or unordered access) is made
+    // committed not resident and handed to the paging queue
+    // (`LEONIDA_ASYNC_RESIDENT`, `crate::pagein`): its making does not wait
+    // on this thread for its memory to be paged in; the host's queues wait
+    // for it on the card before any list that may name it, and a view
+    // written of it waits here (`pagein::settle`). Without the switch, or
+    // where the host refuses it, it is made resident, as before.
+    let read_only = d.flags & (TARGET | DEPTH | UNORDERED) == 0;
+    let heap_flags = std::cell::Cell::new(if read_only {
+        crate::pagein::texture_heap_flags(&host.device)
+    } else {
+        D3D12_HEAP_FLAG_NONE
+    });
+    let timed = read_only.then(std::time::Instant::now);
     let make = |casts: &[u32]| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
@@ -2550,7 +2568,7 @@ fn host_texture(
         let made = unsafe {
             device.CreateCommittedResource3(
                 &heap,
-                D3D12_HEAP_FLAG_NONE,
+                heap_flags.get(),
                 &desc1,
                 D3D12_BARRIER_LAYOUT(state as i32),
                 clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
@@ -2562,6 +2580,11 @@ fn host_texture(
         made.map(|()| texture)
     };
     let mut made = make(&casts);
+    // A host that refuses a texture made not resident makes it resident.
+    if heap_flags.get() != D3D12_HEAP_FLAG_NONE && !pooled.get() && !matches!(made, Ok(Some(_))) {
+        heap_flags.set(D3D12_HEAP_FLAG_NONE);
+        made = make(&casts);
+    }
     if !casts.is_empty() && !matches!(made, Ok(Some(_))) {
         crate::formatviews::add(crate::formatviews::N::Failed, 1);
         static SAID: std::sync::Once = std::sync::Once::new();
@@ -2576,6 +2599,31 @@ fn host_texture(
         });
         casts.clear();
         made = make(&casts);
+    }
+    // Made not resident (committed: one placed in the alias pool's heap
+    // follows its heap's residency): to the paging queue before anything
+    // else can see it; if that is refused, made again resident.
+    //
+    // No second enqueue: `pagein::enqueue` is refused only when no fence
+    // could be made or the paging queue refused it (out of memory, a
+    // removed device), which a second call at once meets again. The texture
+    // made again resident is the texture made without the switch, its wait
+    // for its memory on this thread as before; the refusals are counted
+    // (`streaming stalls` line) and the first is said. The not-resident
+    // texture is let go first: nothing saw it, and it never was resident.
+    if heap_flags.get() != D3D12_HEAP_FLAG_NONE
+        && !pooled.get()
+        && let Ok(Some(t)) = &made
+        && !crate::pagein::enqueue(&host.device, t)
+    {
+        drop(made);
+        heap_flags.set(D3D12_HEAP_FLAG_NONE);
+        made = make(&casts);
+    }
+    if let Some(start) = timed
+        && !pooled.get()
+    {
+        crate::stallcost::add(crate::stallcost::Kind::Commit, start.elapsed());
     }
     match made {
         Ok(Some(t)) => {
@@ -3278,12 +3326,14 @@ pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graph
 }
 
 /// A host texture for a texture the title placed in memory, with the
-/// resource description `desc` (words), made in the copy destination state.
-pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+/// resource description `desc` (words), made in the copy destination state,
+/// and the bytes of the heap's piece it was placed in.
+pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
     const COPY_DEST: u32 = 0x400;
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _)| t)
+    let mut bytes = 0;
+    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0, Some(&mut bytes)).map(|(t, _)| (t, bytes))
 }
 
 /// Textures the title placed in its own memory and views without a
