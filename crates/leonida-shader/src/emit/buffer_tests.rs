@@ -1988,6 +1988,13 @@ mod gpu {
             0xFFFF_FFF0,
             0xFFFF_FFFC,
         ];
+        /// Byte offsets at which `width` dwords lie across the views' end: the last 1, 2 or 3
+        /// dwords of the views, and the rest past them (none for one dword). A typed element
+        /// is whole: inside a view or past it, never across.
+        fn straddling(width: u32) -> impl Iterator<Item = u32> {
+            (1..width).map(|k| VIEW_BYTES - 4 * k)
+        }
+
         /// Element indices past the typed views.
         const PAST_ELEMENTS: [u32; 6] = [
             ELEMENTS,
@@ -2524,11 +2531,110 @@ mod gpu {
         /// data buffer.
         type Want = ([Option<u32>; 4], Vec<u32>);
 
+        /// What a case must leave.
+        #[derive(Clone)]
+        enum Expect {
+            /// Exactly this.
+            One(Want),
+            /// An access across the views' end: one of the named `results` (the first that
+            /// matches names the row), shown by the `read` words it loaded or else by the view
+            /// bytes it wrote. The shader model 5 reference makes it per word (`ld_raw`: "of
+            /// any given 32-bit component returns 0 for that component"; `store_raw`: "any part
+            /// that is in bounds is written correctly"); all or nothing is accepted too, to
+            /// learn what drivers do.
+            Straddle {
+                results: Vec<(&'static str, Want)>,
+                read: Option<u32>,
+            },
+        }
+
+        impl From<Want> for Expect {
+            fn from(want: Want) -> Self {
+                Expect::One(want)
+            }
+        }
+
+        /// The names of what an access across the views' end may do: the words inside the
+        /// view read or written and the rest read as 0 or dropped; all read as 0; none
+        /// written.
+        const PER_WORD: &str = "PER-WORD";
+        const ALL_ZERO: &str = "ALL-ZERO";
+        const NONE_WRITTEN: &str = "NONE-WRITTEN";
+
+        /// Whether `width` dwords at byte `at` lie across the views' end: some inside, some
+        /// past it (without wrapping past 2^32).
+        fn straddles(at: u32, width: u32) -> bool {
+            at < VIEW_BYTES && u64::from(at) + 4 * u64::from(width) > u64::from(VIEW_BYTES)
+        }
+
+        /// What a raw load of `width` dwords at byte `at` must leave in `v4..v7` (the
+        /// registers past `width` keep [`MARK`]; memory unchanged): inside the view its words;
+        /// past its end zeros (also where `at + 4 * k` wraps past 2^32, as on the console);
+        /// across the end, per word or all zeros.
+        fn raw_load_expect(at: u32, width: u32) -> Expect {
+            let read = |inside: &dyn Fn(u32) -> bool| -> Want {
+                let out = std::array::from_fn(|k| {
+                    let k = k as u32;
+                    Some(if k >= width {
+                        MARK[k as usize]
+                    } else if inside(k) {
+                        view_word(at + 4 * k)
+                    } else {
+                        0
+                    })
+                });
+                (out, initial())
+            };
+            if straddles(at, width) {
+                let results = vec![
+                    (PER_WORD, read(&|k| at + 4 * k < VIEW_BYTES)),
+                    (ALL_ZERO, read(&|_| false)),
+                ];
+                Expect::Straddle {
+                    results,
+                    read: Some(width),
+                }
+            } else {
+                let inside = u64::from(at) + 4 * u64::from(width) <= u64::from(VIEW_BYTES);
+                Expect::One(read(&|_| inside))
+            }
+        }
+
+        /// What a raw store of `width` dwords at byte `at` (of [`MARK`]) must leave in the
+        /// data buffer (the registers keep [`MARK`]): inside the view its words written; past
+        /// its end nothing (also where `at + 4 * k` wraps past 2^32); across the end, the words
+        /// inside the view written, or none.
+        fn raw_store_expect(at: u32, width: u32) -> Expect {
+            let wrote = |inside: &dyn Fn(u32) -> bool| -> Want {
+                let mut data = initial();
+                for k in (0..width).filter(|&k| inside(k)) {
+                    data[((VIEW_START + at + 4 * k) / 4) as usize] = MARK[k as usize];
+                }
+                (MARK.map(Some), data)
+            };
+            if straddles(at, width) {
+                let results = vec![
+                    (PER_WORD, wrote(&|k| at + 4 * k < VIEW_BYTES)),
+                    (NONE_WRITTEN, wrote(&|_| false)),
+                ];
+                Expect::Straddle {
+                    results,
+                    read: None,
+                }
+            } else {
+                let inside = u64::from(at) + 4 * u64::from(width) <= u64::from(VIEW_BYTES);
+                Expect::One(wrote(&|_| inside))
+            }
+        }
+
         /// How one case ended on one adapter.
         #[derive(Debug)]
         enum Outcome {
             /// As it must be (with what it returned that D3D leaves undefined).
             Ok(Vec<String>),
+            /// An access across the views' end, as one of the results it may give
+            /// ([`Expect::Straddle`]): its name, and the words read or the view bytes written.
+            Legal(&'static str, String),
             /// What it read or left that it must not have.
             Wrong(Vec<String>),
             /// The device was removed: its `GetDeviceRemovedReason`.
@@ -2543,6 +2649,7 @@ mod gpu {
                 match self {
                     Outcome::Ok(notes) if notes.is_empty() => write!(f, "OK"),
                     Outcome::Ok(notes) => write!(f, "OK ({})", notes.join("; ")),
+                    Outcome::Legal(name, shown) => write!(f, "{name}: {shown}"),
                     Outcome::Wrong(what) => write!(f, "WRONG: {}", what.join("; ")),
                     Outcome::Removed(why) => write!(f, "DEVICE REMOVED: {why}"),
                     Outcome::Failed(why) => write!(f, "FAILED: {why}"),
@@ -2599,8 +2706,11 @@ mod gpu {
                     self.rows.iter().filter(|r| kind(&r.outcome)).count()
                 };
                 s += &format!(
-                    "{title}: {} OK, {} WRONG, {} DEVICE REMOVED, {} FAILED",
+                    "{title}: {} OK, {} {PER_WORD}, {} {ALL_ZERO}, {} {NONE_WRITTEN}, {} WRONG, {} DEVICE REMOVED, {} FAILED",
                     count(|o| matches!(o, Outcome::Ok(_))),
+                    count(|o| matches!(o, Outcome::Legal(PER_WORD, _))),
+                    count(|o| matches!(o, Outcome::Legal(ALL_ZERO, _))),
+                    count(|o| matches!(o, Outcome::Legal(NONE_WRITTEN, _))),
                     count(|o| matches!(o, Outcome::Wrong(_))),
                     count(|o| matches!(o, Outcome::Removed(_))),
                     count(|o| matches!(o, Outcome::Failed(_))),
@@ -2608,13 +2718,14 @@ mod gpu {
                 s
             }
 
-            /// Prints the table, then asserts that there were cases and every one was OK.
+            /// Prints the table, then asserts that there were cases and every one was OK, or
+            /// across the views' end gave one of the results it may give.
             fn assert_all_ok(&self, title: &str) {
                 eprintln!("{}", self.text(title));
                 let bad = self
                     .rows
                     .iter()
-                    .filter(|r| !matches!(r.outcome, Outcome::Ok(_)))
+                    .filter(|r| !matches!(r.outcome, Outcome::Ok(_) | Outcome::Legal(..)))
                     .count();
                 assert!(
                     bad == 0 && !self.rows.is_empty(),
@@ -2657,6 +2768,50 @@ mod gpu {
             }
         }
 
+        /// How a case ended against `expect` ([`judge`] for one result). Across the views'
+        /// end: the name of the first result it gave, with the exact words it read or the
+        /// bytes it wrote; WRONG (OTHER) if it gave none, with what differs from the first.
+        fn judge_expect(left: &Left, other: &[u32], expect: Expect) -> Outcome {
+            let (results, read) = match expect {
+                Expect::One(want) => return judge(left, other, want),
+                Expect::Straddle { results, read } => (results, read),
+            };
+            let shown = match read {
+                Some(width) => {
+                    let words: Vec<String> = left.out[4..4 + width as usize]
+                        .iter()
+                        .map(|w| format!("{w:#010x}"))
+                        .collect();
+                    format!("read [{}]", words.join(", "))
+                }
+                None => {
+                    let wrote: Vec<String> = (0..)
+                        .zip(left.data.iter().zip(initial()))
+                        .filter(|&(_, (got, was))| *got != was)
+                        .map(|(k, _)| place(4 * k))
+                        .collect();
+                    if wrote.is_empty() {
+                        "wrote nothing".to_owned()
+                    } else {
+                        format!("wrote [{}]", wrote.join(", "))
+                    }
+                }
+            };
+            for (name, want) in &results {
+                if matches!(judge(left, other, want.clone()), Outcome::Ok(_)) {
+                    return Outcome::Legal(name, shown);
+                }
+            }
+            let names: Vec<&str> = results.iter().map(|r| r.0).collect();
+            let mut wrong = vec![format!("OTHER (neither {}): {shown}", names.join(" nor "))];
+            if let Some((name, want)) = results.into_iter().next()
+                && let Outcome::Wrong(what) = judge(left, other, want)
+            {
+                wrong.extend(what.into_iter().map(|w| format!("against {name}: {w}")));
+            }
+            Outcome::Wrong(wrong)
+        }
+
         /// One case's run on one adapter: the adapter's name, and what the case left (with the
         /// other buffer) or why it left nothing.
         type Ran = (String, Result<(Left, Vec<u32>), RunError>);
@@ -2667,14 +2822,16 @@ mod gpu {
         /// panics gets its row like any other, and the next case runs. Each case's line is
         /// printed as it starts and ends, so that a run the process does not survive still
         /// names its last case.
-        fn run_each(
+        fn run_each<E>(
             table: &mut Table,
             adapters: &[(&str, bool)],
             access: &str,
             cases: &[[u32; 4]],
             mut run: impl FnMut((&str, bool), [u32; 4]) -> Ran,
-            want: impl Fn([u32; 4]) -> Want,
-        ) {
+            want: impl Fn([u32; 4]) -> E,
+        ) where
+            E: Into<Expect>,
+        {
             for &adapter in adapters {
                 for &case in cases {
                     eprint!("{} {access} {:#010x} ... ", adapter.0, case[0]);
@@ -2682,7 +2839,9 @@ mod gpu {
                         run(adapter, case)
                     }));
                     let (name, outcome) = match ran {
-                        Ok((name, Ok((left, other)))) => (name, judge(&left, &other, want(case))),
+                        Ok((name, Ok((left, other)))) => {
+                            (name, judge_expect(&left, &other, want(case).into()))
+                        }
                         Ok((name, Err(RunError::Removed(why)))) => (name, Outcome::Removed(why)),
                         Ok((name, Err(RunError::Other(why)))) => (name, Outcome::Failed(why)),
                         Err(panic) => {
@@ -2781,6 +2940,92 @@ mod gpu {
             fine.assert_all_ok("made up, all OK");
         }
 
+        /// An access across the views' end is named by the result it gives (per word, all
+        /// zeros, none written), shown by the exact words it read or the view bytes it wrote,
+        /// and passes; one that gives neither is WRONG (OTHER) and fails the table. With the
+        /// expectations of the GPU tests, raw loads of 4 dwords at byte 248 and stores of 2 at
+        /// byte 252 (no device: the runs are made up).
+        #[test]
+        fn a_straddling_access_is_named_by_the_result_it_gives() {
+            let other: Vec<u32> = (0..DATA_BYTES / 4).map(other_word).collect();
+            let left = |regs: [u32; 4], data: Vec<u32>| {
+                let [a, b, c, d] = regs;
+                Left {
+                    out: [RAN, 0, 0, 0, a, b, c, d],
+                    data,
+                }
+            };
+            let written = |words: &[(u32, u32)]| {
+                let mut data = initial();
+                for &(at, word) in words {
+                    data[((VIEW_START + at) / 4) as usize] = word;
+                }
+                data
+            };
+            let w = view_word;
+            let x = |v: u32| format!("{v:#010x}");
+            // (what the run left, what it must leave, the row's outcome)
+            let runs: Vec<(Left, Expect, String)> = vec![
+                (
+                    left([w(248), w(252), 0, 0], initial()),
+                    raw_load_expect(248, 4),
+                    format!("PER-WORD: read [{}, {}, 0x00000000, 0x00000000]", x(w(248)), x(w(252))),
+                ),
+                (
+                    left([0; 4], initial()),
+                    raw_load_expect(248, 4),
+                    "ALL-ZERO: read [0x00000000, 0x00000000, 0x00000000, 0x00000000]".to_owned(),
+                ),
+                (
+                    left([w(248), 0, 0, 0], initial()),
+                    raw_load_expect(248, 4),
+                    format!("WRONG: OTHER (neither PER-WORD nor ALL-ZERO): read [{}, 0x00000000, 0x00000000, 0x00000000]", x(w(248))),
+                ),
+                (
+                    left(MARK, written(&[(252, MARK[0])])),
+                    raw_store_expect(252, 2),
+                    "PER-WORD: wrote [view byte 252]".to_owned(),
+                ),
+                (left(MARK, initial()), raw_store_expect(252, 2), "NONE-WRITTEN: wrote nothing".to_owned()),
+                (
+                    left(MARK, written(&[(252, MARK[0]), (256, MARK[1])])),
+                    raw_store_expect(252, 2),
+                    "WRONG: OTHER (neither PER-WORD nor NONE-WRITTEN): wrote [view byte 252, 0 bytes past the views' end]".to_owned(),
+                ),
+            ];
+            let cases: Vec<[u32; 4]> = (0..runs.len() as u32).map(|i| [i, 0, 0, 0]).collect();
+            let table_of = |which: &[[u32; 4]]| {
+                let mut table = Table::default();
+                run_each(
+                    &mut table,
+                    &[("made up", false)],
+                    "straddle",
+                    which,
+                    |(label, _), [i, ..]| {
+                        (
+                            label.to_owned(),
+                            Ok((runs[i as usize].0.clone(), other.clone())),
+                        )
+                    },
+                    |[i, ..]| runs[i as usize].1.clone(),
+                );
+                table
+            };
+            let table = table_of(&cases);
+            for (row, (_, _, want)) in table.rows.iter().zip(&runs) {
+                let got = row.outcome.to_string();
+                assert!(got.starts_with(want.as_str()), "got  {got}\nwant {want}");
+            }
+            let counts = table.text("made up");
+            assert!(counts.ends_with("0 OK, 2 PER-WORD, 1 ALL-ZERO, 1 NONE-WRITTEN, 2 WRONG, 0 DEVICE REMOVED, 0 FAILED"), "{counts}");
+            assert!(
+                std::panic::catch_unwind(|| table.assert_all_ok("made up")).is_err(),
+                "a WRONG straddle passed"
+            );
+            let legal: Vec<[u32; 4]> = [0, 1, 3, 4].map(|i| [i, 0, 0, 0]).to_vec();
+            table_of(&legal).assert_all_ok("made up, legal straddles");
+        }
+
         /// Runs `case` on a device of its own (`warp`: WARP, else the hardware adapter), made
         /// for it and dropped after it with everything the case made, so that a removal never
         /// carries over to the next case. The debug layer's messages (`LEONIDA_TEST_GBV`) are
@@ -2814,12 +3059,12 @@ mod gpu {
 
         /// Runs `cases` of `access` through `shader` on the hardware adapter and on WARP, each
         /// case on a device of its own ([`on_fresh_device`]), into `table` ([`run_each`]).
-        fn on_both_adapters(
+        fn on_both_adapters<E: Into<Expect>>(
             table: &mut Table,
             access: &str,
             shader: &HostShader,
             cases: &[[u32; 4]],
-            want: impl Fn([u32; 4]) -> Want,
+            want: impl Fn([u32; 4]) -> E,
         ) {
             let adapters = [("hardware", false), ("WARP", true)];
             run_each(
@@ -2841,7 +3086,9 @@ mod gpu {
 
         /// Raw loads of 1, 2 and 4 dwords through a raw view picked from the heap: past its
         /// end, at offsets around 2^31 and just below 2^32, every dword reads 0 and nothing
-        /// changes; inside (its first, a middle and its last place) they read the view's bytes.
+        /// changes; inside (its first, a middle and its last place) they read the view's bytes;
+        /// across its end ([`straddling`]) per word or all zeros, the row saying which
+        /// ([`raw_load_expect`]).
         #[test]
         #[ignore = "requires a D3D12 hardware adapter and WARP"]
         fn heap_raw_loads_past_the_view_read_zeros() {
@@ -2852,34 +3099,22 @@ mod gpu {
                 let last = VIEW_BYTES - 4 * width;
                 let cases: Vec<[u32; 4]> = [0, 8, last]
                     .into_iter()
+                    .chain(straddling(width))
                     .chain(PAST_BYTES)
                     .map(|at| [at, 0, 0, 32 * SLOT_RAW_READ])
                     .collect();
-                on_both_adapters(
-                    &mut table,
-                    &format!("raw load x{width}"),
-                    &shader,
-                    &cases,
-                    |[at, ..]| {
-                        let out = std::array::from_fn(|k| {
-                            let k = k as u32;
-                            Some(if k >= width {
-                                MARK[k as usize]
-                            } else if at <= last {
-                                view_word(at + 4 * k)
-                            } else {
-                                0
-                            })
-                        });
-                        (out, initial())
-                    },
-                );
+                let access = format!("raw load x{width}");
+                on_both_adapters(&mut table, &access, &shader, &cases, |[at, ..]| {
+                    raw_load_expect(at, width)
+                });
             }
             table.assert_all_ok("heap raw loads");
         }
 
         /// Raw stores of 1, 2 and 4 dwords through a raw view picked from the heap: past its
-        /// end nothing changes, in the views, before or after them; inside, the dwords stored.
+        /// end nothing changes, in the views, before or after them; inside, the dwords stored;
+        /// across its end ([`straddling`]) the words inside written or none, the row saying
+        /// which, and nothing outside ([`raw_store_expect`]).
         #[test]
         #[ignore = "requires a D3D12 hardware adapter and WARP"]
         fn heap_raw_stores_past_the_view_write_nothing() {
@@ -2890,24 +3125,14 @@ mod gpu {
                 let last = VIEW_BYTES - 4 * width;
                 let cases: Vec<[u32; 4]> = [8, last]
                     .into_iter()
+                    .chain(straddling(width))
                     .chain(PAST_BYTES)
                     .map(|at| [at, 0, 0, 32 * SLOT_RAW_WRITE])
                     .collect();
-                on_both_adapters(
-                    &mut table,
-                    &format!("raw store x{width}"),
-                    &shader,
-                    &cases,
-                    |[at, ..]| {
-                        let mut data = initial();
-                        if at <= last {
-                            for k in 0..width {
-                                data[((VIEW_START + at) / 4 + k) as usize] = MARK[k as usize];
-                            }
-                        }
-                        (MARK.map(Some), data)
-                    },
-                );
+                let access = format!("raw store x{width}");
+                on_both_adapters(&mut table, &access, &shader, &cases, |[at, ..]| {
+                    raw_store_expect(at, width)
+                });
             }
             table.assert_all_ok("heap raw stores");
         }
