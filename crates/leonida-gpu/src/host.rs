@@ -543,6 +543,16 @@ static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// was put on the queue).
 static COPY_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Since the last frame line, of the waits for the copy queue
+/// (`LEONIDA_COPY_WAIT_CPU_MS`, [`Host::copies_reached_on_cpu`]): those the
+/// submitting thread waited for itself, those of them the copies were done
+/// in time for (no wait on the card), and the microseconds it waited.
+static COPY_CPU_WAITS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Since the last frame line: sends of the fed heap's copies at the start of
+/// a submission's preparing (`LEONIDA_COPY_EARLY_HEAP`).
+static EARLY_HEAP_SENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Since the last frame line: per [`CopyClass`], the copies the copy queue
 /// was sent and their bytes; then its lists (each an `ExecuteCommandLists`
 /// call of its own) and its fence signals.
@@ -1201,6 +1211,8 @@ mod copy_runs_tests {
 pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let cpu = COPY_CPU_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let early = EARLY_HEAP_SENDS.swap(0, Ordering::Relaxed);
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
         return;
     }
@@ -1217,7 +1229,9 @@ pub(crate) fn copy_line(frames: f64) {
     copy_say!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
-         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
+         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached; of those waited for \
+         on the CPU first (LEONIDA_COPY_WAIT_CPU_MS) {:.1}, done in time {:.1}, {:.3} ms waiting; sends of the fed \
+         heap's copies at the start of a submission's preparing (LEONIDA_COPY_EARLY_HEAP) {:.1}",
         h.0,
         h.1,
         o.0,
@@ -1230,7 +1244,52 @@ pub(crate) fn copy_line(frames: f64) {
         n(c[COPY_SIGNAL_COUNT]),
         n(waits[0]),
         n(waits[1]),
+        n(cpu[0]),
+        n(cpu[1]),
+        cpu[2] as f64 / 1e3 / frames,
+        n(early),
     );
+}
+
+/// Whether the submitting thread waits for the copy queue itself before a
+/// host queue is told to wait for it on the card
+/// ([`Host::copies_reached_on_cpu`]): asked for (`budget_ms` above 0), the
+/// queue with at least two signals of its own not reached yet (it has
+/// earlier work to run, so the card does not stand idle while the thread
+/// waits), and the copy queue not told to wait for tile mappings the
+/// graphics queue has not reached (those copies cannot be done before the
+/// card runs what is ahead of them).
+fn copy_wait_on_cpu(budget_ms: u32, queue_ahead: u64, tiles_pending: bool) -> bool {
+    budget_ms > 0 && queue_ahead >= 2 && !tiles_pending
+}
+
+#[cfg(test)]
+mod copy_wait_on_cpu_tests {
+    use super::copy_wait_on_cpu;
+
+    /// Off unless asked for; never where the card would stand idle while
+    /// the thread waits (its queue has no earlier work left beyond the
+    /// last signal) or where the copies wait for the card themselves.
+    #[test]
+    fn the_cpu_waits_only_where_the_card_has_work_ahead_and_the_copies_can_finish() {
+        assert!(!copy_wait_on_cpu(0, 10, false));
+        assert!(!copy_wait_on_cpu(2, 0, false));
+        assert!(!copy_wait_on_cpu(2, 1, false));
+        assert!(!copy_wait_on_cpu(2, 10, true));
+        assert!(copy_wait_on_cpu(2, 2, false));
+        assert!(copy_wait_on_cpu(1, 30, false));
+    }
+}
+
+/// The event [`Host::copies_reached_on_cpu`] waits on (made once; the
+/// submission lock keeps one waiter at a time), or `None` if none could be
+/// made.
+fn copy_wait_event() -> Option<HANDLE> {
+    static EVENT: OnceLock<Option<usize>> = OnceLock::new();
+    // SAFETY: a plain auto-reset event, never closed.
+    EVENT
+        .get_or_init(|| unsafe { CreateEventW(None, false, false, None) }.ok().map(|h| h.0 as usize))
+        .map(|h| HANDLE(h as *mut core::ffi::c_void))
 }
 
 /// A retired object, dropped on whatever thread finishes the submission.
@@ -8787,6 +8846,11 @@ impl Host {
     /// [`Host::copy_send`] is.
     fn signal_copies(&self) {
         if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
+            if crate::cardzones::times()
+                && let Some(host) = host_if_initialized()
+            {
+                host.watch_copies();
+            }
             let value = self.copy_sent.load(Ordering::Acquire) + 1;
             // SAFETY: our queue and its fence.
             if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
@@ -8819,13 +8883,112 @@ impl Host {
         if unsafe { self.copy_fence.GetCompletedValue() } >= value {
             return;
         }
+        // Copies done before the queue's lists are sent need no wait on
+        // the card: the lists go to the queue after them either way.
+        if self.copies_reached_on_cpu(queue, value) {
+            return;
+        }
         // SAFETY: our queue and the copy queue's fence, at a value whose
         // signal is on the copy queue.
         if let Err(e) = self.with_queue(queue, |q| unsafe { q.Wait(&self.copy_fence, value) }) {
             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
-        crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
+        crate::cardzones::behind_copy(queue, value);
+    }
+
+    /// `LEONIDA_COPY_WAIT_CPU_MS`: where [`copy_wait_on_cpu`] says so, the
+    /// submitting thread waits up to that long for the copy queue's fence
+    /// to reach `value`; true if it did, and nothing sent to host queue
+    /// `queue` after this can run before the copies. Else (or switched off)
+    /// false, and the caller puts the wait on the card as before. Under the
+    /// submission lock and [`Host::copy_waited`]'s, as [`Host::behind_copies`].
+    fn copies_reached_on_cpu(&self, queue: usize, value: u64) -> bool {
+        let budget = crate::perf_flags::copy_wait_cpu_ms();
+        if budget == 0 {
+            return false;
+        }
+        // SAFETY: plain queries.
+        let (ahead, tiles_pending) = unsafe {
+            (
+                self.signalled[queue].load(Ordering::Acquire).saturating_sub(self.fences[queue].GetCompletedValue()),
+                self.tiles_waited.load(Ordering::Relaxed) > self.tiles_fence.GetCompletedValue(),
+            )
+        };
+        if !copy_wait_on_cpu(budget, ahead, tiles_pending) {
+            return false;
+        }
+        let Some(event) = copy_wait_event() else {
+            return false;
+        };
+        let started = std::time::Instant::now();
+        // SAFETY: our event and fence; the event is only waited on here,
+        // under the submission lock.
+        let reached = unsafe {
+            let _ = windows::Win32::System::Threading::ResetEvent(event);
+            self.copy_fence.SetEventOnCompletion(value, event).is_ok() && {
+                let _ = WaitForSingleObject(event, budget);
+                self.copy_fence.GetCompletedValue() >= value
+            }
+        };
+        COPY_CPU_WAITS[0].fetch_add(1, Ordering::Relaxed);
+        COPY_CPU_WAITS[2].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        if reached {
+            COPY_CPU_WAITS[1].fetch_add(1, Ordering::Relaxed);
+        }
+        reached
+    }
+
+    /// With `LEONIDA_CARD_TIMES`: a thread that watches the copy queue's
+    /// fence and tells `crate::cardzones` when it saw each value reached
+    /// ([`crate::cardzones::copies_done`]), started at the first signal.
+    fn watch_copies(&'static self) {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            let spawned = std::thread::Builder::new().name("leonida copy fence watch".into()).spawn(move || {
+                // SAFETY: an event of our own, never closed (the thread runs
+                // to the end of the process).
+                let Ok(event) = (unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) })
+                else {
+                    return;
+                };
+                // SAFETY: raises this thread's own priority, so that its wake
+                // behind the card's signal is short.
+                unsafe {
+                    let _ = windows::Win32::System::Threading::SetThreadPriority(
+                        windows::Win32::System::Threading::GetCurrentThread(),
+                        windows::Win32::System::Threading::THREAD_PRIORITY_HIGHEST,
+                    );
+                }
+                let (mut seen, mut asked) = (0u64, 0u64);
+                loop {
+                    // SAFETY: our fence and event. Asked once per value: a
+                    // wait that timed out waits again for the same signal.
+                    unsafe {
+                        if asked <= seen {
+                            if self.copy_fence.SetEventOnCompletion(seen + 1, event).is_err() {
+                                return;
+                            }
+                            asked = seen + 1;
+                        }
+                        let _ = WaitForSingleObject(event, 100);
+                    }
+                    let at = crate::cardzones::qpc_now();
+                    // SAFETY: a plain query.
+                    let now = unsafe { self.copy_fence.GetCompletedValue() };
+                    if now == u64::MAX {
+                        return;
+                    }
+                    if now > seen {
+                        crate::cardzones::copies_done(seen + 1, now, at);
+                        seen = now;
+                    }
+                }
+            });
+            if let Err(e) = spawned {
+                tracing::warn!(error = %e, "card times: no thread to watch the copy queue's fence");
+            }
+        });
     }
 
     /// Ahead of submission `number`'s lists and of everything else of it:
@@ -10594,6 +10757,15 @@ impl Host {
 
     /// What host queue `queue`'s clock reads now, the clock its lists'
     /// timestamps are taken from, and its ticks a second.
+    /// Host queue `queue`'s clock and the performance counter, read
+    /// together (`crate::cardzones`).
+    pub(crate) fn queue_clock_pair(&self, queue: usize) -> Option<(u64, u64)> {
+        let (mut card, mut ours) = (0, 0);
+        // SAFETY: a plain query of our queue.
+        unsafe { self.queues[queue].GetClockCalibration(&mut card, &mut ours).ok()? };
+        Some((card, ours))
+    }
+
     pub(crate) fn queue_clock(&self, queue: usize) -> Option<(u64, u64)> {
         let (mut card, mut ours) = (0, 0);
         // SAFETY: plain queries of our queue.
@@ -11378,6 +11550,15 @@ impl Host {
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
         self.object_send(this_submission, &mut submitted);
+        // `LEONIDA_COPY_EARLY_HEAP`: the fed heap's copies queued so far go to
+        // the copy queue now, the rest with the other copies below. The copy
+        // queue runs them in the order sent, as it runs one send's copies,
+        // and the lists still go behind all of them ([`Host::behind_copies`]);
+        // it has the preparing's time to run these.
+        if crate::perf_flags::copy_early_heap() && crate::heapfeed::queued() {
+            crate::heapfeed::send(self, this_submission);
+            EARLY_HEAP_SENDS.fetch_add(1, Ordering::Relaxed);
+        }
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();

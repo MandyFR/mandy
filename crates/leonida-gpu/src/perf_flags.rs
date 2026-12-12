@@ -139,9 +139,54 @@ pub(crate) fn opt_rt_counters_card() -> bool {
     env_bool(&ON, "LEONIDA_OPT_RT_COUNTERS_CARD", "ray-tracing counters in the card's memory")
 }
 
+/// `LEONIDA_COPY_EARLY_HEAP`: the fed heap's copies queued before a
+/// submission's preparing begins go to the copy queue there, ahead of the
+/// rest of its copies, instead of with them near its end: the same copies in
+/// the same order on the copy queue, which then has the preparing's time to
+/// run them. Off until asked for (`1`).
+pub(crate) fn copy_early_heap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_COPY_EARLY_HEAP", "the fed heap's copies sent at the start of a submission's preparing")
+}
+
+/// `LEONIDA_COPY_WAIT_CPU_MS`: before a host queue is told to wait on the
+/// card for the copy queue's copies (`Host::behind_copies`), the submitting
+/// thread waits for them itself up to this many milliseconds, when the queue
+/// has its earlier work still to run; copies done by then need no wait on
+/// the card. 0 (the default) or unset: off. At most 8.
+pub(crate) fn copy_wait_cpu_ms() -> u32 {
+    static MS: OnceLock<u32> = OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = ms_asked(std::env::var_os("LEONIDA_COPY_WAIT_CPU_MS").as_deref(), 8);
+        tracing::info!(ms, "perf: wait on the CPU for the copy queue's copies before a wait on the card (LEONIDA_COPY_WAIT_CPU_MS)");
+        ms
+    })
+}
+
+/// A whole number of milliseconds from a switch's value, spaces around it
+/// left out, at most `max`; 0 for anything else (off).
+fn ms_asked(value: Option<&std::ffi::OsStr>, max: u32) -> u32 {
+    value
+        .and_then(|v| v.to_str())
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map_or(0, |ms| ms.min(max))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{flag_asked, flag_on};
+    use super::{flag_asked, flag_on, ms_asked};
+
+    #[test]
+    fn a_millisecond_switch_is_off_unless_given_a_number_and_is_capped() {
+        use std::ffi::OsStr;
+        assert_eq!(ms_asked(None, 8), 0);
+        assert_eq!(ms_asked(Some(OsStr::new("")), 8), 0);
+        assert_eq!(ms_asked(Some(OsStr::new("on")), 8), 0);
+        assert_eq!(ms_asked(Some(OsStr::new("-1")), 8), 0);
+        assert_eq!(ms_asked(Some(OsStr::new("0")), 8), 0);
+        assert_eq!(ms_asked(Some(OsStr::new(" 2 ")), 8), 2);
+        assert_eq!(ms_asked(Some(OsStr::new("50")), 8), 8);
+    }
     use std::ffi::OsStr;
 
     #[test]
