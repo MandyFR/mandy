@@ -26,21 +26,48 @@
 //! * Each kind of block is logged once per host, at info so a release log
 //!   shows it: the host only, never a port, path, query or payload. Past
 //!   `LISTED_MAX` hosts, blocked calls are only counted.
+//! * Players share their logs, and this PC's name and addresses are
+//!   private: its own name (the title looks it up) and names under it show
+//!   as `(this PC's name)`, its own addresses as `(this PC's address)`, other
+//!   addresses in its IPv6 networks as `(this PC's network)`, link-local
+//!   addresses (an IPv6 one can carry the network card's hardware address) as
+//!   `(link-local address)`, and private network addresses as
+//!   `(local network address)` (`hidden_address`). If this PC's names
+//!   cannot be read, host names show as `(name not checked)`; until its
+//!   adapters are read, global IPv6 and public IPv4 addresses show as
+//!   `(address not checked)`. The title's debug output, logged by `kernel`,
+//!   is scrubbed the same way, and of hardware addresses too (`scrub`). The
+//!   blocks stay as they are.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ffi::{CStr, c_char, c_void};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{LazyLock, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
-use windows_sys::Win32::Foundation::{ERROR_BAD_NET_RESP, SetLastError};
+use windows_sys::Win32::Foundation::{
+    ERROR_BAD_NET_RESP, ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, ERROR_SUCCESS, GetLastError,
+    SetLastError,
+};
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    GAA_FLAG_INCLUDE_ALL_INTERFACES, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+    GAA_FLAG_SKIP_FRIENDLY_NAME, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+};
+use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
 use windows_sys::Win32::Security::Cryptography::{
     CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE,
     CERT_CHAIN_FIND_BY_ISSUER_CACHE_ONLY_URL_FLAG, CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY,
     CERT_LDAP_STORE_OPENED_FLAG, CERT_STORE_PROV_LDAP_W, CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION,
     CERT_VERIFY_REV_SERVER_OCSP_WIRE_ONLY_FLAG, sz_CERT_STORE_PROV_LDAP_W,
+};
+use windows_sys::Win32::System::SystemInformation::{
+    COMPUTER_NAME_FORMAT, ComputerNameDnsFullyQualified, ComputerNameDnsHostname,
+    ComputerNameNetBIOS, ComputerNamePhysicalDnsFullyQualified, ComputerNamePhysicalDnsHostname,
+    ComputerNamePhysicalNetBIOS, GetComputerNameExW,
 };
 
 use crate::modules::files::host;
@@ -97,16 +124,903 @@ struct Listed {
 }
 
 /// Logs `what` for `destination` the first time, at info so a release log
-/// shows it. The destination is a host ([`host_of`], [`shown`]) or a kind of
-/// request: never a port, path, query or payload. Tests that reach it take
+/// shows it. The destination is a host ([`host_of`], [`shown`]): never a
+/// port, path, query or payload, and never this PC's own name or address
+/// ([`shareable_among`]). Tests that reach it take
 /// [`crate::tracing_test_lock`].
 fn once(what: &'static str, destination: String) {
+    note_in(listed(), what, destination);
+}
+
+/// [`once`] for a kind of request worded by our code (`any`, `WPAD/PAC`, an
+/// access type): never a name ([`Destination::Kind`]).
+fn once_kind(what: &'static str, kind: String) {
+    note_kind_in(listed(), what, kind);
+}
+
+/// The destinations the log has listed, for the whole process.
+fn listed() -> &'static Mutex<Listed> {
     static LISTED: LazyLock<Mutex<Listed>> = LazyLock::new(Default::default);
-    note_in(&LISTED, what, destination);
+    &LISTED
+}
+
+/// What a blocked call's log line names.
+enum Destination {
+    /// A host or an address the title gave: [`shareable_among`] judges it.
+    Host(String),
+    /// A kind of request, worded by our code: never a name, shown as it is.
+    Kind(String),
+}
+
+/// `destination` as a log line shows it, with what this PC goes by given.
+fn shown_as(destination: Destination, own: &Own) -> String {
+    match destination {
+        Destination::Host(host) => shareable_among(host, own),
+        Destination::Kind(kind) => kind,
+    }
+}
+
+/// What a log line shows for this PC's own name, for one of its own
+/// addresses, for a link-local address, for an address in this PC's own IPv6
+/// network, and for a local network's address. Players share their logs, and
+/// these are private: a PC's name often holds its owner's, its addresses and
+/// its IPv6 network (the prefix the ISP gave the line) place it, and an IPv6
+/// link-local address can carry the network card's hardware address. The
+/// title looks its own name up.
+const OWN_NAME: &str = "(this PC's name)";
+const OWN_ADDRESS: &str = "(this PC's address)";
+const LINK_LOCAL: &str = "(link-local address)";
+const OWN_NETWORK: &str = "(this PC's network)";
+const LOCAL_NETWORK: &str = "(local network address)";
+/// What a log line shows for a host name while this PC's names could not
+/// be read ([`names_in`]).
+const NOT_CHECKED: &str = "(name not checked)";
+/// What the title's debug output shows for one of this PC's hardware
+/// addresses ([`scrub`]).
+const OWN_HARDWARE: &str = "(this PC's hardware address)";
+/// What it shows for any other hardware address ([`hardware_at`]).
+const HARDWARE: &str = "(hardware address)";
+/// What a log line shows for a global IPv6 or public IPv4 address while
+/// this PC's adapters are not read ([`hidden_address`]).
+const NOT_CHECKED_ADDRESS: &str = "(address not checked)";
+
+/// `destination` as a log line may show it: [`OWN_NAME`] for this PC's own
+/// name or a name under its host name ([`own_name`]), in any case, with or
+/// without one trailing dot; an address as [`hidden_address`] shows it, with
+/// a zone or without, one with leading zeros as [`dotted_quad_hidden`]
+/// does. [`note_in`] runs every destination through it before
+/// the de-duplication, so no log site can leave it out and every spelling of
+/// the name is one destination. While no name of this PC could be read, a
+/// host name shows as [`NOT_CHECKED`] ([`host_like`]).
+fn shareable_among(destination: String, own: &Own) -> String {
+    let host = without_port(&destination);
+    let bare = host.strip_suffix('.').unwrap_or(host);
+    let address = bare.trim_start_matches('[').trim_end_matches(']');
+    let address = address.split_once('%').map_or(address, |(ip, _zone)| ip);
+    let hidden = match address.parse::<IpAddr>() {
+        Ok(ip) => hidden_address(ip, own),
+        // Leading zeros make no address to the parser, one to Windows.
+        Err(_) => dotted_quad_hidden(address, own).or_else(|| {
+            if own.names.is_empty() {
+                host_like(bare).then_some(NOT_CHECKED)
+            } else {
+                own_name(bare, own).then_some(OWN_NAME)
+            }
+        }),
+    };
+    match hidden {
+        Some(shown) => shown.into(),
+        None if host.len() == destination.len() => destination,
+        None => host.to_owned(),
+    }
+}
+
+/// `destination` without a port: `host:port`, `a.b.c.d:port`,
+/// `[address]:port` and `[address]` give the host or address. A destination
+/// never carries one ([`note_in`] asserts it in debug builds); in a release
+/// build one that does is judged, and shown, without it. Anything else is as
+/// given: a bare IPv6 address has more than one ':'.
+fn without_port(destination: &str) -> &str {
+    if let Some(bracketed) = destination.strip_prefix('[')
+        && let Some((inside, after)) = bracketed.split_once(']')
+        && (after.is_empty() || after.strip_prefix(':').is_some_and(digits))
+    {
+        return inside;
+    }
+    match destination.split_once(':') {
+        Some((host, port)) if !port.contains(':') && digits(port) => host,
+        _ => destination,
+    }
+}
+
+/// A name whose first label is of a host name's characters: what a bare
+/// computer name looks like, and how its dotted forms start.
+fn host_like(name: &str) -> bool {
+    let first = name.split('.').next().unwrap_or_default();
+    !first.is_empty()
+        && first
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+}
+
+/// What a log line shows instead of `ip`, if it must not show it, the first
+/// that holds: [`OWN_ADDRESS`] for this PC's own; [`LINK_LOCAL`] for a
+/// link-local one (IPv6 fe80::/10, IPv4 169.254.0.0/16); [`OWN_NETWORK`] for
+/// one whose first 64 bits are those of one of this PC's own IPv6 addresses
+/// (a temporary address made later, the home router's); [`LOCAL_NETWORK`]
+/// for one on a local network (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16,
+/// carrier-grade NAT 100.64.0.0/10, fc00::/7, the old site-local fec0::/10);
+/// [`NOT_CHECKED_ADDRESS`] for a global IPv6 address while this PC's
+/// adapters are not read, as its own are not known then, and for a public
+/// IPv4 one then (a PC without NAT holds one). An IPv4-mapped address counts
+/// as its IPv4 one. Loopback and the rest are shown.
+fn hidden_address(ip: IpAddr, own: &Own) -> Option<&'static str> {
+    let ip = ip.to_canonical();
+    if own.addresses.contains(&ip) {
+        return Some(OWN_ADDRESS);
+    }
+    match ip {
+        IpAddr::V4(ip) if ip.is_link_local() => Some(LINK_LOCAL),
+        IpAddr::V4(ip) if ip.is_private() || carrier_grade_nat(ip) => Some(LOCAL_NETWORK),
+        // Public, while this PC's own are not known (a PC without NAT holds
+        // one; others' are hidden too until then).
+        IpAddr::V4(ip)
+            if !own.adapters_read
+                && !(ip.is_loopback()
+                    || ip.is_unspecified()
+                    || ip.is_broadcast()
+                    || ip.is_multicast()) =>
+        {
+            Some(NOT_CHECKED_ADDRESS)
+        }
+        IpAddr::V6(ip) if ip.is_unicast_link_local() => Some(LINK_LOCAL),
+        IpAddr::V6(ip) if own.in_network(ip) => Some(OWN_NETWORK),
+        IpAddr::V6(ip) if ip.is_unique_local() || site_local(ip) => Some(LOCAL_NETWORK),
+        // Global unicast (2000::/3), while this PC's own are not known.
+        IpAddr::V6(ip) if !own.adapters_read && ip.segments()[0] & 0xe000 == 0x2000 => {
+            Some(NOT_CHECKED_ADDRESS)
+        }
+        _ => None,
+    }
+}
+
+/// 100.64.0.0/10, shared by a provider's subscribers behind its NAT.
+fn carrier_grade_nat(ip: std::net::Ipv4Addr) -> bool {
+    let [first, second, ..] = ip.octets();
+    first == 100 && (64..128).contains(&second)
+}
+
+/// fec0::/10, IPv6's old site-local addresses: a local network's.
+fn site_local(ip: std::net::Ipv6Addr) -> bool {
+    ip.segments()[0] & 0xffc0 == 0xfec0
+}
+
+/// `name` (without a trailing dot) is this PC's, or a name under its host
+/// name (`<host>.lan`, `<host>.home.arpa`, `<host>.<any domain>`): its first
+/// label is one of this PC's host names, in any case.
+fn own_name(name: &str, own: &Own) -> bool {
+    let name = name.to_lowercase();
+    let first = name.split('.').next().unwrap_or_default();
+    own.names.iter().any(|own| own == first)
+}
+
+/// `text` without this PC's names or addresses, for the title's debug
+/// output, which is logged and kept for crash reports: each of the names in
+/// any case, as a whole word, shows as [`OWN_NAME`]; each of its hardware
+/// addresses, as a whole word in any written form, as [`OWN_HARDWARE`]; a
+/// run of an address's characters with an address in it that
+/// [`hidden_address`] hides (any IPv6 form, an IPv4-mapped one too, glued
+/// to others or to more digits), as [`run_hidden`] shows it. Everything else
+/// stays as it is.
+pub(crate) fn scrub(text: &str) -> Cow<'_, str> {
+    scrub_among(text, &own())
+}
+
+/// [`scrub`] with what this PC goes by given (made up in tests).
+fn scrub_among<'a>(text: &'a str, own: &Own) -> Cow<'a, str> {
+    let mut scrubbed = String::new();
+    // `text[..kept]` is in `scrubbed` already, as it is or hidden.
+    let mut kept = 0;
+    // Where the last run of an address's characters met ends, and what of
+    // it is hidden: where in `text`, and what shows instead.
+    let mut run_end = 0;
+    let mut run = None;
+    for (at, c) in text.char_indices() {
+        if at >= run_end && address_char(c) {
+            run_end = at + run_len(&text[at..]);
+            run = run_hidden(&text[at..run_end], own)
+                .map(|(span, shown)| (at + span.start..at + span.end, shown));
+        }
+        let rest = &text[at..];
+        let before = text[..at].chars().next_back();
+        let found = match &run {
+            Some((span, shown)) if span.start == at => Some((span.clone(), shown.as_slice())),
+            // Names and hardware addresses are whole words.
+            _ if before.is_some_and(char::is_alphanumeric) => None,
+            _ => {
+                let name = name_at(rest, own.names).map(|len| (len, &[OWN_NAME][..]));
+                let mine = || name_at(rest, own.hardware).map(|len| (len, &[OWN_HARDWARE][..]));
+                let any = || hardware_at(rest, before).map(|len| (len, &[HARDWARE][..]));
+                let word = name.or_else(mine).or_else(any);
+                word.map(|(len, shown)| (at..at + len, shown))
+            }
+        };
+        if let Some((span, shown)) = found
+            && span.end > kept
+        {
+            scrubbed.push_str(&text[kept..kept.max(span.start)]);
+            scrubbed.extend(shown.iter().copied());
+            kept = span.end;
+        }
+    }
+    if kept == 0 {
+        return Cow::Borrowed(text);
+    }
+    scrubbed.push_str(&text[kept..]);
+    Cow::Owned(scrubbed)
+}
+
+/// The most characters an address takes as text: an IPv6 address with an
+/// IPv4 one in it. No scan for one looks further from where it starts, so
+/// [`scrub`] stays linear in the text; in a longer run of an address's
+/// characters, the longest IPv6 address is taken ([`v6_at`]), and the rest
+/// of the run is hidden with it ([`run_hidden`]).
+const ADDRESS_MAX: usize = 45;
+
+// The bytes the address scans looked at on this thread, and those handed to
+// the parser, in tests only: they check that `scrub` stays linear by
+// counting, not by timing.
+#[cfg(test)]
+thread_local! {
+    static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `bytes` looked at by an address scan or handed to the parser;
+/// nothing outside tests.
+#[cfg_attr(not(test), allow(unused_variables))]
+fn scanned(bytes: usize) {
+    #[cfg(test)]
+    SCANNED.with(|scanned| scanned.set(scanned.get() + bytes));
+}
+
+/// One of an address's characters: a hex digit, '.', ':', or the '%' of a
+/// zone.
+fn address_char(c: char) -> bool {
+    c.is_ascii_hexdigit() || matches!(c, '.' | ':' | '%')
+}
+
+/// The length of the run of an address's characters ([`address_char`])
+/// that starts `rest`, with the characters of a zone after a '%' (`%12`,
+/// `%eth0`, `%en-1`).
+fn run_len(rest: &str) -> usize {
+    let bytes = rest.as_bytes();
+    let zone = |b: &&u8| b.is_ascii_alphanumeric() || **b == b'-' || **b == b'_';
+    let mut len = 0;
+    loop {
+        match bytes.get(len) {
+            Some(b'%') => len += 1 + bytes[len + 1..].iter().take_while(zone).count(),
+            Some(&b) if address_char(char::from(b)) => len += 1,
+            _ => break,
+        }
+    }
+    scanned(len);
+    len
+}
+
+/// What of `run` ([`run_len`]) is hidden, if an address that
+/// [`hidden_address`] hides starts anywhere in it, after a digit or a dot
+/// too: from the first such address, with the hex digits glued before it,
+/// to the end of the run, so nothing glued to it shows (more groups, a
+/// zone, digits, another address). Only the '.', ':' and '%' that end the
+/// run stay, and a port after an IPv4 address (`:443`, `.3074`). What shows
+/// instead: the labels of the hidden addresses met from left to right, each
+/// starting where the one before ends or after, not twice in a row.
+fn run_hidden(run: &str, own: &Own) -> Option<(std::ops::Range<usize>, Vec<&'static str>)> {
+    let mut first = None;
+    // Where the hidden addresses end at the latest, the IPv4 ones too.
+    let (mut end, mut v4_end) = (0, 0);
+    let mut shown = Vec::new();
+    // Where the next label's address may start.
+    let mut next = 0;
+    for at in 0..run.len() {
+        let rest = &run[at..];
+        let found = v6_hidden_at(rest, own)
+            .map(|(len, label)| (len, label, false))
+            .or_else(|| v4_hidden_at(rest, own).map(|(len, label)| (len, label, true)));
+        let Some((len, label, v4)) = found else {
+            continue;
+        };
+        first.get_or_insert(at);
+        end = end.max(at + len);
+        if v4 {
+            v4_end = v4_end.max(at + len);
+        }
+        if at >= next {
+            if shown.last() != Some(&label) {
+                shown.push(label);
+            }
+            next = at + len;
+        }
+    }
+    let mut start = first?;
+    let bytes = run.as_bytes();
+    while start > 0 && bytes[start - 1].is_ascii_hexdigit() {
+        start -= 1;
+    }
+    let tail = run[end..].trim_end_matches(['.', ':', '%']);
+    let port = v4_end == end
+        && tail.starts_with(['.', ':'])
+        && (2..=6).contains(&tail.len())
+        && tail[1..].bytes().all(|b| b.is_ascii_digit());
+    let stop = if port { end } else { end + tail.len() };
+    Some((start..stop, shown))
+}
+
+/// The longest IPv6 address that starts `rest` ([`v6_at`]), if
+/// [`hidden_address`] hides it: its length, and what shows instead.
+fn v6_hidden_at(rest: &str, own: &Own) -> Option<(usize, &'static str)> {
+    if !(rest.starts_with(|c: char| c.is_ascii_hexdigit()) || rest.starts_with("::")) {
+        return None;
+    }
+    let (len, ip) = v6_at(rest)?;
+    Some((len, hidden_address(IpAddr::V6(ip), own)?))
+}
+
+/// An IPv4 address that starts `rest` and that is hidden
+/// ([`dotted_quad_hidden`]): its length, and what shows instead. Its fourth
+/// part is one to four of the digits there, the most that make one that is
+/// hidden, so digits glued after it (a port, another number) let no local
+/// address or this PC's own through (`192.168.1.253074`). 19 bytes are
+/// looked at at most (four octal parts of four characters), and four ends
+/// of them read.
+fn v4_hidden_at(rest: &str, own: &Own) -> Option<(usize, &'static str)> {
+    if !rest.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let run = rest
+        .bytes()
+        .take(19)
+        .take_while(|&b| b.is_ascii_digit() || b == b'.')
+        .count();
+    scanned(run);
+    let fourth = rest[..run].match_indices('.').nth(2)?.0 + 1;
+    let digits = rest[fourth..run]
+        .bytes()
+        .take_while(u8::is_ascii_digit)
+        .count();
+    (1..=digits.min(4)).rev().find_map(|len| {
+        let end = fourth + len;
+        scanned(end);
+        Some((end, dotted_quad_hidden(&rest[..end], own)?))
+    })
+}
+
+/// What shows instead of `text`, if it is four numbers with dots between
+/// them and must not show: it is read as an IPv4 address twice, as decimal
+/// numbers and as Windows' `inet_addr` reads it, a number with a leading 0
+/// in octal (`010` is 8, `0300` is 192; an 8 or a 9, or more than 255
+/// (`0400`), makes no octal reading), and hidden if either reading is
+/// ([`hidden_address`]), with a known range's label before "(address not
+/// checked)". A number has one to three digits, four with a leading 0 (up
+/// to `0377`). The parser takes no leading zeros (`192.168.001.005`),
+/// Windows does.
+fn dotted_quad_hidden(text: &str, own: &Own) -> Option<&'static str> {
+    let mut readings = [Some([0u8; 4]); 2];
+    let mut parts = 0;
+    for part in text.split('.') {
+        let octal = part.len() > 1 && part.starts_with('0');
+        let longest = if octal { 4 } else { 3 };
+        if parts == 4
+            || !(1..=longest).contains(&part.len())
+            || !part.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        for (reading, radix) in readings.iter_mut().zip([10, if octal { 8 } else { 10 }]) {
+            let value = u8::from_str_radix(part, radix).ok();
+            *reading = reading.zip(value).map(|(mut octets, value)| {
+                octets[parts] = value;
+                octets
+            });
+        }
+        parts += 1;
+    }
+    if parts < 4 {
+        return None;
+    }
+    readings
+        .into_iter()
+        .flatten()
+        .filter_map(|octets| hidden_address(IpAddr::from(octets), own))
+        .min_by_key(|&shown| shown == NOT_CHECKED_ADDRESS)
+}
+
+/// A hardware address that starts `rest` (after `before`) as a whole word,
+/// in one of [`hardware_forms`]' ways, in any case: its length. Only one
+/// that stands alone: six groups in a longer run of them (a memory dump) are
+/// no hardware address.
+fn hardware_at(rest: &str, before: Option<char>) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    let hex = |i: usize| bytes.get(i).is_some_and(u8::is_ascii_hexdigit);
+    let grouped = |separator: u8, group: usize, groups: usize| {
+        let len = groups * (group + 1) - 1;
+        let fits = (0..len).all(|i| {
+            if (i + 1) % (group + 1) == 0 {
+                bytes.get(i) == Some(&separator)
+            } else {
+                hex(i)
+            }
+        });
+        let alone = before != Some(char::from(separator))
+            && !(bytes.get(len) == Some(&separator) && hex(len + 1));
+        (fits && alone).then_some(len)
+    };
+    let len = grouped(b'-', 2, 6)
+        .or_else(|| grouped(b':', 2, 6))
+        .or_else(|| grouped(b'.', 4, 3))
+        .or_else(|| (0..12).all(hex).then_some(12))?;
+    (!rest[len..].starts_with(char::is_alphanumeric)).then_some(len)
+}
+
+/// The longest IPv6 address that starts `text`, whatever follows it (a port,
+/// a dot, a dump): its length and value. One pass finds how far one can
+/// reach under the address grammar (eight ':' at most, one "::", none after
+/// the IPv4 part, three '.', four characters in a group, [`ADDRESS_MAX`] in
+/// all). Then two ends at most go to the parser: the one with an IPv4 part,
+/// taken whole as an IPv4 address alone is (the digits and three dots after
+/// the last ':'), and else the longest one without, before any '.', that
+/// has an address's groups: eight, or seven at most and "::". That one
+/// parses.
+fn v6_at(text: &str) -> Option<(usize, std::net::Ipv6Addr)> {
+    const NONE: usize = usize::MAX;
+    let (mut colons, mut dots, mut group, mut previous) = (0, 0, 0, 0u8);
+    // Where the second ':' of "::" is, the first '.', and the byte after the
+    // last ':'.
+    let (mut double, mut dot, mut last) = (NONE, NONE, 0);
+    let reach = text
+        .bytes()
+        .take(ADDRESS_MAX)
+        .enumerate()
+        .take_while(|&(at, b)| {
+            let more = match b {
+                b':' if colons < 8 && dot == NONE && !(previous == b':' && double != NONE) => {
+                    if previous == b':' {
+                        double = at;
+                    }
+                    colons += 1;
+                    group = 0;
+                    last = at + 1;
+                    true
+                }
+                b'.' if dots < 3 => {
+                    dot = dot.min(at);
+                    dots += 1;
+                    group = 0;
+                    true
+                }
+                _ => {
+                    group += 1;
+                    group <= 4 && b.is_ascii_hexdigit()
+                }
+            };
+            previous = b;
+            more
+        })
+        .count();
+    scanned(reach);
+    let bytes = text.as_bytes();
+    let ipv4 = bytes[last..reach]
+        .iter()
+        .take_while(|&&b| b.is_ascii_digit() || b == b'.')
+        .count();
+    let ipv4_part = &bytes[last..last + ipv4];
+    // After six groups, or "::".
+    if (double != NONE || colons == 6)
+        && ipv4_part.iter().filter(|&&b| b == b'.').count() == 3
+        && ipv4_part.last().is_some_and(u8::is_ascii_digit)
+    {
+        let end = last + ipv4;
+        scanned(end);
+        if let Ok(ip) = text[..end].parse() {
+            return Some((end, ip));
+        }
+    }
+    // Every ':' is before the first '.'. A "::" stands for one group at
+    // least, and leaves a field empty at the start or the end too.
+    let plain = dot.min(reach);
+    for end in (2..=plain).rev() {
+        if end < plain && bytes[end] == b':' {
+            colons -= 1;
+        }
+        let groups = if double < end {
+            colons - usize::from(double == 1) - usize::from(end == double + 1) <= 7
+        } else {
+            colons == 7
+        };
+        let ends = bytes[end - 1].is_ascii_hexdigit() || bytes[end - 2..end] == *b"::";
+        if groups && ends {
+            scanned(end);
+            if let Ok(ip) = text[..end].parse() {
+                return Some((end, ip));
+            }
+        }
+    }
+    None
+}
+
+/// The length of the longest of `names` (lower-case: names, or hardware
+/// addresses as written) that starts `rest` in any case and ends a word
+/// there.
+fn name_at(rest: &str, names: &[String]) -> Option<usize> {
+    names
+        .iter()
+        .filter_map(|name| folded_prefix(rest, name))
+        .filter(|&len| !rest[len..].starts_with(char::is_alphanumeric))
+        .max()
+}
+
+/// How much of `text` spells `lower` (lower-case) in any case, if it starts
+/// with it.
+fn folded_prefix(text: &str, lower: &str) -> Option<usize> {
+    let mut want = lower.chars().peekable();
+    for (i, c) in text.char_indices() {
+        if want.peek().is_none() {
+            return Some(i);
+        }
+        for l in c.to_lowercase() {
+            if want.next() != Some(l) {
+                return None;
+            }
+        }
+    }
+    want.peek().is_none().then_some(text.len())
+}
+
+/// This PC's names, every form ([`own_forms`]), read on the calling thread
+/// ([`own_names`]).
+static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+/// How many times [`NAMES`] was read.
+static NAME_READS: AtomicU8 = AtomicU8::new(0);
+/// This PC's adapters, read on a thread of their own ([`read_own_early`]).
+static ADAPTERS: OnceLock<Adapters> = OnceLock::new();
+/// How many reads of [`ADAPTERS`] failed.
+static ADAPTER_FAILURES: AtomicU8 = AtomicU8::new(0);
+/// Whether [`ADAPTERS`] was read again after a failed read.
+static ADAPTERS_AGAIN: AtomicBool = AtomicBool::new(false);
+
+/// What this PC goes by, as far as it is known now ([`own_with`]).
+fn own() -> Own<'static> {
+    own_with(
+        own_names(),
+        &ADAPTERS,
+        &ADAPTER_FAILURES,
+        &ADAPTERS_AGAIN,
+        read_adapters,
+    )
+}
+
+/// [`own_from`]. If the adapters' first read failed, the next call starts
+/// one more, with `read`, on a thread of its own: no call waits for it.
+fn own_with<'a>(
+    names: &'a [String],
+    adapters: &'static OnceLock<Adapters>,
+    failures: &'static AtomicU8,
+    again: &'static AtomicBool,
+    read: fn() -> Option<Adapters>,
+) -> Own<'a> {
+    let own = own_from(names, adapters);
+    if !own.adapters_read
+        && failures.load(Ordering::Relaxed) == 1
+        && !again.swap(true, Ordering::Relaxed)
+    {
+        let _ = read_early(adapters, failures, read);
+    }
+    own
+}
+
+/// What this PC goes by: `names`, and the adapters in `adapters` once they
+/// are read. Never waits: until the adapters are read (on a thread of their
+/// own, [`read_own_early`]), this PC's own addresses, networks and hardware
+/// addresses are not known, and the ranges still hold ([`hidden_address`]).
+fn own_from<'a>(names: &'a [String], adapters: &'a OnceLock<Adapters>) -> Own<'a> {
+    let adapters = adapters.get();
+    Own {
+        names,
+        addresses: adapters.map_or(&[], |a| a.addresses.as_slice()),
+        hardware: adapters.map_or(&[], |a| a.hardware.as_slice()),
+        adapters_read: adapters.is_some(),
+    }
+}
+
+/// This PC's names ([`names_in`]).
+fn own_names() -> &'static [String] {
+    names_in(&NAMES, &NAME_READS, read_names)
+}
+
+/// The names in `cell`, read by `read` on the calling thread if they are not
+/// yet: the read is cheap (0.1 to 0.3 ms in a debug test build on one PC)
+/// and loads no library, and no thread waits for another. A read that finds
+/// no name failed (Windows always gives a NetBIOS name): that call goes on
+/// without names ([`NOT_CHECKED`]), and the next call reads once more. If
+/// that finds none either, that is final, and one info line says so, naming
+/// nothing. `reads` counts the reads.
+fn names_in<'a>(
+    cell: &'a OnceLock<Vec<String>>,
+    reads: &AtomicU8,
+    read: fn() -> Vec<String>,
+) -> &'a [String] {
+    if let Some(names) = cell.get() {
+        return names;
+    }
+    let names = read();
+    let read_before = reads.fetch_add(1, Ordering::Relaxed) > 0;
+    if names.is_empty() && !read_before {
+        return &[];
+    }
+    let unread = names.is_empty();
+    if cell.set(names).is_ok() && unread {
+        tracing::info!(
+            "network: this PC's names could not be read; host names are \
+             logged as {NOT_CHECKED}, and the title's debug output is not \
+             cleared of names"
+        );
+    }
+    cell.get().map_or(&[], Vec::as_slice)
+}
+
+/// Reads this PC's names, and starts reading [`ADAPTERS`] on a thread of its
+/// own, once, while the title loads: the adapters take milliseconds (6 to
+/// 25 ms in debug test builds on one PC: they are many), and no title
+/// thread waits for them ([`own_from`]).
+fn read_own_early() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = own_names();
+        if read_early(&ADAPTERS, &ADAPTER_FAILURES, read_adapters).is_err() {
+            // No thread: read them here, while the title loads.
+            fill(&ADAPTERS, &ADAPTER_FAILURES, read_adapters);
+        }
+    });
+}
+
+/// [`fill`] on a thread of its own (made up in tests).
+fn read_early(
+    cell: &'static OnceLock<Adapters>,
+    failures: &'static AtomicU8,
+    read: fn() -> Option<Adapters>,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("leonida net: this PC's adapters".into())
+        .spawn(move || fill(cell, failures, read))
+}
+
+/// Fills `cell` with what `read` gives. Read first, then set: the cell holds
+/// only a finished read, and title threads only look ([`own_from`]), so none
+/// waits for it. `failures` counts the failed reads; the second is final and
+/// said once, naming nothing.
+fn fill(cell: &OnceLock<Adapters>, failures: &AtomicU8, read: fn() -> Option<Adapters>) {
+    match read() {
+        Some(adapters) => {
+            let _ = cell.set(adapters);
+        }
+        None if failures.fetch_add(1, Ordering::Relaxed) == 1 => tracing::info!(
+            "network: this PC's adapters could not be read; global IPv6 and \
+             public IPv4 addresses are logged as {NOT_CHECKED_ADDRESS}"
+        ),
+        None => {}
+    }
+}
+
+/// What this PC goes by, as far as it is known ([`own`]).
+#[derive(Clone, Copy, Default)]
+struct Own<'a> {
+    /// Every form of its name ([`own_forms`]).
+    names: &'a [String],
+    /// The unicast addresses on its adapters, an IPv4-mapped one as IPv4.
+    /// Loopback is left out: no secret, and never blocked.
+    addresses: &'a [IpAddr],
+    /// Every written form of its adapters' hardware addresses
+    /// ([`hardware_forms`]).
+    hardware: &'a [String],
+    /// Whether its adapters were read: until they are, its global IPv6
+    /// addresses are not known ([`hidden_address`]).
+    adapters_read: bool,
+}
+
+/// This PC's adapters ([`read_adapters`]).
+#[derive(Default)]
+struct Adapters {
+    addresses: Vec<IpAddr>,
+    hardware: Vec<String>,
+}
+
+impl Own<'_> {
+    /// `ip` is in one of this PC's own IPv6 networks: its first 64 bits are
+    /// those of one of this PC's own addresses. ([`hidden_address`] asks
+    /// after link-local addresses, whose network every link has.)
+    fn in_network(&self, ip: std::net::Ipv6Addr) -> bool {
+        self.addresses.iter().any(|own| match own {
+            IpAddr::V6(own) => own.segments()[..4] == ip.segments()[..4],
+            IpAddr::V4(_) => false,
+        })
+    }
+}
+
+/// This PC's NetBIOS, DNS host and fully-qualified DNS names, each also the
+/// physical machine's, every form ([`own_forms`]). What Windows cannot give
+/// is left out. The caller's last error is kept: a call that logs a line
+/// and goes on to the host must find it as it was.
+fn read_names() -> Vec<String> {
+    // SAFETY: no pointers.
+    let last_error = unsafe { GetLastError() };
+    let names = [
+        ComputerNameNetBIOS,
+        ComputerNameDnsHostname,
+        ComputerNameDnsFullyQualified,
+        ComputerNamePhysicalNetBIOS,
+        ComputerNamePhysicalDnsHostname,
+        ComputerNamePhysicalDnsFullyQualified,
+    ]
+    .into_iter()
+    .filter_map(computer_name)
+    .collect();
+    // SAFETY: no pointers.
+    unsafe { SetLastError(last_error) };
+    own_forms(names)
+}
+
+/// This PC's adapters' addresses and hardware addresses; nothing if they
+/// could not be read. The caller's last error is kept, as by [`read_names`].
+fn read_adapters() -> Option<Adapters> {
+    // SAFETY: no pointers.
+    let last_error = unsafe { GetLastError() };
+    let adapters = adapters();
+    // SAFETY: no pointers.
+    unsafe { SetLastError(last_error) };
+    adapters
+}
+
+/// Every way `addresses` (hardware addresses) are written, lower-case (they
+/// match in any case): `aa-bb-cc-dd-ee-ff`, `aa:bb:cc:dd:ee:ff`,
+/// `aabbccddeeff`, `aabb.ccdd.eeff`.
+fn hardware_forms(addresses: &[[u8; 6]]) -> Vec<String> {
+    addresses
+        .iter()
+        .flat_map(|mac| {
+            let [a, b, c, d, e, f] = mac.map(|byte| format!("{byte:02x}"));
+            [
+                format!("{a}-{b}-{c}-{d}-{e}-{f}"),
+                format!("{a}:{b}:{c}:{d}:{e}:{f}"),
+                format!("{a}{b}{c}{d}{e}{f}"),
+                format!("{a}{b}.{c}{d}.{e}{f}"),
+            ]
+        })
+        .collect()
+}
+
+/// One form of this PC's name.
+fn computer_name(form: COMPUTER_NAME_FORMAT) -> Option<String> {
+    let mut len = 0u32;
+    // SAFETY: no buffer: asks for the length, NUL included.
+    unsafe { GetComputerNameExW(form, std::ptr::null_mut(), &mut len) };
+    let mut buf = vec![0u16; len as usize];
+    // SAFETY: `buf` holds `len` characters.
+    let read = unsafe { GetComputerNameExW(form, buf.as_mut_ptr(), &mut len) } != 0;
+    // Once read, `len` leaves the NUL out.
+    let name = buf.get(..len as usize).filter(|_| read)?;
+    (!name.is_empty()).then(|| String::from_utf16_lossy(name))
+}
+
+/// Every form `names` can take in a destination: each name, the host part of
+/// a fully-qualified one, and that host with `.local` (multicast DNS);
+/// lower-case, without a trailing dot, never empty.
+fn own_forms(names: Vec<String>) -> Vec<String> {
+    let mut forms: Vec<String> = Vec::new();
+    for name in names {
+        let name = name.strip_suffix('.').unwrap_or(&name).to_lowercase();
+        let host = name.split('.').next().unwrap_or_default().to_owned();
+        if host.is_empty() {
+            continue;
+        }
+        let local = format!("{host}.local");
+        for form in [name, host, local] {
+            if !forms.contains(&form) {
+                forms.push(form);
+            }
+        }
+    }
+    forms
+}
+
+/// The unicast addresses on this PC's adapters, loopback left out, and
+/// their hardware addresses; nothing if they could not be read.
+fn adapters() -> Option<Adapters> {
+    type GetAdaptersAddresses =
+        extern "system" fn(u32, u32, *const c_void, *mut IP_ADAPTER_ADDRESSES_LH, *mut u32) -> u32;
+    let get = crate::host::function("iphlpapi.dll", "GetAdaptersAddresses")?;
+    // SAFETY: iphlpapi exports it with this signature.
+    let get = unsafe { std::mem::transmute::<usize, GetAdaptersAddresses>(get) };
+    let flags = GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_DNS_SERVER
+        | GAA_FLAG_SKIP_FRIENDLY_NAME
+        | GAA_FLAG_INCLUDE_ALL_INTERFACES;
+    let mut size = 16 * 1024u32;
+    // The list can grow between the call that sizes it and the next.
+    for _ in 0..4 {
+        // In u64s: the list is 8-byte aligned.
+        let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+        let list = buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        match get(
+            u32::from(AF_UNSPEC),
+            flags,
+            std::ptr::null(),
+            list,
+            &mut size,
+        ) {
+            ERROR_SUCCESS => return Some(adapters_in(list)),
+            // No adapter at all.
+            ERROR_NO_DATA => return Some(Adapters::default()),
+            ERROR_BUFFER_OVERFLOW => {}
+            _ => break,
+        }
+    }
+    None
+}
+
+/// The unicast addresses in a list of adapters `GetAdaptersAddresses` wrote,
+/// and the adapters' hardware addresses.
+fn adapters_in(list: *const IP_ADAPTER_ADDRESSES_LH) -> Adapters {
+    let mut addresses = Vec::new();
+    let mut hardware = Vec::new();
+    let mut adapter = list;
+    // SAFETY (both loops): lists the host wrote, ended by a null `Next`.
+    while let Some(a) = unsafe { adapter.as_ref() } {
+        let length = a.PhysicalAddressLength as usize;
+        if let Ok(mac) = <[u8; 6]>::try_from(a.PhysicalAddress.get(..length).unwrap_or_default())
+            && mac != [0; 6]
+            && !hardware.contains(&mac)
+        {
+            hardware.push(mac);
+        }
+        let mut unicast = a.FirstUnicastAddress.cast_const();
+        while let Some(u) = unsafe { unicast.as_ref() } {
+            let address = socket_addr(u.Address.lpSockaddr.cast(), u.Address.iSockaddrLength);
+            if let Some(ip) = address.map(|a| a.ip().to_canonical())
+                && !ip.is_loopback()
+                && !addresses.contains(&ip)
+            {
+                addresses.push(ip);
+            }
+            unicast = u.Next.cast_const();
+        }
+        adapter = a.Next.cast_const();
+    }
+    Adapters {
+        addresses,
+        hardware: hardware_forms(&hardware),
+    }
 }
 
 /// [`once`] with the record of what was listed given (a test's own in tests).
 fn note_in(listed: &Mutex<Listed>, what: &'static str, destination: String) {
+    // With a port, an address would slip past `shareable`. The message never
+    // shows the destination: it could be one.
+    debug_assert!(
+        !destination.contains(':') || destination.parse::<std::net::Ipv6Addr>().is_ok(),
+        "a destination is a host or an address, never one with a port"
+    );
+    let destination = shown_as(Destination::Host(destination), &own());
+    record(listed, what, destination);
+}
+
+/// [`once_kind`] with the record of what was listed given.
+fn note_kind_in(listed: &Mutex<Listed>, what: &'static str, kind: String) {
+    record(listed, what, shown_as(Destination::Kind(kind), &own()));
+}
+
+/// Logs `destination`, as it shows, for `what` the first time.
+fn record(listed: &Mutex<Listed>, what: &'static str, destination: String) {
     let note = listed
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -265,19 +1179,30 @@ fn host_in(text: &str) -> Option<String> {
         if !(port.is_empty() || port.strip_prefix(':').is_some_and(digits)) {
             return None;
         }
-        inside.parse::<std::net::Ipv6Addr>().ok()?.to_string()
+        ipv6_in(inside)?
     } else {
         match host_port.split(':').collect::<Vec<_>>()[..] {
             [host] => host.to_owned(),
             [host, port] if digits(port) => host.to_owned(),
             [_, _] => return None,
             // More than one colon: a bare IPv6 address, which has no port.
-            _ => host_port.parse::<std::net::Ipv6Addr>().ok()?.to_string(),
+            _ => ipv6_in(host_port)?,
         }
     };
     let host = host.strip_suffix('.').unwrap_or(&host);
     let name_like = |c: char| c.is_ascii_alphanumeric() || "-._:".contains(c);
     (!host.is_empty() && host.len() <= 253 && host.chars().all(name_like)).then(|| host.to_owned())
+}
+
+/// An IPv6 address without its zone (`%12`, `%25eth0` in a URL). Only a
+/// link-local address takes one: the log hides that address anyway
+/// ([`shareable_among`]). A zone on another address is not certain.
+fn ipv6_in(text: &str) -> Option<String> {
+    let (address, zone) = text
+        .split_once('%')
+        .map_or((text, None), |(address, zone)| (address, Some(zone)));
+    let ip = address.parse::<std::net::Ipv6Addr>().ok()?;
+    (zone.is_none() || ip.is_unicast_link_local()).then(|| ip.to_string())
 }
 
 /// A port number, or nothing.
@@ -796,7 +1721,7 @@ pub extern "system" fn WSALookupServiceBeginA(
         // SAFETY: a non-null lookup points to the caller's handle slot.
         unsafe { lookup.write(std::ptr::null_mut()) };
     }
-    once("name-space query blocked", "any".into());
+    once_kind("name-space query blocked", "any".into());
     wsa_error(WSASERVICE_NOT_FOUND);
     SOCKET_ERROR
 }
@@ -907,7 +1832,7 @@ pub extern "system" fn WinHttpOpen(
     flags: u32,
 ) -> Handle {
     if access != WINHTTP_ACCESS_TYPE_NO_PROXY {
-        once("HTTP proxy ignored", format!("access type {access}"));
+        once_kind("HTTP proxy ignored", format!("access type {access}"));
     }
     host!("winhttp.dll", "WinHttpOpen": extern "system" fn(*const u16, u32, *const u16, *const u16, u32) -> Handle)(
         agent,
@@ -926,7 +1851,7 @@ pub extern "system" fn WinHttpSetOption(
     len: u32,
 ) -> i32 {
     if option == WINHTTP_OPTION_PROXY {
-        once("HTTP proxy ignored", "WINHTTP_OPTION_PROXY".into());
+        once_kind("HTTP proxy ignored", "WINHTTP_OPTION_PROXY".into());
         return 1;
     }
     host!("winhttp.dll", "WinHttpSetOption": extern "system" fn(Handle, u32, *const c_void, u32) -> i32)(
@@ -936,7 +1861,7 @@ pub extern "system" fn WinHttpSetOption(
 
 /// Proxy auto-detection asks the network (DHCP, DNS, a PAC download).
 fn no_auto_proxy() -> u32 {
-    once("HTTP proxy auto-detection blocked", "WPAD/PAC".into());
+    once_kind("HTTP proxy auto-detection blocked", "WPAD/PAC".into());
     ERROR_WINHTTP_AUTODETECTION_FAILED
 }
 
@@ -1270,6 +2195,7 @@ fn ordinal(name: &'static str, f: usize) -> HleExport {
 }
 
 pub(crate) fn module() -> HleModule {
+    read_own_early();
     HleModule {
         name: "net",
         dlls: &["ws2_32.dll", "winhttp.dll"],
@@ -1318,6 +2244,7 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv6Addr;
     use std::sync::Arc;
 
     use tracing::span::{Attributes, Id, Record};
@@ -1328,45 +2255,74 @@ mod tests {
     /// One logged event: level, message, `destination` field.
     type Line = (tracing::Level, String, String);
 
-    /// Records every event on the thread it is the default for.
-    struct Capture(Arc<Mutex<Vec<Line>>>);
+    /// What a run logged.
+    #[derive(Clone, Default)]
+    struct Captured {
+        lines: Vec<Line>,
+        /// Every field of every event and span, the message too, as
+        /// (name, value).
+        fields: Vec<(String, String)>,
+    }
+
+    /// The fields of one event or span.
+    #[derive(Default)]
+    struct Fields {
+        message: String,
+        destination: String,
+        all: Vec<(String, String)>,
+    }
+
+    impl tracing::field::Visit for Fields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            let value = format!("{value:?}");
+            match field.name() {
+                "message" => self.message.clone_from(&value),
+                "destination" => self.destination.clone_from(&value),
+                _ => {}
+            }
+            self.all.push((field.name().into(), value));
+        }
+    }
+
+    /// Records every event and span field on the thread it is the default for.
+    struct Capture(Arc<Mutex<Captured>>);
+
+    impl Capture {
+        fn keep(&self, fields: Fields, level: Option<tracing::Level>) {
+            let mut captured = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(level) = level {
+                captured
+                    .lines
+                    .push((level, fields.message, fields.destination));
+            }
+            captured.fields.extend(fields.all);
+        }
+    }
 
     impl tracing::Subscriber for Capture {
         fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
             true
         }
 
-        fn new_span(&self, _: &Attributes<'_>) -> Id {
+        fn new_span(&self, span: &Attributes<'_>) -> Id {
+            let mut fields = Fields::default();
+            span.record(&mut fields);
+            self.keep(fields, None);
             Id::from_u64(1)
         }
 
-        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record(&self, _: &Id, values: &Record<'_>) {
+            let mut fields = Fields::default();
+            values.record(&mut fields);
+            self.keep(fields, None);
+        }
 
         fn record_follows_from(&self, _: &Id, _: &Id) {}
 
         fn event(&self, event: &tracing::Event<'_>) {
-            #[derive(Default)]
-            struct Fields(String, String);
-            impl tracing::field::Visit for Fields {
-                fn record_debug(
-                    &mut self,
-                    field: &tracing::field::Field,
-                    value: &dyn std::fmt::Debug,
-                ) {
-                    match field.name() {
-                        "message" => self.0 = format!("{value:?}"),
-                        "destination" => self.1 = format!("{value:?}"),
-                        _ => {}
-                    }
-                }
-            }
             let mut fields = Fields::default();
             event.record(&mut fields);
-            self.0.lock().unwrap_or_else(|e| e.into_inner()).push((
-                *event.metadata().level(),
-                fields.0,
-                fields.1,
-            ));
+            self.keep(fields, Some(*event.metadata().level()));
         }
 
         fn enter(&self, _: &Id) {}
@@ -1376,12 +2332,17 @@ mod tests {
 
     /// What `run` logs. `once` remembers destinations for the whole process,
     /// so every test uses names no other test uses.
-    fn logged(run: impl FnOnce()) -> Vec<Line> {
+    fn captured(run: impl FnOnce()) -> Captured {
         let _serial = crate::tracing_test_lock();
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        tracing::subscriber::with_default(Capture(lines.clone()), run);
-        let lines = lines.lock().unwrap_or_else(|e| e.into_inner());
-        lines.clone()
+        let captured = Arc::new(Mutex::new(Captured::default()));
+        tracing::subscriber::with_default(Capture(captured.clone()), run);
+        let captured = captured.lock().unwrap_or_else(|e| e.into_inner());
+        captured.clone()
+    }
+
+    /// The lines `run` logs (see [`captured`]).
+    fn logged(run: impl FnOnce()) -> Vec<Line> {
+        captured(run).lines
     }
 
     fn info(message: &str, destination: &str) -> Line {
@@ -1440,6 +2401,7 @@ mod tests {
 
     #[test]
     fn winsock_connect_off_the_machine_fails_and_logs_the_address_once_at_info() {
+        adapters_known();
         let lines = logged(|| {
             for port in [443, 80] {
                 let to = v4([192, 0, 2, 7], port);
@@ -1562,6 +2524,11 @@ mod tests {
             // Parameters are not part of the host.
             ("host.example.invalid;token=abc", "host.example.invalid"),
             ("http://host.example.invalid;p=1/x", "host.example.invalid"),
+            // A link-local address without its zone (the log then hides the
+            // address itself: `shareable`).
+            ("fe80::1%12", "fe80::1"),
+            ("[fe80::1%12]:443", "fe80::1"),
+            ("http://[FE80::1%25eth0]:80/x", "fe80::1"),
         ] {
             assert_eq!(host_of(given), host, "{given}");
         }
@@ -1607,8 +2574,10 @@ mod tests {
             "[2001:db8::7]x",
             "[2001:db8::7]:44a3",
             "[host.example.invalid]:443",
-            // An IPv6 address with a zone, and colons that are not one.
-            "fe80::1%12",
+            // A zone on an address that is not link-local, and colons that
+            // are not an address.
+            "2001:db8::7%12",
+            "[2001:db8::7%12]:443",
             "a:b:c",
             // A scheme that is not one.
             "ht tp://host.example.invalid/",
@@ -2054,16 +3023,18 @@ mod tests {
                 &format!("h{}.example.invalid", LISTED_MAX - 1)
             )
         );
-        let unlisted = |calls: u64| {
-            info(
-                &format!(
-                    "network: destinations past the first {LISTED_MAX} are not listed; \
-                     blocked calls to them so far: {calls}"
-                ),
-                "",
-            )
-        };
         assert_eq!(lines[LISTED_MAX..], [unlisted(1), unlisted(10)]);
+    }
+
+    /// The line that counts blocked calls past the cap.
+    fn unlisted(calls: u64) -> Line {
+        info(
+            &format!(
+                "network: destinations past the first {LISTED_MAX} are not listed; \
+                 blocked calls to them so far: {calls}"
+            ),
+            "",
+        )
     }
 
     #[test]
@@ -2151,6 +3122,2146 @@ mod tests {
                 None,
                 "GetProcAddress(cryptnet.dll, {name})"
             );
+        }
+    }
+
+    // This PC's own names and addresses. Players share their logs; these are
+    // private. The tests read them at run time and never print them.
+
+    /// What the log shows instead of this PC's own name or address, or a
+    /// link-local address: pinned here, as players read them.
+    const OWN_NAME_SHOWN: &str = "(this PC's name)";
+    const OWN_ADDRESS_SHOWN: &str = "(this PC's address)";
+    const LINK_LOCAL_SHOWN: &str = "(link-local address)";
+    const OWN_NETWORK_SHOWN: &str = "(this PC's network)";
+    const LOCAL_NETWORK_SHOWN: &str = "(local network address)";
+
+    /// This PC's own names, read here from Windows and not by the code under
+    /// test: every form Windows gives (NetBIOS, DNS host and fully qualified,
+    /// each also the physical machine's), the host part of a dotted one, and
+    /// `<host>.local`.
+    fn own_names_from_windows() -> Vec<String> {
+        use windows_sys::Win32::System::SystemInformation::{
+            ComputerNameDnsFullyQualified, ComputerNameDnsHostname, ComputerNameNetBIOS,
+            ComputerNamePhysicalDnsFullyQualified, ComputerNamePhysicalDnsHostname,
+            ComputerNamePhysicalNetBIOS, GetComputerNameExW,
+        };
+        let mut names: Vec<String> = Vec::new();
+        for form in [
+            ComputerNameNetBIOS,
+            ComputerNameDnsHostname,
+            ComputerNameDnsFullyQualified,
+            ComputerNamePhysicalNetBIOS,
+            ComputerNamePhysicalDnsHostname,
+            ComputerNamePhysicalDnsFullyQualified,
+        ] {
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            // SAFETY: `buf` holds `len` characters.
+            if unsafe { GetComputerNameExW(form, buf.as_mut_ptr(), &mut len) } == 0 {
+                continue;
+            }
+            let name = String::from_utf16_lossy(&buf[..len as usize]);
+            let host = name.split('.').next().unwrap_or_default().to_owned();
+            if host.is_empty() {
+                continue;
+            }
+            let local = format!("{host}.local");
+            for name in [name, host, local] {
+                if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                    names.push(name);
+                }
+            }
+        }
+        assert!(!names.is_empty(), "Windows gave no name for this PC");
+        names
+    }
+
+    /// The `names` that a blocked call logs as a host and that the guard
+    /// blocks without asking anything: none is loopback or an address. A name
+    /// with characters a host name cannot hold is logged as unclear, which
+    /// hides it too. At least one.
+    fn lookable(names: &[String]) -> Vec<String> {
+        let lookable: Vec<String> = names
+            .iter()
+            .filter(|n| host_of(n) != UNCLEAR && !loopback_name(n) && n.parse::<IpAddr>().is_err())
+            .cloned()
+            .collect();
+        assert!(!lookable.is_empty(), "no name of this PC reads as a host");
+        lookable
+    }
+
+    /// `name` as a caller may spell it: as given, in mixed case, in upper
+    /// case with a trailing dot, in mixed case with a trailing dot.
+    fn spellings(name: &str) -> [String; 4] {
+        let mixed: String = name
+            .chars()
+            .enumerate()
+            .map(|(i, c)| {
+                if i % 2 == 0 {
+                    c.to_ascii_uppercase()
+                } else {
+                    c.to_ascii_lowercase()
+                }
+            })
+            .collect();
+        let upper = name.to_ascii_uppercase();
+        [
+            name.to_owned(),
+            mixed.clone(),
+            format!("{upper}."),
+            format!("{mixed}."),
+        ]
+    }
+
+    /// The unicast addresses this PC holds, loopback aside, read here with
+    /// another call than the code under test makes.
+    fn own_addresses_from_windows() -> Vec<IpAddr> {
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            FreeMibTable, GetUnicastIpAddressTable, MIB_UNICASTIPADDRESS_ROW,
+            MIB_UNICASTIPADDRESS_TABLE,
+        };
+        use windows_sys::Win32::Networking::WinSock::{AF_UNSPEC, SOCKADDR_INET};
+        let mut table: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
+        // SAFETY: the host allocates the table; it is freed below.
+        assert_eq!(
+            unsafe { GetUnicastIpAddressTable(AF_UNSPEC, &mut table) },
+            0
+        );
+        // SAFETY: the table holds `NumEntries` rows.
+        let rows = unsafe {
+            std::slice::from_raw_parts(
+                (&raw const (*table).Table).cast::<MIB_UNICASTIPADDRESS_ROW>(),
+                (*table).NumEntries as usize,
+            )
+        };
+        let mut addresses = Vec::new();
+        for row in rows {
+            let len = size_of::<SOCKADDR_INET>() as i32;
+            if let Some(a) = socket_addr((&raw const row.Address).cast(), len) {
+                let ip = a.ip().to_canonical();
+                if !ip.is_loopback() && !addresses.contains(&ip) {
+                    addresses.push(ip);
+                }
+            }
+        }
+        // SAFETY: allocated by `GetUnicastIpAddressTable`, not used after.
+        unsafe { FreeMibTable(table.cast()) };
+        addresses
+    }
+
+    /// `text` with every secret in it (any ASCII case) as `<own>`, so that a
+    /// failing assertion never prints this PC's own names or addresses.
+    fn redacted(text: &str, secrets: &[String]) -> String {
+        let lower = text.to_ascii_lowercase();
+        let mut secrets: Vec<String> = secrets
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        let mut out = String::new();
+        let mut at = 0;
+        while let Some(c) = text[at..].chars().next() {
+            if let Some(secret) = secrets.iter().find(|s| lower[at..].starts_with(s.as_str())) {
+                out.push_str("<own>");
+                at += secret.len();
+            } else {
+                out.push(c);
+                at += c.len_utf8();
+            }
+        }
+        out
+    }
+
+    /// `assert_eq!` for logged lines that prints no secret.
+    fn assert_lines(got: &[Line], want: &[Line], secrets: &[String]) {
+        assert!(
+            got == want,
+            "logged {}\nwanted {want:?}",
+            redacted(&format!("{got:?}"), secrets)
+        );
+    }
+
+    /// No captured field holds a secret in any case, placeholders aside.
+    /// Messages are left to [`assert_lines`], which compares them whole.
+    fn assert_kept_out(captured: &Captured, secrets: &[String]) {
+        for (name, value) in &captured.fields {
+            let placeholder = [
+                OWN_NAME_SHOWN,
+                OWN_ADDRESS_SHOWN,
+                LINK_LOCAL_SHOWN,
+                OWN_NETWORK_SHOWN,
+                LOCAL_NETWORK_SHOWN,
+                NOT_CHECKED_SHOWN,
+                OWN_HARDWARE_SHOWN,
+            ]
+            .contains(&value.as_str());
+            if name == "message" || placeholder {
+                continue;
+            }
+            let value = value.to_lowercase();
+            for (i, secret) in secrets.iter().enumerate() {
+                assert!(
+                    !value.contains(&secret.to_lowercase()),
+                    "field `{name}` holds secret {i} (not printed)"
+                );
+            }
+        }
+    }
+
+    /// Every forward lookup of `name`: each fails with `WSAHOST_NOT_FOUND`
+    /// and leaves no result.
+    fn look_up(name: &str, label: &str) {
+        use std::ptr::{null, null_mut};
+
+        let ansi_name = std::ffi::CString::new(name).unwrap();
+        let wide_name = utf16(name);
+        let (ansi, wide) = (ansi_name.as_ptr(), wide_name.as_ptr());
+        let lookups: [(&str, &dyn Fn(*mut *mut c_void) -> i32); 4] = [
+            ("getaddrinfo", &|result| {
+                getaddrinfo(ansi, null(), null(), result)
+            }),
+            ("GetAddrInfoW", &|result| {
+                GetAddrInfoW(wide, null(), null(), result)
+            }),
+            ("GetAddrInfoExA", &|result| {
+                GetAddrInfoExA(
+                    ansi,
+                    null(),
+                    0,
+                    null(),
+                    null(),
+                    result,
+                    null(),
+                    null_mut(),
+                    null(),
+                    null_mut(),
+                )
+            }),
+            ("GetAddrInfoExW", &|result| {
+                GetAddrInfoExW(
+                    wide,
+                    null(),
+                    0,
+                    null(),
+                    null(),
+                    result,
+                    null(),
+                    null_mut(),
+                    null(),
+                    null_mut(),
+                )
+            }),
+        ];
+        for (via, lookup) in lookups {
+            let mut result = std::ptr::dangling_mut::<c_void>();
+            wsa_error(0);
+            assert_eq!(lookup(&mut result), WSAHOST_NOT_FOUND, "{label}, {via}");
+            assert!(result.is_null(), "{label}, {via}");
+            assert_eq!(wsa_last_error(), WSAHOST_NOT_FOUND, "{label}, {via}");
+        }
+        wsa_error(0);
+        assert!(gethostbyname(ansi).is_null(), "{label}, gethostbyname");
+        assert_eq!(
+            wsa_last_error(),
+            WSAHOST_NOT_FOUND,
+            "{label}, gethostbyname"
+        );
+        let mut buf = [0 as c_char; 1024];
+        wsa_error(0);
+        let task = WSAAsyncGetHostByName(null_mut(), 0, ansi, buf.as_mut_ptr(), buf.len() as i32);
+        assert!(task.is_null(), "{label}, WSAAsyncGetHostByName");
+        assert_eq!(
+            wsa_last_error(),
+            WSAHOST_NOT_FOUND,
+            "{label}, WSAAsyncGetHostByName"
+        );
+    }
+
+    /// `WinHttpConnect` to `server`: fails as for a server off the machine.
+    fn http_connect(server: &str, label: &str) {
+        let server = utf16(server);
+        // SAFETY: no pointers.
+        unsafe { SetLastError(0) };
+        let connection = WinHttpConnect(std::ptr::null_mut(), server.as_ptr(), 443, 0);
+        assert!(connection.is_null(), "{label}");
+        // SAFETY: no pointers.
+        let error = unsafe { GetLastError() };
+        assert_eq!(error, ERROR_WINHTTP_CANNOT_CONNECT, "{label}");
+    }
+
+    /// `WSAConnectByNameA` and `W` to `name` on no socket: both fail with
+    /// `error`.
+    fn connect_by_name(name: &str, error: i32, label: &str) {
+        use std::ptr::{null, null_mut};
+
+        let ansi = std::ffi::CString::new(name).unwrap();
+        let wide = utf16(name);
+        wsa_error(0);
+        let connected = WSAConnectByNameA(
+            INVALID_SOCKET,
+            ansi.as_ptr(),
+            null(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null(),
+            null_mut(),
+        );
+        assert_eq!(connected, 0, "{label}, A");
+        assert_eq!(wsa_last_error(), error, "{label}, A");
+        wsa_error(0);
+        let connected = WSAConnectByNameW(
+            INVALID_SOCKET,
+            wide.as_ptr(),
+            null(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null(),
+            null_mut(),
+        );
+        assert_eq!(connected, 0, "{label}, W");
+        assert_eq!(wsa_last_error(), error, "{label}, W");
+    }
+
+    /// A `sockaddr_in` or `sockaddr_in6` for `ip`, and its length.
+    fn sockaddr(ip: IpAddr, port: u16) -> ([u8; 28], i32) {
+        match ip {
+            IpAddr::V4(ip) => {
+                let mut a = [0u8; 28];
+                a[..16].copy_from_slice(&v4(ip.octets(), port));
+                (a, 16)
+            }
+            IpAddr::V6(ip) => (v6(ip.octets(), port), 28),
+        }
+    }
+
+    /// `connect`, `sendto` and `bind` to `ip` on no socket: each fails as
+    /// for an address off the machine.
+    fn winsock_to(ip: IpAddr, label: &str) {
+        let (to, len) = sockaddr(ip, 443);
+        wsa_error(0);
+        assert_eq!(
+            connect(INVALID_SOCKET, to.as_ptr(), len),
+            SOCKET_ERROR,
+            "{label}, connect"
+        );
+        assert_eq!(wsa_last_error(), WSAENETUNREACH, "{label}, connect");
+        wsa_error(0);
+        let sent = sendto(INVALID_SOCKET, [0u8].as_ptr(), 1, 0, to.as_ptr(), len);
+        assert_eq!(sent, SOCKET_ERROR, "{label}, sendto");
+        assert_eq!(wsa_last_error(), WSAENETUNREACH, "{label}, sendto");
+        wsa_error(0);
+        assert_eq!(
+            bind(INVALID_SOCKET, to.as_ptr(), len),
+            SOCKET_ERROR,
+            "{label}, bind"
+        );
+        assert_eq!(wsa_last_error(), WSAEADDRNOTAVAIL, "{label}, bind");
+    }
+
+    /// `gethostbyaddr` of `ip`: fails with `WSAHOST_NOT_FOUND`.
+    fn reverse_look_up(ip: IpAddr, label: &str) {
+        let (raw, kind) = match ip {
+            IpAddr::V4(ip) => (ip.octets().to_vec(), AF_INET),
+            IpAddr::V6(ip) => (ip.octets().to_vec(), AF_INET6),
+        };
+        wsa_error(0);
+        let host = gethostbyaddr(raw.as_ptr().cast(), raw.len() as i32, i32::from(kind));
+        assert!(host.is_null(), "{label}");
+        assert_eq!(wsa_last_error(), WSAHOST_NOT_FOUND, "{label}");
+    }
+
+    /// The title looks its own PC's name up. That stays blocked, as before;
+    /// the log shows a placeholder, since players share their logs and the
+    /// name is private. Every spelling of it is one destination; other names
+    /// are shown as they were.
+    #[test]
+    fn own_name_lookups_stay_blocked_and_show_a_placeholder() {
+        let names = own_names_from_windows();
+        // `localhost.localdomain` is not `localhost`: it is looked up, so
+        // blocked, and no secret.
+        let others = ["neighbour-lookup.example.invalid", "localhost.localdomain"];
+        let captured = captured(|| {
+            for (i, name) in lookable(&names).iter().enumerate() {
+                for (j, spelling) in spellings(name).iter().enumerate() {
+                    look_up(spelling, &format!("name {i}, spelling {j}"));
+                }
+            }
+            for other in others {
+                look_up(other, other);
+            }
+        });
+        let blocked = |destination| info("network: name lookup blocked", destination);
+        assert_lines(
+            &captured.lines,
+            &[
+                blocked(OWN_NAME_SHOWN),
+                blocked(others[0]),
+                blocked(others[1]),
+            ],
+            &names,
+        );
+        assert_kept_out(&captured, &names);
+    }
+
+    #[test]
+    fn own_name_http_connections_stay_blocked_and_show_a_placeholder() {
+        let names = own_names_from_windows();
+        let other = "neighbour-http.example.invalid";
+        let captured = captured(|| {
+            for (i, name) in lookable(&names).iter().enumerate() {
+                for (j, spelling) in spellings(name).iter().enumerate() {
+                    http_connect(spelling, &format!("name {i}, spelling {j}"));
+                }
+            }
+            http_connect(other, other);
+        });
+        let blocked = |destination| info("network: HTTP connection blocked", destination);
+        assert_lines(
+            &captured.lines,
+            &[blocked(OWN_NAME_SHOWN), blocked(other)],
+            &names,
+        );
+        assert_kept_out(&captured, &names);
+    }
+
+    #[test]
+    fn own_name_connects_by_name_stay_blocked_and_show_a_placeholder() {
+        let names = own_names_from_windows();
+        let other = "neighbour-connect.example.invalid";
+        let captured = captured(|| {
+            for (i, name) in lookable(&names).iter().enumerate() {
+                for (j, spelling) in spellings(name).iter().enumerate() {
+                    let label = format!("name {i}, spelling {j}");
+                    connect_by_name(spelling, WSAHOST_NOT_FOUND, &label);
+                }
+            }
+            connect_by_name(other, WSAHOST_NOT_FOUND, other);
+        });
+        let blocked = |destination| info("network: connect blocked", destination);
+        assert_lines(
+            &captured.lines,
+            &[blocked(OWN_NAME_SHOWN), blocked(other)],
+            &names,
+        );
+        assert_kept_out(&captured, &names);
+    }
+
+    #[test]
+    fn own_name_ldap_stores_stay_refused_and_show_a_placeholder() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        extern "system" fn host(
+            _: *const c_char,
+            _: u32,
+            _: usize,
+            _: u32,
+            _: *const c_void,
+        ) -> Handle {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            marker(0x99)
+        }
+        let open = |server: &str, label: &str| {
+            let url = utf16(&format!("ldap://{server}:389/CN=ca?cACertificate"));
+            // SAFETY: no pointers.
+            unsafe { SetLastError(0) };
+            let provider = CERT_STORE_PROV_LDAP_W.cast();
+            let store = open_store(host, provider, 0, 0, 0, url.as_ptr().cast());
+            assert!(store.is_null(), "{label}");
+            // SAFETY: no pointers.
+            assert_eq!(unsafe { GetLastError() }, ERROR_BAD_NET_RESP, "{label}");
+        };
+        let names = own_names_from_windows();
+        let other = "neighbour-ldap.example.invalid";
+        let captured = captured(|| {
+            for (i, name) in lookable(&names).iter().enumerate() {
+                for (j, spelling) in spellings(name).iter().enumerate() {
+                    open(spelling, &format!("name {i}, spelling {j}"));
+                }
+            }
+            open(other, other);
+        });
+        assert_eq!(
+            CALLS.load(Ordering::Relaxed),
+            0,
+            "the host's CertOpenStore ran"
+        );
+        let blocked = |destination| info("network: LDAP certificate store blocked", destination);
+        assert_lines(
+            &captured.lines,
+            &[blocked(OWN_NAME_SHOWN), blocked(other)],
+            &names,
+        );
+        assert_kept_out(&captured, &names);
+    }
+
+    /// Every spelling of this PC's name is one destination, also for the
+    /// cap: it takes one place in the list, not one per spelling.
+    #[test]
+    fn own_name_spellings_are_one_destination_under_the_cap() {
+        let names = own_names_from_windows();
+        let spelled: Vec<String> = lookable(&names).iter().flat_map(|n| spellings(n)).collect();
+        let listed = Mutex::new(Listed::default());
+        let captured = captured(|| {
+            for i in 0..LISTED_MAX - 2 {
+                note_in(&listed, "connect blocked", format!("c{i}.example.invalid"));
+            }
+            for spelling in &spelled {
+                note_in(&listed, "connect blocked", spelling.clone());
+            }
+            // The name took one place: one is left.
+            note_in(&listed, "connect blocked", "last.example.invalid".into());
+            note_in(&listed, "connect blocked", "past.example.invalid".into());
+        });
+        let blocked = |destination: &str| info("network: connect blocked", destination);
+        let want: Vec<Line> = (0..LISTED_MAX - 2)
+            .map(|i| blocked(&format!("c{i}.example.invalid")))
+            .chain([
+                blocked(OWN_NAME_SHOWN),
+                blocked("last.example.invalid"),
+                unlisted(1),
+            ])
+            .collect();
+        assert_lines(&captured.lines, &want, &names);
+    }
+
+    /// This PC's own addresses are as private as its name: blocked as before,
+    /// and shown as a placeholder wherever a log line would show them.
+    #[test]
+    fn own_addresses_stay_blocked_and_show_a_placeholder() {
+        adapters_known();
+        let addresses = own_addresses_from_windows();
+        assert!(
+            !addresses.is_empty(),
+            "this test needs an address on one of this PC's adapters"
+        );
+        let secrets: Vec<String> = addresses.iter().map(IpAddr::to_string).collect();
+        let other = IpAddr::from([192, 0, 2, 77]);
+        let captured = captured(|| {
+            for (i, &ip) in addresses.iter().enumerate() {
+                let label = format!("address {i}");
+                winsock_to(ip, &label);
+                reverse_look_up(ip, &label);
+                let server = match ip {
+                    IpAddr::V4(_) => ip.to_string(),
+                    IpAddr::V6(_) => format!("[{ip}]"),
+                };
+                http_connect(&server, &label);
+                connect_by_name(&ip.to_string(), WSAENETUNREACH, &label);
+            }
+            let (to, len) = sockaddr(other, 443);
+            assert_eq!(connect(INVALID_SOCKET, to.as_ptr(), len), SOCKET_ERROR);
+        });
+        assert_lines(
+            &captured.lines,
+            &[
+                info("network: connect blocked", OWN_ADDRESS_SHOWN),
+                info("network: datagram blocked", OWN_ADDRESS_SHOWN),
+                info("network: bind blocked", OWN_ADDRESS_SHOWN),
+                info("network: reverse lookup blocked", OWN_ADDRESS_SHOWN),
+                info("network: HTTP connection blocked", OWN_ADDRESS_SHOWN),
+                info("network: connect blocked", "192.0.2.77"),
+            ],
+            &secrets,
+        );
+        assert_kept_out(&captured, &secrets);
+    }
+
+    /// An IPv6 link-local address can carry the network card's hardware
+    /// address: any one, this PC's or not, with a zone or without, is shown
+    /// as a placeholder.
+    #[test]
+    fn link_local_addresses_show_a_placeholder_with_or_without_a_zone() {
+        adapters_known();
+        // Made up, in the form that carries a hardware address (EUI-64).
+        let link_local: Ipv6Addr = "fe80::2aa:bbff:fecc:ddee".parse().unwrap();
+        assert!(!own_addresses_from_windows().contains(&IpAddr::V6(link_local)));
+        let secrets = vec![link_local.to_string(), "bbff:fecc".into()];
+        let other = IpAddr::from("2001:db8::77".parse::<Ipv6Addr>().unwrap());
+        let captured = captured(|| {
+            winsock_to(IpAddr::V6(link_local), "link-local");
+            reverse_look_up(IpAddr::V6(link_local), "link-local");
+            // IPv4 link-local, one line with the IPv6 ones.
+            let v4_link_local = IpAddr::from([169, 254, 9, 9]);
+            winsock_to(v4_link_local, "IPv4 link-local");
+            reverse_look_up(v4_link_local, "IPv4 link-local");
+            http_connect("169.254.9.9", "IPv4 link-local");
+            for server in [
+                "fe80::2aa:bbff:fecc:ddee%12",
+                "[fe80::2aa:bbff:fecc:ddee%2512]",
+                "FE80::2AA:BBFF:FECC:DDEE",
+            ] {
+                http_connect(server, server);
+            }
+            // With a zone it is not an address to the guard: a name, blocked
+            // as one, as before.
+            connect_by_name("fe80::2aa:bbff:fecc:ddee%12", WSAHOST_NOT_FOUND, "zoned");
+            look_up("fe80::2aa:bbff:fecc:ddee%7", "zoned");
+            let (to, len) = sockaddr(other, 443);
+            assert_eq!(connect(INVALID_SOCKET, to.as_ptr(), len), SOCKET_ERROR);
+        });
+        assert_lines(
+            &captured.lines,
+            &[
+                info("network: connect blocked", LINK_LOCAL_SHOWN),
+                info("network: datagram blocked", LINK_LOCAL_SHOWN),
+                info("network: bind blocked", LINK_LOCAL_SHOWN),
+                info("network: reverse lookup blocked", LINK_LOCAL_SHOWN),
+                info("network: HTTP connection blocked", LINK_LOCAL_SHOWN),
+                info("network: name lookup blocked", LINK_LOCAL_SHOWN),
+                info("network: connect blocked", "2001:db8::77"),
+            ],
+            &secrets,
+        );
+        assert_kept_out(&captured, &secrets);
+    }
+
+    #[test]
+    fn own_names_are_matched_whole_in_any_case_with_one_trailing_dot() {
+        let own = Own {
+            hardware: &[],
+            adapters_read: true,
+            names: &own_forms(vec![
+                "DESK-EXAMPLE".into(),
+                "desk-example.corp.example.invalid".into(),
+            ]),
+            addresses: &[],
+        };
+        for (destination, shown) in [
+            ("desk-example", OWN_NAME_SHOWN),
+            ("Desk-Example.", OWN_NAME_SHOWN),
+            ("DESK-EXAMPLE.local", OWN_NAME_SHOWN),
+            ("desk-example.LOCAL.", OWN_NAME_SHOWN),
+            ("desk-example.corp.example.invalid", OWN_NAME_SHOWN),
+            ("DESK-EXAMPLE.CORP.EXAMPLE.INVALID.", OWN_NAME_SHOWN),
+            // Names under the host name are its too.
+            ("desk-example..", OWN_NAME_SHOWN),
+            ("desk-example.example.invalid", OWN_NAME_SHOWN),
+            ("desk-example.corp", OWN_NAME_SHOWN),
+            // Anything else is shown as given.
+            ("desk-example2", "desk-example2"),
+            ("my-desk-example", "my-desk-example"),
+            ("www.desk-example", "www.desk-example"),
+            ("corp.example.invalid", "corp.example.invalid"),
+            ("(host not clear)", "(host not clear)"),
+        ] {
+            assert_eq!(
+                shareable_among(destination.into(), &own),
+                shown,
+                "{destination}"
+            );
+        }
+        // Without a name read, a single-label name is not checked; an empty
+        // name is never one.
+        let unnamed = Own::default();
+        assert_eq!(
+            shareable_among("desk-example".into(), &unnamed),
+            NOT_CHECKED_SHOWN
+        );
+        assert_eq!(
+            own_forms(vec![String::new(), ".".into()]),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn own_and_link_local_addresses_are_hidden_and_others_shown() {
+        let own = Own {
+            hardware: &[],
+            adapters_read: true,
+            names: &[],
+            addresses: &[
+                IpAddr::from([192, 0, 2, 10]),
+                "2001:db8::10".parse().unwrap(),
+            ],
+        };
+        for (destination, shown) in [
+            ("192.0.2.10", OWN_ADDRESS_SHOWN),
+            ("::ffff:192.0.2.10", OWN_ADDRESS_SHOWN),
+            ("2001:DB8::10", OWN_ADDRESS_SHOWN),
+            ("[2001:db8::10]", OWN_ADDRESS_SHOWN),
+            ("fe80::1", LINK_LOCAL_SHOWN),
+            ("fe80::1%12", LINK_LOCAL_SHOWN),
+            ("[FE80::1%12]", LINK_LOCAL_SHOWN),
+            ("febf:ffff::1", LINK_LOCAL_SHOWN),
+            // In this PC's IPv6 network.
+            ("2001:db8::11", OWN_NETWORK_SHOWN),
+            // Other addresses, and the edges of fe80::/10.
+            ("192.0.2.11", "192.0.2.11"),
+            ("2001:db8:0:1::11", "2001:db8:0:1::11"),
+            ("fe7f::1", "fe7f::1"),
+            ("fec0::1", LOCAL_NETWORK_SHOWN),
+            ("0.0.0.0", "0.0.0.0"),
+        ] {
+            assert_eq!(
+                shareable_among(destination.into(), &own),
+                shown,
+                "{destination}"
+            );
+        }
+    }
+
+    /// Four numbers with leading zeros make an address to Windows, whose
+    /// `inet_addr` reads `010` as octal 8 and `0300` as 192: a destination
+    /// written so is judged as one, in both readings, as `scrub` judges it,
+    /// whether the adapters are read or not.
+    #[test]
+    fn destinations_with_leading_zeros_are_judged_as_addresses() {
+        let names = own_forms(vec!["DESK-EXAMPLE".into()]);
+        let addresses = [IpAddr::from([192, 0, 2, 10])];
+        let read = Own {
+            names: &names,
+            addresses: &addresses,
+            hardware: &[],
+            adapters_read: true,
+        };
+        let unread = Own {
+            adapters_read: false,
+            ..read
+        };
+        for (destination, shown, unread_shown) in [
+            ("192.168.001.005", LOCAL_NETWORK_SHOWN, LOCAL_NETWORK_SHOWN),
+            ("010.000.000.001", LOCAL_NETWORK_SHOWN, LOCAL_NETWORK_SHOWN),
+            // 12.0.0.1 as decimal numbers, 10.0.0.1 in octal.
+            ("012.000.000.001", LOCAL_NETWORK_SHOWN, LOCAL_NETWORK_SHOWN),
+            ("192.000.002.010", OWN_ADDRESS_SHOWN, OWN_ADDRESS_SHOWN),
+            (
+                "[192.168.001.005]",
+                LOCAL_NETWORK_SHOWN,
+                LOCAL_NETWORK_SHOWN,
+            ),
+            // Octal parts of four characters: 192.168.1.5, and 192.0.2.10.
+            ("0300.0250.1.5", LOCAL_NETWORK_SHOWN, LOCAL_NETWORK_SHOWN),
+            (
+                "0300.0250.001.005",
+                LOCAL_NETWORK_SHOWN,
+                LOCAL_NETWORK_SHOWN,
+            ),
+            ("0300.0250.01.05", LOCAL_NETWORK_SHOWN, LOCAL_NETWORK_SHOWN),
+            ("0300.0.02.012", OWN_ADDRESS_SHOWN, OWN_ADDRESS_SHOWN),
+            // Public in both readings, and no reading at all (256 in octal).
+            (
+                "001.002.003.004",
+                "001.002.003.004",
+                NOT_CHECKED_ADDRESS_SHOWN,
+            ),
+            ("0400.0.0.1", "0400.0.0.1", "0400.0.0.1"),
+        ] {
+            for (own, shown) in [(&read, shown), (&unread, unread_shown)] {
+                let got = shareable_among(destination.into(), own);
+                let read = own.adapters_read;
+                assert_eq!(got, shown, "{destination} (adapters read: {read})");
+            }
+        }
+    }
+
+    /// The names, addresses and hardware addresses are read from Windows,
+    /// and reading them keeps the caller's last error: a call that logs a
+    /// line and goes on to the host must find it as it was.
+    #[test]
+    fn this_pcs_names_and_adapters_are_read_keeping_the_last_error() {
+        const MARK: u32 = 0x2000_4321;
+        // SAFETY: no pointers.
+        unsafe { SetLastError(MARK) };
+        let names = read_names();
+        // SAFETY: no pointers.
+        assert_eq!(unsafe { GetLastError() }, MARK, "names");
+        // SAFETY: no pointers.
+        unsafe { SetLastError(MARK) };
+        let adapters = read_adapters().expect("adapters not read");
+        // SAFETY: no pointers.
+        assert_eq!(unsafe { GetLastError() }, MARK, "adapters");
+        for (i, name) in own_names_from_windows().iter().enumerate() {
+            assert!(names.contains(&name.to_lowercase()), "name {i} not read");
+        }
+        for (i, ip) in own_addresses_from_windows().iter().enumerate() {
+            assert!(adapters.addresses.contains(ip), "address {i} not read");
+        }
+        assert!(adapters.addresses.iter().all(|ip| !ip.is_loopback()));
+        let hardware = own_hardware_from_windows();
+        assert!(!hardware.is_empty(), "no network card on this PC");
+        for (i, &mac) in hardware.iter().enumerate() {
+            for form in written_hardware(mac) {
+                let form = form.to_lowercase();
+                assert!(
+                    adapters.hardware.contains(&form),
+                    "hardware address {i} not read"
+                );
+            }
+        }
+    }
+
+    /// The first 64 bits of an IPv6 address name the household's network
+    /// (the prefix the ISP gave the line): any address in one of this PC's
+    /// own IPv6 networks is hidden, a temporary address made after the read
+    /// or the router's included.
+    #[test]
+    fn addresses_in_this_pcs_ipv6_networks_are_hidden() {
+        let own = Own {
+            hardware: &[],
+            adapters_read: true,
+            names: &[],
+            addresses: &[
+                "2001:db8:1:2::10".parse().unwrap(),
+                "fd12:3456:789a:1::5".parse().unwrap(),
+                "fe80::abcd".parse().unwrap(),
+                IpAddr::from([192, 0, 2, 10]),
+            ],
+        };
+        for (destination, shown) in [
+            ("2001:db8:1:2::10", OWN_ADDRESS_SHOWN),
+            ("2001:db8:1:2::99", OWN_NETWORK_SHOWN),
+            ("2001:db8:1:2:aaaa:bbbb:cccc:dddd", OWN_NETWORK_SHOWN),
+            ("[2001:DB8:1:2::1]", OWN_NETWORK_SHOWN),
+            ("fd12:3456:789a:1::6", OWN_NETWORK_SHOWN),
+            // Other networks, and no network rule for IPv4.
+            ("2001:db8:1:3::10", "2001:db8:1:3::10"),
+            ("2001:db8:2:2::10", "2001:db8:2:2::10"),
+            // Another unique-local network: a local network's address.
+            ("fd12:3456:789a:2::5", LOCAL_NETWORK_SHOWN),
+            ("192.0.2.11", "192.0.2.11"),
+        ] {
+            assert_eq!(
+                shareable_among(destination.into(), &own),
+                shown,
+                "{destination}"
+            );
+        }
+    }
+
+    /// A name under one of this PC's host names (`<host>.lan`,
+    /// `<host>.home.arpa`, `<host>.<any domain>`) names this PC too.
+    #[test]
+    fn names_under_this_pcs_host_name_are_hidden() {
+        let own = Own {
+            hardware: &[],
+            adapters_read: true,
+            names: &own_forms(vec!["DESK-EXAMPLE".into()]),
+            addresses: &[],
+        };
+        for (destination, shown) in [
+            ("desk-example.lan", OWN_NAME_SHOWN),
+            ("Desk-Example.home.arpa.", OWN_NAME_SHOWN),
+            ("DESK-EXAMPLE.fritz.box", OWN_NAME_SHOWN),
+            ("desk-example.corp.example.invalid", OWN_NAME_SHOWN),
+            // The host name must be the whole first label.
+            ("desk-example2.lan", "desk-example2.lan"),
+            ("www.desk-example.lan", "www.desk-example.lan"),
+            ("lan.desk-example", "lan.desk-example"),
+        ] {
+            assert_eq!(
+                shareable_among(destination.into(), &own),
+                shown,
+                "{destination}"
+            );
+        }
+    }
+
+    /// The rules for names and addresses, on made-up names that do not
+    /// depend on this machine.
+    #[test]
+    fn own_name_and_address_rules_hold_without_this_machine() {
+        // A fully-qualified name alone still gives the host name.
+        let fqdn_only = Own {
+            hardware: &[],
+            adapters_read: true,
+            names: &own_forms(vec!["desk-example.corp.example.invalid".into()]),
+            addresses: &[],
+        };
+        for destination in [
+            "desk-example",
+            "DESK-EXAMPLE.",
+            "desk-example.corp.example.invalid",
+        ] {
+            let shown = shareable_among(destination.into(), &fqdn_only);
+            assert_eq!(shown, OWN_NAME_SHOWN, "{destination}");
+        }
+        // A name given with a trailing dot.
+        let dotted = Own {
+            hardware: &[],
+            adapters_read: true,
+            names: &own_forms(vec!["DESK-EXAMPLE.".into()]),
+            addresses: &[],
+        };
+        for destination in ["desk-example", "Desk-Example."] {
+            let shown = shareable_among(destination.into(), &dotted);
+            assert_eq!(shown, OWN_NAME_SHOWN, "{destination}");
+        }
+        // This PC's own link-local address is its address first.
+        let link_local = Own {
+            hardware: &[],
+            adapters_read: true,
+            names: &[],
+            addresses: &["fe80::abcd".parse().unwrap()],
+        };
+        for (destination, shown) in [
+            ("fe80::abcd", OWN_ADDRESS_SHOWN),
+            ("fe80::abcd%3", OWN_ADDRESS_SHOWN),
+            ("fe80::abce", LINK_LOCAL_SHOWN),
+        ] {
+            let got = shareable_among(destination.into(), &link_local);
+            assert_eq!(got, shown, "{destination}");
+        }
+    }
+
+    /// A destination never carries a port: a log site that passes one would
+    /// slip an address past [`shareable_among`], so debug builds refuse it.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn destinations_with_a_port_are_refused_in_debug_builds() {
+        let _serial = crate::tracing_test_lock();
+        for destination in [
+            "192.0.2.10:443",
+            "[2001:db8::1]:443",
+            "host.example.invalid:443",
+        ] {
+            let listed = Mutex::new(Listed::default());
+            let noted = std::panic::catch_unwind(|| {
+                note_in(&listed, "connect blocked", destination.into());
+            });
+            assert!(noted.is_err(), "{destination} was taken");
+        }
+        let listed = Mutex::new(Listed::default());
+        for destination in [
+            "host.example.invalid",
+            "192.0.2.10",
+            "2001:db8::1",
+            "(host not clear)",
+            "access type 3",
+        ] {
+            note_in(&listed, "connect blocked", destination.into());
+        }
+    }
+
+    /// The title's debug output goes to the log and to crash reports, both
+    /// shared: this PC's name and addresses never reach either.
+    #[test]
+    fn title_debug_output_hides_this_pcs_name_and_addresses() {
+        use crate::modules::kernel::{OutputDebugStringA, OutputDebugStringW};
+
+        adapters_known();
+        let names = own_names_from_windows();
+        let addresses = own_addresses_from_windows();
+        let hardware = own_hardware_from_windows();
+        let mut secrets = names.clone();
+        secrets.extend(addresses.iter().map(IpAddr::to_string));
+        secrets.extend(hardware.iter().flat_map(|&mac| written_hardware(mac)));
+        secrets.push("fe80::2aa:bbff:fecc:ddee".into());
+        let mut said = Vec::new();
+        let mut want = Vec::new();
+        for name in lookable(&names) {
+            for spelling in spellings(&name) {
+                let dot = if spelling.ends_with('.') { "." } else { "" };
+                said.push(format!("boot on {spelling} done"));
+                want.push(format!("boot on {OWN_NAME_SHOWN}{dot} done"));
+            }
+        }
+        for ip in &addresses {
+            // An IPv6 address takes brackets before a port, as written.
+            let (open, close) = if ip.is_ipv6() { ("[", "]") } else { ("", "") };
+            let upper = ip.to_string().to_uppercase();
+            said.push(format!("bound to {open}{ip}{close}:3074, {upper}"));
+            want.push(format!(
+                "bound to {open}{OWN_ADDRESS_SHOWN}{close}:3074, {OWN_ADDRESS_SHOWN}"
+            ));
+        }
+        for &mac in &hardware {
+            let [dashes, colons, bare, dots] = written_hardware(mac);
+            said.push(format!("nic {dashes} / {colons} / {bare} / {dots}."));
+            let hw = OWN_HARDWARE_SHOWN;
+            want.push(format!("nic {hw} / {hw} / {hw} / {hw}."));
+        }
+        said.push("peer fe80::2aa:bbff:fecc:ddee%12.".into());
+        want.push(format!("peer {LINK_LOCAL_SHOWN}."));
+        let captured = captured(|| {
+            for text in &said {
+                let ansi = std::ffi::CString::new(format!("{text}\n")).unwrap();
+                OutputDebugStringA(ansi.as_ptr().cast());
+                OutputDebugStringW(utf16(&format!("{text}\r\n")).as_ptr());
+            }
+        });
+        let want: Vec<Line> = want
+            .iter()
+            .flat_map(|line| [line, line])
+            .map(|line| (tracing::Level::INFO, line.clone(), String::new()))
+            .collect();
+        assert_lines(&captured.lines, &want, &secrets);
+        assert_kept_out(&captured, &secrets);
+    }
+
+    /// Times the reads of this PC's names (on the calling thread) and
+    /// adapters (on a thread of their own). By hand: `cargo test -p
+    /// leonida-hle --lib -- --ignored --nocapture the_reads_are_timed`.
+    #[test]
+    #[ignore = "a timing, not a check"]
+    fn the_reads_are_timed() {
+        fn timed<T>(what: &str, read: fn() -> T) {
+            let mut took: Vec<std::time::Duration> = (0..20)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    std::hint::black_box(read());
+                    start.elapsed()
+                })
+                .collect();
+            let first = took[0];
+            took.sort();
+            eprintln!(
+                "{what}: first {first:?}, then min {:?}, median {:?}, max {:?} over {} reads",
+                took[0],
+                took[took.len() / 2],
+                took[took.len() - 1],
+                took.len()
+            );
+        }
+        timed("read_names", read_names);
+        timed("read_adapters", read_adapters);
+    }
+
+    #[test]
+    fn scrub_hides_this_pcs_names_and_addresses_in_free_text() {
+        let own = Own {
+            hardware: &[],
+            adapters_read: true,
+            names: &own_forms(vec![
+                "DESK-EXAMPLE".into(),
+                "desk-example.corp.example.invalid".into(),
+            ]),
+            addresses: &[
+                IpAddr::from([192, 0, 2, 10]),
+                "2001:db8:1:2::10".parse().unwrap(),
+                "fe80::abcd".parse().unwrap(),
+            ],
+        };
+        for (text, scrubbed) in [
+            ("DESK-EXAMPLE says hi", "(this PC's name) says hi"),
+            ("on desk-example.", "on (this PC's name)."),
+            (
+                "host=Desk-Example.Corp.Example.Invalid;",
+                "host=(this PC's name);",
+            ),
+            ("desk-example.local:5353", "(this PC's name):5353"),
+            ("\\\\DESK-EXAMPLE\\share", "\\\\(this PC's name)\\share"),
+            ("desk-example.lan", "(this PC's name).lan"),
+            ("from 192.0.2.10:443", "from (this PC's address):443"),
+            ("v6 [2001:DB8:1:2::10]:443", "v6 [(this PC's address)]:443"),
+            ("mapped ::ffff:192.0.2.10.", "mapped (this PC's address)."),
+            (
+                "peer 2001:db8:1:2::99, router",
+                "peer (this PC's network), router",
+            ),
+            ("gateway 192.168.1.1.", "gateway (local network address)."),
+            ("auto 169.254.3.4", "auto (link-local address)"),
+            (
+                "ll fe80::1%12 own fe80::abcd",
+                "ll (link-local address) own (this PC's address)",
+            ),
+        ] {
+            assert_eq!(scrub_among(text, &own), scrubbed, "{text}");
+        }
+        // A name given with a trailing dot: a dot after it stays the text's.
+        let dotted = Own {
+            hardware: &[],
+            adapters_read: true,
+            names: &own_forms(vec!["DESK-EXAMPLE.".into()]),
+            addresses: &[],
+        };
+        let scrubbed = scrub_among("on Desk-Example. ok", &dotted);
+        assert_eq!(scrubbed, "on (this PC's name). ok");
+        // Whole words only, and runs with no hidden address in them; the
+        // rest stays as it is.
+        for text in [
+            "desk-example2 and my_desk-exampleX and xdesk-example",
+            "192.0.2.99, version 10.0.26300.1",
+            "peer 2001:db8:1:3::99 at 12:30:45",
+            "172.32.0.1 and 127.0.0.1",
+            "nothing here",
+            "",
+        ] {
+            let scrubbed = scrub_among(text, &own);
+            assert!(matches!(scrubbed, Cow::Borrowed(t) if t == text), "{text}");
+        }
+    }
+
+    /// What a crash report keeps of the title's debug output is scrubbed
+    /// as the log line is.
+    #[test]
+    fn kept_title_output_is_scrubbed_too() {
+        static KEPT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        fn keep(line: &str) {
+            KEPT.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(line.to_owned());
+        }
+        let names = own_names_from_windows();
+        let name = lookable(&names).swap_remove(0).to_uppercase();
+        let text = format!("  host {name} peer fe80::2aa:bbff:fecc:ddee \r\n");
+        let captured = captured(|| crate::modules::kernel::title_said_to(&text, keep));
+        let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let want = format!("host {OWN_NAME_SHOWN} peer {LINK_LOCAL_SHOWN}");
+        assert!(
+            kept == [want.clone()],
+            "kept {}",
+            redacted(&format!("{kept:?}"), &names)
+        );
+        let logged = (tracing::Level::INFO, format!("  {want}"), String::new());
+        assert_lines(&captured.lines, &[logged], &names);
+    }
+
+    /// Link-local addresses (IPv4 169.254.0.0/16 too) and local-network
+    /// addresses (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, fc00::/7) are
+    /// hidden whoever holds them; this PC's own show as its address.
+    /// Loopback stays shown.
+    #[test]
+    fn link_local_and_local_network_addresses_are_hidden() {
+        let own = Own {
+            hardware: &[],
+            adapters_read: true,
+            names: &[],
+            addresses: &[
+                IpAddr::from([192, 168, 1, 20]),
+                IpAddr::from([169, 254, 7, 7]),
+                "fd00::20".parse().unwrap(),
+            ],
+        };
+        for (destination, shown) in [
+            // IPv4 link-local, and its edges.
+            ("169.254.0.0", LINK_LOCAL_SHOWN),
+            ("169.254.255.255", LINK_LOCAL_SHOWN),
+            ("::ffff:169.254.1.2", LINK_LOCAL_SHOWN),
+            ("169.253.255.255", "169.253.255.255"),
+            ("169.255.0.0", "169.255.0.0"),
+            // Local networks, and their edges.
+            ("10.0.0.0", LOCAL_NETWORK_SHOWN),
+            ("10.255.255.255", LOCAL_NETWORK_SHOWN),
+            ("9.255.255.255", "9.255.255.255"),
+            ("11.0.0.0", "11.0.0.0"),
+            ("172.16.0.0", LOCAL_NETWORK_SHOWN),
+            ("172.31.255.255", LOCAL_NETWORK_SHOWN),
+            ("172.15.255.255", "172.15.255.255"),
+            ("172.32.0.0", "172.32.0.0"),
+            ("192.168.0.0", LOCAL_NETWORK_SHOWN),
+            ("192.168.255.255", LOCAL_NETWORK_SHOWN),
+            ("192.167.255.255", "192.167.255.255"),
+            ("192.169.0.0", "192.169.0.0"),
+            ("::ffff:10.1.2.3", LOCAL_NETWORK_SHOWN),
+            ("::ffff:172.16.0.1", LOCAL_NETWORK_SHOWN),
+            ("::FFFF:192.168.1.1", LOCAL_NETWORK_SHOWN),
+            ("fc00::", LOCAL_NETWORK_SHOWN),
+            (
+                "fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+                LOCAL_NETWORK_SHOWN,
+            ),
+            (
+                "fbff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+                "fbff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            ),
+            ("fe00::1", "fe00::1"),
+            // This PC's own win.
+            ("192.168.1.20", OWN_ADDRESS_SHOWN),
+            ("::ffff:192.168.1.20", OWN_ADDRESS_SHOWN),
+            ("169.254.7.7", OWN_ADDRESS_SHOWN),
+            ("fd00::20", OWN_ADDRESS_SHOWN),
+            ("192.168.1.21", LOCAL_NETWORK_SHOWN),
+            // Loopback, as before.
+            ("127.0.0.1", "127.0.0.1"),
+            ("::1", "::1"),
+        ] {
+            assert_eq!(
+                shareable_among(destination.into(), &own),
+                shown,
+                "{destination}"
+            );
+        }
+    }
+
+    /// Local-network addresses that are not this PC's, at the log sites.
+    #[test]
+    fn local_network_addresses_show_a_placeholder() {
+        let made_up: [IpAddr; 4] = [
+            IpAddr::from([10, 250, 251, 252]),
+            IpAddr::from([172, 31, 250, 1]),
+            IpAddr::from([192, 168, 254, 253]),
+            "fdfe:dcba:9876:5432::1".parse().unwrap(),
+        ];
+        let own = own_addresses_from_windows();
+        assert!(made_up.iter().all(|ip| !own.contains(ip)));
+        let secrets: Vec<String> = made_up.iter().map(IpAddr::to_string).collect();
+        let captured = captured(|| {
+            for (i, ip) in made_up.into_iter().enumerate() {
+                let label = format!("address {i}");
+                winsock_to(ip, &label);
+                reverse_look_up(ip, &label);
+                let server = match ip {
+                    IpAddr::V4(_) => ip.to_string(),
+                    IpAddr::V6(_) => format!("[{ip}]"),
+                };
+                http_connect(&server, &label);
+            }
+        });
+        let blocked = |what: &str| info(&format!("network: {what}"), LOCAL_NETWORK_SHOWN);
+        assert_lines(
+            &captured.lines,
+            &[
+                blocked("connect blocked"),
+                blocked("datagram blocked"),
+                blocked("bind blocked"),
+                blocked("reverse lookup blocked"),
+                blocked("HTTP connection blocked"),
+            ],
+            &secrets,
+        );
+        assert_kept_out(&captured, &secrets);
+    }
+
+    /// The adapters take milliseconds to read (they are many): they are read
+    /// on a thread of their own.
+    #[test]
+    fn this_pcs_adapters_are_read_on_a_thread_of_their_own() {
+        static ADAPTERS_HERE: OnceLock<Adapters> = OnceLock::new();
+        static READ_ON: Mutex<Option<String>> = Mutex::new(None);
+        static FAILURES: AtomicU8 = AtomicU8::new(0);
+        fn read() -> Option<Adapters> {
+            let name = std::thread::current().name().map(str::to_owned);
+            *READ_ON.lock().unwrap_or_else(|e| e.into_inner()) = name;
+            Some(Adapters::default())
+        }
+        let reader = read_early(&ADAPTERS_HERE, &FAILURES, read).expect("no thread");
+        reader.join().unwrap();
+        assert!(ADAPTERS_HERE.get().is_some(), "nothing read");
+        let read_on = READ_ON.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(read_on.as_deref(), Some("leonida net: this PC's adapters"));
+    }
+
+    /// A title thread never waits for the adapters' reader: until it is
+    /// done, this PC's own addresses are not known, and the ranges still
+    /// hold.
+    #[test]
+    fn a_title_thread_never_waits_for_the_adapters() {
+        use std::sync::atomic::AtomicBool;
+
+        static ADAPTERS_HERE: OnceLock<Adapters> = OnceLock::new();
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        static RELEASE: AtomicBool = AtomicBool::new(false);
+        static FAILURES: AtomicU8 = AtomicU8::new(0);
+        fn slow() -> Option<Adapters> {
+            STARTED.store(true, Ordering::SeqCst);
+            while !RELEASE.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Some(Adapters {
+                addresses: vec![IpAddr::from([192, 0, 2, 10])],
+                hardware: Vec::new(),
+            })
+        }
+        let reader = read_early(&ADAPTERS_HERE, &FAILURES, slow).expect("no thread");
+        while !STARTED.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let (answer, answered) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let own = own_from(&[], &ADAPTERS_HERE);
+            let _ = answer.send(own.addresses.len());
+        });
+        let during = answered.recv_timeout(std::time::Duration::from_secs(2));
+        RELEASE.store(true, Ordering::SeqCst);
+        reader.join().unwrap();
+        assert_eq!(during, Ok(0), "waited for the reader");
+        let after = own_from(&[], &ADAPTERS_HERE);
+        assert_eq!(after.addresses, [IpAddr::from([192, 0, 2, 10])]);
+    }
+
+    /// What a log line shows for a single-label name while this PC's names
+    /// could not be read.
+    const NOT_CHECKED_SHOWN: &str = "(name not checked)";
+
+    /// A destination with a port is judged, and shown, without it: in
+    /// release builds too, where the port assertion is gone.
+    #[test]
+    fn ports_are_stripped_before_the_destination_is_judged() {
+        for (given, host) in [
+            ("192.168.1.5:80", "192.168.1.5"),
+            ("192.0.2.5:80", "192.0.2.5"),
+            ("[fe80::1]:443", "fe80::1"),
+            ("[2001:db8::1]", "2001:db8::1"),
+            ("host.example.invalid:443", "host.example.invalid"),
+            ("host.example.invalid:", "host.example.invalid"),
+            // No port: as given.
+            ("2001:db8::1", "2001:db8::1"),
+            ("fe80::1%12", "fe80::1%12"),
+            ("host.example.invalid", "host.example.invalid"),
+            ("host:8o", "host:8o"),
+            ("(host not clear)", "(host not clear)"),
+        ] {
+            assert_eq!(without_port(given), host, "{given}");
+        }
+        let own = Own {
+            hardware: &[],
+            adapters_read: true,
+            names: &own_forms(vec!["DESK-EXAMPLE".into()]),
+            addresses: &[IpAddr::from([192, 0, 2, 10])],
+        };
+        for (destination, shown) in [
+            ("192.168.1.5:80", LOCAL_NETWORK_SHOWN),
+            ("[fe80::1]:443", LINK_LOCAL_SHOWN),
+            ("192.0.2.10:3074", OWN_ADDRESS_SHOWN),
+            ("desk-example:443", OWN_NAME_SHOWN),
+            ("Desk-Example.lan:80", OWN_NAME_SHOWN),
+            // Shown, without the port.
+            ("192.0.2.5:80", "192.0.2.5"),
+            ("host.example.invalid:443", "host.example.invalid"),
+        ] {
+            assert_eq!(
+                shareable_among(destination.into(), &own),
+                shown,
+                "{destination}"
+            );
+        }
+    }
+
+    /// While this PC's names could not be read, a host name is not shown:
+    /// a bare computer name is one label, and its dotted forms start with
+    /// it. Kinds of request and placeholders are. Nothing read: the ranges
+    /// still hold, a global IPv6 address is not checked, IPv4 is shown.
+    #[test]
+    fn names_are_not_checked_while_this_pcs_names_are_unread() {
+        let unread = Own::default();
+        for (destination, shown) in [
+            ("desk-example", NOT_CHECKED_SHOWN),
+            ("DESK-EXAMPLE.", NOT_CHECKED_SHOWN),
+            ("desk-example:443", NOT_CHECKED_SHOWN),
+            ("another_pc", NOT_CHECKED_SHOWN),
+            ("desk-example.lan", NOT_CHECKED_SHOWN),
+            ("www.example.invalid", NOT_CHECKED_SHOWN),
+            // Kinds of request and placeholders, as today.
+            ("(host not clear)", "(host not clear)"),
+            ("access type 3", "access type 3"),
+            ("WPAD/PAC", "WPAD/PAC"),
+            // Addresses: the ranges need no read; the rest is shown.
+            ("192.168.1.5", LOCAL_NETWORK_SHOWN),
+            ("169.254.1.1", LINK_LOCAL_SHOWN),
+            ("fe80::1", LINK_LOCAL_SHOWN),
+            ("192.0.2.7", NOT_CHECKED_ADDRESS_SHOWN),
+            ("2001:db8::7", NOT_CHECKED_ADDRESS_SHOWN),
+        ] {
+            assert_eq!(
+                shareable_among(destination.into(), &unread),
+                shown,
+                "{destination}"
+            );
+        }
+        // Once read, names are checked as usual.
+        let read = Own {
+            hardware: &[],
+            adapters_read: true,
+            names: &own_forms(vec!["DESK-EXAMPLE".into()]),
+            addresses: &[],
+        };
+        for (destination, shown) in [
+            ("desk-example", OWN_NAME_SHOWN),
+            ("another-pc", "another-pc"),
+            ("desk-example.lan", OWN_NAME_SHOWN),
+        ] {
+            assert_eq!(
+                shareable_among(destination.into(), &read),
+                shown,
+                "{destination}"
+            );
+        }
+    }
+
+    /// A read that finds no name failed (Windows always gives a NetBIOS
+    /// name): that call goes on without names, and the next call reads once
+    /// more. If that finds none either, it is final, and one info line says
+    /// so, naming nothing.
+    #[test]
+    fn a_failed_read_is_tried_once_more_on_the_next_call_and_said_once() {
+        use std::sync::atomic::AtomicUsize;
+
+        static NEVER: OnceLock<Vec<String>> = OnceLock::new();
+        static NEVER_TRIES: AtomicU8 = AtomicU8::new(0);
+        static NEVER_READS: AtomicUsize = AtomicUsize::new(0);
+        fn never() -> Vec<String> {
+            NEVER_READS.fetch_add(1, Ordering::Relaxed);
+            Vec::new()
+        }
+        let lines = logged(|| {
+            for call in 1..=3 {
+                assert!(names_in(&NEVER, &NEVER_TRIES, never).is_empty());
+                let reads = NEVER_READS.load(Ordering::Relaxed);
+                assert_eq!(reads, call.min(2), "reads after call {call}");
+            }
+        });
+        assert_eq!(
+            lines,
+            [info(
+                "network: this PC's names could not be read; host names are \
+                 logged as (name not checked), and the title's debug output is \
+                 not cleared of names",
+                ""
+            )]
+        );
+
+        static LATE: OnceLock<Vec<String>> = OnceLock::new();
+        static LATE_TRIES: AtomicU8 = AtomicU8::new(0);
+        static LATE_READS: AtomicUsize = AtomicUsize::new(0);
+        fn late() -> Vec<String> {
+            match LATE_READS.fetch_add(1, Ordering::Relaxed) {
+                0 => Vec::new(),
+                _ => own_forms(vec!["DESK-EXAMPLE".into()]),
+            }
+        }
+        let names = own_forms(vec!["DESK-EXAMPLE".into()]);
+        let lines = logged(|| {
+            assert!(names_in(&LATE, &LATE_TRIES, late).is_empty(), "call 1");
+            assert_eq!(names_in(&LATE, &LATE_TRIES, late), names, "call 2");
+            assert_eq!(names_in(&LATE, &LATE_TRIES, late), names, "call 3");
+        });
+        assert_eq!(LATE_READS.load(Ordering::Relaxed), 2, "reads");
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    /// Carrier-grade NAT (100.64.0.0/10) and old site-local IPv6
+    /// (fec0::/10) are local networks too.
+    #[test]
+    fn carrier_grade_nat_and_site_local_addresses_are_local_network() {
+        let own = Own {
+            hardware: &[],
+            adapters_read: true,
+            names: &own_forms(vec!["DESK-EXAMPLE".into()]),
+            addresses: &[],
+        };
+        for (destination, shown) in [
+            ("100.64.0.0", LOCAL_NETWORK_SHOWN),
+            ("100.127.255.255", LOCAL_NETWORK_SHOWN),
+            ("100.100.1.1", LOCAL_NETWORK_SHOWN),
+            ("::ffff:100.64.0.1", LOCAL_NETWORK_SHOWN),
+            ("100.63.255.255", "100.63.255.255"),
+            ("100.128.0.0", "100.128.0.0"),
+            ("fec0::", LOCAL_NETWORK_SHOWN),
+            ("fec0::1", LOCAL_NETWORK_SHOWN),
+            (
+                "feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+                LOCAL_NETWORK_SHOWN,
+            ),
+            ("febf:ffff::1", LINK_LOCAL_SHOWN),
+            ("ff02::1", "ff02::1"),
+        ] {
+            assert_eq!(
+                shareable_among(destination.into(), &own),
+                shown,
+                "{destination}"
+            );
+        }
+    }
+
+    /// An address written after a label (`IPv6:`, `src:`) or after a dot,
+    /// or with a port after a dot, is still found.
+    #[test]
+    fn scrub_finds_addresses_after_labels_and_dots() {
+        let own = Own {
+            hardware: &[],
+            adapters_read: true,
+            names: &own_forms(vec!["DESK-EXAMPLE".into()]),
+            addresses: &[
+                IpAddr::from([192, 0, 2, 10]),
+                "2001:db8:1:2::10".parse().unwrap(),
+                "fe80::abcd".parse().unwrap(),
+            ],
+        };
+        for (text, scrubbed) in [
+            ("IPv6:2001:db8:1:2::10", "IPv6:(this PC's address)"),
+            ("src:fe80::abcd", "src:(this PC's address)"),
+            ("Interface:fe80::1", "Interface:(link-local address)"),
+            ("Source:2001:db8:1:2::99", "Source:(this PC's network)"),
+            ("id:fd00::1", "id:(local network address)"),
+            (
+                "Connecting...192.168.1.5",
+                "Connecting...(local network address)",
+            ),
+            ("host.192.168.1.5", "host.(local network address)"),
+            ("192.168.1.5.3074", "(local network address).3074"),
+            ("to 192.0.2.10.5", "to (this PC's address).5"),
+            // A port has five digits at most; with more, the run goes.
+            ("192.168.1.5.12345", "(local network address).12345"),
+            ("192.168.1.5:12345", "(local network address):12345"),
+            ("192.168.1.5.123456", "(local network address)"),
+            ("192.168.1.5:123456", "(local network address)"),
+        ] {
+            assert_eq!(scrub_among(text, &own), scrubbed, "{text}");
+        }
+        // Nothing hidden in them: as written.
+        for text in ["version 10.0.26300.1", "public 2001:db8:1:3::99"] {
+            let scrubbed = scrub_among(text, &own);
+            assert!(matches!(scrubbed, Cow::Borrowed(t) if t == text), "{text}");
+        }
+    }
+
+    /// What the log shows instead of one of this PC's hardware addresses.
+    const OWN_HARDWARE_SHOWN: &str = "(this PC's hardware address)";
+
+    /// Starts the read of this PC's adapters, as loading the title does
+    /// ([`module`]), and waits for it: tests that look for this PC's own
+    /// addresses need it done.
+    fn adapters_known() {
+        read_own_early();
+        let start = std::time::Instant::now();
+        while ADAPTERS.get().is_none() {
+            assert!(start.elapsed().as_secs() < 10, "adapters never read");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// The hardware addresses of this PC's network cards, read here with
+    /// another call than the code under test makes.
+    fn own_hardware_from_windows() -> Vec<[u8; 6]> {
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2,
+        };
+        let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+        // SAFETY: the host allocates the table; it is freed below.
+        assert_eq!(unsafe { GetIfTable2(&mut table) }, 0);
+        // SAFETY: the table holds `NumEntries` rows.
+        let rows = unsafe {
+            std::slice::from_raw_parts(
+                (&raw const (*table).Table).cast::<MIB_IF_ROW2>(),
+                (*table).NumEntries as usize,
+            )
+        };
+        let mut hardware = Vec::new();
+        for row in rows {
+            // Bit 0: a network card, not a virtual interface.
+            let card = row.InterfaceAndOperStatusFlags._bitfield & 1 != 0;
+            let mac = <[u8; 6]>::try_from(&row.PhysicalAddress[..6]).unwrap();
+            if card && row.PhysicalAddressLength == 6 && mac != [0; 6] && !hardware.contains(&mac) {
+                hardware.push(mac);
+            }
+        }
+        // SAFETY: allocated by `GetIfTable2`, not used after.
+        unsafe { FreeMibTable(table.cast()) };
+        hardware
+    }
+
+    /// `mac` as text is written: `AA-BB-CC-DD-EE-FF`, `aa:bb:cc:dd:ee:ff`,
+    /// `AABBCCDDEEFF`, `aabb.ccdd.eeff` (made here, not by the code under
+    /// test).
+    fn written_hardware(mac: [u8; 6]) -> [String; 4] {
+        let hex: Vec<String> = mac.iter().map(|b| format!("{b:02x}")).collect();
+        [
+            hex.join("-").to_uppercase(),
+            hex.join(":"),
+            hex.concat().to_uppercase(),
+            format!(
+                "{}{}.{}{}.{}{}",
+                hex[0], hex[1], hex[2], hex[3], hex[4], hex[5]
+            ),
+        ]
+    }
+
+    /// Kinds of request our code words (`any`, `WINHTTP_OPTION_PROXY`) are
+    /// never names: shown as they are, even while this PC's names are unread.
+    #[test]
+    fn kinds_of_request_are_never_judged_as_names() {
+        let unread = Own::default();
+        for kind in ["any", "WINHTTP_OPTION_PROXY", "WPAD/PAC", "access type 3"] {
+            let shown = shown_as(Destination::Kind(kind.into()), &unread);
+            assert_eq!(shown, kind);
+        }
+        let host = shown_as(Destination::Host("any".into()), &unread);
+        assert_eq!(host, NOT_CHECKED_SHOWN);
+    }
+
+    /// This PC's hardware addresses in debug output, however written.
+    #[test]
+    fn scrub_hides_this_pcs_hardware_addresses_as_written() {
+        let hardware = [[0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f]];
+        assert_eq!(
+            hardware_forms(&hardware),
+            [
+                "0a-1b-2c-3d-4e-5f",
+                "0a:1b:2c:3d:4e:5f",
+                "0a1b2c3d4e5f",
+                "0a1b.2c3d.4e5f"
+            ]
+        );
+        let own = Own {
+            hardware: &hardware_forms(&hardware),
+            adapters_read: true,
+            ..Own::default()
+        };
+        for (text, scrubbed) in [
+            (
+                "mac 0A-1B-2C-3D-4E-5F up",
+                "mac (this PC's hardware address) up",
+            ),
+            (
+                "mac=0a:1b:2c:3d:4e:5f;",
+                "mac=(this PC's hardware address);",
+            ),
+            ("MAC:0A1B2C3D4E5F", "MAC:(this PC's hardware address)"),
+            (
+                "cisco 0a1b.2c3d.4e5f.",
+                "cisco (this PC's hardware address).",
+            ),
+            (
+                "uuid 1b4e28ba-2fa1-11d2-883f-0a1b2c3d4e5f",
+                "uuid 1b4e28ba-2fa1-11d2-883f-(this PC's hardware address)",
+            ),
+        ] {
+            assert_eq!(scrub_among(text, &own), scrubbed, "{text}");
+        }
+        for text in ["x0a1b2c3d4e5f", "0a1b2c3d4e5f00", "nothing here"] {
+            let scrubbed = scrub_among(text, &own);
+            assert!(matches!(scrubbed, Cow::Borrowed(t) if t == text), "{text}");
+        }
+    }
+
+    /// Times [`scrub_among`] on lines of made-up debug output (text, a hex
+    /// dump with ':', dotted numbers) of 100 to 4,000 bytes, with made-up
+    /// names, addresses and hardware addresses. By hand, in an optimized
+    /// build: `cargo test -p leonida-hle --release --lib -- --ignored
+    /// --nocapture scrub_is_timed`.
+    #[test]
+    #[ignore = "a timing, not a check"]
+    fn scrub_is_timed() {
+        let names = own_forms(vec![
+            "DESK-EXAMPLE".into(),
+            "desk-example.corp.example.invalid".into(),
+            "DESK-EXAMPLE-NB".into(),
+            "desk-example-phys.corp.example.invalid".into(),
+        ]);
+        let addresses: Vec<IpAddr> = (1..=11u8)
+            .map(|i| IpAddr::from([192, 0, 2, i]))
+            .chain((1..=11u8).map(|i| IpAddr::from([0x2001, 0xdb8, 0, 0, 0, 0, 0, u16::from(i)])))
+            .collect();
+        let macs: Vec<[u8; 6]> = (1..=10).map(|i| [0x02, 0, 0x5e, 0x10, 0x20, i]).collect();
+        let hardware = hardware_forms(&macs);
+        let own = Own {
+            names: &names,
+            addresses: &addresses,
+            hardware: &hardware,
+            adapters_read: true,
+        };
+        eprintln!(
+            "scrub: {} names, {} addresses, {} hardware forms",
+            names.len(),
+            addresses.len(),
+            hardware.len()
+        );
+        let lines = [
+            (
+                "text",
+                "Loading texture pack 42 from cache, frame 1234 took 16.7 ms; peer 203.0.113.5 ok. ",
+            ),
+            ("hex dump", "de:ad:be:ef:"),
+            ("dotted numbers", "1..2..3..4.."),
+        ];
+        for (kind, unit) in lines {
+            for len in [100, 1000, 2000, 4000] {
+                let line = &unit.repeat(len / unit.len() + 1)[..len];
+                let calls = (400_000 / len).max(20);
+                let mut took: Vec<std::time::Duration> = (0..calls)
+                    .map(|_| {
+                        let start = std::time::Instant::now();
+                        std::hint::black_box(scrub_among(std::hint::black_box(line), &own));
+                        start.elapsed()
+                    })
+                    .collect();
+                took.sort();
+                eprintln!(
+                    "scrub, {kind}, {len} bytes: min {:?}, median {:?}, p99 {:?} over {calls} calls",
+                    took[0],
+                    took[calls / 2],
+                    took[calls * 99 / 100]
+                );
+            }
+        }
+    }
+
+    /// What the log shows for a global IPv6 address while this PC's adapters
+    /// are not read, and for a hardware address not known as this PC's.
+    const NOT_CHECKED_ADDRESS_SHOWN: &str = "(address not checked)";
+    const HARDWARE_SHOWN: &str = "(hardware address)";
+
+    /// Until this PC's adapters are read, or if the read failed, its own
+    /// addresses and network are not known: a global IPv6 address and a
+    /// public IPv4 address (a PC without NAT holds one) show as not checked.
+    /// The ranges still hold.
+    #[test]
+    fn global_addresses_are_not_checked_while_the_adapters_are_unread() {
+        let names = own_forms(vec!["DESK-EXAMPLE".into()]);
+        let unread = Own {
+            names: &names,
+            ..Own::default()
+        };
+        for (destination, shown) in [
+            ("2001:db8::7", NOT_CHECKED_ADDRESS_SHOWN),
+            ("2600:1f18::1", NOT_CHECKED_ADDRESS_SHOWN),
+            ("[2001:db8::7]:443", NOT_CHECKED_ADDRESS_SHOWN),
+            ("fd00::1", LOCAL_NETWORK_SHOWN),
+            ("fe80::1", LINK_LOCAL_SHOWN),
+            ("192.0.2.7", NOT_CHECKED_ADDRESS_SHOWN),
+            ("::ffff:192.0.2.7", NOT_CHECKED_ADDRESS_SHOWN),
+            ("203.0.113.5:443", NOT_CHECKED_ADDRESS_SHOWN),
+            ("10.1.2.3", LOCAL_NETWORK_SHOWN),
+            ("100.64.0.1", LOCAL_NETWORK_SHOWN),
+            ("169.254.1.1", LINK_LOCAL_SHOWN),
+            ("ff02::1", "ff02::1"),
+            ("::1", "::1"),
+            ("127.0.0.1", "127.0.0.1"),
+            ("0.0.0.0", "0.0.0.0"),
+            ("255.255.255.255", "255.255.255.255"),
+            ("224.0.0.1", "224.0.0.1"),
+            ("desk-example", OWN_NAME_SHOWN),
+        ] {
+            assert_eq!(
+                shareable_among(destination.into(), &unread),
+                shown,
+                "{destination}"
+            );
+        }
+        let read = Own {
+            adapters_read: true,
+            ..unread
+        };
+        assert_eq!(shareable_among("2001:db8::7".into(), &read), "2001:db8::7");
+        assert_eq!(shareable_among("192.0.2.7".into(), &read), "192.0.2.7");
+        let text = "peer 2001:db8::7 or 203.0.113.5 up";
+        assert_eq!(
+            scrub_among(text, &unread),
+            "peer (address not checked) or (address not checked) up"
+        );
+        assert!(matches!(scrub_among(text, &read), Cow::Borrowed(t) if t == text));
+    }
+
+    /// Any hardware address in debug output is hidden, this PC's or not: a
+    /// known one of this PC's as its own, any other as a hardware address.
+    /// Only one that stands alone, not a group in a longer run (a dump).
+    #[test]
+    fn scrub_hides_every_hardware_address() {
+        let hardware = hardware_forms(&[[0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f]]);
+        let own = Own {
+            hardware: &hardware,
+            adapters_read: true,
+            ..Own::default()
+        };
+        for (text, scrubbed) in [
+            (
+                "mine 0a:1b:2c:3d:4e:5f",
+                "mine (this PC's hardware address)",
+            ),
+            ("other 00-11-22-33-44-55.", "other (hardware address)."),
+            ("other AA:BB:CC:DD:EE:FF;", "other (hardware address);"),
+            ("other 001122334455", "other (hardware address)"),
+            ("other aabb.ccdd.eeff", "other (hardware address)"),
+            ("other 0a:1b:2c:3d:4e:5e", "other (hardware address)"),
+        ] {
+            assert_eq!(scrub_among(text, &own), scrubbed, "{text}");
+        }
+        for text in [
+            "0a:1b:2c:3d:4e",
+            "00112233445",
+            "0011223344556",
+            "g01122334455",
+            "aabb.ccdd.eef",
+            "00-11-22:33-44-55",
+            "de:ad:be:ef:de:ad:be:ef",
+            "aa-bb-cc-dd-ee-ff-00",
+        ] {
+            let scrubbed = scrub_among(text, &own);
+            assert!(matches!(scrubbed, Cow::Borrowed(t) if t == text), "{text}");
+        }
+        assert_eq!(HARDWARE_SHOWN, "(hardware address)");
+    }
+
+    /// A failed read of the adapters is said once, at the second failure,
+    /// naming nothing.
+    #[test]
+    fn a_failed_adapter_read_is_said_once() {
+        use std::sync::atomic::AtomicUsize;
+
+        static CELL: OnceLock<Adapters> = OnceLock::new();
+        static FAILURES: AtomicU8 = AtomicU8::new(0);
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        fn fail() -> Option<Adapters> {
+            READS.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+        let lines = logged(|| {
+            for _ in 0..3 {
+                fill(&CELL, &FAILURES, fail);
+            }
+        });
+        assert_eq!(READS.load(Ordering::Relaxed), 3, "reads");
+        assert!(CELL.get().is_none());
+        assert_eq!(
+            lines,
+            [info(
+                "network: this PC's adapters could not be read; global IPv6 and \
+                 public IPv4 addresses are logged as (address not checked)",
+                ""
+            )]
+        );
+    }
+
+    /// After a failed read of the adapters, the next call starts one more
+    /// read, on a thread of its own; no call waits for it.
+    #[test]
+    fn a_failed_adapter_read_is_tried_once_more() {
+        use std::sync::atomic::AtomicUsize;
+
+        static CELL: OnceLock<Adapters> = OnceLock::new();
+        static FAILURES: AtomicU8 = AtomicU8::new(0);
+        static AGAIN: AtomicBool = AtomicBool::new(false);
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        fn late() -> Option<Adapters> {
+            match READS.fetch_add(1, Ordering::Relaxed) {
+                0 => None,
+                _ => Some(Adapters {
+                    addresses: vec![IpAddr::from([192, 0, 2, 10])],
+                    hardware: Vec::new(),
+                }),
+            }
+        }
+        // The first read, as the reader thread makes it, fails.
+        fill(&CELL, &FAILURES, late);
+        for _ in 0..3 {
+            let _ = own_with(&[], &CELL, &FAILURES, &AGAIN, late);
+        }
+        let start = std::time::Instant::now();
+        while CELL.get().is_none() {
+            assert!(start.elapsed().as_secs() < 5, "not read again");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(READS.load(Ordering::Relaxed), 2, "reads");
+        let own = own_with(&[], &CELL, &FAILURES, &AGAIN, late);
+        assert!(own.adapters_read);
+        assert_eq!(own.addresses, [IpAddr::from([192, 0, 2, 10])]);
+    }
+
+    /// From each place in a run, `scrub` looks at no more than an address's
+    /// length of text and hands the parser a few ends of it, whatever the
+    /// text holds, so it stays linear: a long run of hex and ':' (a memory
+    /// dump), of numbers and dots, of groups and dotted parts that make no
+    /// address, or of glued addresses costs no more per byte than a short
+    /// one. Counted (the bytes scanned and those parsed), not timed, so a
+    /// busy machine changes nothing; `scrub_is_timed` times it by hand.
+    #[test]
+    fn scrub_stays_linear_on_long_runs() {
+        let names = own_forms(vec!["DESK-EXAMPLE".into()]);
+        let addresses = [IpAddr::from([192, 0, 2, 10])];
+        let own = Own {
+            names: &names,
+            addresses: &addresses,
+            hardware: &[],
+            adapters_read: true,
+        };
+        let long = |unit: &str| unit.repeat(4000 / unit.len() + 1)[..4000].to_owned();
+        for text in [
+            long("de:ad:be:ef:"),
+            long("0123abcd:"),
+            long("1..2..3..4.."),
+            long("12:34.56:78."),
+            format!("::{}", long("1.")),
+            long("Loading texture pack 42 from cache; peer 203.0.113.5 ok. "),
+            // Dotted parts of hex after "::": no IPv4 part.
+            long("1:2:3:4:5:6:7::aaaa.bbbb.cccc.dddd "),
+            // Long groups and "::", eight groups and more.
+            long("ffff:ffff:ffff:ffff::eeee:eeee:eeee:"),
+            // IPv4 parts that do not parse.
+            long("1:2:3:4:5:6::1.2.3.999 "),
+            // Addresses found inside hidden ones.
+            long("fe80::1:2:3:4:5:6:192.168.1.5 "),
+            // Addresses glued to each other, to zones, to more digits.
+            long("fe80::1.2.3.4.192.168.1.5"),
+            long("192.168.1.5.192.168.1.6"),
+            long("192.168.1.5192.168.1.6"),
+            long("1192.168.1.5 192.168.1.253074 "),
+            long("2001:db8::1:2:3:4:5:6:7:8"),
+            long("fe80::1%12192.168.1.5"),
+            long("fe80::1%eth0.192.168.1.5"),
+            long("1111:2222:3333:4444:5555:6666:7777::1111.2222.3333.4444 "),
+            // Eight long groups again and again: the most counted yet.
+            long("1111:2222:3333:4444:5555:6666:7777:8888:"),
+            // Octal parts of four characters, and runs of them.
+            long("0300.0250.0001.0005 0300.0.02.0012 "),
+            long("0377.0377.0377.0377."),
+        ] {
+            let what = &text[..24];
+            SCANNED.with(|scanned| scanned.set(0));
+            std::hint::black_box(scrub_among(&text, &own));
+            let scanned = SCANNED.with(std::cell::Cell::get);
+            assert!(scanned > 0, "{what:?}: nothing counted");
+            // 231 per byte, from the code. A run is scanned once (1 a byte).
+            // From each place in it, an IPv6 scan reads 45 bytes at most and
+            // hands the parser two ends at most (`v6_at`), and an IPv4 scan
+            // reads 19 at most (four parts of four characters, octal), then
+            // four ends of them at most, each once for both its readings
+            // (`v4_hidden_at`): 1 + 45 + 2 * 45 + 19 + 4 * 19 = 231.
+            assert!(
+                scanned <= 231 * text.len(),
+                "{what:?}: {scanned} bytes looked at for {} bytes of text",
+                text.len()
+            );
+        }
+    }
+
+    /// An IPv6 scan hands the parser two ends at most, each no longer than
+    /// its reach, whatever follows "::" or the last ':': what the bound of
+    /// `scrub_stays_linear_on_long_runs` stands on.
+    #[test]
+    fn an_ipv6_scan_parses_two_ends_at_most() {
+        for text in [
+            "1:2:3:4:5:6:7::aaaa.bbbb.cccc.dddd",
+            "1111:2222:3333:4444:5555:6666:7777::1111.2222.3333.4444",
+            "ffff:ffff:ffff:ffff::eeee:eeee:eeee:ffff",
+            "1:2:3:4:5:6:7::8888:9",
+            "1:2:3:4:5:6::1.2.3.999",
+            "fe80::1:2:3:4:5:6:192.168.1.5",
+            "::ffff:192.168.1.2555",
+            "1:2:3:4:5:6:7:8:9",
+        ] {
+            SCANNED.with(|scanned| scanned.set(0));
+            std::hint::black_box(v6_at(text));
+            let scanned = SCANNED.with(std::cell::Cell::get);
+            let reach = text.len().min(ADDRESS_MAX);
+            assert!(scanned <= 3 * reach, "{text}: {scanned} bytes");
+        }
+    }
+
+    /// From each place, `scrub` takes the longest address of at most 45
+    /// characters, so one with more of an address's characters glued after
+    /// it (':', '.', hex) is still found; what is glued after it (a zone,
+    /// groups, digits) is hidden with it, but for a port after an IPv4 one
+    /// and the '.' or ':' that end the run.
+    #[test]
+    fn scrub_takes_the_longest_address_and_its_zone() {
+        let names = own_forms(vec!["DESK-EXAMPLE".into()]);
+        let own = Own {
+            names: &names,
+            addresses: &[],
+            hardware: &[],
+            adapters_read: true,
+        };
+        let longest = "fe80:0000:0000:0000:0000:0000:192.168.100.200";
+        assert_eq!(longest.len(), 45);
+        for (text, scrubbed) in [
+            (format!("{longest}:"), "(link-local address):"),
+            // A port after the IPv4 part.
+            (format!("at {longest}.7"), "at (link-local address).7"),
+            (format!("{longest}a"), "(link-local address)"),
+            // Eight groups, then ':' and more: no port after an IPv6
+            // address without brackets.
+            (
+                "peer fe80:0:0:0:0:0:0:1:80 up".into(),
+                "peer (link-local address) up",
+            ),
+            // Eight ':' ("::" at the end).
+            (
+                "ll fe80:1:2:3:4:5:6:: up".into(),
+                "ll (link-local address) up",
+            ),
+            ("ll fe80::1%12 up".into(), "ll (link-local address) up"),
+            ("ll fe80::1%eth0.".into(), "ll (link-local address)."),
+            (
+                "url [fe80::1%25eth0]:80".into(),
+                "url [(link-local address)]:80",
+            ),
+            ("ula fd00::1%3".into(), "ula (local network address)"),
+            (
+                "glued fd00::1:abcdef".into(),
+                "glued (local network address)",
+            ),
+            // A second "::" ends the address; the rest of the run goes too.
+            ("two fe80::1::2 up".into(), "two (link-local address) up"),
+        ] {
+            assert_eq!(scrub_among(&text, &own), scrubbed, "{text}");
+        }
+    }
+
+    /// Addresses glued to each other, to a zone, to more groups or to more
+    /// digits, wherever the second one starts (after a digit or a dot too):
+    /// the whole run goes, and no digit of any of them shows, whether this
+    /// PC's adapters are read or not.
+    #[test]
+    fn scrub_hides_an_address_that_starts_inside_another() {
+        let names = own_forms(vec!["DESK-EXAMPLE".into()]);
+        let read = Own {
+            names: &names,
+            addresses: &[],
+            hardware: &[],
+            adapters_read: true,
+        };
+        let unread = Own {
+            adapters_read: false,
+            ..read
+        };
+        let glued = [
+            "peer fe80::a:b:c:d:e:192.168.1.5 up",
+            "peer fe80::aaaa:bbbb:cccc:dddd:1:10.20.30.40 up",
+            "peer fe80::1:2:3:4:5:fd00:1:2:3:4:5:6:7 up",
+            "via fe80::1%192.168.1.5 up",
+            "via fe80::1.2.3.4.192.168.1.5 up",
+            "via 192.168.1.5.192.168.1.6 up",
+            "via 192.168.1.5192.168.1.6 up",
+            "via 1192.168.1.5 up",
+            "via 192.168.1.253074 up",
+            "via fe80::1%12192.168.1.5 up",
+            "via fe80::1%eth0.192.168.1.5 up",
+        ];
+        for (own, text) in glued
+            .iter()
+            .flat_map(|&text| [(&read, text), (&unread, text)])
+        {
+            let scrubbed = scrub_among(text, own);
+            assert!(
+                !scrubbed.contains(|c: char| c.is_ascii_digit()),
+                "{text} (adapters read: {}): {scrubbed}",
+                own.adapters_read
+            );
+        }
+        // A global one with more groups than an address holds, while the
+        // adapters are unread.
+        let text = "peer 2001:db8::1:2:3:4:5:6:7:8 up";
+        assert_eq!(scrub_among(text, &unread), "peer (address not checked) up");
+    }
+
+    /// A run of an address's characters with no hidden address in it stays
+    /// as written: a memory dump, version numbers, times, a public IPv4
+    /// address once the adapters are read.
+    #[test]
+    fn scrub_leaves_runs_without_a_hidden_address_as_written() {
+        let names = own_forms(vec!["DESK-EXAMPLE".into()]);
+        let addresses = [IpAddr::from([192, 0, 2, 10])];
+        let own = Own {
+            names: &names,
+            addresses: &addresses,
+            hardware: &[],
+            adapters_read: true,
+        };
+        let dump = "de:ad:be:ef:".repeat(40);
+        for text in [
+            dump.as_str(),
+            "0000:1111:2222:3333:4444:5555:6666:7777:8888:9999:aaaa:bbbb",
+            "00007ff6a1b2c3d4:00000000:fffffffe deadbeef.cafebabe",
+            "build 10.0.19041.1 (10.0.26100.2894) at 12:30:45.678",
+            "OS 10.0.22631, driver 31.0.15.4601",
+            "peer 203.0.113.5:443 and 8.8.8.8 ok",
+        ] {
+            let scrubbed = scrub_among(text, &own);
+            assert!(matches!(scrubbed, Cow::Borrowed(t) if t == text), "{text}");
+        }
+    }
+
+    /// Fail closed: a number that holds a hidden IPv4 address, after a digit
+    /// or a dot, or with more digits after it, is hidden, even where it is a
+    /// version number or another address.
+    #[test]
+    fn scrub_hides_numbers_that_hold_a_hidden_address() {
+        let names = own_forms(vec!["DESK-EXAMPLE".into()]);
+        let addresses = [IpAddr::from([192, 0, 2, 10])];
+        let own = Own {
+            names: &names,
+            addresses: &addresses,
+            hardware: &[],
+            adapters_read: true,
+        };
+        for (text, scrubbed) in [
+            ("1.192.0.2.10", "1.(this PC's address)"),
+            (
+                "1192.0.2.10 and 192.0.2.100",
+                "(this PC's address) and (this PC's address)",
+            ),
+            ("build 6.10.0.1.4", "build 6.(local network address)"),
+            ("v1.10.0.0.12", "v1.(local network address)"),
+            (
+                "version 2.1.192.168.0.1",
+                "version 2.1.(local network address)",
+            ),
+        ] {
+            assert_eq!(scrub_among(text, &own), scrubbed, "{text}");
+        }
+    }
+
+    /// An IPv4 address written with leading zeros is judged as decimal
+    /// numbers and as Windows' `inet_addr` reads it, a number with a leading
+    /// 0 in octal (`010` is 8, `0300` is 192, and an 8 or a 9 makes no octal
+    /// one): hidden if either reading is, whether the adapters are read or
+    /// not, with the run and port rules of any address. Public in both
+    /// readings, it shows once the adapters are read, as any public address
+    /// does; with no reading (`0400` is 256), it is no address.
+    #[test]
+    fn scrub_hides_ipv4_addresses_written_with_leading_zeros() {
+        let names = own_forms(vec!["DESK-EXAMPLE".into()]);
+        let addresses = [IpAddr::from([192, 0, 2, 10])];
+        let read = Own {
+            names: &names,
+            addresses: &addresses,
+            hardware: &[],
+            adapters_read: true,
+        };
+        let unread = Own {
+            adapters_read: false,
+            ..read
+        };
+        for own in [&read, &unread] {
+            for (text, scrubbed) in [
+                ("peer 192.168.001.005 up", "peer (local network address) up"),
+                ("peer 010.000.000.001 up", "peer (local network address) up"),
+                // 12.0.0.1 as decimal numbers, 10.0.0.1 in octal.
+                ("peer 012.000.000.001 up", "peer (local network address) up"),
+                ("me 192.000.002.010 up", "me (this PC's address) up"),
+                (
+                    "glued 1192.168.001.005 up",
+                    "glued (local network address) up",
+                ),
+                (
+                    "mapped ::ffff:192.168.001.005 up",
+                    "mapped ::ffff:(local network address) up",
+                ),
+                // Octal parts of four characters: 192.168.1.5, and 192.0.2.10.
+                ("peer 0300.0250.1.5 up", "peer (local network address) up"),
+                (
+                    "peer 0300.0250.001.005 up",
+                    "peer (local network address) up",
+                ),
+                ("peer 0300.0250.01.05 up", "peer (local network address) up"),
+                (
+                    "peer 0300.0250.0001.0005 up",
+                    "peer (local network address) up",
+                ),
+                ("me 0300.0.02.012 up", "me (this PC's address) up"),
+                ("me 0300.0.02.0012 up", "me (this PC's address) up"),
+            ] {
+                let read = own.adapters_read;
+                assert_eq!(scrub_among(text, own), scrubbed, "{text} (read: {read})");
+            }
+        }
+        for (text, scrubbed) in [
+            ("at 192.168.001.005:3074", "at (local network address):3074"),
+            ("at 010.000.000.001.3074", "at (local network address).3074"),
+            ("at 192.168.001.005.123456", "at (local network address)"),
+            ("at 0300.0250.1.5:3074", "at (local network address):3074"),
+            // 256 in octal, 400 as a decimal number: no reading.
+            ("at 0400.0.0.1 up", "at 0400.0.0.1 up"),
+        ] {
+            assert_eq!(scrub_among(text, &read), scrubbed, "{text}");
+        }
+        // 1.2.3.4; 11.2.3.4 or 9.2.3.4; 8.8.8.8 (no octal reading).
+        for text in [
+            "peer 001.002.003.004 up",
+            "peer 011.002.003.004 up",
+            "peer 008.008.008.008 up",
+        ] {
+            let scrubbed = scrub_among(text, &read);
+            assert!(matches!(scrubbed, Cow::Borrowed(t) if t == text), "{text}");
+            assert_eq!(scrub_among(text, &unread), "peer (address not checked) up");
         }
     }
 }

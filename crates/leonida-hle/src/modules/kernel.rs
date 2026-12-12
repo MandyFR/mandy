@@ -293,19 +293,29 @@ pub extern "system" fn DisableThreadLibraryCalls(module: *mut c_void) -> i32 {
 /// Title debug output goes to our log (no debugger needs to be attached).
 pub extern "system" fn OutputDebugStringA(text: *const u8) {
     if !text.is_null() {
-        let text = narrow(text);
-        host::note_title_output(text.trim());
-        tracing::info!(target: "title", "{}", text.trim_end());
+        title_said(&narrow(text));
     }
 }
 
 /// See [`OutputDebugStringA`].
 pub extern "system" fn OutputDebugStringW(text: *const u16) {
     if !text.is_null() {
-        let text = wide(text);
-        host::note_title_output(text.trim());
-        tracing::info!(target: "title", "{}", text.trim_end());
+        title_said(&wide(text));
     }
+}
+
+/// Logs a line of the title's debug output and keeps it for crash reports.
+/// Players share both, so neither shows this PC's name or addresses
+/// ([`super::net::scrub`]).
+fn title_said(text: &str) {
+    title_said_to(text, host::note_title_output);
+}
+
+/// [`title_said`] with where the line is kept given (a test's own in tests).
+pub(crate) fn title_said_to(text: &str, keep: fn(&str)) {
+    let text = super::net::scrub(text);
+    keep(text.trim());
+    tracing::info!(target: "title", "{}", text.trim_end());
 }
 
 /// The CRT's `exit`, through which the title's entry point returns: logs
