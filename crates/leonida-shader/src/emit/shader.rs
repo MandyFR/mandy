@@ -10,6 +10,28 @@ thread_local! {
     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
     /// ([`Shader::heap_handle`]), for tests.
     pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// While set ([`unclamped_heap_views`]): [`Shader::op`] leaves the offset or index of a
+    /// buffer access through a view-heap handle as the program computed it, so that a GPU
+    /// test sees what the host's own bounds checks do with it. Accesses through root views
+    /// keep their clamp. Tests only: translations for the host always clamp.
+    static UNCLAMPED_HEAP_VIEWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Sets [`UNCLAMPED_HEAP_VIEWS`] on this thread until the guard drops (then as it was).
+#[cfg(test)]
+pub(crate) fn unclamped_heap_views() -> UnclampedHeapViews {
+    UnclampedHeapViews(UNCLAMPED_HEAP_VIEWS.replace(true))
+}
+
+/// See [`unclamped_heap_views`]: the setting before.
+#[cfg(test)]
+pub(crate) struct UnclampedHeapViews(bool);
+
+#[cfg(test)]
+impl Drop for UnclampedHeapViews {
+    fn drop(&mut self) {
+        UNCLAMPED_HEAP_VIEWS.set(self.0);
+    }
 }
 
 /// Where the shader reads its user data: `b0` in this space.
@@ -339,6 +361,10 @@ pub(crate) struct Shader {
     lds: Option<V>,
     main: V,
     pub entry: usize,
+    /// The view-heap handles made ([`Shader::heap_handle`], [`Shader::report_loop`]), for
+    /// [`UNCLAMPED_HEAP_VIEWS`].
+    #[cfg(test)]
+    heap_views: Vec<V>,
 }
 
 impl Shader {
@@ -425,6 +451,8 @@ impl Shader {
             lds: None,
             main,
             entry,
+            #[cfg(test)]
+            heap_views: Vec::new(),
         }
     }
 
@@ -498,7 +526,14 @@ impl Shader {
                 let at = if opcode == 78 { 2 } else { 1 };
                 let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
                 let i32t = self.t.i32;
-                if args.len() > at && self.m.type_of(args[at]) == i32t {
+                // (tests only: through a view-heap handle, unclamped for the host's bounds
+                // checks to see; root views have none and keep it. `UNCLAMPED_HEAP_VIEWS`)
+                #[cfg(test)]
+                let unclamped = UNCLAMPED_HEAP_VIEWS.get()
+                    && args.first().is_some_and(|h| self.heap_views.contains(h));
+                #[cfg(not(test))]
+                let unclamped = false;
+                if !unclamped && args.len() > at && self.m.type_of(args[at]) == i32t {
                     let last = self.m.i32(most);
                     let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
                     if args.len() <= bounded_stack.len() {
@@ -752,7 +787,10 @@ impl Shader {
         } else {
             props.0
         };
-        self.annotate(block, h, props0, props.1)
+        let h = self.annotate(block, h, props0, props.1);
+        #[cfg(test)]
+        self.heap_views.push(h);
+        h
     }
 
     /// Stores, in `block`, the loop report's entry of the loop at console
@@ -766,6 +804,8 @@ impl Shader {
         let h = self.op(block, "createHandleFromHeap", Attr::ReadNone, self.t.handle, 218, &[slot, s, n]);
         // (a raw buffer, writable)
         let h = self.annotate(block, h, 11 | 0x1000, 0);
+        #[cfg(test)]
+        self.heap_views.push(h);
         self.flags |= flags::RESOURCE_HEAP | flags::RAW_BUFFERS;
         let at = self.m.i32(entry * 16);
         let undef = self.m.undef(self.t.i32);
@@ -1337,6 +1377,173 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    /// The buffer accesses [`Shader::op`] clamps, by opcode: raw load and store, typed load
+    /// and store, atomic operation and compare-exchange.
+    const CLAMPED: [u32; 6] = [139, 140, 68, 69, 78, 79];
+
+    /// The clamp [`Shader::op`] puts on access `opcode`'s offset or index.
+    fn clamp_of(opcode: u32) -> u32 {
+        if matches!(opcode, 68 | 69) {
+            0x07ff_ffff
+        } else {
+            0x7fff_ffc0
+        }
+    }
+
+    /// A compute shader of one buffer access `opcode` through a handle from the view heap
+    /// (`heap`) or root UAV 1, at an offset the program computes (`threadId.x`). The access
+    /// goes through [`Shader::op`] when `via_op`; otherwise it is written out as expected,
+    /// behind `UMin(offset, k)` when `clamp` is `Some(k)`. The DXIL container's bytes.
+    fn one_access(opcode: u32, heap: bool, via_op: bool, clamp: Option<u32>) -> Vec<u8> {
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let (i32t, res_ret, void) = (s.t.i32, s.t.res_ret, s.t.void);
+        let zero = s.m.i32(0);
+        let h = if heap {
+            let props = if matches!(opcode, 68 | 69) {
+                (10 | 0x1000, 0x409)
+            } else {
+                (11 | 0x1000, 0)
+            };
+            s.heap_handle(b, zero, false, false, props)
+        } else {
+            s.root_uav_handle(1)
+        };
+        let at = s.op(b, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero]);
+        let (undef, one, four, mask, f) = (
+            s.m.undef(i32t),
+            s.m.i32(1),
+            s.m.i32(4),
+            s.m.i8(15),
+            s.m.f32(0x3f80_0000),
+        );
+        let (name, attr, ret, mut args) = match opcode {
+            139 => (
+                "rawBufferLoad.i32",
+                Attr::ReadOnly,
+                res_ret,
+                vec![h, at, undef, mask, four],
+            ),
+            140 => (
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                vec![h, at, undef, one, one, one, one, mask, four],
+            ),
+            68 => (
+                "bufferLoad.f32",
+                Attr::ReadOnly,
+                res_ret,
+                vec![h, at, undef],
+            ),
+            69 => (
+                "bufferStore.f32",
+                Attr::NoUnwind,
+                void,
+                vec![h, at, undef, f, f, f, f, mask],
+            ),
+            78 => (
+                "atomicBinOp.i32",
+                Attr::NoUnwind,
+                i32t,
+                vec![h, zero, at, undef, undef, one],
+            ),
+            79 => (
+                "atomicCompareExchange.i32",
+                Attr::NoUnwind,
+                i32t,
+                vec![h, at, undef, undef, zero, one],
+            ),
+            _ => unreachable!("not a clamped access: {opcode}"),
+        };
+        if via_op {
+            s.op(b, name, attr, ret, opcode, &args);
+        } else {
+            let coordinate = if opcode == 78 { 2 } else { 1 };
+            if let Some(k) = clamp {
+                let last = s.m.i32(k);
+                args[coordinate] = slow_op(
+                    &mut s,
+                    b,
+                    "binary.i32",
+                    Attr::ReadNone,
+                    i32t,
+                    40,
+                    &[args[coordinate], last],
+                );
+            }
+            slow_op(&mut s, b, name, attr, ret, opcode, &args);
+        }
+        s.m.terminate(b, Term::Ret);
+        s.finish()
+    }
+
+    /// Translations for the host clamp every buffer access through a view-heap handle, as
+    /// before the test switch existed: the switch is off unless a test sets it.
+    #[test]
+    fn heap_view_accesses_keep_their_clamp_by_default() {
+        for opcode in CLAMPED {
+            let clamped = one_access(opcode, true, false, Some(clamp_of(opcode)));
+            // (the comparison can tell a clamp from none)
+            assert!(
+                clamped != one_access(opcode, true, false, None),
+                "opcode {opcode}: a clamp and none look alike"
+            );
+            assert!(
+                one_access(opcode, true, true, None) == clamped,
+                "opcode {opcode}: not the clamped access"
+            );
+        }
+    }
+
+    /// Under the test switch, an access through a view-heap handle goes to the host at the
+    /// offset or index the program computed, for the host's own bounds checks to see.
+    #[test]
+    fn heap_view_accesses_lose_their_clamp_under_the_test_switch() {
+        let _unclamped = unclamped_heap_views();
+        for opcode in CLAMPED {
+            assert!(
+                one_access(opcode, true, true, None) == one_access(opcode, true, false, None),
+                "opcode {opcode}: not the access alone"
+            );
+        }
+    }
+
+    /// A root view has no bounds on the host: under the test switch its accesses keep the
+    /// clamp, with the same constant.
+    #[test]
+    fn root_view_accesses_keep_their_clamp_under_the_test_switch() {
+        let _unclamped = unclamped_heap_views();
+        for opcode in CLAMPED {
+            let clamped = one_access(opcode, false, false, Some(clamp_of(opcode)));
+            assert!(
+                one_access(opcode, false, true, None) == clamped,
+                "opcode {opcode}: not the clamped access"
+            );
+        }
+    }
+
+    /// The switch is back off once its guard drops, and nests.
+    #[test]
+    fn the_test_switch_ends_with_its_guard() {
+        let clamped = one_access(139, true, false, Some(clamp_of(139)));
+        {
+            let _outer = unclamped_heap_views();
+            {
+                let _inner = unclamped_heap_views();
+            }
+            assert!(
+                one_access(139, true, true, None) != clamped,
+                "off after the inner guard"
+            );
+        }
+        assert!(
+            one_access(139, true, true, None) == clamped,
+            "still on after the outer guard"
+        );
     }
 }
 
