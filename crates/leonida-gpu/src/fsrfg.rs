@@ -157,6 +157,18 @@ const _: () = {
     assert!(std::mem::size_of::<Generate>() == 312);
 };
 
+/// Err when the host device is removed: the frame generation runtime is then not called.
+/// It makes objects of the device, which a removed device does not make, and called them
+/// through the null it was given (an access violation reading 0 inside
+/// `amd_fidelityfx_framegeneration_dx12.dll`, seen by other ports after the title's work
+/// had removed the device): the crash report then named the runtime, not the removal.
+fn refuse_removed() -> Result<(), String> {
+    match crate::descriptor::host::device_removed() {
+        Some(why) => Err(format!("the host device is removed ({why})")),
+        None => Ok(()),
+    }
+}
+
 /// The context's creation flags for these inputs and pictures; a context
 /// is made again when they change.
 pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_output: bool, picture: DXGI_FORMAT) -> u32 {
@@ -264,6 +276,7 @@ impl Context {
         flags: u32,
     ) -> Result<Context, String> {
         let api = ffx::api(library).ok_or("no FidelityFX runtime")?;
+        refuse_removed()?;
         let mut backend = ffx::backend().ok_or("no host device")?;
         let mut version =
             CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header }, version: HEADERS_VERSION };
@@ -297,6 +310,7 @@ impl Context {
     /// Err: the call that failed and its code.
     pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
         let api = ffx::api(self.library).ok_or("no FidelityFX runtime")?;
+        refuse_removed()?;
         let frame = self.next.fetch_add(1, Relaxed);
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let mut handle = self.handle;
