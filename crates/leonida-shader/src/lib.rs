@@ -98,6 +98,44 @@ pub fn sources() -> &'static [&'static str] {
     ]
 }
 
+/// Measurement build: [`sources`] as beta d7d97d11c2 (the base of this branch) had them, the
+/// files this branch changed read from their copies in `diag-base/`. The shader cache keys on
+/// these instead of [`sources`], so every program `LEONIDA_LEGACY_MUL` leaves alone keeps
+/// the key, and the cached translation, of the base build: with the switch off this build
+/// translates byte for byte as the base does. A program the switch acts on takes it in its
+/// own key (`emit::lmul::keyed`). To be dropped before a merge.
+pub fn base_sources() -> &'static [&'static str] {
+    &[
+        include_str!("bvh.rs"),
+        include_str!("dxbc.rs"),
+        include_str!("dxil.rs"),
+        include_str!("../diag-base/emit/bitcode.rs"),
+        include_str!("emit/bitcode/opt.rs"),
+        include_str!("emit/by_hash.rs"),
+        include_str!("emit/container.rs"),
+        include_str!("emit/halves.rs"),
+        include_str!("../diag-base/emit/lower.rs"),
+        include_str!("emit/made.rs"),
+        include_str!("../diag-base/emit/mod.rs"),
+        include_str!("emit/sampler.rs"),
+        include_str!("emit/shader.rs"),
+        include_str!("emit/sites.rs"),
+        include_str!("emit/threading.rs"),
+        include_str!("emit/wave.rs"),
+        include_str!("gfx10/fields.rs"),
+        include_str!("gfx10/mod.rs"),
+        include_str!("gfx10/opcodes.rs"),
+        include_str!("gfx10/sp3.rs"),
+        include_str!("io.rs"),
+        include_str!("ir.rs"),
+        include_str!("../diag-base/lib.rs"),
+        include_str!("native.rs"),
+        include_str!("resource.rs"),
+        include_str!("spill.rs"),
+        include_str!("structure.rs"),
+    ]
+}
+
 /// Optional translation subsystems hashed per-program in [`emit::rules_for`]
 /// rather than globally in [`sources`].
 pub fn scoped_sources() -> &'static [&'static str] {

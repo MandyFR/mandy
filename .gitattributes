@@ -5,3 +5,6 @@ crates/leonida-gpu/src/shader_cache.rs text eol=lf
 
 # Mandy's shipped pipeline recipes (`leonida pipeline-recipes`, `pipeline/known/recipes.rs`): bytes, never text.
 /pipeline-recipes.bin binary
+
+# Measurement build: the base sources its shader cache key is pinned to (hashed verbatim).
+crates/*/diag-base/** text eol=lf
