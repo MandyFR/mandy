@@ -2193,6 +2193,8 @@ pub(crate) fn crypt32() -> HleModule {
 
 /// `ERROR_NETWORK_UNREACHABLE`: what a ping with no route fails with.
 const ERROR_NETWORK_UNREACHABLE: u32 = 1231;
+/// `IP_REQ_TIMED_OUT`: the `Status` of a reply nothing answered.
+const IP_REQ_TIMED_OUT: u32 = 11002;
 
 /// True for a loopback destination; otherwise logs it. A missing or
 /// unreadable address counts as off the machine.
@@ -2208,8 +2210,14 @@ fn icmp_allowed(what: &'static str, ip: Option<IpAddr>) -> bool {
 
 /// The failure of a refused echo: nothing was sent, 0 replies, and a
 /// completion event is signaled so that a title waiting on it does not
-/// hang (the failure itself is the return value and the last error).
-fn icmp_refused(event: Handle) -> u32 {
+/// hang (the failure itself is the return value and the last error). A
+/// reply buffer of at least 4 bytes gets `IP_REQ_TIMED_OUT` as its
+/// `Status` (first field), written before the event is signaled.
+fn icmp_refused(event: Handle, reply: *mut c_void, reply_size: u32) -> u32 {
+    if !reply.is_null() && reply_size >= 4 {
+        // SAFETY: the title passes a writable reply buffer of `reply_size` bytes.
+        unsafe { reply.cast::<u32>().write_unaligned(IP_REQ_TIMED_OUT) };
+    }
     if !event.is_null() {
         // SAFETY: the title's own event handle; a bad one just fails.
         unsafe { windows_sys::Win32::System::Threading::SetEvent(event) };
@@ -2243,7 +2251,7 @@ pub extern "system" fn IcmpSendEcho(
     timeout: u32,
 ) -> u32 {
     if !icmp_allowed("echo blocked", ipv4(dest)) {
-        return icmp_refused(std::ptr::null_mut());
+        return icmp_refused(std::ptr::null_mut(), reply, reply_size);
     }
     host!("iphlpapi.dll", "IcmpSendEcho": extern "system" fn(Handle, u32, *const c_void, u16, *const c_void, *mut c_void, u32, u32) -> u32)(
         icmp, dest, data, size, options, reply, reply_size, timeout,
@@ -2264,7 +2272,7 @@ pub extern "system" fn IcmpSendEcho2(
     timeout: u32,
 ) -> u32 {
     if !icmp_allowed("echo blocked", ipv4(dest)) {
-        return icmp_refused(event);
+        return icmp_refused(event, reply, reply_size);
     }
     host!("iphlpapi.dll", "IcmpSendEcho2": extern "system" fn(Handle, Handle, *const c_void, *const c_void, u32, *const c_void, u16, *const c_void, *mut c_void, u32, u32) -> u32)(
         icmp,
@@ -2296,7 +2304,7 @@ pub extern "system" fn IcmpSendEcho2Ex(
     timeout: u32,
 ) -> u32 {
     if !icmp_allowed("echo blocked", ipv4(dest)) {
-        return icmp_refused(event);
+        return icmp_refused(event, reply, reply_size);
     }
     host!("iphlpapi.dll", "IcmpSendEcho2Ex": extern "system" fn(Handle, Handle, *const c_void, *const c_void, u32, u32, *const c_void, u16, *const c_void, *mut c_void, u32, u32) -> u32)(
         icmp,
@@ -2329,7 +2337,7 @@ pub extern "system" fn Icmp6SendEcho2(
     timeout: u32,
 ) -> u32 {
     if !icmp_allowed("echo blocked", ipv6(dest)) {
-        return icmp_refused(event);
+        return icmp_refused(event, reply, reply_size);
     }
     host!("iphlpapi.dll", "Icmp6SendEcho2": extern "system" fn(Handle, Handle, *const c_void, *const c_void, *const u8, *const u8, *const c_void, u16, *const c_void, *mut c_void, u32, u32) -> u32)(
         icmp,
@@ -4009,48 +4017,80 @@ mod tests {
         wait == WAIT_OBJECT_0
     }
 
-    /// Every ICMP shim, called with a destination off the machine and a
-    /// null ICMP handle (so a call that got through to the host would fail
-    /// loudly instead of pinging anything).
-    fn refused_calls(dest4: u32, dest6: *const u8, event: Handle) -> [(&'static str, u32); 4] {
+    fn close_event(event: Handle) {
+        // SAFETY: our own event handle, closed once.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(event) };
+    }
+
+    /// One refused call: its name, its result, the last error read right
+    /// after it, and the fresh event it was given (`None` for the
+    /// synchronous `IcmpSendEcho`). The caller checks the event with
+    /// [`signaled`] and closes it with [`close_event`].
+    type RefusedCall = (&'static str, u32, u32, Option<Handle>);
+
+    /// Every ICMP shim, called one after the other with a destination off
+    /// the machine and a null ICMP handle (so a call that got through to
+    /// the host would fail loudly instead of pinging anything). Each
+    /// async call gets a fresh event of its own, and each call's last
+    /// error is read right after it, before the next call overwrites it.
+    fn refused_calls(
+        dest4: u32,
+        dest6: *const u8,
+        reply: *mut c_void,
+        reply_size: u32,
+    ) -> [RefusedCall; 4] {
         let null = std::ptr::null();
-        let null_mut = std::ptr::null_mut();
         let none = std::ptr::null_mut();
-        [
-            (
-                "IcmpSendEcho",
-                IcmpSendEcho(none, dest4, null, 0, null, null_mut, 0, 0),
-            ),
-            (
-                "IcmpSendEcho2",
-                IcmpSendEcho2(
-                    none, event, null, null, dest4, null, 0, null, null_mut, 0, 0,
-                ),
-            ),
-            (
-                "IcmpSendEcho2Ex",
-                IcmpSendEcho2Ex(
-                    none, event, null, null, 0, dest4, null, 0, null, null_mut, 0, 0,
-                ),
-            ),
-            (
-                "Icmp6SendEcho2",
-                Icmp6SendEcho2(
-                    none,
-                    event,
-                    null,
-                    null,
-                    std::ptr::null::<u8>(),
-                    dest6,
-                    null,
-                    0,
-                    null,
-                    null_mut,
-                    0,
-                    0,
-                ),
-            ),
-        ]
+        let result = IcmpSendEcho(none, dest4, null, 0, null, reply, reply_size, 0);
+        let send_echo = ("IcmpSendEcho", result, last_error(), None);
+        let echo2_event = event();
+        let result = IcmpSendEcho2(
+            none,
+            echo2_event,
+            null,
+            null,
+            dest4,
+            null,
+            0,
+            null,
+            reply,
+            reply_size,
+            0,
+        );
+        let send_echo2 = ("IcmpSendEcho2", result, last_error(), Some(echo2_event));
+        let echo2ex_event = event();
+        let result = IcmpSendEcho2Ex(
+            none,
+            echo2ex_event,
+            null,
+            null,
+            0,
+            dest4,
+            null,
+            0,
+            null,
+            reply,
+            reply_size,
+            0,
+        );
+        let send_echo2_ex = ("IcmpSendEcho2Ex", result, last_error(), Some(echo2ex_event));
+        let echo6_event = event();
+        let result = Icmp6SendEcho2(
+            none,
+            echo6_event,
+            null,
+            null,
+            std::ptr::null::<u8>(),
+            dest6,
+            null,
+            0,
+            null,
+            reply,
+            reply_size,
+            0,
+        );
+        let send_echo6 = ("Icmp6SendEcho2", result, last_error(), Some(echo6_event));
+        [send_echo, send_echo2, send_echo2_ex, send_echo6]
     }
 
     #[test]
@@ -5607,9 +5647,17 @@ mod tests {
         ]));
         for dest4 in off4 {
             for sa in &off6 {
-                for (name, result) in refused_calls(dest4, sa.as_ptr(), std::ptr::null_mut()) {
+                let calls = refused_calls(dest4, sa.as_ptr(), std::ptr::null_mut(), 0);
+                for (name, result, error, call_event) in calls {
+                    // Read before the next call: this call's event is its
+                    // own, checked and closed before the asserts.
+                    let event_signaled = call_event.map(signaled);
+                    if let Some(e) = call_event {
+                        close_event(e);
+                    }
                     assert_eq!(result, 0, "{name} must fail");
-                    assert_eq!(last_error(), NET_UNREACHABLE, "{name} error code");
+                    assert_eq!(error, NET_UNREACHABLE, "{name} error code");
+                    assert_ne!(event_signaled, Some(false), "{name} event");
                 }
             }
         }
@@ -5641,16 +5689,150 @@ mod tests {
     #[test]
     fn a_refused_async_echo_does_not_leave_its_event_waiting() {
         let _serial = crate::tracing_test_lock();
-        for (name, result) in refused_calls(icmp_v4([8, 8, 8, 8]), std::ptr::null(), event()) {
+        let sa = sockaddr_in6([0x20, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let calls = refused_calls(icmp_v4([8, 8, 8, 8]), sa.as_ptr(), std::ptr::null_mut(), 0);
+        for (index, (name, result, error, call_event)) in calls.into_iter().enumerate() {
+            // Each async call had a fresh event: check it, then close it.
+            let event_signaled = call_event.map(signaled);
+            if let Some(e) = call_event {
+                close_event(e);
+            }
             assert_eq!(result, 0, "{name}");
+            assert_eq!(error, NET_UNREACHABLE, "{name} error code");
+            if index == 0 {
+                assert_eq!(event_signaled, None, "{name} is synchronous");
+            } else {
+                assert_eq!(
+                    event_signaled,
+                    Some(true),
+                    "{name} left its event unsignaled"
+                );
+            }
         }
-        for index in 1..4 {
-            let e = event();
-            let sa = sockaddr_in6([0x20, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
-            let calls = refused_calls(icmp_v4([8, 8, 8, 8]), sa.as_ptr(), e);
-            assert_eq!(calls[index].1, 0);
-            assert!(signaled(e), "{} left its event unsignaled", calls[index].0);
+    }
+
+    /// A loopback destination is let through to the host, not refused:
+    /// the decision the shims make, `icmp_allowed` on [`ipv4`]/[`ipv6`]
+    /// of the destination as each shim reads it. A real echo to the
+    /// host needs a handle from `IcmpCreateFile`, the host's own call.
+    #[test]
+    fn a_loopback_echo_is_let_through_to_the_host() {
+        let _serial = crate::tracing_test_lock();
+        for dest in [[127, 0, 0, 1], [127, 9, 9, 9]] {
+            assert!(
+                icmp_allowed("t", ipv4(icmp_v4(dest))),
+                "{dest:?} must reach the host"
+            );
         }
+        // ::1, and ::ffff:127.0.0.1 / ::ffff:127.9.9.9 as `sockaddr_in6` bytes.
+        let mut mapped1 = [0u8; 16];
+        mapped1[10..12].copy_from_slice(&[0xff, 0xff]);
+        mapped1[12..].copy_from_slice(&[127, 0, 0, 1]);
+        let mut mapped9 = mapped1;
+        mapped9[12..].copy_from_slice(&[127, 9, 9, 9]);
+        for ip in [
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            mapped1,
+            mapped9,
+        ] {
+            let sa = sockaddr_in6(ip);
+            assert!(
+                icmp_allowed("t", ipv6(sa.as_ptr())),
+                "{ip:?} must reach the host"
+            );
+        }
+        // The same path refuses what is off the machine.
+        assert!(!icmp_allowed("t", ipv4(icmp_v4([8, 8, 8, 8]))));
+        let public6 = sockaddr_in6([0x20, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        assert!(!icmp_allowed("t", ipv6(public6.as_ptr())));
+    }
+
+    const TIMED_OUT: u32 = 11002;
+    const SENTINEL: u32 = 0xffff_ffff;
+
+    /// A refused echo writes `IP_REQ_TIMED_OUT` (11002) as the reply's
+    /// `Status`, the first field, and nothing past it; a buffer smaller
+    /// than 4 bytes, or a null one, is left alone.
+    #[test]
+    fn a_refused_echo_writes_a_timed_out_status_in_its_reply() {
+        let _serial = crate::tracing_test_lock();
+        let none = std::ptr::null_mut();
+        let null = std::ptr::null();
+        let dest4 = icmp_v4([8, 8, 8, 8]);
+        let sa6 = sockaddr_in6([0x20, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let mut replies: Vec<([u32; 4], &'static str, u32, Option<Handle>)> = Vec::new();
+        let mut reply = [SENTINEL; 4];
+        let result = IcmpSendEcho(none, dest4, null, 0, null, reply.as_mut_ptr().cast(), 16, 0);
+        replies.push((reply, "IcmpSendEcho", result, None));
+        let mut reply = [SENTINEL; 4];
+        let echo2_event = event();
+        let result = IcmpSendEcho2(
+            none,
+            echo2_event,
+            null,
+            null,
+            dest4,
+            null,
+            0,
+            null,
+            reply.as_mut_ptr().cast(),
+            16,
+            0,
+        );
+        replies.push((reply, "IcmpSendEcho2", result, Some(echo2_event)));
+        let mut reply = [SENTINEL; 4];
+        let echo2ex_event = event();
+        let result = IcmpSendEcho2Ex(
+            none,
+            echo2ex_event,
+            null,
+            null,
+            0,
+            dest4,
+            null,
+            0,
+            null,
+            reply.as_mut_ptr().cast(),
+            16,
+            0,
+        );
+        replies.push((reply, "IcmpSendEcho2Ex", result, Some(echo2ex_event)));
+        let mut reply = [SENTINEL; 4];
+        let echo6_event = event();
+        let result = Icmp6SendEcho2(
+            none,
+            echo6_event,
+            null,
+            null,
+            std::ptr::null::<u8>(),
+            sa6.as_ptr(),
+            null,
+            0,
+            null,
+            reply.as_mut_ptr().cast(),
+            16,
+            0,
+        );
+        replies.push((reply, "Icmp6SendEcho2", result, Some(echo6_event)));
+        for (reply, name, result, call_event) in replies {
+            let event_signaled = call_event.map(signaled);
+            if let Some(e) = call_event {
+                close_event(e);
+            }
+            assert_eq!(result, 0, "{name} must fail");
+            assert_ne!(event_signaled, Some(false), "{name} event");
+            assert_eq!(reply[0], TIMED_OUT, "{name} Status");
+            assert_eq!(reply[1..], [SENTINEL; 3], "{name} past Status");
+        }
+        // Smaller than a Status, or null: nothing written, still refused.
+        let mut reply = [SENTINEL; 4];
+        let result = IcmpSendEcho(none, dest4, null, 0, null, reply.as_mut_ptr().cast(), 3, 0);
+        assert_eq!(result, 0);
+        assert_eq!(last_error(), NET_UNREACHABLE);
+        assert_eq!(reply, [SENTINEL; 4]);
+        let result = IcmpSendEcho(none, dest4, null, 0, null, std::ptr::null_mut(), 16, 0);
+        assert_eq!(result, 0);
+        assert_eq!(last_error(), NET_UNREACHABLE);
     }
 
     #[test]
