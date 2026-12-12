@@ -2577,6 +2577,15 @@ fn buffer_view_ok(
             _ => return false,
         }
     };
+    // `LEONIDA_CONSTANTS_CBV` bit 4 (`leonida_shader::emit::CBV_HEAP_UNGUARDED`): its programs
+    // read and write raw views of the heap with no bound on the offset, which gives the same
+    // only for a view below the bound's 0x7fff_ffc0 bytes. Said once if one is not.
+    if raw
+        && u64::from(count) * 4 > 0x7fff_ffc0
+        && leonida_shader::emit::constants_cbv() & leonida_shader::emit::CBV_HEAP_UNGUARDED != 0
+    {
+        once!(count, "raw view of 2 GiB or more: LEONIDA_CONSTANTS_CBV bit 4 reads it unbounded past 0x7fffffc0");
+    }
     count > 0
         && first
             .checked_add(u64::from(count))

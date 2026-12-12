@@ -9895,7 +9895,7 @@ impl<'a> Lower<'a> {
         // behind the one the entry names; the null one for an entry outside
         // the single slots, which names no place for constants (the slot
         // behind it may show anything).
-        let cbv = if super::shader::constants_cbv_views() && !per_lane {
+        let cbv = if super::shader::program_cbv() & super::shader::CBV_VIEWS != 0 && !per_lane {
             use super::shader::{CONSTANT_WINDOW, SINGLE_SLOTS, constant_window_slot, heap_view_slot, null_constants_slot};
             let [log, inside, first, one, singles, count, null] = [
                 CONSTANT_WINDOW.trailing_zeros(),
