@@ -284,7 +284,9 @@ fn read_bytes_if(watched: bool, at: usize, buf: &mut [u8]) -> bool {
 ///   them);
 /// - holds an object that is alive for the whole call (not freed and
 ///   reused since the address was read), and that the title does not write
-///   at the same time on another thread, or tolerates our write if it does;
+///   at the same time on another thread, or tolerates our write if it does
+///   (a title thread that reads the zone during the copy can see a mix of
+///   old and new bytes);
 /// - takes `bytes` as a valid value for whatever the title stores there.
 pub unsafe fn write_bytes(at: usize, bytes: &[u8]) -> bool {
     write_bytes_if(handler_registered(), at, bytes)
@@ -472,7 +474,9 @@ fn register_handler() -> bool {
                 // guard off the page as it raised this, so put it back (the
                 // owner still gets its exception on its own access), and fail
                 // the copy.
-                rearm_guard(r.ExceptionInformation[1]);
+                if r.NumberParameters >= 2 {
+                    rearm_guard(r.ExceptionInformation[1]);
+                }
             }
             context.Rip = std::ptr::addr_of!(leonida_hle_memcheck_copy_fault) as u64;
             EXCEPTION_CONTINUE_EXECUTION
@@ -726,6 +730,8 @@ mod tests {
         }
     }
 
+    const CHILD_TEST: &str = "memcheck::tests::a_guard_page_made_since_fails_the_copy_and_keeps_the_guard";
+
     /// Runs in a child process: without the fix the probe kills the process
     /// (`0x80000001`), which a test cannot survive.
     #[test]
@@ -737,7 +743,7 @@ mod tests {
         let out = std::process::Command::new(std::env::current_exe().expect("test exe"))
             .args([
                 "--exact",
-                "memcheck::tests::a_guard_page_made_since_fails_the_copy_and_keeps_the_guard",
+                CHILD_TEST,
                 "--test-threads=1",
                 "--nocapture",
             ])
@@ -751,6 +757,9 @@ mod tests {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+        // A renamed test makes the child run nothing and exit 0: demand proof it ran.
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("1 passed"), "the child ran no test:\n{stdout}");
     }
 
     /// A page committed, then the next one reserved only.
