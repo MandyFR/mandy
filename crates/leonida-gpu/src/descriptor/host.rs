@@ -353,6 +353,20 @@ fn whole_windows(len: u64) -> u32 {
     (len / step).saturating_sub(1).min(u64::from(leonida_shader::emit::CONSTANT_WINDOWS)) as u32
 }
 
+/// The most elements a buffer view may have (`D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP`):
+/// a raw view is at most 512 MiB. A raw view of more is refused ([`buffer_view_ok`]); ours
+/// stop there ([`HostHeap::raw_at`], [`heap_view_bytes`]). So every raw view of the heap is
+/// below the 0x7fff_ffc0 bytes the translation bounds raw offsets by, which
+/// `LEONIDA_CONSTANTS_CBV` bit 4 (`leonida_shader::emit::CBV_HEAP_UNGUARDED`) relies on.
+const RAW_VIEW_ELEMENTS: u32 = 1 << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP;
+
+/// The bytes the heap view shows of a fed heap of `len` bytes: at most what a list's dword
+/// can name (`leonida_shader::emit::CONSTANTS_REACH`) and what a raw view may hold
+/// ([`RAW_VIEW_ELEMENTS`]).
+fn heap_view_bytes(len: u64) -> u64 {
+    len.min(leonida_shader::emit::CONSTANTS_REACH).min(4 * u64::from(RAW_VIEW_ELEMENTS))
+}
+
 /// The slots of the view heap made first that hold the staged views
 /// (`super::stage`), past the single slots.
 const STAGED: u32 = 1 << 18;
@@ -1159,7 +1173,7 @@ impl HostHeap {
             return None;
         };
         *tried = true;
-        let len = len.min(leonida_shader::emit::CONSTANTS_REACH);
+        let len = heap_view_bytes(len);
         self.raw_at(self.dynamic_base, &buffer, 0, len);
         // The same bytes as constant buffer views, 64 KiB each from every 32 KiB
         // (`leonida_shader::emit::CONSTANT_WINDOW`), before any list names an offset:
@@ -1588,7 +1602,7 @@ impl HostHeap {
     /// the host placed after the buffer.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         let Some(host) = host() else { return };
-        let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
+        let elements = (len / 4).clamp(1, u64::from(RAW_VIEW_ELEMENTS)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -2559,7 +2573,8 @@ fn buffer_view_ok(
     let f = format.0 as u32;
     let element = if raw {
         // raw: R32 typeless, counted in dwords, starting on 16 bytes
-        if format != DXGI_FORMAT_R32_TYPELESS || stride != 0 || !first.is_multiple_of(4) {
+        // (and of no more elements than a buffer view may have, `RAW_VIEW_ELEMENTS`)
+        if format != DXGI_FORMAT_R32_TYPELESS || stride != 0 || !first.is_multiple_of(4) || count > RAW_VIEW_ELEMENTS {
             return false;
         }
         4
@@ -2577,15 +2592,6 @@ fn buffer_view_ok(
             _ => return false,
         }
     };
-    // `LEONIDA_CONSTANTS_CBV` bit 4 (`leonida_shader::emit::CBV_HEAP_UNGUARDED`): its programs
-    // read and write raw views of the heap with no bound on the offset, which gives the same
-    // only for a view below the bound's 0x7fff_ffc0 bytes. Said once if one is not.
-    if raw
-        && u64::from(count) * 4 > 0x7fff_ffc0
-        && leonida_shader::emit::constants_cbv() & leonida_shader::emit::CBV_HEAP_UNGUARDED != 0
-    {
-        once!(count, "raw view of 2 GiB or more: LEONIDA_CONSTANTS_CBV bit 4 reads it unbounded past 0x7fffffc0");
-    }
     count > 0
         && first
             .checked_add(u64::from(count))
@@ -5516,6 +5522,31 @@ mod tests {
             crate::host::on_wine() || support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0;
         assert!(buffer_view_ok(format, 0, 16, 0, false, 4096, false));
         assert_eq!(buffer_view_ok(format, 0, 16, 0, false, 4096, true), expected_uav);
+    }
+
+    /// A raw view of more elements than D3D12 lets a buffer view have is refused, one of as
+    /// many is not (raw views ask no format support of the device: no host needed).
+    #[test]
+    fn raw_views_past_the_most_elements_are_refused() {
+        let most = RAW_VIEW_ELEMENTS;
+        assert_eq!(u64::from(most) * 4, 512 << 20);
+        assert!(u64::from(most) * 4 < 0x7fff_ffc0);
+        let width = 4 * u64::from(most) + 4096;
+        let raw = |first: u64, count: u32| buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, first, count, 0, true, width, false);
+        assert!(raw(0, most));
+        assert!(raw(4, most));
+        assert!(!raw(0, most + 1));
+        assert!(!raw(0, u32::MAX));
+    }
+
+    /// The heap view shows at most 512 MiB (what a raw view may hold), and a smaller heap whole.
+    #[test]
+    fn the_heap_view_stops_at_what_a_raw_view_may_hold() {
+        assert_eq!(heap_view_bytes(174 << 20), 174 << 20);
+        assert_eq!(heap_view_bytes(512 << 20), 512 << 20);
+        assert_eq!(heap_view_bytes(600 << 20), 512 << 20);
+        assert_eq!(heap_view_bytes(8 << 30), 512 << 20);
+        assert!(heap_view_bytes(u64::MAX) < 0x7fff_ffc0);
     }
 
     #[test]
