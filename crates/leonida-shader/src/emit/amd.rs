@@ -1,0 +1,160 @@
+//! What the translation knows of an AMD host: whether the host GPU is a Radeon
+//! (`VendorId == 0x1002`) and whether it is an RX 6000 card (RDNA 2), and the
+//! forms of translation made for such hosts ([`AmdForm`]).
+//!
+//! The host device sets both (`leonida_gpu::host`) before its first program is
+//! translated; offline translation takes them from `LEONIDA_HOST_AMD` and
+//! `LEONIDA_HOST_RDNA2` (`leonida translate`). Every form here is on by default on
+//! an AMD host and off on every other, so that an NVIDIA or Intel host translates
+//! each program to the same bytes as without this module. Its switch turns a form
+//! off on an AMD host (`0`) or on elsewhere (`1`), to compare the two.
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static HOST_AMD: AtomicBool = AtomicBool::new(false);
+static HOST_RDNA2: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: the host's vendor as [`host_amd`] answers it, whatever
+    /// [`set_host_amd`] said.
+    pub(crate) static TEST_HOST_AMD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tells the translation whether the host GPU is AMD's.
+pub fn set_host_amd(amd: bool) {
+    HOST_AMD.store(amd, Ordering::Relaxed);
+}
+
+/// Whether the host GPU is AMD's ([`set_host_amd`]).
+pub fn host_amd() -> bool {
+    #[cfg(test)]
+    if let Some(amd) = TEST_HOST_AMD.get() {
+        return amd;
+    }
+    HOST_AMD.load(Ordering::Relaxed)
+}
+
+/// Tells the translation whether the host GPU is an RX 6000 card ([`rdna2_device`]).
+pub fn set_host_rdna2(rdna2: bool) {
+    HOST_RDNA2.store(rdna2, Ordering::Relaxed);
+}
+
+/// Whether the host GPU is an RX 6000 card ([`set_host_rdna2`]).
+pub fn host_rdna2() -> bool {
+    HOST_RDNA2.load(Ordering::Relaxed)
+}
+
+/// Whether the PCI device id of an AMD adapter is a discrete RDNA 2 chip: Navi 21
+/// (`0x73A0`-`0x73BF`), Navi 22 (`0x73C0`-`0x73DF`), Navi 23 (`0x73E0`-`0x73FF`) and
+/// Navi 24 (`0x7420`-`0x743F`), the ranges the public PCI id lists give those chips.
+/// RDNA 1 (Navi 10-14) is below them, RDNA 3 starts with Navi 31 at `0x7440`; the
+/// RDNA 2 graphics of the APUs have ids of their own and are not counted.
+pub fn rdna2_device(device: u32) -> bool {
+    matches!(device, 0x73A0..=0x73FF | 0x7420..=0x743F)
+}
+
+/// A switch's word: `Some(true)` for `1`/`on`/`true`/`yes`, `Some(false)` for
+/// `0`/`off`/`false`/`no` (case and spaces aside), `None` for anything else, unset
+/// included.
+pub fn switch_word(value: Option<&str>) -> Option<bool> {
+    let word = value?.trim().to_ascii_lowercase();
+    match word.as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// A form of translation for AMD hosts, under a switch of its own (`LEONIDA_...`):
+/// on where [`host_amd`] holds, off elsewhere, unless the switch says otherwise
+/// ([`switch_word`]). The switch is read once; the host at each call, so a form asked
+/// before the host device is made follows the host once it is.
+pub struct AmdForm {
+    name: &'static str,
+    asked: OnceLock<Option<bool>>,
+}
+
+impl AmdForm {
+    pub const fn new(name: &'static str) -> Self {
+        AmdForm { name, asked: OnceLock::new() }
+    }
+
+    /// The switch's name.
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// What the switch says (`None`: unset or not a switch word).
+    pub fn asked(&self) -> Option<bool> {
+        *self.asked.get_or_init(|| switch_word(std::env::var(self.name).ok().as_deref()))
+    }
+
+    /// Whether the form is on for this host.
+    pub fn on(&self) -> bool {
+        form_on(self.asked(), host_amd())
+    }
+}
+
+/// An [`AmdForm`] asked `asked` on a host that is AMD's (`amd`) or not.
+pub fn form_on(asked: Option<bool>, amd: bool) -> bool {
+    asked.unwrap_or(amd)
+}
+
+/// The forms of this module, for the translation cache's key and the log.
+pub fn forms() -> &'static [&'static AmdForm] {
+    &[]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rx_6000_cards_by_device_id() {
+        // RX 6950 XT, 6900 XT, 6800 (Navi 21); 6700 XT (Navi 22); 6600 XT, 6600
+        // (Navi 23); 6500 XT, 6400 (Navi 24); the ends of the ranges.
+        for id in [0x73A5, 0x73AF, 0x73BF, 0x73DF, 0x73FF, 0x73EF, 0x743F, 0x7422, 0x73A0, 0x7420] {
+            assert!(rdna2_device(id), "{id:#06x}");
+        }
+        // RX 5700 XT (RDNA 1), 7900 XTX, 7800 XT, 7600 (RDNA 3), 9070 XT (RDNA 4), an
+        // APU's graphics, and the ids just outside the ranges.
+        for id in [0x731F, 0x744C, 0x747E, 0x7480, 0x7550, 0x164E, 0x739F, 0x7400, 0x741F, 0x7440] {
+            assert!(!rdna2_device(id), "{id:#06x}");
+        }
+    }
+
+    #[test]
+    fn switch_words() {
+        for on in ["1", " on ", "TRUE", "yes"] {
+            assert_eq!(switch_word(Some(on)), Some(true), "{on:?}");
+        }
+        for off in ["0", "off", " False", "NO"] {
+            assert_eq!(switch_word(Some(off)), Some(false), "{off:?}");
+        }
+        for other in [None, Some(""), Some("2"), Some("auto")] {
+            assert_eq!(switch_word(other), None, "{other:?}");
+        }
+    }
+
+    /// Unset, a form follows the host; set, it wins on either host.
+    #[test]
+    fn a_form_is_the_amd_hosts_default_and_its_switch_wins() {
+        assert!(form_on(None, true));
+        assert!(!form_on(None, false));
+        for amd in [false, true] {
+            assert!(form_on(Some(true), amd));
+            assert!(!form_on(Some(false), amd));
+        }
+    }
+
+    #[test]
+    fn the_test_override_answers_for_the_host() {
+        let was = host_amd();
+        TEST_HOST_AMD.set(Some(!was));
+        assert_eq!(host_amd(), !was);
+        TEST_HOST_AMD.set(None);
+        assert_eq!(host_amd(), was);
+    }
+}

@@ -97,6 +97,7 @@
 //!   It binds nothing.
 
 mod alike;
+pub mod amd;
 mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
@@ -123,6 +124,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
+pub use amd::{host_amd, host_rdna2, rdna2_device, set_host_amd, set_host_rdna2};
 pub use lower::{host_float_bits, host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
 pub use rect::rect_list_gs;
 pub use shader::{

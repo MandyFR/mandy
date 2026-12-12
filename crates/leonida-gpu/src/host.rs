@@ -3345,11 +3345,40 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        let vendor = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| d.VendorId);
+        let desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
+        let vendor = desc.as_ref().map(|d| d.VendorId);
         let nvidia = vendor == Some(0x10de);
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`leonida_shader::emit::USER_ZERO`), whichever way the device was chosen.
         leonida_shader::emit::set_host_nvidia(nvidia);
+        // And whether it is a Radeon, an RX 6000 one or another: the translation's AMD
+        // forms (`leonida_shader::emit::amd`) follow it. Set before any program is
+        // translated and before the translation cache's key is made.
+        let amd = vendor == Some(0x1002);
+        let rdna2 = amd && desc.as_ref().is_some_and(|d| leonida_shader::emit::rdna2_device(d.DeviceId));
+        leonida_shader::emit::set_host_amd(amd);
+        leonida_shader::emit::set_host_rdna2(rdna2);
+        if amd {
+            let forms: Vec<String> = leonida_shader::emit::amd::forms()
+                .iter()
+                .map(|f| format!("{}={}", f.name(), if f.on() { "on" } else { "off" }))
+                .collect();
+            tracing::info!(
+                rdna2,
+                device = format_args!("{:#06x}", desc.as_ref().map_or(0, |d| d.DeviceId)),
+                forms = %forms.join(" "),
+                "host device: AMD card, the translation's AMD forms follow it"
+            );
+        } else {
+            let asked: Vec<&str> = leonida_shader::emit::amd::forms()
+                .iter()
+                .filter(|f| f.asked() == Some(true))
+                .map(|f| f.name())
+                .collect();
+            if !asked.is_empty() {
+                tracing::info!(switches = %asked.join(" "), "host device: AMD forms asked on a card that is not AMD's");
+            }
+        }
         if nvidia && leonida_shader::emit::host_float_bits() != 0 {
             tracing::info!(
                 bits = leonida_shader::emit::host_float_bits(),
