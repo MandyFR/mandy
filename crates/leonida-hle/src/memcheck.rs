@@ -10,7 +10,7 @@
 //!
 //! Every access is `unsafe`, because nothing here can tell what lives at
 //! an address: the caller vouches that it is the title's memory (see each
-//! `# Safety`). What the module adds is that a fault cannot crash:
+//! `# Safety`). What the module adds is that a fault on the copy does not crash:
 //! [`read`] / [`read_bytes`] and [`write`] / [`write_bytes`] move the bytes
 //! with one instruction a vectored handler watches, so a page freed,
 //! decommitted or reprotected between the check and the copy fails the
@@ -41,8 +41,11 @@
 //!   list. A fault on the copy reaches it before the layer's own handlers
 //!   (a view being remapped, memory committed on demand), so such a read
 //!   fails ("not readable") where a raw read would have been completed;
-//!   it never crashes. A guard page made after the check is not ours to
-//!   take: its exception goes on to its owner, as for any other access.
+//!   it does not crash. A guard page made after the check: the kernel
+//!   takes the guard off as it raises the exception on the copy, so the
+//!   handler puts it back on that page and fails the copy; its owner gets
+//!   its exception on its own next access. A guard page met anywhere other
+//!   than on the copy goes on to its owner untouched.
 //! - A watched write does not know what lives at `at`: it stops a fault,
 //!   not a write into memory the title freed and gave to something else,
 //!   nor into this process's own (Rust-owned) memory.
@@ -52,7 +55,7 @@ use std::time::Instant;
 
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_IMAGE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
-    PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
+    PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualProtect, VirtualQuery,
 };
 
 /// How long a region stays kept, in ms. At 200 ms the input hooks asked the
@@ -265,8 +268,11 @@ fn read_bytes_if(watched: bool, at: usize, buf: &mut [u8]) -> bool {
 
 /// Copies `bytes` to `at` after the check; false if the memory is not
 /// writable, `[at, at + len)` overlaps `bytes`, the copy faulted (then the
-/// region is forgotten; part of the bytes may be written) or the copy is
-/// not watched.
+/// region is forgotten) or the copy is not watched.
+///
+/// A copy that faults part-way has written the bytes before the fault: the
+/// write can be torn (a prefix of `bytes` is stored, the rest is not), and
+/// the call returns false. It is not atomic, whatever the size.
 ///
 /// # Safety
 ///
@@ -426,20 +432,47 @@ fn register_handler() -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
     };
+    /// `STATUS_GUARD_PAGE_VIOLATION`.
+    const STATUS_GUARD_PAGE_VIOLATION: NTSTATUS = 0x8000_0001_u32 as NTSTATUS;
+    /// Puts `PAGE_GUARD` back on the page holding `at`.
+    ///
+    /// # Safety
+    ///
+    /// Callable from the handler: two kernel calls, no allocation, no lock.
+    unsafe fn rearm_guard(at: usize) {
+        // SAFETY: plain data, filled by the call.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a query of our own address space into a value of ours.
+        let got = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        if got == 0 || info.State != MEM_COMMIT || info.Protect & PAGE_GUARD != 0 {
+            return;
+        }
+        let mut old = 0u32;
+        // SAFETY: one page of our own address space; only the guard bit is added.
+        unsafe { VirtualProtect(at as *const _, 1, info.Protect | PAGE_GUARD, &mut old) };
+    }
     unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched and the
         // faulting thread's context.
         unsafe {
             let r = &*(*info).ExceptionRecord;
             let code = r.ExceptionCode;
-            // A guard page's exception is not ours to take (the check refuses
-            // guard pages; one made since is its owner's).
-            if code != EXCEPTION_ACCESS_VIOLATION as NTSTATUS && code != EXCEPTION_IN_PAGE_ERROR as NTSTATUS {
+            let guard = code == STATUS_GUARD_PAGE_VIOLATION;
+            if !guard && code != EXCEPTION_ACCESS_VIOLATION as NTSTATUS && code != EXCEPTION_IN_PAGE_ERROR as NTSTATUS {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
             let context = &mut *(*info).ContextRecord;
+            // Only a fault on our own copy instruction is ours; a guard page
+            // met anywhere else goes on to its owner.
             if context.Rip as usize != std::ptr::addr_of!(leonida_hle_memcheck_copy_at) as usize {
                 return EXCEPTION_CONTINUE_SEARCH;
+            }
+            if guard {
+                // A guard page made since the check: the kernel took the
+                // guard off the page as it raised this, so put it back (the
+                // owner still gets its exception on its own access), and fail
+                // the copy.
+                rearm_guard(r.ExceptionInformation[1]);
             }
             context.Rip = std::ptr::addr_of!(leonida_hle_memcheck_copy_fault) as u64;
             EXCEPTION_CONTINUE_EXECUTION
@@ -478,9 +511,7 @@ fn watched_copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
-    use windows_sys::Win32::System::Memory::{
-        MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree, VirtualProtect,
-    };
+    use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree};
 
     /// The tests that allocate and free pages run one at a time (a freed
     /// address could be another test's next allocation).
@@ -647,6 +678,191 @@ mod tests {
             assert!(!advisory_writable(base, 4));
             assert_eq!(get::<u32>(base), None);
             assert!(!put::<u32>(base, 1));
+            // SAFETY: our own allocation.
+            unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+            forget(base);
+        }
+    }
+
+    const GUARD_CHILD: &str = "LEONIDA_MEMCHECK_GUARD_CHILD";
+
+    fn protection_of(at: usize) -> u32 {
+        // SAFETY: plain data, filled by the call.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a query of our own address space.
+        let got = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        assert_ne!(got, 0);
+        info.Protect
+    }
+
+    /// What the probe does: a page kept as readable and writable becomes a
+    /// guard page; the watched copy must fail (not die with
+    /// `STATUS_GUARD_PAGE_VIOLATION`) and leave the guard in place.
+    fn guard_probe() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        for write_it in [false, true] {
+            // SAFETY: a fresh allocation of ours.
+            let base =
+                unsafe { VirtualAlloc(std::ptr::null(), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+            assert_ne!(base, 0);
+            assert_eq!(get::<u32>(base), Some(0), "kept as readable");
+            assert!(put::<u32>(base, 1), "kept as writable");
+            let mut old = 0u32;
+            // SAFETY: our own page.
+            assert_ne!(
+                unsafe { VirtualProtect(base as *const _, 0x1000, PAGE_READWRITE | PAGE_GUARD, &mut old) },
+                0
+            );
+            if write_it {
+                assert!(!put::<u32>(base, 2), "a write into a guard page made since fails");
+            } else {
+                assert_eq!(get::<u32>(base), None, "a read from a guard page made since fails");
+            }
+            assert_ne!(protection_of(base) & PAGE_GUARD, 0, "the guard is put back");
+            assert_eq!(get::<u32>(base), None, "still refused");
+            // SAFETY: our own allocation.
+            unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+            forget(base);
+        }
+    }
+
+    /// Runs in a child process: without the fix the probe kills the process
+    /// (`0x80000001`), which a test cannot survive.
+    #[test]
+    fn a_guard_page_made_since_fails_the_copy_and_keeps_the_guard() {
+        if std::env::var_os(GUARD_CHILD).is_some() {
+            guard_probe();
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().expect("test exe"))
+            .args([
+                "--exact",
+                "memcheck::tests::a_guard_page_made_since_fails_the_copy_and_keeps_the_guard",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(GUARD_CHILD, "1")
+            .output()
+            .expect("child process");
+        assert!(
+            out.status.success(),
+            "the probe died or failed: {:?}\n{}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A page committed, then the next one reserved only.
+    fn one_page_then_nothing() -> usize {
+        // SAFETY: a fresh reservation of ours.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        // SAFETY: inside our reservation.
+        assert_eq!(
+            unsafe { VirtualAlloc(base as *const _, 0x1000, MEM_COMMIT, PAGE_READWRITE) } as usize,
+            base
+        );
+        base
+    }
+
+    #[test]
+    fn a_fresh_answer_never_covers_past_its_region() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let base = one_page_then_nothing();
+        forget(base);
+        assert!(advisory_readable(base + 0xff0, 0x10), "inside");
+        assert!(!advisory_readable(base + 0xff0, 0x20), "runs into the reserved page");
+        forget(base);
+        assert!(!advisory_writable(base + 0xff0, 0x20));
+        forget(base);
+        assert_eq!(get::<[u8; 0x20]>(base + 0xff0), None);
+        forget(base);
+        assert!(!put::<[u8; 0x20]>(base + 0xff0, [1; 0x20]));
+        // SAFETY: our own reservation.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+        forget(base);
+    }
+
+    #[test]
+    fn a_kept_answer_is_used_and_an_old_one_is_not() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let base = one_page_then_nothing();
+        forget(base);
+        // A kept answer that is wider than what the kernel says now: only a
+        // lookup of it can make this true.
+        let at_us = now_us();
+        keep(
+            Region {
+                start: base,
+                end: base + 0x2000,
+                protect: PAGE_READWRITE,
+                kind: windows_sys::Win32::System::Memory::MEM_PRIVATE,
+                at_us,
+            },
+            at_us,
+            TTL_US,
+        );
+        assert!(check(base + 0xff0, 0x20, Use::GuardedRead), "answered from the kept region");
+        assert!(check(base + 0xff0, 0x20, Use::GuardedWrite));
+        assert!(!check(base + 0xff0, 0x20, Use::Write), "a write check always asks again");
+        assert!(kept(base + 0xff0, base + 0x1010, Use::GuardedRead, at_us + TTL_US - 1, TTL_US).is_some());
+        assert!(
+            kept(base + 0xff0, base + 0x1010, Use::GuardedRead, at_us + TTL_US, TTL_US).is_none(),
+            "expired at the TTL"
+        );
+        forget(base);
+        // keep() drops what expired.
+        let old = Region {
+            start: base,
+            end: base + 0x1000,
+            protect: PAGE_READWRITE,
+            kind: 0,
+            at_us,
+        };
+        keep(old, at_us, TTL_US);
+        let other = Region {
+            start: base + 0x1000,
+            end: base + 0x2000,
+            ..old
+        };
+        keep(other, at_us + TTL_US + 1, TTL_US);
+        {
+            let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
+            assert!(!regions.contains(&old), "expired region pruned");
+            assert!(regions.contains(&other));
+        }
+        // SAFETY: our own reservation.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+        forget(base);
+        forget(base + 0x1000);
+    }
+
+    #[test]
+    fn a_failed_copy_forgets_the_region() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        for write_it in [false, true] {
+            // SAFETY: a fresh allocation of ours.
+            let base =
+                unsafe { VirtualAlloc(std::ptr::null(), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+            assert_ne!(base, 0);
+            assert_eq!(get::<u32>(base), Some(0));
+            assert!(kept(base, base + 4, Use::GuardedRead, now_us(), TTL_US).is_some(), "kept");
+            let mut old = 0u32;
+            // SAFETY: our own page.
+            assert_ne!(
+                unsafe { VirtualProtect(base as *const _, 0x1000, PAGE_NOACCESS, &mut old) },
+                0
+            );
+            if write_it {
+                assert!(!put::<u32>(base, 1));
+            } else {
+                assert_eq!(get::<u32>(base), None);
+            }
+            assert!(
+                kept(base, base + 4, Use::GuardedRead, now_us(), TTL_US).is_none(),
+                "the failed copy forgot the region"
+            );
             // SAFETY: our own allocation.
             unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
             forget(base);
