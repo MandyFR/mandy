@@ -131,23 +131,30 @@ pub fn heap_view_slot() -> u32 {
     view_title_limit() + 1
 }
 
-/// `LEONIDA_CONSTANTS_CBV` (a bitmask, 0 when unset): [`CBV_VIEWS`],
-/// [`CBV_UNGUARDED`]. Not one of [`crate::SWITCHES`]: each program's cache
-/// key takes the bits its translation takes ([`constants_cbv_for`]).
+/// `LEONIDA_CONSTANTS_CBV` (a bitmask: [`CBV_VIEWS`], [`CBV_UNGUARDED`],
+/// [`CBV_HEAP_UNGUARDED`]); [`CONSTANTS_CBV_DEFAULT`] when unset, empty or not a
+/// number, `0` for none. One of [`crate::SWITCHES`]; each program's cache key
+/// also takes the bits its own translation takes ([`constants_cbv_for`]).
 pub fn constants_cbv() -> u32 {
     #[cfg(test)]
     if let Some(bits) = CONSTANTS_CBV_TEST.get() {
         return bits;
     }
     static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *BITS.get_or_init(|| {
-        let v = std::env::var("LEONIDA_CONSTANTS_CBV").unwrap_or_default();
-        let v = v.trim();
-        match v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
-            Some(hex) => u32::from_str_radix(hex, 16).unwrap_or(0),
-            None => v.parse().unwrap_or(0),
-        }
-    })
+    *BITS.get_or_init(|| parse_constants_cbv(std::env::var("LEONIDA_CONSTANTS_CBV").ok().as_deref()))
+}
+
+/// The bits of [`constants_cbv`] when the switch does not say: [`CBV_HEAP_UNGUARDED`].
+pub const CONSTANTS_CBV_DEFAULT: u32 = CBV_HEAP_UNGUARDED;
+
+/// [`constants_cbv`] of the switch's value `v`.
+fn parse_constants_cbv(v: Option<&str>) -> u32 {
+    let v = v.unwrap_or_default().trim();
+    let parsed = match v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => v.parse().ok(),
+    };
+    parsed.unwrap_or(CONSTANTS_CBV_DEFAULT)
 }
 
 /// [`constants_cbv`] bit: a table's constants read at an offset fixed in the
@@ -187,13 +194,12 @@ pub const CBV_UNGUARDED: u32 = 2;
 ///
 /// An access of several dwords keeps its bound unless the code bounds its
 /// offset: at an offset within its width of 2^32 the hardware wraps inside the
-/// access. Measured by the heap-bounds conformance test
-/// (`heap_bounds_programs_lose_only_their_heap_view_clamps`, head 7855b3c33 of
-/// `test/heap-view-bounds`, on an RTX 4070 and WARP): 240 of 244 cases read and
-/// write the same bits with and without the bound; the 4 that do not are raw
-/// stores of 2 and 4 dwords at 0xffff_fffc (the card writes the view's first
-/// dwords, WARP removes the device), which this rule leaves bounded. A single
-/// dword, and loads of 2 and 4 dwords there too, gave the same everywhere.
+/// access. Measured by the heap-bounds conformance test (244 cases,
+/// `test/heap-view-bounds` at 3d0d51468, on an RTX 4070, an RTX 4060 and
+/// WARP): a single dword reads and writes the same bits with and without the
+/// bound everywhere; raw stores of 2 and 4 dwords at 0xffff_fffc do not (the
+/// card writes the view's first dwords, WARP removes the device), and this
+/// rule leaves them bounded. `docs/design.md` has the rule and its proof.
 pub const CBV_HEAP_UNGUARDED: u32 = 4;
 
 /// Whether [`CBV_VIEWS`] is set: the host makes the views (whatever
@@ -206,10 +212,9 @@ pub fn constants_cbv_views() -> bool {
 /// `hash` (`by_hash::hash`) takes: all of them, or with
 /// `LEONIDA_CONSTANTS_CBV_ONLY=<file>` (a text file of program hashes, 16 hex
 /// digits each, the first word of a line) only for the programs it lists, and
-/// none for the others, which are translated as with the switch off. For
-/// measuring a few programs without translating the rest again: each
-/// program's cache key takes its own bits (`by_hash::rules_for`), not the
-/// switch.
+/// none for the others, which are translated as with the switch at `0`. For
+/// measurements only; each program's cache key takes its own bits
+/// (`by_hash::rules_for`).
 pub fn constants_cbv_for(hash: u64) -> u32 {
     static ONLY: std::sync::OnceLock<Option<std::collections::HashSet<u64>>> = std::sync::OnceLock::new();
     let bits = constants_cbv();
@@ -1519,6 +1524,16 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    #[test]
+    fn constants_cbv_is_the_heap_bit_unless_the_switch_says() {
+        assert_eq!(parse_constants_cbv(None), CBV_HEAP_UNGUARDED);
+        assert_eq!(parse_constants_cbv(Some("")), CBV_HEAP_UNGUARDED);
+        assert_eq!(parse_constants_cbv(Some("on")), CBV_HEAP_UNGUARDED);
+        assert_eq!(parse_constants_cbv(Some("0")), 0);
+        assert_eq!(parse_constants_cbv(Some(" 7 ")), 7);
+        assert_eq!(parse_constants_cbv(Some("0x6")), 6);
     }
 
     /// Hand-written offsets of the forms the translation reads the host's

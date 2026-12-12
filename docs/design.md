@@ -1,0 +1,40 @@
+# Translator rules and their proofs
+
+Each rule that changes the code a translated program runs, when the change cannot alter what the program
+computes, is listed here with how that was confirmed. A rule that rests on a measurement names the test, its
+head and the hardware it ran on.
+
+| Rule | Switch (default) | Where | Why the result is the same | Confirmed by |
+|---|---|---|---|---|
+| No `UMin(offset, 0x7fffffc0)` on a raw load or store of 32-bit components through a descriptor heap view, when the access is one dword, or when the code bounds its offset by 2^32 less its width | `LEONIDA_CONSTANTS_CBV` bit `4` (on) | `crates/leonida-shader/src/emit/shader.rs` (`Shader::op`, `Shader::heap_access_bounded`), `bitcode.rs` (`Module::from_heap`, `Module::u32_bound`) | See below | Heap-bounds conformance test, 244 cases (`test/heap-view-bounds` at 3d0d51468), RTX 4070, RTX 4060, WARP; `heap_dwords_lose_their_bound_and_root_views_keep_it` |
+| No `UMin(offset, limit)` where the code computes the offset so that it is at most the limit already | `LEONIDA_CONSTANTS_CBV` bit `2` (off) | `shader.rs` (`Shader::op`), `bitcode.rs` (`Module::u32_bound`) | `UMin(x, limit)` is `x` for every `x` at most `limit`: the same value on every host, root views included | `offsets_the_code_bounds`, `bounds_left_out_only_where_the_code_bounds_the_offset` |
+| Table constants read at fixed offsets in their first 32 KiB through constant buffer views | `LEONIDA_CONSTANTS_CBV` bit `1` (off) | `lower.rs` (`Lower::table_constants`, `Lower::table_row`), `leonida-gpu` `descriptor/host.rs` (`HostHeap::window_whole`) | The row lies whole in a 64 KiB window the host makes only where all of it shows; the window shows the same bytes as the raw view | `constants_cbv_changes_only_rows_at_fixed_offsets_and_bounded_offsets`; GPU test `constants_are_the_same_raw_and_through_constant_buffer_views` |
+
+## Bit 4: why a heap view needs no bound
+
+1. **How heap views are read.** A translated program reads the title's views by SM 6.6 direct heap
+   indexing: `createHandleFromHeap`, under a root signature flagged
+   `D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED` (`crates/leonida-gpu/src/pipeline/host.rs`,
+   `desc` of the root signature; the tests' `crates/leonida-shader/src/emit/host.rs` the same). No descriptor
+   range is involved, so no range flag applies. The one table range there is, the lists' `t252`, is
+   `DESCRIPTORS_VOLATILE | DATA_VOLATILE`, and bit 4 does not touch it.
+2. **What D3D12 does past a view.** A descriptor heap view is bounds-checked: a read past it gives 0 and a
+   write is dropped. Root descriptors have no bounds check (Microsoft's "Using descriptors directly in the
+   root signature"), so the root views (`t252`, `t253`, `t255`, root SRVs and UAVs) keep their bound.
+3. **How large a raw view can be.** D3D12 lets a buffer view have at most 2^27 elements
+   (`D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP`), 512 MiB for a raw view. Our code enforces it:
+   `buffer_view_ok` refuses a title's raw view of more, `HostHeap::raw_at` makes none of more, and the heap
+   view stops at 512 MiB (`heap_view_bytes`), in `crates/leonida-gpu/src/descriptor/host.rs`. Tests
+   `raw_views_past_the_most_elements_are_refused` and `the_heap_view_stops_at_what_a_raw_view_may_hold`.
+4. **So the bound changes nothing.** Every raw heap view is smaller than `0x7fffffc0` bytes. For an offset at
+   or past that, the bounded offset (`0x7fffffc0`) and the unbounded one both lie past the view: both read 0
+   and write nothing. Below it, `UMin` gives the offset back.
+5. **Why wider accesses keep it.** An access of several dwords at an offset within its width of 2^32 wraps
+   inside itself on the hardware. The conformance test shows it: 2- and 4-dword raw stores at `0xFFFF_FFFC`
+   write the view's first dwords on the card, and WARP removes the device. A single dword gave the same with
+   and without the bound on every device tested. Bit 4 therefore drops the bound on a wider access only when
+   the code bounds its offset by 2^32 less the access's bytes (`Module::u32_bound`), which excludes exactly
+   those stores.
+
+`LEONIDA_CONSTANTS_CBV=0` translates as before the rule. `LEONIDA_CONSTANTS_CBV_ONLY=<file>` limits the
+switch to the listed programs, for measurements only.
