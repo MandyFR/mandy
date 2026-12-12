@@ -427,7 +427,9 @@ struct Buffer {
     /// in `landed`. Once every request has landed, the bytes none brought
     /// are zeroed ([`zero_unbrought`]): those a zeroed buffer held there.
     brought: BTreeMap<usize, usize>,
-    /// The holds on it ([`destination`]) whose request has not landed yet.
+    /// The holds of some bytes on it ([`destination`]; one of none is not
+    /// counted, as [`landed`] ends it at once) whose request has not landed
+    /// yet.
     /// A pooled buffer is complete only at 0 as well: a request that
     /// overlaps bytes already covered may still be writing, and the bytes
     /// none brought are zeroed at completion. Every request's hold ends in
@@ -1116,7 +1118,11 @@ pub fn destination(at: usize, len: usize) -> Destination {
                 if end > a + b.memory.len {
                     return None;
                 }
-                b.unlanded += 1;
+                // A hold of no bytes is not counted: [`landed`] returns
+                // at once for it (`hold.len == 0`), on the same test.
+                if len > 0 {
+                    b.unlanded += 1;
+                }
                 Some(Destination::Buffer(Hold {
                     memory: b.memory.clone(),
                     from: at - a,
@@ -1196,6 +1202,7 @@ unsafe fn zero_unbrought(memory: &Memory, brought: &BTreeMap<usize, usize>) {
 /// hold on the buffer's memory goes at the end.
 pub fn landed(into: Destination, ok: bool) {
     let Destination::Buffer(hold) = into else { return };
+    // (Not counted in its buffer's `unlanded` by `destination` either.)
     if hold.len == 0 {
         return;
     }
@@ -3217,6 +3224,68 @@ mod read_pool_tests {
         // SAFETY: the block given back above, of `block` bytes, ours again.
         assert_eq!(unsafe { *at }, 0x5A, "taken again as it was, not zeroed");
         unsafe { std::alloc::dealloc(at, layout) };
+    }
+
+    /// A request of no bytes beside a whole one: it holds no byte the
+    /// buffer waits for, so once the whole one has landed the pooled buffer
+    /// is complete (its bytes no request brought zeroed) and its memory let
+    /// go, whether the empty one landed before or not at all yet.
+    #[test]
+    fn an_empty_request_does_not_keep_a_pooled_buffer_from_completing() {
+        let _one = pool_tests();
+        for empty_lands_first in [true, false] {
+            let (_, block) = ReadPool::class_of(64).unwrap();
+            let layout = ReadPool::layout(block);
+            // SAFETY: a layout of non-zero size.
+            let at = unsafe { std::alloc::alloc(layout) };
+            // SAFETY: the block's bytes, ours; stale bytes of an earlier read.
+            unsafe { std::ptr::write_bytes(at, 0xEE, 64) };
+            let memory = Arc::new(Memory { at, len: 64, block });
+            super::with_mips(|m| {
+                m.buffers.insert(
+                    at as usize,
+                    super::Buffer {
+                        handle: 0,
+                        change: None,
+                        offset: 0,
+                        memory: memory.clone(),
+                        landed: BTreeMap::new(),
+                        covered: 0,
+                        failed: false,
+                        brought: BTreeMap::new(),
+                        unlanded: 0,
+                        check: None,
+                    },
+                )
+            });
+            super::BUFFERS.fetch_add(1, Relaxed);
+            let empty = super::destination(at as usize + 8, 0);
+            let whole = super::destination(at as usize, 64);
+            let super::Destination::Buffer(w) = &whole else { panic!("a buffer destination") };
+            // SAFETY: the buffer's bytes, held by the request.
+            unsafe { std::ptr::write_bytes(at, 0xAA, 4) };
+            w.brought(4);
+            let empty = if empty_lands_first {
+                super::landed(empty, true);
+                None
+            } else {
+                Some(empty)
+            };
+            super::landed(whole, true);
+            assert!(
+                super::with_mips(|m| !m.buffers.contains_key(&(at as usize))),
+                "complete once the whole request has landed (empty one landed first: {empty_lands_first})"
+            );
+            // SAFETY: the test's reference keeps the bytes.
+            let bytes = unsafe { std::slice::from_raw_parts(at, 64) }.to_vec();
+            assert_eq!(bytes[..4], [0xAA; 4]);
+            assert_eq!(bytes[4..], [0; 60], "the bytes no request brought zeroed");
+            if let Some(empty) = empty {
+                super::landed(empty, true);
+            }
+            assert_eq!(Arc::strong_count(&memory), 1, "no hold left on the memory");
+            drop(memory);
+        }
     }
 
     /// Through [`destination`] and [`landed`], a pooled buffer of two
