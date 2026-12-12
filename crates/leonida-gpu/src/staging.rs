@@ -24,8 +24,9 @@
 //!
 //! What the users keep for it: a piece is cut and its copy queued in one
 //! section of the user's lock, and its bytes are read in it or after it
-//! (the fed heap, which waits for them before its queue is taken), so that a
-//! later copy holds what every earlier one was queued for.
+//! (the fed heap, whose drain waits for them, its lock let go, before its
+//! queue goes to the card), so that a later copy holds what every earlier
+//! one was queued for.
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
