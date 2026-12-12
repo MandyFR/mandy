@@ -1917,8 +1917,12 @@ mod gpu {
     /// with the clamp of their offsets and indices off (`shader::unclamped_heap_views`, tests
     /// only), so that what the host's own bounds checks do with them shows: loads read zeros,
     /// stores and atomics write nothing (inside the views, before and after them in their
-    /// buffer, nor in another buffer), and the device stays. On the hardware adapter and WARP.
-    /// Run alone: `cargo test -p leonida-shader --target x86_64-pc-windows-msvc --lib --
+    /// buffer, nor in another buffer), and the device stays. On the hardware adapter and WARP,
+    /// each case (access, width, offset or index, adapter) on a device of its own, so that one
+    /// case that reads wrong, removes its device or fails never hides the others: every case's
+    /// outcome (OK, WRONG, DEVICE REMOVED, FAILED) is a row of one table per test, printed at
+    /// its end, and the test then asserts that every row is OK. Run alone:
+    /// `cargo test -p leonida-shader --target x86_64-pc-windows-msvc --lib --
     /// --ignored --test-threads=1 --nocapture heap_bounds::`.
     ///
     /// What D3D promises (quoted from the specifications and the shader model 5 reference):
@@ -2125,23 +2129,86 @@ mod gpu {
 
         /// What one case left: the results' first 8 dwords (`v0` at 0, `v4..v7` at 4..8) and
         /// the data buffer.
+        #[derive(Clone)]
         struct Left {
             out: [u32; 8],
             data: Vec<u32>,
         }
 
+        /// A D3D error's code and message.
+        fn hresult(e: &windows::core::Error) -> String {
+            format!("{:#010x} {}", e.code().0 as u32, e.message())
+        }
+
+        /// The error of a call that failed (`what`): the device's removal if it was removed,
+        /// which is then what failed.
+        fn removed_or(device: &ID3D12Device, what: String) -> RunError {
+            // SAFETY: a plain call on a live device.
+            match unsafe { device.GetDeviceRemovedReason() } {
+                Err(e) => RunError::Removed(hresult(&e)),
+                Ok(()) => RunError::Other(what),
+            }
+        }
+
+        /// A buffer as [`buffer`] makes it, or why not (a removed device fails here, and must
+        /// not panic).
+        fn make_buffer(
+            device: &ID3D12Device,
+            bytes: u64,
+            heap: D3D12_HEAP_TYPE,
+            state: D3D12_RESOURCE_STATES,
+        ) -> Result<ID3D12Resource, RunError> {
+            let props = D3D12_HEAP_PROPERTIES {
+                Type: heap,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: if heap == D3D12_HEAP_TYPE_DEFAULT {
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                } else {
+                    D3D12_RESOURCE_FLAG_NONE
+                },
+                ..Default::default()
+            };
+            let mut r: Option<ID3D12Resource> = None;
+            // SAFETY: valid descriptions and out pointer.
+            unsafe {
+                device.CreateCommittedResource(
+                    &props,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    state,
+                    None,
+                    &mut r,
+                )
+            }
+            .map_err(|e| removed_or(device, format!("CreateCommittedResource: {}", hresult(&e))))?;
+            r.ok_or_else(|| RunError::Other("CreateCommittedResource gave no buffer".to_owned()))
+        }
+
         /// An upload buffer holding `words`.
-        fn filled(device: &ID3D12Device, words: &[u32]) -> Result<ID3D12Resource, String> {
-            let b = buffer(
+        fn filled(device: &ID3D12Device, words: &[u32]) -> Result<ID3D12Resource, RunError> {
+            let b = make_buffer(
                 device,
                 4 * words.len() as u64,
                 D3D12_HEAP_TYPE_UPLOAD,
                 D3D12_RESOURCE_STATE_GENERIC_READ,
-            );
+            )?;
             // SAFETY: the mapping covers the buffer's whole length; written, then unmapped.
             unsafe {
                 let mut p = std::ptr::null_mut();
-                b.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+                b.Map(0, None, Some(&mut p))
+                    .map_err(|e| removed_or(device, format!("Map: {}", hresult(&e))))?;
                 std::ptr::copy_nonoverlapping(words.as_ptr(), p.cast::<u32>(), words.len());
                 b.Unmap(0, None);
             }
@@ -2170,15 +2237,18 @@ mod gpu {
 
         /// Runs `shader` once per case on `host`, the data buffer set to [`initial`] before
         /// each: what each case left, and the other buffer after them all. An error if the
-        /// device is removed (`GetDeviceRemovedReason`) or the work does not complete.
+        /// device is removed (`GetDeviceRemovedReason`: [`RunError::Removed`]), a call fails or
+        /// the work does not complete; never a panic.
         fn run_bounds(
             host: &Host,
             shader: &HostShader,
             cases: &[[u32; 4]],
-        ) -> Result<(Vec<Left>, Vec<u32>), String> {
-            let (root, pso) = host.compute_pipeline(shader)?;
+        ) -> Result<(Vec<Left>, Vec<u32>), RunError> {
             let device = &host.device;
-            let e = |e: windows::core::Error| e.to_string();
+            let (root, pso) = host
+                .compute_pipeline(shader)
+                .map_err(|e| removed_or(device, format!("pipeline: {e}")))?;
+            let e = |e: windows::core::Error| removed_or(device, hresult(&e));
             let n = cases.len() as u64;
             let data_bytes = u64::from(DATA_BYTES);
             // (each case's data buffer then its results, in the readback buffer)
@@ -2204,10 +2274,10 @@ mod gpu {
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 );
-                let target = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, common);
-                let zeros = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, common);
-                let data = buffer(device, data_bytes, D3D12_HEAP_TYPE_DEFAULT, common);
-                let other = buffer(device, data_bytes, D3D12_HEAP_TYPE_DEFAULT, common);
+                let target = make_buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, common)?;
+                let zeros = make_buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, common)?;
+                let data = make_buffer(device, data_bytes, D3D12_HEAP_TYPE_DEFAULT, common)?;
+                let other = make_buffer(device, data_bytes, D3D12_HEAP_TYPE_DEFAULT, common)?;
                 let init = filled(device, &initial())?;
                 let init_other = filled(
                     device,
@@ -2218,12 +2288,12 @@ mod gpu {
                 by_slot[SLOT_TYPED_WRITE as usize] = 16;
                 by_slot[SLOT_UINT as usize] = 4 | VIEW_INTEGER;
                 let strides = filled(device, &by_slot)?;
-                let back = buffer(
+                let back = make_buffer(
                     device,
                     n * stride + data_bytes,
                     D3D12_HEAP_TYPE_READBACK,
                     copy_dest,
-                );
+                )?;
                 let heap: ID3D12DescriptorHeap = device
                     .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -2332,7 +2402,7 @@ mod gpu {
                         ),
                         1 => list.SetComputeRootShaderResourceView(param, zero_va),
                         _ => {
-                            let b = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, uav);
+                            let b = make_buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, uav)?;
                             list.SetComputeRootUnorderedAccessView(param, b.GetGPUVirtualAddress());
                             scratch.push(b);
                         }
@@ -2354,7 +2424,11 @@ mod gpu {
                             (RootType::Constants, 0) => case[u.dword as usize],
                             (RootType::Table, 1) | (RootType::ResourceHeap, 2) => 0,
                             (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
-                            other => return Err(format!("unexpected user data {other:?}")),
+                            other => {
+                                return Err(RunError::Other(format!(
+                                    "unexpected user data {other:?}"
+                                )));
+                            }
                         };
                     }
                     list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
@@ -2380,16 +2454,19 @@ mod gpu {
                 let start = std::time::Instant::now();
                 while fence.GetCompletedValue() < 1 {
                     if let Err(e) = device.GetDeviceRemovedReason() {
-                        return Err(format!("device removed: {e}"));
+                        return Err(RunError::Removed(hresult(&e)));
                     }
                     if start.elapsed().as_secs() > 60 {
-                        return Err("the dispatches did not complete".to_owned());
+                        return Err(removed_or(device, "not complete after 60 s".to_owned()));
                     }
                     std::thread::yield_now();
                 }
-                device
-                    .GetDeviceRemovedReason()
-                    .map_err(|e| format!("device removed after the dispatches: {e}"))?;
+                if let Err(e) = device.GetDeviceRemovedReason() {
+                    return Err(RunError::Removed(format!(
+                        "after the dispatch: {}",
+                        hresult(&e)
+                    )));
+                }
                 let mut p = std::ptr::null_mut();
                 back.Map(0, None, Some(&mut p)).map_err(e)?;
                 let words = std::slice::from_raw_parts(
@@ -2447,62 +2524,319 @@ mod gpu {
         /// data buffer.
         type Want = ([Option<u32>; 4], Vec<u32>);
 
-        /// Runs `shader` on the hardware adapter and on WARP (both must be there) and checks
-        /// each case against `want(case)`; then that every case ran ([`RAN`]), that the other
-        /// buffer is as it was and that the device was not removed ([`run_bounds`]).
-        fn check_cases(
-            what: &str,
+        /// How one case ended on one adapter.
+        #[derive(Debug)]
+        enum Outcome {
+            /// As it must be (with what it returned that D3D leaves undefined).
+            Ok(Vec<String>),
+            /// What it read or left that it must not have.
+            Wrong(Vec<String>),
+            /// The device was removed: its `GetDeviceRemovedReason`.
+            Removed(String),
+            /// The case did not run to the end: no device, no pipeline, a call that failed, a
+            /// panic.
+            Failed(String),
+        }
+
+        impl std::fmt::Display for Outcome {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                match self {
+                    Outcome::Ok(notes) if notes.is_empty() => write!(f, "OK"),
+                    Outcome::Ok(notes) => write!(f, "OK ({})", notes.join("; ")),
+                    Outcome::Wrong(what) => write!(f, "WRONG: {}", what.join("; ")),
+                    Outcome::Removed(why) => write!(f, "DEVICE REMOVED: {why}"),
+                    Outcome::Failed(why) => write!(f, "FAILED: {why}"),
+                }
+            }
+        }
+
+        /// Why a case left nothing to judge.
+        #[derive(Debug)]
+        enum RunError {
+            /// The device was removed: its `GetDeviceRemovedReason`.
+            Removed(String),
+            /// Anything else.
+            Other(String),
+        }
+
+        /// One case on one adapter: the adapter, the access, its offset or index, how it ended.
+        struct Row {
+            adapter: String,
+            access: String,
+            at: u32,
+            outcome: Outcome,
+        }
+
+        /// The rows of one test, printed as one table at its end.
+        #[derive(Default)]
+        struct Table {
+            rows: Vec<Row>,
+        }
+
+        impl Table {
+            /// The table, then a line of counts.
+            fn text(&self, title: &str) -> String {
+                let width = |f: fn(&Row) -> usize, head: &str| {
+                    self.rows.iter().map(f).max().unwrap_or(0).max(head.len())
+                };
+                let adapter = width(|r| r.adapter.len(), "adapter");
+                let access = width(|r| r.access.len(), "access");
+                let mut s = format!("{title}: {} cases\n", self.rows.len());
+                s += &format!(
+                    "{:adapter$}  {:access$}  {:12}  outcome\n",
+                    "adapter", "access", "offset/index"
+                );
+                for r in &self.rows {
+                    s += &format!(
+                        "{:adapter$}  {:access$}  {:<12}  {}\n",
+                        r.adapter,
+                        r.access,
+                        format!("{:#010x}", r.at),
+                        r.outcome
+                    );
+                }
+                let count = |kind: fn(&Outcome) -> bool| {
+                    self.rows.iter().filter(|r| kind(&r.outcome)).count()
+                };
+                s += &format!(
+                    "{title}: {} OK, {} WRONG, {} DEVICE REMOVED, {} FAILED",
+                    count(|o| matches!(o, Outcome::Ok(_))),
+                    count(|o| matches!(o, Outcome::Wrong(_))),
+                    count(|o| matches!(o, Outcome::Removed(_))),
+                    count(|o| matches!(o, Outcome::Failed(_))),
+                );
+                s
+            }
+
+            /// Prints the table, then asserts that there were cases and every one was OK.
+            fn assert_all_ok(&self, title: &str) {
+                eprintln!("{}", self.text(title));
+                let bad = self
+                    .rows
+                    .iter()
+                    .filter(|r| !matches!(r.outcome, Outcome::Ok(_)))
+                    .count();
+                assert!(
+                    bad == 0 && !self.rows.is_empty(),
+                    "{title}: {bad} of {} cases not OK (see the table above)",
+                    self.rows.len()
+                );
+            }
+        }
+
+        /// How a case ended, from what it left (`left`, and the other buffer `other`) and what
+        /// it must leave (`want`): every case ran ([`RAN`]), its registers, the data buffer's
+        /// every word, the other buffer's every word.
+        fn judge(left: &Left, other: &[u32], (out, data): Want) -> Outcome {
+            let mut wrong = Vec::new();
+            let mut notes = Vec::new();
+            if left.out[0] != RAN {
+                wrong.push(format!("did not run ({:#010x})", left.out[0]));
+            }
+            for (k, want) in out.iter().enumerate() {
+                let got = left.out[4 + k];
+                match want {
+                    Some(w) if got != *w => {
+                        wrong.push(format!("v{} {got:#010x}, want {w:#010x}", 4 + k))
+                    }
+                    None => notes.push(format!("v{} {got:#010x}, undefined past the view", 4 + k)),
+                    _ => {}
+                }
+            }
+            for c in changed(&left.data, &data, place) {
+                wrong.push(format!("data buffer {c}"));
+            }
+            let before: Vec<u32> = (0..DATA_BYTES / 4).map(other_word).collect();
+            for c in changed(other, &before, |b| format!("byte {b}")) {
+                wrong.push(format!("other buffer {c}"));
+            }
+            if wrong.is_empty() {
+                Outcome::Ok(notes)
+            } else {
+                Outcome::Wrong(wrong)
+            }
+        }
+
+        /// One case's run on one adapter: the adapter's name, and what the case left (with the
+        /// other buffer) or why it left nothing.
+        type Ran = (String, Result<(Left, Vec<u32>), RunError>);
+
+        /// Runs every case of `cases` (of one `access`) on each of `adapters` (a label, and
+        /// whether WARP) through `run`, judges it against `want(case)` and adds its row to
+        /// `table`. A case that reads or leaves wrong words, removes its device, fails or
+        /// panics gets its row like any other, and the next case runs. Each case's line is
+        /// printed as it starts and ends, so that a run the process does not survive still
+        /// names its last case.
+        fn run_each(
+            table: &mut Table,
+            adapters: &[(&str, bool)],
+            access: &str,
+            cases: &[[u32; 4]],
+            mut run: impl FnMut((&str, bool), [u32; 4]) -> Ran,
+            want: impl Fn([u32; 4]) -> Want,
+        ) {
+            for &adapter in adapters {
+                for &case in cases {
+                    eprint!("{} {access} {:#010x} ... ", adapter.0, case[0]);
+                    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run(adapter, case)
+                    }));
+                    let (name, outcome) = match ran {
+                        Ok((name, Ok((left, other)))) => (name, judge(&left, &other, want(case))),
+                        Ok((name, Err(RunError::Removed(why)))) => (name, Outcome::Removed(why)),
+                        Ok((name, Err(RunError::Other(why)))) => (name, Outcome::Failed(why)),
+                        Err(panic) => {
+                            let why = panic
+                                .downcast_ref::<String>()
+                                .cloned()
+                                .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                                .unwrap_or_else(|| "a panic".to_owned());
+                            ("?".to_owned(), Outcome::Failed(format!("panic: {why}")))
+                        }
+                    };
+                    eprintln!("{outcome}");
+                    table.rows.push(Row {
+                        adapter: format!("{}: {name}", adapter.0),
+                        access: access.to_owned(),
+                        at: case[0],
+                        outcome,
+                    });
+                }
+            }
+        }
+
+        /// A case that reads wrong, one that removes its device and one that panics do not keep
+        /// the cases after them from running, on either adapter: every case gets its row (the
+        /// wrong word, the removal's reason, the panic's message), the others are OK, and the
+        /// table then fails its assertion; a table of OK cases passes. (No device: the runs
+        /// are made up.)
+        #[test]
+        fn a_failing_case_never_hides_the_cases_after_it() {
+            let cases = [0u32, 4, 8, 12, 16].map(|at| [at, 0, 0, 0]);
+            let good = Left {
+                out: [RAN, 0, 0, 0, 1, 2, 3, 4],
+                data: initial(),
+            };
+            let other: Vec<u32> = (0..DATA_BYTES / 4).map(other_word).collect();
+            let want = |_: [u32; 4]| ([Some(1), Some(2), Some(3), Some(4)], initial());
+            let mut ran = Vec::new();
+            let mut table = Table::default();
+            let adapters = [("first", false), ("second", true)];
+            run_each(
+                &mut table,
+                &adapters,
+                "made up",
+                &cases,
+                |(label, _), [at, ..]| {
+                    ran.push((label.to_owned(), at));
+                    let left = match at {
+                        4 => Left {
+                            out: [RAN, 0, 0, 0, 9, 2, 3, 4],
+                            ..good.clone()
+                        },
+                        8 => {
+                            return (
+                                label.to_owned(),
+                                Err(RunError::Removed("0x887a0005 made up".to_owned())),
+                            );
+                        }
+                        12 => panic!("a made-up panic"),
+                        _ => good.clone(),
+                    };
+                    (label.to_owned(), Ok((left, other.clone())))
+                },
+                want,
+            );
+            assert_eq!(ran.len(), 10, "every case on both adapters: {ran:?}");
+            let text: Vec<String> = table.rows.iter().map(|r| r.outcome.to_string()).collect();
+            let kinds: Vec<&str> = text
+                .iter()
+                .map(|t| t.split([':', ' ']).next().unwrap_or(""))
+                .collect();
+            assert_eq!(
+                kinds,
+                ["OK", "WRONG", "DEVICE", "FAILED", "OK"].repeat(2),
+                "{text:#?}"
+            );
+            assert!(
+                text[1].contains("v4 0x00000009, want 0x00000001"),
+                "{}",
+                text[1]
+            );
+            assert!(text[2].contains("0x887a0005 made up"), "{}", text[2]);
+            assert!(text[3].contains("a made-up panic"), "{}", text[3]);
+            assert!(
+                std::panic::catch_unwind(|| table.assert_all_ok("made up")).is_err(),
+                "a table with failed cases passed"
+            );
+            let mut fine = Table::default();
+            run_each(
+                &mut fine,
+                &adapters,
+                "made up",
+                &cases,
+                |(label, _), _| (label.to_owned(), Ok((good.clone(), other.clone()))),
+                want,
+            );
+            fine.assert_all_ok("made up, all OK");
+        }
+
+        /// Runs `case` on a device of its own (`warp`: WARP, else the hardware adapter), made
+        /// for it and dropped after it with everything the case made, so that a removal never
+        /// carries over to the next case. The debug layer's messages (`LEONIDA_TEST_GBV`) are
+        /// printed.
+        fn on_fresh_device(warp: bool, shader: &HostShader, case: [u32; 4]) -> Ran {
+            let host = match checked_device(warp) {
+                Ok(host) => host,
+                Err(e) => {
+                    let why = format!("no SM 6.6 device: {e}");
+                    return ("(no device)".to_owned(), Err(RunError::Other(why)));
+                }
+            };
+            let name = adapter_name(&host);
+            // (D3D12 has one device per adapter while any reference to it lives: a device an
+            // earlier case left removed, still held somewhere, would come back here)
+            // SAFETY: a plain call on a live device.
+            if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
+                let why = format!("the new device was removed already ({})", hresult(&e));
+                return (name, Err(RunError::Other(why)));
+            }
+            clear_debug_messages(&host);
+            let result =
+                run_bounds(&host, shader, &[case]).map(|(mut left, other)| (left.remove(0), other));
+            if let Ok(messages) = debug_messages(&host) {
+                for (severity, m) in messages {
+                    eprintln!("  debug layer ({severity}): {m}");
+                }
+            }
+            (name, result)
+        }
+
+        /// Runs `cases` of `access` through `shader` on the hardware adapter and on WARP, each
+        /// case on a device of its own ([`on_fresh_device`]), into `table` ([`run_each`]).
+        fn on_both_adapters(
+            table: &mut Table,
+            access: &str,
             shader: &HostShader,
             cases: &[[u32; 4]],
             want: impl Fn([u32; 4]) -> Want,
         ) {
-            let _one = crate::emit::host::GPU_TEST_LOCK
+            let adapters = [("hardware", false), ("WARP", true)];
+            run_each(
+                table,
+                &adapters,
+                access,
+                cases,
+                |(_, warp), case| on_fresh_device(warp, shader, case),
+                want,
+            );
+        }
+
+        /// One GPU test at a time, in this module and the others.
+        fn gpu_lock() -> std::sync::MutexGuard<'static, ()> {
+            crate::emit::host::GPU_TEST_LOCK
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let mut wrong = Vec::new();
-            for (backend, warp) in [("hardware", false), ("WARP", true)] {
-                let host = checked_device(warp)
-                    .unwrap_or_else(|e| panic!("{what}: no {backend} device of SM 6.6: {e}"));
-                clear_debug_messages(&host);
-                let name = adapter_name(&host);
-                let (left, other) = run_bounds(&host, shader, cases)
-                    .unwrap_or_else(|e| panic!("{what}: {backend} ({name}): {e}"));
-                for (case, left) in cases.iter().zip(&left) {
-                    let (out, data) = want(*case);
-                    let tag = format!("{what}: {backend} ({name}), case {case:x?}");
-                    if left.out[0] != RAN {
-                        wrong.push(format!("{tag}: did not run ({:#010x})", left.out[0]));
-                    }
-                    for (k, want) in out.iter().enumerate() {
-                        let got = left.out[4 + k];
-                        match want {
-                            Some(w) if got != *w => {
-                                wrong.push(format!("{tag}: v{} {got:#010x}, want {w:#010x}", 4 + k))
-                            }
-                            None => {
-                                eprintln!("{tag}: v{} {got:#010x} (undefined past the view)", 4 + k)
-                            }
-                            _ => {}
-                        }
-                    }
-                    for c in changed(&left.data, &data, place) {
-                        wrong.push(format!("{tag}: data buffer, {c}"));
-                    }
-                }
-                let before: Vec<u32> = (0..DATA_BYTES / 4).map(other_word).collect();
-                for c in changed(&other, &before, |b| format!("byte {b}")) {
-                    wrong.push(format!(
-                        "{what}: {backend} ({name}): the other buffer changed, {c}"
-                    ));
-                }
-                if let Ok(messages) = debug_messages(&host) {
-                    for (severity, m) in messages {
-                        eprintln!("{what}: {backend} debug layer ({severity}): {m}");
-                    }
-                }
-                eprintln!("{what}: {backend} ({name}): {} cases run", cases.len());
-            }
-            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+                .unwrap_or_else(|e| e.into_inner())
         }
 
         /// Raw loads of 1, 2 and 4 dwords through a raw view picked from the heap: past its
@@ -2511,6 +2845,8 @@ mod gpu {
         #[test]
         #[ignore = "requires a D3D12 hardware adapter and WARP"]
         fn heap_raw_loads_past_the_view_read_zeros() {
+            let _one = gpu_lock();
+            let mut table = Table::default();
             for width in [1u32, 2, 4] {
                 let shader = raw_load(width);
                 let last = VIEW_BYTES - 4 * width;
@@ -2519,7 +2855,8 @@ mod gpu {
                     .chain(PAST_BYTES)
                     .map(|at| [at, 0, 0, 32 * SLOT_RAW_READ])
                     .collect();
-                check_cases(
+                on_both_adapters(
+                    &mut table,
                     &format!("raw load x{width}"),
                     &shader,
                     &cases,
@@ -2538,6 +2875,7 @@ mod gpu {
                     },
                 );
             }
+            table.assert_all_ok("heap raw loads");
         }
 
         /// Raw stores of 1, 2 and 4 dwords through a raw view picked from the heap: past its
@@ -2545,6 +2883,8 @@ mod gpu {
         #[test]
         #[ignore = "requires a D3D12 hardware adapter and WARP"]
         fn heap_raw_stores_past_the_view_write_nothing() {
+            let _one = gpu_lock();
+            let mut table = Table::default();
             for width in [1u32, 2, 4] {
                 let shader = raw_store(width);
                 let last = VIEW_BYTES - 4 * width;
@@ -2553,7 +2893,8 @@ mod gpu {
                     .chain(PAST_BYTES)
                     .map(|at| [at, 0, 0, 32 * SLOT_RAW_WRITE])
                     .collect();
-                check_cases(
+                on_both_adapters(
+                    &mut table,
                     &format!("raw store x{width}"),
                     &shader,
                     &cases,
@@ -2568,6 +2909,7 @@ mod gpu {
                     },
                 );
             }
+            table.assert_all_ok("heap raw stores");
         }
 
         /// Typed loads of 4 channels through an `R32G32B32A32_FLOAT` view picked from the heap:
@@ -2575,13 +2917,15 @@ mod gpu {
         #[test]
         #[ignore = "requires a D3D12 hardware adapter and WARP"]
         fn heap_typed_loads_past_the_view_read_zeros() {
+            let _one = gpu_lock();
+            let mut table = Table::default();
             let shader = typed_load();
             let cases: Vec<[u32; 4]> = [0, 1, ELEMENTS - 1]
                 .into_iter()
                 .chain(PAST_ELEMENTS)
                 .map(|i| [i, 0, 0, 32 * SLOT_TYPED_READ])
                 .collect();
-            check_cases("typed load", &shader, &cases, |[i, ..]| {
+            on_both_adapters(&mut table, "typed load", &shader, &cases, |[i, ..]| {
                 let out = std::array::from_fn(|k| {
                     Some(if i < ELEMENTS {
                         view_word(16 * i + 4 * k as u32)
@@ -2591,6 +2935,7 @@ mod gpu {
                 });
                 (out, initial())
             });
+            table.assert_all_ok("heap typed loads");
         }
 
         /// Typed stores of 4 channels through an `R32G32B32A32_FLOAT` view picked from the heap:
@@ -2598,13 +2943,15 @@ mod gpu {
         #[test]
         #[ignore = "requires a D3D12 hardware adapter and WARP"]
         fn heap_typed_stores_past_the_view_write_nothing() {
+            let _one = gpu_lock();
+            let mut table = Table::default();
             let shader = typed_store();
             let cases: Vec<[u32; 4]> = [1, ELEMENTS - 1]
                 .into_iter()
                 .chain(PAST_ELEMENTS)
                 .map(|i| [i, 0, 0, 32 * SLOT_TYPED_WRITE])
                 .collect();
-            check_cases("typed store", &shader, &cases, |[i, ..]| {
+            on_both_adapters(&mut table, "typed store", &shader, &cases, |[i, ..]| {
                 let mut data = initial();
                 if i < ELEMENTS {
                     for k in 0..4 {
@@ -2613,6 +2960,7 @@ mod gpu {
                 }
                 (MARK.map(Some), data)
             });
+            table.assert_all_ok("heap typed stores");
         }
 
         /// Atomic add and compare-exchange through a raw view picked from the heap and through
@@ -2622,6 +2970,8 @@ mod gpu {
         #[test]
         #[ignore = "requires a D3D12 hardware adapter and WARP"]
         fn heap_atomics_past_the_view_write_nothing() {
+            let _one = gpu_lock();
+            let mut table = Table::default();
             let last = VIEW_BYTES - 4;
             let (add, cmpswap) = (atomic_add(), atomic_cmpswap());
             for (kind, slot) in [("raw", SLOT_RAW_WRITE), ("R32_UINT", SLOT_UINT)] {
@@ -2631,16 +2981,22 @@ mod gpu {
                     .chain(PAST_BYTES)
                     .map(|at| [at, 0, 0, s])
                     .collect();
-                check_cases(&format!("{kind} atomic add"), &add, &cases, |[at, ..]| {
-                    let mut data = initial();
-                    let old = (at <= last).then(|| {
-                        let k = ((VIEW_START + at) / 4) as usize;
-                        let old = data[k];
-                        data[k] = old.wrapping_add(ADD);
-                        old
-                    });
-                    ([old, Some(MARK[1]), Some(MARK[2]), Some(MARK[3])], data)
-                });
+                on_both_adapters(
+                    &mut table,
+                    &format!("{kind} atomic add"),
+                    &add,
+                    &cases,
+                    |[at, ..]| {
+                        let mut data = initial();
+                        let old = (at <= last).then(|| {
+                            let k = ((VIEW_START + at) / 4) as usize;
+                            let old = data[k];
+                            data[k] = old.wrapping_add(ADD);
+                            old
+                        });
+                        ([old, Some(MARK[1]), Some(MARK[2]), Some(MARK[3])], data)
+                    },
+                );
                 // inside: two that match (the first and last places), one that does not
                 let mut cases = vec![
                     [8, view_word(8), 0, s],
@@ -2648,7 +3004,8 @@ mod gpu {
                     [12, 0, 0, s],
                 ];
                 cases.extend(PAST_BYTES.map(|at| [at, 0, 0, s]));
-                check_cases(
+                on_both_adapters(
+                    &mut table,
                     &format!("{kind} atomic compare-exchange"),
                     &cmpswap,
                     &cases,
@@ -2666,6 +3023,7 @@ mod gpu {
                     },
                 );
             }
+            table.assert_all_ok("heap atomics");
         }
     }
 }
