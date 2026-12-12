@@ -592,6 +592,93 @@ enum Why {
     NoHeap,
 }
 
+/// The largest size of `sizes` (bytes, alignment) and the largest
+/// alignment, no less than 64 KiB; those the host could not say are left
+/// out. What a member is laid out with, so that its copy, however it is
+/// made, never takes more than its place.
+fn largest(sizes: &[Option<(u64, u64)>]) -> (u64, u64) {
+    sizes.iter().flatten().fold((0, PAGE as u64), |(size, alignment), &(s, a)| (size.max(s), alignment.max(a)))
+}
+
+/// What [`kept_apart`] looks at of a member: its host description, its
+/// title bytes, its host copy's bytes and its bytes on each page under it
+/// (page, from, to).
+struct Look<'a> {
+    desc: &'a D3D12_RESOURCE_DESC,
+    bytes: u64,
+    size: u64,
+    spans: &'a [([usize; 2], usize, usize)],
+}
+
+/// The bytes two members have on the same pages at the same offsets.
+fn common_bytes(a: &[([usize; 2], usize, usize)], b: &[([usize; 2], usize, usize)]) -> u64 {
+    let mut total = 0u64;
+    for &(page, a0, a1) in a {
+        for &(other, b0, b1) in b {
+            if page == other && a1.min(b1) > a0.max(b0) {
+                total += (a1.min(b1) - a0.max(b0)) as u64;
+            }
+        }
+    }
+    total
+}
+
+/// Whether `a` and `b` are the water's pair: a 2D RGBA32F texture written
+/// unordered (and nothing else) and a 2D R11G11B10 target also written
+/// unordered, in either order.
+///
+/// The shoreline pass writes the first and samples it later, and the title
+/// puts the second over part of its pages. On the console the bytes of the
+/// first outside the second's are kept, and the pass reads them. On the
+/// host both have layouts of their own, which in tiles are swizzled per 64
+/// KiB tile: where the two share a heap tile, a write of the second
+/// scrambles the whole tile of the first, not just the bytes the title
+/// overlaps, and the edge of the water shows a blue fringe (reported on the
+/// VODKA port, its tickets #295 and #322, fixed there by keeping the two
+/// apart in tiles).
+fn water_pair(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT};
+    let one_way = |storage: &D3D12_RESOURCE_DESC, target: &D3D12_RESOURCE_DESC| {
+        storage.Format == DXGI_FORMAT_R32G32B32A32_FLOAT
+            && target.Format == DXGI_FORMAT_R11G11B10_FLOAT
+            && storage.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && target.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && storage.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+            && target.Flags == (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+    };
+    one_way(a, b) || one_way(b, a)
+}
+
+/// The members of `looks` kept apart in tiles: for every pair that shares a
+/// page, is the water's pair ([`water_pair`]) and overlaps only in part
+/// (one has title bytes outside their common bytes: where the title
+/// overlaps them whole, nothing of either is kept and sharing is as on the
+/// console), `shares` says they share nothing, and the smaller of the two
+/// (host bytes; the later on a tie) is returned, once, to take tiles of its
+/// own instead of those of its pages.
+fn kept_apart(looks: &[Look<'_>], shares: &mut [Vec<bool>]) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    for i in 0..looks.len() {
+        for j in i + 1..looks.len() {
+            if !shares[i][j] || !water_pair(looks[i].desc, looks[j].desc) {
+                continue;
+            }
+            let common = common_bytes(looks[i].spans, looks[j].spans);
+            if common >= looks[i].bytes && common >= looks[j].bytes {
+                continue;
+            }
+            shares[i][j] = false;
+            shares[j][i] = false;
+            let smaller = if looks[i].size < looks[j].size { i } else { j };
+            if !out.contains(&smaller) {
+                out.push(smaller);
+            }
+        }
+    }
+    out
+}
+
 /// Which heap a resource of `desc` goes in on a host whose heaps hold one
 /// kind: targets, other textures, buffers.
 fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
@@ -624,6 +711,10 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         whole: bool,
         /// The title's pages under it, in address order, each once.
         pages: Vec<[usize; 2]>,
+        /// Its title bytes, and on each page under it the bytes of it there
+        /// (page, from, to: offsets in the page).
+        bytes: u64,
+        spans: Vec<([usize; 2], usize, usize)>,
     }
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
     // SAFETY: a plain query into a structure of the size given.
@@ -655,25 +746,40 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         let (size, alignment) = if m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
             (m.desc.Width.next_multiple_of(PAGE as u64), PAGE as u64)
         } else {
-            // As it is made: placed with the host's layout, or reserved in
-            // 64 KiB tiles.
-            let made = if whole { m.desc } else { reserved_desc(&m.desc) };
             // SAFETY: a plain query on a live device.
-            let info = unsafe { host.device.GetResourceAllocationInfo(0, &[made]) };
+            let info = unsafe { host.device.GetResourceAllocationInfo(0, &[m.desc]) };
             if info.SizeInBytes == u64::MAX || info.Alignment == 0 {
                 continue;
             }
             // What it takes made castable, where the host says: no less
-            // than that.
-            let castable = castable_info(host, &made, &m.casts);
-            (
-                info.SizeInBytes.max(castable.map_or(0, |c| c.0)),
-                info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
-            )
+            // than that. In tiles, no less than reserved in 64 KiB tiles
+            // either, made castable or not: the copy may be made either way
+            // (`crate::resource` drops the casts where the host refuses
+            // them), and `map` refuses a copy with more tiles than laid out.
+            let placed = Some((info.SizeInBytes, info.Alignment));
+            let castable = castable_info(host, &m.desc, &m.casts);
+            let (in_tiles, castable_in_tiles) = if whole {
+                (None, None)
+            } else {
+                let reserved = reserved_desc(&m.desc);
+                // SAFETY: as above.
+                let info = unsafe { host.device.GetResourceAllocationInfo(0, &[reserved]) };
+                (
+                    (info.SizeInBytes != u64::MAX && info.Alignment != 0).then_some((info.SizeInBytes, info.Alignment)),
+                    castable_info(host, &reserved, &m.casts),
+                )
+            };
+            largest(&[placed, castable, in_tiles, castable_in_tiles])
         };
         for &page in &its {
             by_page.entry(page).or_default().push(ones.len());
         }
+        let first = pages.partition_point(|p| p.0 < address & !(PAGE - 1));
+        let spans = pages[first..]
+            .iter()
+            .take_while(|p| p.0 < m.end)
+            .map(|p| (p.1, address.max(p.0) - p.0, m.end.min(p.0 + PAGE) - p.0))
+            .collect();
         ones.push(One {
             address,
             desc: m.desc,
@@ -682,6 +788,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             heap: if one_heap { 0 } else { kind(&m.desc) },
             whole,
             pages: its,
+            bytes: (m.end - address) as u64,
+            spans,
         });
     }
     let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
@@ -691,6 +799,19 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 shares[i][j] = i != j;
             }
         }
+    }
+    // In tiles, the water's pair is kept apart ([`kept_apart`]): neither
+    // shares a heap tile with the other, and the smaller takes tiles of its
+    // own rather than those of its pages. (The placed layout is left as it
+    // was: its image is the reference.)
+    let mut apart_pages: Vec<usize> = Vec::new();
+    if tiled {
+        let looks: Vec<Look<'_>> =
+            ones.iter().map(|o| Look { desc: &o.desc, bytes: o.bytes, size: o.size, spans: &o.spans }).collect();
+        apart_pages = kept_apart(&looks, &mut shares);
+    }
+    for &i in &apart_pages {
+        ones[i].pages.clear();
     }
     let heaps_n = if one_heap { 1 } else { 3 };
     let mut offsets = vec![0u64; ones.len()];
@@ -1240,7 +1361,10 @@ mod tests {
 #[cfg(test)]
 mod tile_tests {
     use super::tiles::{Member, Uses, heap_byte, lay_out, runs, sound};
-    use super::{D3D12_RESOURCE_DESC, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, buffer_desc, reserved_desc, whole_in_tiles};
+    use super::{
+        D3D12_RESOURCE_DESC, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, Look, buffer_desc, common_bytes, kept_apart,
+        largest, reserved_desc, water_pair, whole_in_tiles,
+    };
 
     const T: u64 = 64 << 10;
 
@@ -1452,5 +1576,109 @@ mod tile_tests {
         assert_eq!(reserved_desc(&target).Alignment, 0);
         let buffer = buffer_desc(1 << 16);
         assert_eq!(reserved_desc(&buffer).Layout, buffer.Layout);
+    }
+    fn water() -> (D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC) {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT};
+        let storage = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let target = D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT_R11G11B10_FLOAT,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..storage
+        };
+        (storage, target)
+    }
+
+    #[test]
+    fn the_waters_pair_is_told_by_its_formats_and_flags_in_either_order() {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_NONE};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UNORM;
+        let (storage, target) = water();
+        assert!(water_pair(&storage, &target));
+        assert!(water_pair(&target, &storage));
+        assert!(!water_pair(&storage, &storage));
+        assert!(!water_pair(&storage, &D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8_UNORM, ..target }));
+        assert!(!water_pair(&storage, &D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..target }));
+        assert!(!water_pair(&D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..storage }, &target));
+    }
+
+    #[test]
+    fn the_waters_pair_overlapping_in_part_is_kept_apart_in_tiles() {
+        let (storage, target) = water();
+        let p = 64 << 10;
+        // The storage over pages 1-4 whole; the target over the second half
+        // of page 4 and page 5: they share page 4 in part.
+        let s_spans = [(page(1), 0, p), (page(2), 0, p), (page(3), 0, p), (page(4), 0, p)];
+        let t_spans = [(page(4), p / 2, p), (page(5), 0, p)];
+        assert_eq!(common_bytes(&s_spans, &t_spans), (p / 2) as u64);
+        let looks = [
+            Look { desc: &storage, bytes: 4 * T, size: 4 * T, spans: &s_spans },
+            Look { desc: &target, bytes: 3 * T / 2, size: 2 * T, spans: &t_spans },
+        ];
+        let mut shares = vec![vec![false, true], vec![true, false]];
+        assert_eq!(kept_apart(&looks, &mut shares), vec![1]);
+        assert!(!shares[0][1] && !shares[1][0]);
+        // Laid out so (the smaller's pages cleared): no tile in common.
+        let members = [reserved(4, &[1, 2, 3, 4]), reserved(2, &[])];
+        let laid = lay_out(&members, &shares);
+        assert!(sound(&members, &shares, &laid));
+        let (a, b) = (laid.maps[0].as_ref().unwrap(), laid.maps[1].as_ref().unwrap());
+        assert!(b.iter().all(|t| !a.contains(t)), "{a:?} {b:?}");
+        // Without the rule the target's first tile would be the storage's
+        // fourth.
+        let joined = lay_out(&[reserved(4, &[1, 2, 3, 4]), reserved(2, &[4, 5])], &[vec![false, true], vec![true, false]]);
+        assert_eq!(joined.maps[0].as_ref().unwrap()[3], joined.maps[1].as_ref().unwrap()[0]);
+    }
+
+    #[test]
+    fn the_waters_pair_overlapping_whole_or_another_pair_shares_as_before() {
+        let (storage, target) = water();
+        let p = 64 << 10;
+        let spans = [(page(1), 0, p), (page(2), 0, p)];
+        // Overlapping whole: nothing of either is kept, sharing stays.
+        let looks = [
+            Look { desc: &storage, bytes: 2 * T, size: 2 * T, spans: &spans },
+            Look { desc: &target, bytes: 2 * T, size: 2 * T, spans: &spans },
+        ];
+        let mut shares = vec![vec![false, true], vec![true, false]];
+        assert!(kept_apart(&looks, &mut shares).is_empty());
+        assert!(shares[0][1]);
+        // Another pair overlapping in part: as before.
+        let half = [(page(2), 0, p / 2)];
+        let looks = [
+            Look { desc: &storage, bytes: 2 * T, size: 2 * T, spans: &spans },
+            Look { desc: &storage, bytes: T / 2, size: T, spans: &half },
+        ];
+        assert!(kept_apart(&looks, &mut shares).is_empty());
+        assert!(shares[1][0]);
+        // Not sharing a page: nothing to do.
+        let mut none = vec![vec![false; 2]; 2];
+        let looks = [
+            Look { desc: &storage, bytes: 2 * T, size: 2 * T, spans: &spans },
+            Look { desc: &target, bytes: T / 2, size: T, spans: &half },
+        ];
+        assert!(kept_apart(&looks, &mut none).is_empty());
+    }
+
+    #[test]
+    fn a_member_is_laid_out_at_its_largest_size_however_it_is_made() {
+        // Placed, castable, in tiles, in tiles castable: the largest of
+        // each, alignment no less than 64 KiB, the unknown left out.
+        assert_eq!(largest(&[Some((10 * T, T)), Some((11 * T, T)), Some((12 * T, T)), None]), (12 * T, T));
+        assert_eq!(largest(&[Some((13 * T, 4096)), None, Some((12 * T, T)), Some((12 * T, T))]), (13 * T, T));
+        assert_eq!(largest(&[Some((T, 4 << 20)), Some((2 * T, T))]), (2 * T, 4 << 20));
+        assert_eq!(largest(&[None, None]), (0, T));
+        // So its tiles never exceed what was laid out: a copy of any of
+        // those sizes fits.
+        let (size, _) = largest(&[Some((10 * T + 1, T)), Some((12 * T, T))]);
+        assert!(size.div_ceil(T) >= 12);
     }
 }
