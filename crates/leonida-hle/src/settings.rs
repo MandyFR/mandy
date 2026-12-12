@@ -1310,6 +1310,24 @@ mod tests {
     };
 
     #[test]
+    fn the_interval_asked_at_start_is_the_one_the_highest_cap_gives() {
+        use leonida_gpu::frame::{MAX_CAP, SIXTIETH};
+        let caps: Vec<u32> = SETTINGS
+            .iter()
+            .filter(|s| s.key == "frame_rate")
+            .flat_map(|s| s.choices.iter().map(|c| c.value as u32))
+            .collect();
+        let highest = *caps.iter().max().expect("frame_rate has choices");
+        assert!(highest <= MAX_CAP, "the clock paces every cap the settings offer");
+        // The title asks for a sixtieth at start (rounded to a microsecond):
+        // never other than what the settings' highest cap gives.
+        let from_cap = std::time::Duration::from_nanos(1_000_000_000 / u64::from(highest));
+        let gap = SIXTIETH.abs_diff(from_cap);
+        assert_eq!(highest, 60);
+        assert!(gap < std::time::Duration::from_micros(1), "{gap:?}");
+    }
+
+    #[test]
     fn output_size_parses_exact_and_shorthand_presets() {
         let res = SETTINGS
             .iter()

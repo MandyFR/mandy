@@ -23,7 +23,7 @@ const ORIGIN: u32 = 0;
 /// Make the frame's token even if the wait times out (the title starts the
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
-const SIXTIETH: Duration = Duration::from_micros(16_667);
+pub const SIXTIETH: Duration = Duration::from_micros(16_667);
 
 struct Clock {
     start: Instant,
@@ -46,13 +46,17 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
 static CAP: AtomicU32 = AtomicU32::new(0);
 static ASKED_NS: AtomicU64 = AtomicU64::new(SIXTIETH.as_nanos() as u64);
 
+/// The highest cap paced by. A larger one (a settings file edited by hand,
+/// a corrupt block) would give an interval of nothing and no pacing at all.
+pub const MAX_CAP: u32 = 240;
+
 /// The interval to pace by: the cap's where there is one, else `asked`.
 /// After a change of the cap in a run, the title goes on asking for the
 /// interval it had.
 fn paced(asked: Duration, cap: u32) -> Duration {
     match cap {
         0 => asked,
-        fps => Duration::from_nanos(1_000_000_000 / u64::from(fps)),
+        fps => Duration::from_nanos(1_000_000_000 / u64::from(fps.min(MAX_CAP))),
     }
 }
 
@@ -261,6 +265,14 @@ mod tests {
         assert_eq!(paced(sixtieth, 40), Duration::from_millis(25));
         // No cap seen: the title's own.
         assert_eq!(paced(sixtieth, 0), sixtieth);
+    }
+
+    #[test]
+    fn a_huge_cap_still_paces() {
+        for cap in [MAX_CAP + 1, 1_000_000, u32::MAX] {
+            assert_eq!(paced(SIXTIETH, cap), paced(SIXTIETH, MAX_CAP), "cap {cap}");
+        }
+        assert!(paced(SIXTIETH, u32::MAX) >= Duration::from_millis(4));
     }
 
     #[test]
