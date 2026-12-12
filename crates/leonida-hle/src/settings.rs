@@ -1226,9 +1226,13 @@ mod tests {
     use leonida_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
 
     use super::{
-        Opt, Pick, State, applying, env, file, get, legacy_ui_size, lod_hold, lod_say, menu,
-        parse, put, state,
+        LOD_WANT, Opt, Pick, State, applying, env, file, get, legacy_ui_size, lod_hold, lod_say,
+        menu, parse, put, state,
     };
+
+    /// Taken by every test that sets [`super::STATE`], so they do not run
+    /// over each other.
+    static STATE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn output_size_parses_exact_and_shorthand_presets() {
@@ -1288,10 +1292,11 @@ mod tests {
     /// The title's first [`applying`] of a block holding its own `taa`:
     /// with `taa` at default the block keeps the title's value (nothing of
     /// ours goes in); an explicit 0, 1 or 2 is written over it. Either way
-    /// the title's value is read first. The only test of this module that
-    /// sets [`super::STATE`].
+    /// the title's value is read first. Sets [`super::STATE`] under
+    /// [`STATE_TESTS`].
     #[test]
     fn taa_at_default_leaves_the_titles_value_untouched() {
+        let _alone = STATE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let taa = SETTINGS
             .iter()
             .find(|s| s.key == "taa")
@@ -1334,6 +1339,46 @@ mod tests {
         for (i, c) in taa.choices.iter().enumerate() {
             assert_eq!(apply(Some(i)), (Some(c.value), Some(TITLE)), "taa {}", c.text);
         }
+    }
+
+    /// The world LOD hold takes what `object_detail_distance` asks: set to 2,
+    /// the title's apply leaves 2 for [`super::lod_scale_once`] to hold; at
+    /// default, nothing. (The hold looked for the key's old name, `lod_scale`,
+    /// and never ran.) Sets [`super::STATE`] under [`STATE_TESTS`].
+    #[test]
+    fn the_lod_hold_takes_the_object_detail_distance_option() {
+        let _alone = STATE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let def = SETTINGS
+            .iter()
+            .find(|s| s.key == "object_detail_distance")
+            .expect("setting exists");
+        let two = def.choices.iter().position(|c| c.value == 2.0).expect("2 is a choice");
+        let held = |pick: Pick| {
+            *state() = Some(State {
+                path: PathBuf::new(),
+                file: file::File::parse(""),
+                opts: vec![Opt {
+                    def,
+                    wanted: pick,
+                    running: pick,
+                    queued: None,
+                    title: None,
+                    env: None,
+                }],
+                menu: menu::Menu::default(),
+                manager: None,
+                live: false,
+                applied: false,
+            });
+            LOD_WANT.store(1.0f32.to_bits(), Ordering::Relaxed);
+            let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+            // SAFETY: our copy, BLOCK_SIZE bytes, on this thread only.
+            unsafe { applying(copy.as_mut_ptr().cast::<u8>()) };
+            state().take();
+            LOD_WANT.swap(0, Ordering::Relaxed)
+        };
+        assert_eq!(f32::from_bits(held(Some(two))), 2.0);
+        assert_eq!(held(None), 0, "nothing asked, nothing held");
     }
 
     /// `upscaler_mode` read from a variable of its own, so no other test
