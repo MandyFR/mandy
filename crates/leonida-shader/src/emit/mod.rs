@@ -331,6 +331,39 @@ pub struct UserData {
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let first = translate_for_host(container);
+    // A compute program that does not translate for an RDNA host's 64-lane waves: once more
+    // with the forms of a 32-lane host, where [`amd::WAVE32_RETRY`] says.
+    if matches!(first, Err(ShaderError::Unsupported { .. }))
+        && wave32_retry_wanted(amd::WAVE32_RETRY.on(), lower::host_runs_wave64(), host_uses_wave32())
+        && Container::parse(container).ok().and_then(|c| translated_program(&c).ok()).is_some_and(|n| n.stage == HwStage::Cs)
+        && let Ok(shader) = lower::with_forced_wave32(|| translate_for_host(container))
+    {
+        return Ok(shader);
+    }
+    first
+}
+
+/// Whether a program refused by [`translate_for_host`] is tried again with the forms of a
+/// 32-lane host: the form on (`on`), on a host of 64-lane waves (`wave64`) that is not
+/// already translated for 32 (`wave32`).
+fn wave32_retry_wanted(on: bool, wave64: bool, wave32: bool) -> bool {
+    on && wave64 && !wave32
+}
+
+#[cfg(test)]
+#[test]
+fn a_refused_program_is_tried_for_32_lanes_only_on_a_64_lane_host_with_the_form() {
+    assert!(wave32_retry_wanted(true, true, false));
+    assert!(!wave32_retry_wanted(false, true, false));
+    assert!(!wave32_retry_wanted(true, false, true));
+    assert!(!wave32_retry_wanted(true, true, true));
+    assert!(!wave32_retry_wanted(true, false, false));
+}
+
+/// [`translate`] with the forms of the host's wave size, or those
+/// [`lower::with_forced_wave32`] asks for.
+fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = leonida_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
     let native = translated_program(&c)?;

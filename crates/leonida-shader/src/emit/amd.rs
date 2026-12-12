@@ -128,8 +128,16 @@ pub static HEAP_FIRST_LANE: AmdForm = AmdForm::new("LEONIDA_HEAP_FIRST_LANE");
 /// node before its writes landed (other ports' builder fences).
 pub static BVH_FENCES: AmdForm = AmdForm::new("LEONIDA_BVH_FENCES");
 
+/// `LEONIDA_WAVE32_RETRY`: a compute program that does not translate for the host's
+/// 64-lane waves is translated once more with the forms of a 32-lane host (those NVIDIA
+/// runs), declaring `WaveSize(32)` where its lanes matter. An RDNA card runs waves of 32
+/// as well as 64. A program that translates the first time is kept as it is; one that
+/// translates neither way is refused as before. Compute programs only: the wave size of
+/// another stage is the driver's choice.
+pub static WAVE32_RETRY: AmdForm = AmdForm::new("LEONIDA_WAVE32_RETRY");
+
 /// Every form of this module ([`forms`]).
-static FORMS: [&AmdForm; 3] = [&COHERENT_VIEWS, &HEAP_FIRST_LANE, &BVH_FENCES];
+static FORMS: [&AmdForm; 4] = [&COHERENT_VIEWS, &HEAP_FIRST_LANE, &BVH_FENCES, &WAVE32_RETRY];
 
 /// The forms of this module, for the translation cache's key and the log.
 pub fn forms() -> &'static [&'static AmdForm] {
