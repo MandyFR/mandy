@@ -119,6 +119,7 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
+        super::diag::restart();
         match Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise).run() {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
@@ -699,6 +700,9 @@ struct Lower<'a> {
     made_phis: Vec<(V, usize, usize)>,
     /// An instruction is being evaluated for every lane, whatever EXEC ([`Self::make`]).
     unguarded: bool,
+    /// `LEONIDA_DIAG_UNIFORM` acts here ([`super::diag::UNIFORM`]): scalar numbers through
+    /// `WaveReadLaneFirst` ([`Lower::diag_uniform`]).
+    diag_uniform: bool,
     /// Index of the instruction being lowered in its IR block.
     cur_inst: usize,
     /// With `exchange` and [`with_made`]: the values made of scalars alone and the first-lane
@@ -3198,6 +3202,13 @@ impl<'a> Lower<'a> {
             made: HashMap::new(),
             made_phis: Vec::new(),
             unguarded: false,
+            diag_uniform: super::diag::on(super::diag::UNIFORM) && {
+                let none = scalar_escapes(x.p, x.st).is_some_and(|e| e.is_empty());
+                if !none {
+                    super::diag::count_at(super::diag::UNIFORM_LEFT_OUT);
+                }
+                none
+            },
             cur_inst: 0,
             scalars,
             free: HashMap::new(),
@@ -5169,6 +5180,10 @@ impl<'a> Lower<'a> {
         if host_float_bits() & 1 != 0 {
             return r;
         }
+        if super::diag::on(super::diag::PLAIN_MINMAX) {
+            super::diag::count_switch(super::diag::PLAIN_MINMAX);
+            return r;
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -5327,6 +5342,12 @@ impl<'a> Lower<'a> {
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
+        if super::diag::on(super::diag::NATIVE_F16) {
+            super::diag::count_switch(super::diag::NATIVE_F16);
+            let f = if self.s.m.type_of(f) == self.s.t.f32 { f } else { self.as_float(f) };
+            let i32t = self.s.t.i32;
+            return self.s.op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+        }
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));
@@ -5548,6 +5569,10 @@ impl<'a> Lower<'a> {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
+        if super::diag::on(super::diag::PLAIN_MUL) {
+            super::diag::count_switch(super::diag::PLAIN_MUL);
+            return m;
+        }
         let zero = self.s.m.f32(0);
         // NVIDIA host float fast-path (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4):
         // check only the non-constant factor when one factor is a finite non-zero constant;
@@ -7713,7 +7738,7 @@ impl<'a> Lower<'a> {
                     self.spanned(inst, live, |l| l.bvh(inst, b, i)).map_err(|why| unsupported(offset, why))?;
                     return Ok(());
                 }
-                Fields::Smem { .. } => self.spanned(inst, live, |l| l.smem(inst, (b, i))),
+                Fields::Smem { .. } => self.spanned(inst, live, |l| l.smem(inst, (b, i))).inspect(|_| self.diag_uniform(inst)),
                 Fields::Image { .. } => self.spanned(inst, live, |l| l.image(inst, b, i)),
                 Fields::Buffer { .. } => self.spanned(inst, live, |l| l.buffer(inst, b, i)),
                 Fields::Ds { .. } => self.spanned(inst, live, |l| l.ds(inst, b, i)),
@@ -7772,6 +7797,9 @@ impl<'a> Lower<'a> {
             Fields::Flat { .. } if name.starts_with("global_") => self.flat(inst, b, i),
             Fields::Flat { .. } => Err("flat memory"),
         };
+        if r.is_ok() && matches!(inst.fields, Fields::Sop { .. } | Fields::Smem { .. }) {
+            self.diag_uniform(inst);
+        }
         match r {
             Ok(()) => Ok(()),
             Err(why) if effect => Err(unsupported(offset, why)),
@@ -7782,6 +7810,34 @@ impl<'a> Lower<'a> {
                 }
                 Ok(())
             }
+        }
+    }
+
+    /// `LEONIDA_DIAG_UNIFORM` ([`super::diag::UNIFORM`]): each SGPR number `inst` (a scalar
+    /// instruction or load) wrote, but lane masks and EXEC, through `WaveReadLaneFirst`, so the
+    /// driver knows it is the same in every lane of the host wave; a pixel program's helper
+    /// lanes keep their own ([`Self::helper_reads_own`]: wave operations leave them out).
+    fn diag_uniform(&mut self, inst: &Inst) {
+        if !self.diag_uniform {
+            return;
+        }
+        let st = self.x.st;
+        for &(reg, w) in &inst.writes {
+            let Reg::S(code) = reg else { continue };
+            if code == EXEC || code == EXEC + 1 || st.masks.contains_key(&w) || st.highs.contains_key(&w) {
+                continue;
+            }
+            let Some(&Val::I32(x)) = self.vals.get(&w) else { continue };
+            let i32t = self.s.t.i32;
+            if matches!(x, V::Const(_)) || self.s.m.type_of(x) != i32t {
+                continue;
+            }
+            self.s.flags |= flags::WAVE_OPS;
+            let first = self.s.op(self.cur, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x]);
+            let first = self.helper_reads_own(x, first);
+            self.vals.insert(w, Val::I32(first));
+            self.floats.remove(&w);
+            super::diag::count_switch(super::diag::UNIFORM);
         }
     }
 

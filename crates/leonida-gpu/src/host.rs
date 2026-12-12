@@ -3356,6 +3356,9 @@ fn create() -> windows::core::Result<Host> {
                 "NVIDIA float forms enabled (LEONIDA_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
             );
         }
+        if let Some(line) = leonida_shader::emit::diag::summary() {
+            tracing::warn!("{line}");
+        }
         say_card(adapter.as_ref());
         // `LEONIDA_ANTILAG2=1`: AMD Anti-Lag 2.0, asked of the driver with the device made
         // (its DLLs are loaded with it), on an AMD card only.

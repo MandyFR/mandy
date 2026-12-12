@@ -441,6 +441,17 @@ fn translate(
     // "shader does not translate", "host pipeline refused").
     let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
     let _zone = leonida_tracy::zone!("translate (offline)", "{hash}");
+    // `LEONIDA_TRANSLATE_ONLY=<file>`: only the programs whose hash the file lists (one per line).
+    if only_listed().is_some_and(|list| !list.contains(&hash)) {
+        return;
+    }
+    // `LEONIDA_TRANSLATE_SAVE=<folder>` with it: each such container as `<hash>.dxbc` there
+    // (a slice another build can translate the same way; game data: never to commit).
+    if only_listed().is_some()
+        && let Some(dir) = std::env::var_os("LEONIDA_TRANSLATE_SAVE").filter(|d| !d.is_empty())
+    {
+        let _ = std::fs::write(Path::new(&dir).join(format!("{hash}.dxbc")), &bytes[..]);
+    }
     let example = || format!("{}{} #{hash}", path.display(), source.label());
     t.containers += 1;
     let Ok(container) = Container::parse(&bytes) else {
@@ -587,6 +598,11 @@ fn translate_program(
                     Ok(mut shader) => {
                         *counter(t, p.stage, 1) += 1;
                         emitted = true;
+                        if let Some(line) = emit::diag::take_report()
+                            && t.list
+                        {
+                            t.lines.push(format!("{}  diag: {line}", example()));
+                        }
                         // Kills whose killed lanes go on with their quad.
                         let [by_quad, on] = emit::live_quads_lowered();
                         if by_quad + on > 0 {
@@ -749,6 +765,17 @@ fn check(
             t.fail(format!("validator: {first}"), label);
         }
     }
+}
+
+/// The hashes of `LEONIDA_TRANSLATE_ONLY`'s file (the first word of each line), if it is set.
+fn only_listed() -> Option<&'static HashSet<String>> {
+    static ONLY: std::sync::OnceLock<Option<HashSet<String>>> = std::sync::OnceLock::new();
+    ONLY.get_or_init(|| {
+        let path = std::env::var_os("LEONIDA_TRANSLATE_ONLY").filter(|p| !p.is_empty())?;
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        Some(text.lines().filter_map(|l| l.split_whitespace().next()).map(str::to_owned).collect())
+    })
+    .as_ref()
 }
 
 /// Emission counts of `stage`'s kind: 0 programs, 1 emitted, 2 validated,

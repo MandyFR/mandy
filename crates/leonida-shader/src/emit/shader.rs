@@ -498,7 +498,17 @@ impl Shader {
                 let at = if opcode == 78 { 2 } else { 1 };
                 let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
                 let i32t = self.t.i32;
-                if args.len() > at && self.m.type_of(args[at]) == i32t {
+                // `LEONIDA_DIAG_NO_UMIN` (`super::diag::NO_UMIN`): none through a heap
+                // descriptor, whose accesses the host bounds; root views (unbounded) keep it.
+                let unbounded = |s: &Self, h: V| s.root_srvs.iter().chain(&s.root_uavs).any(|r| r.1 == h);
+                let diag = super::diag::on(super::diag::NO_UMIN) && args.len() > at && self.m.type_of(args[at]) == i32t;
+                if diag && !unbounded(self, args[0]) {
+                    super::diag::count_switch(super::diag::NO_UMIN);
+                    args
+                } else if args.len() > at && self.m.type_of(args[at]) == i32t {
+                    if diag {
+                        super::diag::count_at(super::diag::KEPT_ROOT);
+                    }
                     let last = self.m.i32(most);
                     let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
                     if args.len() <= bounded_stack.len() {

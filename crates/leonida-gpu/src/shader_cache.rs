@@ -118,7 +118,11 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| leonida_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| {
+        let r = leonida_shader::emit::translate(c).map_err(|e| e.to_string());
+        diag_report();
+        r
+    };
     translation_of(container, "shader.dxil", translate)
 }
 
@@ -126,8 +130,20 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// (`leonida_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| leonida_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| {
+        let r = leonida_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
+        diag_report();
+        r
+    };
     translation_of(container, "shader-quad-mask.dxil", translate)
+}
+
+/// What the translator's diagnostic switches took out of the program just translated on this
+/// thread, if they acted on it (`leonida_shader::emit::diag`): one line.
+fn diag_report() {
+    if let Some(line) = leonida_shader::emit::diag::take_report() {
+        tracing::info!("translator diagnostic switches, removed in {line}");
+    }
 }
 
 // Leonida (this base): named `translation` on beta; renamed, Mandy's [`translation`] takes the name.
@@ -143,7 +159,8 @@ fn translation_of(
             build(),
             leonida_shader::emit::host_uses_wave32(),
             leonida_shader::emit::differs_by_diagnostics(container),
-            &leonida_shader::emit::rules_for(container),
+            // (a program the translator's diagnostic switches act on is kept apart)
+            &leonida_shader::emit::diag::keyed(container, leonida_shader::emit::rules_for(container)),
             container,
             translate,
         ),
