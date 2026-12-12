@@ -1589,6 +1589,19 @@ pub(crate) fn window_use() -> [u64; 7] {
     out
 }
 
+/// Whether the card's memory is at its target for [`let_go_idle`]: a
+/// window whose copy is in it then goes after the shortest wait. The
+/// target and reserve are those of the budget before a small card's
+/// margin (`crate::cardmem`, `Figures::before_margin`): under the planned
+/// budget an 8 GB card with a 7,300 MB budget would be at it from 5,940 MB
+/// in use instead of 6,388, and those copies would go after 2 s instead of
+/// 5 to 10 and be made again. The margin does not change how long they are
+/// kept.
+fn vram_tight(f: &crate::cardmem::Figures) -> bool {
+    let f = f.before_margin();
+    f.used + f.reserve() >= f.target()
+}
+
 /// Lets go of the copies of windows outside buffers that nothing names any
 /// more. They were never freed, and the world's streaming keeps asking for
 /// new ones: 648 windows (2.8 GB) when the cutscene began, 974 (4.3 GB)
@@ -1615,8 +1628,8 @@ pub(crate) fn let_go_idle() {
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         // With the card's memory at its target, a window whose copy is in
         // it goes after the shortest wait, whatever the PC's memory says.
-        let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
-        let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
+        let tight = crate::cardmem::figures().is_some_and(|f| vram_tight(&f));
+        let vram_idle_ms = if tight { idle_ms.min(2_000) } else { idle_ms };
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
@@ -6011,5 +6024,44 @@ mod around_takes_tests {
             w.refresh(2 * round + 1, &written);
             assert_eq!(w.held().iter().position(|&byte| byte != round as u8), None, "round {round}");
         }
+    }
+}
+
+/// How long copies of windows in the card's memory are kept ([`let_go_idle`])
+/// on a small card with its margin (`crate::cardmem`).
+#[cfg(test)]
+mod vram_tight_tests {
+    use super::vram_tight;
+    use crate::cardmem::Figures;
+
+    const MB: u64 = 1 << 20;
+
+    /// An 8 GB card's figures with 512 MB of margin: a system budget of
+    /// 7,300 MB, planned 6,788, and `used` in use.
+    fn small_card(used: u64) -> Figures {
+        Figures {
+            budget: 6788 * MB,
+            unplanned: 7300 * MB,
+            system: 7300 * MB,
+            margin: 512 * MB,
+            used,
+        }
+    }
+
+    #[test]
+    fn a_small_cards_margin_does_not_shorten_how_long_window_copies_are_kept() {
+        // The target of 7,300 MB is 6,844 MB with 456 MB of reserve: tight
+        // from 6,387.5 MB in use. The planned 6,788 MB would make it tight
+        // from 5,939.5 MB.
+        assert!(!vram_tight(&small_card(6000 * MB)));
+        assert!(!vram_tight(&small_card(6387 * MB)));
+        assert!(vram_tight(&small_card(6388 * MB)));
+    }
+
+    #[test]
+    fn the_card_is_tight_from_the_use_where_use_and_reserve_reach_the_target() {
+        // Exactly 6,387.5 MB: the use and the reserve make the target.
+        assert!(vram_tight(&small_card(6387 * MB + MB / 2)));
+        assert!(!vram_tight(&small_card(6387 * MB + MB / 2 - 1)));
     }
 }
