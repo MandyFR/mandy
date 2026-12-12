@@ -522,14 +522,27 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let h = hash(&c);
     let program = super::translated_program(&c).ok();
     let r = rules(&c);
-    rules_digest(
+    let digest = rules_digest(
         h,
         program.as_ref(),
         r,
         super::host_uses_wave32(),
         #[cfg(test)]
         None,
-    )
+    );
+    // And the bits of `LEONIDA_CONSTANTS_CBV` this program is translated with
+    // (`shader::constants_cbv_for`), where there are any: a program they leave
+    // out keeps its key.
+    match super::shader::constants_cbv_for(h) {
+        0 => digest,
+        bits => {
+            let mut f = blake3::Hasher::new();
+            f.update(&digest);
+            f.update(b"LEONIDA_CONSTANTS_CBV=");
+            f.update(&bits.to_le_bytes());
+            *f.finalize().as_bytes()
+        }
+    }
 }
 
 fn rules_digest(

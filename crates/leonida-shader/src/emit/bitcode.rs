@@ -437,6 +437,21 @@ impl Module {
         self.bound_at(v, 8)
     }
 
+    /// Whether the handle `h` is a view of the descriptor heap: `annotateHandle`
+    /// of `createHandleFromHeap` (not a root view's `createHandleFromBinding`, nor
+    /// a handle chosen by `phi` or `select`).
+    pub fn from_heap(&self, h: V) -> bool {
+        let call = |v: V| match v {
+            V::Inst(i) => match &self.insts[i as usize].op {
+                Op::Call(f, args) => Some((self.funcs[*f as usize].name.as_str(), args)),
+                _ => None,
+            },
+            _ => None,
+        };
+        matches!(call(h), Some(("dx.op.annotateHandle", args))
+            if args.get(1).and_then(|&made| call(made)).is_some_and(|(name, _)| name == "dx.op.createHandleFromHeap"))
+    }
+
     fn bound_at(&self, v: V, depth: u32) -> u32 {
         const ANY: u32 = u32::MAX;
         if let Some(x) = self.int_value(v) {
