@@ -8,8 +8,13 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+#[cfg(test)]
+mod line;
 pub mod opt;
 mod pairs;
+
+#[cfg(test)]
+pub(crate) use line::{Host, Line, Round};
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).

@@ -835,6 +835,252 @@ mod gpu {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// `inputs`, f32 rounded to 16 bits as `v_cvt_f16_f32` rounds them (to nearest even, the
+    /// MODE a program starts with) and as `v_cvt_pkrtz_f16_f32` does (toward zero, two
+    /// halves), on the host's adapter and on WARP: the bits of the translator's CPU model
+    /// (`lower::f16_bits_reference`), whatever the host does with f32 denormals.
+    fn f16_rounding_runs_as_its_cpu_model_on(inputs: &[u32]) {
+        // v_cvt_f16_f32 v0, v1; v_cvt_pkrtz_f16_f32 v0, v1, v2
+        let nearest = build_valu_cs(&[vop1(0x0A, 0, vgpr(1))]);
+        let toward_zero = build_valu_cs(&[0x2F << 25 | 2 << 9 | u32::from(vgpr(1))]);
+        let cases: Vec<[u32; 4]> = inputs.iter().zip(inputs.iter().rev()).map(|(&x, &y)| [x, y, 0, 0]).collect();
+        // how many results are wrong, and the first few
+        let (mut wrong, mut first) = (0u64, Vec::new());
+        let mut note = |what: String| {
+            wrong += 1;
+            if first.len() < 40 {
+                first.push(what);
+            }
+        };
+        for part in cases.chunks(1 << 16) {
+            run_cases(&nearest, part, |backend, [x, ..], got| {
+                let want = lower::f16_bits_reference(x, false);
+                if got & 0xFFFF != want {
+                    note(format!("{backend}: v_cvt_f16_f32 {x:#010x}: {:#06x}, want {want:#06x}", got & 0xFFFF));
+                }
+            });
+            run_cases(&toward_zero, part, |backend, [x, y, ..], got| {
+                let want = lower::f16_bits_reference(x, true) | lower::f16_bits_reference(y, true) << 16;
+                if got != want {
+                    note(format!("{backend}: v_cvt_pkrtz_f16_f32 {x:#010x}, {y:#010x}: {got:#010x}, want {want:#010x}"));
+                }
+            });
+        }
+        assert_eq!(wrong, 0, "{wrong} wrong, the first:\n{}", first.join("\n"));
+    }
+
+    /// [`f16_rounding_runs_as_its_cpu_model_on`] the edge inputs.
+    #[test]
+    fn f16_rounding_runs_as_its_cpu_model() {
+        f16_rounding_runs_as_its_cpu_model_on(&lower::f16_edge_inputs());
+    }
+
+    /// [`f16_rounding_runs_as_its_cpu_model_on`] the sample of `lower::f16_sample_inputs`
+    /// (every value of the top 16 bits, with ties and their neighbours below): a minute,
+    /// mostly WARP's. `cargo test -p leonida-shader --lib
+    /// f16_rounding_runs_as_its_cpu_model_on_the_sample -- --ignored`.
+    #[test]
+    #[ignore = "1.4 million inputs, a minute on WARP"]
+    fn f16_rounding_runs_as_its_cpu_model_on_the_sample() {
+        f16_rounding_runs_as_its_cpu_model_on(&lower::f16_sample_inputs());
+    }
+
+    /// Threads of a group of [`f16_rounding_shader`], and its groups in a dispatch: two
+    /// inputs a thread, 2^26 a dispatch.
+    const F16_GROUP: u32 = 1024;
+    const F16_GROUPS: u32 = 1 << 15;
+
+    /// A compute program of [`F16_GROUP`] threads that rounds two f32 to 16 bits each, as
+    /// the translator emits the rounding (`lower::f16_bits_in`, to nearest even or toward
+    /// zero): thread `t` takes `base + 2t` and the one after (`base` user data dword 0) and
+    /// stores both halves, the first in the low bits, to dword `t` of root UAV 0.
+    fn f16_rounding_shader(rtz: bool) -> HostShader {
+        use super::super::UserData;
+        use super::super::bitcode::{Attr, Bin, Term};
+        use super::super::shader::Shader;
+
+        let mut s = Shader::new(false);
+        s.threads = Some([F16_GROUP, 1, 1]);
+        s.user_data = 1;
+        let b = s.entry;
+        let (i32t, void) = (s.t.i32, s.t.void);
+        let (zero, one) = (s.m.i32(0), s.m.i32(1));
+        let user_data = s.user_data_handle();
+        let out = s.root_uav_handle(0);
+        let row = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[user_data, zero]);
+        let base = s.m.extract(b, row, 0);
+        let t = s.op(b, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero]);
+        let first = s.m.bin(b, Bin::Shl, t, one);
+        let first = s.m.bin(b, Bin::Add, base, first);
+        let second = s.m.bin(b, Bin::Or, first, one);
+        let low = lower::f16_bits_in(&mut s, b, first, rtz);
+        let high = lower::f16_bits_in(&mut s, b, second, rtz);
+        let k16 = s.m.i32(16);
+        let high = s.m.bin(b, Bin::Shl, high, k16);
+        let both = s.m.bin(b, Bin::Or, low, high);
+        let k2 = s.m.i32(2);
+        let at = s.m.bin(b, Bin::Shl, t, k2);
+        let (undef, mask, four) = (s.m.undef(i32t), s.m.i8(1), s.m.i32(4));
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[out, at, undef, both, undef, undef, undef, mask, four]);
+        s.m.terminate(b, Term::Ret);
+        let shader = HostShader {
+            stage: HwStage::Cs,
+            dxil: s.finish(),
+            user_data: vec![UserData { index: 0, slot: 0, root: RootType::Constants, dword: 0 }],
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: vec![0],
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        };
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        shader
+    }
+
+    /// [`f16_rounding_shader`] dispatched once per round in [`F16_GROUPS`] groups, user data
+    /// dword 0 the round's first input, and the dwords it stored read back into
+    /// `check(first input, dwords)`.
+    fn run_f16_rounds(host: &Host, shader: &HostShader, rounds: u32, mut check: impl FnMut(u32, &[u32])) -> Result<(), String> {
+        let (root, pso) = host.compute_pipeline(shader)?;
+        let device = &host.device;
+        let threads = u64::from(F16_GROUP) * u64::from(F16_GROUPS);
+        let bytes = 4 * threads;
+        // SAFETY: D3D12 calls on live objects with valid descriptions; the list's resources
+        // outlive each execution (waited for before the next).
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .map_err(|e| e.to_string())?;
+            let alloc: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(|e| e.to_string())?;
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .map_err(|e| e.to_string())?;
+            let out = buffer(device, bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let back = buffer(device, bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| e.to_string())?;
+            for round in 0..rounds {
+                if round > 0 {
+                    alloc.Reset().map_err(|e| e.to_string())?;
+                    list.Reset(&alloc, None).map_err(|e| e.to_string())?;
+                }
+                let first = round.wrapping_mul(2 * threads as u32);
+                let user_data = [first, 0, 0, 0];
+                list.SetComputeRootSignature(&root);
+                list.SetPipelineState(&pso);
+                list.SetComputeRoot32BitConstants(0, 4, user_data.as_ptr().cast(), 0);
+                list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+                list.Dispatch(F16_GROUPS, 1, 1);
+                list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.CopyBufferRegion(&back, 0, &out, 0, bytes);
+                list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                list.Close().map_err(|e| e.to_string())?;
+                queue.ExecuteCommandLists(&[Some(list.cast().map_err(|e| e.to_string())?)]);
+                queue.Signal(&fence, u64::from(round) + 1).map_err(|e| e.to_string())?;
+                let start = std::time::Instant::now();
+                while fence.GetCompletedValue() < u64::from(round) + 1 {
+                    if let Err(e) = device.GetDeviceRemovedReason() {
+                        return Err(format!("device removed: {e}"));
+                    }
+                    if start.elapsed().as_secs() > 600 {
+                        return Err(format!("round {round} did not complete"));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let mut p = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+                check(first, std::slice::from_raw_parts(p.cast::<u32>(), threads as usize));
+                back.Unmap(0, None);
+            }
+        }
+        Ok(())
+    }
+
+    /// The rounding of an f32 to 16 bits the translator emits (`lower::f16_bits_in`), run
+    /// on the host's adapter for every f32, to nearest even and toward zero: the bits of its
+    /// CPU model (`lower::f16_bits_reference`). The CPU run of the emitted arithmetic
+    /// (`lower::f16_bits_tests`) cannot show how the host's `Round_ne` breaks ties, nor that
+    /// its compiler keeps the float steps as written. (WARP takes the sample:
+    /// [`f16_rounding_runs_as_its_cpu_model_on_the_sample`].) In a release build: `cargo test
+    /// --release -p leonida-shader --lib on_every_input_on_the_gpu -- --ignored`.
+    #[test]
+    #[ignore = "every f32 twice on the host's adapter: run in a release build"]
+    fn f16_rounding_gives_the_references_bits_on_every_input_on_the_gpu() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).unwrap_or_else(|e| panic!("no SM 6.6 hardware device: {e}"));
+        // SAFETY: plain DXGI calls with valid out pointers.
+        let adapter = unsafe {
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid()))
+                .and_then(|a| a.GetDesc1())
+                .map(|d| String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_owned())
+                .unwrap_or_default()
+        };
+        let per_round = 2 * u64::from(F16_GROUP) * u64::from(F16_GROUPS);
+        let rounds = ((1u64 << 32) / per_round) as u32;
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 8));
+        let mut failed = Vec::new();
+        for rtz in [false, true] {
+            let shader = f16_rounding_shader(rtz);
+            let start = std::time::Instant::now();
+            let (mut differ, mut first) = (0u64, Vec::new());
+            run_f16_rounds(&host, &shader, rounds, |base, words| {
+                let part = words.len().div_ceil(workers);
+                let found: Vec<(u64, Vec<(u32, u32, u32)>)> = std::thread::scope(|scope| {
+                    let runs: Vec<_> = words
+                        .chunks(part)
+                        .enumerate()
+                        .map(|(n, chunk)| {
+                            scope.spawn(move || {
+                                let (mut count, mut some) = (0, Vec::new());
+                                for (i, &got) in chunk.iter().enumerate() {
+                                    let x = base.wrapping_add(2 * (n * part + i) as u32);
+                                    let want =
+                                        lower::f16_bits_reference(x, rtz) | lower::f16_bits_reference(x + 1, rtz) << 16;
+                                    if got != want {
+                                        count += 1;
+                                        if some.len() < 8 {
+                                            some.push((x, got, want));
+                                        }
+                                    }
+                                }
+                                (count, some)
+                            })
+                        })
+                        .collect();
+                    runs.into_iter().map(|r| r.join().expect("a worker")).collect()
+                });
+                for (count, some) in found {
+                    differ += count;
+                    first.extend(some);
+                }
+                first.truncate(8);
+            })
+            .unwrap_or_else(|e| panic!("{adapter}: {e}"));
+            let what = format!(
+                "{adapter}, toward zero {rtz}: {differ} of 2^32 inputs differ in {:.1} s",
+                start.elapsed().as_secs_f64()
+            );
+            eprintln!("{what}");
+            for (x, got, want) in &first {
+                eprintln!("  {x:#010x} and the next: {got:#010x}, want {want:#010x}");
+            }
+            if differ != 0 {
+                failed.push(what);
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
     mod host_float_tests {
         use super::*;
 
