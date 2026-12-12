@@ -469,6 +469,20 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
+    // Where killed lanes do not ask their quad ([`amd::NO_LIVE_QUADS`]): every lane goes on
+    // past the kills ([`amd::KILLS_GO_ON`]), else they leave at them.
+    if amd::NO_LIVE_QUADS.on() {
+        if amd::KILLS_GO_ON.on() && !structure::live_quad_sources(p).is_empty() {
+            return match lower::with_kills_going_on(|| translate_structured(c, native, p)) {
+                Err(e) => {
+                    FELL_BACK.with(|f| f.set(Some(e)));
+                    structure::without_live_quads(|| translate_structured(c, native, p))
+                }
+                r => r,
+            };
+        }
+        return structure::without_live_quads(|| translate_structured(c, native, p));
+    }
     match translate_structured(c, native, p) {
         Err(e) if !structure::live_quad_sources(p).is_empty() => {
             FELL_BACK.with(|f| f.set(Some(e)));

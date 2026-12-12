@@ -73,12 +73,19 @@ pub fn switch_word(value: Option<&str>) -> Option<bool> {
 /// before the host device is made follows the host once it is.
 pub struct AmdForm {
     name: &'static str,
+    /// Off by default on an RX 6000 card ([`host_rdna2`]) too, where it was not run.
+    not_rdna2: bool,
     asked: OnceLock<Option<bool>>,
 }
 
 impl AmdForm {
     pub const fn new(name: &'static str) -> Self {
-        AmdForm { name, asked: OnceLock::new() }
+        AmdForm { name, not_rdna2: false, asked: OnceLock::new() }
+    }
+
+    /// A form on by default on AMD cards but RX 6000 ones.
+    pub const fn beside_rdna2(name: &'static str) -> Self {
+        AmdForm { name, not_rdna2: true, asked: OnceLock::new() }
     }
 
     /// The switch's name.
@@ -93,8 +100,14 @@ impl AmdForm {
 
     /// Whether the form is on for this host.
     pub fn on(&self) -> bool {
-        form_on(self.asked(), host_amd())
+        form_on(self.asked(), default_on(host_amd(), host_rdna2(), self.not_rdna2))
     }
+}
+
+/// A form's default on a host that is AMD's (`amd`), an RX 6000 card or not (`rdna2`), for
+/// a form off on those (`not_rdna2`) or not.
+fn default_on(amd: bool, rdna2: bool, not_rdna2: bool) -> bool {
+    amd && !(not_rdna2 && rdna2)
 }
 
 /// An [`AmdForm`] asked `asked` on a host that is AMD's (`amd`) or not.
@@ -136,8 +149,25 @@ pub static BVH_FENCES: AmdForm = AmdForm::new("LEONIDA_BVH_FENCES");
 /// another stage is the driver's choice.
 pub static WAVE32_RETRY: AmdForm = AmdForm::new("LEONIDA_WAVE32_RETRY");
 
+/// `LEONIDA_NO_LIVE_QUADS`: a pixel program's killed lanes do not go on with their quad
+/// (the form that keeps a quad's partners by asking the quad, `isHelperLane` and quad
+/// reads at the kill, `crate::structure::live_quad_sources`): they leave at the kill, or
+/// every lane goes on past it where [`KILLS_GO_ON`] says. With the first form AMD's
+/// Windows driver removed the device seconds into the world, other ports found.
+pub static NO_LIVE_QUADS: AmdForm = AmdForm::new("LEONIDA_NO_LIVE_QUADS");
+
+/// `LEONIDA_KILLS_GO_ON`: of the pixel programs [`NO_LIVE_QUADS`] takes that kill lanes
+/// in a quad, every lane goes on past the kill, the killed ones until the export, which
+/// discards them (`lower::with_kills_going_on`): no lane asks its quad, and none leaves
+/// at the kill. The lanes that go on keep their quad partners, so what they sample past
+/// the kill keeps its derivatives (leaving at the kill, the lanes beside a killed one lose
+/// theirs: thin stepped outlines above tree tops). A program that does not translate so
+/// leaves at the kill. On by default on AMD cards but RX 6000 ones, where it was not run.
+pub static KILLS_GO_ON: AmdForm = AmdForm::beside_rdna2("LEONIDA_KILLS_GO_ON");
+
 /// Every form of this module ([`forms`]).
-static FORMS: [&AmdForm; 4] = [&COHERENT_VIEWS, &HEAP_FIRST_LANE, &BVH_FENCES, &WAVE32_RETRY];
+static FORMS: [&AmdForm; 6] =
+    [&COHERENT_VIEWS, &HEAP_FIRST_LANE, &BVH_FENCES, &WAVE32_RETRY, &NO_LIVE_QUADS, &KILLS_GO_ON];
 
 /// The forms of this module, for the translation cache's key and the log.
 pub fn forms() -> &'static [&'static AmdForm] {
@@ -184,6 +214,18 @@ mod tests {
             assert!(form_on(Some(true), amd));
             assert!(!form_on(Some(false), amd));
         }
+    }
+
+    /// A form beside RX 6000 cards is off there by default, on other AMD cards, and its
+    /// switch still wins.
+    #[test]
+    fn a_form_beside_rx_6000_cards() {
+        assert!(default_on(true, false, true));
+        assert!(!default_on(true, true, true));
+        assert!(default_on(true, true, false));
+        assert!(!default_on(false, false, true) && !default_on(false, false, false));
+        assert!(form_on(Some(true), default_on(true, true, true)));
+        assert!(!form_on(Some(false), default_on(true, false, true)));
     }
 
     #[test]

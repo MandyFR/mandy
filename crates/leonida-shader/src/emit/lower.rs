@@ -1303,6 +1303,23 @@ thread_local! {
     static LIVE_QUADS: std::cell::Cell<[u32; 2]> = const { std::cell::Cell::new([0; 2]) };
 }
 
+thread_local! {
+    /// See [`with_kills_going_on`].
+    static KILLS_GO_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with every lane of a pixel program going on past its kills
+/// ([`super::amd::KILLS_GO_ON`]): [`Lower::quad_live`] is true everywhere, so no lane asks
+/// its quad and none leaves at a kill; the killed lanes run on to the export, which
+/// discards them. The lanes of a quad with no live lane run on too, where the console's
+/// are out of EXEC (as at a kill inside a per-lane branch, which goes so already).
+pub(super) fn with_kills_going_on<R>(f: impl FnOnce() -> R) -> R {
+    let was = KILLS_GO_ON.replace(true);
+    let r = f();
+    KILLS_GO_ON.set(was);
+    r
+}
+
 /// The kills of the lowerings on this thread since the last call whose branch a lane takes
 /// by its quad ([`Lower::quad_live`]): those whose quads with no live lane leave there, and
 /// those whose lanes all go on (the kill sits where a quad's lanes may be apart).
@@ -6952,6 +6969,13 @@ impl<'a> Lower<'a> {
         let t = self.s.m.bool(true);
         let at = self.def_block.get(&v).copied();
         if !self.s.pixel || at != Some(self.cur_ir) {
+            return Ok(t);
+        }
+        if KILLS_GO_ON.get() {
+            // ([`with_kills_going_on`]: every lane goes on, none asks its quad)
+            if self.quad_live_on.insert(v) {
+                LIVE_QUADS.with(|n| n.set([n.get()[0], n.get()[1] + 1]));
+            }
             return Ok(t);
         }
         let whole = self.quad_whole.get_or_insert_with(|| quad_blocks(self.x.st));
