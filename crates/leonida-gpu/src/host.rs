@@ -3608,6 +3608,21 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
         })
 }
 
+/// Whether new tile mappings also go behind every copy-queue write sent so far
+/// ([`Host::tiles_send`]): on an AMD card by default, where a new mapping of one part of
+/// a reserved buffer raced a copy to another part of it (the debug layer's message 1047)
+/// and other ports saw textures go wrong; `LEONIDA_TILES_AFTER_COPIES` `0` or `1` says
+/// otherwise on any card. Unmappings always wait.
+fn tiles_after_copies() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        leonida_shader::emit::amd::form_on(
+            leonida_shader::emit::amd::switch_word(std::env::var("LEONIDA_TILES_AFTER_COPIES").ok().as_deref()),
+            leonida_shader::emit::host_amd(),
+        )
+    })
+}
+
 /// Places of a list's `held_lately`.
 const HELD_LATELY: usize = 8;
 
@@ -10882,11 +10897,14 @@ impl Host {
     /// flight ([`Host::behind_copies`], [`Host::graphics_send`]): a list
     /// that holds nothing of the tiles may still read or write them there.
     /// New mappings need no wait: nothing sent before them reaches their
-    /// tiles. Either way the send is marked, so that every compute submission
-    /// from here on goes behind it ([`Host::sends_signal`]).
+    /// tiles, but for an AMD card ([`tiles_after_copies`]), where they go
+    /// behind the copy queue's writes too. Either way the send is marked, so
+    /// that every compute submission from here on goes behind it
+    /// ([`Host::sends_signal`]).
     pub(crate) fn tiles_send(&self, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
         Self::send_tile_mappings(
             unmaps,
+            tiles_after_copies(),
             || self.behind_copies(crate::queues::GRAPHICS),
             || self.graphics_send(crate::queues::SEND_TILES, |_| false),
             || self.sends_made.store(true, Ordering::Relaxed),
@@ -10896,6 +10914,7 @@ impl Host {
 
     fn send_tile_mappings(
         unmaps: bool,
+        after_copies: bool,
         wait_for_copies: impl FnOnce(),
         order_graphics_send: impl FnOnce(),
         mark_graphics_send: impl FnOnce(),
@@ -10905,6 +10924,9 @@ impl Host {
             wait_for_copies();
             order_graphics_send();
         } else {
+            if after_copies {
+                wait_for_copies();
+            }
             mark_graphics_send();
         }
         send();
@@ -19859,11 +19881,12 @@ mod lazy_touch_and_submit_tests {
 
     #[test]
     fn sparse_tile_mappings_wait_only_before_unmaps() {
-        let operations = |unmaps| {
+        let operations = |unmaps, after_copies| {
             let calls = std::cell::RefCell::new(Vec::new());
             let record = |name| calls.borrow_mut().push(name);
             Host::send_tile_mappings(
                 unmaps,
+                after_copies,
                 || record("wait for copies"),
                 || record("order graphics after compute"),
                 || record("mark graphics send"),
@@ -19871,13 +19894,20 @@ mod lazy_touch_and_submit_tests {
             );
             calls.into_inner()
         };
+        for after_copies in [false, true] {
+            assert_eq!(
+                operations(true, after_copies),
+                ["wait for copies", "order graphics after compute", "update tile mappings"]
+            );
+        }
         assert_eq!(
-            operations(true),
-            ["wait for copies", "order graphics after compute", "update tile mappings"]
-        );
-        assert_eq!(
-            operations(false),
+            operations(false, false),
             ["mark graphics send", "update tile mappings"]
+        );
+        // On an AMD card (`tiles_after_copies`) new mappings go behind the copies too.
+        assert_eq!(
+            operations(false, true),
+            ["wait for copies", "mark graphics send", "update tile mappings"]
         );
     }
 
