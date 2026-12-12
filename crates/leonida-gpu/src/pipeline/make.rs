@@ -62,6 +62,13 @@ pub(crate) struct Pending {
     /// was made, before the render phases): made and kept, since the world draws it
     /// within seconds ([`created`]).
     world: AtomicBool,
+    /// At the title's creation it was put in the queue to be made ahead of its
+    /// first draw ([`on_creation`]): noted for the long-wait line, read nowhere else.
+    queued_early: AtomicBool,
+    /// At the title's creation the queue set it aside: skipped as released
+    /// ([`queue`]), or held back by the commit guard ([`keep_drawn_pipeline`]).
+    /// Sticky over creations, and read only by the long-wait line.
+    set_aside: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -104,6 +111,8 @@ impl Pending {
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
+            queued_early: AtomicBool::new(false),
+            set_aside: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
@@ -125,6 +134,8 @@ impl Pending {
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
+            queued_early: AtomicBool::new(false),
+            set_aside: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
@@ -1224,7 +1235,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
     if long_in_play(waited) {
         // Said for the first 16 and then at each power of two: which pipeline
-        // a frame of the world stood for, and whether this thread made it.
+        // a frame of the world stood for, whether this thread made it, whether
+        // the lists at the start held it, and what its creation did with it
+        // ([`EarlyCourse`]; a release since also counts as set aside).
         static SAID: AtomicU64 = AtomicU64::new(0);
         let nth = SAID.fetch_add(1, Ordering::Relaxed) + 1;
         if nth <= 16 || nth.is_power_of_two() {
@@ -1234,6 +1247,10 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                 made_by_this_thread = here,
                 compute = p.computes(),
                 lasting = p.lasting(),
+                listed_at_start = super::library::listed_at_start(&p.key),
+                listed_slow_at_start = super::library::listed_slow_at_start(&p.key),
+                queued_early = p.queued_early.load(Ordering::Relaxed),
+                set_aside = p.set_aside.load(Ordering::Relaxed) || p.warmed.load(Ordering::Relaxed),
                 shaders = ?p.shaders,
                 nth,
                 frame,
@@ -1668,6 +1685,26 @@ fn queue_skips_warmed(warmed: bool, world: bool) -> bool {
     warmed && !world
 }
 
+/// What a creation did with a pipeline, for [`wait_for`]'s long-wait line:
+/// whether it queued the pipeline early, and whether the queue set it aside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EarlyCourse {
+    queued_early: bool,
+    set_aside: bool,
+}
+
+/// The [`EarlyCourse`] of a creation: queued early when the creation started
+/// the pipeline ([`starts_early`]) and [`queue`] did not skip it as released;
+/// set aside when [`queue`] skipped a released one, or the commit guard held
+/// back a graphics pipeline the early list held at the start from starting
+/// (`blocked_by_guard`, worked out by the caller from [`keep_drawn_pipeline`]).
+fn early_course(starts: bool, skips_warmed: bool, blocked_by_guard: bool) -> EarlyCourse {
+    EarlyCourse {
+        queued_early: starts && !skips_warmed,
+        set_aside: skips_warmed || blocked_by_guard,
+    }
+}
+
 /// At the title's creation of a pipeline: the one with its key, started only
 /// when an earlier run drew or dispatched with it ([`starts_at_creation`]).
 /// The first creation starts the progress thread ([`first_creation`]).
@@ -1704,7 +1741,31 @@ fn on_creation(p: Pending) -> Arc<Pending> {
     // Leonida: Mandy's `library::wanted_early` for a compute one (with `LEONIDA_EARLY_ALL=1`, every one), and
     // a graphics one Mandy's early list holds kept resident ([`keep_drawn_pipeline`]); counted as Mandy's
     // (`super::library::EARLY`).
-    if starts_early(&p) {
+    let starts = starts_early(&p);
+    // Noted for the long-wait line ([`EarlyCourse`]): the commit guard
+    // ([`keep_drawn_pipeline`]) held back a graphics pipeline the early list
+    // held at the start, or the queue will skip this one as released
+    // ([`queue_skips_warmed`]). The list question is asked last, only when
+    // the guard is the thing that kept it from starting.
+    let world = p.world.load(Ordering::Relaxed);
+    let blocked_by_guard = !starts
+        && !p.computes()
+        && !world
+        && keep_drawn_pipelines_enabled()
+        && DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
+        && super::library::listed_at_start(&p.key);
+    let course = early_course(
+        starts,
+        queue_skips_warmed(p.warmed.load(Ordering::Relaxed), world),
+        blocked_by_guard,
+    );
+    if course.queued_early {
+        p.queued_early.store(true, Ordering::Relaxed);
+    }
+    if course.set_aside {
+        p.set_aside.store(true, Ordering::Relaxed);
+    }
+    if starts {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         queue(&p);
     }
@@ -3405,6 +3466,54 @@ mod tests {
         assert!(!starts_at_creation(false, false));
         assert!(starts_at_creation(true, false));
         assert!(starts_at_creation(false, true));
+    }
+
+    /// The long-wait line's early course ([`early_course`]): queued early only
+    /// when the creation started it and the queue did not skip it as released;
+    /// set aside when the queue skipped a released one, or the commit guard
+    /// blocked a listed graphics one from starting.
+    #[test]
+    fn the_early_course_says_what_the_queue_did_at_creation() {
+        assert_eq!(
+            early_course(true, false, false),
+            EarlyCourse {
+                queued_early: true,
+                set_aside: false
+            },
+            "started, not released: queued early"
+        );
+        assert_eq!(
+            early_course(true, true, false),
+            EarlyCourse {
+                queued_early: false,
+                set_aside: true
+            },
+            "started but released before: the queue set it aside"
+        );
+        assert_eq!(
+            early_course(false, false, true),
+            EarlyCourse {
+                queued_early: false,
+                set_aside: true
+            },
+            "listed but the commit guard paused it: set aside"
+        );
+        assert_eq!(
+            early_course(false, true, false),
+            EarlyCourse {
+                queued_early: false,
+                set_aside: true
+            },
+            "released before, not started: set aside by the release"
+        );
+        assert_eq!(
+            early_course(false, false, false),
+            EarlyCourse {
+                queued_early: false,
+                set_aside: false
+            },
+            "not started for want of an earlier use: neither"
+        );
     }
 
     /// Leonida (Mandy's `early_start`): a pipeline no earlier run drew with is not queued by its creation: nothing

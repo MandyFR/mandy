@@ -764,17 +764,20 @@ const SLOW_FILE: &str = "slow-pipelines.txt";
 pub(crate) const SLOW_MS: u64 = 1000;
 static SLOW: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);
 
+/// The slow list as it was read at the start of the run: its keys alone.
+static SLOW_AT_START: OnceLock<HashSet<String>> = OnceLock::new();
+
 fn slow_ones() -> std::sync::MutexGuard<'static, Option<std::collections::HashMap<String, u64>>> {
     let mut slow = SLOW.lock().unwrap_or_else(|e| e.into_inner());
     if slow.is_none() {
         let listed = DIR.get().and_then(|d| std::fs::read_to_string(d.join(SLOW_FILE)).ok()).unwrap_or_default();
-        *slow = Some(
-            listed
-                .lines()
-                .filter_map(|l| l.split_once(' '))
-                .filter_map(|(key, ms)| Some((key.to_owned(), ms.parse().ok()?)))
-                .collect(),
-        );
+        let at_start: std::collections::HashMap<String, u64> = listed
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .filter_map(|(key, ms)| Some((key.to_owned(), ms.parse().ok()?)))
+            .collect();
+        let _ = SLOW_AT_START.set(at_start.keys().cloned().collect());
+        *slow = Some(at_start);
     }
     slow
 }
@@ -783,6 +786,12 @@ fn slow_ones() -> std::sync::MutexGuard<'static, Option<std::collections::HashMa
 /// an earlier run.
 pub(crate) fn slow(key: &str) -> bool {
     slow_ones().as_ref().is_some_and(|s| s.contains_key(key))
+}
+
+/// Whether the slow list held `key` at the start of the run: a title pipeline an earlier run found slow to make.
+pub(crate) fn listed_slow_at_start(key: &str) -> bool {
+    drop(slow_ones());
+    SLOW_AT_START.get().is_some_and(|s| s.contains(key))
 }
 
 /// The title pipeline with `key` took `ms` to make.
@@ -858,7 +867,7 @@ pub(crate) fn note_used(key: &str) -> bool {
 static EARLY_AT_START: OnceLock<HashSet<String>> = OnceLock::new();
 
 /// Whether the early list held `key` at the start of the run: a title pipeline an earlier run drew with.
-fn listed_at_start(key: &str) -> bool {
+pub(crate) fn listed_at_start(key: &str) -> bool {
     drop(used());
     EARLY_AT_START.get().is_some_and(|s| s.contains(key))
 }
