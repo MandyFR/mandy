@@ -1,12 +1,13 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import { t } from '../../lib/i18n/index.svelte'
-  import { getFieldDimState, isNvidiaOrUnknown, isRtx20or30 } from '../../lib/settings/rules'
+  import { getFieldDimState, isNvidiaOrUnknown, isRtx20or30, settingValue } from '../../lib/settings/rules'
+  import { messageOf } from '../../lib/util'
   import { useStores } from '../../lib/state/context'
   import Button from '../../lib/ui/Button.svelte'
   import { useTouch } from './saveContext'
 
-  const { hardware, runtimes, settings } = useStores()
+  const { hardware, runtimes, settings, commands, notices } = useStores()
   const touch = useTouch()
 
   const gpu = $derived(hardware.current?.gpu ?? null)
@@ -23,6 +24,25 @@
       !getFieldDimState('dlssInt8', settings.values).disabled &&
       runtimes.packages.some((pkg) => pkg.id === 'dlss-int8' && pkg.status === 'Missing'),
   )
+
+  // XeFG (Intel XeSS frame generation) needs Intel's DLLs, which nothing installs by itself: picked with frame
+  // generation on and not there (or with other files), the way to get them, from Intel's release, with Intel's licence.
+  const xess = $derived(runtimes.packages.find((pkg) => pkg.id === 'xess'))
+  const xessNeeded = $derived(
+    runtimes.checked &&
+      !!xess &&
+      xess.status !== 'Verified' &&
+      settingValue(settings.values, 'frame_generator') === 'xefg' &&
+      !['default', 'off'].includes(settingValue(settings.values, 'frame_generation')),
+  )
+
+  async function openLicence(name: string): Promise<void> {
+    try {
+      await commands.openLink(name)
+    } catch (error) {
+      notices.push({ tone: 'error', title: t('settings.upscaling.runtime.licence_failed'), body: messageOf(error) })
+    }
+  }
 
   /** The legacy `applyBestPreset`: DLSS and DLSS frame generation with Reflex on NVIDIA, FSR and FSR frame generation elsewhere. */
   function apply(): void {
@@ -64,6 +84,29 @@
         small
         disabled={runtimes.busy || !settings.config.paths.leonidaExe}
         onclick={() => void runtimes.install('dlss-int8')}
+      >
+        {t('settings.upscaling.runtime.install', { name })}
+      </Button>
+    </span>
+  </div>
+{/if}
+
+{#if xessNeeded}
+  {@const name = t('settings.upscaling.runtime.xess')}
+  <div class="callout" role="note" data-testid="xess-callout">
+    <span>
+      {t('settings.upscaling.runtime.body', { name })}
+      {t('settings.upscaling.runtime.xess_source')}
+    </span>
+    <span class="acts">
+      <Button variant="ghost" small onclick={() => void openLicence(xess?.license ?? 'xess-license')}>
+        {t('settings.upscaling.runtime.licence')}
+      </Button>
+      <Button
+        variant="primary"
+        small
+        disabled={runtimes.busy || !settings.config.paths.leonidaExe}
+        onclick={() => void runtimes.install('xess')}
       >
         {t('settings.upscaling.runtime.install', { name })}
       </Button>

@@ -49,6 +49,11 @@ struct Package {
     folder: &'static str,
     source: Source,
     members: &'static [Member],
+    /// Installed only when the player asks for this package (a setting that needs it, or its own Install button):
+    /// "Install All Missing" and the automatic install leave it out.
+    on_request: bool,
+    /// The `open_link` name of the licence the files fall under, shown beside the package.
+    license: Option<&'static str>,
 }
 
 const PACKAGES: &[Package] = &[
@@ -73,6 +78,8 @@ const PACKAGES: &[Package] = &[
                 "c30b054818f141f016901bbb6260069bed3bdb0ee30bbad52f389258ec1a50af",
             ),
         ],
+        on_request: false,
+        license: None,
     },
     Package {
         id: "sdl",
@@ -95,6 +102,8 @@ const PACKAGES: &[Package] = &[
                 "1c040b8271b37e5076359f8fd54240e371114112924d2df81ef87c7d6a1dfdfd",
             ),
         ],
+        on_request: false,
+        license: None,
     },
     Package {
         id: "dlss",
@@ -119,6 +128,8 @@ const PACKAGES: &[Package] = &[
                 "8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7",
             ),
         ],
+        on_request: false,
+        license: None,
     },
     Package {
         id: "dlss-rr",
@@ -133,6 +144,8 @@ const PACKAGES: &[Package] = &[
             "",
             "b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee",
         )],
+        on_request: false,
+        license: None,
     },
     Package {
         id: "dlss-int8",
@@ -191,6 +204,8 @@ const PACKAGES: &[Package] = &[
                 "4963071aad4988b4b2323a35eb36ae0fbb23faba3d50be03cf0d85313f5206b9",
             ),
         ],
+        on_request: false,
+        license: None,
     },
     Package {
         id: "fsr",
@@ -217,6 +232,44 @@ const PACKAGES: &[Package] = &[
                 "e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6",
             ),
         ],
+        on_request: false,
+        license: None,
+    },
+    Package {
+        id: "xess",
+        title: "Intel XeSS Frame Generation 3.0.2",
+        detail: "Intel XeSS frame generation with XeLL (libxess_fg.dll, libxell.dll), from Intel's release: 2× on NVIDIA and AMD, up to 4× on Intel Arc. Downloaded only when XeFG is the frame generator; under Intel's licence (LICENSE.txt).",
+        folder: "xess",
+        source: Source::Archive {
+            url: "https://github.com/intel/xess/releases/download/v3.0.2/XeSS_SDK_3.0.2.zip",
+            pin: Some("88b8a373f30e33f3558a77a93e634f11b8132fc3047ea1a8edeead32b8471990"),
+        },
+        // Member pins come from the archive verified against the release pin above. libxess.dll (XeSS upscaling,
+        // 78 MB) is not taken: neither DLL below imports it.
+        members: &[
+            Member::new(
+                "libxess_fg.dll",
+                "bin/libxess_fg.dll",
+                "ec5e0c65e075570c6ede72618bb666d0be0c2e10b2ea9762c0fe8cb8e375ab27",
+            ),
+            Member::new(
+                "libxell.dll",
+                "bin/libxell.dll",
+                "d2030dcd694fda8f2ec7e044b13e6db8f0b56d4ba9113a5efad334e3f3ded8c7",
+            ),
+            Member::new(
+                "LICENSE.txt",
+                "LICENSE.txt",
+                "784be42c39a4a4d03cf85d88e15e59d75828fca773ce45b8dbfffbd7eaf208df",
+            ),
+            Member::new(
+                "third-party-programs.txt",
+                "third-party-programs.txt",
+                "e8d8899dbfc4de0e8ca25560be9358e03c1405d7c956d20a1838c3c709b9b51c",
+            ),
+        ],
+        on_request: true,
+        license: Some("xess-license"),
     },
     Package {
         id: "streamline",
@@ -260,6 +313,8 @@ const PACKAGES: &[Package] = &[
                 "8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7",
             ),
         ],
+        on_request: false,
+        license: None,
     },
     Package {
         id: "mfg",
@@ -275,6 +330,8 @@ const PACKAGES: &[Package] = &[
             "MFGUnlocker.dll",
             "ae31d1d40ad47c017e7a61c94b40ee828475ebc544bf4a84711c70b7fa46db7c",
         )],
+        on_request: false,
+        license: None,
     },
 ];
 
@@ -294,6 +351,9 @@ pub struct Status {
     status: State,
     missing: Vec<&'static str>,
     mismatched: Vec<&'static str>,
+    #[serde(rename = "onRequest")]
+    on_request: bool,
+    license: Option<&'static str>,
 }
 
 #[derive(Clone, Serialize)]
@@ -367,6 +427,8 @@ fn status(root: &Path, package: &Package) -> Status {
         status,
         missing,
         mismatched,
+        on_request: package.on_request,
+        license: package.license,
     }
 }
 
@@ -385,6 +447,8 @@ pub fn list(root: Option<&Path>) -> Vec<Status> {
                     status: State::Missing,
                     missing: package.members.iter().map(|file| file.name).collect(),
                     mismatched: Vec::new(),
+                    on_request: package.on_request,
+                    license: package.license,
                 }
             }
         })
@@ -487,6 +551,12 @@ fn commit(dir: &Path, staged: Staged<'_>) -> Result<()> {
     Ok(())
 }
 
+/// "Install All Missing" installs `package`: missing, and not one installed only on request (Intel's XeSS, only
+/// when XeFG is picked).
+fn in_install_all(package: &Package, current: &Status) -> bool {
+    current.status == State::Missing && !package.on_request
+}
+
 fn lookup(id: &str) -> Result<&'static Package> {
     PACKAGES
         .iter()
@@ -556,7 +626,7 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
     let mut errors = Vec::new();
     for package in PACKAGES {
         let current = status(root, package);
-        if current.status == State::Missing
+        if in_install_all(package, &current)
             && let Err(error) = install_one(app, &client, root, package, &current)
         {
             errors.push(format!("{}: {error:#}", package.title));
@@ -650,6 +720,87 @@ mod tests {
         let current = status(empty.path(), dlss);
         assert!(current.status == State::Missing);
         assert_eq!(current.missing, vec!["nvngx_dlss.dll", "nvngx_dlssg.dll"]);
+    }
+
+    /// Intel's XeSS frame generation: from Intel's own release, archive and files pinned, the two DLLs XeFG loads
+    /// (not the 78 MB upscaler) and Intel's licence, into `xess\` beside leonida.exe; installed only on request.
+    #[test]
+    fn xess_package_is_intels_pinned_release_installed_on_request() {
+        let xess = lookup("xess").unwrap();
+        assert_eq!(xess.folder, "xess");
+        assert!(xess.on_request);
+        assert_eq!(xess.license, Some("xess-license"));
+        match xess.source {
+            Source::Archive { url, pin } => {
+                assert!(url.starts_with("https://github.com/intel/xess/releases/download/v3.0.2/"), "{url}");
+                assert_eq!(pin, Some("88b8a373f30e33f3558a77a93e634f11b8132fc3047ea1a8edeead32b8471990"));
+            }
+            Source::Files { .. } => panic!("the XeSS SDK comes as Intel's release archive"),
+        }
+        let names: Vec<_> = xess.members.iter().map(|m| m.name).collect();
+        assert_eq!(names, ["libxess_fg.dll", "libxell.dll", "LICENSE.txt", "third-party-programs.txt"]);
+        for member in xess.members {
+            assert_eq!(member.sha256.len(), 64, "{}", member.name);
+            assert!(member.sha256.bytes().all(|b| b.is_ascii_hexdigit()), "{}", member.name);
+        }
+        // Every other package keeps its place in "Install All Missing".
+        for package in PACKAGES.iter().filter(|p| p.id != "xess") {
+            assert!(!package.on_request, "{}", package.id);
+        }
+    }
+
+    #[test]
+    fn install_all_leaves_out_packages_installed_on_request() {
+        let empty = tempfile::tempdir().unwrap();
+        for package in PACKAGES {
+            let current = status(empty.path(), package);
+            assert!(current.status == State::Missing);
+            assert_eq!(in_install_all(package, &current), package.id != "xess", "{}", package.id);
+        }
+    }
+
+    fn zip_of(files: &[(&str, &[u8])]) -> std::io::Cursor<Vec<u8>> {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for (name, body) in files {
+            writer.start_file(*name, options).unwrap();
+            writer.write_all(body).unwrap();
+        }
+        let mut cursor = writer.finish().unwrap();
+        cursor.set_position(0);
+        cursor
+    }
+
+    /// The download is checked: the archive against its pin, then each file taken from it against its own.
+    #[test]
+    fn an_archive_or_member_that_differs_from_its_pin_is_refused() {
+        // SHA-256 of "abc".
+        const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let members = [Member::new("libxell.dll", "bin/libxell.dll", ABC)];
+        let temp = tempfile::tempdir().unwrap();
+
+        let good = zip_of(&[("bin/libxell.dll", b"abc")]);
+        let pin = hash(good.clone()).unwrap();
+        let staged = extract(good.clone(), temp.path(), &members, Some(&pin)).unwrap();
+        commit(temp.path(), staged).unwrap();
+        assert_eq!(fs::read(temp.path().join("libxell.dll")).unwrap(), b"abc");
+
+        // Another archive than the pinned one.
+        let other = zip_of(&[("bin/libxell.dll", b"abc"), ("extra.txt", b"x")]);
+        let err = extract(other, temp.path(), &members, Some(&pin)).err().expect("refused");
+        assert!(format!("{err:#}").contains("SHA-256 mismatch"), "{err:#}");
+
+        // The archive as pinned, but a file in it that is not.
+        let altered = zip_of(&[("bin/libxell.dll", b"abd")]);
+        let altered_pin = hash(altered.clone()).unwrap();
+        let err = extract(altered, temp.path(), &members, Some(&altered_pin)).err().expect("refused");
+        assert!(format!("{err:#}").contains("SHA-256 mismatch for libxell.dll"), "{err:#}");
+
+        // A file missing from the archive.
+        let without = zip_of(&[("bin/other.dll", b"abc")]);
+        assert!(extract(without, temp.path(), &members, None).is_err());
+        // The installed file is the verified one still.
+        assert_eq!(fs::read(temp.path().join("libxell.dll")).unwrap(), b"abc");
     }
 
     #[test]

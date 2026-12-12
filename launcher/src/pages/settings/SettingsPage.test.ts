@@ -827,6 +827,74 @@ describe('the DLSS INT8 runtime callout', () => {
   })
 })
 
+describe('XeFG (Intel XeSS frame generation)', () => {
+  const withXefg = definitions.map((d) => (d.key === 'frame_generator' ? { ...d, choices: [...d.choices, 'xefg'] } : d))
+  const xess = {
+    id: 'xess',
+    title: 'Intel XeSS Frame Generation 3.0.2',
+    detail: '',
+    folder: 'xess',
+    status: 'Missing' as const,
+    missing: [],
+    mismatched: [],
+    onRequest: true,
+    license: 'xess-license',
+  }
+  const openXefg = (values: Record<string, string>, gpu = 'NVIDIA GeForce RTX 4070 Laptop GPU') =>
+    open({
+      tab: /^Upscaling/,
+      gpu,
+      values,
+      commands: {
+        runtimeStatus: async () => [xess],
+        installRuntimes: async () => [{ ...xess, status: 'Verified' as const }],
+      },
+      bootstrap: (boot) => ({ ...boot, definitions: withXefg }),
+    })
+
+  test('is a generator choice; its DLLs are offered with Intel’s licence, and only fetched when asked', async () => {
+    await openXefg({ frame_generation: '2x', frame_generator: 'xefg' })
+    await waitFor(() => expect(stores.runtimes.checked).toBe(true))
+    expect(within(rowOf('Generator')).getByRole('radio', { name: 'XeFG' })).toHaveAttribute('aria-checked', 'true')
+    expect(
+      await screen.findByText(/Install the Intel XeSS Frame Generation runtime to use this setting\./),
+    ).toBeInTheDocument()
+    // Nothing installed it by itself at start.
+    expect(handle.calls.installRuntimes ?? []).toHaveLength(0)
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: "Intel's licence" }))
+    await waitFor(() => expect(handle.calls.openLink).toEqual([['xess-license']]))
+    await user.click(screen.getByRole('button', { name: 'Install Intel XeSS Frame Generation' }))
+    await waitFor(() => expect(handle.calls.installRuntimes).toHaveLength(1))
+    expect(handle.calls.installRuntimes![0]![1]).toBe('xess')
+  })
+
+  test('no callout with another generator or frame generation off', async () => {
+    await openXefg({ frame_generation: 'off', frame_generator: 'xefg' })
+    await waitFor(() => expect(stores.runtimes.checked).toBe(true))
+    expect(screen.queryByText(/Intel XeSS Frame Generation runtime/)).not.toBeInTheDocument()
+  })
+
+  test('off an Intel card: 3× and up are not offered, the row says why, and picking XeFG brings 4× to 2×', async () => {
+    await openXefg({ frame_generation: '4x', frame_generator: 'dlss' })
+    const user = userEvent.setup()
+    await user.click(within(rowOf('Generator')).getByRole('radio', { name: 'XeFG' }))
+    await waitFor(() => expect(stores.settings.values.frame_generation).toBe('2x'))
+    const row = rowOf('Frame generation')
+    expect(within(row).getByRole('radio', { name: '3×' })).toBeDisabled()
+    expect(within(row).getByRole('radio', { name: '4×' })).toBeDisabled()
+    expect(within(row).getByRole('radio', { name: '2×' })).not.toBeDisabled()
+    expect(within(row).getByText(/runs at 2× on NVIDIA and AMD cards/)).toBeInTheDocument()
+  })
+
+  test('on an Intel card every multiple is offered', async () => {
+    await openXefg({ frame_generation: '4x', frame_generator: 'xefg' }, 'Intel(R) Arc(TM) B580 Graphics')
+    const row = rowOf('Frame generation')
+    expect(within(row).getByRole('radio', { name: '4×' })).not.toBeDisabled()
+    expect(stores.settings.values.frame_generation).toBe('4x')
+  })
+})
+
 describe('Driver and cache', () => {
   test('Clear shader cache: the first click arms it, and it disarms after 5 s', async () => {
     await open({ tab: /^Game/ })

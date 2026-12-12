@@ -484,3 +484,20 @@ describe('setupToFix', () => {
     expect(setupToFix({ ...input, packages: [pkg('p', 'Installed')] })).toBe(2)
   })
 })
+
+describe('a runtime package installed on request (Intel XeSS)', () => {
+  const xess = (status: Package['status']): Package => ({ ...pkg('xess', status), onRequest: true })
+
+  test('missing, it is neither counted nor named, and the row stays ready', () => {
+    const row = rowOf('runtimes', { packages: [pkg('a'), xess('Missing')] })
+    expect(row.tone).toBe('ok')
+    expect(row.detail).not.toContain('Package xess')
+    expect(rows({ packages: [xess('Missing')] }).map((r) => r.id)).not.toContain('runtimes')
+  })
+
+  test('on disk with other files, it is checked like the others', () => {
+    const row = rowOf('runtimes', { packages: [pkg('a'), xess('Installed')] })
+    expect(row.tone).toBe('warn')
+    expect(row.action).toEqual({ kind: 'reinstall-runtimes', ids: ['xess'] })
+  })
+})

@@ -1,6 +1,7 @@
 import type { LaunchOptions } from '../backend/types'
 import type { Lang } from '../i18n/index.svelte'
 import type { LayoutRow } from '../settings/layout'
+import { xefgWrites } from '../settings/rules'
 import type { ThemeId } from './theme'
 import type { Stores } from './stores'
 
@@ -24,9 +25,14 @@ export function commitRow(stores: Stores, row: LayoutRow, input: RowInput): void
       stores.settings.setLaunch(source.key, value as LaunchOptions[typeof source.key])
       return
     }
-    case 'setting':
-      stores.settings.setValue(source.key, String(input))
+    case 'setting': {
+      const value = String(input)
+      // XeFG off an Intel card makes 2× only: a 3× or more already set comes down to 2× (`xefgWrites`).
+      const more = xefgWrites(source.key, value, stores.settings.values, stores.hardware.current)
+      stores.settings.setValue(source.key, value)
+      for (const write of more) stores.settings.setValue(write.key, write.value)
       return
+    }
     case 'app':
       if (source.key === 'language') stores.settings.setLanguage(String(input) as '' | Lang)
       else if (source.key === 'theme') stores.settings.setTheme(String(input) as ThemeId)

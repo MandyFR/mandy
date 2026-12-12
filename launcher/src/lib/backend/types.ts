@@ -115,6 +115,13 @@ export interface Package {
   status: 'Verified' | 'Installed' | 'Missing'
   missing: string[]
   mismatched: string[]
+  /**
+   * Installed only when asked for (Intel's XeSS, when XeFG is the frame generator): left out of Install All, of the
+   * automatic install and of what PC SETUP counts as missing. runtimes.rs always sends it; absent reads as false.
+   */
+  onRequest?: boolean
+  /** The `open_link` name of the licence its files fall under (runtimes.rs `license`). */
+  license?: string | null
 }
 
 export interface RuntimeProgress {

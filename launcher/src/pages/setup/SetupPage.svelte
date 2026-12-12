@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import { t } from '../../lib/i18n/index.svelte'
-  import { autoInstallIds, runtimeNeeded } from '../../lib/settings/rules'
+  import { autoInstallIds, optionalAndMissing, runtimeNeeded } from '../../lib/settings/rules'
   import { useStores } from '../../lib/state/context'
   import { checkRows, fixableCount, setupSummary, type CheckRowModel } from '../../lib/state/setupView'
   import Button from '../../lib/ui/Button.svelte'
@@ -88,7 +88,9 @@
       case 'reinstall-runtimes':
         installFailed = false
         await runtimes.installMany(action.ids)
-        installFailed = runtimes.packages.some((p) => runtimeNeeded(p.id, hardware.current) && p.status !== 'Verified')
+        installFailed = runtimes.packages.some(
+          (p) => runtimeNeeded(p.id, hardware.current) && !optionalAndMissing(p) && p.status !== 'Verified',
+        )
         return
       case 'import-runtime':
         await runtimes.importFiles(action.id)

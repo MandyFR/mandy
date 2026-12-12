@@ -4,7 +4,7 @@
 import type { Hardware, LauncherStats, Package, PrepareState, RuntimeProgress, SetupCheck } from '../backend/types'
 import { formatAgo, formatCount, formatSpan } from '../i18n/format'
 import { i18n, LOCALES, t, tBackend, tId, tn } from '../i18n/index.svelte'
-import { runtimeNeeded } from '../settings/rules'
+import { optionalAndMissing, runtimeNeeded } from '../settings/rules'
 import { compileFraction, shownRun } from './playView'
 import type { RunState } from './run'
 import type { Stores } from './stores'
@@ -124,7 +124,7 @@ function shadersRow(actual: RunState, prepare: PrepareState, stats: LauncherStat
 }
 
 function runtimesRow(
-  packages: Package[],
+  all: Package[],
   installFailed: boolean,
   working: RuntimeProgress | null,
   hardware: Pick<Hardware, 'gpu'> | null,
@@ -143,6 +143,8 @@ function runtimesRow(
       action: null,
     }
   }
+  // A package installed only on request (Intel's XeSS) that is not there is neither counted nor named.
+  const packages = all.filter((p) => !optionalAndMissing(p))
   if (packages.length === 0) return null
   const names = (list: Package[]): string => list.map((p) => tBackend(p.title)).join(', ')
   // Only the packages this card uses count; the others are named, not counted, and not installed from here.

@@ -436,6 +436,10 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     if let Some(ref dir) = streamline_dir {
         child.env("LEONIDA_STREAMLINE_DIR", dir);
     }
+    // Intel's XeSS frame generation DLLs (the `xess` runtime), for the frame generator XeFG.
+    if let Some(dir) = resolve_runtime_dir(root, &paths.game_dir, "xess", "libxess_fg.dll") {
+        child.env("LEONIDA_XESS_PATH", dir);
+    }
     child.env("LEONIDA_OVERLAY_THEME", overlay_theme_env(&config.theme));
 
     let launch = &config.launch;
