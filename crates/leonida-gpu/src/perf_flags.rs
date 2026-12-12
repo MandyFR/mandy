@@ -139,6 +139,42 @@ pub(crate) fn opt_rt_counters_card() -> bool {
     env_bool(&ON, "LEONIDA_OPT_RT_COUNTERS_CARD", "ray-tracing counters in the card's memory")
 }
 
+/// Whether D3D12 Memory Allocator's search of a heap of the placed
+/// textures' pools walks only its free lists that can hold the texture
+/// (`LEONIDA_TEXHEAP_NARROW_SEARCH`, `d3d12ma/D3D12MemAlloc.cpp`; off by
+/// default). The same piece is found: only lists that cannot hold it are
+/// left out.
+pub(crate) fn texheap_narrow_search() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_TEXHEAP_NARROW_SEARCH", "placed textures' heap search narrowed to the lists that fit")
+}
+
+/// Whether the device's answer to `GetResourceAllocationInfo` for a placed
+/// texture's description is kept and given again, and the texture's bytes
+/// taken from its placing instead of asked a second time
+/// (`LEONIDA_TEXHEAP_INFO_CACHE`, `d3d12ma/shim.cpp`; off by default).
+pub(crate) fn texheap_info_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_TEXHEAP_INFO_CACHE", "placed textures' allocation info kept by description")
+}
+
+/// Whether a read-only committed title texture is made not resident and
+/// handed to the paging queue, the host queues waiting for it on the card
+/// (`LEONIDA_ASYNC_RESIDENT`, `crate::pagein`; off by default).
+pub(crate) fn async_resident() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_ASYNC_RESIDENT", "read-only title textures made resident by the paging queue")
+}
+
+/// Whether the mip reads' transient buffers are blocks of power-of-two
+/// classes kept for later reads, not zeroed, made before the handles' lock
+/// (`LEONIDA_MIPS_READ_POOL`, `crate::mips`; off by default). The storage
+/// queue then writes every byte of a read's destination.
+pub fn mips_read_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_MIPS_READ_POOL", "mip read buffers kept and reused")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{flag_asked, flag_on};

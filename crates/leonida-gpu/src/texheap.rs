@@ -45,7 +45,13 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
-    fn leonida_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
+    fn leonida_d3d12ma_create(
+        device: *mut c_void,
+        adapter: *mut c_void,
+        block: u64,
+        flags: u32,
+        heaps: *mut *mut c_void,
+    ) -> HRESULT;
     fn leonida_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -59,6 +65,22 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn leonida_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn leonida_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn leonida_d3d12ma_info_counts(heaps: *mut c_void, hits: *mut u64, asked: *mut u64);
+    #[cfg(test)]
+    fn leonida_d3d12ma_info_key_equal(a: *const D3D12_RESOURCE_DESC, b: *const D3D12_RESOURCE_DESC) -> i32;
+}
+
+/// `leonida_d3d12ma_create`'s flags (`d3d12ma/shim.cpp`): the device's
+/// allocation info kept by description (`LEONIDA_TEXHEAP_INFO_CACHE`), the
+/// heaps' search narrowed to the free lists that fit
+/// (`LEONIDA_TEXHEAP_NARROW_SEARCH`). Both from skuza-oss/vodka v0.6.1
+/// (`a3afc7a`, work by iPixzl), adapted.
+const INFO_CACHE: u32 = 1;
+const NARROW_SEARCH: u32 = 2;
+
+fn allocator_flags() -> u32 {
+    u32::from(crate::perf_flags::texheap_info_cache()) * INFO_CACHE
+        | u32::from(crate::perf_flags::texheap_narrow_search()) * NARROW_SEARCH
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
@@ -85,7 +107,8 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    leonida_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
+                    leonida_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, allocator_flags(), &mut allocator)
+                        .ok()?;
                     Ok(Allocator(allocator))
                 })()
             };
@@ -109,15 +132,17 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
 
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
 /// piece of a heap of the allocator's (module comment: whether one may be
-/// made for it). `None`, said once, if the allocator or the host refuses
-/// it.
+/// made for it), and the bytes of its piece (what the device answered for
+/// the description it was placed with). `None`, said once, if the
+/// allocator or the host refuses it.
 #[track_caller]
 pub(crate) fn texture(
     host: &crate::host::Host,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
-) -> Option<ID3D12Resource> {
+) -> Option<(ID3D12Resource, u64)> {
     let allocator = allocator(host)?;
+    let start = std::time::Instant::now();
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     let grow = crate::cardmem::may_grow(BLOCK);
@@ -136,6 +161,7 @@ pub(crate) fn texture(
             &mut saved,
         )
     };
+    crate::stallcost::add(crate::stallcost::Kind::Place, start.elapsed());
     if made.is_err() || texture.is_null() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -159,7 +185,18 @@ pub(crate) fn texture(
     }
     crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
-    Some(unsafe { ID3D12Resource::from_raw(texture) })
+    Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
+}
+
+/// The allocation info answers the cache gave and those it asked the
+/// device for (`LEONIDA_TEXHEAP_INFO_CACHE`; 0, 0 without it or before the
+/// first texture).
+pub(crate) fn info_counts() -> (u64, u64) {
+    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return (0, 0) };
+    let (mut hits, mut asked) = (0u64, 0u64);
+    // SAFETY: the allocator is live for the run; the out pointers are ours.
+    unsafe { leonida_d3d12ma_info_counts(allocator.0, &mut hits, &mut asked) };
+    (hits, asked)
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken
@@ -188,4 +225,64 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         leonida_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    /// The cache's key (`d3d12ma/shim.cpp` `info_key`) holds every field
+    /// of a description: a description that differs from another in any
+    /// one field is another key, so the device's answer for one is never
+    /// given for the other.
+    #[test]
+    fn a_description_differing_in_any_field_is_another_key() {
+        let base = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: 512,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 10,
+            Format: DXGI_FORMAT_BC7_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        // SAFETY: two whole descriptions of ours.
+        let same = |a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC| unsafe { leonida_d3d12ma_info_key_equal(a, b) == 1 };
+        assert!(same(&base, &{ base }));
+        let changes: [(&str, fn(&mut D3D12_RESOURCE_DESC)); 12] = [
+            ("dimension", |d| d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D),
+            ("alignment", |d| d.Alignment = 4096),
+            ("width", |d| d.Width = 1024),
+            ("width high bits", |d| d.Width = 512 | 1 << 40),
+            ("height", |d| d.Height = 512),
+            ("depth or array size", |d| d.DepthOrArraySize = 6),
+            ("levels", |d| d.MipLevels = 9),
+            ("format", |d| d.Format = DXGI_FORMAT_BC7_UNORM_SRGB),
+            ("samples", |d| d.SampleDesc.Count = 4),
+            ("sample quality", |d| d.SampleDesc.Quality = 1),
+            ("layout", |d| d.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE),
+            ("flags", |d| d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+        ];
+        for (field, change) in changes {
+            let mut other = base;
+            change(&mut other);
+            assert!(!same(&base, &other), "{field}");
+        }
+    }
+
+    /// The switches are off unless asked: the allocator is made with no
+    /// flag, as before them.
+    #[test]
+    fn no_flag_without_the_switches() {
+        if std::env::var_os("LEONIDA_TEXHEAP_INFO_CACHE").is_none()
+            && std::env::var_os("LEONIDA_TEXHEAP_NARROW_SEARCH").is_none()
+        {
+            assert_eq!(allocator_flags(), 0);
+        }
+    }
 }

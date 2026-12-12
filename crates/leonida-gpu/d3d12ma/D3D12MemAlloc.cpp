@@ -23,6 +23,7 @@
 #include "D3D12MemAlloc.h"
 
 #include <combaseapi.h>
+#include <atomic>
 #include <mutex>
 #include <algorithm>
 #include <utility>
@@ -4842,6 +4843,11 @@ void BlockMetadata_TLSF::GetAllocationInfo(AllocHandle allocHandle, VIRTUAL_ALLO
     outInfo.pPrivateData = block->PrivateData();
 }
 
+// Leonida (`LEONIDA_TEXHEAP_NARROW_SEARCH`, set by `leonida_d3d12ma_create`): the worst case of
+// `CreateAllocationRequest` below walks only the lists that can hold the allocation. False: every
+// list from the start, as released. Idea from skuza-oss/vodka v0.6.1 (a3afc7a, work by iPixzl).
+std::atomic<bool> g_LeonidaNarrowSearch{false};
+
 bool BlockMetadata_TLSF::CreateAllocationRequest(
     UINT64 allocSize,
     UINT64 allocAlignment,
@@ -4985,7 +4991,23 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     }
 
     // Worst case, full search has to be done
-    while (++nextListIndex < m_ListsCount)
+    // Leonida: lists are ordered by block size (GetListIndex grows with the size), so a list below
+    // GetListIndex(allocSize) holds only blocks smaller than allocSize, which CheckBlock refuses;
+    // and when FindFreeBlock finds nothing from sizeForNextList's list on, every list from there is
+    // empty. Skipping both leaves the same lists in the same order to walk: the same block is found
+    // (or none). In a pool of many fragmented heaps, each heap that could not take the texture
+    // walked every free block it has.
+    UINT32 searchEnd = m_ListsCount;
+    if (g_LeonidaNarrowSearch.load(std::memory_order_relaxed))
+    {
+        const UINT32 lowest = GetListIndex(allocSize);
+        if (lowest > 0 && nextListIndex + 1 < lowest)
+            nextListIndex = lowest - 1;
+        UINT32 upperIndex = 0;
+        if (FindFreeBlock(sizeForNextList, upperIndex) == NULL)
+            searchEnd = D3D12MA_MIN(m_ListsCount, GetListIndex(sizeForNextList));
+    }
+    while (++nextListIndex < searchEnd)
     {
         nextListBlock = m_FreeList[nextListIndex];
         while (nextListBlock)

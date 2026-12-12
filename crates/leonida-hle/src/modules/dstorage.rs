@@ -1539,6 +1539,22 @@ fn into_destination(
     match into {
         Some(Destination::Title) => {}
         Some(Destination::Buffer(_)) => {
+            // With `LEONIDA_MIPS_READ_POOL` the buffer's bytes are not zeroed
+            // when it is made (a reused block holds an earlier read's), and
+            // its detiling reads every byte: the whole destination is
+            // written, what the request does not bring as zeros, the bytes a
+            // zeroed buffer held there. Without it, as before.
+            if leonida_gpu::mips_read_pool() {
+                let whole = (request.destination_size as usize).max(len);
+                // SAFETY: the buffer holds the request's `destination_size`
+                // bytes (the hold `leonida_gpu::mips::destination` gave is of
+                // that many), and the request's hold keeps them until it has
+                // run.
+                let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), whole) };
+                let written = fill(&mut out[..len])?;
+                zero_rest(out, written);
+                return Ok(());
+            }
             // SAFETY: the buffer holds the request's `destination_size`
             // bytes, at least `len`, and the request's hold keeps them until
             // it has run.
@@ -1562,6 +1578,13 @@ fn into_destination(
     // nothing to tell it again. (After a failure too: part may be written.)
     leonida_gpu::kernel_wrote(request.destination as usize, len);
     done.map(drop)
+}
+
+/// Zeroes `out` from `written` on (nothing when the bytes written fill it).
+fn zero_rest(out: &mut [u8], written: usize) {
+    if let Some(rest) = out.get_mut(written..) {
+        rest.fill(0);
+    }
 }
 
 /// Slots by the 2020 order, which the argument shapes at
@@ -1598,6 +1621,22 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    /// A buffer destination written whole (`LEONIDA_MIPS_READ_POOL`): the
+    /// bytes the request brought stay, the rest are zeros whatever the
+    /// buffer held before, as a zeroed buffer would hold them.
+    #[test]
+    fn the_rest_of_a_buffer_destination_is_zeroed() {
+        let mut out = [0xA5u8; 16];
+        zero_rest(&mut out, 10);
+        assert_eq!(out[..10], [0xA5; 10]);
+        assert_eq!(out[10..], [0; 6]);
+        let mut full = [0xA5u8; 4];
+        zero_rest(&mut full, 4);
+        assert_eq!(full, [0xA5; 4]);
+        zero_rest(&mut full, 9);
+        assert_eq!(full, [0xA5; 4]);
+    }
 
     #[test]
     fn invalid_source_errors_include_a_repair_hint() {
