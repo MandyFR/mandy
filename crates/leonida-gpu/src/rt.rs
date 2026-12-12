@@ -305,7 +305,8 @@ fn make_counts(host: &crate::host::Host) -> Option<(ID3D12Resource, *mut u8)> {
 fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let triangles = pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT)?;
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
-    let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
+    let source = instances_source(cfg!(feature = "diagnostics"));
+    let instances = pass(device, "instances with their copies", &source, &INSTANCES_ROOT)?;
     const WHAT: &str = "ray tracing positions' pool";
     let sparse = Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions);
     let pool = match &sparse {
@@ -4201,6 +4202,21 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 ";
 
+/// The three lines of [`INSTANCES`] that count an instance with no host structure.
+const MISS_COUNT: &str = "            uint was;\n            misses.InterlockedAdd(0, 1u, was);\n";
+
+/// [`INSTANCES`] as the pass compiles it. Its misses' counter is read by the diagnostics report
+/// only (`report`, behind the feature), so a build without the feature leaves the add out: an
+/// atomic a wave of such instances would otherwise make for a number nobody reads. The buffer
+/// stays declared and bound (the root signature is the same).
+fn instances_source(diagnostics: bool) -> std::borrow::Cow<'static, str> {
+    if diagnostics {
+        return std::borrow::Cow::Borrowed(INSTANCES);
+    }
+    debug_assert!(INSTANCES.contains(MISS_COUNT));
+    std::borrow::Cow::Owned(INSTANCES.replacen(MISS_COUNT, "", 1))
+}
+
 /// A bottom level's copy of its triangles' positions ([`Range`]), one geometry a dispatch,
 /// from the inputs its build reads: vertices at `vbias` bytes into t0 (stride, count, the DXGI
 /// format the build takes: the decoded format 16 is R32G32B32_FLOAT), indices at `ibias` into
@@ -5605,5 +5621,19 @@ mod counts_tests {
         assert!(users > 0, "no replacement counts");
         assert_eq!(INSTANCES.matches("misses").count(), 2, "declared, added to");
         assert!(INSTANCES.contains("misses.InterlockedAdd(0, 1u, was);"));
+    }
+
+    /// The misses' counter is for the diagnostics report: the pass of a build without it adds to
+    /// nothing, and the pass of a diagnostics build still counts.
+    #[test]
+    fn instances_pass_counts_misses_only_in_diagnostics_builds() {
+        let release = instances_source(false);
+        assert!(!release.contains("InterlockedAdd"), "an atomic in a build that never reads it");
+        assert!(!release.contains("was"), "the old value of a counter that is not there");
+        let diagnostics = instances_source(true);
+        assert!(diagnostics.contains("misses.InterlockedAdd(0, 1u, was);"));
+        // (the rest is the same: what the title's instances become does not depend on the counter)
+        assert!(release.contains("d3.zw = uint2(0u, 0u);") && diagnostics.contains("d3.zw = uint2(0u, 0u);"));
+        assert!(release.contains("arrayb.Store(4u * i, copy);"));
     }
 }
