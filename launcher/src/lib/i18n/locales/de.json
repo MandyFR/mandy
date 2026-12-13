@@ -1207,7 +1207,7 @@
   "setup.saves.browse_failed": "Der Ordnerdialog konnte nicht geöffnet werden.",
   "setup.saves.copy": "Mandy 2, Kopie vom {when}",
   "setup.saves.import": "Importieren",
-  "setup.saves.intro": "Wählen Sie die Spielstände, dann Importieren. Ihre aktuellen werden zuerst beiseitegelegt, nie gelöscht.",
+  "setup.saves.intro": "Spielstand wählen, dann Importieren. Deine werden vorher gesichert.",
   "setup.saves.list": "Gefundene Spielstände",
   "setup.saves.none": "Keine Spielstände auf diesem PC gefunden. Wählen Sie den Ordner, der sie enthält.",
   "setup.saves.searching": "Spielstände auf diesem PC werden gesucht…",

@@ -1207,7 +1207,7 @@
   "setup.saves.browse_failed": "Impossible d’ouvrir la fenêtre de choix du dossier.",
   "setup.saves.copy": "Mandy 2, copie du {when}",
   "setup.saves.import": "Importer",
-  "setup.saves.intro": "Choisissez les sauvegardes à reprendre, puis Importer. Les vôtres sont d’abord mises de côté, jamais supprimées.",
+  "setup.saves.intro": "Cochez une sauvegarde, puis Importer. Les vôtres sont gardées de côté.",
   "setup.saves.list": "Sauvegardes trouvées",
   "setup.saves.none": "Aucune sauvegarde trouvée sur ce PC. Choisissez le dossier qui les contient.",
   "setup.saves.searching": "Recherche de sauvegardes sur ce PC…",

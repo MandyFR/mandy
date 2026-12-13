@@ -1207,7 +1207,7 @@
   "setup.saves.browse_failed": "Não foi possível abrir a janela de seleção de pasta.",
   "setup.saves.copy": "Mandy 2, cópia de {when}",
   "setup.saves.import": "Importar",
-  "setup.saves.intro": "Escolha os jogos salvos a trazer e clique em Importar. Os atuais são guardados à parte antes, nunca apagados.",
+  "setup.saves.intro": "Marque um jogo salvo e clique em Importar. Os seus ficam guardados.",
   "setup.saves.list": "Jogos salvos encontrados",
   "setup.saves.none": "Nenhum jogo salvo encontrado neste PC. Escolha a pasta que os contém.",
   "setup.saves.searching": "Procurando jogos salvos neste PC…",
