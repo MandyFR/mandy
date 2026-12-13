@@ -120,21 +120,43 @@ pub(crate) enum Round {
     TowardZero,
 }
 
-/// The host a [`Line`] runs as: how its f32 arithmetic rounds ([`Round`]), and whether it
+/// The host a [`Line`] runs as: how its f32 arithmetic rounds ([`Round`]), whether it
 /// flushes f32 denormal operands and results to zeros of their sign (DXIL's default denormal
-/// mode, `any`, allows either, for operands and results apart).
+/// mode, `any`, allows either, for operands and results apart), and what its FMax and FMin give
+/// for a NaN operand ([`MinMaxNan`]).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Host {
     pub round: Round,
     pub flush_operands: bool,
     pub flush_results: bool,
+    pub min_max_nan: MinMaxNan,
+}
+
+/// What a host's FMax and FMin give where an operand is a NaN: the other operand (D3D's rule),
+/// the NaN, or +0. Vulkan's `FMax`/`FMin` (GLSL.std.450) leave it undefined, and a translation
+/// of DXIL to SPIR-V may take those: the last two stand for what such a host may give.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MinMaxNan {
+    Other,
+    Nan,
+    Zero,
 }
 
 impl Host {
     /// IEEE-754: ties to even, denormals kept.
-    pub const IEEE: Host = Host { round: Round::Even, flush_operands: false, flush_results: false };
+    pub const IEEE: Host = Host {
+        round: Round::Even,
+        flush_operands: false,
+        flush_results: false,
+        min_max_nan: MinMaxNan::Other,
+    };
     /// Ties to even, every f32 denormal flushed.
-    pub const FLUSHING: Host = Host { round: Round::Even, flush_operands: true, flush_results: true };
+    pub const FLUSHING: Host = Host {
+        round: Round::Even,
+        flush_operands: true,
+        flush_results: true,
+        min_max_nan: MinMaxNan::Other,
+    };
 
     /// `r`, the f32 nearest (ties to even) to the exact result `r + err`, as this host rounds
     /// that result (`err` exact, at most half a unit of `r` in its last place).
@@ -291,6 +313,27 @@ impl Line {
                 Step::Binary(op, a, b) => {
                     let (a, b) = (arg(x, slots, a), arg(x, slots, b));
                     match op {
+                        // FMax, FMin: a NaN operand gives what the host gives for one
+                        // ([`MinMaxNan`]; two NaNs: a NaN), denormal operands compare as the host
+                        // reads them, and the operand chosen comes back as a result (of two that
+                        // compare equal, the second).
+                        35 | 36 => {
+                            let (fa, fb) = (operand(a), operand(b));
+                            let r = if fa.is_nan() || fb.is_nan() {
+                                let (nan, other) = if fa.is_nan() { (a, b) } else { (b, a) };
+                                match host.min_max_nan {
+                                    _ if fa.is_nan() && fb.is_nan() => b,
+                                    MinMaxNan::Other => other,
+                                    MinMaxNan::Nan => nan,
+                                    MinMaxNan::Zero => 0,
+                                }
+                            } else if fa != fb && (fa > fb) == (op == 35) {
+                                a
+                            } else {
+                                b
+                            };
+                            flushed(host.flush_results, r)
+                        }
                         37 => (a as i32).max(b as i32) as u32,
                         38 => (a as i32).min(b as i32) as u32,
                         39 => a.max(b),
