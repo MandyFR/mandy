@@ -94,6 +94,16 @@
 //! behind its last timestamp. That last is measured: one
 //! close in [`PROBE_EVERY`] reads its timestamps back twice with a
 //! timestamp between, and the report scales what the first took.
+//!
+//! The census (`LEONIDA_CARD_TIMES_FILE` with the sums on, [`census()`]):
+//! every kind of every report into a file, and lines that divide each
+//! queue's time by the command that made it and by the title's render
+//! phase it was recorded in (the `census` module). For those the title's copies,
+//! resolves and clears take marks of their own ([`title_copies`],
+//! [`title_clears`]), the phase hook is placed in every build (the
+//! leonida app's `render_phases`), and a new phase starts a new stretch
+//! ([`mark`]'s key holds the phase): the kinds those fell in otherwise are
+//! lighter by them.
 
 use crate::host::HostList;
 use std::borrow::Cow;
@@ -109,6 +119,8 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
 
+mod census;
+
 /// The mark at the start of a list ([`own`]): what the title records before
 /// its first draw or dispatch there (clears, copies, barriers).
 pub(crate) const START: &str = "list start, before a draw or dispatch";
@@ -120,11 +132,58 @@ pub(crate) const START: &str = "list start, before a draw or dispatch";
 /// hold otherwise.
 pub(crate) const AFTER_UPSCALER: &str = "the title's work behind its upscaler dispatch";
 
+/// With the census on ([`census()`]): the mark before the title's copies and
+/// resolves on the card.
+pub(crate) const COPIES: &str = "the title's copies";
+
+/// With the census on: the mark before the title's clears of targets and
+/// depth.
+pub(crate) const CLEARS: &str = "the title's clears";
+
 /// Whether the card's time is summed by what ran (`LEONIDA_CARD_TIMES`
 /// set and not 0).
 pub(crate) fn times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("LEONIDA_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
+}
+
+/// Whether the census of the card's time is on: `LEONIDA_CARD_TIMES_FILE`
+/// names a file and the sums are on ([`times`]). Set without the sums, it
+/// is said once and is off.
+pub fn census() -> bool {
+    census_file().is_some()
+}
+
+/// The census's file ([`census()`]).
+fn census_file() -> Option<&'static std::path::Path> {
+    static FILE: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    FILE.get_or_init(|| {
+        let path = std::env::var_os("LEONIDA_CARD_TIMES_FILE").filter(|path| !path.is_empty())?;
+        if !times() {
+            tracing::warn!("LEONIDA_CARD_TIMES_FILE is set without LEONIDA_CARD_TIMES=1: no census of the card's time");
+            return None;
+        }
+        Some(path.into())
+    })
+    .as_deref()
+}
+
+/// With the census on, before the title's copy or resolve on the card is
+/// recorded into `list`: a mark of its own ([`COPIES`]).
+#[inline(always)]
+pub(crate) fn title_copies(list: &HostList) {
+    if census() {
+        own(list, COPIES);
+    }
+}
+
+/// With the census on, before the title's clear is recorded into `list`:
+/// a mark of its own ([`CLEARS`]).
+#[inline(always)]
+pub(crate) fn title_clears(list: &HostList) {
+    if census() {
+        own(list, CLEARS);
+    }
 }
 
 /// Whether lists take timestamps at all in this run.
@@ -752,20 +811,11 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
     if times() {
         sum(queue, &m.marks, t);
-        // The list's end: its close, or behind the read-back a close that
-        // measured it took first, so that the time to the next list holds
-        // one read-back as any list's does.
-        let mut end = t[m.closed - 1];
-        if m.probed {
-            READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()).add(t[m.closed].saturating_sub(end));
-            end = end.max(t[m.closed]);
+        let (span, read) = span_of(t, m.closed, m.probed, sent, m.marks[m.marks.len() - 1].name.clone());
+        if let Some(read) = read {
+            READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()).add(read);
         }
-        SPANS[queue].lock().unwrap_or_else(|e| e.into_inner()).spans.push(Span {
-            start: t[0],
-            end,
-            sent,
-            last: m.marks[m.marks.len() - 1].name.clone(),
-        });
+        SPANS[queue].lock().unwrap_or_else(|e| e.into_inner()).spans.push(span);
     }
     if !leonida_tracy::ON || !leonida_tracy::connected() {
         return;
@@ -804,10 +854,26 @@ struct Sum {
 /// [`Sum`]s by mark name, per host queue.
 static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
 
-/// Adds a landed list's stretches to the sums of `queue`.
+/// With the census on: the stretches by the title's phase they were
+/// recorded in, per host queue (`census::Phased`).
+static PHASED: [Mutex<Option<census::Phased>>; 2] = [const { Mutex::new(None) }; 2];
+
+/// Adds a landed list's stretches to the sums of `queue`, and with the
+/// census on to its sums by phase.
 fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
-    let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
-    let sums = sums.get_or_insert_with(Default::default);
+    {
+        let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
+        sum_into(sums.get_or_insert_with(Default::default), marks, t);
+    }
+    if census() {
+        let mut phased = PHASED[queue].lock().unwrap_or_else(|e| e.into_inner());
+        census::add_phased(phased.get_or_insert_with(Default::default), marks, t);
+    }
+}
+
+/// Adds the stretches of a list whose marks are `marks` and timestamps `t`
+/// to `sums`, by mark name.
+fn sum_into(sums: &mut std::collections::HashMap<String, Sum>, marks: &[Mark], t: &[u64]) {
     for (k, mark) in marks.iter().enumerate() {
         let ticks = t[k + 1].saturating_sub(t[k]);
         let s = match sums.get_mut(mark.name.as_ref()) {
@@ -830,6 +896,21 @@ struct Span {
     end: u64,
     sent: Sending,
     last: Cow<'static, str>,
+}
+
+/// The span of a landed list whose timestamps are `t`, `closed` of them
+/// copied out by its close, and if the close measured its read-back
+/// (`probed`) what the read-back took. The list's end is its close, or
+/// behind the read-back a close that measured it took first, so that the
+/// time to the next list holds one read-back as any list's does.
+fn span_of(t: &[u64], closed: usize, probed: bool, sent: Sending, last: Cow<'static, str>) -> (Span, Option<u64>) {
+    let mut end = t[closed - 1];
+    let mut read = None;
+    if probed {
+        read = Some(t[closed].saturating_sub(end));
+        end = end.max(t[closed]);
+    }
+    (Span { start: t[0], end, sent, last }, read)
 }
 
 /// A host queue's lists landed since the last report, and of those before
@@ -871,6 +952,10 @@ struct Gaps {
     unknown: Sum,
     /// `inside` and `sent`, by the last kind of work before the stretch.
     after: std::collections::HashMap<String, Sum>,
+    /// The time the queue's landed lists span: from where the lists before
+    /// them reached (or the first one's start, if none had landed) to the
+    /// end of the one that reached furthest (the census's check, `census::AddUp`).
+    elapsed: u64,
 }
 
 impl Sum {
@@ -896,10 +981,18 @@ const SENT_LATE_MS: u64 = 1;
 /// queueing of the call takes counts as time the queue had the list.
 /// `late`: [`SENT_LATE_MS`] in the queue's ticks.
 fn between(queue: usize, late: u64) -> Gaps {
-    let mut spans = SPANS[queue].lock().unwrap_or_else(|e| e.into_inner());
+    between_in(&mut SPANS[queue].lock().unwrap_or_else(|e| e.into_inner()), late)
+}
+
+/// [`between`] for a queue whose landed lists are `spans`.
+fn between_in(spans: &mut Spans, late: u64) -> Gaps {
     let mut landed = std::mem::take(&mut spans.spans);
     landed.sort_unstable_by_key(|s| s.start);
     let mut gaps = Gaps::default();
+    let from = match (spans.reach, landed.first()) {
+        (0, Some(first)) => first.start,
+        (reach, _) => reach,
+    };
     for s in landed {
         if spans.reach != 0 && s.start > spans.reach {
             let gap = s.start - spans.reach;
@@ -934,6 +1027,7 @@ fn between(queue: usize, late: u64) -> Gaps {
             (spans.reach, spans.last, spans.submission) = (s.end, s.last, s.sent.submission);
         }
     }
+    gaps.elapsed = spans.reach.saturating_sub(from);
     gaps
 }
 
@@ -948,11 +1042,56 @@ fn between(queue: usize, late: u64) -> Gaps {
 /// was the queue's and not begun followed); then the draws
 /// summed over all pipelines by the program of their last stage, the
 /// heaviest thirty.
+///
+/// With the census on ([`census()`]) its lines follow, and its file is added
+/// to (`census::write`).
 pub(crate) fn report() {
     if !times() {
         return;
     }
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
+    let hz = [0, 1].map(|queue| {
+        crate::host::host_if_initialized()
+            .and_then(|h| h.queue_clock(queue))
+            .map(|(_, hz)| hz)
+            .filter(|&hz| hz != 0)
+    });
+    let file = census_file();
+    let unix_ms = file.map(|_| {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis())
+    });
+    let said = report_lines(frames, hz, unix_ms);
+    tracing::info!("{}", said.heaviest);
+    crate::framewaits::report(frames);
+    crate::tablefill::report(frames);
+    crate::descriptor::stage::ways::report(frames);
+    if let Some(stood) = said.stood {
+        tracing::info!("{stood}");
+    }
+    for line in said.census {
+        tracing::info!("{line}");
+    }
+    if let (Some(file), Some(text)) = (file, said.tsv) {
+        census::write(file, text);
+    }
+}
+
+/// What a report says ([`report_lines`]): the line of the heaviest kinds,
+/// the line of how submissions stood (when any stood), and with the census
+/// its lines and the text it adds to its file.
+#[derive(Default)]
+struct Said {
+    heaviest: String,
+    stood: Option<String>,
+    census: Vec<String>,
+    tsv: Option<String>,
+}
+
+/// [`report`]'s sums since the last report, taken out of the statics, over
+/// `frames` frames, with host queue `q`'s clock at `hz[q]` ticks a second
+/// (`None`: not read); `census`: the time of the report in milliseconds
+/// since 1970, with the census on.
+fn report_lines(frames: f64, hz: [Option<u64>; 2], census: Option<u128>) -> Said {
     let mut all: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut queues = [(0.0, 0); 2];
     // The draws again by the program of their last stage: one pixel
@@ -960,12 +1099,12 @@ pub(crate) fn report() {
     let mut last_stage: std::collections::HashMap<String, f64> = Default::default();
     // Per queue, by the waits put on it: how its submissions stood.
     let mut stood: Vec<String> = Vec::new();
+    let mut said = Said::default();
+    let pipelines = if census.is_some() { census::pipelines() } else { Default::default() };
     for queue in 0..2 {
-        let hz = crate::host::host_if_initialized()
-            .and_then(|h| h.queue_clock(queue))
-            .map(|(_, hz)| hz)
-            .filter(|&hz| hz != 0);
+        let hz = hz[queue];
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
+        let phased = PHASED[queue].lock().unwrap_or_else(|e| e.into_inner()).take();
         let Some(sums) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
             continue;
         };
@@ -981,6 +1120,7 @@ pub(crate) fn report() {
                 *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
             }
         }
+        let kept = census.map(|_| sums.clone());
         all.extend(
             sums.into_iter()
                 .map(|(name, s)| (ms(s.ticks) / frames, s.stretches as f64 / frames, ms(s.longest), format!("{name}{tag}"))),
@@ -1016,6 +1156,7 @@ pub(crate) fn report() {
         gap(gaps.unknown, format!("{BETWEEN}: when a submission was sent not read{tag}"));
         // What the read-backs of all the lists took, by those measured.
         let mut read = std::mem::take(&mut *READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()));
+        let measured = read;
         (read.ticks, read.stretches) = (read.ticks * PROBE_EVERY, read.stretches * PROBE_EVERY);
         gap(read, format!("{BETWEEN}: the lists' read-backs of their timestamps, by one in {PROBE_EVERY} measured{tag}"));
         if queue == crate::queues::GRAPHICS {
@@ -1025,6 +1166,18 @@ pub(crate) fn report() {
                 gap(s, format!("{BETWEEN}: a list the queue had and not begun, after {name}"));
             }
         }
+        if let Some(sums) = &kept {
+            let q = census::Queue {
+                queue,
+                hz,
+                sums,
+                phased: phased.as_ref(),
+                between: gaps.all,
+                elapsed: gaps.elapsed,
+                measured,
+            };
+            said.census.extend(census::lines(&q, frames, &pipelines));
+        }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
     let heaviest: Vec<String> =
@@ -1032,7 +1185,7 @@ pub(crate) fn report() {
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
     last_stage.sort_by(|a, b| b.1.total_cmp(&a.1));
     let draws: Vec<String> = last_stage.iter().take(30).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
-    tracing::info!(
+    said.heaviest = format!(
         "the card's time by what ran (LEONIDA_CARD_TIMES), per frame over {frames:.0} frames: graphics queue {:.2} ms in {} kinds, compute \
          queue {:.2} ms in {} kinds, {:.1} marks not taken (list full); the heaviest as ms a frame (stretches a \
          frame, the longest stretch in ms): {}; the draws of all pipelines by their last stage's program (the pixel \
@@ -1046,16 +1199,15 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
-    crate::framewaits::report(frames);
-    crate::tablefill::report(frames);
-    crate::descriptor::stage::ways::report(frames);
     if !stood.is_empty() {
-        tracing::info!(
+        said.stood = Some(format!(
             "the time submissions stood sent and not begun (LEONIDA_CARD_TIMES), per frame over {frames:.0} frames, by the \
              waits put on their queue ahead of them: {}",
             stood.join("; ")
-        );
+        ));
     }
+    said.tsv = census.map(|unix_ms| census::tsv(unix_ms, frames, [queues[0].0, queues[1].0], &all));
+    said
 }
 
 /// What the name of a graphics pipeline's work starts with ([`pipeline`];
@@ -1073,7 +1225,14 @@ pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, 
             (false, true) => "draws".to_owned(),
             (false, false) => format!("{DRAWS}{}", programs.join(" + ")),
         };
-        Box::leak(text.into_boxed_str())
+        let name: &'static str = Box::leak(text.into_boxed_str());
+        if census() {
+            // A program that queries a host ray-tracing structure binds
+            // one, or picks one from the view heap (a replacement).
+            let rays = p.stages.iter().any(|s| s.plan.structures || s.heap_structures);
+            census::noted(name, census::Pipeline::of(p.compute, p.mesh, rays));
+        }
+        name
     }))
 }
 
@@ -1130,6 +1289,68 @@ mod name_tests {
             "layer: frame generation's copy of the colour without the interface",
         ];
         assert_eq!(names, wanted);
+    }
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+
+    /// The statics [`report_lines`] reads, filled for one report: on the
+    /// graphics queue two kinds of work in two lists of one submission,
+    /// 500 ticks apart, and one read-back of 10 ticks measured.
+    fn fill() {
+        let sum = |stretches, ticks, longest| Sum { stretches, ticks, longest };
+        *SUMS[0].lock().unwrap() = Some(
+            [("draws: vertex aaaa + pixel bbbb".to_owned(), sum(4, 3000, 1000)), ("compute cccc".to_owned(), sum(2, 1000, 600))]
+                .into_iter()
+                .collect(),
+        );
+        *SUMS[1].lock().unwrap() = None;
+        let sent = Sending { submission: 1, clock: 0, behind: 0 };
+        let last = || Cow::Borrowed("compute cccc");
+        let mut spans = SPANS[0].lock().unwrap();
+        *spans = Spans { spans: Vec::new(), reach: 0, last: Cow::Borrowed(""), submission: 0 };
+        spans.spans.push(Span { start: 100, end: 2100, sent, last: last() });
+        spans.spans.push(Span { start: 2600, end: 4600, sent, last: last() });
+        *SPANS[1].lock().unwrap() = Spans { spans: Vec::new(), reach: 0, last: Cow::Borrowed(""), submission: 0 };
+        *READ_BACKS[0].lock().unwrap() = sum(1, 10, 10);
+        FULL.store(0, Ordering::Relaxed);
+    }
+
+    /// The report's line as the code before the census wrote it, for the
+    /// statics of [`fill`] (`LEONIDA_CARD_TIMES` line format, kept byte for
+    /// byte: other tools read it).
+    const BEFORE: &str = "the card's time by what ran (LEONIDA_CARD_TIMES), per frame over 2 frames: graphics queue 2.00 ms in 2 \
+        kinds, compute queue 0.00 ms in 0 kinds, 0.0 marks not taken (list full); the heaviest as ms a frame (stretches a \
+        frame, the longest stretch in ms): draws: vertex aaaa + pixel bbbb 1.500 (2.0, 1.000); compute cccc 0.500 (1.0, \
+        0.600); between lists 0.250 (0.5, 0.500); between lists: lists of one submission 0.250 (0.5, 0.500); between \
+        lists: a list the queue had and not begun, after compute cccc 0.250 (0.5, 0.500); between lists: the lists' \
+        read-backs of their timestamps, by one in 8 measured 0.040 (4.0, 0.010); the draws of all pipelines by their \
+        last stage's program (the pixel program where there is one), the heaviest thirty of 1 as ms a frame: pixel bbbb \
+        1.500";
+
+    /// One test, as the statics are shared.
+    #[test]
+    fn with_the_census_off_the_report_is_as_before_and_with_it_on_only_lines_follow() {
+        fill();
+        let off = report_lines(2.0, [Some(1_000_000), None], None);
+        assert_eq!(off.heaviest, BEFORE);
+        assert_eq!(off.stood, None);
+        assert!(off.census.is_empty() && off.tsv.is_none());
+
+        fill();
+        let on = report_lines(2.0, [Some(1_000_000), None], Some(1_765_000_000_000));
+        assert_eq!(on.heaviest, BEFORE);
+        assert_eq!(on.stood, None);
+        // The graphics queue's three lines (the compute queue summed nothing).
+        assert_eq!(on.census.len(), 3, "{:#?}", on.census);
+        let tsv = on.tsv.expect("the file's text");
+        let lines: Vec<&str> = tsv.lines().collect();
+        assert_eq!(lines[0], "#\t1765000000000\t2\t2.0000\t0.0000");
+        // Every row of the heaviest line's list, and no other.
+        assert_eq!(lines.len(), 1 + 6);
+        assert_eq!(lines[1], "1.5000\t2.000\t1.0000\tdraws: vertex aaaa + pixel bbbb");
     }
 }
 

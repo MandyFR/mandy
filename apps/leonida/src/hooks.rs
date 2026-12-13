@@ -1477,12 +1477,14 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     result
 }
 
-/// In a build that is a profiler's client: detours the title's call of a
-/// render phase in the image at `base`, if it is a build we have it for,
-/// so the zones of the card's time are grouped by the phase whose work
-/// they are. Call before the title runs.
+/// In a build that is a profiler's client, or with the census of the
+/// card's time on (`LEONIDA_CARD_TIMES_FILE`, `leonida_hle::cardzones::census`):
+/// detours the title's call of a render phase in the image at `base`, if
+/// it is a build we have it for, so the zones and the census's sums of the
+/// card's time are grouped by the phase whose work they are. Call before
+/// the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !leonida_tracy::ON {
+    if !leonida_tracy::ON && !leonida_hle::cardzones::census() {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";

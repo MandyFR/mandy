@@ -133,6 +133,11 @@ const POOL_CHUNK: u64 = 1 << 20;
 /// (where the title's allocators put a structure in a block was not read).
 const BLOCK_CHUNK: u64 = 64 << 10;
 
+/// What the card's time of the structure builds goes under (`crate::cardzones`).
+pub(crate) const CARD_BUILDS: &str = "layer: ray-tracing structure builds";
+/// What the card's time of the position copies the builds read goes under (`crate::cardzones`).
+pub(crate) const CARD_POSITION_COPIES: &str = "layer: position copies for the builds";
+
 /// The root UAV `u<SLOT_POOL> space1` of a replacement that declares positions: the pool
 /// ([`Range`]), read only.
 pub(crate) const SLOT_POOL: u8 = 254;
@@ -3550,7 +3555,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         write_copies(&ready.copies, l, &jobs, &writes);
         passes = true;
     }
-    crate::cardzones::own(l, "layer: ray-tracing structure builds");
+    crate::cardzones::own(l, CARD_BUILDS);
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
     unsafe {
@@ -3750,7 +3755,7 @@ fn instance_array(job: &Job) -> Option<Arc<Range>> {
 /// decoded indices and positions in place of the console's formats).
 fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, Arc<Range>)]) {
     l.used_pipeline("[layer: position copies]");
-    crate::cardzones::own(l, "layer: position copies for the builds");
+    crate::cardzones::own(l, CARD_POSITION_COPIES);
     copies.triangles.bind(l);
     let align = |a: u64| (a & !15, (a & 15) as u32);
     for (k, range) in writes {

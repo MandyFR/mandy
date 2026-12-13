@@ -1271,6 +1271,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
         return true;
     }
+    crate::cardzones::title_copies(list);
     from.refresh(list, src, len, crate::askwhy::Ask::sized(crate::askwhy::Who::CopySource, len));
     to.refresh(list, dst, len, crate::askwhy::Ask::sized(crate::askwhy::Who::CopyDest, len));
     to.gpu_writes(list, dst, len);
@@ -1363,6 +1364,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         if crate::texture::title_written(from) {
             crate::texture::used(src);
         }
+        crate::cardzones::title_copies(list);
         uses(list, dst, COPY_DEST);
         uses(list, src, COPY_SOURCE);
         crate::texture::host_written(dst);
@@ -1415,6 +1417,7 @@ extern "system" fn copy_texture_region(
     }) else {
         return;
     };
+    crate::cardzones::title_copies(list);
     let Some(to) = crate::resource::host_resource(dst.resource) else {
         // Texture to buffer: a read back. The list copies the texels
         // into a host buffer of ours; once it has run they go to the
@@ -1772,6 +1775,7 @@ extern "system" fn resolve(
         if unlike(dst, src) {
             return;
         }
+        crate::cardzones::title_copies(list);
         uses(list, dst, RESOLVE_DEST);
         uses(list, src, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
@@ -1853,6 +1857,7 @@ extern "system" fn clear_rtv(
     });
     #[cfg(feature = "diagnostics")]
     crate::passrec::clear(list, record.resource as usize, || format!("colour to {color:?}, {count} rectangles"));
+    crate::cardzones::title_clears(list);
     const RENDER_TARGET: u32 = 0x4;
     let rtv = host.rtv(0, Some(texture), record.desc().as_ref());
     // SAFETY: an open list, a fresh view of a live texture.
@@ -1903,6 +1908,7 @@ extern "system" fn clear_dsv(
         format!("depth flags {flags:#x} to {depth} stencil {stencil}, {count} rectangles")
     });
     const DEPTH_WRITE: u32 = 0x10;
+    crate::cardzones::title_clears(list);
     uses(list, record.resource, DEPTH_WRITE);
     if crate::resource::depth_and_unordered(record.resource) {
         crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
