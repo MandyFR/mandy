@@ -1,0 +1,117 @@
+/* Reset and document defaults (mockup `* {}`, `html, body {}` and focus rules). */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  margin: 0;
+}
+
+html,
+body {
+  height: 100%;
+  background: var(--win-bg);
+  color: var(--fg);
+  font: var(--fs-base) / var(--lh-base) var(--font-sans);
+  overflow: hidden;
+}
+
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+}
+
+button {
+  cursor: pointer;
+}
+
+input:focus,
+button:focus {
+  outline: none;
+}
+
+button:focus-visible,
+input:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: var(--focus-offset);
+}
+
+.mono {
+  font-family: var(--font-mono);
+}
+
+.tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+/*
+ * Continuous animations: every element that runs one carries class "loop" and its keyframes are named "loop-*".
+ * They move only opacity and transform, so the compositor can run them without layout or paint.
+ */
+@keyframes loop-swell {
+  from {
+    opacity: 0.48;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0.76;
+    transform: scale(1.025);
+  }
+}
+
+@keyframes loop-edge {
+  from {
+    opacity: 0.32;
+  }
+  to {
+    opacity: 0.56;
+  }
+}
+
+@keyframes loop-wave-grow {
+  from {
+    transform: scale(1.005);
+  }
+  to {
+    transform: scale(1.11);
+  }
+}
+
+@keyframes loop-wave-fade {
+  0% {
+    opacity: 0;
+  }
+  32% {
+    opacity: 0.24;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes loop-blink {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@keyframes loop-breathe {
+  50% {
+    opacity: 0.3;
+  }
+}
+
+:root[data-motion='off'] .loop,
+:root[data-motion='off'] .loop * {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .loop,
+  .loop * {
+    animation: none;
+  }
+}

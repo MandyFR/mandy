@@ -1,312 +1,180 @@
 name: CI
+
 on:
   push:
-    branches: [main]
-    # Docs-only merges already ran all documentation tests on their pull request and are excluded here so they
-    # neither waste runner slots nor coalesce/cancel a pending code push in ci-push-refs/heads/main.
-    paths-ignore:
-      - "README.md"
-      - "CONTRIBUTING.md"
-      - "AGENTS.md"
-      - "docs/**/*.md"
+    branches: [main, amd-test, linux-test]
   pull_request:
-  # The merge queue tests each pull request on top of the latest main (and those ahead of it) before it merges.
+    branches: [main, amd-test, linux-test]
   merge_group:
-  workflow_dispatch:
-  # One independent default-branch snapshot daily, not a full run for every queued merge.
-  schedule:
-    - cron: "23 3 * * *"
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
-concurrency:
-  # Coalesce superseded pending pushes per branch without canceling an active main build.
-  # Scheduled/manual runs already use run_id and cannot be replaced by queued pushes.
-  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-env:
-  PYTEST_FILE_MARKERS: '^import pytest|^ *HAVE_NUMPY ='
-
 jobs:
-  change-scope:
-    if: github.event_name == 'pull_request' || github.event_name == 'push'
+  hygiene:
+    name: Hygiene, LF Scripts & Binary Guard
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      # Reads this commit's merge-queue runs of this workflow (push only).
-      actions: read
-    outputs:
-      docs-only: ${{ steps.paths.outputs.docs-only }}
-      queue-tested: ${{ steps.queue.outputs.queue-tested }}
     steps:
-      # The merge queue fast-forwards main to the exact commit it tested (merge method MERGE), so a push of a
-      # queued merge has the SHA of a merge_group run of this same file. From 1 to 2 December 2026, all 25 push runs
-      # after the queue started were on a SHA this workflow had already passed in merge_group (424 runner minutes).
-      # Only a successful merge_group run of ci.yml for this SHA counts; a direct push, a failed or missing queue
-      # run, or an API error leaves queue-tested false and the push runs every job as before.
-      - name: Check whether the merge queue already passed this commit
-        if: github.event_name == 'push'
-        id: queue
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # The queue can move main a few seconds before its run is marked complete, so ask up to three times.
-          passed=0
-          for attempt in 1 2 3; do
-            passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?event=merge_group&head_sha=$GITHUB_SHA&status=success&per_page=100" \
-              --jq '[.workflow_runs[] | select(.path | startswith(".github/workflows/ci.yml"))] | length') || passed=0
-            if [ "${passed:-0}" -gt 0 ] 2>/dev/null; then break; fi
-            if [ "$attempt" -lt 3 ]; then sleep 10; fi
-          done
-          if [ "${passed:-0}" -gt 0 ] 2>/dev/null; then
-            echo "queue-tested=true" >> "$GITHUB_OUTPUT"
-            echo "Merge queue already passed CI on $GITHUB_SHA; the other jobs are skipped."
-          else
-            echo "queue-tested=false" >> "$GITHUB_OUTPUT"
-          fi
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: github.event_name == 'pull_request'
+      - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
-          persist-credentials: false
-      - name: Check whether only documentation changed
-        if: github.event_name == 'pull_request'
-        id: paths
-        shell: bash
+          fetch-depth: 0
+
+      - name: Check Linux shell scripts (pure LF and bash -n)
         run: |
-          # A pull_request checkout is the test merge; its first parent is the PR base.
-          # Treat missing history, an empty diff, and renames out of code conservatively.
-          docs_only=false
-          base="${GITHUB_SHA}^1"
-          if git rev-parse --verify -q "${base}^{commit}" >/dev/null 2>&1; then
-            diff_rc=0
-            git diff --quiet "$base" "$GITHUB_SHA" -- || diff_rc=$?
-            if [ "$diff_rc" -eq 1 ]; then
-              code_rc=0
-              git diff --quiet --no-renames "$base" "$GITHUB_SHA" -- . \
-                ':(exclude,top)README.md' ':(exclude,top)CONTRIBUTING.md' \
-                ':(exclude,top)AGENTS.md' ':(exclude,top,glob)docs/**/*.md' || code_rc=$?
-              if [ "$code_rc" -eq 0 ]; then
-                docs_only=true
+          if [ -d linux ]; then
+            for f in linux/*.sh linux/*.env; do
+              [ -f "$f" ] || continue
+              if LC_ALL=C grep -q $'\r' "$f"; then
+                echo "::error file=$f::CRLF line endings found; linux/ scripts must be pure LF."
+                exit 1
               fi
-            fi
+              case "$f" in
+                *.sh) bash -n "$f" ;;
+              esac
+            done
+            echo "All linux/ scripts passed LF and bash -n checks."
           fi
-          echo "docs-only=$docs_only" >> "$GITHUB_OUTPUT"
-      # A docs-only diff still needs the tests that read those documents, because `check` is skipped for it: every
-      # tests/test_docs_*.py (links, the design.md contract rows, list items, the repository paths a document
-      # names) and the i18n index, which checks docs/i18n/README.md. All are standard library only and read only
-      # tracked files. Other test files read a document too: the design.md row check, the exe checklist's notes in
-      # docs/*.md, and the clone address the README gives (make_game.py's hint, the dashboard's --github default);
-      # those run here, the last three as the single cases that read it. tests/test_ci_registration.py fails when a
-      # tests/test_docs_*.py, or another test that reads a document, is not run here.
-      - name: Check documentation when only documentation changed
-        if: steps.paths.outputs.docs-only == 'true'
-        run: |
-          for t in tests/test_docs_*.py tests/test_i18n_index.py tests/test_design_contract_rows.py; do
-            echo "== $t"
-            python3 -I "$t" || exit 1
-          done
-          echo "== document cases of other test files"
-          python3 -I tests/test_exe_checklist.py ExeChecklist.test_this_repository || exit 1
-          python3 -I tests/test_make_game_preflight.py \
-            PreflightPrerequisiteTest.test_ensure_submodule_names_the_clone_command_the_readme_gives || exit 1
-          python3 -I tests/test_progress_dashboard.py Github.test_default_repo_is_the_one_the_readme_clones || exit 1
 
-  # `check` is the required status check (repository ruleset), so it keeps its name and becomes the gate over the
-  # Windows jobs below. The work used to run in one job: the standard-library loop took 548 to 719 s of a 513 to
-  # 841 s job (runs 47129160272, 47128361842, 47131878072 and 47131320827, on 4 cores), the rpf9dump and texture
-  # steps about 100 s. Three loop shards and the .NET steps now run side by side, about 290 s each.
-  check:
-    needs: [change-scope, check-stdlib, check-dotnet]
-    if: ${{ !cancelled() && needs.change-scope.outputs.docs-only != 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Require every Windows job to pass
-        env:
-          # change-scope is skipped outside pull requests, so only the two Windows jobs are judged.
-          RESULTS: ${{ needs.check-stdlib.result }} ${{ needs.check-dotnet.result }}
-        run: |
-          echo "needs: $RESULTS"
-          for r in $RESULTS; do
-            [ "$r" = success ] || { echo "::error::a job check depends on ended as $r"; exit 1; }
-          done
+      - name: Test PR guardrail cache classification
+        run: node --test .github/tests/pr-guardrails-cache.test.cjs
 
-  check-stdlib:
-    needs: change-scope
-    if: ${{ !cancelled() && needs.change-scope.outputs.docs-only != 'true' }}
+      - name: Validate locales JSON files
+        run: |
+          if [ -d locales ]; then
+            python3 -c "
+          import glob, json, sys
+          ok = True
+          for p in sorted(glob.glob('locales/*.json')):
+              try:
+                  with open(p, 'r', encoding='utf-8') as f:
+                      json.load(f)
+              except Exception as e:
+                  print(f'::error file={p}::Invalid JSON: {e}')
+                  ok = False
+          if not ok:
+              sys.exit(1)
+          print('All locales/*.json files are valid JSON.')
+          "
+          fi
+
+      - name: Block committed binaries and archives in PRs
+        if: github.event_name == 'pull_request'
+        run: |
+          BASE="${{ github.event.pull_request.base.sha }}"
+          HEAD="${{ github.event.pull_request.head.sha }}"
+          BAD=$(git diff --name-only --diff-filter=AM "$BASE" "$HEAD" | grep -iE '\.(exe|dll|pdb|so|dylib|sys|scr|msi|cab|hta|vbs|com|pif|lnk|jar|zip|7z|rar|tar\.gz|iso|xvd)$' || true)
+          if [ -n "$BAD" ]; then
+            echo "::error::Binary, installer, or archive files must not be committed to the repository:"
+            echo "$BAD"
+            exit 1
+          fi
+          echo "No forbidden binaries found in PR diff."
+
+      - name: Supply-chain and Trojan-Source security guard
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+
+          BIDI = re.compile(r'[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]')
+          DROPPER = re.compile(
+              r'(?i)(-EncodedCommand|\bDownloadString\b|\bDownloadFile\b|\bInvoke-WebRequest\b|\bInvoke-RestMethod\b|\bURLDownloadToFile\b|\bcertutil\b|\bbitsadmin\b)'
+          )
+
+          errors = []
+          scan_roots = ('crates', 'apps', 'docs/launchers', 'linux', '.github')
+          for root in scan_roots:
+              if not os.path.exists(root):
+                  continue
+              for dirpath, _, filenames in os.walk(root):
+                  for fn in filenames:
+                      p = os.path.join(dirpath, fn).replace('\\', '/')
+                      try:
+                          with open(p, 'r', encoding='utf-8') as f:
+                              text = f.read()
+                      except (UnicodeDecodeError, OSError):
+                          continue
+                      if BIDI.search(text):
+                          errors.append(f'::error file={p}::Hidden bidirectional Unicode character (Trojan-Source) detected.')
+                      if p.startswith(('docs/launchers/', 'linux/')) or p.endswith('/build.rs') or p == 'build.rs':
+                          m = DROPPER.search(text)
+                          if m:
+                              errors.append(f'::error file={p}::Suspicious download/encoded-exec pattern detected: {m.group(0)}')
+
+          if errors:
+              for e in errors:
+                  print(e)
+              sys.exit(1)
+          print('Supply-chain and Trojan-Source security guard passed.')
+          PY
+
+  windows-build-test:
+    name: Windows Build & Tests
+    needs: hygiene
     runs-on: windows-latest
-    # One third of the loop (the whole loop took about 20 minutes on this runner on 24 November 2026, 9 to 12
-    # minutes in the runs above). At 15 minutes the single job was once cancelled on every run.
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2]
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v4
         with:
-          persist-credentials: false
-          submodules: recursive
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          dotnet-version: "8.0.x"
-          cache: true
-          cache-dependency-path: "**/packages.lock.json"
-      - name: Tests (standard library only, no game data)
-        shell: bash
-        env:
-          # K/N: this job runs every N-th file of the sorted list; the three shards cover it exactly once.
-          STDLIB_SHARD: ${{ matrix.shard }}/3
-        run: |
-          # Keep the pytest selection predicate, but run the selected files eight at a time (one short Python process each).
-          # The runner reports every failure instead of stopping at the first one.
-          while IFS= read -r t; do
-            if grep -Eq "$PYTEST_FILE_MARKERS" "$t" || ! grep -q '__main__' "$t"; then
-              continue
-            fi
-            printf '%s\n' "$t"
-          done < <(find tests -path 'tests/semantic' -prune -o -type f -name 'test_*.py' -print | LC_ALL=C sort) | python -I scripts/run_standalone_tests.py -j 8 --shard "${STDLIB_SHARD:-0/1}"
+          fetch-depth: 0
 
-  check-dotnet:
-    needs: change-scope
-    if: ${{ !cancelled() && needs.change-scope.outputs.docs-only != 'true' && needs.change-scope.outputs.queue-tested != 'true' }}
-    runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          submodules: recursive
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          dotnet-version: "8.0.x"
-          cache: true
-          cache-dependency-path: "**/packages.lock.json"
-      - name: Python tools compile
-        run: python -m compileall -q make_game.py tools tests
-      - name: make_game.py help
-        run: python -I make_game.py --help
-      - name: Build rpf9dump
-        run: dotnet build tools/rpf9dump/rpf9dump.csproj -c Release
-      - name: Test TTPF export retry
-        env:
-          RPF9DUMP_DLL: tools/rpf9dump/bin/Release/net8.0/rpf9dump.dll
-        run: python -I tests/test_ttpf_export_resume.py
-      # The standard-library loop above runs this file before rpf9dump is built, where it skips for lack of the DLL.
-      - name: Test rpf9dump exit codes
-        env:
-          RPF9DUMP_DLL: tools/rpf9dump/bin/Release/net8.0/rpf9dump.dll
-        run: python -I tests/test_rpf9dump_exit_codes.py
-      - name: Build the calibrated BCPack reader and test the texture pipeline
-        env:
-          RPF9DUMP_DLL: tools/rpf9dump/bin/Release/net8.0/rpf9dump.dll
+      - name: Detect docs/locales-only PR (fast path)
+        id: filter
         shell: bash
         run: |
-          python -m pip install -c tests/requirements.txt numpy
-          CARGO_HOME="$(mktemp -d)" cargo build --release --locked --offline --manifest-path tools/bcpack_calibration/Cargo.toml
-          python -I -c "import sys; sys.path.insert(0, 'tools'); import calibrated_texture; calibrated_texture.native()"
-          python -I tests/test_calibrated_texture.py
-          python -I tests/test_ttpf_assets.py
-      - name: Test rpf9dump diagnostics
-        run: dotnet run --project tests/Rpf9DumpDiagnostics/Rpf9DumpDiagnostics.csproj -c Release
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BASE="${{ github.event.pull_request.base.sha }}"
+          HEAD="${{ github.event.pull_request.head.sha }}"
+          NON_DOCS=$(git diff --name-only "$BASE" "$HEAD" | grep -vE '^(docs/|locales/|\.github/ISSUE_TEMPLATE/|README\.md$|CONTRIBUTING\.md$|LICENSE)' || true)
+          if [ -z "$NON_DOCS" ]; then
+            echo "Docs/locales-only PR detected — skipping full Rust release build."
+            echo "code_changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+          fi
 
-  # Consolidated Linux job: viewer streaming tests, pytest translator/numpy tests, and the Linux standard-library
-  # test loop (with SPIRV-Tools, LLVM 21, and numpy installed so spirv-val checks, numpy paths, and POSIX-only
-  # tests that skip on Windows run here).
-  linux-python-and-viewer:
-    needs: change-scope
-    if: ${{ !cancelled() && needs.change-scope.outputs.docs-only != 'true' && needs.change-scope.outputs.queue-tested != 'true' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-          cache: "pip"
-          cache-dependency-path: tests/requirements.txt
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: "24"
-      - name: Viewer chunk streaming (synthetic, no browser or game data)
-        run: node --test tests/test_*.cjs
-      - name: Install llvm-mc (LLVM 21), SPIRV-Tools and Python test dependencies
-        shell: bash
-        run: |
-          # The signing key is checked against apt.llvm.org's published fingerprint before apt trusts it.
-          key=$(mktemp)
-          curl -fsSL -o "$key" https://apt.llvm.org/llvm-snapshot.gpg.key
-          python3 -I scripts/check_apt_key.py "$key" 6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
-          sudo gpg --dearmor -o /usr/share/keyrings/llvm-snapshot.gpg "$key"
-          echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" | sudo tee /etc/apt/sources.list.d/llvm-21.list > /dev/null
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends llvm-21 spirv-tools
-          pip install -r tests/requirements.txt
-          LLVM_MC=/usr/lib/llvm-21/bin/llvm-mc
-          echo "LLVM_MC=$LLVM_MC" >> "$GITHUB_ENV"
-          version_out=$("$LLVM_MC" --version)
-          printf '%s\n' "$version_out"
-          grep -q 'LLVM version 21\.' <<< "$version_out"
-          grep -q 'amdgcn' <<< "$version_out"
-      - name: Translator tests
-        shell: bash
-        run: |
-          pytest_files=()
-          while IFS= read -r t; do
-            if grep -Eq "$PYTEST_FILE_MARKERS" "$t" || ! grep -q '__main__' "$t"; then
-              pytest_files+=("$t")
-            elif [[ "$t" == tests/test_tex_headers.py ]]; then
-              pytest_files+=("$t::TestTextureDescriptorParsing::test_stdlib_qword_scanner_edge_cases_and_parity")
-            fi
-          done < <(find tests -path 'tests/semantic' -prune -o -type f -name 'test_*.py' -print | LC_ALL=C sort)
-          python -m pytest "${pytest_files[@]}" -q
-      - name: Tests (standard library only, Linux)
-        shell: bash
-        run: |
-          while IFS= read -r t; do
-            if grep -Eq "$PYTEST_FILE_MARKERS" "$t" || ! grep -q '__main__' "$t"; then
-              continue
-            fi
-            printf '%s\n' "$t"
-          done < <(find tests -path 'tests/semantic' -prune -o -type f -name 'test_*.py' -print | LC_ALL=C sort) | python -I scripts/run_standalone_tests.py -j 8
+      - name: Install stable Rust toolchain
+        if: steps.filter.outputs.code_changed == 'true'
+        uses: dtolnay/rust-toolchain@stable
 
-  semantic-tests:
-    needs: change-scope
-    if: ${{ !cancelled() && needs.change-scope.outputs.docs-only != 'true' && needs.change-scope.outputs.queue-tested != 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Cache Cargo dependencies
+        if: steps.filter.outputs.code_changed == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit tests
+        if: steps.filter.outputs.code_changed == 'true'
+        run: cargo test --workspace
+
+      - name: Verify the pipeline blobs (Mandy's blobs and library)
+        if: steps.filter.outputs.code_changed == 'true'
+        run: cargo test -p leonida-gpu --lib -- pipeline::blobs pipeline::library
+
+      - name: Check diagnostics feature build
+        if: steps.filter.outputs.code_changed == 'true'
+        run: cargo check --workspace --features diagnostics
+
+      - name: Run shader tests with diagnostics
+        if: steps.filter.outputs.code_changed == 'true'
+        run: cargo test -p leonida-shader --features diagnostics
+
+      - name: Build release binary
+        if: steps.filter.outputs.code_changed == 'true'
+        run: cargo build --release -p leonida
+
+      - name: Upload PR test binary (7-day artifact, trusted authors only)
+        if: github.event_name == 'pull_request' && steps.filter.outputs.code_changed == 'true' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
+        uses: actions/upload-artifact@v4
         with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-      # Some semantic tests assemble and validate the translator's output with spirv-as / spirv-val and skip without
-      # them (test_fma_khr, test_bary_fallback, test_image_coherent...). The runner image has neither, so a skip
-      # here reads as a pass. Installing SPIRV-Tools and setting LEONIDA_REQUIRE_SPIRV_TOOLS=1 makes
-      # tests/semantic/test_spirv_tools_required.py fail when they are missing, so those tests cannot go quiet again.
-      - name: Install SPIRV-Tools
-        shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends spirv-tools
-          spirv-as --version
-          spirv-val --version
-      - name: Translator semantic tests
-        env:
-          LEONIDA_REQUIRE_SPIRV_TOOLS: "1"
-        run: python -I scripts/run_semantic_tests.py tests/semantic -v
+          name: leonida-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          path: target/release/leonida.exe
+          retention-days: 7
+          if-no-files-found: error

@@ -1,0 +1,204 @@
+// The PLAY run as an explicit state machine: the backend's `process-status` / `process-log` events and the user's
+// actions go in, the next state comes out. Pure: no timers, no I/O. The emission order it follows is process.rs's
+// (`start`: "Starting <kind>", then `execute`: notes, "@pipelines 0", "@<phase> <left>", "" at the end, the game's log
+// lines, and one last `active: false` status with failed, reason and playedSecs).
+
+import type { CrashReason, LogLine, ProcessKind, ProcessStatus } from '../backend/types'
+import { parseStatusMessage, type NoteId } from './progress'
+import { parseTelemetry } from './telemetry'
+
+export type RunState =
+  | { kind: 'ready' }
+  | {
+      kind: 'preparing'
+      step: 'shaders' | 'pipelines'
+      done: number | null
+      total: number | null
+      secondsLeft: number | null
+      note: { note: NoteId | null; text: string } | null
+    }
+  | { kind: 'starting' }
+  | { kind: 'playing' }
+  | { kind: 'stopping' }
+  | {
+      kind: 'failed'
+      processKind: ProcessKind
+      reason: CrashReason
+      message: string
+      playedSecs: number | null
+      /** The start was refused (by the backend, or the settings could not be saved first): the game never opened. */
+      refused?: true
+    }
+
+export type RunEvent =
+  | { type: 'status'; status: ProcessStatus }
+  | { type: 'log'; lines: LogLine[] }
+  | { type: 'start-requested' }
+  | { type: 'stop-requested' }
+  /** The backend refused the stop: the run goes on in `restore`, the state it had before stop-requested. */
+  | { type: 'stop-refused'; restore: RunState }
+  /** The start of a run of `kind` (PLAY, or a Compile only) was refused. */
+  | { type: 'start-failed'; message: string; kind: 'play' | 'shaders' }
+  /** The run was stopped while its settings were being saved: its start was never sent. */
+  | { type: 'start-cancelled' }
+  | { type: 'dismiss' }
+
+const CRASH_REASONS: readonly CrashReason[] = [
+  'access_violation',
+  'device_lost',
+  'cpp_exception',
+  'fail_fast',
+  'internal_error',
+  'unsupported_gpu',
+  'other',
+]
+
+/** The backend's reason string as a `CrashReason`; anything unknown (or absent) is 'other'. */
+export function toCrashReason(value: string | null | undefined): CrashReason {
+  return CRASH_REASONS.find((reason) => reason === value) ?? 'other'
+}
+
+/** The message id of a crash notice: the shader preparation's access violation has its own advice. */
+export function crashMessageId(kind: ProcessKind, reason: CrashReason): string {
+  return kind === 'shaders' && reason === 'access_violation' ? 'crash.prepare.access_violation' : `crash.${reason}`
+}
+
+const PLAYING: RunState = { kind: 'playing' }
+const STARTING: RunState = { kind: 'starting' }
+
+type Preparing = Extract<RunState, { kind: 'preparing' }>
+
+/** The note already shown by a preparing state (a phase keeps it), else null. */
+function noteOf(state: RunState): Preparing['note'] {
+  return state.kind === 'preparing' ? state.note : null
+}
+
+/** `next`, or `state` itself when it already shows the same progress (an unchanged status rebuilds nothing). */
+function unlessSame(state: RunState, next: Preparing): RunState {
+  if (state.kind !== 'preparing') return next
+  const same =
+    state.step === next.step &&
+    state.done === next.done &&
+    state.total === next.total &&
+    state.secondsLeft === next.secondsLeft &&
+    state.note === next.note
+  return same ? state : next
+}
+
+function reduceStatus(state: RunState, status: ProcessStatus): RunState {
+  if (status.kind === 'profile') return state
+
+  if (!status.active) {
+    switch (state.kind) {
+      case 'failed':
+        // A failure still on screen is not wiped by a stray end event: only dismiss or a new start clears it.
+        return state
+      case 'stopping':
+        return { kind: 'ready' }
+      default:
+        if (!status.failed) return state.kind === 'ready' ? state : { kind: 'ready' }
+        return {
+          kind: 'failed',
+          processKind: status.kind,
+          reason: toCrashReason(status.reason),
+          message: status.message,
+          playedSecs: status.playedSecs,
+        }
+    }
+  }
+
+  // An active status.
+  if (state.kind === 'failed' || state.kind === 'stopping') return state
+
+  const message = parseStatusMessage(status.message)
+
+  if (message.type === 'phase') {
+    return unlessSame(state, {
+      kind: 'preparing',
+      step: message.phase,
+      done: status.done,
+      total: status.total,
+      secondsLeft: message.secondsLeft,
+      note: noteOf(state),
+    })
+  }
+
+  if (message.type === 'text' && status.kind === 'shaders' && status.done !== null && status.total !== null) {
+    return unlessSame(state, {
+      kind: 'preparing',
+      step: 'shaders',
+      done: status.done,
+      total: status.total,
+      secondsLeft: null,
+      note: noteOf(state),
+    })
+  }
+
+  if (state.kind === 'ready') return STARTING // a run the launcher did not request (missed its start)
+
+  if (message.type === 'note') {
+    if (state.kind === 'preparing') {
+      if (state.note?.note === message.note && state.note.text === message.text) return state
+      return { ...state, note: { note: message.note, text: message.text } }
+    }
+    // PLAY's game starts once the list is found made before; a Compile only that finds it so just ends (no game).
+    if (state.kind === 'starting' && message.note === 'made_before' && status.kind === 'play') return PLAYING
+    return state
+  }
+
+  if (message.type === 'ended') {
+    // The precompile of a PLAY run is over: the game goes on. A shader preparation's own end is its active:false.
+    const preparingOrStarting = state.kind === 'starting' || state.kind === 'preparing'
+    return status.kind === 'play' && preparingOrStarting ? PLAYING : state
+  }
+
+  return state
+}
+
+function reduceLog(state: RunState, lines: LogLine[]): RunState {
+  // A game's telemetry line: the title is running. `RunStore` feeds log events only while a PLAY run is active (a
+  // shader preparation's output is not the game's, whatever its lines say). While the run prepares, its end is the
+  // backend's "" (`reduceStatus`); only the game's own frame line ("<fps> fps, <ms> ms/frame", leonida-gpu host.rs)
+  // says the title runs then (a first start whose process ended without a note): a preparation line that merely holds
+  // "N fps" does not.
+  if (state.kind !== 'starting' && state.kind !== 'preparing') return state
+  const plays =
+    state.kind === 'preparing'
+      ? (text: string) => (parseTelemetry(text)?.frameMs ?? null) !== null
+      : (text: string) => parseTelemetry(text) !== null
+  return lines.some((line) => plays(line.text)) ? PLAYING : state
+}
+
+export function reduceRun(state: RunState, event: RunEvent): RunState {
+  switch (event.type) {
+    case 'status':
+      return reduceStatus(state, event.status)
+    case 'log':
+      return reduceLog(state, event.lines)
+    case 'start-requested':
+      return state.kind === 'ready' || state.kind === 'failed' ? STARTING : state
+    case 'stop-requested':
+      return state.kind === 'starting' || state.kind === 'preparing' || state.kind === 'playing'
+        ? { kind: 'stopping' }
+        : state
+    case 'stop-refused':
+      // Only while still stopping: a status that moved the run during the request wins.
+      return state.kind === 'stopping' ? event.restore : state
+    case 'start-failed':
+      if (state.kind === 'stopping') return { kind: 'ready' } // stopped while the start was refused: nothing runs
+      return state.kind === 'starting'
+        ? {
+            kind: 'failed',
+            processKind: event.kind,
+            reason: 'other',
+            message: event.message,
+            playedSecs: null,
+            refused: true,
+          }
+        : state
+    case 'start-cancelled':
+      return state.kind === 'stopping' ? { kind: 'ready' } : state
+    case 'dismiss':
+      return state.kind === 'failed' ? { kind: 'ready' } : state
+  }
+}

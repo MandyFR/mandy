@@ -1,0 +1,927 @@
+//! The settings menu over the game: toggled with F1 (or RB with the
+//! d-pad's Right on a pad), driven by a pad's
+//! d-pad or left stick, A and B and the shoulders, or by the keyboard's
+//! arrows, Enter, Escape, Tab and the page keys (`crate::modules::gameinput`
+//! gives the buttons held at each of its polls). While it is open, and
+//! until everything is let go after it closes, the title is given no pad
+//! or keyboard input. Drawn by `leonida_gpu::overlay`.
+
+use std::time::{Duration, Instant};
+
+use leonida_game::settings::{Target, When};
+use leonida_gpu::overlay;
+
+use crate::modules::gameinput::mouse;
+
+use super::{Pick, QUEUED, State, save, share, state};
+
+/// The menu's actions, as bits of what is held.
+pub const UP: u32 = 1;
+pub const DOWN: u32 = 2;
+pub const LEFT: u32 = 4;
+pub const RIGHT: u32 = 8;
+pub const CONFIRM: u32 = 0x10;
+pub const BACK: u32 = 0x20;
+pub const PREV_PAGE: u32 = 0x40;
+pub const NEXT_PAGE: u32 = 0x80;
+pub const TOGGLE: u32 = 0x100;
+/// Not the menu's: F7 switches the `first_person` option, menu open or not.
+pub const FIRST_PERSON: u32 = 0x200;
+/// The row picked back to its default (X on a pad, Space).
+pub const RESET: u32 = 0x400;
+/// Every option of the tab back to its default, asked first (Y on a pad, F).
+pub const RESET_ALL: u32 = 0x800;
+
+/// Whether the last press came from a pad (the menu shows its buttons).
+pub fn from_pad(pad: bool) {
+    if let Some(s) = state().as_mut() {
+        s.menu.look.pad = pad;
+    }
+}
+
+const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
+/// A direction held repeats after this, then this often.
+const REPEAT_AFTER: Duration = Duration::from_millis(350);
+const REPEAT_EVERY: Duration = Duration::from_millis(90);
+/// Upper bound on post-close input swallowing: long enough for
+/// a slow controller close chord (e.g. holding View+Menu for ~1 s so View does
+/// not leak into the title and open the map), yet short enough that a genuinely
+/// stuck key or button cannot permanently lock out input devices (#1254).
+pub(crate) const SWALLOW_MAX: Duration = Duration::from_secs(2);
+
+/// Tracks every digital input held when closing the F1 menu (or finishing a
+/// key rebind) so held keys/buttons are swallowed until released or
+/// [`SWALLOW_MAX`] elapses. Analog stick/trigger drift or unrelated inputs
+/// pressed after close cannot hold input blocked (#1254).
+#[derive(Clone, Debug)]
+pub(crate) struct Swallow {
+    actions: u32,
+    pad_buttons: u32,
+    vks: Vec<u8>,
+    deadline: Instant,
+}
+
+impl Swallow {
+    pub(crate) fn start(actions: u32, pad_buttons: u32, raw_vks: &[u8], now: Instant) -> Self {
+        Self {
+            actions,
+            pad_buttons,
+            vks: raw_vks.to_vec(),
+            deadline: now + SWALLOW_MAX,
+        }
+    }
+
+    fn any_held(&self, held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
+        (held & self.actions) != 0
+            || (pad_buttons & self.pad_buttons) != 0
+            || self.vks.iter().any(|vk| raw_vks.contains(vk))
+    }
+
+    pub(crate) fn active(&self, held: u32, pad_buttons: u32, raw_vks: &[u8], now: Instant) -> bool {
+        if now >= self.deadline {
+            return false;
+        }
+        self.any_held(held, pad_buttons, raw_vks)
+    }
+}
+
+/// A key being waited for, for the control `control` of `mouse::CONTROLS`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Rebind {
+    pub(super) control: usize,
+    /// Wait for the Enter/A press (or click) that asked for it to be let go,
+    /// at most until then (a key that stays down leaves the key as it was).
+    wait_release: Option<Instant>,
+    /// Shift, Ctrl or Alt held alone: bound when let go.
+    modifier: Option<u8>,
+}
+
+#[derive(Default)]
+pub(super) struct Menu {
+    open: bool,
+    /// While waiting for the key to bind.
+    pub(super) rebind: Option<Rebind>,
+    /// Ignore the menu's keys until what opened it (or bound a key) is let go.
+    opened_with: Option<Swallow>,
+    /// After the import's file dialog closed: `(started, until)` — the menu and
+    /// title get no input until every key has been up for `DIALOG_RELEASE`,
+    /// bounded by `started + SWALLOW_MAX` so a stuck key cannot wedge input.
+    dialog_release: Option<(Instant, Instant)>,
+    /// What was held at the last poll.
+    held: u32,
+    /// Digital gamepad button bitmask from the current poll (for targeted close swallow).
+    last_pad_buttons: u32,
+    /// Raw keyboard virtual keys from the current poll (for targeted close swallow).
+    last_vks: Vec<u8>,
+    /// The direction repeating and when it repeats next.
+    repeat: Option<(u32, Instant)>,
+    /// Closed, and the title ignores everything held at close until released (bounded by `SWALLOW_MAX`).
+    swallow: Option<Swallow>,
+    /// A line for the next panel (a confirmation or refused change).
+    pub(super) note: Option<String>,
+    /// The menu's own file (style, console, see-through and the start
+    /// options), as key and value; `None` until read.
+    values: Option<std::collections::BTreeMap<String, String>>,
+    /// Where the cursor is.
+    pub(super) look: super::look::Place,
+    /// Clicks and wheel turns the window took for the cards, made at the
+    /// next poll (where the keys act).
+    mouse: Vec<(MouseAct, super::cards::Pointed)>,
+    /// The recommended settings for this PC under review (`super::recommend`):
+    /// while it is there the menu shows it and it takes every press.
+    pub(super) review: Option<super::recommend::Review>,
+}
+
+/// The menu's own file as it stands: read once, then as changed.
+fn values(s: &State) -> std::collections::BTreeMap<String, String> {
+    s.menu.values.clone().unwrap_or_else(|| super::menu_values(&s.path))
+}
+
+/// A value of the menu's own file.
+pub(super) fn value(s: &State, key: &str) -> Option<String> {
+    match &s.menu.values {
+        Some(v) => v.get(key).cloned(),
+        None => super::menu_values(&s.path).remove(key),
+    }
+}
+
+/// A value of the menu's own file set (`None`: taken out) and the file written.
+pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
+    let mut v = values(s);
+    match to {
+        Some(to) => v.insert(key.to_owned(), to.to_owned()),
+        None => v.remove(key),
+    };
+    let text: String = v.iter().map(|(k, x)| format!("{k} = {x}\n")).collect();
+    s.menu.values = Some(v);
+    if let Err(e) = save(&super::menu_path(&s.path), &text) {
+        println!("settings       menu: menu file not written ({e})");
+    }
+}
+
+/// The console chosen for the next start (true: Series S).
+pub(super) fn series_s(s: &State) -> bool {
+    match value(s, "console").as_deref() {
+        Some("series-s") => true,
+        Some("series-x") => false,
+        _ => crate::console::current() == crate::console::Console::SeriesS,
+    }
+}
+
+/// Whether the command line fixed the console.
+pub(super) fn console_fixed() -> bool {
+    super::CONSOLE_FROM_COMMAND_LINE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The see-through choices of the menu's background, in percent.
+pub(super) const SEES: [u8; 9] = [0, 10, 20, 30, 40, 50, 60, 70, 80];
+/// Darner's: a fifth of the game shows through.
+pub(super) const SEE_DEFAULT: u8 = 20;
+
+/// How much of the game shows through the menu, in percent.
+pub(super) fn see(s: &State) -> u8 {
+    value(s, "see").and_then(|v| v.parse().ok()).filter(|v| SEES.contains(v)).unwrap_or(SEE_DEFAULT)
+}
+
+/// The see-through set to `to` and kept in the menu's file.
+pub(super) fn set_see(s: &mut State, to: u8) {
+    set_value(s, "see", Some(&to.to_string()));
+}
+
+/// The other console for the next start.
+pub(super) fn switch_console(s: &mut State) {
+    let to = !series_s(s);
+    set_value(s, "console", Some(if to { "series-s" } else { "series-x" }));
+    println!("settings       menu: console at the next start -> {}", if to { "Series S" } else { "Series X" });
+}
+
+/// What the mouse did over the game's window, for the menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseAct {
+    Move,
+    Click,
+    /// The wheel turned: notches, up positive.
+    Wheel(i32),
+}
+
+/// The mouse at (`fx`, `fy`), fractions of the window's client area (0 to
+/// 1), while the menu is open: true if the menu took it
+/// (the title is then not to get it). From the window's procedure: a move
+/// only lights what it is over; a click or a wheel turn is made at the next
+/// poll, as a key is (a change can wait on the system, as the heap's
+/// elevation does, and the window must keep answering).
+pub fn mouse(act: MouseAct, fx: f32, fy: f32) -> bool {
+    let mut guard = super::state();
+    let Some(s) = guard.as_mut() else {
+        return false;
+    };
+    if !s.menu.open {
+        return false;
+    }
+    let Some(at) = super::cards::point(fx, fy) else {
+        return false;
+    };
+    match act {
+        MouseAct::Move => {
+            if super::cards::apply(s, act, &at).1 {
+                show(s);
+            }
+            false
+        }
+        MouseAct::Click if at.off(s) => false,
+        _ => {
+            // Not kept while the menu answers no key either (the import's
+            // file dialog and the wait after it, a rebind); a few at most.
+            let busy =
+                share::picking() || s.menu.dialog_release.is_some() || s.menu.rebind.is_some();
+            if !busy && s.menu.mouse.len() < MOUSE_QUEUED_MAX {
+                s.menu.mouse.push((act, at));
+            }
+            true
+        }
+    }
+}
+
+/// The key that opens and closes the menu: F1. Not taken for a binding.
+const MENU_KEYS: [u8; 1] = [0x70];
+
+/// The most clicks and wheel turns kept between two polls.
+const MOUSE_QUEUED_MAX: usize = 8;
+
+/// The clicks and wheel turns taken since the last poll, made.
+fn mouse_queued(s: &mut State) {
+    let queued = std::mem::take(&mut s.menu.mouse);
+    if queued.is_empty() || !s.menu.open {
+        return;
+    }
+    let mut changed = false;
+    for (act, at) in &queued {
+        changed |= super::cards::apply(s, *act, at).1;
+    }
+    if changed {
+        show(s);
+    }
+}
+
+/// Where `pick` stands in an option's picks: the default first.
+pub(super) fn index(pick: Pick) -> usize {
+    pick.map_or(0, |i| i + 1)
+}
+
+pub(super) fn pick(index: usize) -> Pick {
+    index.checked_sub(1)
+}
+
+/// The frame generator chosen is Intel's XeSS (`leonida_gpu::xefg`).
+fn xefg_named(s: &State) -> bool {
+    let xefg = f64::from(leonida_gpu::xefg::GENERATOR);
+    s.opts
+        .iter()
+        .find(|o| o.def.target == Target::FrameGenerator)
+        .and_then(|o| o.written())
+        .is_some_and(|v| (v - xefg).abs() < 1e-4)
+}
+
+/// Whether option `o` offers `pick` in the menu: with XeSS frame generation
+/// on a card that is not Intel's, frame generation offers off and 2x only
+/// (Intel's SDK makes one frame between two there).
+pub(super) fn offered(s: &State, o: usize, pick: Pick) -> bool {
+    let def = s.opts[o].def;
+    let Some(i) = pick else { return true };
+    if def.target != Target::FrameGeneration || !xefg_named(s) {
+        return true;
+    }
+    offered_with_xefg(def.choices[i].value, leonida_gpu::xefg::two_times_only(leonida_gpu::xefg::host_vendor()))
+}
+
+/// [`offered`]'s rule for a frame generation choice of `value` (generated
+/// frames to each: 0 off, 1 for 2x, ...).
+fn offered_with_xefg(value: f64, two_times_only: bool) -> bool {
+    !two_times_only || value <= 1.0
+}
+
+/// After the frame generator became XeSS on a card that is not Intel's: a
+/// frame generation of 3x and up is brought to 2x, as the menu offers.
+fn clamp_for_xefg(s: &mut State) {
+    if !xefg_named(s) || !leonida_gpu::xefg::two_times_only(leonida_gpu::xefg::host_vendor()) {
+        return;
+    }
+    let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FrameGeneration && o.env.is_none()) else {
+        return;
+    };
+    let def = s.opts[o].def;
+    if let Some(i) = s.opts[o].wanted
+        && !offered_with_xefg(def.choices[i].value, true)
+        && let Some(two) = def.choices.iter().position(|c| (c.value - 1.0).abs() < 1e-4)
+    {
+        change(s, o, Some(two));
+    }
+}
+
+/// Whether the menu is shown (the map's mouse stays out of the way while it is).
+pub fn is_open() -> bool {
+    super::menu_open()
+}
+
+/// How long every key must be up after the import's file dialog closed.
+const DIALOG_RELEASE: Duration = Duration::from_millis(300);
+
+/// One poll while the menu waits for the keys to come up after the file
+/// dialog: the deadline to keep waiting for, or `None` when it is over. A key
+/// down (the dialog's Enter, Esc, a click) puts the deadline off again.
+fn release_step(until: Instant, now: Instant, anything: bool) -> Option<Instant> {
+    if anything {
+        Some(now + DIALOG_RELEASE)
+    } else if now >= until {
+        None
+    } else {
+        Some(until)
+    }
+}
+
+/// Bounded variant of [`release_step`]: caps the post-dialog wait at
+/// `started + SWALLOW_MAX` so a stuck key cannot wedge input indefinitely.
+fn release_step_bounded(started: Instant, until: Instant, now: Instant, anything: bool) -> Option<Instant> {
+    let cap = started + SWALLOW_MAX;
+    if now >= cap {
+        return None;
+    }
+    release_step(until.min(cap), now, anything).map(|next| next.min(cap))
+}
+
+/// Advances the post-close swallow state when the menu is closed.
+/// Returns `(block_title, expired_while_held)` and clears `swallow` once
+/// released or past [`SWALLOW_MAX`].
+fn post_close_step(
+    swallow: &mut Option<Swallow>,
+    held: u32,
+    pad_buttons: u32,
+    raw_vks: &[u8],
+    now: Instant,
+) -> (bool, bool) {
+    let Some(sw) = swallow.as_ref() else {
+        return (false, false);
+    };
+    if sw.active(held, pad_buttons, raw_vks, now) {
+        return (true, false);
+    }
+    let expired_while_held = sw.any_held(held, pad_buttons, raw_vks);
+    *swallow = None;
+    (false, expired_while_held)
+}
+
+/// The menu's share of a poll of the input: `held` menu actions, `pad_buttons`
+/// (OR of digital button bitmasks across connected pads, excluding analog
+/// stick/trigger drift), and `raw_vks` (currently held keyboard virtual keys).
+/// Returns true if the title is to get no input from this poll.
+pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return false;
+    };
+    let now = Instant::now();
+    s.menu.last_pad_buttons = pad_buttons;
+    s.menu.last_vks.clear();
+    s.menu.last_vks.extend_from_slice(raw_vks);
+    // The settings import's file dialog ran on a thread of its own: take its
+    // result, and give the title and the menu nothing while it is open.
+    if let Some(result) = share::take_picked() {
+        let note = share::finish_pick(s, result);
+        s.menu.note = Some(note);
+        s.menu.held = held;
+        s.menu.dialog_release = Some((now, now + DIALOG_RELEASE));
+        if s.menu.open {
+            show(s);
+        }
+        return true;
+    }
+    if share::picking() {
+        s.menu.held = held;
+        return true;
+    }
+    if let Some((started, until)) = s.menu.dialog_release {
+        let dialog_held = held != 0 || pad_buttons != 0 || !raw_vks.is_empty();
+        s.menu.dialog_release = release_step_bounded(started, until, now, dialog_held).map(|next| (started, next));
+        // The wait can end by the cap with a key still down: remember it as
+        // held, so the next poll does not take it for a fresh press.
+        s.menu.held = held;
+        return true;
+    }
+    // While a key is waited for, the next one pressed is bound.
+    if s.menu.open
+        && let Some(mut rb) = s.menu.rebind
+    {
+        let stop = |s: &mut State| {
+            s.menu.rebind = None;
+            mouse::set_capturing_rebind(false);
+            s.menu.opened_with = Some(Swallow::start(held, pad_buttons, raw_vks, now));
+            s.menu.held = held;
+        };
+        let cancelled = || Some(leonida_core::i18n::text("look.key.cancelled").to_owned());
+        // The menu's key (or the pad's B, which is no key) leaves it as it was.
+        if held & !s.menu.held & (TOGGLE | BACK) != 0 && !raw_vks.contains(&0x1B) {
+            stop(s);
+            s.menu.note = cancelled();
+            show(s);
+            return true;
+        }
+        if let Some(until) = rb.wait_release {
+            let _ = mouse::take_rebind_mouse_vk();
+            s.menu.held = held;
+            if (held & CONFIRM) == 0 && raw_vks.is_empty() {
+                rb.wait_release = None;
+                s.menu.rebind = Some(rb);
+            } else if now >= until {
+                stop(s);
+                s.menu.note = cancelled();
+                show(s);
+            }
+            return true;
+        }
+        // A side or middle mouse button, an ordinary key, or Shift, Ctrl or
+        // Alt alone once let go (held, it can be the start of Alt+Tab).
+        let is_modifier = |vk: u8| matches!(vk, 0x10..=0x12 | 0xA0..=0xA5);
+        // The Windows keys are the system's.
+        let is_windows = |vk: u8| matches!(vk, 0x5B | 0x5C);
+        let key_vk = mouse::take_rebind_mouse_vk()
+            .or_else(|| {
+                raw_vks
+                    .iter()
+                    .copied()
+                    .find(|&vk| !MENU_KEYS.contains(&vk) && !is_modifier(vk) && !is_windows(vk))
+            })
+            .or_else(|| rb.modifier.filter(|_| !raw_vks.iter().copied().any(is_modifier)));
+        let alt = raw_vks.iter().any(|vk| matches!(vk, 0x12 | 0xA4 | 0xA5));
+        if alt && raw_vks.contains(&0x09) {
+            stop(s);
+            s.menu.note = cancelled();
+            show(s);
+        } else if let Some(vk) = key_vk {
+            stop(s);
+            bind(s, rb.control, vk);
+            show(s);
+        } else if let Some(vk) = raw_vks.iter().copied().find(|&vk| is_modifier(vk)) {
+            rb.modifier = Some(vk);
+            s.menu.rebind = Some(rb);
+        }
+        s.menu.held = held;
+        return true;
+    }
+
+    if s.menu.open
+        && let Some(ref sw) = s.menu.opened_with
+    {
+        if !sw.active(held, pad_buttons, raw_vks, now) {
+            s.menu.opened_with = None;
+            s.menu.held = held;
+        } else {
+            s.menu.held = held;
+            return true;
+        }
+    }
+
+    mouse_queued(s);
+    let pressed = held & !s.menu.held;
+    s.menu.held = held;
+    if pressed & FIRST_PERSON != 0
+        && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
+    {
+        // Its choices are off, on.
+        change(s, o, Some(usize::from(!crate::firstperson::on())));
+        if s.menu.open {
+            show(s);
+        }
+    }
+    if pressed & TOGGLE != 0 {
+        if s.menu.open {
+            close(s);
+        } else {
+            s.menu.open = true;
+            super::set_menu_open(true);
+            s.menu.swallow = None;
+            // The pad's chord and the menu's key that opened it act only
+            // once let go: RB with Right let go one before the other is
+            // then neither the next tab nor a change of the row. (Other
+            // buttons held then, A for a sprint, do not hold the menu up.)
+            let keys: Vec<u8> = raw_vks
+                .iter()
+                .copied()
+                .filter(|vk| MENU_KEYS.contains(vk))
+                .collect();
+            let chord = pad_buttons & crate::modules::gameinput::MENU_CHORD_BUTTONS;
+            s.menu.opened_with = Some(Swallow::start(TOGGLE, chord, &keys, now));
+            s.menu.look.hover = None;
+            s.menu.mouse.clear();
+            show(s);
+        }
+        return true;
+    }
+    if !s.menu.open {
+        let snapshot = s.menu.swallow.as_ref().map(|sw| (sw.actions, sw.pad_buttons));
+        let (block, expired_while_held) = post_close_step(&mut s.menu.swallow, held, pad_buttons, raw_vks, now);
+        if expired_while_held && let Some((actions, sw_pad)) = snapshot {
+            tracing::warn!(
+                actions = held & actions,
+                pad_buttons = pad_buttons & sw_pad,
+                "settings menu: post-close input swallow expired after {} ms with closing input still held",
+                SWALLOW_MAX.as_millis()
+            );
+        }
+        return block;
+    }
+    let mut act = pressed;
+    match s.menu.repeat {
+        _ if pressed & DIRECTIONS != 0 => {
+            let d = pressed & DIRECTIONS;
+            s.menu.repeat = Some((d & d.wrapping_neg(), now + REPEAT_AFTER));
+        }
+        Some((d, _)) if held & d == 0 => s.menu.repeat = None,
+        Some((d, at)) if now >= at => {
+            act |= d;
+            s.menu.repeat = Some((d, now + REPEAT_EVERY));
+        }
+        _ => {}
+    }
+    if act != 0 {
+        act_on(s, act);
+        if s.menu.open {
+            show(s);
+        }
+    }
+    true
+}
+
+pub(super) fn close(s: &mut State) {
+    s.menu.open = false;
+    s.menu.review = None;
+    s.menu.look.choosing = None;
+    s.menu.look.ask_reset = false;
+    super::set_menu_open(false);
+    s.menu.opened_with = None;
+    s.menu.rebind = None;
+    mouse::set_capturing_rebind(false);
+    s.menu.dialog_release = None;
+    s.menu.repeat = None;
+    s.menu.note = None;
+    s.menu.swallow = Some(Swallow::start(
+        s.menu.held,
+        s.menu.last_pad_buttons,
+        &s.menu.last_vks,
+        Instant::now(),
+    ));
+    super::cards::retire();
+    overlay::hide();
+}
+
+fn act_on(s: &mut State, act: u32) {
+    if s.menu.review.is_some() {
+        super::recommend::act_on(s, act);
+    } else {
+        super::look::act_on(s, act);
+    }
+}
+
+/// Waits for the key to bind to the control `control` of `mouse::CONTROLS`.
+pub(super) fn start_rebind(s: &mut State, control: usize) {
+    mouse::set_capturing_rebind(true);
+    s.menu.rebind = Some(Rebind {
+        control,
+        wait_release: Some(Instant::now() + SWALLOW_MAX),
+        modifier: None,
+    });
+    s.menu.note = Some(leonida_core::i18n::text("look.key.press").to_owned());
+}
+
+/// The key `vk` bound to `control`: Escape leaves it as it was, Delete
+/// leaves it with none.
+fn bind(s: &mut State, control: usize, vk: u8) {
+    let key = mouse::CONTROLS[control].key;
+    let done = match vk {
+        0x1B => {
+            s.menu.note = Some(leonida_core::i18n::text("look.key.cancelled").to_owned());
+            return;
+        }
+        0x2E => mouse::clear_control(key).map(|_| ()),
+        _ => mouse::rebind_control(key, vk).map(|_| ()),
+    };
+    s.menu.note = Some(bound_note(control, done));
+}
+
+/// What is said of a control just bound.
+pub(super) fn bound_note(control: usize, done: Result<(), String>) -> String {
+    let key = mouse::CONTROLS[control].key;
+    let label = super::look::key_label(control);
+    let now = super::look::key_text(control);
+    println!("controls       menu: {key} -> {now}");
+    match done {
+        Ok(()) => leonida_core::i18n::format("look.key.bound", &[&label, &now]),
+        Err(e) => leonida_core::i18n::format("look.key.failed", &[&label, &e]),
+    }
+}
+
+/// Changes keyboard driving. The hook reads this preference at title
+/// startup, so the row is marked as restart-required.
+pub(super) fn set_keyboard_driving(s: &mut State, on: bool) {
+    s.menu.note = Some(match mouse::set_keyboard_driving(on) {
+        Ok(p) => {
+            let value = leonida_core::i18n::text(if on { "menu.choice.on" } else { "menu.choice.off" });
+            let file = p.file_name().unwrap_or_default().to_string_lossy();
+            let msg = leonida_core::i18n::format("controls.saved.keyboard_driving", &[&value, &file]);
+            println!("controls       menu: {msg}");
+            msg
+        }
+        Err(e) => format!("Applied live, but failed to save controls.ini ({e})."),
+    });
+}
+
+/// The place of neural rendering's "on" among its choices; none for another
+/// option.
+pub(super) fn neural_on(def: &leonida_game::settings::Setting) -> Pick {
+    (def.target == leonida_game::settings::Target::NeuralRendering)
+        .then(|| def.choices.iter().position(|c| c.value == 1.0))
+        .flatten()
+}
+
+/// The file's value of option `o` becomes `to`: written to the file at
+/// once, and given to the title at once or at the next start.
+pub(super) fn change(s: &mut State, o: usize, to: Pick) {
+    let opt = &mut s.opts[o];
+    if opt.wanted == to {
+        return;
+    }
+    // Neural rendering is not turned on where it cannot run: why, instead.
+    if to.is_some()
+        && neural_on(opt.def) == to
+        && let Some(why) = leonida_gpu::dlssnr::missing()
+    {
+        s.menu.note = Some(why.to_owned());
+        return;
+    }
+    let (was, def) = (opt.text(opt.wanted), opt.def);
+    opt.wanted = to;
+    let text = to.map_or("default", |i| def.choices[i].text);
+    s.file.set(def.key, text, def.page);
+    let saved = match save(&s.path, &s.file.text()) {
+        Ok(()) => format!("written to {}", s.path.display()),
+        Err(e) => format!("not written to {} ({e})", s.path.display()),
+    };
+    let opt = &mut s.opts[o];
+    let when = match opt.when(s.live) {
+        w @ (When::Now | When::Reset) if !def.target.in_block() => {
+            opt.running = to;
+            super::ours(def.target, to.map(|i| def.choices[i].value));
+            if w == When::Now {
+                "at once, by the layer"
+            } else {
+                "at the title's frame reset, which the layer asks for"
+            }
+            .to_owned()
+        }
+        w @ (When::Now | When::Reset) => {
+            opt.queued = Some(to);
+            QUEUED.store(true, std::sync::atomic::Ordering::Release);
+            if w == When::Now {
+                "at once"
+            } else {
+                "at once, by the title's frame reset"
+            }
+            .to_owned()
+        }
+        When::Start(why) => format!("at the next start ({why})"),
+    };
+    println!(
+        "settings       menu: {} {} -> {}, {when}; {saved}",
+        def.key,
+        was,
+        opt.text(to)
+    );
+    if def.target == Target::FrameGenerator {
+        clamp_for_xefg(s);
+    }
+}
+
+pub(super) fn setting_label(def: &leonida_game::settings::Setting) -> &str {
+    let key = format!("setting.{}.label", def.key);
+    leonida_core::i18n::lookup(&key).unwrap_or(def.label)
+}
+
+pub(super) fn setting_about(def: &leonida_game::settings::Setting) -> &str {
+    let key = format!("setting.{}.about", def.key);
+    leonida_core::i18n::lookup(&key).unwrap_or(def.about)
+}
+
+/// The menu as it stands, shown from the next present (the review of the
+/// recommended settings too, while it is up).
+fn show(s: &State) {
+    if !super::cards::show(s) {
+        super::cards::retire();
+        overlay::hide();
+    }
+}
+
+#[cfg(test)]
+mod xefg_tests {
+    use super::offered_with_xefg;
+
+    /// XeSS frame generation off Intel cards: off and 2x offered, 3x and up
+    /// not; on Intel cards, all of them.
+    #[test]
+    fn xefg_offers_two_times_only_off_intel_cards() {
+        let values = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
+        let offered: Vec<bool> = values.iter().map(|&v| offered_with_xefg(v, true)).collect();
+        assert_eq!(offered, [true, true, false, false, false, false]);
+        assert!(values.iter().all(|&v| offered_with_xefg(v, false)));
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+
+    #[test]
+    fn keys_still_down_after_the_dialog_keep_the_menu_waiting() {
+        let t0 = Instant::now();
+        let until = t0 + DIALOG_RELEASE;
+        // Enter still down: the wait starts over from now.
+        let later = t0 + DIALOG_RELEASE * 2;
+        assert_eq!(release_step(until, later, true), Some(later + DIALOG_RELEASE));
+        // Nothing down but the time is not up (focus may not be back yet).
+        assert_eq!(release_step(until, t0 + Duration::from_millis(10), false), Some(until));
+        // Up for the whole time: over.
+        assert_eq!(release_step(until, until, false), None);
+        // Bounded variant stops extending once SWALLOW_MAX elapses even if a key stays stuck.
+        assert_eq!(
+            release_step_bounded(t0, until, t0 + SWALLOW_MAX - Duration::from_millis(50), true),
+            Some(t0 + SWALLOW_MAX)
+        );
+        assert_eq!(release_step_bounded(t0, until, t0 + SWALLOW_MAX, true), None);
+    }
+}
+
+#[cfg(test)]
+mod swallow_tests {
+    use super::*;
+
+    #[test]
+    fn post_close_step_clears_swallow_on_release_and_reports_expiry_when_stuck() {
+        let t0 = Instant::now();
+        let mut sw = Some(Swallow::start(TOGGLE, 0x3, &[0x79], t0));
+        // Held immediately after close: blocks title and keeps swallow armed.
+        assert_eq!(post_close_step(&mut sw, TOGGLE, 0x3, &[0x79], t0 + Duration::from_millis(50)), (true, false));
+        assert!(sw.is_some());
+        // Released cleanly: unblocks title, clears swallow, no expiry warning.
+        assert_eq!(post_close_step(&mut sw, 0, 0, &[], t0 + Duration::from_millis(80)), (false, false));
+        assert!(sw.is_none());
+        // Subsequent polls with no swallow stay unblocked.
+        assert_eq!(post_close_step(&mut sw, 0, 0, &[b'W'], t0 + Duration::from_millis(100)), (false, false));
+
+        // Stuck key hitting SWALLOW_MAX: unblocks title, clears swallow, signals expiry.
+        let mut stuck = Some(Swallow::start(TOGGLE, 0, &[0x79], t0));
+        assert_eq!(post_close_step(&mut stuck, TOGGLE, 0, &[0x79], t0 + SWALLOW_MAX), (false, true));
+        assert!(stuck.is_none());
+    }
+
+    #[test]
+    fn closing_swallow_ignores_unrelated_keys_and_analog_drift() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(20);
+        // Closed via Esc (0x1B) or gamepad B (bit 0x8):
+        let sw = Swallow::start(BACK, 0x8, &[0x1B], t0);
+        assert!(sw.active(BACK, 0x8, &[0x1B], t1));
+        assert!(sw.active(0, 0x8, &[], t1));
+        assert!(sw.active(0, 0, &[0x1B], t1));
+        // Once closing inputs are released, unrelated movement keys, other
+        // buttons, or analog stick drift (which does not set pad_buttons)
+        // must not keep input blocked (#1254).
+        assert!(!sw.active(0, 0, &[b'W'], t1));
+        assert!(!sw.active(0, 0x4, &[], t1));
+        assert!(!sw.active(0, 0, &[], t1));
+    }
+
+    #[test]
+    fn closing_swallow_holds_controller_chord_until_both_buttons_release() {
+        const VIEW: u32 = 0x2;
+        const MENU: u32 = 0x1;
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(20);
+        let sw = Swallow::start(TOGGLE, VIEW | MENU, &[], t0);
+        // Releasing View while Menu is still held keeps swallowing Menu so Pause does not leak.
+        assert!(sw.active(0, MENU, &[], t1));
+        // Once both buttons release, input resumes immediately.
+        assert!(!sw.active(0, 0, &[], t1));
+    }
+
+    #[test]
+    fn closing_swallow_keeps_slow_one_second_chord_swallowed_until_release_or_cap() {
+        const VIEW: u32 = 0x2;
+        const MENU: u32 = 0x1;
+        let t0 = Instant::now();
+        let sw = Swallow::start(TOGGLE, VIEW | MENU, &[], t0);
+        let at_1s = t0 + Duration::from_secs(1);
+        // Holding View+Menu for ~1 s (or releasing Menu first while View is
+        // still held) must remain swallowed so View does not leak and open the
+        // world map right after closing F1.
+        assert!(sw.active(TOGGLE, VIEW | MENU, &[], at_1s));
+        assert!(sw.active(0, VIEW, &[], at_1s));
+        // Releasing the chord resumes title input immediately.
+        assert!(!sw.active(0, 0, &[], at_1s + Duration::from_millis(50)));
+        // If the chord stays held through the 2 s safety cap, input resumes at the cap.
+        assert!(!sw.active(TOGGLE, VIEW | MENU, &[], t0 + SWALLOW_MAX));
+    }
+
+    #[test]
+    fn closing_swallow_expires_at_deadline_even_if_key_stays_stuck() {
+        let t0 = Instant::now();
+        let sw = Swallow::start(TOGGLE, 0, &[0x79], t0);
+        assert!(sw.active(TOGGLE, 0, &[0x79], t0 + Duration::from_secs(1)));
+        assert!(!sw.active(TOGGLE, 0, &[0x79], t0 + SWALLOW_MAX));
+    }
+}
+
+#[cfg(test)]
+mod dialog_cap_tests {
+    use super::*;
+
+    /// The tests here install the one state: one at a time.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn install(menu: Menu) {
+        *super::super::state() = Some(super::super::State {
+            path: std::path::PathBuf::new(),
+            file: super::super::file::File::parse(""),
+            opts: vec![],
+            menu,
+            manager: None,
+            live: false,
+            applied: false,
+        });
+    }
+
+    fn take_state() -> super::super::State {
+        let s = super::super::state().take().expect("the installed state");
+        super::super::set_menu_open(false);
+        s
+    }
+
+    /// The wait after the dialog ends at its cap while a key is still down:
+    /// that key was never released, so the polls after it must not read it as
+    /// a new press.
+    #[test]
+    fn a_key_still_held_when_the_dialog_wait_hits_its_cap_does_not_fire() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        for (action, vks) in [(TOGGLE, &[0x79u8][..]), (CONFIRM, &[0x0Du8][..])] {
+            let mut menu = Menu::default();
+            let now = Instant::now();
+            let started = now - SWALLOW_MAX - Duration::from_millis(1);
+            menu.dialog_release = Some((started, now));
+            menu.held = action;
+            install(menu);
+            // Past the cap on the first poll, the key down through both.
+            input_with_state(action, 0, vks);
+            input_with_state(action, 0, vks);
+            let s = take_state();
+            assert_eq!(s.menu.held, action, "a held key was forgotten");
+            assert!(!s.menu.open, "a held key opened the menu: {action:#x}");
+            assert!(s.menu.dialog_release.is_none());
+        }
+    }
+
+    /// Opened with RB and the d-pad's Right (a pad's chord), Right let go
+    /// first: RB still down is not the next tab, until both are let go.
+    #[test]
+    fn what_opened_the_menu_acts_only_once_let_go() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        const RB_RIGHT: u32 = 0x800 | 0x200;
+        install(Menu::default());
+        input_with_state(TOGGLE, RB_RIGHT, &[]);
+        input_with_state(NEXT_PAGE, 0x800, &[]);
+        input_with_state(NEXT_PAGE, 0x800, &[]);
+        let s = take_state();
+        assert!(s.menu.open, "opened");
+        assert_eq!(s.menu.look.tab, 0, "RB let go last turned no page");
+        assert!(s.menu.opened_with.is_some(), "RB still down");
+        // Both let go, then RB again: the next tab.
+        install(s.menu);
+        input_with_state(0, 0, &[]);
+        input_with_state(NEXT_PAGE, 0x800, &[]);
+        let s = take_state();
+        assert!(s.menu.opened_with.is_none());
+        assert_eq!(s.menu.look.tab, 1, "a fresh RB turns the page");
+        // F1 that opened it: Enter pressed while F1 is still down waits too.
+        install(Menu::default());
+        input_with_state(TOGGLE, 0, &[0x70]);
+        input_with_state(TOGGLE | CONFIRM, 0, &[0x70, 0x0D]);
+        let s = take_state();
+        assert!(s.menu.open && s.menu.opened_with.is_some());
+        // A held for a sprint while the chord opens it: once the chord is
+        // let go, the menu answers though A is still down.
+        install(Menu::default());
+        input_with_state(TOGGLE | CONFIRM, RB_RIGHT | 0x4, &[]);
+        input_with_state(CONFIRM, 0x4, &[]);
+        let s = take_state();
+        assert!(
+            s.menu.open && s.menu.opened_with.is_none(),
+            "A does not hold it up"
+        );
+    }
+}

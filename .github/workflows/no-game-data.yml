@@ -1,9 +1,8 @@
 name: No Game Data
 on:
   push:
-    branches: [main]
+    branches: [main, beta]
   pull_request:
-  # The merge queue tests each pull request on top of the latest main (and those ahead of it) before it merges.
   merge_group:
   workflow_dispatch:
 
@@ -16,12 +15,12 @@ permissions: {}
 
 jobs:
   no-game-data:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v4
         with:
           persist-credentials: false
           fetch-depth: 1
@@ -34,4 +33,8 @@ jobs:
             exit 1
           fi
       - name: No game data under another name
-        run: python3 -I scripts/check_no_game_data.py
+        run: python3 -I tools/no-game-data/check_no_game_data.py
+      - name: The check's own tests
+        run: |
+          python3 -I tools/no-game-data/test_check_no_game_data.py
+          python3 -I tools/no-game-data/test_no_game_data_workflow.py

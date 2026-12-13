@@ -1,7 +1,7 @@
 <h1 align="center">
   <br>
   <a>
-  <img src="https://clearfieldswimming.com/leonida/mandy/raw/branch/beta/launcher/src/assets/logo/mandy-logo-full.svg" alt="Mandy" width="200">
+  <img src="launcher/src/assets/logo/mandy-logo-full.svg" alt="Mandy" width="200">
 </a>
 
   <br>
@@ -35,9 +35,6 @@ starts it.
 
 This page describes **Mandy 2** (version 2.0.0 and later): the new launcher and the runtime it ships with.
 
-> [!NOTE]
-> Mandy 2 lives on the [`beta` branch](https://clearfieldswimming.com/leonida/mandy/src/branch/beta): get it from the [releases page](https://clearfieldswimming.com/leonida/mandy/releases/latest). This `main` branch still holds version 1.5 for a while, so that the earlier launcher can show its players the way to the new one.
-
 > [!IMPORTANT]
 > **This repository contains no game files, code or assets**, no keys and no executable of the game, and it does not
 > explain how to get them. You need your own copy, with its files already readable on disk. Nothing here decrypts or
@@ -54,8 +51,8 @@ testers found it on 2026-12-13.
 
 | | |
 |---|---|
-| First start | the shader preparation with an empty cache, measured on 2026-12-13: about 22 minutes on an RTX 3090 with an i9-13900K, about 92 minutes on an RTX 4060 with a 6-core Ryzen 5 3600 ([details](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/pipeline-recipes.md)). Later starts take seconds |
-| What works | loading a save into the open world; walking and driving; keyboard and mouse, Xbox and PlayStation pads, each with its own button prompts ([controls](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/controls-and-input.md)) |
+| First start | the shader preparation with an empty cache, measured on 2026-12-13: about 22 minutes on an RTX 3090 with an i9-13900K, about 92 minutes on an RTX 4060 with a 6-core Ryzen 5 3600 ([details](docs/pipeline-recipes.md)). Later starts take seconds |
+| What works | loading a save into the open world; walking and driving; keyboard and mouse, Xbox and PlayStation pads, each with its own button prompts ([controls](docs/controls-and-input.md)) |
 | Goal | a steady 30 rendered frames a second. **Not reached yet**: the frame rate is what most of the work goes into |
 
 ## Playing it
@@ -79,7 +76,7 @@ source and let each player supply their own copy.
   `leonida.exe` by itself.
 - **A graphics card with hardware ray tracing: DirectX Raytracing (DXR) tier 1.1**, shader model 6.6 and mesh
   shaders. A card with no DXR at all stops at start with exit code 78; a DXR 1.0 card (GTX 16 series) is not
-  supported either ([docs/troubleshooting-and-crashes.md](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/troubleshooting-and-crashes.md)). Mandy is tuned and
+  supported either ([docs/troubleshooting-and-crashes.md](docs/troubleshooting-and-crashes.md)). Mandy is tuned and
   tested on **NVIDIA GeForce RTX** cards; the launcher's PC Setup page warns on other cards.
 - **Video memory** decides the console profile the launcher recommends (`launcher/src-tauri/src/pcsetup.rs`):
 
@@ -126,7 +123,7 @@ On its first start the launcher:
   is not stuck. It is
   done once, and again after a graphics driver update (compiled pipelines are kept per driver) or a Mandy update
   that changes the shaders; later starts take seconds. What the game meets while playing that the list did not hold
-  is made at the next start. How the list works: [docs/pipeline-recipes.md](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/pipeline-recipes.md);
+  is made at the next start. How the list works: [docs/pipeline-recipes.md](docs/pipeline-recipes.md);
 
 and then **keeps itself up to date**: at each start it asks the releases page for a newer version and offers it; one
 click downloads `mandy-win64.zip`, checks it against the release's SHA-256 and installs it, `leonida.exe` and the
@@ -169,7 +166,7 @@ Five pages, in the order of the top bar:
   written; a mod whose files have not been checked yet shows as *coming soon*. *Remove* deletes only the files the
   launcher wrote. Mods are other people's programs and run inside the game with your rights: install only those you
   trust. `leonida.exe` loads every `.dll` and `.asi` of its mods folder at start (`LEONIDA_NO_MODS=1` turns that
-  off); Lua mods are described in [docs/lua-modding.md](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/lua-modding.md).
+  off); Lua mods are described in [docs/lua-modding.md](docs/lua-modding.md).
 - **Console.** The output of the game and of the shader preparation as it comes, filtered by errors, game or
   shaders, and copied in one click for a bug report.
 
@@ -179,15 +176,15 @@ Five pages, in the order of the top bar:
   and a key is changed there.
 - **F3**: the frame rate, then the full panel (frame times, memory, the upscaler and frame generation in use), then
   nothing.
-- **F4** (or RB with the d-pad's Left): the trainer menu, single player only ([docs/mod-menu.md](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/mod-menu.md)).
+- **F4** (or RB with the d-pad's Left): the trainer menu, single player only ([docs/mod-menu.md](docs/mod-menu.md)).
   It is off by default: turn on *Trainer menu (F4)* in F1 (*HUD and stats*) or in the launcher (*Game & Paths*).
 - **Alt+Enter**: borderless window on or off.
 
 The title first shows its idle screen, which can look like a plain grey screen: press **Enter** (keyboard) or
-**Start** / **A** (pad) to go on. Keyboard, mouse and pads: [docs/controls-and-input.md](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/controls-and-input.md).
+**Start** / **A** (pad) to go on. Keyboard, mouse and pads: [docs/controls-and-input.md](docs/controls-and-input.md).
 
-When something goes wrong: [docs/troubleshooting-and-crashes.md](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/troubleshooting-and-crashes.md) (exit codes
-and what to do), [docs/faq.md](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/faq.md), and PC Setup's *Export logs* for a bug report. Check the zip before
+When something goes wrong: [docs/troubleshooting-and-crashes.md](docs/troubleshooting-and-crashes.md) (exit codes
+and what to do), [docs/faq.md](docs/faq.md), and PC Setup's *Export logs* for a bug report. Check the zip before
 sharing it: it must not hold game files.
 
 ### Coming from the earlier launcher
@@ -204,7 +201,7 @@ it is not updated any more. Then:
 
 `leonida.exe` runs without the launcher. Without it you choose the folders yourself, nothing updates itself, and the
 NVIDIA, AMD and Intel files the launcher downloads (DLSS, FidelityFX, XeSS...) are not there unless you put them in
-place yourself ([docs/environment-variables.md](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/environment-variables.md) names the folders, for example
+place yourself ([docs/environment-variables.md](docs/environment-variables.md) names the folders, for example
 `LEONIDA_DLSS_PATH`).
 
 #### Already built: the release archive
@@ -232,13 +229,13 @@ place yourself ([docs/environment-variables.md](https://clearfieldswimming.com/l
    `leonida.exe`'s options and passes what follows to the game, for example `-- -skipToIIS` to skip the intro
    movies as the launcher's option does. Caches and saves go to `%LOCALAPPDATA%\leonida\cache` and
    `%LOCALAPPDATA%\leonida\data` unless `LEONIDA_CACHE_DIR` and `LEONIDA_DATA_DIR` say otherwise; `leonida.exe
-   config` shows the folders in use. Every subcommand and switch: [docs/environment-variables.md](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/environment-variables.md).
+   config` shows the folders in use. Every subcommand and switch: [docs/environment-variables.md](docs/environment-variables.md).
 
 #### From source
 
 Take the **Source code** archive (zip or tar.gz) the releases page attaches to each release, or clone the repository.
 Those archives hold the repository's files only; the repository has no Git submodules, so nothing else needs
-fetching. With the toolchain of [`rust-toolchain.toml`](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/rust-toolchain.toml) (rustup installs it by itself) and
+fetching. With the toolchain of [`rust-toolchain.toml`](rust-toolchain.toml) (rustup installs it by itself) and
 Visual Studio 2022 Build Tools with *Desktop development with C++*, from the repository root:
 
 ```powershell
@@ -247,13 +244,13 @@ cd mandy
 cargo build --release --locked -p leonida          # target\release\leonida.exe
 ```
 
-The build also compiles the replacement shaders of [`shaders/replace`](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/shaders/replace) into
+The build also compiles the replacement shaders of [`shaders/replace`](shaders/replace) into
 `target\shader-replace`, where `leonida.exe` finds them when it is run from the repository root, and the first start
 finds `pipeline-recipes.bin` at the root of the source tree it was built from. Then run `first-start` and `run` as
 above with `target\release\leonida.exe`. `cargo build --profile diag -p leonida --features diagnostics` builds the
 diagnostics variant (debug-level logs, frame capture).
 
-The launcher is a Tauri 2 app in [`launcher/`](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/launcher/) (Svelte front end, Rust back end in `launcher/src-tauri`,
+The launcher is a Tauri 2 app in [`launcher/`](launcher/) (Svelte front end, Rust back end in `launcher/src-tauri`,
 its own Cargo project), built with Node.js and pnpm:
 
 ```powershell
@@ -263,8 +260,8 @@ pnpm tauri build                                   # launcher\src-tauri\target\r
 ```
 
 `pnpm dev:mock` runs its front end in a browser with a mock back end. The folders and the first start are described
-in [docs/setup-and-quickstart.md](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/setup-and-quickstart.md), how the pieces fit together in
-[docs/architecture.md](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/architecture.md), and the index of the documentation is [docs/README.md](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/README.md).
+in [docs/setup-and-quickstart.md](docs/setup-and-quickstart.md), how the pieces fit together in
+[docs/architecture.md](docs/architecture.md), and the index of the documentation is [docs/README.md](docs/README.md).
 
 ## Known problems
 
@@ -272,14 +269,14 @@ in [docs/setup-and-quickstart.md](https://clearfieldswimming.com/leonida/mandy/s
 - **The first start is long**, and it comes back after a graphics driver update or a Mandy update that changes the
   shaders. A pipeline the shipped list does not hold is made in the game the first time it is met, which can stutter
   once; it is made before the game at the next start
-  ([troubleshooting](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/troubleshooting-and-crashes.md), [pipeline list](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/pipeline-recipes.md)).
+  ([troubleshooting](docs/troubleshooting-and-crashes.md), [pipeline list](docs/pipeline-recipes.md)).
 - **Button prompts are chosen once, at start**: a pad connected after that can leave keyboard prompts on screen.
-  `LEONIDA_PROMPTS` forces a style ([controls](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/controls-and-input.md)).
+  `LEONIDA_PROMPTS` forces a style ([controls](docs/controls-and-input.md)).
 - **NVIDIA cards are reset (`0x887A0005`) when the driver's shader heap for `leonida.exe` is left at its default**
-  512 MiB: PC Setup raises it when you click its fix (an administrator prompt) ([troubleshooting](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/troubleshooting-and-crashes.md)).
+  512 MiB: PC Setup raises it when you click its fix (an administrator prompt) ([troubleshooting](docs/troubleshooting-and-crashes.md)).
 - **Cards under 10 GB**: green or red fringes along water edges, or coloured blocks in Focus on the Series S profile,
   can come from the memory shared between the title's render targets there; `LEONIDA_ALIAS_SHARE=0` turns that
-  sharing off, at the cost of video memory ([troubleshooting](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/troubleshooting-and-crashes.md)).
+  sharing off, at the cost of video memory ([troubleshooting](docs/troubleshooting-and-crashes.md)).
 - **DLSS 5 (Neural Rendering)** has not been tested with frame generation. Turning it on in the middle of a game
   freezes the picture once, for 0.15 to 1.9 s (measured on an RTX 5090).
 - **Cards other than NVIDIA GeForce RTX** are not what Mandy is tuned and tested on; the launcher's PC Setup page
@@ -289,22 +286,22 @@ in [docs/setup-and-quickstart.md](https://clearfieldswimming.com/leonida/mandy/s
 
 | Piece | What it does | Where |
 |---|---|---|
-| Mandy launcher | installs, sets up, updates and starts the game: the Play, PC Setup, Settings, Mods and Console pages (Tauri 2, Svelte front end, Rust back end) | [`launcher/`](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/launcher/) |
-| `leonida.exe` | the command-line front end: `first-start`, `run`, `warm`, `config`, `nv-profile`, `zip-logs` and the others | [`apps/leonida`](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/apps/leonida) |
-| Loader | maps the game's executable, runs its code natively and emulates the console processor's instructions a PC may lack | [`crates/leonida-loader`](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/crates/leonida-loader) |
-| Shader translator | turns the game's Xbox Series shader containers into DXIL for the PC's graphics card | [`crates/leonida-shader`](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/crates/leonida-shader) |
-| Direct3D 12 renderer | the console's graphics objects, command lists and GPU memory on Direct3D 12; pipelines and their cache, upscalers and frame generation, the overlays | [`crates/leonida-gpu`](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/crates/leonida-gpu) |
-| System layer | the console's system software reimplemented, the F1 settings menu and its files | [`crates/leonida-hle`](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/crates/leonida-hle) |
+| Mandy launcher | installs, sets up, updates and starts the game: the Play, PC Setup, Settings, Mods and Console pages (Tauri 2, Svelte front end, Rust back end) | [`launcher/`](launcher/) |
+| `leonida.exe` | the command-line front end: `first-start`, `run`, `warm`, `config`, `nv-profile`, `zip-logs` and the others | [`apps/leonida`](apps/leonida) |
+| Loader | maps the game's executable, runs its code natively and emulates the console processor's instructions a PC may lack | [`crates/leonida-loader`](crates/leonida-loader) |
+| Shader translator | turns the game's Xbox Series shader containers into DXIL for the PC's graphics card | [`crates/leonida-shader`](crates/leonida-shader) |
+| Direct3D 12 renderer | the console's graphics objects, command lists and GPU memory on Direct3D 12; pipelines and their cache, upscalers and frame generation, the overlays | [`crates/leonida-gpu`](crates/leonida-gpu) |
+| System layer | the console's system software reimplemented, the F1 settings menu and its files | [`crates/leonida-hle`](crates/leonida-hle) |
 
-[docs/architecture.md](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/architecture.md) describes each piece and how they talk to each other.
+[docs/architecture.md](docs/architecture.md) describes each piece and how they talk to each other.
 
 ## Want to help?
 
 The biggest open piece is **the frame rate**: a steady 30 frames a second is the goal ([above](#where-it-stands)),
 then the [known problems](#known-problems).
 
-Read [CONTRIBUTING.md](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/CONTRIBUTING.md) first (the rules, the claim before a pull request, the tests to run), and
-[AGENTS.md](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/AGENTS.md) before letting a coding agent work on the repository. Never attach game files, extracted
+Read [CONTRIBUTING.md](CONTRIBUTING.md) first (the rules, the claim before a pull request, the tests to run), and
+[AGENTS.md](AGENTS.md) before letting a coding agent work on the repository. Never attach game files, extracted
 assets, generated shaders, or logs and screenshots that quote them to issues or pull requests.
 
 ## Credits
@@ -366,4 +363,4 @@ endorsed by them.
 
 ## License
 
-GPL-3.0-or-later, as the source it is based on: see [LICENSE](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/LICENSE).
+GPL-3.0-or-later, as the source it is based on: see [LICENSE](LICENSE).

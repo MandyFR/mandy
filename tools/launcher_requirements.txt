@@ -1,6 +1,0 @@
-# The launcher's one optional dependency: its visual rendering (the window's scene, its rounded cards and their soft
-# shadows) is drawn with Pillow when the import works, and the flat look is kept without it. The launcher installs
-# this file by itself at a start when PIL is missing (python -m pip install --user -r tools/launcher_requirements.txt),
-# and Tools > Install Pillow (visual effects) runs the same install again. The same pin as tests/requirements.txt and
-# the release workflow, so the frozen launcher and a source run draw with the same Pillow.
-Pillow==13.0.0
