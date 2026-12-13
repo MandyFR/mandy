@@ -1,26 +1,195 @@
 # Mandy (`leonida`)
 
-**Mandy** runs the Xbox Series build of the game natively on Windows (Direct3D 12) from a copy the player
-supplies. `leonida.exe` is the compatibility layer; the launcher starts it.
+**Mandy** runs the Xbox Series build of Grand Theft Auto VI natively on Windows, on Direct3D 12, from a copy the
+player supplies. The console's processor is x86-64 like a PC's, so the game's own code is loaded and run as it is;
+the console's system software is reimplemented, and its graphics programs are translated for the PC's graphics card.
+`leonida.exe` is that compatibility layer; the **Mandy launcher** (`Mandy.exe`) installs, configures, updates and
+starts it.
 
-**This repository contains no game files, code or assets.** You need your own copy of the game. It is not
-affiliated with or endorsed by the game's publisher or by Microsoft.
+This page describes **Mandy 2** (version 2.0.0 and later): the new launcher and the runtime it ships with.
 
-## State of this branch
+<p align="center">
+  <a href="#what-you-need">What you need</a> |
+  <a href="#installing-with-the-mandy-launcher">Installing</a> |
+  <a href="#the-launcher">The launcher</a> |
+  <a href="#in-the-game">In the game</a> |
+  <a href="#coming-from-the-earlier-launcher">Coming from the earlier launcher</a> |
+  <a href="#building-from-source">Building from source</a> |
+  <a href="#contributing">Contributing</a> |
+  <a href="#credits">Credits</a> |
+  <a href="#license">License</a>
+</p>
 
-`beta` is a new base (2026-12-09): the whole project below is another port's source, renamed. Mandy's own pieces (launcher, shipped
-pipeline list, precompile before the game, AMD support, the in-game menu) are put back on top of it, one at a
-time. The previous runtime is on `main` and under the tag `avant-fork-0912`.
+> [!IMPORTANT]
+> **This repository contains no game files, code or assets**, no keys and no executable of the game, and it does not
+> explain how to get them. You need your own copy, with its files already readable on disk. Nothing here decrypts or
+> works around any protection, and nothing connects to Xbox or Rockstar services. Everything Mandy creates from the
+> game (translated shaders, compiled pipelines, caches and your saves) comes from your copy and stays on your PC:
+> never share those files. Mandy is not affiliated with or endorsed by the game's publisher or by Microsoft.
 
-## Build
+## Before you start
 
-From the repository root, with the toolchain of `rust-toolchain.toml`:
+By following these steps you agree to use only a copy of the game that you obtained lawfully, and you confirm that
+you own or are otherwise authorised to use the copy you point Mandy at. The project does not help you obtain it and
+does not support unlawfully obtained copies. If that is not the case, do not continue.
+
+Do not ask for, link to or distribute repackaged builds that bundle proprietary code, assets, keys or cracks: such a
+package is not this project, and problems it causes are out of scope. If you share a build, share this repository's
+source and let each player supply their own copy.
+
+## What you need
+
+- **Your own copy** of the Xbox Series package, **version 1.0.2.1**, with its files readable on disk: the folder that
+  holds `game_scarlett_master.exe`. The launcher can check every file of it against the package's sizes and SHA-256
+  (PC Setup, *Game files*).
+- **Windows 10 or 11, 64-bit.** The launcher installs Microsoft's Direct3D 12 Agility SDK runtime beside
+  `leonida.exe` by itself.
+- **A graphics card with hardware ray tracing: DirectX Raytracing (DXR) tier 1.1**, shader model 6.6 and mesh
+  shaders. A card with no DXR at all stops at start with exit code 78; a DXR 1.0 card (GTX 16 series) is not
+  supported either ([docs/troubleshooting-and-crashes.md](docs/troubleshooting-and-crashes.md)). Mandy is tuned and
+  tested on **NVIDIA GeForce RTX** cards; the launcher's PC Setup page warns on other cards.
+- **Video memory** decides the console profile the launcher recommends (`launcher/src-tauri/src/pcsetup.rs`):
+
+  | Video memory | Recommended |
+  |---|---|
+  | under 7 GB | Series S profile, textures two levels down |
+  | 7 to 10 GB | Series S profile |
+  | 11 to 12 GB | no recommendation |
+  | 12 GB and more | Series X profile, upscaler in Quality |
+
+- **16 GB of RAM or more, and a Windows page file.** The game commits far more memory than most PCs have; with the
+  page file turned off it crashes. The PC Setup page checks both.
+- **Disk space** for the shader cache and the compiled pipelines, which the first start writes.
+
+## Installing with the Mandy launcher
+
+1. Download **`mandy-win64.zip`** from the
+   [releases page](https://clearfieldswimming.com/leonida/mandy/releases/latest). The release lists the SHA-256 of its
+   files (`SHA256SUMS.txt`): in PowerShell, `Get-FileHash .\mandy-win64.zip -Algorithm SHA256`.
+2. **Extract the whole archive** into a folder of its own (not into the game's folder): `Mandy.exe`, `leonida.exe`,
+   the `shader-replace` folder and the other files must stay together.
+3. Run **`Mandy.exe`**. If Windows SmartScreen stops it, choose **More info**, then **Run anyway**.
+
+On its first start the launcher:
+
+- **finds the game folder by itself**: it looks for `game_scarlett_master.exe` in your Documents, Desktop, Downloads
+  and Games folders and in the Games, XboxGames and Program Files folders and the root of every drive, a few levels
+  down. If it does not find it, choose the folder yourself;
+- **offers to create shortcuts**: `Mandy.lnk` on the Desktop and in the Start menu (also in *Settings*, *Game &
+  Paths*);
+- **prepares the shaders before the first game**. This step is required: `leonida.exe` translates the game's shaders
+  and compiles every pipeline of the list shipped with it (`pipeline-recipes.bin`) before the game starts, with a
+  progress bar under PLAY. On an RTX 4070 with an empty cache it took about 20 to 25 minutes (89,786 pipelines in
+  20 minutes alone, 93,397 in 23 minutes through the launcher: [docs/mandy-restore.md](docs/mandy-restore.md)). It is
+  done once, and again after a graphics driver update (compiled pipelines are kept per driver) or a Mandy update
+  that changes the shaders; later starts take seconds. What the game meets while playing that the list did not hold
+  is made at the next start. How the list works: [docs/pipeline-recipes.md](docs/pipeline-recipes.md);
+
+and then **keeps itself up to date**: at each start it asks the releases page for a newer version and offers it; one
+click downloads `mandy-win64.zip`, checks it against the release's SHA-256 and installs it, `leonida.exe` and the
+launcher together. Your saves, settings and caches are kept. Releases come from
+[clearfieldswimming.com/leonida/mandy](https://clearfieldswimming.com/leonida/mandy) only.
+
+## The launcher
+
+Five pages, in the order of the top bar:
+
+- **Play.** PLAY starts the game, after the shader preparation when one is due. The page shows that preparation's
+  progress, a quick choice of the main settings, and the recommended settings for this PC when they differ from
+  yours (applied only when you click *Apply*).
+- **PC Setup.** Checks this PC and says what to change: the graphics card and its driver, the preset recommended for
+  its video memory (the table above), NVIDIA's shader heap for `leonida.exe` (at the driver's default 512 MiB the
+  game fills it and the card is reset, `0x887A0005`; raising it needs an administrator prompt), the card Windows
+  gives `leonida.exe` on a PC with two, hardware-accelerated GPU scheduling, the page file, free memory and disk,
+  overlays and controller tools that get in the way, and the game's files. A fix is applied when you click it (or
+  *Fix all*); nothing is changed without that click. The page also shows the state of the shaders (*Compile now*),
+  installs the runtime files the chosen settings need, copies your story saves over from another Mandy install on
+  this PC (your current saves are backed up first, never deleted), and exports the logs for a bug report.
+- **Settings.** The game's options and the launcher's own:
+  - **Upscaling:** DLSS (NVIDIA RTX), FSR (every card) or DittoSR, its quality mode and sharpening, and for DLSS
+    its model preset;
+  - **Frame generation:** off or 2x to 6x, with DLSS, FSR, MVFG, DittoSR or XeFG making the frames (XeFG 2x only
+    off Intel Arc cards), MFG Unlocker for DLSS frame generation on RTX 20 and 30 cards, and NVIDIA Reflex;
+  - **DLSS 5 (Neural Rendering)**, GeForce RTX 50 only, **off by default**: it needs NVIDIA's `nvngx_dlssnr.dll`,
+    which the launcher downloads only when you click *Download*, from NVIDIA's RTX Remix 1.6.1 release (557 MB
+    downloaded, 254 MB kept), and checks by size, SHA-256 and NVIDIA's signature. It has not been tested with frame
+    generation yet;
+  - graphics, display and ray tracing options, the language (English, French, Spanish, Portuguese, German), the
+    folders (game, `leonida.exe`, data, cache), *Skip intro movies*, the look of the launcher, and *Clear
+    shader cache*.
+
+  The NVIDIA, AMD and Intel files these options need (DLSS, FidelityFX, XeSS, Streamline...) are not in the
+  repository: the launcher downloads each from its publisher's own release when it is needed, and checks every file
+  against a SHA-256 pinned in the launcher before it is kept.
+- **Mods.** A catalogue of third-party mods kept by the project: install, update and remove each with a click. Every
+  file comes from the mod's official release and is checked against the SHA-256 in Mandy's list before anything is
+  written; a mod whose files have not been checked yet shows as *coming soon*. *Remove* deletes only the files the
+  launcher wrote. Mods are other people's programs and run inside the game with your rights: install only those you
+  trust. `leonida.exe` loads every `.dll` and `.asi` of its mods folder at start (`LEONIDA_NO_MODS=1` turns that
+  off); Lua mods are described in [docs/lua-modding.md](docs/lua-modding.md).
+- **Console.** The output of the game and of the shader preparation as it comes, filtered by errors, game or
+  shaders, and copied in one click for a bug report.
+
+## In the game
+
+- **F1** (or RB with the d-pad's Right on a pad): the settings menu, over the game. Its *Keys* tab lists every key,
+  and a key is changed there.
+- **F3**: the frame rate, then the full panel (frame times, memory, the upscaler and frame generation in use), then
+  nothing.
+- **F4** (or RB with the d-pad's Left): the trainer menu, single player only ([docs/mod-menu.md](docs/mod-menu.md)).
+- **Alt+Enter**: borderless window on or off.
+
+The title first shows its idle screen, which can look like a plain grey screen: press **Enter** (keyboard) or
+**Start** / **A** (pad) to go on. Keyboard, mouse and pads: [docs/controls-and-input.md](docs/controls-and-input.md).
+
+When something goes wrong: [docs/troubleshooting-and-crashes.md](docs/troubleshooting-and-crashes.md) (exit codes
+and what to do), [docs/faq.md](docs/faq.md), and PC Setup's *Export logs* for a bug report. Check the zip before
+sharing it: it must not hold game files.
+
+## Coming from the earlier launcher
+
+Version 2 has a new launcher. **Install it once**, as above: the earlier launcher does not update to version 2, and
+it is not updated any more. Then:
+
+- your story saves: on the new launcher's PC Setup page, *Saves from another install?* finds Mandy's saves on this
+  PC (or pick the earlier install's folder) and copies them over, your current ones backed up first;
+- expect the shader preparation on the first start of version 2, as on any new install;
+- remove the earlier launcher from Windows' installed apps when you no longer need it.
+
+## Building from source
+
+The runtime is a Cargo workspace (`crates/`, `apps/leonida`). From the repository root, with the toolchain of
+[`rust-toolchain.toml`](rust-toolchain.toml) (rustup installs it by itself) and Visual Studio 2022 Build Tools with
+*Desktop development with C++*:
 
 ```powershell
-cargo build --release --locked
+git clone https://clearfieldswimming.com/leonida/mandy.git
+cd mandy
+cargo build --release --locked -p leonida          # target\release\leonida.exe
 ```
 
-The configuration, folders and switches are described under [`docs/`](docs/).
+`cargo build --profile diag -p leonida --features diagnostics` builds the diagnostics variant (debug-level logs,
+frame capture). The launcher is a Tauri 2 app in [`launcher/`](launcher/) (Svelte front end, Rust back end in
+`launcher/src-tauri`, its own Cargo project), built with Node.js and pnpm:
+
+```powershell
+cd launcher
+pnpm install --frozen-lockfile
+pnpm tauri build                                   # launcher\src-tauri\target\release\Mandy.exe
+```
+
+`pnpm dev:mock` runs the front end in a browser with a mock back end. `leonida.exe` needs `shader-replace\` (the
+replacement shaders, [`shaders/replace`](shaders/replace)) and `pipeline-recipes.bin` beside it, as in the release
+archive. Its subcommands and switches are listed in [docs/environment-variables.md](docs/environment-variables.md),
+the folders and the first start in [docs/setup-and-quickstart.md](docs/setup-and-quickstart.md), and how the pieces
+fit together in [docs/architecture.md](docs/architecture.md). The index of the documentation is
+[docs/README.md](docs/README.md).
+
+## Contributing
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) first (the rules, the claim before a pull request, the tests to run), and
+[AGENTS.md](AGENTS.md) before letting a coding agent work on the repository. Never attach game files, extracted
+assets, generated shaders, or logs and screenshots that quote them to issues or pull requests.
 
 ## Credits
 
@@ -52,6 +221,27 @@ The configuration, folders and switches are described under [`docs/`](docs/).
   trainer uses.
 - The third-party notices inside the files (forks, ports and authors they name) are kept, with that port's own
   name replaced by this one's throughout the code.
+- Leonida (`ItsNotRexed/Leonida`, now private) by NotRexed and contributors: the original project, which this
+  repository continues.
+- [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and its contributors, and the forks whose commits the
+  code names where it takes them: [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA),
+  [DexNom/VIctory](https://github.com/DexNom/VIctory),
+  [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD) and the cool_fox renderer.
+- [Darner](https://git.gtahub.st/TrustNo1/Darner) by TrustNo1 (GPL-3.0-or-later): among others the `nv-profile`
+  command (`crates/leonida-gpu/src/nvprofile.rs`) and the low-commit warning (`crates/leonida-gpu/src/low_commit.rs`);
+  the files name the Darner commits they follow.
+- [Mesa](https://gitlab.freedesktop.org/mesa/mesa) (MIT): AMD's address library as Mesa ships it, followed by the
+  texture layouts (`crates/leonida-formats/src/texture.rs`), and the GFX10 opcode names
+  (`crates/leonida-shader/src/gfx10/opcodes.rs`, generated from ACO's `aco_opcodes.py`).
+- [D3D12 Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator) (MIT) by AMD, vendored
+  in `crates/leonida-gpu/d3d12ma/` with its licence and notices.
+- The files the launcher downloads when a setting needs them come from their publishers' own releases, under their
+  own licences, and are not in this repository: Microsoft's Direct3D 12 Agility SDK, NVIDIA's DLSS, Streamline and
+  `nvngx_dlssnr.dll` (from NVIDIA's RTX Remix release), AMD's FidelityFX, Intel's XeSS, SDL3, and the third-party
+  tools MFG Unlocker and the DLSS INT8 accelerator (`sdli1995/dlssg_for_sm86`).
+
+Grand Theft Auto and all related names are trademarks of their owners. This project is not affiliated with or
+endorsed by them.
 
 ## License
 
