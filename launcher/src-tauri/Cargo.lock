@@ -1825,7 +1825,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-launcher"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "reqwest 0.12.28",
