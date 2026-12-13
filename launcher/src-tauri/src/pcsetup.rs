@@ -733,22 +733,28 @@ fn story_slots(saves: &Path) -> (usize, u64) {
 /// temporary folders (nothing of the PC they run on is read).
 #[derive(Debug, Default)]
 pub struct SaveSearch {
-    /// `%LOCALAPPDATA%`: Mandy 1.5 (`Leonida\d3d12\data`) and the folders named leonida, americas or gta (two levels).
+    /// `%LOCALAPPDATA%`: Mandy 1.5 (`Leonida\d3d12\data`), and walked a few levels down like `app_data`.
     pub local_app_data: Option<PathBuf>,
-    /// `%APPDATA%`: VODKA's `app.skuza.vodka\data`.
+    /// `%APPDATA%`: VODKA's `app.skuza.vodka\data`, and walked a few levels down for any app that keeps the game's
+    /// saves (another port's, named by its folder).
     pub app_data: Option<PathBuf>,
     /// This launcher's config folder: its `data` is Mandy 2's when the data folder is set elsewhere.
     pub launcher_base: Option<PathBuf>,
     /// The configured game folder: VODKA keeps its saves in its `data` when that folder exists.
     pub game_dir: Option<PathBuf>,
+    /// Folders whose `data*` folders (two levels) may hold saves: the game folder and its parent (ports that keep
+    /// `data` beside the game's exe), `C:\Mandy` and the install folder saved in the config.
+    pub nearby: Vec<PathBuf>,
     /// Looked through a few levels down for `data` folders beside an older leonida.exe or launcher.
     pub roots: Vec<PathBuf>,
 }
 
 impl SaveSearch {
-    /// This PC's folders: the environment's, Documents, Desktop and Downloads (OneDrive's too) and every drive's root.
-    pub fn of_this_pc(launcher_base: Option<PathBuf>, game_dir: Option<PathBuf>) -> Self {
+    /// This PC's folders: the environment's, the game's, Mandy's install folders, Documents, Desktop and Downloads
+    /// (OneDrive's too) and every drive's root.
+    pub fn of_this_pc(launcher_base: Option<PathBuf>, game_dir: Option<PathBuf>, install_dir: Option<PathBuf>) -> Self {
         let env_dir = |key| std::env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let game_dir = game_dir.filter(|dir| dir.is_absolute());
         let mut roots = Vec::new();
         if let Some(home) = env_dir("USERPROFILE") {
             for sub in ["Documents", "Desktop", "Downloads", "OneDrive/Documents", "OneDrive/Desktop"] {
@@ -761,17 +767,26 @@ impl SaveSearch {
                 roots.push(drive);
             }
         }
+        let system_drive = env_dir("SystemDrive").unwrap_or_else(|| PathBuf::from("C:"));
+        let mut nearby: Vec<PathBuf> = Vec::new();
+        if let Some(game) = &game_dir {
+            nearby.push(game.clone());
+            nearby.extend(game.parent().filter(|p| p.parent().is_some()).map(Path::to_owned));
+        }
+        nearby.push(PathBuf::from(format!("{}\\", system_drive.display())).join(crate::selfinstall::FOLDER_NAME));
+        nearby.extend(install_dir.filter(|dir| dir.is_absolute()));
         Self {
             local_app_data: env_dir("LOCALAPPDATA"),
             app_data: env_dir("APPDATA"),
             launcher_base,
-            game_dir: game_dir.filter(|dir| dir.is_absolute()),
+            game_dir,
+            nearby,
             roots,
         }
     }
 
     /// The folders that may hold a `7952987A\saves` (a `data` folder), with the kind and label they are shown with;
-    /// the named places first, so they keep their name when the disk walk finds them again.
+    /// the named places first, so they keep their name when a walk finds them again.
     fn candidates(&self) -> Vec<(PathBuf, SaveKind, String)> {
         let mut out = Vec::new();
         if let Some(local) = &self.local_app_data {
@@ -786,29 +801,42 @@ impl SaveSearch {
         if let Some(base) = &self.launcher_base {
             out.push((base.join("data"), SaveKind::Mandy2, String::new()));
         }
-        if let Some(local) = &self.local_app_data {
-            out.push((local.join("leonida").join("data"), SaveKind::Folder, folder_label(&local.join("leonida").join("data"))));
-            for entry in fs::read_dir(local).into_iter().flatten().flatten() {
-                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                if !(name.contains("leonida") || name.contains("americas") || name.contains("gta")) {
-                    continue;
-                }
-                for sub in fs::read_dir(entry.path()).into_iter().flatten().flatten() {
-                    let data = sub.path().join("data");
-                    out.push((data.clone(), SaveKind::Folder, folder_label(&data)));
-                    for deeper in fs::read_dir(sub.path()).into_iter().flatten().flatten() {
-                        let data = deeper.path().join("data");
-                        out.push((data.clone(), SaveKind::Folder, folder_label(&data)));
-                    }
-                }
+        for dir in self.nearby.iter().flat_map(|dir| data_folders(dir)) {
+            let label = folder_label(&dir);
+            out.push((dir, SaveKind::Folder, label));
+        }
+        for root in self.app_data.iter().chain(&self.local_app_data) {
+            for dir in walk_for_saves(std::slice::from_ref(root), APP_FOLDERS_PER_ROOT, skip_in_app_data) {
+                let label = app_label(root, &dir);
+                out.push((dir, SaveKind::Folder, label));
             }
         }
-        for dir in walk_for_saves(&self.roots) {
+        for dir in walk_for_saves(&self.roots, FOLDERS_PER_ROOT, |_| false) {
             let label = folder_label(&dir);
             out.push((dir, SaveKind::Folder, label));
         }
         out
     }
+}
+
+/// `dir`'s folders named `data*`, and those of its subfolders (two levels).
+fn data_folders(dir: &Path) -> Vec<PathBuf> {
+    let is_data = |name: &str| name.to_ascii_lowercase().starts_with("data");
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        if is_data(&entry.file_name().to_string_lossy()) {
+            out.push(entry.path());
+        }
+        for sub in fs::read_dir(entry.path()).into_iter().flatten().flatten() {
+            if is_data(&sub.file_name().to_string_lossy()) && sub.file_type().is_ok_and(|kind| kind.is_dir()) {
+                out.push(sub.path());
+            }
+        }
+    }
+    out
 }
 
 /// A data folder's name as shown: `data` is named by its parent (`Leonida-beta`), another name with it
@@ -824,12 +852,41 @@ fn folder_label(dir: &Path) -> String {
     }
 }
 
-/// The folders under `roots` that hold `7952987A\saves`, breadth first and bounded (depth, folders looked at in each
-/// root) so a search stays quick and one big root does not use up the others' share; the build, package and Windows
-/// folders and the inside of a git checkout are skipped, and a folder another root already walked is not walked again.
-fn walk_for_saves(roots: &[PathBuf]) -> Vec<PathBuf> {
+/// A data folder found under `%APPDATA%` or `%LOCALAPPDATA%`, named by its path there as it is on the disk, without a
+/// last `data`: `SomeApp`, `SomeApp\profile`.
+fn app_label(root: &Path, dir: &Path) -> String {
+    let mut parts: Vec<String> =
+        dir.strip_prefix(root).unwrap_or(dir).iter().map(|part| part.to_string_lossy().into_owned()).collect();
+    if parts.len() > 1 && parts.last().is_some_and(|last| last.eq_ignore_ascii_case("data")) {
+        parts.pop();
+    }
+    if parts.is_empty() { folder_label(dir) } else { parts.join("\\") }
+}
+
+/// Folders looked at under each root of the disks (Documents, a drive), and under `%APPDATA%` / `%LOCALAPPDATA%`.
+const FOLDERS_PER_ROOT: usize = 15_000;
+const APP_FOLDERS_PER_ROOT: usize = 12_000;
+
+/// The big folders of `%APPDATA%` / `%LOCALAPPDATA%` that never hold the game's saves: Windows', the browsers',
+/// the drivers', the package managers' and anything named like a cache.
+fn skip_in_app_data(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.contains("cache")
+        || matches!(
+            n.as_str(),
+            "microsoft" | "packages" | "temp" | "tmp" | "nvidia" | "nvidia corporation" | "amd" | "intel" | "crashdumps"
+                | "google" | "mozilla" | "bravesoftware" | "opera software" | "discord" | "npm" | "npm-cache" | "pnpm"
+                | "yarn" | "pip" | "nuget" | "squirrel" | "electron" | "jetbrains" | "docker" | "steam" | "logs"
+                | "comms" | "connecteddevicesplatform" | "d3dscache" | "virtualstore" | "webview" | "ebwebview"
+        )
+}
+
+/// The folders under `roots` that hold `7952987A\saves`, breadth first and bounded (depth, `per_root` folders looked
+/// at in each root) so a search stays quick and one big root does not use up the others' share; the build, package
+/// and Windows folders, the inside of a git checkout and what `skip_more` names are skipped, and a folder another root
+/// already walked is not walked again.
+fn walk_for_saves(roots: &[PathBuf], per_root: usize, skip_more: impl Fn(&str) -> bool) -> Vec<PathBuf> {
     const DEPTH: usize = 4;
-    const MAX_FOLDERS_PER_ROOT: usize = 15_000;
     let skip = |name: &str| {
         let n = name.to_ascii_lowercase();
         n.starts_with('$')
@@ -840,6 +897,7 @@ fn walk_for_saves(roots: &[PathBuf]) -> Vec<PathBuf> {
                     | "recovery" | "node_modules" | "target" | "perflogs" | "msocache" | "windowsapps"
             )
             || n == TITLE.to_ascii_lowercase()
+            || skip_more(name)
     };
     let mut seen = std::collections::HashSet::new();
     let mut found = Vec::new();
@@ -851,7 +909,7 @@ fn walk_for_saves(roots: &[PathBuf]) -> Vec<PathBuf> {
                 continue;
             }
             looked += 1;
-            if looked > MAX_FOLDERS_PER_ROOT {
+            if looked > per_root {
                 break;
             }
             if dir.join(TITLE).join("saves").is_dir() {
@@ -1158,6 +1216,7 @@ mod tests {
             app_data: Some(at("Roaming")),
             launcher_base: Some(at("Roaming/app.mandy.launcher")),
             game_dir: Some(at("Game")),
+            nearby: vec![at("Game"), at("Games"), at("C/Mandy")],
             roots: vec![at("Documents"), at("Documents/Leonida-beta"), at("D")],
         };
         let current = at("Mandy2/data");
@@ -1171,6 +1230,15 @@ mod tests {
         slot(&saves_in(&at("Documents/Leonida-beta/data")), "0001", 1_700_000_800);
         slot(&saves_in(&at("Documents/Leonida-beta/data-dada")), "0001", 1_700_000_400);
         slot(&saves_in(&at("D/Old/Larp/data")), "0001", 1_700_000_600);
+        // Another port's, in AppData: named by its folder.
+        slot(&saves_in(&at("Roaming/SomeOtherPort/data")), "0001", 1_700_000_850);
+        slot(&saves_in(&at("Local/Leonida/d3d12-x/data")), "0001", 1_700_000_250);
+        // Beside the game (its parent's subfolders) and in Mandy's install folder: their data* folders.
+        slot(&saves_in(&at("Games/Port/data2")), "0001", 1_700_000_450);
+        slot(&saves_in(&at("C/Mandy/data-old")), "0001", 1_700_000_350);
+        // Not taken in AppData: a browser's folder, a cache.
+        slot(&saves_in(&at("Roaming/Google/x/data")), "0001", 1_700_000_000);
+        slot(&saves_in(&at("Local/SomeCache/data")), "0001", 1_700_000_000);
         // Not taken: no SARC slot, a build folder, inside a git checkout, deeper than four levels.
         fs::create_dir_all(saves_in(&at("Documents/Empty/data")).join("0009000000000001")).unwrap();
         slot(&saves_in(&at("Documents/repo/target/data")), "0001", 1_700_000_000);
@@ -1186,12 +1254,16 @@ mod tests {
         assert_eq!(
             seen,
             [
+                (SaveKind::Folder, "SomeOtherPort", 1, 1_700_000_850),
                 (SaveKind::Folder, "Leonida-beta", 1, 1_700_000_800),
                 (SaveKind::Vodka, "", 2, 1_700_000_700),
                 (SaveKind::Folder, "Larp", 1, 1_700_000_600),
                 (SaveKind::Mandy15, "", 1, 1_700_000_500),
+                (SaveKind::Folder, "Port\\data2", 1, 1_700_000_450),
                 (SaveKind::Folder, "Leonida-beta\\data-dada", 1, 1_700_000_400),
+                (SaveKind::Folder, "Mandy\\data-old", 1, 1_700_000_350),
                 (SaveKind::Vodka, "", 1, 1_700_000_300),
+                (SaveKind::Folder, "Leonida\\d3d12-x", 1, 1_700_000_250),
                 (SaveKind::Mandy2, "", 1, 1_700_000_200),
                 (SaveKind::MandyCopy, "", 1, 1_600_000_000),
             ]
@@ -1199,12 +1271,14 @@ mod tests {
         let copy = found.iter().find(|s| s.kind == SaveKind::MandyCopy).unwrap();
         assert_eq!(copy.copied, 1_700_000_000);
         assert_eq!(copy.saves_dir, current.join(TITLE).join("saves-backup-1700000000"));
-        assert_eq!(found[1].saves_dir, saves_in(&at("Roaming/app.skuza.vodka/data")));
+        assert_eq!(found[0].saves_dir, saves_in(&at("Roaming/SomeOtherPort/data")));
+        assert_eq!(found[2].saves_dir, saves_in(&at("Roaming/app.skuza.vodka/data")));
 
         // The chosen folder, given as the folder above `data`: listed once, under the name it was first found with.
         let again = find_saves(&current, Some(&at("Documents/Leonida-beta")), &search);
         assert_eq!(again.len(), found.len());
-        assert_eq!(again[0].kind, SaveKind::Folder);
+        assert!(again.iter().any(|s| s.kind == SaveKind::Folder && s.label == "Leonida-beta"));
+        assert!(again.iter().all(|s| s.kind != SaveKind::Chosen));
         // Given as Mandy's own folder: nothing more.
         assert_eq!(find_saves(&current, Some(&current), &search).len(), found.len());
     }
@@ -1246,14 +1320,23 @@ mod tests {
             .and_then(|b| fs::read(b.join("launcher-config.json")).ok())
             .and_then(|bytes| serde_json::from_slice(crate::settings::without_bom(&bytes)).ok());
         let game = config.as_ref().map(|c| c.paths.game_dir.clone());
+        let install = config.as_ref().map(|c| c.install_dir.clone()).filter(|d| !d.as_os_str().is_empty());
         let current = config.map(|c| c.paths.data_dir).unwrap_or_default();
-        for root in &SaveSearch::of_this_pc(None, None).roots {
+        let search = SaveSearch::of_this_pc(base, game, install);
+        let timed = |what: &str, roots: &[PathBuf], per_root: usize, skip: fn(&str) -> bool| {
             let t = std::time::Instant::now();
-            let n = walk_for_saves(std::slice::from_ref(root)).len();
-            println!("root {} : {n} found, {:.2} s", root.display(), t.elapsed().as_secs_f64());
+            let n = walk_for_saves(roots, per_root, skip).len();
+            println!("{what} {:?}: {n} found, {:.2} s", roots, t.elapsed().as_secs_f64());
+        };
+        for root in search.app_data.iter().chain(&search.local_app_data) {
+            timed("app", std::slice::from_ref(root), APP_FOLDERS_PER_ROOT, skip_in_app_data);
         }
+        for root in &search.roots {
+            timed("root", std::slice::from_ref(root), FOLDERS_PER_ROOT, |_| false);
+        }
+        println!("nearby {:?}", search.nearby);
         let started = std::time::Instant::now();
-        let found = find_saves(&current, None, &SaveSearch::of_this_pc(base, game));
+        let found = find_saves(&current, None, &search);
         println!("current: {} ({:.1} s)", current.display(), started.elapsed().as_secs_f64());
         for s in found {
             println!("{:?} {:?} slots={} newest={} copied={} {}", s.kind, s.label, s.slots, s.newest, s.copied, s.saves_dir.display());

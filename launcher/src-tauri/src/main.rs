@@ -478,9 +478,18 @@ async fn find_saves(
     game_dir: Option<PathBuf>,
     extra: Option<PathBuf>,
 ) -> Reply<Vec<pcsetup::SaveSource>> {
-    let search = pcsetup::SaveSearch::of_this_pc(Some(state.base.clone()), game_dir);
-    async_runtime::spawn_blocking(move || pcsetup::find_saves(&data_dir, extra.as_deref(), &search))
-        .await
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || {
+        // The install folder saved after a first install, read as it is (Config::load may write the file back).
+        let install_dir = fs::read(base.join("launcher-config.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Config>(settings::without_bom(&bytes)).ok())
+            .map(|config| config.install_dir)
+            .filter(|dir| !dir.as_os_str().is_empty());
+        let search = pcsetup::SaveSearch::of_this_pc(Some(base), game_dir, install_dir);
+        pcsetup::find_saves(&data_dir, extra.as_deref(), &search)
+    })
+    .await
         .map_err(|error| error.to_string())
 }
 
