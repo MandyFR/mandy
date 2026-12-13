@@ -1,44 +1,42 @@
-## Summary
-<!-- Briefly explain what this PR fixes or improves and link any related issue(s), e.g. Fixes #123 -->
+Claimed in the coordination issue as: <!-- the item ID from the open "Coordinating who works on what" issue, or a
+     link to your claim (CONTRIBUTING.md) -->
 
-## Should This Land? (Required — see `AGENTS.md` §3)
-- **Linked issue & reproduction:** *(Fixes #... / Addresses #... — how did you reproduce the bug or profile the bottleneck on current `main`? Blind "fix X" / "optimize CPU" PRs without a repro or profiler trace will be parked/declined)*
-- **Why this is the simplest fix (no bloat):** *(Why is this needed, and why isn't it overengineered or solvable with a smaller targeted change?)*
-- **Project Goal (`goal:*`):** *(shader-compile-speed / pipeline-caching / stability-crashes / frame-pacing-perf / visual-accuracy / amd-linux-parity / input-audio-ux / security-ci)*
-- **Net cost:** *(approx. lines changed, any new hot-path work, or `unsafe`)*
-- **New `LEONIDA_*` env vars / settings:** *(None — OR name each new flag and state the plan to make it default or remove it)*
-- **Overlapping open PRs:** *(None — OR list related/competing PR numbers and how this fits/supersedes them)*
+Depends on: <!-- #N for every pull request this one builds on or conflicts with; delete the line if none -->
 
-## Root Cause / Motivation
-<!-- For bug fixes: what exact code path, D3D12/Vulkan spec rule, or driver behavior caused the bug? -->
+Fixes: <!-- #N for each issue this closes; delete the line if none -->
 
-## Shader / Pipeline Cache Impact
-<!-- Check ONE — required for release milestone batching -->
-- [ ] **NONE** — does not modify `crates/leonida-shader/`, `shaders/`, `crates/leonida-gpu/src/shader_cache.rs`, or blob keys (eligible for the active `Cache: NONE` milestone)
-- [ ] **PARTIAL** — changes specific shaders or replacement shaders only
-- [ ] **FULL** — changes shader translation or cache layout globally (batched into the active `Cache: FULL` milestone)
+### What and why
 
-## Before / After Evidence (Required for `perf`, `shader`, or `gpu` PRs)
-<!-- Unmeasured perf claims or speculative shader/RT rewrites will be held until evidence is attached -->
-- **Measured impact:** *(e.g., `leonida translate --jobs 8` wall time before vs after, DXIL byte delta, FPS / frame-time p99, or VRAM/RAM delta)*
-- **Shader / GPU spec check:** *(for `leonida-shader/` or `leonida-gpu/`: confirm wave32 NVIDIA + wave64 AMD impact, D3D12 Debug Layer / Vulkan validation / DRED status)*
+<!-- What this changes and the problem it solves. For a bug: the code path, D3D12 rule or driver behaviour that
+     caused it, and how you reproduced it on current `beta`. Why this is the simplest fix. -->
 
-## Target Track & Risk Scope
-- [ ] Safe for **Windows NVIDIA [Stable]** (`main`)
-- [ ] AMD-specific (vendor-gated or targets `amd-test`)
-- [ ] Linux / Proton-specific (gated behind `on_wine()` or `linux/` scripts)
+### New switches
 
-## Testing & Verification
-<!-- Be honest about what you actually ran — do not check boxes you deferred to CI -->
-- [ ] New regression / unit test added covering the fixed edge case or invariant
-- [ ] `cargo test --workspace` passes (`0` failed)
-- [ ] `cargo check --workspace --features diagnostics` passes
-- [ ] `cargo build --release -p leonida` succeeds
-- [ ] Tested in-game on hardware: *(list GPU, driver, OS, profile — or explicitly state "unit-tested only")*
+<!-- None, or each new LEONIDA_* variable or settings line, with its line in docs/environment-variables.md and the
+     plan to make it the default or remove it. -->
 
-## PR Quality & Hygiene Checklist
-- [ ] Focused on **one** clear fix or feature (no unrelated refactors, mega-PR bundles, or unreviewed AI dumps)
-- [ ] Every changed line reviewed by the author; no duplicate dependencies or broken `locales/*.json`
-- [ ] No binary files (`.exe`, `.dll`, `.pdb`), copyrighted game assets, dumps, or third-party repack links
-- [ ] Any `linux/*.sh` / `linux/*.env` edits use pure **LF** line endings
-- [ ] Preserves native Windows PSO blob scoping in `crates/leonida-gpu/src/pipeline/blobs.rs` (PR #376)
+### Shader / pipeline cache impact
+
+<!-- Check one (docs/releases.md says what each means). -->
+- [ ] **NONE**: does not change `crates/leonida-shader/`, `shaders/`, `crates/leonida-gpu/src/shader_cache.rs` or
+      what a pipeline's key is made of
+- [ ] **PARTIAL**: some shaders or pipelines are translated or compiled again
+- [ ] **FULL**: every player translates or compiles again
+
+### Tested
+
+<!-- What you ran (CONTRIBUTING.md, "Testing"), whether it ran in the game, and the test that fails without the change.
+     For a perf change: numbers before and after on the same PC, place and settings. -->
+
+GPUs tested: <!-- vendor, model, driver and Windows version of each card it ran on, or "unit-tested only" -->
+
+AI-assisted: <!-- no, or yes and which models (the reviewer included) -->
+
+### Checklist
+
+- [ ] Based on current `beta` and merges cleanly; one topic, follow-up work goes in a new pull request.
+- [ ] No game data, keys or decryption, including in logs, screenshots or reports quoted here
+      (`python -I tools/no-game-data/check_no_game_data.py` passes).
+- [ ] No binaries (`.exe`, `.dll`, `.pdb`, archives) and no proprietary SDK files.
+- [ ] Vendor-specific changes are gated (`is_amd()`, `on_wine()`) and leave NVIDIA on Windows as it was.
+- [ ] A launcher change (`launcher/`) has OreoFR's review or written OK.
