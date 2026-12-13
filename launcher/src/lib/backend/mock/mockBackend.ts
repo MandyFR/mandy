@@ -254,6 +254,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
           slots: 3,
           newest: 1_765_000_000,
           copied: 0,
+          title: 'Sample chapter',
         },
         {
           savesDir: 'C:\\Example\\Mandy15\\data\\7952987A\\saves',
@@ -262,6 +263,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
           slots: 2,
           newest: 1_764_000_000,
           copied: 0,
+          title: 'Sample prologue',
         },
         {
           savesDir: 'C:\\Example\\Mandy2\\data\\7952987A\\saves-backup-1763000000',
@@ -270,8 +272,11 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
           slots: 12,
           newest: 1_762_900_000,
           copied: 1_763_000_000,
+          title: null,
         },
       ]),
+    // Mandy holds saves already: the start's import notice stays away (a test answers 0 to see it).
+    ownStorySlots: () => Promise.resolve(1),
     importSaves: () => Promise.resolve('Imported 3 slots (sample).'),
     clearShaderCache: () => Promise.resolve(1234),
     copyInfo: () => Promise.resolve('Sample diagnostics text.'),

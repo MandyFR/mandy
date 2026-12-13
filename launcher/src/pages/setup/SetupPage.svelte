@@ -168,9 +168,10 @@
 
   <div class="side">
     <ThisPc />
+    <!-- Right under This PC: the import is seen without scrolling. -->
+    <SavesCard />
     <HelpCard />
     <GameFilesCard />
-    <SavesCard />
     <!-- More below: the column's last 20 px fade while it can still scroll down. A layer over the cards, not a mask on
          the column: a mask there turns off the cards' backdrop blur. -->
     <div class="more" aria-hidden="true"></div>

@@ -195,6 +195,8 @@
   "runtimes.notice.status_failed": "Der Runtime-Status konnte nicht gelesen werden.",
   "runtimes.progress.installing": "{id} wird installiert…",
   "runtimes.progress.preparing": "Wird vorbereitet…",
+  "saves.offer.open": "Spielstände zeigen",
+  "saves.offer.title": "Spielstände auf diesem PC gefunden: importieren?",
   "selfinstall.body": "Mandy installiert sich in {dir}, damit Updates und Verknüpfungen nicht von deinem Downloads-Ordner abhängen.",
   "selfinstall.choose": "Anderen Ordner wählen…",
   "selfinstall.done": "Mandy ist in {dir} installiert",

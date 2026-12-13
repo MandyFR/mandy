@@ -195,6 +195,8 @@
   "runtimes.notice.status_failed": "Não foi possível ler o status dos runtimes.",
   "runtimes.progress.installing": "Instalando {id}…",
   "runtimes.progress.preparing": "Preparando…",
+  "saves.offer.open": "Ver jogos salvos",
+  "saves.offer.title": "Jogos salvos encontrados neste PC: importá-los?",
   "selfinstall.body": "O Mandy instala-se em {dir} para que as atualizações e os atalhos não dependam da sua pasta Transferências.",
   "selfinstall.choose": "Escolher outra pasta…",
   "selfinstall.done": "O Mandy está instalado em {dir}",

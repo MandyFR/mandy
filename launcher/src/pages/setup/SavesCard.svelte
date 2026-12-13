@@ -15,7 +15,11 @@
   const chosen = $derived(saves.sources.find((source) => source.savesDir === selected) ?? null)
   const result = $derived(selected === null ? undefined : saves.results[selected])
 
+  let box = $state<HTMLElement>()
+
   onMount(() => {
+    // Opened from the start's notice: the card comes into view (it is near the top, a small window may still hide it).
+    if (saves.takeReveal()) box?.closest('section')?.scrollIntoView?.({ block: 'nearest' })
     void saves.find().finally(() => (searching = false))
   })
 
@@ -73,15 +77,21 @@
 </script>
 
 <Card title={t('setup.saves.title')}>
-  <div class="saves">
+  <div class="saves" bind:this={box}>
     <p class="intro">{t('setup.saves.intro')}</p>
     {#if saves.sources.length > 0}
       <div class="list" role="radiogroup" aria-label={t('setup.saves.list')}>
         {#each saves.sources as source (source.savesDir)}
-          <label class="src" class:on={selected === source.savesDir} title={source.savesDir}>
+          <label
+            class="src"
+            class:on={selected === source.savesDir}
+            title={source.title ? `${source.title}\n${source.savesDir}` : source.savesDir}
+          >
             <input type="radio" name="save-source" value={source.savesDir} bind:group={selected} />
             <span class="info">
-              <b>{name(source)}</b>
+              <span class="name">
+                <b>{name(source)}</b>{source.title ? ` · ${source.title}` : ''}
+              </span>
               <span>{tn('setup.saves.slots', source.slots)} · {format(source.newest, true)}</span>
               <span class="path">{shownFolder(source.savesDir)}</span>
             </span>
@@ -122,7 +132,9 @@
     flex-direction: column;
     gap: 2px;
     width: 100%;
-    max-height: 232px;
+    /* Two rows and a half (a row is about 63 px): a longer list scrolls on its own, the half row says so, and Import
+       stays in view under This PC at 1040 x 700. */
+    max-height: 158px;
     overflow-y: auto;
   }
   .src {
@@ -159,6 +171,9 @@
   .info b {
     color: var(--fg);
     font-size: var(--fs-control);
+  }
+  .name {
+    color: var(--fg);
   }
   .path {
     color: var(--sub);

@@ -60,6 +60,11 @@ export interface Config {
    * folder, or not installed yet.
    */
   installDir?: string
+  /**
+   * The start's notice "Saves found on this PC: import them?" was closed or used: not shown again. An older config
+   * without it reads false.
+   */
+  savesOffered?: boolean
 }
 
 /**
@@ -276,6 +281,8 @@ export interface SaveSource {
   newest: number
   /** When a `mandyCopy` was set aside, seconds since 1970; 0 otherwise. */
   copied: number
+  /** The title the game shows for the newest story save (read from its header), or null when it does not read. */
+  title: string | null
 }
 
 /** A file of the game folder that does not match the package's manifest (diagnostics.rs). */

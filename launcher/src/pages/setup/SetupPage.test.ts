@@ -909,11 +909,18 @@ describe('Saves', () => {
     slots: 1,
     newest: 1_765_000_000,
     copied: 0,
+    title: null,
     ...over,
   })
   const SOURCES: SaveSource[] = [
     source({ savesDir: 'C:\\Docs\\Leonida-old\\data\\7952987A\\saves', label: 'Leonida-old', slots: 3 }),
-    source({ savesDir: 'C:\\Local\\Leonida\\d3d12\\data\\7952987A\\saves', kind: 'mandy15', label: '', slots: 2 }),
+    source({
+      savesDir: 'C:\\Local\\Leonida\\d3d12\\data\\7952987A\\saves',
+      kind: 'mandy15',
+      label: '',
+      slots: 2,
+      title: 'Sample chapter one',
+    }),
     source({ savesDir: 'C:\\Roaming\\app.skuza.vodka\\data\\7952987A\\saves', kind: 'vodka', label: '' }),
     source({
       savesDir: 'C:\\Mandy\\data\\7952987A\\saves-backup-1765000000',
@@ -935,6 +942,13 @@ describe('Saves', () => {
     expect(within(list).getByRole('radio', { name: /^Mandy 2, copy of / })).toBeInTheDocument()
     expect(list).toHaveTextContent('3 saves · ')
     expect(list).toHaveTextContent('2 saves · ')
+    // The newest story save's title, when its header reads: beside its source's name.
+    expect(within(list).getByRole('radio', { name: /^Mandy 1\.5 · Sample chapter one/ })).toBeInTheDocument()
+    expect(
+      within(list)
+        .getByRole('radio', { name: /^Leonida-old/ })
+        .closest('label'),
+    ).not.toHaveTextContent(' · Sample')
     expect(card()).not.toHaveTextContent(/beta/i)
     // Nothing chosen yet: Import waits for a row.
     expect(within(card()).getByRole('button', { name: 'Import' })).toBeDisabled()
@@ -952,6 +966,13 @@ describe('Saves', () => {
     await waitFor(() => expect(card()).toHaveTextContent('Imported 3 slots (sample).'))
     // Looked again afterwards: Mandy's previous saves are now a copy to list.
     await waitFor(() => expect(t.calls.findSaves?.length).toBeGreaterThanOrEqual(2))
+  })
+
+  test('the card comes right under This PC, before the help and the game files', async () => {
+    await openSetup({ commands: { findSaves: () => Promise.resolve(SOURCES) } })
+    const titles = [...document.querySelectorAll('.side section h3')].map((h) => h.textContent)
+    expect(titles.indexOf('Import saves?')).toBe(1)
+    expect(titles.indexOf('Import saves?')).toBeLessThan(titles.indexOf('Game files'))
   })
 
   test('with nothing found it says so', async () => {

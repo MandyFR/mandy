@@ -2,6 +2,7 @@
   import { untrack } from 'svelte'
   import type { SettingsTabId } from '../lib/settings/layout'
   import { provideNavigate, provideStores } from '../lib/state/context'
+  import { offerSaves } from '../lib/state/savesOffer'
   import { takeFirstSetupVisit } from '../lib/state/setupSeen'
   import type { Stores } from '../lib/state/stores'
   import { zoomFor } from '../lib/state/zoom'
@@ -52,6 +53,24 @@
     if (introing || welcome) return
     untrack(() => {
       if (takeFirstSetupVisit()) navigate('setup')
+    })
+  })
+
+  // Saves found on this PC while Mandy has none: a notice offers the import once (`savesOffered`), never over the
+  // install box, the shortcuts question or the welcome, nor during the intro.
+  let savesOffer = false
+  $effect(() => {
+    if (savesOffer || introing || stores.selfInstall.shown || !stores.settings.config.shortcutsAsked) return
+    if (stores.screen === 'first-run') return
+    savesOffer = true
+    untrack(() => {
+      void offerSaves({
+        commands: stores.commands,
+        saves: stores.saves,
+        settings: stores.settings,
+        notices: stores.notices,
+        open: () => navigate('setup'),
+      })
     })
   })
 

@@ -126,6 +126,12 @@ const rows: Row[] = [
     args: { dataDir: 'data', gameDir: 'game', extra: 'extra' },
   },
   {
+    method: 'ownStorySlots',
+    run: (c) => c.ownStorySlots('data'),
+    command: 'own_story_slots',
+    args: { dataDir: 'data' },
+  },
+  {
     method: 'importSaves',
     run: (c) => c.importSaves('src', 'data'),
     command: 'import_saves',
@@ -198,7 +204,7 @@ describe('commands', () => {
   test('the table covers every command exactly once', () => {
     expect(rows.map((r) => r.command).sort()).toEqual([...COMMAND_NAMES].sort())
     expect(new Set(rows.map((r) => r.method)).size).toBe(rows.length)
-    expect(COMMAND_NAMES).toHaveLength(38)
+    expect(COMMAND_NAMES).toHaveLength(39)
   })
 
   test.each(rows)('$method sends $command with the exact arguments', async (row) => {

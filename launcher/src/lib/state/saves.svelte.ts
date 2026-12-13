@@ -19,6 +19,8 @@ export class SavesStore {
   #extra: string | null = null
   /** The newest search: an older one's answer is dropped. */
   #request = 0
+  /** The start's notice asked to bring the import card into view when PC SETUP opens. */
+  #reveal = false
   readonly #deps: SavesDeps
 
   constructor(deps: SavesDeps) {
@@ -42,6 +44,18 @@ export class SavesStore {
   /** What each import answered (Rust's text, or its message when it failed), by source. */
   get results(): Readonly<Record<string, { text: string; failed: boolean }>> {
     return this.#results
+  }
+
+  /** Asks the import card to come into view the next time it shows (the start's notice opened PC SETUP for it). */
+  requestReveal(): void {
+    this.#reveal = true
+  }
+
+  /** Whether the card was asked to come into view; the ask is used up. */
+  takeReveal(): boolean {
+    const reveal = this.#reveal
+    this.#reveal = false
+    return reveal
   }
 
   /** Looks for saves on this PC and in `extra` (kept for the next searches); only the newest search counts. */

@@ -195,6 +195,8 @@
   "runtimes.notice.status_failed": "Could not read the runtime status.",
   "runtimes.progress.installing": "Installing {id}…",
   "runtimes.progress.preparing": "Preparing…",
+  "saves.offer.open": "Show saves",
+  "saves.offer.title": "Saves found on this PC: import them?",
   "selfinstall.body": "Mandy installs itself in {dir} so updates and shortcuts don't depend on your Downloads folder.",
   "selfinstall.choose": "Choose another folder…",
   "selfinstall.done": "Mandy is installed in {dir}",
