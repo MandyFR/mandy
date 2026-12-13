@@ -17597,7 +17597,12 @@ mod legacy_mul_tests {
             for &a in v.iter().filter(|&&a| plus_normal(a)) {
                 for &b in v.iter().filter(|&&b| sign_of(b).no_minus_zero).step_by(2) {
                     for &c in v.iter().step_by(5) {
-                        assert_eq!(fadd(m, fmul(m, a, b), c), fadd(m, tested(m, a, b), c));
+                        // (The products are the same bits; which NaN a sum of two NaNs gives is
+                        // the order of its operands, which neither Rust nor the card fixes: an
+                        // optimized build swaps them. Any NaN is the same NaN here.)
+                        let (want, got) = (fadd(m, fmul(m, a, b), c), fadd(m, tested(m, a, b), c));
+                        let nan = |x: u32| f32::from_bits(x).is_nan();
+                        assert!(want == got || (nan(want) && nan(got)), "{want:#010x} {got:#010x}");
                     }
                 }
             }
