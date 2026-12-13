@@ -736,7 +736,7 @@ describe('the frame generation stack', () => {
 })
 
 describe('the Upscaling callout', () => {
-  test('names the card, and Apply sets the DLSS setup (the legacy best preset) with the MFG Unlocker for an RTX 30', async () => {
+  test('names the card, and Apply sets the DLSS setup (the legacy best preset) with the MFG Unlocker', async () => {
     await open({ tab: /^Upscaling/, gpu: 'NVIDIA GeForce RTX 3090' })
     expect(await screen.findByText('Best setup for NVIDIA GeForce RTX 3090:')).toBeInTheDocument()
     expect(screen.getByText('DLSS Quality with DLSS frame generation 2×.')).toBeInTheDocument()
@@ -767,6 +767,37 @@ describe('the Upscaling callout', () => {
       ['frame_generator', 'fsr'],
     ])
     expect(setLaunch).not.toHaveBeenCalled()
+  })
+
+  test('on an RTX 4070 Laptop 8 GB it is the same DLSS setup with the MFG Unlocker, set on the click only', async () => {
+    const setLaunch = vi.fn()
+    await open({ tab: /^Upscaling/, gpu: 'NVIDIA GeForce RTX 4070 Laptop GPU' })
+    expect(await screen.findByText('Best setup for NVIDIA GeForce RTX 4070 Laptop GPU:')).toBeInTheDocument()
+    const setValue = vi.spyOn(stores.settings, 'setValue')
+    vi.spyOn(stores.settings, 'setLaunch').mockImplementation(setLaunch)
+    expect(setValue).not.toHaveBeenCalled()
+    expect(setLaunch).not.toHaveBeenCalled()
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Apply' }))
+    expect(setLaunch.mock.calls).toEqual([['useMfgUnlocker', true]])
+    expect(setValue.mock.calls).toEqual([
+      ['upscaler', 'dlss'],
+      ['upscaler_mode', 'quality'],
+      ['frame_generation', '2x'],
+      ['frame_generator', 'dlss'],
+      ['reflex', 'on'],
+    ])
+  })
+
+  test('a card whose name is not known offers the FSR setup', async () => {
+    await open({
+      tab: /^Upscaling/,
+      commands: { hardwareInfo: async () => ({ gpu: null, vramBytes: null, logicalCores: 16, os: 'Windows 11' }) },
+    })
+    expect(await screen.findByText('FSR Quality with FSR frame generation 2×.')).toBeInTheDocument()
+    const setLaunch = vi.spyOn(stores.settings, 'setLaunch')
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Apply' }))
+    expect(setLaunch).not.toHaveBeenCalled()
+    expect(stores.settings.values.frame_generator).toBe('fsr')
   })
 
   test('other tabs have no callout', async () => {

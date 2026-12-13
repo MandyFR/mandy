@@ -24,20 +24,13 @@ function baseName(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop() ?? path
 }
 
-/**
- * Mirrors `pcsetup::recommended_preset` (Rust): console, texture detail and upscaler mode by video memory. From 12 GB,
- * Series X with the upscaler in Quality (rendered at 2/3 of the output, as on the console); between 11 and 12 GB,
- * nothing. "default" leaves a part as it is.
- */
-export function recommendedPreset(
-  hardware: Hardware | null,
-): { console: string; texture: string; upscalerMode: string } | null {
+/** Mirrors `pcsetup::recommended_preset` (Rust): console and texture detail by video memory. */
+function recommendedPreset(hardware: Hardware | null): { console: string; texture: string } | null {
   const gb = (hardware?.vramBytes ?? 0) / 2 ** 30
   if (gb <= 0) return null
-  if (gb < 7) return { console: 'series-s', texture: '2 levels down', upscalerMode: 'default' }
-  if (gb < 11) return { console: 'series-s', texture: 'default', upscalerMode: 'default' }
-  if (gb < 12) return null
-  return { console: 'series-x', texture: 'default', upscalerMode: 'quality' }
+  if (gb < 7) return { console: 'series-s', texture: '2 levels down' }
+  if (gb < 11) return { console: 'series-s', texture: 'default' }
+  return null
 }
 
 /** The page's own links are not fixes: "Fix all" leaves them to their buttons. */
@@ -118,12 +111,7 @@ export class SetupStore {
   async #read(): Promise<void> {
     try {
       const { config, values } = this.#deps.settings
-      this.#checks = await this.#deps.commands.pcChecks(
-        config,
-        config.launch.console,
-        values.texture_detail ?? '',
-        values.upscaler_mode ?? '',
-      )
+      this.#checks = await this.#deps.commands.pcChecks(config, config.launch.console, values.texture_detail ?? '')
     } catch (error) {
       this.#deps.notify({ tone: 'error', title: t('setup.notice.checks_failed'), body: messageOf(error) })
     }
@@ -227,17 +215,10 @@ export class SetupStore {
       const preset = recommendedPreset(this.#deps.hardware())
       if (preset) {
         if (settings.config.launch.console !== preset.console) settings.setLaunch('console', preset.console)
-        let written = false
         if (preset.texture !== 'default' && settings.values.texture_detail !== preset.texture) {
           settings.setValue('texture_detail', preset.texture)
-          written = true
+          await settings.flush()
         }
-        // Only here, on Apply: a player who set another mode keeps it until they click.
-        if (preset.upscalerMode !== 'default' && settings.values.upscaler_mode !== preset.upscalerMode) {
-          settings.setValue('upscaler_mode', preset.upscalerMode)
-          written = true
-        }
-        if (written) await settings.flush()
       }
       return t('setup.notice.preset_applied')
     }
