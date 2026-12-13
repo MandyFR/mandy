@@ -43,7 +43,6 @@ const defaultLaunch: LaunchOptions = {
   useMfgUnlocker: false,
   mfgUnlocker: '',
   dlssNr: false,
-  dlssNrStrength: 'default',
   displayMode: 'default',
   hdr: 'default',
   advanced: '',
@@ -555,7 +554,6 @@ describe('DLSS 5 (Neural Rendering)', () => {
 
   test('off by default', () => {
     expect(defaultLaunch.dlssNr).toBe(false)
-    expect(defaultLaunch.dlssNrStrength).toBe('default')
   })
 
   test('the frame generation warning holds only with both on', () => {

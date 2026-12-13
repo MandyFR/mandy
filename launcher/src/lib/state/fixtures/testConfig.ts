@@ -19,7 +19,6 @@ export const TEST_LAUNCH: LaunchOptions = {
   useMfgUnlocker: false,
   mfgUnlocker: '',
   dlssNr: false,
-  dlssNrStrength: 'default',
   displayMode: 'default',
   hdr: 'default',
   advanced: '',

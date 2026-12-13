@@ -5,14 +5,13 @@
   import { messageOf } from '../../lib/util'
   import { useStores } from '../../lib/state/context'
   import Button from '../../lib/ui/Button.svelte'
-  import Segmented from '../../lib/ui/Segmented.svelte'
   import Switch from '../../lib/ui/Switch.svelte'
   import { useTouch } from './saveContext'
 
   /**
    * DLSS 5 (Neural Rendering): offered on a GeForce RTX 50 only, off by default. On, PLAY passes LEONIDA_DLSS_NR=1 and the
    * folder of NVIDIA's nvngx_dlssnr.dll (the `dlss-nr` runtime), which the player downloads here with a click, from
-   * NVIDIA's RTX Remix release; never by itself.
+   * NVIDIA's RTX Remix release; never by itself. No strength choice: the game's own defaults stay.
    */
   const { hardware, runtimes, settings, commands, notices } = useStores()
   const touch = useTouch()
@@ -28,11 +27,6 @@
 
   function setOn(on: boolean): void {
     settings.setLaunch('dlssNr', on)
-    touch()
-  }
-
-  function setStrength(value: string): void {
-    settings.setLaunch('dlssNrStrength', value)
     touch()
   }
 
@@ -55,31 +49,6 @@
       </div>
       <div class="ctl">
         <Switch label={t('settings.upscaling.dlssNr.label')} checked={launch.dlssNr} onchange={setOn} />
-      </div>
-    </div>
-    <div
-      class="row"
-      class:mod={launch.dlssNrStrength !== 'default'}
-      class:dim={!launch.dlssNr}
-      data-row="dlssNrStrength"
-      data-dimmed={launch.dlssNr ? undefined : 'true'}
-    >
-      <div class="l">
-        <b>{t('settings.upscaling.dlssNrStrength.label')}</b>
-        <span>
-          {launch.dlssNr ? t('settings.upscaling.dlssNrStrength.hint') : t('settings.upscaling.dlssNrStrength.off')}
-        </span>
-      </div>
-      <div class="ctl" inert={!launch.dlssNr}>
-        <Segmented
-          label={t('settings.upscaling.dlssNrStrength.label')}
-          options={[
-            { value: 'default', label: t('settings.upscaling.dlssNrStrength.option.default') },
-            { value: 'strong', label: t('settings.upscaling.dlssNrStrength.option.strong') },
-          ]}
-          value={launch.dlssNrStrength}
-          onchange={setStrength}
-        />
       </div>
     </div>
     {#if withFrameGeneration}
@@ -163,11 +132,6 @@
     height: 6px;
     border-radius: var(--r-round);
     background: var(--pink);
-  }
-  .row.dim .l,
-  .row.dim .ctl {
-    opacity: var(--dim-opacity);
-    pointer-events: none;
   }
   .warn {
     margin: 6px 0;

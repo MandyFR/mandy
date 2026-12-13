@@ -444,7 +444,7 @@ pub fn info_text(version: &str, pc: &PcFacts, config: &Config, values: &Values, 
         lines.push("MFG Unlocker: on".to_owned());
     }
     if launch.dlss_nr {
-        lines.push(format!("DLSS 5 (Neural Rendering): on ({})", launch.dlss_nr_strength));
+        lines.push("DLSS 5 (Neural Rendering): on".to_owned());
     }
     let (advanced, _) = process::parse_advanced(&launch.advanced);
     if !advanced.is_empty() {

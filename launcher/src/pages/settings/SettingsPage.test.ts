@@ -934,10 +934,14 @@ describe('DLSS 5 (Neural Rendering)', () => {
     await openNr('NVIDIA GeForce RTX 5090')
     const section = await screen.findByTestId('dlss-nr-section')
     expect(stores.settings.config.launch.dlssNr).toBe(false)
-    expect(stores.settings.config.launch.dlssNrStrength).toBe('default')
+    expect(within(section).getByText(/About 3\.4 ms per frame on an RTX 5090 in 4K/)).toBeInTheDocument()
     expect(
-      within(section).getByText(/About 3\.4 ms per frame on an RTX 5090 in 4K, and about 1 GB/),
+      within(section).getByText(/about −10 fps there \(55\.4 → 45\.8\) and −9\.5 fps on an RTX 5070 Ti/),
     ).toBeInTheDocument()
+    expect(within(section).getByText(/About 1 GB of graphics memory/)).toBeInTheDocument()
+    // Only a switch: no strength to choose.
+    expect(within(section).queryByRole('radio')).not.toBeInTheDocument()
+    expect(within(section).queryByText(/Strong/)).not.toBeInTheDocument()
     expect(within(section).getByText(/Not tested with frame generation yet/)).toBeInTheDocument()
     expect(within(section).getByText(/557 MB to download, 254 MB kept/)).toBeInTheDocument()
     expect(
@@ -945,14 +949,10 @@ describe('DLSS 5 (Neural Rendering)', () => {
     ).toBeInTheDocument()
     await waitFor(() => expect(stores.runtimes.checked).toBe(true))
     expect(handle.calls.installRuntimes ?? []).toHaveLength(0)
-    // The strength waits for the switch.
-    expect(section.querySelector('[data-row="dlssNrStrength"]')).toHaveAttribute('data-dimmed', 'true')
 
     const user = userEvent.setup()
     await user.click(within(section).getByRole('switch', { name: 'DLSS 5 (Neural Rendering)' }))
     expect(stores.settings.config.launch.dlssNr).toBe(true)
-    await user.click(within(section).getByRole('radio', { name: 'Strong' }))
-    expect(stores.settings.config.launch.dlssNrStrength).toBe('strong')
 
     await user.click(within(section).getByRole('button', { name: 'Download (557 MB)' }))
     await waitFor(() => expect(handle.calls.installRuntimes).toHaveLength(1))

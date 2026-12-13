@@ -87,7 +87,6 @@ const defaultLaunch: LaunchOptions = {
   useMfgUnlocker: false,
   mfgUnlocker: '',
   dlssNr: false,
-  dlssNrStrength: 'default',
   displayMode: 'default',
   hdr: 'default',
   advanced: '',

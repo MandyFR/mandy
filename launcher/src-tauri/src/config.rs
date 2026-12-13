@@ -57,10 +57,8 @@ pub struct LaunchOptions {
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
     /// DLSS 5 (Neural Rendering), GeForce RTX 50 only: LEONIDA_DLSS_NR=1 and LEONIDA_DLSS_NR_DIR when on, nothing
-    /// when off (the game's own default, off).
+    /// when off (the game's own default, off). The strengths stay the game's own.
     pub dlss_nr: bool,
-    /// "default" (the game's own strengths) or "strong" (LEONIDA_DLSS_NR_INTENSITY, _TONE, _STRUCTURE and _SKIN at 1).
-    pub dlss_nr_strength: String,
     /// "default" (the game's own choice: F1, Alt+Enter), "borderless" or "windowed": LEONIDA_DISPLAY_MODE.
     pub display_mode: String,
     /// "default" (the game decides), "on" or "off": LEONIDA_HDR.
@@ -91,7 +89,6 @@ impl Default for LaunchOptions {
             use_mfg_unlocker: false,
             mfg_unlocker: PathBuf::new(),
             dlss_nr: false,
-            dlss_nr_strength: DEFAULT.into(),
             display_mode: DEFAULT.into(),
             hdr: DEFAULT.into(),
             advanced: String::new(),
@@ -260,10 +257,6 @@ impl Config {
         ensure!(
             matches!(options.hdr.as_str(), "default" | "on" | "off"),
             "Choose an HDR mode"
-        );
-        ensure!(
-            matches!(options.dlss_nr_strength.as_str(), "default" | "strong"),
-            "Choose a DLSS 5 strength"
         );
         ensure!(
             options.mip_bias.is_none_or(f32::is_finite),
