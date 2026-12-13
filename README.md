@@ -1,11 +1,11 @@
 <h1 align="center">
   <br>
   <a>
-  <img src="assets/logo.svg" alt="Leonida Continued" width="200">
+  <img src="https://clearfieldswimming.com/leonida/mandy/raw/branch/beta/launcher/src/assets/logo/mandy-logo-full.svg" alt="Mandy" width="200">
 </a>
 
   <br>
-  <b>Leonida Continued</b>
+  <b>Mandy</b>
   <br>
 </h1>
 
@@ -13,11 +13,13 @@
 </h4>
 
 <p align="center">
-  <a href="docs/i18n/README.md">Other languages</a> |
   <a href="#where-it-stands">Status</a> |
   <a href="#playing-it">Playing it</a> |
+  <a href="#installing-with-the-mandy-launcher">Installing</a> |
+  <a href="#in-the-game">In the game</a> |
+  <a href="#without-the-launcher">Without the launcher</a> |
   <a href="#known-problems">Known problems</a> |
-  <a href="#the-rest-of-the-repository">The rest of the repository</a> |
+  <a href="#how-it-fits-together">How it fits together</a> |
   <a href="#want-to-help">Want to help?</a> |
   <a href="#credits">Credits</a> |
   <a href="#license">License</a> |
@@ -25,292 +27,343 @@
   <a href="https://t.me/mandyport">Telegram</a>
 </p>
 
-Leonida runs the Xbox Series version of Grand Theft Auto VI on a Windows PC. The console's CPU is x86-64 like a
-PC's, so the game's own code is loaded and run natively; the console's system software is reimplemented, and its
-graphics programs are translated for the PC's graphics card. You load a save and play in the open world.
+**Mandy** runs the Xbox Series build of Grand Theft Auto VI natively on Windows, on Direct3D 12, from a copy the
+player supplies. The console's processor is x86-64 like a PC's, so the game's own code is loaded and run as it is;
+the console's system software is reimplemented, and its graphics programs are translated for the PC's graphics card.
+`leonida.exe` is that compatibility layer; the **Mandy launcher** (`mandy-launcher.exe` in the release archive) installs, configures, updates and
+starts it.
 
-The game is played on the **Direct3D 12 runtime in [`d3d12/`](d3d12/README.md)** (`leonida.exe`), which grew
-from [VIctory](https://github.com/Marvisak/VIctory) and its forks. It builds itself on your PC and translates the
-game's shaders itself: you need neither the large shader and asset build nor the second runtime described under
-[*The rest of the repository*](#the-rest-of-the-repository).
+This page describes **Mandy 2** (version 2.0.0 and later): the new launcher and the runtime it ships with.
+
+> [!NOTE]
+> Mandy 2 lives on the [`beta` branch](https://clearfieldswimming.com/leonida/mandy/src/branch/beta): get it from the [releases page](https://clearfieldswimming.com/leonida/mandy/releases/latest). This `main` branch still holds version 1.5 for a while, so that the earlier launcher can show its players the way to the new one.
 
 > [!IMPORTANT]
-> This repository **does not contain the game, keys or an executable**, and it does not explain how to get them. You
-> need your own copy, with its files already readable on disk. Nothing here decrypts or works around any protection,
-> and nothing goes online. Everything it creates (translated shaders, caches, extracted assets and your saves) comes
-> from your game and stays on your PC. Never share those files.
+> **This repository contains no game files, code or assets**, no keys and no executable of the game, and it does not
+> explain how to get them. You need your own copy, with its files already readable on disk. Nothing here decrypts or
+> works around any protection, and nothing connects to Xbox or Rockstar services. Everything Mandy creates from the
+> game (translated shaders, compiled pipelines, caches and your saves) comes from your copy and stays on your PC:
+> never share those files. Mandy is not affiliated with or endorsed by the game's publisher or by Microsoft.
 
 Discord: https://discord.gg/GrandTheftPC · Telegram: https://t.me/mandyport
 
-<a id="project-status"></a>
-
 ## Where it stands
 
-**Playable in the open world, at about half the frame rate of the console.** Measured by the maintainer on
-2026-11-28 (this project's own numbers, not quoted from another project):
+**Playable in the open world, below the goal of a steady 30 frames a second.** Version 2.0.0, as the project's
+testers found it on 2026-12-13.
 
 | | |
 |---|---|
-| PC | Ryzen 5 7600X (6 cores), GeForce RTX 4060 Ti 16 GB (driver 616.64), 32 GB of RAM, Windows 11 |
-| Settings | the defaults: Series X profile, 2560x1440 output, the game's own dynamic resolution (1080 to 1440 lines rendered) and its own upscaler |
-| Rendered frame rate | **16 to 18 frames a second** standing at the test save's spot on 2026-11-29 (median frame 57 to 60 ms in two series, about 10,500 draws a frame): the game's own dynamic resolution sits at its 1080-line floor there. Held at 1440 lines (`-Resolution 1440`) the same series took 66 to 68 ms (about 15 frames a second). The graphics card is busy about 92% of the frame, and the thread that hands the game's work to it about 56 ms: both have to fall for 30 |
-| With frame generation | on by default on RTX 40 and 50 cards: twice the frames are shown, held to 28 a second by NVIDIA Reflex and paced evenly. It looks smoother; the game still reacts at the rendered rate |
-| On AMD | Radeon RX 6800 (driver 32.0.21030.2001), 6 cores, 32 GB, the same Series X settings without frame generation, 2026-11-30: **14 to 16 frames a second walking downtown** (median frame 61 to 69 ms) and about 13 driving; the opening mission about 19. There the thread that hands the work to the card is the wall (about 50 ms of each frame) and the card waits on it about 20 to 30 ms a frame |
-| Goal | a steady 30 rendered frames a second at Series X settings. **Not reached yet**: the frame rate is what most of the work goes into |
-| What works | loading a save into the open world; walking, driving, the phone, the HUD, the map, the weapon wheel and the pause menu; sound; Xbox and PlayStation pads and keyboard and mouse, each with its own button prompts; saving |
-| Story | from testers' reports, 2026-11-30 to 2026-12-02: the opening and the first missions play. One run on an RTX 4070 played 1 h 36 min into the second chapter with `LEONIDA_D3D12_BACKGROUND=0` ([report](https://github.com/ProjectLeonida/mandy/issues/2821#issuecomment-7358970014)); one on a Radeon RX 6600 (Series S profile, `main` with local changes) finished a mission and saved its progress 66 minutes in ([report](https://github.com/ProjectLeonida/mandy/issues/2570#issuecomment-7295536756)). How far the story plays past that is not measured yet |
-| Session length | from the same reports: about an hour with no stop on that RX 6600, and 1 h 36 min on that RTX 4070. On NVIDIA cards under Windows, the card being removed (`0x887A0005`) was reported on RTX 30, 40 and 50 cards, 3 to 28 minutes in and twice after more than an hour ([#2821](https://github.com/ProjectLeonida/mandy/issues/2821), [#3068](https://github.com/ProjectLeonida/mandy/issues/3068)); those reports give the time to the stop, not how many sessions it stops. With `LEONIDA_D3D12_BACKGROUND=0`, which takes effect only in Windows Developer Mode (the log then shows `ok=true`), three testers, all with Developer Mode on, ran 30 to 96 minutes with no removal (RTX 4060 Laptop [report](https://github.com/ProjectLeonida/mandy/issues/2821#issuecomment-7352177565), RTX 4080 SUPER [report](https://github.com/ProjectLeonida/mandy/issues/2821#issuecomment-7356953828), RTX 4070 [report](https://github.com/ProjectLeonida/mandy/issues/2821#issuecomment-7358970014)); one of them saw noticeably more stutter with it. On one RTX 3090 the game's own hang watchdog ends the run 8 to 9.5 minutes in the world, after a stall on the card (three runs, [report](https://github.com/ProjectLeonida/mandy/issues/2570#issuecomment-7290796294)). How often a session crashes has not been counted across PCs |
-
-On 2026-11-27 the same spot measured 12 to 13 frames a second, and `main` of that morning about 10. Since then the
-heap's buffer spans are kept indexed as slots change (`LEONIDA_INDEX_HEAP_SPANS`, on by default since 2026-11-30):
-1.6 ms off the frame's median on the RTX 4060 Ti standing, and about 5 ms walking on the RX 6800.
+| First start | the shader preparation with an empty cache, measured on 2026-12-13: about 22 minutes on an RTX 3090 with an i9-13900K, about 92 minutes on an RTX 4060 with a 6-core Ryzen 5 3600 ([details](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/pipeline-recipes.md)). Later starts take seconds |
+| What works | loading a save into the open world; walking and driving; keyboard and mouse, Xbox and PlayStation pads, each with its own button prompts ([controls](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/controls-and-input.md)) |
+| Goal | a steady 30 rendered frames a second. **Not reached yet**: the frame rate is what most of the work goes into |
 
 ## Playing it
 
-> **Before you start.** By following these steps you agree to use only copies of
-> the program that you obtained lawfully, and you confirm that you own or are
-> otherwise authorised to use the copy you point this build at. The project does
-> not help you obtain it and does not support unlawfully obtained copies. If
-> that is not the case, do not continue.
+### Before you start
+
+By following these steps you agree to use only a copy of the game that you obtained lawfully, and you confirm that
+you own or are otherwise authorised to use the copy you point Mandy at. The project does not help you obtain it and
+does not support unlawfully obtained copies. If that is not the case, do not continue.
+
+Do not ask for, link to or distribute repackaged builds that bundle proprietary code, assets, keys or cracks: such a
+package is not this project, and problems it causes are out of scope. If you share a build, share this repository's
+source and let each player supply their own copy.
 
 ### What you need
 
-- **Your own copy** of the Xbox Series package, version 1.0.2.1, with its files readable on disk (the folder that
-  holds `game_scarlett_master.exe`).
-- **Windows 10 or 11, x64**, with a CPU that has AVX2.
-- **A Direct3D 12 graphics card with shader model 6.6 and mesh shaders**, NVIDIA or AMD. DLSS and frame generation
-  need an NVIDIA RTX card (frame generation an RTX 40 or 50).
-- **Git, [Rust](https://rustup.rs/)** (rustup installs the pinned toolchain, 1.98.1, by itself) and **Visual Studio
-  2022 Build Tools** with *Desktop development with C++*: the runtime is built on your PC the first time. Mandy Setup
-  installs the ones that are missing.
+- **Your own copy** of the Xbox Series package, **version 1.0.2.1**, with its files readable on disk: the folder that
+  holds `game_scarlett_master.exe`. The launcher can check every file of it against the package's sizes and SHA-256
+  (PC Setup, *Game files*).
+- **Windows 10 or 11, 64-bit.** The launcher installs Microsoft's Direct3D 12 Agility SDK runtime beside
+  `leonida.exe` by itself.
+- **A graphics card with hardware ray tracing: DirectX Raytracing (DXR) tier 1.1**, shader model 6.6 and mesh
+  shaders. A card with no DXR at all stops at start with exit code 78; a DXR 1.0 card (GTX 16 series) is not
+  supported either ([docs/troubleshooting-and-crashes.md](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/troubleshooting-and-crashes.md)). Mandy is tuned and
+  tested on **NVIDIA GeForce RTX** cards; the launcher's PC Setup page warns on other cards.
+- **Video memory** decides the console profile the launcher recommends (`launcher/src-tauri/src/pcsetup.rs`):
 
-### Installing it
+  | Video memory | Recommended |
+  |---|---|
+  | under 7 GB | Series S profile, textures two levels down |
+  | 7 to 10 GB | Series S profile |
+  | 11 GB and more | no recommendation |
 
-1. Download **`Mandy-Setup`** from the [Releases page](https://clearfieldswimming.com/leonida/mandy/releases/latest) and run
-   it. It is not signed, so Windows may say "Windows protected your PC": **More info**, then **Run anyway**.
-2. Click **Install**. It installs Git, Rust and the C++ Build Tools when they are missing, then the Mandy launcher
-   with a shortcut on the desktop and in the Start menu.
-3. Open Mandy and click **Download Mandy**: it fetches this repository with Git (no game files).
-4. On the Play page, pick the folder that holds `game_scarlett_master.exe` and press **PLAY**. On NVIDIA cards the
-   launcher fetches the files DLSS needs when they are missing.
+- **16 GB of RAM or more, and a Windows page file.** The game commits far more memory than most PCs have; with the
+  page file turned off it crashes. The PC Setup page checks both.
+- **Disk space** for the shader cache and the compiled pipelines, which the first start writes.
 
-The launcher keeps itself and the repository up to date from
-[clearfieldswimming.com/leonida/mandy](https://clearfieldswimming.com/leonida/mandy) (branch `main`; its Settings page can point
-it at another repository or branch). Uninstall it from Windows' installed apps.
+### Installing with the Mandy launcher
 
-### Starting it from the repository
+The [releases page](https://clearfieldswimming.com/leonida/mandy/releases/latest) offers two ways to the same
+install. The release lists the SHA-256 of its files (`SHA256SUMS.txt`): in PowerShell, for example,
+`Get-FileHash .\mandy-win64.zip -Algorithm SHA256`. The launcher is not signed: if Windows SmartScreen stops it,
+choose **More info**, then **Run anyway**.
 
-Without the installer, with Git, Rust, the C++ Build Tools and [Python 3.12+](https://www.python.org/downloads/)
-already installed:
+- **`Mandy.exe` alone.** Download it and run it. It is the launcher by itself: on its first start it offers to
+  install Mandy into `C:\Mandy` (or a `Mandy` folder where you choose, on another drive for example), then downloads the release's
+  `mandy-win64.zip`, checks it against the release's SHA-256, extracts it there and starts again from there.
+- **Or `mandy-win64.zip`.** Download it and **extract the whole archive** into a folder of its own (not into the
+  game's folder): `mandy-launcher.exe`, `leonida.exe`, the `shader-replace` folder and the other files must stay
+  together. Then run **`mandy-launcher.exe`**. On its first start it offers to install itself, with those files,
+  into `C:\Mandy` (or a `Mandy` folder where you choose) and starts again from there. Your saves and the shader
+  cache stay in the launcher's own folder under `AppData`, not in the install folder. Started from
+  inside the zip without extracting it, it asks you to extract the whole archive first.
 
-1. Download this repository: `git clone https://clearfieldswimming.com/leonida/mandy.git` (or the ZIP from its page).
-2. **NVIDIA cards:** double-click `d3d12\Get-NVIDIA-DLSS.cmd` once. It fetches the few NVIDIA files DLSS and frame
-   generation need (about 70 MB, from NVIDIA's own GitHub) into `d3d12\nvidia-sdk\`. Without them the game runs
-   all the same, without DLSS and frame generation.
-3. **Windows 10 only:** double-click `d3d12\Get-D3D12.cmd` once. Windows 10's own Direct3D 12 stops at shader model
-   6.5; this fetches Microsoft's newer runtime (the D3D12 Agility SDK) for the game to use.
-4. Double-click **`Launcher.bat`** and press PLAY (settings, mods, saves and tools are on its other pages:
-   [docs/launcher.md](docs/launcher.md)). Or from PowerShell:
+Either way you end with the same install, and what follows is the same.
+
+On its first start the launcher:
+
+- **finds the game folder by itself**: it looks for `game_scarlett_master.exe` in your Documents, Desktop, Downloads
+  and Games folders and in the Games, XboxGames and Program Files folders and the root of every drive, a few levels
+  down. If it does not find it, choose the folder yourself;
+- **offers to create shortcuts**: `Mandy.lnk` on the Desktop and in the Start menu (also in *Settings*, *Game &
+  Paths*);
+- **prepares the shaders before the first game**. This step is required: `leonida.exe` translates the game's shaders
+  and compiles every pipeline of the list shipped with it (`pipeline-recipes.bin`) before the game starts, with a
+  progress bar under PLAY. Measured on this version with an empty cache: about 22 minutes on an RTX 3090 with an
+  i9-13900K, about 92 minutes on an RTX 4060 with a 6-core Ryzen 5 3600. The time depends mostly on the processor: let it finish, it
+  is not stuck. It is
+  done once, and again after a graphics driver update (compiled pipelines are kept per driver) or a Mandy update
+  that changes the shaders; later starts take seconds. What the game meets while playing that the list did not hold
+  is made at the next start. How the list works: [docs/pipeline-recipes.md](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/pipeline-recipes.md);
+
+and then **keeps itself up to date**: at each start it asks the releases page for a newer version and offers it; one
+click downloads `mandy-win64.zip`, checks it against the release's SHA-256 and installs it, `leonida.exe` and the
+launcher together. Your saves, settings and caches are kept. Releases come from
+[clearfieldswimming.com/leonida/mandy](https://clearfieldswimming.com/leonida/mandy) only.
+
+### The launcher
+
+Five pages, in the order of the top bar:
+
+- **Play.** PLAY starts the game, after the shader preparation when one is due. The page shows that preparation's
+  progress and a quick choice of the main settings. The settings recommended for this PC are in *PC Setup* and
+  in *Settings › Upscaling* (applied only when you click *Apply*).
+- **PC Setup.** Checks this PC and says what to change: the graphics card and its driver, the preset recommended for
+  its video memory (the table above), NVIDIA's shader heap for `leonida.exe` (at the driver's default 512 MiB the
+  game fills it and the card is reset, `0x887A0005`; raising it needs an administrator prompt), the card Windows
+  gives `leonida.exe` on a PC with two, hardware-accelerated GPU scheduling, the page file, free memory and disk,
+  overlays and controller tools that get in the way, and the game's files. A fix is applied when you click it (or
+  *Fix all*); nothing is changed without that click. The page also shows the state of the shaders (*Compile now*),
+  installs the runtime files the chosen settings need, copies your story saves over from another Mandy install on
+  this PC (your current saves are backed up first, never deleted), and exports the logs for a bug report.
+- **Settings.** The game's options and the launcher's own:
+  - **Upscaling:** DLSS (NVIDIA RTX), FSR (every card) or DittoSR, its quality mode and sharpening, and for DLSS
+    its model preset;
+  - **Frame generation:** off or 2x to 6x, with DLSS, FSR, MVFG, DittoSR or XeFG making the frames (XeFG 2x only
+    off Intel Arc cards), MFG Unlocker for DLSS frame generation on RTX 20 and 30 cards, and NVIDIA Reflex;
+  - **DLSS 5 (Neural Rendering)**, GeForce RTX 50 only, **off by default**: it needs NVIDIA's `nvngx_dlssnr.dll`,
+    which the launcher downloads only when you click *Download*, from NVIDIA's RTX Remix 1.6.1 release (557 MB
+    downloaded, 254 MB kept), and checks by size, SHA-256 and NVIDIA's signature. It has not been tested with frame
+    generation yet;
+  - graphics, display and ray tracing options, the language (English, French, Spanish, Portuguese, German), the
+    folders (game, `leonida.exe`, data, cache), *Skip intro movies*, the look of the launcher, and *Clear
+    shader cache*.
+
+  The NVIDIA, AMD and Intel files these options need (DLSS, FidelityFX, XeSS, Streamline...) are not in the
+  repository: the launcher downloads each from its publisher's own release when it is needed, and checks every file
+  against a SHA-256 pinned in the launcher before it is kept.
+- **Mods.** A catalogue of third-party mods kept by the project: install, update and remove each with a click. Every
+  file comes from the mod's official release and is checked against the SHA-256 in Mandy's list before anything is
+  written; a mod whose files have not been checked yet shows as *coming soon*. *Remove* deletes only the files the
+  launcher wrote. Mods are other people's programs and run inside the game with your rights: install only those you
+  trust. `leonida.exe` loads every `.dll` and `.asi` of its mods folder at start (`LEONIDA_NO_MODS=1` turns that
+  off); Lua mods are described in [docs/lua-modding.md](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/lua-modding.md).
+- **Console.** The output of the game and of the shader preparation as it comes, filtered by errors, game or
+  shaders, and copied in one click for a bug report.
+
+### In the game
+
+- **F1** (or RB with the d-pad's Right on a pad): the settings menu, over the game. Its *Keys* tab lists every key,
+  and a key is changed there.
+- **F3**: the frame rate, then the full panel (frame times, memory, the upscaler and frame generation in use), then
+  nothing.
+- **F4** (or RB with the d-pad's Left): the trainer menu, single player only ([docs/mod-menu.md](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/mod-menu.md)).
+  It is off by default: turn on *Trainer menu (F4)* in F1 (*HUD and stats*) or in the launcher (*Game & Paths*).
+- **Alt+Enter**: borderless window on or off.
+
+The title first shows its idle screen, which can look like a plain grey screen: press **Enter** (keyboard) or
+**Start** / **A** (pad) to go on. Keyboard, mouse and pads: [docs/controls-and-input.md](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/controls-and-input.md).
+
+When something goes wrong: [docs/troubleshooting-and-crashes.md](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/troubleshooting-and-crashes.md) (exit codes
+and what to do), [docs/faq.md](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/faq.md), and PC Setup's *Export logs* for a bug report. Check the zip before
+sharing it: it must not hold game files.
+
+### Coming from the earlier launcher
+
+Version 2 has a new launcher. **Install it once**, as above: the earlier launcher does not update to version 2, and
+it is not updated any more. Then:
+
+- your story saves: on the new launcher's PC Setup page, *Saves from another install?* finds Mandy's saves on this
+  PC (or pick the earlier install's folder) and copies them over, your current ones backed up first;
+- expect the shader preparation on the first start of version 2, as on any new install;
+- remove the earlier launcher from Windows' installed apps when you no longer need it.
+
+### Without the launcher
+
+`leonida.exe` runs without the launcher. Without it you choose the folders yourself, nothing updates itself, and the
+NVIDIA, AMD and Intel files the launcher downloads (DLSS, FidelityFX, XeSS...) are not there unless you put them in
+place yourself ([docs/environment-variables.md](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/environment-variables.md) names the folders, for example
+`LEONIDA_DLSS_PATH`).
+
+#### Already built: the release archive
+
+1. Download **`mandy-win64.zip`** from the
+   [releases page](https://clearfieldswimming.com/leonida/mandy/releases/latest) and extract it into a folder of its
+   own. Besides the launcher it holds `leonida.exe`, `pipeline-recipes.bin` (the shipped pipeline list), the
+   `shader-replace` folder and Microsoft's Visual C++ runtime DLLs (`vcruntime140.dll`, `vcruntime140_1.dll`,
+   `msvcp140.dll`), which must stay beside `leonida.exe`. Without the launcher you can ignore `mandy-launcher.exe`.
+2. Prepare the shaders, once (this is the step the launcher runs before the first game; see above for its length):
 
    ```powershell
-   powershell -ExecutionPolicy Bypass -File scripts\play-d3d12.ps1 -Game "D:\path\to\your\package"
+   .\leonida.exe first-start "D:\path\to\your\game\game_scarlett_master.exe"
    ```
 
-   **On an NVIDIA card**, `d3d12\scripts\play-nvidia.ps1 -Exe "D:\path\to\your\package"` runs the same game with
-   the settings [d3d12/docs/findings.md](d3d12/docs/findings.md) measures with, DLSS and frame generation laid
-   out for it.
+   It translates the game's shaders and compiles every pipeline of `pipeline-recipes.bin`. If you skip it, `run`
+   does it by itself before the title whenever it is due.
+3. Start the game:
 
-   **If this PC has more than one graphics card** - an integrated chip beside the NVIDIA one, as most desktop
-   Ryzens have - **name the NVIDIA one**: `-Adapter 4090` (part of its name) or `-Adapter '#1'` (its place in
-   DXGI's list). **Windows' *default* card can be the integrated one**, and DLSS cannot start on it: the picture
-   then comes out stretched and every frame is drawn by the chip, without anything saying why.
+   ```powershell
+   .\leonida.exe run "D:\path\to\your\game\game_scarlett_master.exe" --execute --console series-x
+   ```
 
-The first start builds the runtime (a few minutes) and translates every shader of the game into a cache before the
-game starts (longer the first time, seconds after). The caches and your saves are kept under
-`%LOCALAPPDATA%\Leonida\d3d12` (`-Data` picks another folder).
+   `--console series-s` picks the lighter profile (the table under [What you need](#what-you-need)); `--` ends
+   `leonida.exe`'s options and passes what follows to the game, for example `-- -skipToIIS` to skip the intro
+   movies as the launcher's option does. Caches and saves go to `%LOCALAPPDATA%\leonida\cache` and
+   `%LOCALAPPDATA%\leonida\data` unless `LEONIDA_CACHE_DIR` and `LEONIDA_DATA_DIR` say otherwise; `leonida.exe
+   config` shows the folders in use. Every subcommand and switch: [docs/environment-variables.md](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/environment-variables.md).
 
-Useful switches of `scripts\play-d3d12.ps1` (the launcher's Settings page has the same):
+#### From source
 
-| Switch | Does |
-|---|---|
-| `-Resolution 1440` | hold the rendered height at 1440 lines (or 1080) instead of letting the game pick between 1080 and 1440: sharper, slower |
-| `-Lowest 720` | the lowest height the game's own dynamic resolution may pick (1080 by default) |
-| `-NoFrameGen` | no frame generation: only the frames the game renders |
-| `-MotionBlur` | the game's own motion blur (off by default: at this frame rate it smears in blocks on camera turns) |
-| `-FrameGen 2`…`6` with `-Dlss quality\|balanced\|performance\|ultra` | DLSS makes the output and frame generation shows 2 to 6 times the frames |
-| `-SeriesS` | the lighter Series S profile (720p rendered, DLSS to 1080p) |
-| `-SeriesS -SeriesSOutput 1440\|2160` | experimental, off by default: the Series S profile outputs 2560x1440 or 3840x2160 instead of 1920x1080 (`LEONIDA_SERIES_S_OUTPUT`), DLSS from a scene of 1280x720 at most. DLSS only: refused without it (the game stops at boot otherwise). 2160 needs more video memory (5.6 GB peak in Darner's one run). After Darner (Jesper-Andersson) |
-| `-RayTracing` | the game's real ray tracing: slower, shaders build for minutes the first time, not with frame generation |
-| `-HardwareRT` | a trial, in place of `-RayTracing`: the game's rays on the card's ray-tracing hardware (DXR 1.1). Not with frame generation ([details](d3d12/docs/fork-ray-tracing.md)) |
-| `-NoPrecompile` | skip shader translation and pipeline warming before starting |
-| `-PrecompileAll` | the default. Translate all shaders and warm every pipeline recorded in earlier runs. The first full warm-up can take an hour or more. On NVIDIA, set Shader Cache Size to Unlimited. |
-| `-PrecompileUsed` | translate all shaders and warm only pipelines used to draw in earlier runs |
-| `-Capture` | F9 in the game saves that frame |
-| `-Log` | the runtime's log goes to `%LOCALAPPDATA%\Leonida\logs` |
-| `-DryRun` | print the settings a start would use, and stop |
+Take the **Source code** archive (zip or tar.gz) the releases page attaches to each release, or clone the repository.
+Those archives hold the repository's files only; the repository has no Git submodules, so nothing else needs
+fetching. With the toolchain of [`rust-toolchain.toml`](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/rust-toolchain.toml) (rustup installs it by itself) and
+Visual Studio 2022 Build Tools with *Desktop development with C++*, from the repository root:
 
-In the game: **F1** settings (frame generation, frame-rate cap, DLSS and more; lines marked LIVE change at once),
-**F3** the numbers panel, **F4** the trainer menu. The game's own 30 frames a second cap is lifted to 60 by the
-loader (after [VI-Patch](docs/vi_patch.md)). Keyboard and mouse are laid out as in Grand Theft Auto V on PC: click in
-the window to give it the mouse, Esc pauses and frees it; the full key table is in
-[d3d12/README.md](d3d12/README.md#keyboard-and-mouse). Lua mods go in `mods\` ([docs/lua-modding.md](docs/lua-modding.md)). Native mod DLLs (experimental) go in `%LOCALAPPDATA%\leonida\native-mods\` ([docs/native-mods.md](docs/native-mods.md)).
+```powershell
+git clone https://clearfieldswimming.com/leonida/mandy.git
+cd mandy
+cargo build --release --locked -p leonida          # target\release\leonida.exe
+```
 
-On Linux the same runtime runs under Wine/Proton with VKD3D-Proton: `scripts/play-linux.sh` ([docs/linux.md](docs/linux.md)).
-It has not been measured by the maintainer.
+The build also compiles the replacement shaders of [`shaders/replace`](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/shaders/replace) into
+`target\shader-replace`, where `leonida.exe` finds them when it is run from the repository root, and the first start
+finds `pipeline-recipes.bin` at the root of the source tree it was built from. Then run `first-start` and `run` as
+above with `target\release\leonida.exe`. `cargo build --profile diag -p leonida --features diagnostics` builds the
+diagnostics variant (debug-level logs, frame capture).
+
+The launcher is a Tauri 2 app in [`launcher/`](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/launcher/) (Svelte front end, Rust back end in `launcher/src-tauri`,
+its own Cargo project), built with Node.js and pnpm:
+
+```powershell
+cd launcher
+pnpm install --frozen-lockfile
+pnpm tauri build                                   # launcher\src-tauri\target\release\Mandy.exe
+```
+
+`pnpm dev:mock` runs its front end in a browser with a mock back end. The folders and the first start are described
+in [docs/setup-and-quickstart.md](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/setup-and-quickstart.md), how the pieces fit together in
+[docs/architecture.md](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/architecture.md), and the index of the documentation is [docs/README.md](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/README.md).
 
 ## Known problems
 
-- **The frame rate**: 16 to 18 rendered frames a second at the default settings on an RTX 4060 Ti, 14 to 16 on a
-  Radeon RX 6800 (above).
-- **Button prompts do not switch while playing**: the game picks keyboard, PlayStation or Xbox prompts from what is
-  connected when it starts (a pad wins over the keyboard) and keeps them; `LEONIDA_PROMPTS=keyboard|playstation|xbox`
-  picks one ([docs/gameinput.md](docs/gameinput.md)). Switching them live is being worked on.
-- **The picture**, reported and being worked on: one-frame flashes, and plants that flicker in and out (since
-  2026-11-28 the runtime follows the game's sample mask, with which it fades between an object's levels of detail;
-  before, both levels drew every pixel over each other. Whether that was the flicker is not confirmed yet). Fixed on
-  2026-11-28: eyes that glowed white and wooden floors with an oily white sheen (reflections are held to half the
-  room's light, `LEONIDA_REFLECT_MOST`); white specks all over rooms (the light of particles and dust is held to the
-  light around, `LEONIDA_AMBIENT_ALPHA`); and the ghosting and blocky smears on camera turns, which were the game's
-  own motion blur: it blurs by one frame's movement, so at this frame rate its smears were twice as long as at 30
-  and broke into blocks. It is off by default; `-MotionBlur` brings it back.
-- **Ray-traced light is stood in for** (with ray tracing off, every ray of the game misses): its stand-in estimates
-  the light that bounces from what is on screen. Rooms lit mostly by bounced light (Jason's house, most interiors)
-  were nearly black from 2026-11-27 because that stand-in had stopped running; it runs again since 2026-11-28
-  ([details](d3d12/docs/fork-ray-tracing.md)).
-- **Water is darker** than on the console: the transmission-volumetrics programs are left out.
-- **Ray tracing and frame generation together need video memory**: on the Series X profile with under 20 GB the
-  play script leaves frame generation off with ray tracing (an 8 GB card ran out of it at once, a 16 GB one after about
-  5 minutes); on Series S they run together, and `LEONIDA_FG_WITH_RT=1` forces it on Series X.
-- **A short stutter the first time a place is seen**, while its pipelines are made. The precompile at start makes
-  only the pipelines earlier sessions drew with, so a first session, and the first drive into a new part of the
-  map, stutter the most.
-- **NVIDIA Smooth Motion** (`-SmoothMotion`) is not the default: the one start made with it ended 2.4 s in.
-
-## The rest of the repository
-
-Besides the playable runtime, the repository holds the original Leonida work: a build that carves and translates the
-game's shaders and exports its assets, and a second, recompiled runtime. **None of it is needed to play.**
-
-### Shader translation and asset export (`make_game.py`, `Build.bat`)
-
-`Build.bat` (Linux and macOS: `./Build.sh`) finds your copy, checks it against the version manifest in `game/`, and
-builds into `Documents\Leonida`; `python -I make_game.py --help` lists every option. A full build needs about 400 GB
-of work space (the asset export alone about 370 GB, or about 340 GB with `--no-audio`), Python 3.12+, the .NET 8 SDK, the Vulkan SDK, LLVM 21+ with the
-AMDGPU target for `llvm-mc` (`scripts\build_llvm_mc.ps1` builds one on Windows) and, for the runtime stage, Visual
-Studio 2022 with the Windows SDK 10.0.26100 or newer; `--stages check,shaders,runtime` needs about 30 GB. Clone with
-`git clone --recursive https://clearfieldswimming.com/leonida/mandy.git` for the `third_party/rpf9-explorer` submodule. [docs/design.md](docs/design.md) has the formats and the
-translator's contract, [docs/linux.md](docs/linux.md) the Linux steps.
-
-| Piece | Where it stands |
-|---|---|
-| Shaders: carve, unpack the native RDNA2 code, disassemble | all 26,503 |
-| Shaders: RDNA2 → SPIR-V | **26,503 / 26,503 translated** (2,236 vertex, 12,101 pixel, 2,689 compute, 9,282 mesh, 195 geometry) and 26,503 / 26,503 passing `spirv-val`. 23,841 are wave64: exact on 64-wide subgroups (AMD); on 32-wide subgroups (NVIDIA, Intel) compute and mesh shaders are exact with wave64 emulation, cross-half wave operations in vertex, pixel and geometry shaders still approximate. The hand-written GPU tests ran on more than 30 GPU and driver combinations ([GPU test reports](gpu-test-results/)) |
-| Models | exported as OBJ with names, UVs and material references: 382,781 recovered in a ten-archive scan, 343,327 of them from `levels.rpf` ([notes](docs/models.md)) |
-| Textures | texture dictionaries and world texture pools exported as DDS; BCPack decoded for BC1-BC7 where the history it needs is known ([notes](docs/textures.md)) |
-| Audio | AWC banks exported whole: Opus losslessly as Ogg Opus, PCM as WAV, XMA2 through ffmpeg; 1,589 music and radio records measured ([notes](docs/audio.md), [config](docs/audio_config.md)) |
-| Map viewer | `viewer/` shows the exported world in a browser, served locally |
-
-### The recompiled runtime (`runtime/`, `gta6rt`)
-
-A PE loader that maps the game's executable, resolves its imports to shims (GDK, XMem, `d3d12_xs`) and runs its
-graphics through a Direct3D 12 → Vulkan layer on the translated SPIR-V. It boots the game on native Windows and on
-Linux through Proton: the launch movie, the first-run pages and the landing prompt work with a pad or the keyboard,
-and the story load runs to its end into the world phase. It has not shown a world frame yet, so it is not the way to
-play; the `d3d12/` runtime is. [First-run UI on Windows](docs/first_run_ui.md) has its build and launch steps,
-[the Linux/Proton report](docs/linux_proton.md) where it stops, [docs/d3d12_vulkan.md](docs/d3d12_vulkan.md) the
-Vulkan layer's plan, and [docs/bvh.md](docs/bvh.md) its ray-tracing structures.
-
-`python -I tools/progress_dashboard.py --out <folder outside the repo>` builds an offline page of what passes in your
-own checkout ([notes](docs/progress_dashboard.md)).
+- **The frame rate** is below the goal of a steady 30 frames a second ([above](#where-it-stands)).
+- **The first start is long**, and it comes back after a graphics driver update or a Mandy update that changes the
+  shaders. A pipeline the shipped list does not hold is made in the game the first time it is met, which can stutter
+  once; it is made before the game at the next start
+  ([troubleshooting](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/troubleshooting-and-crashes.md), [pipeline list](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/pipeline-recipes.md)).
+- **Button prompts are chosen once, at start**: a pad connected after that can leave keyboard prompts on screen.
+  `LEONIDA_PROMPTS` forces a style ([controls](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/controls-and-input.md)).
+- **NVIDIA cards are reset (`0x887A0005`) when the driver's shader heap for `leonida.exe` is left at its default**
+  512 MiB: PC Setup raises it when you click its fix (an administrator prompt) ([troubleshooting](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/troubleshooting-and-crashes.md)).
+- **Cards under 10 GB**: green or red fringes along water edges, or coloured blocks in Focus on the Series S profile,
+  can come from the memory shared between the title's render targets there; `LEONIDA_ALIAS_SHARE=0` turns that
+  sharing off, at the cost of video memory ([troubleshooting](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/troubleshooting-and-crashes.md)).
+- **DLSS 5 (Neural Rendering)** has not been tested with frame generation. Turning it on in the middle of a game
+  freezes the picture once, for 0.15 to 1.9 s (measured on an RTX 5090).
+- **Cards other than NVIDIA GeForce RTX** are not what Mandy is tuned and tested on; the launcher's PC Setup page
+  warns on them.
 
 ## How it fits together
 
 | Piece | What it does | Where |
 |---|---|---|
-| Direct3D 12 runtime | loads the game's executable, reimplements the console's system software, translates its shaders for Direct3D 12 and runs it: the way to play | `d3d12/` (`leonida.exe`), `scripts/play-d3d12.ps1` |
-| Launcher | a window with PLAY, settings, mods, saves and tools | `Launcher.bat`, `tools/leonida_launcher.py` |
-| Version check | every package file's name, size and SHA-256 for the supported version | `game/`, `make_game.py` |
-| Shader pipeline | carves the shader containers from `shaders.rpf`, unpacks the native RDNA2 code, disassembles it with LLVM and translates it to SPIR-V | `tools/shader_carve.py`, `fssm_unpack.py`, `shader_disasm.py`, `rdna2spirv.py` |
-| Asset export | finds validated resources inside RPF9 archives and the `.ttpf` texture pools | `tools/rpf9dump` (on rpf9-explorer) |
-| Recompiled runtime | PE loader, import shims, D3D12 → Vulkan layer | `runtime/` |
+| Mandy launcher | installs, sets up, updates and starts the game: the Play, PC Setup, Settings, Mods and Console pages (Tauri 2, Svelte front end, Rust back end) | [`launcher/`](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/launcher/) |
+| `leonida.exe` | the command-line front end: `first-start`, `run`, `warm`, `config`, `nv-profile`, `zip-logs` and the others | [`apps/leonida`](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/apps/leonida) |
+| Loader | maps the game's executable, runs its code natively and emulates the console processor's instructions a PC may lack | [`crates/leonida-loader`](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/crates/leonida-loader) |
+| Shader translator | turns the game's Xbox Series shader containers into DXIL for the PC's graphics card | [`crates/leonida-shader`](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/crates/leonida-shader) |
+| Direct3D 12 renderer | the console's graphics objects, command lists and GPU memory on Direct3D 12; pipelines and their cache, upscalers and frame generation, the overlays | [`crates/leonida-gpu`](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/crates/leonida-gpu) |
+| System layer | the console's system software reimplemented, the F1 settings menu and its files | [`crates/leonida-hle`](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/crates/leonida-hle) |
+
+[docs/architecture.md](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/docs/architecture.md) describes each piece and how they talk to each other.
 
 ## Want to help?
 
-The biggest open pieces:
+The biggest open piece is **the frame rate**: a steady 30 frames a second is the goal ([above](#where-it-stands)),
+then the [known problems](#known-problems).
 
-- **The frame rate** of the `d3d12/` runtime: 16 to 18 rendered frames a second at Series X settings (dynamic
-  resolution at its 1080-line floor) on an RTX 4060 Ti, where the goal is a steady 30. The graphics card (mostly the
-  translated mesh and compute shaders) and the one thread that hands the game's work to it both take about 56 ms.
-- **The picture faults** listed under [Known problems](#known-problems).
-- **A first world frame on the recompiled runtime** ([where it stops](docs/linux_proton.md#where-it-stops)), and the
-  wave64 cross-half code of vertex, pixel and geometry shaders on 32-wide subgroups.
-
-Read [CONTRIBUTING.md](CONTRIBUTING.md) first: work is claimed before a pull request is opened. Never attach game
-files, extracted assets, generated shaders or logs that quote them to issues or pull requests.
-
-## Contributors
-
-Thank you to everyone who has contributed to Leonida Continued!
-
-<a href="https://github.com/ProjectLeonida/mandy/graphs/contributors">
-  <img
-    src="https://contrib.rocks/image?repo=ProjectLeonida/mandy&max=1000&columns=20"
-    alt="Leonida Continued contributors"
-  />
-</a>
-
-[View the contributor graph on GitHub](https://github.com/ProjectLeonida/mandy/graphs/contributors)
-
-## Repacks and third-party distributions
-
-This project does not collaborate with, endorse or support groups that
-repackage it with proprietary code, assets, keys or cracks. A package that
-bundles any of those is not this project, and problems caused by one are out of
-scope. Do not ask for, link to or distribute such packages here.
-
-If you share a build, share this repository's source and let each user supply
-their own copy. Do not put proprietary files in a release archive.
+Read [CONTRIBUTING.md](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/CONTRIBUTING.md) first (the rules, the claim before a pull request, the tests to run), and
+[AGENTS.md](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/AGENTS.md) before letting a coding agent work on the repository. Never attach game files, extracted
+assets, generated shaders, or logs and screenshots that quote them to issues or pull requests.
 
 ## Credits
 
+- **[larpcity/larp](https://github.com/larpcity/larp)** (formerly `gamingwithhomie/larp`, GPL-3.0-or-later), by
+  gamingwithhomie and the people its own credits name, itself based on CNF's original source (commit
+  `1c2a608`) and on [VIctory](https://github.com/Marvisak/VIctory): the whole layer of this branch comes from
+  its `v1.3.0` release (`f2d29fe`), renamed. Used with its maintainer's written agreement.
+- **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GPL-3.0), by skuza: the desktop launcher in
+  `launcher/` comes from its `v0.4.13` launcher, renamed and put in Mandy's look. Its fonts (Archivo) are under
+  the SIL Open Font License, kept beside them (`launcher/src/assets/fonts/OFL.txt`). The launcher's monospace font,
+  JetBrains Mono, is under the same license (`launcher/src/assets/fonts/OFL-JetBrainsMono.txt`). Its `v0.6.1`
+  (`a3afc7a`, itself adapting work by iPixzl, `ba78cbc` and `a0267cf`) is the source of four switches, adapted,
+  off by default: the narrowed heap search and the allocation-info cache of the placed textures' allocator
+  (`LEONIDA_TEXHEAP_NARROW_SEARCH`, `LEONIDA_TEXHEAP_INFO_CACHE`), the asynchronous residency of read-only textures
+  (`LEONIDA_ASYNC_RESIDENT`, `crates/leonida-gpu/src/pagein.rs`) and the kept mip read buffers with their storage
+  queue change (`LEONIDA_MIPS_READ_POOL`). Its `v0.6.2` (`bc10254`, GPL-3.0-or-later, itself adapting work by
+  s3lverd and qwe4559999) is the source of three more, off by default: the longer logs of ended views and copy
+  changes (`LEONIDA_STREAM_HISTORY`), the small host copies placed in shared heaps (`LEONIDA_SHADOW_SLABS`,
+  `crates/leonida-gpu/src/ownedslab.rs`) and the descriptor readers' 4,096 stripes with parking
+  (`LEONIDA_DESCRIPTOR_READ_PARK`). Taken nearly as written there: the logs' index window (`history_window`), the
+  bounded look back of one view (`met_in_long`, its `met_in`), the stripe constants and hashing, the last writer's
+  wake (`Writing::drop`), `wait_for_writer` and most of these switches' tests. Written here: the switch gate of
+  each, the three sets of shared heaps (one per kind of copy, with their bounds and residency priority) and the
+  CPU-time line (`crates/leonida-gpu/src/stallcost.rs`).
+- **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
+  ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
+  the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a
+  table; the weather names of the F4 menu come from its lists, and the natives it calls follow the forms its
+  trainer uses.
+- **[MrEikka/jaxe](https://github.com/MrEikka/jaxe)** (GPL-3.0), by MrEikka: the native Intel XeSS frame
+  generation (XeFG with XeLL, `crates/leonida-gpu/src/xefg.rs`) is ported from its `crates/jaxe-gpu/src/xefg.rs`.
+  Intel's XeSS SDK DLLs are not part of this repository: the launcher downloads them from Intel's release, under
+  Intel's own licence.
+- The third-party notices inside the files (forks, ports and authors they name) are kept, with that port's own
+  name replaced by this one's throughout the code.
 - Leonida (`ItsNotRexed/Leonida`, now private) by NotRexed and contributors: the original project, which this
   repository continues.
-- The Direct3D 12 runtime is a tree of other people's work: [VIctory](https://github.com/Marvisak/VIctory) by
-  Marvisak and its contributors (the loader, the runtime services, the Direct3D 12 back end and the shader
-  recompiler), [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA),
-  [avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX),
-  [fxceless/victory-fork](https://github.com/fxceless/victory-fork), [DexNom/VIctory](https://github.com/DexNom/VIctory),
-  [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD), the cool_fox renderer, and more;
-  [d3d12/README.md](d3d12/README.md#credits) lists them, and every commit taken from elsewhere names the commit and
-  its author.
-- [Darner](https://git.gtahub.st/TrustNo1/Darner) by TrustNo1 (GPL-3.0-or-later): the mouse look hook, FSR
-  upscaling and frame generation work and the Series S output sizes, among others (with their Darner commits in [d3d12/README.md](d3d12/README.md)).
-- [larp](https://github.com/gamingwithhomie/larp), the CNF build (GPL-3.0-or-later), and its GIMZZY fork: the
-  title's detours (alias pool, write-combined heap on demand, streamed chunks, texture detail, freed view slots),
-  the card budget and pool sharing, the card fetches behind the compare, pipeline warming and the input hold at the
-  menu, the counted-loop and ray-guard shader rules, the BCPack cache, the entry hooks, the mouse look and the DSP
-  ramp.
-- [XCL](https://github.com/xcl-dev/xcl) (GPL-2.0-only) by ivall and the XCL team: the decoder of the console
-  CPU's instructions and the emulation of those a PC's CPU lacks are ported from it
-  (`d3d12/crates/leonida-loader/src/console_insn.rs`, the decoder unchanged), and its Direct3D 12 work was read for
-  how the same title behaves under another layer.
-- Aki-Developer: `aki-gta6/aki-runtime` (GPL-3.0), a sister port shared with the project; what was taken from it is
-  listed in [d3d12/README.md](d3d12/README.md) and each commit names the `aki-runtime` commit it is from.
-- [rpf9-explorer](https://github.com/breadbbbb/rpf9-explorer) by breadbbbb: the RPF9 model, texture-pool and AWC
-  decoders used by `tools/rpf9dump` (git submodule).
-- [Mesa](https://gitlab.freedesktop.org/mesa/mesa) (MIT): the GFX10 resource-descriptor layout
-  (`tools/gfx10_formats.json`) and the ACO/RADV rules used as reference for 16-bit results and shader system registers.
-- [libHttpClient](https://github.com/microsoft/libHttpClient) (MIT) by Microsoft: the XTaskQueue/XAsync implementation
-  in `third_party/xtaskqueue`, used by the offline `xgameruntime` shim.
-- [LLVM](https://llvm.org/): the AMDGPU disassembler. [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools):
-  assembly and validation.
-- NVIDIA's DLSS and Streamline files are fetched from NVIDIA's own repositories by `d3d12\Get-NVIDIA-DLSS.cmd`, under
-  NVIDIA's licences; this repository does not carry them.
-- Logo: ["Grand Theft Auto VI" icon by SlyDevil](https://www.steamgriddb.com/icon/122618) on SteamGridDB.
+- [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and its contributors, and the forks whose commits the
+  code names where it takes them: [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA),
+  [DexNom/VIctory](https://github.com/DexNom/VIctory),
+  [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD) and the cool_fox renderer.
+- [Darner](https://git.gtahub.st/TrustNo1/Darner) by TrustNo1 (GPL-3.0-or-later): among others the `nv-profile`
+  command (`crates/leonida-gpu/src/nvprofile.rs`) and the low-commit warning (`crates/leonida-gpu/src/low_commit.rs`);
+  the files name the Darner commits they follow.
+- [Mesa](https://gitlab.freedesktop.org/mesa/mesa) (MIT): AMD's address library as Mesa ships it, followed by the
+  texture layouts (`crates/leonida-formats/src/texture.rs`), and the GFX10 opcode names
+  (`crates/leonida-shader/src/gfx10/opcodes.rs`, generated from ACO's `aco_opcodes.py`).
+- [D3D12 Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator) (MIT) by AMD, vendored
+  in `crates/leonida-gpu/d3d12ma/` with its licence and notices.
+- The files the launcher downloads when a setting needs them come from their publishers' own releases, under their
+  own licences, and are not in this repository: Microsoft's Direct3D 12 Agility SDK, NVIDIA's DLSS, Streamline and
+  `nvngx_dlssnr.dll` (from NVIDIA's RTX Remix release), AMD's FidelityFX, Intel's XeSS and SDL3. Two community tools
+  come from their authors' own GitHub releases, not from NVIDIA: MFG Unlocker (`dashdogy/MFG-Unlocker`) and the DLSS
+  INT8 accelerator (`sdli1995/dlssg_for_sm86`).
 
 Grand Theft Auto and all related names are trademarks of their owners. This project is not affiliated with or
 endorsed by them.
 
 ## License
 
-GPLv3 (or any later version). See [LICENSE](LICENSE). Third-party code keeps its own license.
+GPL-3.0-or-later, as the source it is based on: see [LICENSE](https://clearfieldswimming.com/leonida/mandy/src/branch/beta/LICENSE).
