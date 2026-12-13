@@ -870,6 +870,7 @@ mod tests {
                 assert_eq!(asset.url, url, "{}: the asset is the release file of the official repository", entry.id);
                 assert!(asset.size > 0, "{}", asset.name);
                 assert!(asset.sha256 == "pending" || is_sha256(&asset.sha256), "{}", asset.name);
+                assert!(asset.sha256.bytes().all(|b| !b.is_ascii_uppercase()), "{}: lowercase hex", asset.name);
                 if asset.is_archive() {
                     assert!(asset.to.is_none(), "{}", asset.name);
                     for rule in &asset.files {
@@ -888,20 +889,27 @@ mod tests {
         }
     }
 
-    /// The other port's name is only written in a URL of a mod's own repository.
+    /// No other port of the game is named anywhere in the catalogue, URLs included: a mod whose name, repository or
+    /// release file carries one is left out.
     #[test]
-    fn the_catalogue_names_no_other_port_outside_urls() {
+    fn the_catalogue_names_no_other_port() {
+        let names = [concat!("la", "rp"), concat!("dar", "ner"), concat!("vic", "tory")];
         for entry in catalogue().unwrap() {
             let d = &entry.description;
-            let mut texts = vec![&entry.id, &entry.name, &entry.author, &entry.version, &d.en, &d.fr, &d.de, &d.es, &d.pt];
+            let mut texts =
+                vec![&entry.id, &entry.name, &entry.author, &entry.version, &entry.repo, &d.en, &d.fr, &d.de, &d.es, &d.pt];
             texts.extend(entry.needs.iter());
             for asset in &entry.assets {
                 texts.push(&asset.name);
+                texts.push(&asset.url);
                 texts.extend(asset.to.iter());
                 texts.extend(asset.files.iter().flat_map(|rule| [&rule.from, &rule.to]));
             }
             for text in texts {
-                assert!(!text.to_lowercase().contains(concat!("la", "rp")), "{}: {text}", entry.id);
+                let lower = text.to_lowercase();
+                for name in names {
+                    assert!(!lower.contains(name), "{}: {text}", entry.id);
+                }
             }
         }
     }
@@ -922,15 +930,24 @@ mod tests {
         assert_eq!(status.mods[0].state, State::NotInstalled);
     }
 
+    /// Every release file of the shipped catalogue was checked by the maintainers: its size and full SHA-256 are
+    /// pinned, so no mod shows as coming soon.
     #[test]
-    fn the_shipped_catalogue_installs_nothing_while_its_hashes_are_pending() {
-        let temp = tempfile::tempdir().unwrap();
-        for entry in catalogue().unwrap().iter().filter(|entry| entry.pending()) {
-            let mut served = Served::new(&[]);
-            assert!(install(entry, temp.path(), &mut served.fetch()).is_err());
-            assert_eq!(served.calls, 0, "{}", entry.id);
+    fn every_shipped_file_has_its_size_and_sha256_pinned() {
+        for entry in catalogue().unwrap() {
+            assert!(!entry.pending(), "{} is still pending", entry.id);
+            for asset in &entry.assets {
+                assert!(asset.size > 0, "{}: no size", asset.name);
+                assert_eq!(asset.sha256.len(), 64, "{}: {}", asset.name, asset.sha256);
+                assert!(
+                    asset.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                    "{}: {} is not 64 hexadecimal digits",
+                    asset.name,
+                    asset.sha256
+                );
+                assert!(!asset.pending(), "{}", asset.name);
+            }
         }
-        assert!(listing(temp.path()).is_empty());
     }
 
     #[test]

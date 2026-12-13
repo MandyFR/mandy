@@ -21,36 +21,11 @@
           "name": "ViceHook-0.6.1-windows-x64.zip",
           "url": "https://github.com/0x000NULL/vicehook/releases/download/v0.6.1/ViceHook-0.6.1-windows-x64.zip",
           "size": 1078342,
-          "sha256": "pending",
+          "sha256": "cb56e6d23a53651a406c8c777b998da8b4ca7d3501dace068b5763c99a2cbc5c",
           "files": [
             { "from": "ViceHook.dll", "to": "ViceHook.dll" },
             { "from": "ViceMenu.asi", "to": "ViceMenu.asi" }
           ]
-        }
-      ]
-    },
-    {
-      "id": "kerosene",
-      "name": "Kerosene",
-      "author": "ACDevkit",
-      "kind": "menu",
-      "version": "v0.11.0-alpha",
-      "repo": "https://github.com/ACDevkit/Kerosene",
-      "description": {
-        "en": "A large story-mode menu: player, vehicles, outfits, teleports and key bindings. It brings its own copy of ViceHook, so install it instead of ViceHook, not as well.",
-        "fr": "Un grand menu pour le mode histoire : joueur, véhicules, tenues, téléportations et raccourcis. Il apporte sa propre copie de ViceHook : installez-le à la place de ViceHook, pas en plus.",
-        "de": "Ein großes Menü für den Story-Modus: Spieler, Fahrzeuge, Outfits, Teleports und Tastenbelegungen. Es bringt eine eigene Kopie von ViceHook mit, also statt ViceHook installieren, nicht zusätzlich.",
-        "es": "Un gran menú para el modo historia: jugador, vehículos, atuendos, teletransportes y atajos. Trae su propia copia de ViceHook, así que instálalo en lugar de ViceHook, no además.",
-        "pt": "Um grande menu para o modo história: jogador, veículos, roupas, teletransportes e atalhos. Ele traz a própria cópia do ViceHook, então instale-o no lugar do ViceHook, não junto."
-      },
-      "needs": [],
-      "assets": [
-        {
-          "name": "Kerosene-0.11.0-alpha-victory-darner.zip",
-          "url": "https://github.com/ACDevkit/Kerosene/releases/download/v0.11.0-alpha/Kerosene-0.11.0-alpha-victory-darner.zip",
-          "size": 4624231,
-          "sha256": "pending",
-          "files": [{ "from": "mods/", "to": "" }]
         }
       ]
     },
@@ -74,7 +49,7 @@
           "name": "gta6-cheat-menu-v0.13.0.zip",
           "url": "https://github.com/KillianG/gta6-cheat-menu/releases/download/v0.13.0/gta6-cheat-menu-v0.13.0.zip",
           "size": 444545,
-          "sha256": "pending",
+          "sha256": "e7b7e1c33e0b3ce5e5ea5438cbf8d8357615c4f0e1628d5dd5e6c673d91189ec",
           "files": [
             { "from": "gta6-mod-sdk.dll", "to": "gta6-mod-sdk.dll" },
             { "from": "gta6-mod-sdk/", "to": "gta6-mod-sdk/" }
@@ -102,14 +77,14 @@
           "name": "palmline.dll",
           "url": "https://github.com/Raxu14/palmline/releases/download/v0.2.1/palmline.dll",
           "size": 322560,
-          "sha256": "pending",
+          "sha256": "fbcd5ce3f17b7bc91a5be55fccdf84324e336f1c7ff827b2b3274103f60361d8",
           "to": "palmline.dll"
         },
         {
           "name": "palmline_core.dll",
           "url": "https://github.com/Raxu14/palmline/releases/download/v0.2.1/palmline_core.dll",
           "size": 2780672,
-          "sha256": "pending",
+          "sha256": "8fa6fd198605743bfe98bd1e7b8dfbad4510aee6b7da309d6375317ca914f1f9",
           "to": "palmline/palmline_core.dll"
         }
       ]
@@ -134,7 +109,7 @@
           "name": "VImenu-v1.1.0-win64.zip",
           "url": "https://github.com/PEVsufferer/VImenu/releases/download/v1.1.0/VImenu-v1.1.0-win64.zip",
           "size": 595029,
-          "sha256": "pending",
+          "sha256": "56b82edab4f63a9b2bc170055aa02bf35105364151a8d93f576173d801f2abbe",
           "files": [{ "from": "VImenu.asi", "to": "VImenu.asi" }]
         }
       ]
@@ -159,7 +134,7 @@
           "name": "fp_drivecam.dll",
           "url": "https://github.com/reqlay/fp-drivecam/releases/download/v0.5.0/fp_drivecam.dll",
           "size": 289792,
-          "sha256": "pending",
+          "sha256": "ae9355ed5bb513b0d2e91da0c86a716e4e146d548f3ecee90f22b66f30a06efc",
           "to": "fp_drivecam.dll"
         }
       ]
@@ -184,7 +159,7 @@
           "name": "ViceCam-v1.1.0-win64.zip",
           "url": "https://github.com/PEVsufferer/ViceCam/releases/download/v1.1.0/ViceCam-v1.1.0-win64.zip",
           "size": 556765,
-          "sha256": "pending",
+          "sha256": "0e02ff9475f79a728328038aba61d53d49a5e004f0c9b384136485433b63d652",
           "files": [{ "from": "ViceCam.asi", "to": "ViceCam.asi" }]
         }
       ]
@@ -209,7 +184,7 @@
           "name": "ViceMon-v1.1.0-win64.zip",
           "url": "https://github.com/PEVsufferer/ViceMon/releases/download/v1.1.0/ViceMon-v1.1.0-win64.zip",
           "size": 496148,
-          "sha256": "pending",
+          "sha256": "bd2802b2c6d72ed215ddce983c8f14717ee838143564267df313eec20ad77525",
           "files": [{ "from": "ViceMon.asi", "to": "ViceMon.asi" }]
         }
       ]
@@ -234,7 +209,7 @@
           "name": "ViceNativeELS.asi",
           "url": "https://github.com/paulohenriquekavasouza/vicenativeels/releases/download/v1.0.0/ViceNativeELS.asi",
           "size": 156160,
-          "sha256": "pending",
+          "sha256": "c373ebbe2e6dabb948420f58cd62323c28aa3271d70e84cad966a6e14004e00d",
           "to": "ViceNativeELS.asi"
         }
       ]
@@ -259,7 +234,7 @@
           "name": "IMZMapEditor-v1.0.2.zip",
           "url": "https://github.com/TheImZguy/IMZMapEditor/releases/download/v1.0.2/IMZMapEditor-v1.0.2.zip",
           "size": 530461,
-          "sha256": "pending",
+          "sha256": "af7c5bb0e35dcda178db5151721158d3e5fc57b175d43af65a232249b40fffca",
           "files": [
             { "from": "IMZMapEditor.asi", "to": "IMZMapEditor.asi" },
             { "from": "data/", "to": "IMZMapEditor/" }
@@ -287,7 +262,7 @@
           "name": "PersistentBodyguard-v1.0.2.zip",
           "url": "https://github.com/affifuddin-hazam/persistent-bodyguard/releases/download/v1.0.2/PersistentBodyguard-v1.0.2.zip",
           "size": 973980,
-          "sha256": "pending",
+          "sha256": "48aa023dfa0616c81e50434a3be07076addce3c9ab5c260d0e6c7acd9d9df00f",
           "files": [{ "from": "mods/", "to": "" }]
         }
       ]
@@ -312,7 +287,7 @@
           "name": "vi_radio.asi",
           "url": "https://github.com/c4k3ss/GTA-VI-Spotify-Radio/releases/download/v0.3.1/vi_radio.asi",
           "size": 699392,
-          "sha256": "pending",
+          "sha256": "1c8969abb3a1ef08da22320d33a4e056bec09a5c155efa9c75f58e0d8f872732",
           "to": "vi_radio.asi"
         }
       ]
@@ -337,7 +312,7 @@
           "name": "Achievements.dll",
           "url": "https://github.com/Sumo1433/SumoNoir-Achievements/releases/download/v3.1.0/Achievements.dll",
           "size": 2525696,
-          "sha256": "pending",
+          "sha256": "f26211c073f4ac34e452f640e9deab5024c06100c63424a7f7d1ad1ab87ba79a",
           "to": "Achievements.dll"
         }
       ]
@@ -362,86 +337,8 @@
           "name": "local-achievements-1.0.0.zip",
           "url": "https://github.com/Kindeeer/local-achievements/releases/download/v1.0.0/local-achievements-1.0.0.zip",
           "size": 2627197,
-          "sha256": "pending",
+          "sha256": "cb8025c6cc86d0162347ddd0cda51d48881430a00630efcd22c4f234f6550237",
           "files": [{ "from": "mods/", "to": "" }]
-        }
-      ]
-    },
-    {
-      "id": "protagonist-swap",
-      "name": "Protagonist swap",
-      "author": "Sweet-Victory",
-      "kind": "world",
-      "version": "alpha-2.2",
-      "repo": "https://github.com/Sweet-Victory/protagonist-swap-mod",
-      "description": {
-        "en": "Play as other characters of the story, with their outfits, from a menu on F5. An early alpha.",
-        "fr": "Jouez d’autres personnages de l’histoire, avec leurs tenues, depuis un menu sur F5. Une alpha précoce.",
-        "de": "Spiele andere Figuren der Geschichte mit ihren Outfits, über ein Menü auf F5. Eine frühe Alpha.",
-        "es": "Juega como otros personajes de la historia, con sus atuendos, desde un menú en F5. Una alfa temprana.",
-        "pt": "Jogue como outros personagens da história, com as roupas deles, por um menu no F5. Uma versão alfa inicial."
-      },
-      "needs": [],
-      "assets": [
-        {
-          "name": "ProtagonistSwapMod-alpha2.2.zip",
-          "url": "https://github.com/Sweet-Victory/protagonist-swap-mod/releases/download/alpha-2.2/ProtagonistSwapMod-alpha2.2.zip",
-          "size": 696488,
-          "sha256": "pending",
-          "files": [{ "from": "for-Darner/protagonist-swap.dll", "to": "protagonist-swap.dll" }]
-        }
-      ]
-    },
-    {
-      "id": "vicki-mod",
-      "name": "Vicki mod",
-      "author": "Sweet-Victory",
-      "kind": "world",
-      "version": "alpha-5.0",
-      "repo": "https://github.com/Sweet-Victory/vicki-mod",
-      "description": {
-        "en": "Changes Lucia's look with its own menu. Do not use it with another mod that changes her look.",
-        "fr": "Change l’apparence de Lucia avec son propre menu. Ne l’utilisez pas avec un autre mod qui change son apparence.",
-        "de": "Ändert Lucias Aussehen mit einem eigenen Menü. Nicht zusammen mit einer anderen Mod nutzen, die ihr Aussehen ändert.",
-        "es": "Cambia el aspecto de Lucia con su propio menú. No lo uses con otro mod que cambie su aspecto.",
-        "pt": "Muda a aparência da Lucia com um menu próprio. Não use junto com outro mod que mude a aparência dela."
-      },
-      "needs": [],
-      "assets": [
-        {
-          "name": "VickiMod-alpha5.0.zip",
-          "url": "https://github.com/Sweet-Victory/vicki-mod/releases/download/alpha-5.0/VickiMod-alpha5.0.zip",
-          "size": 663398,
-          "sha256": "pending",
-          "files": [{ "from": "for-Darner/vicki-mod.dll", "to": "vicki-mod.dll" }]
-        }
-      ]
-    },
-    {
-      "id": "kerosene-multi",
-      "name": "Kerosene Multi",
-      "author": "Satanas1275",
-      "kind": "multiplayer",
-      "version": "1.1.0",
-      "repo": "https://github.com/Satanas1275/Kerosene-multiplayer",
-      "description": {
-        "en": "Co-op free roam through lobbies, on Kerosene's menu (install Kerosene first). Off until you turn it on there; it then goes through relay servers run by third parties.",
-        "fr": "Du free roam en coopération par salons, dans le menu de Kerosene (installez Kerosene d’abord). Éteint tant que vous ne l’allumez pas là ; il passe alors par des serveurs relais tenus par des tiers.",
-        "de": "Koop-Free-Roam über Lobbys, im Menü von Kerosene (zuerst Kerosene installieren). Aus, bis du es dort einschaltest; dann läuft es über Relay-Server von Dritten.",
-        "es": "Free roam cooperativo por salas, en el menú de Kerosene (instala Kerosene primero). Apagado hasta que lo enciendas allí; entonces pasa por servidores de retransmisión de terceros.",
-        "pt": "Free roam cooperativo por salas, no menu do Kerosene (instale o Kerosene antes). Desligado até você ligá-lo lá; então passa por servidores de retransmissão de terceiros."
-      },
-      "needs": ["ViceHook.dll", "Kerosene.asi"],
-      "assets": [
-        {
-          "name": "kerosene-multiplayer-1.1.0.zip",
-          "url": "https://github.com/Satanas1275/Kerosene-multiplayer/releases/download/1.1.0/kerosene-multiplayer-1.1.0.zip",
-          "size": 407549,
-          "sha256": "pending",
-          "files": [
-            { "from": "Multi.asi", "to": "Multi.asi" },
-            { "from": "Multi/", "to": "Multi/" }
-          ]
         }
       ]
     }
