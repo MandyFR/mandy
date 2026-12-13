@@ -80,8 +80,10 @@ impl Check {
 }
 
 /// Recommended console profile and texture detail for a card with
-/// `vram_gb` GB: Series S up to 10 GB, textures two levels down up to 6 GB
-/// (suggested, never forced: the Setup tab applies it on request).
+/// `vram_gb` GB: Series S up to 10 GB, textures two levels down up to 6 GB,
+/// Series X from 11 GB (suggested, never forced on a saved config: the Setup
+/// tab applies it on request). The interface's copy is `recommendedPreset` in
+/// launcher/src/lib/state/setup.svelte.ts.
 pub fn recommended_preset(vram_gb: f64) -> Option<(&'static str, &'static str)> {
     if vram_gb <= 0.0 {
         None
@@ -90,8 +92,16 @@ pub fn recommended_preset(vram_gb: f64) -> Option<(&'static str, &'static str)> 
     } else if vram_gb < 11.0 {
         Some(("series-s", "default"))
     } else {
-        None
+        Some(("series-x", "default"))
     }
+}
+
+/// The console profile a new config starts with on a card with `vram_bytes`
+/// of its own memory: the recommended one, Series S when the memory is unknown.
+pub fn initial_console(vram_bytes: Option<usize>) -> &'static str {
+    vram_bytes
+        .and_then(|bytes| recommended_preset(bytes as f64 / (1u64 << 30) as f64))
+        .map_or("series-s", |(console, _)| console)
 }
 
 // ---------------------------------------------------------------------------
@@ -358,12 +368,12 @@ fn check_preset(facts: &Facts, console: &str, texture: &str) -> Option<Check> {
     let (want_console, want_texture) = recommended_preset(facts.vram_gb)?;
     let title = "Settings for your VRAM";
     let ok = console == want_console && (want_texture == "default" || texture == want_texture);
+    let console_label = |c: &str| if c == "series-s" { "Series S".to_owned() } else if c == "series-x" { "Series X".to_owned() } else { c.to_owned() };
     let wanted = if want_texture == "default" {
-        "Series S".to_owned()
+        console_label(want_console)
     } else {
         "Series S and Texture Detail −2 levels (fixes textures staying black or blurry on 6 GB cards)".to_owned()
     };
-    let console_label = |c: &str| if c == "series-s" { "Series S".to_owned() } else if c == "series-x" { "Series X".to_owned() } else { c.to_owned() };
     let (measured, expected) = if want_texture == "default" {
         (fact("{console}", [("console", console_label(console))]), fact("{console}", [("console", console_label(want_console))]))
     } else {
@@ -797,16 +807,43 @@ mod tests {
         assert_eq!(recommended_preset(5.9), Some(("series-s", "2 levels down")));
         assert_eq!(recommended_preset(8.0), Some(("series-s", "default")));
         assert_eq!(recommended_preset(10.0), Some(("series-s", "default")));
-        // The legacy launcher's table: from 11 GB nothing is recommended (no Series X, no upscaler mode).
-        for gb in [11.0, 11.9, 12.0, 16.0, 24.0] {
-            assert_eq!(recommended_preset(gb), None, "{gb} GB");
+        assert_eq!(recommended_preset(10.9), Some(("series-s", "default")));
+        // From 11 GB: Series X, textures as they are.
+        for gb in [11.0, 11.9, 12.0, 16.0, 24.0, 32.0] {
+            assert_eq!(recommended_preset(gb), Some(("series-x", "default")), "{gb} GB");
         }
+        assert_eq!(recommended_preset(0.0), None);
         let card = |gb: f64| Facts { vram_gb: gb, ..Facts::default() };
-        assert!(check_preset(&card(12.0), "series-x", "").is_none());
-        assert!(check_preset(&card(16.0), "series-s", "").is_none());
+        assert!(matches!(check_preset(&card(12.0), "series-x", "").unwrap().status, Status::Ok));
         assert!(matches!(check_preset(&card(8.0), "series-x", "").unwrap().status, Status::Warn));
         assert!(matches!(check_preset(&card(8.0), "series-s", "").unwrap().status, Status::Ok));
-        assert_eq!(recommended_preset(0.0), None);
+        assert!(check_preset(&card(0.0), "series-s", "").is_none());
+    }
+
+    /// A big card left on Series S: the check warns and offers the fix.
+    #[test]
+    fn a_big_card_on_series_s_is_offered_series_x() {
+        let card = Facts { vram_gb: 24.0, ..Facts::default() };
+        let check = check_preset(&card, "series-s", "default").unwrap();
+        assert_eq!(check.status, Status::Warn);
+        assert_eq!(check.fix, Some("Apply recommended"));
+        assert_eq!(check.detail, "Recommended for 24 GB: Series X.");
+        assert_eq!(check.measured, Some(fact("{console}", [("console", "Series S".to_owned())])));
+        assert_eq!(check.expected, Some(fact("{console}", [("console", "Series X".to_owned())])));
+    }
+
+    #[test]
+    fn a_new_config_takes_its_console_from_the_video_memory() {
+        let gib = |gb: f64| Some((gb * (1u64 << 30) as f64) as usize);
+        assert_eq!(initial_console(gib(5.9)), "series-s");
+        assert_eq!(initial_console(gib(8.0)), "series-s");
+        assert_eq!(initial_console(gib(10.0)), "series-s");
+        // A 12 GB card reports a little under 12 GiB.
+        assert_eq!(initial_console(gib(11.99)), "series-x");
+        assert_eq!(initial_console(gib(16.0)), "series-x");
+        assert_eq!(initial_console(gib(32.0)), "series-x");
+        assert_eq!(initial_console(None), "series-s");
+        assert_eq!(initial_console(Some(0)), "series-s");
     }
 
     #[test]

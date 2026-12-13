@@ -5,7 +5,7 @@ import type { Hardware, SetupCheck, Values } from '../backend/types'
 import { i18n, t } from '../i18n/index.svelte'
 import { testBoot, testConfig } from './fixtures/testConfig'
 import { NoticeStore } from './notices.svelte'
-import { SetupStore } from './setup.svelte'
+import { recommendedPreset, SetupStore } from './setup.svelte'
 import { SettingsStore } from './settings.svelte'
 
 function check(id: string, patch: Partial<SetupCheck> = {}): SetupCheck {
@@ -284,6 +284,41 @@ describe('SetupStore.fixAll', () => {
     expect(settings.config.launch.console).toBe('series-s')
     expect(settings.values.texture_detail).toBe('2 levels down')
     expect(settingsCommands.saveSettings).toHaveBeenCalledWith('C:/data', { texture_detail: '2 levels down' })
+  })
+
+  test('the preset fix on a 24 GB card left on Series S sets Series X and leaves the textures', async () => {
+    const { store, pcFix, settings, settingsCommands } = await setup({
+      checks: [check('preset', { status: 'warn', fix: 'Apply recommended' })],
+      hardware: { ...HARDWARE, vramBytes: 24 * 2 ** 30 },
+    })
+    settings.setLaunch('console', 'series-s')
+    await store.refresh()
+    expect(store.checks[0]?.fix).toBe('Apply recommended')
+    await store.fixAll()
+    expect(pcFix).not.toHaveBeenCalled()
+    expect(settings.config.launch.console).toBe('series-x')
+    expect(settingsCommands.saveSettings).not.toHaveBeenCalled()
+  })
+})
+
+describe('recommendedPreset', () => {
+  // Same table as pcsetup::recommended_preset (Rust): keep the two in step.
+  test.each([
+    [5.9, { console: 'series-s', texture: '2 levels down' }],
+    [8, { console: 'series-s', texture: 'default' }],
+    [10, { console: 'series-s', texture: 'default' }],
+    [11, { console: 'series-x', texture: 'default' }],
+    [12, { console: 'series-x', texture: 'default' }],
+    [16, { console: 'series-x', texture: 'default' }],
+    [24, { console: 'series-x', texture: 'default' }],
+    [32, { console: 'series-x', texture: 'default' }],
+  ])('%s GB', (gb, preset) => {
+    expect(recommendedPreset({ ...HARDWARE, vramBytes: gb * 2 ** 30 })).toEqual(preset)
+  })
+
+  test('unknown video memory: no recommendation', () => {
+    expect(recommendedPreset({ ...HARDWARE, vramBytes: null })).toBeNull()
+    expect(recommendedPreset(null)).toBeNull()
   })
 })
 

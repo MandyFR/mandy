@@ -131,11 +131,13 @@ pub struct Config {
 }
 
 impl Config {
+    /// The config of a first start: the paths found on this PC, and the console profile its card's memory calls for
+    /// (`pcsetup::initial_console`; a saved config is never changed by it).
     pub fn initial(base: &Path) -> Self {
-        Self::initial_with(base, &GameSearch::of_this_pc())
+        Self::initial_with(base, &GameSearch::of_this_pc(), vram_of_this_pc())
     }
 
-    fn initial_with(base: &Path, search: &GameSearch) -> Self {
+    fn initial_with(base: &Path, search: &GameSearch, vram_bytes: Option<usize>) -> Self {
         let from_env = |key| {
             env::var_os(key)
                 .filter(|v| !v.is_empty())
@@ -165,15 +167,20 @@ impl Config {
                 cache_dir: from_env("LEONIDA_CACHE_DIR").unwrap_or_else(|| default_cache_dir(beside, base)),
                 shader_replace: from_env("LEONIDA_SHADER_REPLACE").unwrap_or_default(),
             },
+            launch: LaunchOptions {
+                console: crate::pcsetup::initial_console(vram_bytes).into(),
+                ..LaunchOptions::default()
+            },
             ..Self::default()
         }
     }
 
     pub fn load(base: &Path) -> Result<Self> {
-        Self::load_with(base, &GameSearch::of_this_pc())
+        Self::load_with(base, &GameSearch::of_this_pc(), vram_of_this_pc)
     }
 
-    fn load_with(base: &Path, search: &GameSearch) -> Result<Self> {
+    /// `vram` is only asked when no config is saved yet (the first start).
+    fn load_with(base: &Path, search: &GameSearch, vram: impl FnOnce() -> Option<usize>) -> Result<Self> {
         let path = base.join("launcher-config.json");
         match fs::read(&path) {
             Ok(bytes) => {
@@ -215,7 +222,7 @@ impl Config {
                 }
                 Ok(config)
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::initial(base)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::initial_with(base, search, vram())),
             Err(error) => Err(error).with_context(|| format!("Opening {}", path.display())),
         }
     }
@@ -451,6 +458,12 @@ pub fn migrate_core_exe(paths: &mut Paths, _beside: Option<&Path>) -> bool {
 fn is_this_launcher(file: &std::path::Path) -> bool {
     let canon = |p: &std::path::Path| std::fs::canonicalize(p).ok();
     std::env::current_exe().ok().and_then(|me| canon(&me)).is_some_and(|me| canon(file) == Some(me))
+}
+
+/// This PC's card's own memory, read once for a first start's console profile. In the tests, none (the card of the PC
+/// they run on must not change what they check): they give theirs to `initial_with` and `load_with`.
+fn vram_of_this_pc() -> Option<usize> {
+    if cfg!(test) { None } else { crate::hardware::detect().vram() }
 }
 
 /// Where the game's folder is looked for, and what makes a folder the game's: the game's exe and every file of the
@@ -700,6 +713,30 @@ mod tests {
         assert_eq!(config.validate().unwrap_err().to_string(), "Choose an HDR mode");
     }
 
+    /// The first start takes the console profile from the card's memory (Series X from 11 GB, Series S below it or
+    /// when the memory is unknown); a saved config keeps the player's choice whatever the card.
+    #[test]
+    fn the_first_config_takes_its_console_from_the_video_memory_and_a_saved_one_keeps_its_own() {
+        let gib = |gb: u64| Some((gb << 30) as usize);
+        let files: Vec<crate::diagnostics::ManifestFile> = Vec::new();
+        let search = GameSearch { files: &files, env_dir: None, skip_check: false, nearby: Vec::new(), roots: Vec::new() };
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(Config::initial_with(dir.path(), &search, gib(8)).launch.console, "series-s");
+        assert_eq!(Config::initial_with(dir.path(), &search, gib(16)).launch.console, "series-x");
+        assert_eq!(Config::initial_with(dir.path(), &search, None).launch.console, "series-s");
+        // No config saved yet: load builds the first one from the memory it is given.
+        assert_eq!(Config::load_with(dir.path(), &search, || gib(16)).unwrap().launch.console, "series-x");
+        // A saved Series S config on a 32 GB card: unchanged, and the card is not even read.
+        let mut config = Config::initial_with(dir.path(), &search, gib(8));
+        config.save(dir.path()).unwrap();
+        let before = fs::read(dir.path().join("launcher-config.json")).unwrap();
+        let loaded = Config::load_with(dir.path(), &search, || panic!("a saved config does not read the card")).unwrap();
+        assert_eq!(loaded.launch.console, "series-s");
+        assert_eq!(fs::read(dir.path().join("launcher-config.json")).unwrap(), before);
+        let loaded = Config::load_with(dir.path(), &search, || gib(32)).unwrap();
+        assert_eq!(loaded.launch.console, "series-s");
+    }
+
     #[test]
     fn language_is_kept_validated_and_an_unknown_one_follows_windows() {
         let dir = tempfile::tempdir().unwrap();
@@ -847,7 +884,7 @@ mod tests {
         assert!(search.is_complete(&game));
         assert_eq!(search.find(), Some(game.clone()));
         let base = root.path().join("base");
-        assert_eq!(Config::initial_with(&base, &search).paths.game_dir, game);
+        assert_eq!(Config::initial_with(&base, &search, None).paths.game_dir, game);
         // Size checked: a file of another size makes the folder incomplete.
         fs::write(game.join("appdata0.rpf"), b"1234").unwrap();
         assert!(!search.is_complete(&game));
@@ -865,7 +902,7 @@ mod tests {
         let search = search_in(&files, &[&downloads], &[&root.path().join("Games")]);
         assert_eq!(search.find(), Some(downloads.clone()));
         assert_eq!(search.find_complete(), None);
-        assert_eq!(Config::initial_with(&root.path().join("base"), &search).paths.game_dir, downloads);
+        assert_eq!(Config::initial_with(&root.path().join("base"), &search, None).paths.game_dir, downloads);
         // From the roots too, with nothing beside the launcher.
         let search = search_in(&files, &[], &[&root.path().join("Games")]);
         assert_eq!(search.find(), Some(other));
@@ -891,25 +928,25 @@ mod tests {
         let search = search_in(&files, &[&downloads], &[&documents]);
 
         // No whole game yet: kept.
-        assert_eq!(Config::load_with(&base, &search).unwrap().paths.game_dir, downloads);
+        assert_eq!(Config::load_with(&base, &search, || None).unwrap().paths.game_dir, downloads);
         write_game(&game, &files, true);
         // LEONIDA_GAME_DIR set, or the size check turned off (environment or advanced options): kept.
         let pinned = GameSearch { env_dir: Some(downloads.clone()), ..search_in(&files, &[], &[&documents]) };
-        assert_eq!(Config::load_with(&base, &pinned).unwrap().paths.game_dir, downloads);
+        assert_eq!(Config::load_with(&base, &pinned, || None).unwrap().paths.game_dir, downloads);
         let unchecked = GameSearch { skip_check: true, ..search_in(&files, &[], &[&documents]) };
-        assert_eq!(Config::load_with(&base, &unchecked).unwrap().paths.game_dir, downloads);
+        assert_eq!(Config::load_with(&base, &unchecked, || None).unwrap().paths.game_dir, downloads);
         let mut skipped = saved.clone();
         skipped.launch.advanced = "LEONIDA_SKIP_FILE_CHECK=1".into();
         skipped.save(&base).unwrap();
-        assert_eq!(Config::load_with(&base, &search).unwrap().paths.game_dir, downloads);
+        assert_eq!(Config::load_with(&base, &search, || None).unwrap().paths.game_dir, downloads);
         saved.save(&base).unwrap();
 
-        let loaded = Config::load_with(&base, &search).unwrap();
+        let loaded = Config::load_with(&base, &search, || None).unwrap();
         assert_eq!(loaded.paths.game_dir, game);
         assert_eq!(loaded.launch, saved.launch);
         // Saved: the next start reads it without looking again.
         let nothing = search_in(&files, &[], &[]);
-        assert_eq!(Config::load_with(&base, &nothing).unwrap().paths.game_dir, game);
+        assert_eq!(Config::load_with(&base, &nothing, || None).unwrap().paths.game_dir, game);
     }
 
     /// A game folder with the whole game, picked by the player or found, is never changed, even when another folder
@@ -930,7 +967,7 @@ mod tests {
         let search = search_in(&files, &[&first], &[&root.path().join("Games")]);
         assert_eq!(search.find_complete(), Some(first));
         let before = fs::read(base.join("launcher-config.json")).unwrap();
-        assert_eq!(Config::load_with(&base, &search).unwrap().paths.game_dir, picked);
+        assert_eq!(Config::load_with(&base, &search, || None).unwrap().paths.game_dir, picked);
         assert_eq!(fs::read(base.join("launcher-config.json")).unwrap(), before, "not written back");
     }
 
