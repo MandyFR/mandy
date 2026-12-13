@@ -111,37 +111,46 @@ switch to the listed programs, for measurements only.
 
 ## Bit 8: why one load reads what the one-dword loads read
 
-1. **What is merged.** Raw loads of one 32-bit dword (component mask 1, alignment 4) in one block, with no
-   store, atomic, barrier or other call with an effect between them, through the same handle value, whose
-   results nothing reads but their first component. Their byte offsets are sums of the same terms and of
-   constants `c, c + 4, ...` modulo 2^32 (`add`, `sub` and disjoint `or` of constants, `and` with a mask of
-   low bits). At most four make a group. The scalar loads of several dwords through a table's buffer view
-   (`lower.rs` `smem`) are lowered one dword at a time; they are what this finds.
+1. **What is merged.** Raw loads of one 32-bit dword (component mask 1, alignment 4, no element offset) in
+   one block, with no store, atomic, barrier or other call with an effect between them, through the same
+   handle value, whose results nothing reads but their first component. Their byte offsets are sums of the
+   same terms and of constants `c, c + 4, ...` modulo 2^32 (`add`, `sub` of a constant, an `or` with a
+   constant below the lowest bit the other operand can have, an `and` that clears low bits of a sum whose
+   constant has none of them). At most four make a group. Any such load is taken, the per-lane ones too; the
+   ones found are mostly the scalar loads of several dwords through a table's buffer view (`lower.rs`
+   `smem`), lowered one dword at a time. The pass runs in `Shader::finish` after the clean-up passes, also
+   with `LEONIDA_SHADER_OPT=0` (only the dead-code pass after it is left out then).
 2. **No offset wraps.** `Module::u32_bound` of the first dword's offset plus the group's bytes is at most
    2^32, so each dword's offset is the first one's plus its own bytes, exactly (a group whose last dword
    might pass 2^32 would read zeros where the one-dword load reads the view's start). The select of a shifted
-   view (`lower.rs` `shifted`: `off + shift`, or `off` where that wraps) is read through for dwords of the
-   same shift: the bound is the sum's, so no dword's sum wraps either and each select picks its sum.
+   view (`lower.rs` `shifted`: `select(off + shift <u shift, off, off + shift)`) is read through for dwords
+   of the same shift: the bound is the sum's, so no dword's sum wraps either and each select picks its sum.
+   A select of any other shape is not read through.
 3. **On four bytes.** The first dword's offset has its low two bits known zero, as every dword then does.
 4. **The host's bounds, stated.** A view's shift is a dword the program reads from the host (`t253`), and
    a list entry's offset in the heap view is made of a dword of the list (`t252`), so the code cannot bound
    them. The host writes only 0, 4, 8 or 12 as a shift (`raw_window`, `write_shift` its table's one
-   writer, over a table made of zeros) and `SHIFT_STRUCTURE` (`0x80`), and names only bytes inside the heap
-   view, at most 2^29 of them (`HostHeap::heap_view`, `heap_view_bytes`). With bit 8 the program keeps
-   `shift & 0xfc` and `(entry & 0x03ff_ffff) << 4`: the same values for everything the host writes, and
-   bounds the proof can use. Tests in `leonida-gpu` fail if the host could write a value the masks change.
-   (A program run without the host's table bound reads an unset root view there, with or without bit 8.)
+   writer, over a table made of zeros, which checks it in debug builds) and `SHIFT_STRUCTURE` (`0x80`), and
+   names only bytes inside the heap view, at most 2^29 of them (`HostHeap::heap_view`, `heap_view_bytes`).
+   With bit 8 the program keeps `shift & 0xfc` and `(entry & 0x03ff_ffff) << 4`: the same values for
+   everything the host writes, and bounds the proof can use. Tests in `leonida-gpu` fail if the host could
+   write a value the masks change. (A program run without the host's table bound reads an unset root view
+   there, with or without bit 8.)
 5. **Past a view's end.** Each dword of a wider raw load past a heap view's end reads zero as the one-dword
    load did, where the device bounds-checks per dword (the heap-bounds conformance test: RTX 4070, RTX 4060,
    WARP for raw loads in general). The GPU test runs both forms on the device and on WARP and compares them
    with the memory's dwords: through a view at a slot of its own whose raw view begins 0, 4, 8 or 12 bytes
-   early (so groups lie 0, 4, 8 or 12 bytes past 16), ending before a group, inside it and after it, and
-   through the heap view; it passes on an RTX 3090 (driver 621.40) and on WARP. (Its first form bound a
-   table of shifts smaller than the slots a program may name, read past through a root view: the card
-   faulted and WARP removed its device, in either form.)
+   early (so groups lie 0, 4, 8 or 12 bytes past 16), with groups of two, three and four dwords that end
+   before the view's end, cross it with any number of their dwords in, or begin at it, and through the heap
+   view. It passed five runs of five on an RTX 3090 (driver 621.40) and on WARP.
 
-The masks also give `CBV_UNGUARDED` (bit 2) and `CBV_HEAP_UNGUARDED` (bit 4) bounds to use: with bit 8,
-accesses through shifted views at fixed offsets lose their `UMin` where those rules allow.
+**What bit 8 changes, for an A/B.** The two masks change the DXIL of nearly every program that reads a
+table's view, whether or not a load merges, and they give `CBV_UNGUARDED` (bit 2) and `CBV_HEAP_UNGUARDED`
+(bit 4) bounds to use: accesses through shifted views at fixed offsets lose their `UMin` where those rules
+allow. An A/B of bit 8 measures the merges, the masks and the bounds left out together. Each arm needs its
+own warm translations and pipelines, with the switch set to the same string in its warm and measured runs.
+With bits 2 and 4 off, offsets keep their `UMin` (a call per load, which the pass cannot see through) and
+almost nothing merges: bit 8 alone adds little but the masks.
 
 ## Translator contract: host-specific forms
 
