@@ -858,9 +858,20 @@ fn main() {
                 file_check_cancel: Arc::default(),
             });
             let window = &app.config().app.windows[0];
-            tauri::WebviewWindowBuilder::from_config(app, window)?
+            let window = tauri::WebviewWindowBuilder::from_config(app, window)?
                 .data_directory(webview_data)
+                .visible(false)
                 .build()?;
+            // Sized to the screen it opens on (a share of its work area, between the configured size and a cap),
+            // then centred, before it is shown: no jump on a small laptop or a 4K screen.
+            if let Ok(Some(monitor)) = window.current_monitor() {
+                let scale = monitor.scale_factor().max(0.5);
+                let area = monitor.work_area().size;
+                let (width, height) = window_size(f64::from(area.width) / scale, f64::from(area.height) / scale);
+                let _ = window.set_size(tauri::LogicalSize::new(width, height));
+            }
+            let _ = window.center();
+            let _ = window.show();
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -912,8 +923,29 @@ fn main() {
         .expect("LEONIDA Launcher failed to start");
 }
 
+/// The launcher window's size on a screen whose work area is `screen_w` x `screen_h` logical pixels: about three
+/// quarters of it, never under the configured 1040 x 700 (nor over the screen), never over 1600 x 1060.
+fn window_size(screen_w: f64, screen_h: f64) -> (f64, f64) {
+    let fit = |share: f64, screen: f64, least: f64, most: f64| (screen * share).clamp(least, most).min(screen);
+    (fit(0.72, screen_w, 1040.0, 1600.0), fit(0.80, screen_h, 700.0, 1060.0))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_window_grows_with_the_screen_within_bounds() {
+        // 1366 x 728 laptop work area: the configured size, capped by the screen.
+        assert_eq!(super::window_size(1366.0, 728.0), (1040.0, 700.0));
+        // 1920 x 1032 (1080p with a taskbar): about three quarters.
+        let (w, h) = super::window_size(1920.0, 1032.0);
+        assert!((w - 1382.4).abs() < 0.01 && (h - 825.6).abs() < 0.01, "{w} x {h}");
+        // 2560 x 1392 and a 4K screen at 100 %: capped.
+        assert_eq!(super::window_size(2560.0, 1392.0), (1600.0, 1060.0));
+        assert_eq!(super::window_size(3840.0, 2112.0), (1600.0, 1060.0));
+        // A screen smaller than the configured size: never larger than the screen.
+        assert_eq!(super::window_size(1000.0, 650.0), (1000.0, 650.0));
+    }
+
     use super::*;
 
     /// Clear shader cache empties the cache folder the run uses (a LEONIDA_CACHE_DIR typed in Advanced wins), never the

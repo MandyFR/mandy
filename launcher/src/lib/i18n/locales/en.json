@@ -1210,7 +1210,7 @@
   "setup.saves.searching": "Looking for other Mandy saves…",
   "setup.saves.slots.one": "{n} save",
   "setup.saves.slots.other": "{n} saves",
-  "setup.saves.title": "Saves from another install?",
+  "setup.saves.title": "Import saves?",
   "setup.saves.unknown_date": "unknown date",
   "setup.shaders.checked": "Pipelines checked in {time}",
   "setup.shaders.checked_quick": "Pipelines checked in under a second",

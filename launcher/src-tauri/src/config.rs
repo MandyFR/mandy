@@ -132,6 +132,10 @@ pub struct Config {
 
 impl Config {
     pub fn initial(base: &Path) -> Self {
+        Self::initial_with(base, &GameSearch::of_this_pc())
+    }
+
+    fn initial_with(base: &Path, search: &GameSearch) -> Self {
         let from_env = |key| {
             env::var_os(key)
                 .filter(|v| !v.is_empty())
@@ -140,16 +144,7 @@ impl Config {
         let cwd = env::current_dir().ok();
         let launcher = env::current_exe().ok();
         let beside = launcher.as_deref().and_then(Path::parent);
-        let game_dir = from_env("LEONIDA_GAME_DIR")
-            .or_else(|| {
-                [cwd.as_deref(), beside, beside.and_then(Path::parent)]
-                    .into_iter()
-                    .flatten()
-                    .find(|dir| dir.join(GAME_EXE).is_file())
-                    .map(Path::to_owned)
-            })
-            .or_else(find_game_dir)
-            .unwrap_or_default();
+        let game_dir = search.env_dir.clone().or_else(|| search.find()).unwrap_or_default();
         let leonida_exe = [beside, cwd.as_deref(), Some(game_dir.as_path())]
             .into_iter()
             .flatten()
@@ -175,6 +170,10 @@ impl Config {
     }
 
     pub fn load(base: &Path) -> Result<Self> {
+        Self::load_with(base, &GameSearch::of_this_pc())
+    }
+
+    fn load_with(base: &Path, search: &GameSearch) -> Result<Self> {
         let path = base.join("launcher-config.json");
         match fs::read(&path) {
             Ok(bytes) => {
@@ -191,7 +190,22 @@ impl Config {
                 }
                 // A saved config without the game's folder: look for it once more (a copy added since).
                 if config.paths.game_dir.as_os_str().is_empty()
-                    && let Some(dir) = find_game_dir()
+                    && let Some(dir) = search.find()
+                {
+                    config.paths.game_dir = dir;
+                    changed = true;
+                }
+                // A saved game folder without the whole game (a lone copy of the game's exe was taken for it, as
+                // 2.0.0 did with an exe in Downloads): a folder with the whole game found elsewhere replaces it.
+                // PLAY refuses an incomplete folder anyway; a complete one, picked or found, is never changed, nor
+                // is anything while LEONIDA_GAME_DIR is set or the size check is turned off.
+                let skip_check = search.skip_check
+                    || crate::diagnostics::file_check_skipped(&config.launch.advanced, None);
+                if search.env_dir.is_none()
+                    && !skip_check
+                    && !config.paths.game_dir.as_os_str().is_empty()
+                    && !search.is_complete(&config.paths.game_dir)
+                    && let Some(dir) = search.find_complete()
                 {
                     config.paths.game_dir = dir;
                     changed = true;
@@ -439,13 +453,131 @@ fn is_this_launcher(file: &std::path::Path) -> bool {
     std::env::current_exe().ok().and_then(|me| canon(&me)).is_some_and(|me| canon(file) == Some(me))
 }
 
-/// The game's folder found on this PC without asking: the usual places a copy is kept (the user's Documents,
-/// Desktop, Downloads and Games folders, and the root, Games, XboxGames and Program Files folders of every
-/// drive), a few levels down, skipping Windows' own folders. Bounded (depth, folders looked at) so a first start
-/// stays quick; the first folder holding the game's exe wins.
-pub fn find_game_dir() -> Option<PathBuf> {
-    const DEPTH: usize = 4;
-    const MAX_FOLDERS: usize = 40_000;
+/// Where the game's folder is looked for, and what makes a folder the game's: the game's exe and every file of the
+/// package's manifest with its size (the check PC Setup and PLAY make, one stat a file). A lone copy of the exe (in
+/// Downloads, say) is only taken when no folder with the whole game is found, so PC Setup can say what it lacks.
+pub struct GameSearch<'a> {
+    /// The manifest a folder is checked against: `diagnostics::manifest()`, a short list in the tests.
+    pub files: &'a [crate::diagnostics::ManifestFile],
+    /// `LEONIDA_GAME_DIR`: taken as it is, and a saved folder is never replaced while it is set.
+    pub env_dir: Option<PathBuf>,
+    /// The size check is turned off (`LEONIDA_SKIP_FILE_CHECK`, another packaging on purpose): the first folder with
+    /// the game's exe is taken, as before.
+    pub skip_check: bool,
+    /// The folders the launcher starts from: the working folder, its exe's folder and that folder's parent.
+    pub nearby: Vec<PathBuf>,
+    /// Where to look further, a few levels down (`search_roots`).
+    pub roots: Vec<PathBuf>,
+}
+
+impl GameSearch<'static> {
+    /// This PC's: the environment, the launcher's folders and the usual places a copy is kept. In the tests, nothing
+    /// of the PC they run on (a game copied there must not change what they check).
+    pub fn of_this_pc() -> Self {
+        let env_set = |key| env::var_os(key).filter(|v| !v.is_empty());
+        let mut search = Self {
+            files: crate::diagnostics::manifest(),
+            env_dir: env_set("LEONIDA_GAME_DIR").map(PathBuf::from),
+            skip_check: crate::diagnostics::file_check_skipped(
+                "",
+                env::var(crate::diagnostics::SKIP_FILE_CHECK).ok().as_deref(),
+            ),
+            nearby: Vec::new(),
+            roots: Vec::new(),
+        };
+        if cfg!(test) {
+            search.env_dir = None;
+            search.skip_check = false;
+            return search;
+        }
+        let beside = env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_owned));
+        search.nearby = [env::current_dir().ok(), beside.clone(), beside.as_deref().and_then(Path::parent).map(Path::to_owned)]
+            .into_iter()
+            .flatten()
+            .collect();
+        search.roots = search_roots();
+        search
+    }
+}
+
+impl GameSearch<'_> {
+    fn has_exe(dir: &Path) -> bool {
+        dir.join(GAME_EXE).is_file()
+    }
+
+    /// Whether `dir` holds the whole game (only the exe when the size check is off).
+    pub fn is_complete(&self, dir: &Path) -> bool {
+        Self::has_exe(dir)
+            && (self.skip_check || crate::diagnostics::size_problems(dir, self.files).is_empty())
+    }
+
+    /// The game's folder: the first folder with the whole game (the launcher's folders first, then the usual
+    /// places); without one, the first folder holding the game's exe; `None` when no folder has the exe.
+    pub fn find(&self) -> Option<PathBuf> {
+        let mut first_exe = None;
+        self.walk(|dir| {
+            if !Self::has_exe(dir) {
+                return false;
+            }
+            first_exe.get_or_insert_with(|| dir.to_owned());
+            self.is_complete(dir)
+        })
+        .or(first_exe)
+    }
+
+    /// The first folder with the whole game, or `None`.
+    pub fn find_complete(&self) -> Option<PathBuf> {
+        self.walk(|dir| self.is_complete(dir))
+    }
+
+    /// The first folder `wanted` accepts: the launcher's folders, then the roots, breadth first a few levels down,
+    /// skipping Windows' own folders. Bounded (depth, folders looked at) so a first start stays quick.
+    fn walk(&self, mut wanted: impl FnMut(&Path) -> bool) -> Option<PathBuf> {
+        const DEPTH: usize = 4;
+        const MAX_FOLDERS: usize = 40_000;
+        if let Some(dir) = self.nearby.iter().find(|dir| wanted(dir)) {
+            return Some(dir.clone());
+        }
+        let skip = |name: &str| {
+            let n = name.to_ascii_lowercase();
+            n.starts_with('$')
+                || n.starts_with('.')
+                || matches!(
+                    n.as_str(),
+                    "windows" | "programdata" | "appdata" | "system volume information" | "recovery" | "node_modules"
+                        | "perflogs" | "msocache" | "windowsapps"
+                )
+        };
+        let mut seen = 0usize;
+        for root in &self.roots {
+            let mut queue = std::collections::VecDeque::from([(root.clone(), 0usize)]);
+            while let Some((dir, depth)) = queue.pop_front() {
+                if wanted(&dir) {
+                    return Some(dir);
+                }
+                seen += 1;
+                if seen > MAX_FOLDERS || depth >= DEPTH {
+                    continue;
+                }
+                let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+                for entry in entries.flatten() {
+                    let Ok(kind) = entry.file_type() else { continue };
+                    if kind.is_dir() && !kind.is_symlink() && !skip(&entry.file_name().to_string_lossy()) {
+                        queue.push_back((entry.path(), depth + 1));
+                    }
+                }
+            }
+            if seen > MAX_FOLDERS {
+                break;
+            }
+        }
+        None
+    }
+}
+
+/// The usual places a copy of the game is kept: the user's Documents, Desktop, Downloads and Games folders, and the
+/// root, Games, XboxGames and Program Files folders of every drive.
+fn search_roots() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(home) = env::var_os("USERPROFILE").map(PathBuf::from) {
         for sub in ["Documents", "Desktop", "Downloads", "Games", "OneDrive/Documents", "OneDrive/Desktop"] {
@@ -462,40 +594,7 @@ pub fn find_game_dir() -> Option<PathBuf> {
         }
         roots.push(drive);
     }
-    let skip = |name: &str| {
-        let n = name.to_ascii_lowercase();
-        n.starts_with('$')
-            || n.starts_with('.')
-            || matches!(
-                n.as_str(),
-                "windows" | "programdata" | "appdata" | "system volume information" | "recovery" | "node_modules"
-                    | "perflogs" | "msocache" | "windowsapps"
-            )
-    };
-    let mut seen = 0usize;
-    for root in roots {
-        let mut queue = std::collections::VecDeque::from([(root, 0usize)]);
-        while let Some((dir, depth)) = queue.pop_front() {
-            if dir.join(GAME_EXE).is_file() {
-                return Some(dir);
-            }
-            seen += 1;
-            if seen > MAX_FOLDERS || depth >= DEPTH {
-                continue;
-            }
-            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-            for entry in entries.flatten() {
-                let Ok(kind) = entry.file_type() else { continue };
-                if kind.is_dir() && !kind.is_symlink() && !skip(&entry.file_name().to_string_lossy()) {
-                    queue.push_back((entry.path(), depth + 1));
-                }
-            }
-        }
-        if seen > MAX_FOLDERS {
-            break;
-        }
-    }
-    None
+    roots
 }
 
 #[cfg(test)]
@@ -703,6 +802,136 @@ mod tests {
         let text = fs::read_to_string(dir.path().join("launcher-config.json")).unwrap();
         assert!(text.contains("\"installDir\""), "{text}");
         assert_eq!(Config::load(dir.path()).unwrap().install_dir, dir.path().join("Mandy Launcher"));
+    }
+
+    /// A short manifest standing for the package's 109 files: the game's exe and two others, with their sizes.
+    fn game_files() -> Vec<crate::diagnostics::ManifestFile> {
+        [(GAME_EXE, 3), ("appdata0.rpf", 5), ("data/ttdb/graphics/a.ttpf", 2)]
+            .into_iter()
+            .map(|(name, size)| crate::diagnostics::ManifestFile { name: name.into(), size, sha256: "0".repeat(64) })
+            .collect()
+    }
+
+    /// Writes the game in `dir`: every file of `files` with its size, or only the exe (a lone copy, as in Downloads).
+    fn write_game(dir: &Path, files: &[crate::diagnostics::ManifestFile], whole: bool) {
+        for file in files.iter().filter(|file| whole || file.name == GAME_EXE) {
+            let path = dir.join(&file.name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, vec![0u8; file.size as usize]).unwrap();
+        }
+    }
+
+    fn search_in<'a>(files: &'a [crate::diagnostics::ManifestFile], nearby: &[&Path], roots: &[&Path]) -> GameSearch<'a> {
+        GameSearch {
+            files,
+            env_dir: None,
+            skip_check: false,
+            nearby: nearby.iter().map(|dir| dir.to_path_buf()).collect(),
+            roots: roots.iter().map(|dir| dir.to_path_buf()).collect(),
+        }
+    }
+
+    /// Mandy started from Downloads, which holds a lone copy of the game's exe: the whole game found elsewhere is the
+    /// game's folder, not Downloads (2.0.0 took Downloads, and PC Setup read 1 of 109 files).
+    #[test]
+    fn a_lone_exe_beside_the_launcher_loses_to_the_whole_game_elsewhere() {
+        let root = tempfile::tempdir().unwrap();
+        let files = game_files();
+        let downloads = root.path().join("Downloads");
+        let documents = root.path().join("Documents");
+        let game = documents.join("GTA").join("GTA6");
+        write_game(&downloads, &files, false);
+        write_game(&game, &files, true);
+        let search = search_in(&files, &[&downloads], &[&downloads, &documents]);
+        assert!(!search.is_complete(&downloads));
+        assert!(search.is_complete(&game));
+        assert_eq!(search.find(), Some(game.clone()));
+        let base = root.path().join("base");
+        assert_eq!(Config::initial_with(&base, &search).paths.game_dir, game);
+        // Size checked: a file of another size makes the folder incomplete.
+        fs::write(game.join("appdata0.rpf"), b"1234").unwrap();
+        assert!(!search.is_complete(&game));
+    }
+
+    /// No folder holds the whole game: the first one with the game's exe is kept, so PC Setup says what it lacks.
+    #[test]
+    fn without_a_whole_game_the_first_folder_with_the_exe_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let files = game_files();
+        let downloads = root.path().join("Downloads");
+        let other = root.path().join("Games").join("GTA6");
+        write_game(&downloads, &files, false);
+        write_game(&other, &files, false);
+        let search = search_in(&files, &[&downloads], &[&root.path().join("Games")]);
+        assert_eq!(search.find(), Some(downloads.clone()));
+        assert_eq!(search.find_complete(), None);
+        assert_eq!(Config::initial_with(&root.path().join("base"), &search).paths.game_dir, downloads);
+        // From the roots too, with nothing beside the launcher.
+        let search = search_in(&files, &[], &[&root.path().join("Games")]);
+        assert_eq!(search.find(), Some(other));
+        // No exe anywhere: nothing.
+        assert_eq!(search_in(&files, &[], &[&root.path().join("base")]).find(), None);
+    }
+
+    /// A config 2.0.0 saved with the lone exe's folder: replaced (and saved) by the folder with the whole game. Not
+    /// while LEONIDA_GAME_DIR is set or the size check is turned off, and not when no whole game is found.
+    #[test]
+    fn a_saved_incomplete_game_folder_is_replaced_by_the_whole_game() {
+        let root = tempfile::tempdir().unwrap();
+        let files = game_files();
+        let downloads = root.path().join("Downloads");
+        let documents = root.path().join("Documents");
+        let game = documents.join("GTA").join("GTA6");
+        let base = root.path().join("base");
+        fs::create_dir_all(&base).unwrap();
+        write_game(&downloads, &files, false);
+        let mut saved = Config::default();
+        saved.paths.game_dir = downloads.clone();
+        saved.save(&base).unwrap();
+        let search = search_in(&files, &[&downloads], &[&documents]);
+
+        // No whole game yet: kept.
+        assert_eq!(Config::load_with(&base, &search).unwrap().paths.game_dir, downloads);
+        write_game(&game, &files, true);
+        // LEONIDA_GAME_DIR set, or the size check turned off (environment or advanced options): kept.
+        let pinned = GameSearch { env_dir: Some(downloads.clone()), ..search_in(&files, &[], &[&documents]) };
+        assert_eq!(Config::load_with(&base, &pinned).unwrap().paths.game_dir, downloads);
+        let unchecked = GameSearch { skip_check: true, ..search_in(&files, &[], &[&documents]) };
+        assert_eq!(Config::load_with(&base, &unchecked).unwrap().paths.game_dir, downloads);
+        let mut skipped = saved.clone();
+        skipped.launch.advanced = "LEONIDA_SKIP_FILE_CHECK=1".into();
+        skipped.save(&base).unwrap();
+        assert_eq!(Config::load_with(&base, &search).unwrap().paths.game_dir, downloads);
+        saved.save(&base).unwrap();
+
+        let loaded = Config::load_with(&base, &search).unwrap();
+        assert_eq!(loaded.paths.game_dir, game);
+        assert_eq!(loaded.launch, saved.launch);
+        // Saved: the next start reads it without looking again.
+        let nothing = search_in(&files, &[], &[]);
+        assert_eq!(Config::load_with(&base, &nothing).unwrap().paths.game_dir, game);
+    }
+
+    /// A game folder with the whole game, picked by the player or found, is never changed, even when another folder
+    /// with the whole game comes first in the search.
+    #[test]
+    fn a_saved_complete_game_folder_is_never_changed() {
+        let root = tempfile::tempdir().unwrap();
+        let files = game_files();
+        let first = root.path().join("Games").join("A");
+        let picked = root.path().join("Elsewhere").join("GTA6");
+        let base = root.path().join("base");
+        fs::create_dir_all(&base).unwrap();
+        write_game(&first, &files, true);
+        write_game(&picked, &files, true);
+        let mut saved = Config::default();
+        saved.paths.game_dir = picked.clone();
+        saved.save(&base).unwrap();
+        let search = search_in(&files, &[&first], &[&root.path().join("Games")]);
+        assert_eq!(search.find_complete(), Some(first));
+        let before = fs::read(base.join("launcher-config.json")).unwrap();
+        assert_eq!(Config::load_with(&base, &search).unwrap().paths.game_dir, picked);
+        assert_eq!(fs::read(base.join("launcher-config.json")).unwrap(), before, "not written back");
     }
 
     /// A config an editor saved as UTF-8 with a BOM (Notepad's "UTF-8 with BOM") loads with its values; the launcher
