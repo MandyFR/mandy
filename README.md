@@ -84,8 +84,7 @@ source and let each player supply their own copy.
   |---|---|
   | under 7 GB | Series S profile, textures two levels down |
   | 7 to 10 GB | Series S profile |
-  | 11 to 12 GB | no recommendation |
-  | 12 GB and more | Series X profile, upscaler in Quality |
+  | 11 GB and more | no recommendation |
 
 - **16 GB of RAM or more, and a Windows page file.** The game commits far more memory than most PCs have; with the
   page file turned off it crashes. The PC Setup page checks both.
@@ -99,12 +98,13 @@ install. The release lists the SHA-256 of its files (`SHA256SUMS.txt`): in Power
 choose **More info**, then **Run anyway**.
 
 - **`Mandy.exe` alone.** Download it and run it. It is the launcher by itself: on its first start it offers to
-  install Mandy into `%LOCALAPPDATA%\Programs\Mandy Launcher` (or a folder you choose), then downloads the release's
+  install Mandy into `C:\Mandy` (or a `Mandy` folder where you choose, on another drive for example), then downloads the release's
   `mandy-win64.zip`, checks it against the release's SHA-256, extracts it there and starts again from there.
 - **Or `mandy-win64.zip`.** Download it and **extract the whole archive** into a folder of its own (not into the
   game's folder): `mandy-launcher.exe`, `leonida.exe`, the `shader-replace` folder and the other files must stay
   together. Then run **`mandy-launcher.exe`**. On its first start it offers to install itself, with those files,
-  into `%LOCALAPPDATA%\Programs\Mandy Launcher` (or a folder you choose) and starts again from there. Started from
+  into `C:\Mandy` (or a `Mandy` folder where you choose) and starts again from there. Your saves and the shader
+  cache stay in the launcher's own folder under `AppData`, not in the install folder. Started from
   inside the zip without extracting it, it asks you to extract the whole archive first.
 
 Either way you end with the same install, and what follows is the same.
@@ -135,8 +135,8 @@ launcher together. Your saves, settings and caches are kept. Releases come from
 Five pages, in the order of the top bar:
 
 - **Play.** PLAY starts the game, after the shader preparation when one is due. The page shows that preparation's
-  progress, a quick choice of the main settings, and the recommended settings for this PC when they differ from
-  yours (applied only when you click *Apply*).
+  progress and a quick choice of the main settings. The settings recommended for this PC are in *PC Setup* and
+  in *Settings › Upscaling* (applied only when you click *Apply*).
 - **PC Setup.** Checks this PC and says what to change: the graphics card and its driver, the preset recommended for
   its video memory (the table above), NVIDIA's shader heap for `leonida.exe` (at the driver's default 512 MiB the
   game fills it and the card is reset, `0x887A0005`; raising it needs an administrator prompt), the card Windows
