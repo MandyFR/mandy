@@ -28,7 +28,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use leonida_loader::game_actions::{self as places, Site, Sites};
 use leonida_loader::natives::{self, Natives};
@@ -253,9 +253,11 @@ const SET_MODEL_AS_NO_LONGER_NEEDED: u64 = 0xD742_B065_B526_9106;
 const IS_MODEL_IN_CDIMAGE: u64 = 0x8E93_0071_290C_4928;
 const IS_MODEL_A_VEHICLE: u64 = 0xD218_24F5_CAB0_9D98;
 
-/// How many of the title's updates a spawn waits for its model before it spawns anyway (as it did before it waited:
-/// the title's spawn then waits for the model itself, on this thread).
+/// How many of the title's updates a spawn waits for its model before it is given up ([`SpawnStep::GiveUp`]), and
+/// the least real time it waits too: 300 updates are 25 s at the 12 a second of a 4070 Laptop at 4K, 5 s at 60,
+/// short of a slow load; 30 s is what the placing waits for the vehicle (`game_actions/placed.rs`).
 const SPAWN_MODEL_WAIT_UPDATES: u64 = 300;
+const SPAWN_MODEL_WAIT_MIN: Duration = Duration::from_secs(30);
 
 /// What a waiting spawn does at an update ([`SpawnWait::step`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,6 +266,12 @@ enum SpawnStep {
     Wait,
     /// Spawn now; `loaded`: whether the title reported the model loaded.
     Spawn { loaded: bool },
+    /// The model was asked for and not reported loaded in [`SPAWN_MODEL_WAIT_UPDATES`] updates and
+    /// [`SPAWN_MODEL_WAIT_MIN`]: the title's spawn is not called. Called with a model not loaded, it waits for the model itself, on this thread, inside the title's
+    /// update; a model that had not come in 300 updates did not come then either, and the title's update stood until
+    /// its watchdog ended the game (two autopilot benches on a 4070 Laptop, 13/12/2026: no frame for 20 s, the
+    /// thread inside the title's spawn, then the watchdog's write to 0).
+    GiveUp,
 }
 
 /// A spawn the title's thread has taken and that waits for its model, from the update it was asked at.
@@ -271,7 +279,10 @@ enum SpawnStep {
 struct SpawnWait {
     key: u64,
     asked_at: u64,
-    /// Whether REQUEST_MODEL was called for it; if not, it spawns at once, as before it waited.
+    /// When it was asked (or asked again), for the least real time a model is waited for ([`SPAWN_MODEL_WAIT_MIN`]).
+    asked_when: Instant,
+    /// Whether REQUEST_MODEL was called for it; if not, it spawns at once, as before it waited (no such wait is
+    /// made now: a model that cannot be asked for or waited on is not spawned, [`model_asked`]).
     requested: bool,
     /// `Some` for the one time a spawn that made nothing at once is looked at again ([`SPAWN_RETRY_AFTER`] updates
     /// after `asked_at`).
@@ -288,19 +299,26 @@ struct Retry {
 }
 
 impl SpawnWait {
-    /// `loaded`: what HAS_MODEL_LOADED answered at update `frame`, `None` when it could not be asked.
-    fn step(&self, loaded: Option<bool>, frame: u64) -> SpawnStep {
+    /// `loaded`: what HAS_MODEL_LOADED answered at update `frame` (at `now`), `None` when it could not be asked.
+    fn step(&self, loaded: Option<bool>, frame: u64, now: Instant) -> SpawnStep {
         if self.retry.is_some() && self.waited(frame) < SPAWN_RETRY_AFTER {
             return SpawnStep::Wait;
         }
         match loaded {
             Some(true) => SpawnStep::Spawn { loaded: true },
-            None => SpawnStep::Spawn { loaded: false },
-            Some(false) if self.waited(frame) >= SPAWN_MODEL_WAIT_UPDATES => {
-                SpawnStep::Spawn { loaded: false }
-            }
-            Some(false) => SpawnStep::Wait,
+            // A model not asked for spawns at once, as before the wait (no such wait is made now: [`model_asked`]).
+            None if !self.requested => SpawnStep::Spawn { loaded: false },
+            // Asked for and not loaded, or HAS_MODEL_LOADED gave no answer: waited for, then given up.
+            _ if self.timed_out(frame, now) => SpawnStep::GiveUp,
+            _ => SpawnStep::Wait,
         }
+    }
+
+    /// Whether a model not come yet has been waited for long enough to give the spawn up: both
+    /// [`SPAWN_MODEL_WAIT_UPDATES`] of the title's updates and [`SPAWN_MODEL_WAIT_MIN`] of real time.
+    fn timed_out(&self, frame: u64, now: Instant) -> bool {
+        self.waited(frame) >= SPAWN_MODEL_WAIT_UPDATES
+            && now.saturating_duration_since(self.asked_when) >= SPAWN_MODEL_WAIT_MIN
     }
 
     fn waited(&self, frame: u64) -> u64 {
@@ -364,7 +382,7 @@ fn lets_model_go(wait: &SpawnWait, asked_again: bool) -> bool {
 }
 
 /// A spawn the title's spawn made nothing for at once, `retry` what its first call keeps: put first in the list again, to be looked
-/// at again [`SPAWN_RETRY_AFTER`] updates after `frame`, and counted pending again (it was counted down when taken),
+/// at again [`SPAWN_RETRY_AFTER`] updates after `frame` (its waits counted from `frame` and `now`), and counted pending again (it was counted down when taken),
 /// so the spawns asked after it keep their order and the placing waits for it. False when it was already asked
 /// again: given up, nothing changed.
 fn ask_again(
@@ -372,6 +390,7 @@ fn ask_again(
     pending: &mut u32,
     wait: SpawnWait,
     frame: u64,
+    now: Instant,
     retry: Retry,
 ) -> bool {
     if wait.retry.is_some() {
@@ -380,6 +399,7 @@ fn ask_again(
     *pending += 1;
     waits.push_front(SpawnWait {
         asked_at: frame,
+        asked_when: now,
         retry: Some(retry),
         ..wait
     });
@@ -394,6 +414,130 @@ fn drop_retries(waits: &mut VecDeque<SpawnWait>, pending: &mut u32) -> Vec<Spawn
     waits.extend(kept);
     *pending = pending.saturating_sub(dropped.len() as u32);
     dropped
+}
+
+/// What asking the title for a spawn's model comes to ([`Game::ask_for_model`]), from its answers: `said_no`, the
+/// first of IS_MODEL_IN_CDIMAGE and IS_MODEL_A_VEHICLE that said no to the key; `can_wait`, whether HAS_MODEL_LOADED
+/// is there to wait with; `request`, REQUEST_MODEL's call, made only for a model that is then waited for. `Ok`, a
+/// line for the log: the spawn waits for its model. Otherwise it is not spawned: the title's spawn, called with a
+/// model it does not load, waits for it on the title's thread ([`SpawnStep::GiveUp`]).
+fn model_asked(
+    said_no: Option<&str>,
+    can_wait: bool,
+    request: impl FnOnce() -> Result<(), String>,
+) -> Result<String, String> {
+    if let Some(name) = said_no {
+        return Err(format!(
+            "{name} says no: not spawned (the title's spawn would wait for a model it does not load)"
+        ));
+    }
+    if !can_wait {
+        return Err(
+            "HAS_MODEL_LOADED not found: not spawned (its model could not be waited for)".into(),
+        );
+    }
+    request().map_err(|why| format!("{why}: not spawned (its model was not asked for)"))?;
+    Ok(format!(
+        "model asked of the title; the spawn waits for it (given up after {SPAWN_MODEL_WAIT_UPDATES} updates and {} s)",
+        SPAWN_MODEL_WAIT_MIN.as_secs()
+    ))
+}
+
+/// A spawn the title's thread took, once its model was asked for (`asked`, [`Game::ask_for_model`]): asked, it waits
+/// for it (put in the list by the caller); refused, it is counted down at once (`count_down`) and the placing waiting
+/// for it ends (`end_placing`, [`placed::made_nothing`]), so the next vehicle read is the one there was. Neither is
+/// called with a lock of ours held: both take theirs.
+fn after_model_ask(
+    key: u64,
+    asked: Result<String, String>,
+    count_down: impl FnOnce(),
+    end_placing: impl FnOnce(u64),
+) -> Result<String, String> {
+    asked.map_err(|why| {
+        count_down();
+        end_placing(key);
+        format!("vehicle {key:#018x}: {why}")
+    })
+}
+
+/// One spawn taken of those a script or the menu is owed ([`Spawned`]'s `pending`), done or not.
+fn count_down_one() {
+    let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+    spawned.pending = spawned.pending.saturating_sub(1);
+}
+
+/// A spawn given up at update `frame` ([`Took::GaveUp`]): the placing waiting for it ends (`end_placing`,
+/// [`placed::made_nothing`]) and its model is let go when it was asked for (`let_go`, SET_MODEL_AS_NO_LONGER_NEEDED);
+/// the line for the log.
+fn give_up(
+    wait: SpawnWait,
+    let_model_go: bool,
+    frame: u64,
+    end_placing: impl FnOnce(u64),
+    let_go: impl FnOnce(u64),
+) -> String {
+    end_placing(wait.key);
+    if let_model_go {
+        let_go(wait.key);
+    }
+    format!(
+        "update {frame}: vehicle {:#018x} not spawned: model not reported loaded after {} updates \
+         (the title's spawn would wait for it inside the title's update)",
+        wait.key,
+        wait.waited(frame)
+    )
+}
+
+/// What the first waiting spawn comes to at an update ([`take_first`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Took {
+    /// It still waits: the list and the count are left as they are, and the spawns after it wait behind it.
+    Waits,
+    /// Taken out of the list and counted down: the title's spawn is asked ([`Game::spawn_now`]); `loaded` as in
+    /// [`SpawnStep::Spawn`].
+    Spawn { wait: SpawnWait, loaded: bool },
+    /// Taken out of the list and counted down, the title's spawn not called ([`SpawnStep::GiveUp`]): its placing
+    /// ends, and its model is let go when it was asked for.
+    GaveUp { wait: SpawnWait, let_model_go: bool },
+}
+
+/// The first of `waits` at a `step` of its wait, with what is counted done: taken out of the list and counted down
+/// in `pending` (spawned or given up, as a spawn is counted down done or not), or left first while it waits.
+/// `made_late`: whether a spawn looked at again had its vehicle made late by its first call; given up at its timeout,
+/// it is still taken as made (the title's spawn is not called for it: [`take_spawn`]).
+fn take_first(
+    waits: &mut VecDeque<SpawnWait>,
+    pending: &mut u32,
+    step: SpawnStep,
+    made_late: bool,
+) -> Took {
+    let Some(&wait) = waits.front() else {
+        return Took::Waits;
+    };
+    let took = match step {
+        SpawnStep::Wait => return Took::Waits,
+        SpawnStep::Spawn { loaded } => Took::Spawn { wait, loaded },
+        SpawnStep::GiveUp if made_late => Took::Spawn {
+            wait,
+            loaded: false,
+        },
+        SpawnStep::GiveUp => Took::GaveUp {
+            wait,
+            let_model_go: wait.requested,
+        },
+    };
+    waits.pop_front();
+    *pending = pending.saturating_sub(1);
+    took
+}
+
+/// How many updates apart a spawn waiting for its model has what HAS_MODEL_LOADED answers logged.
+const SPAWN_WAIT_LOG_EVERY: u64 = 60;
+
+/// Whether a spawn waiting for its model has its line in the log at update `frame` ([`SPAWN_WAIT_LOG_EVERY`]).
+fn wait_line_due(wait: &SpawnWait, frame: u64) -> bool {
+    let waited = wait.waited(frame);
+    wait.requested && waited > 0 && waited.is_multiple_of(SPAWN_WAIT_LOG_EVERY)
 }
 
 /// What the title's spawn did: made a vehicle (the log line), or nothing, what the first call keeps then.
@@ -1164,14 +1308,20 @@ impl Game {
                     return Err(why);
                 }
                 // SAFETY: forwarded from this function's contract.
-                let (requested, asked) = unsafe { self.ask_for_model(key) };
+                let asked = after_model_ask(
+                    key,
+                    unsafe { self.ask_for_model(key) },
+                    count_down_one,
+                    placed::made_nothing,
+                )?;
                 SPAWN_WAITS
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .push_back(SpawnWait {
                         key,
                         asked_at: frame,
-                        requested,
+                        asked_when: Instant::now(),
+                        requested: true,
                         retry: None,
                     });
                 // SAFETY: forwarded from this function's contract; it may spawn at once, the model there already.
@@ -1245,51 +1395,33 @@ impl Game {
         }
     }
 
-    /// Asks the title to stream the model of `key` (REQUEST_MODEL); whether it was asked, and a line for the log.
-    /// IS_MODEL_IN_CDIMAGE and IS_MODEL_A_VEHICLE, when found, are looked at first: a key they do not know spawns at
-    /// once, as before (not refused: that they take the spawn's key is not checked).
+    /// Asks the title to stream the model of `key` (REQUEST_MODEL): a line for the log, or why it is not spawned
+    /// ([`model_asked`]). IS_MODEL_IN_CDIMAGE and IS_MODEL_A_VEHICLE, when found, are looked at first. They take the
+    /// same model argument as REQUEST_MODEL and HAS_MODEL_LOADED, which answered for the spawn's key in every run;
+    /// neither ever said no to a key the menu or a script asked for (the three models spawned through the wait by
+    /// 13/12/2026).
     ///
     /// # Safety
     /// On the title's thread, from the deferred call.
-    unsafe fn ask_for_model(&self, key: u64) -> (bool, String) {
-        for (hash, name) in [
+    unsafe fn ask_for_model(&self, key: u64) -> Result<String, String> {
+        let said_no = [
             (IS_MODEL_IN_CDIMAGE, "IS_MODEL_IN_CDIMAGE"),
             (IS_MODEL_A_VEHICLE, "IS_MODEL_A_VEHICLE"),
-        ] {
-            if self.natives.find(hash).is_none() {
-                continue;
-            }
-            // SAFETY: forwarded from this function's contract; the native takes a model.
-            if let Ok(out) = unsafe { self.native(hash, &[key]) }
-                && out[0] as u32 == 0
-            {
-                return (
-                    false,
-                    format!("{name} says no: spawned at once, without waiting for the model"),
-                );
-            }
-        }
-        // SAFETY: as above; REQUEST_MODEL takes a model and a flag.
-        match unsafe { self.native(REQUEST_MODEL, &[key, 0]) } {
-            Ok(_) if self.natives.find(HAS_MODEL_LOADED).is_some() => (
-                true,
-                format!(
-                    "model asked of the title; the spawn waits for it (at most {SPAWN_MODEL_WAIT_UPDATES} updates)"
-                ),
-            ),
-            Ok(_) => (
-                true,
-                "model asked of the title; HAS_MODEL_LOADED not found: spawned at once".into(),
-            ),
-            Err(why) => (
-                false,
-                format!("{why}: spawned at once, without waiting for the model"),
-            ),
-        }
+        ]
+        .into_iter()
+        .filter(|(hash, _)| self.natives.find(*hash).is_some())
+        // SAFETY: forwarded from this function's contract; the native takes a model.
+        .find(|(hash, _)| unsafe { self.native(*hash, &[key]) }.is_ok_and(|out| out[0] as u32 == 0))
+        .map(|(_, name)| name);
+        let can_wait = self.natives.find(HAS_MODEL_LOADED).is_some();
+        model_asked(said_no, can_wait, || {
+            // SAFETY: as above; REQUEST_MODEL takes a model and a flag.
+            unsafe { self.native(REQUEST_MODEL, &[key, 0]) }.map(|_| ())
+        })
     }
 
-    /// Spawns the waiting vehicles whose model is loaded, or that waited long enough, in the order asked; the first
-    /// one still waiting stops the rest until a later update.
+    /// Spawns the waiting vehicles whose model is loaded, or that waited long enough, in the order asked, and gives
+    /// up those whose model did not come in time; the first one still waiting stops the rest until a later update.
     ///
     /// # Safety
     /// On the title's thread, from the deferred call.
@@ -1312,63 +1444,107 @@ impl Game {
             } else {
                 None
             };
-            let SpawnStep::Spawn { loaded } = wait.step(loaded, frame) else {
-                return;
+            let step = wait.step(loaded, frame, Instant::now());
+            if step == SpawnStep::Wait && wait_line_due(&wait, frame) {
+                log(&format!(
+                    "update {frame}: vehicle {:#018x}: HAS_MODEL_LOADED {} after {} updates",
+                    wait.key,
+                    match loaded {
+                        Some(true) => "yes",
+                        Some(false) => "no",
+                        None => "no answer",
+                    },
+                    wait.waited(frame)
+                ));
+            }
+            let late = step == SpawnStep::GiveUp
+                && made_late(
+                    wait.retry,
+                    self.spawned_places_once().and_then(|at| read_u32(at.id)),
+                );
+            let took = {
+                let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+                let mut waits = SPAWN_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+                take_first(&mut waits, &mut spawned.pending, step, late)
             };
-            SPAWN_WAITS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .pop_front();
-            let waited = wait.waited(frame);
-            let how = match (wait.requested, loaded) {
-                _ if wait.retry.is_some() => format!("looked at again after {waited} updates"),
-                (true, true) => format!("model reported loaded after {waited} updates"),
-                (true, false) => {
-                    format!("model not reported loaded after {waited} updates: spawned anyway")
-                }
-                (false, _) => "model not waited for".to_owned(),
-            };
-            let mut asked_again = false;
-            // SAFETY: forwarded from this function's contract.
-            match unsafe { self.spawn_now(wait.key, frame, wait.retry) } {
-                Ok(Spawn::Made(line)) => log(&format!("update {frame}: {line}; {how}")),
-                Ok(Spawn::Nothing(retry)) => match {
-                    let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut waits = SPAWN_WAITS.lock().unwrap_or_else(|e| e.into_inner());
-                    ask_again(&mut waits, &mut spawned.pending, wait, frame, retry)
-                } {
-                    true => {
-                        // The model is kept until it is looked at again.
-                        asked_again = true;
-                        log(&format!(
-                            "update {frame}: vehicle {:#018x}: nothing made at once by the title's spawn; looked at again in \
-                             {SPAWN_RETRY_AFTER} updates; {how}",
-                            wait.key
-                        ));
-                    }
-                    false => {
-                        // The vehicle there was stays the spawned one: it is neither moved nor entered.
-                        placed::made_nothing(wait.key);
-                        log(&format!(
-                            "update {frame}: vehicle {:#018x} not spawned: the title's spawn made nothing, asked \
-                             again too; {how}",
-                            wait.key
-                        ));
-                    }
-                },
-                Err(why) => {
-                    // Nothing made: the placing waiting for it ends now, not when it gives up.
-                    placed::made_nothing(wait.key);
+            match took {
+                Took::Waits => return,
+                Took::GaveUp { wait, let_model_go } => log(&give_up(
+                    wait,
+                    let_model_go,
+                    frame,
+                    placed::made_nothing,
+                    |key| {
+                        // SAFETY: forwarded from this function's contract; SET_MODEL_AS_NO_LONGER_NEEDED takes a model.
+                        let _ = unsafe { self.native(SET_MODEL_AS_NO_LONGER_NEEDED, &[key]) };
+                    },
+                )),
+                // SAFETY: forwarded from this function's contract.
+                Took::Spawn { wait, loaded } => unsafe { self.spawn_taken(wait, loaded, frame) },
+            }
+        }
+    }
+
+    /// The title's spawn for a wait taken out of the list ([`take_first`]), and what follows: logged, asked again
+    /// once when it made nothing at once, its model let go.
+    ///
+    /// # Safety
+    /// On the title's thread, from the deferred call.
+    unsafe fn spawn_taken(&self, wait: SpawnWait, loaded: bool, frame: u64) {
+        let waited = wait.waited(frame);
+        let how = match (wait.requested, loaded) {
+            _ if wait.retry.is_some() => format!("looked at again after {waited} updates"),
+            (true, true) => format!("model reported loaded after {waited} updates"),
+            (true, false) => format!("model not reported loaded after {waited} updates"),
+            (false, _) => "model not waited for".to_owned(),
+        };
+        let mut asked_again = false;
+        // SAFETY: forwarded from this function's contract.
+        match unsafe { self.spawn_now(wait.key, frame, wait.retry) } {
+            Ok(Spawn::Made(line)) => log(&format!("update {frame}: {line}; {how}")),
+            Ok(Spawn::Nothing(retry)) => match {
+                let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+                let mut waits = SPAWN_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+                ask_again(
+                    &mut waits,
+                    &mut spawned.pending,
+                    wait,
+                    frame,
+                    Instant::now(),
+                    retry,
+                )
+            } {
+                true => {
+                    // The model is kept until it is looked at again.
+                    asked_again = true;
                     log(&format!(
-                        "update {frame}: vehicle {:#018x} not spawned: {why}; {how}",
+                        "update {frame}: vehicle {:#018x}: nothing made at once by the title's spawn; looked at again in \
+                         {SPAWN_RETRY_AFTER} updates; {how}",
                         wait.key
                     ));
                 }
+                false => {
+                    // The vehicle there was stays the spawned one: it is neither moved nor entered.
+                    placed::made_nothing(wait.key);
+                    log(&format!(
+                        "update {frame}: vehicle {:#018x} not spawned: the title's spawn made nothing, asked \
+                         again too; {how}",
+                        wait.key
+                    ));
+                }
+            },
+            Err(why) => {
+                // Nothing made: the placing waiting for it ends now, not when it gives up.
+                placed::made_nothing(wait.key);
+                log(&format!(
+                    "update {frame}: vehicle {:#018x} not spawned: {why}; {how}",
+                    wait.key
+                ));
             }
-            if lets_model_go(&wait, asked_again) {
-                // SAFETY: as above; SET_MODEL_AS_NO_LONGER_NEEDED takes a model.
-                let _ = unsafe { self.native(SET_MODEL_AS_NO_LONGER_NEEDED, &[wait.key]) };
-            }
+        }
+        if lets_model_go(&wait, asked_again) {
+            // SAFETY: as above; SET_MODEL_AS_NO_LONGER_NEEDED takes a model.
+            let _ = unsafe { self.native(SET_MODEL_AS_NO_LONGER_NEEDED, &[wait.key]) };
         }
     }
 
@@ -1379,11 +1555,8 @@ impl Game {
     /// # Safety
     /// On the title's thread, from the deferred call.
     unsafe fn spawn_now(&self, key: u64, frame: u64, retry: Option<Retry>) -> Result<Spawn, String> {
-        // Taken now, done or not: the next vehicle read is this spawn's, or the one there was.
-        {
-            let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
-            spawned.pending = spawned.pending.saturating_sub(1);
-        }
+        // Counted down when taken ([`take_first`]), done or not: the next vehicle read is this spawn's, or the one
+        // there was.
         self.ped().ok_or("no player")?;
         let spawn = self.spawn_function()?;
         let call: unsafe extern "win64" fn(u64) =
@@ -2560,20 +2733,31 @@ mod spawn_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
+
+    /// The time the tests' spawns were asked at, and a time long past the least wait for a model.
+    fn t0() -> Instant {
+        static T0: OnceLock<Instant> = OnceLock::new();
+        *T0.get_or_init(Instant::now)
+    }
+
+    fn long_after() -> Instant {
+        t0() + SPAWN_MODEL_WAIT_MIN * 10
+    }
 
     #[test]
     fn a_spawn_that_made_nothing_is_asked_again_once_after_a_wait() {
         let r = |kept| Retry { kept, was_in: false };
-        let first = SpawnWait { key: 1, asked_at: 90, requested: true, retry: None };
+        let first = SpawnWait { key: 1, asked_at: 90, requested: true, asked_when: t0(), retry: None };
         let later = SpawnWait { key: 2, ..first };
         let (mut waits, mut pending) = (VecDeque::from([later]), 1);
         let kept = Retry { kept: Some(0x41), was_in: true };
-        assert!(ask_again(&mut waits, &mut pending, first, 100, kept));
+        assert!(ask_again(&mut waits, &mut pending, first, 100, t0(), kept));
         assert_eq!(pending, 2, "counted pending again");
         assert_eq!(waits.front(), Some(&SpawnWait { asked_at: 100, retry: Some(kept), ..first }), "was_in kept");
         assert_eq!(waits.get(1), Some(&later), "the spawn asked after it stays behind it");
         let again_wait = waits.pop_front().unwrap();
-        assert!(!ask_again(&mut waits, &mut pending, again_wait, 130, kept), "asked again once, never more");
+        assert!(!ask_again(&mut waits, &mut pending, again_wait, 130, t0(), kept), "asked again once, never more");
         assert_eq!((pending, waits.len()), (2, 1));
         // Made late: the kept id changed to a vehicle's; not when it went to "none", nor without a kept id.
         assert!(made_late(Some(r(Some(0x00c4_00f7))), Some(0x0104_01cb)));
@@ -2590,12 +2774,12 @@ mod tests {
         assert!(!was_in_vehicle(at_first(false), || false));
         assert!(was_in_vehicle(None, || true) && !was_in_vehicle(None, || false));
         assert!(!lets_model_go(&SpawnWait { requested: false, ..first }, false));
-        let again = SpawnWait { key: 1, asked_at: 100, requested: true, retry: Some(kept) };
-        assert_eq!(again.step(Some(true), 100 + SPAWN_RETRY_AFTER - 1), SpawnStep::Wait, "not before the wait");
-        assert_eq!(again.step(None, 100 + SPAWN_RETRY_AFTER - 1), SpawnStep::Wait);
-        assert_eq!(again.step(Some(true), 100 + SPAWN_RETRY_AFTER), SpawnStep::Spawn { loaded: true });
+        let again = SpawnWait { key: 1, asked_at: 100, requested: true, asked_when: t0(), retry: Some(kept) };
+        assert_eq!(again.step(Some(true), 100 + SPAWN_RETRY_AFTER - 1, long_after()), SpawnStep::Wait, "not before the wait");
+        assert_eq!(again.step(None, 100 + SPAWN_RETRY_AFTER - 1, long_after()), SpawnStep::Wait);
+        assert_eq!(again.step(Some(true), 100 + SPAWN_RETRY_AFTER, long_after()), SpawnStep::Spawn { loaded: true });
         let first = SpawnWait { retry: None, ..again };
-        assert_eq!(first.step(Some(true), 100), SpawnStep::Spawn { loaded: true }, "a first ask does not wait");
+        assert_eq!(first.step(Some(true), 100, long_after()), SpawnStep::Spawn { loaded: true }, "a first ask does not wait");
     }
 
     #[test]
@@ -2619,7 +2803,7 @@ mod tests {
 
     #[test]
     fn a_vehicle_cheat_gives_up_the_spawns_waiting_to_be_looked_at_again() {
-        let plain = SpawnWait { key: 1, asked_at: 90, requested: true, retry: None };
+        let plain = SpawnWait { key: 1, asked_at: 90, requested: true, asked_when: t0(), retry: None };
         let other = SpawnWait { key: 3, ..plain };
         let waiting = SpawnWait { key: 2, retry: Some(Retry { kept: Some(0x41), was_in: false }), ..plain };
         let (mut waits, mut pending) = (VecDeque::from([waiting, plain, other]), 3);
@@ -2640,18 +2824,20 @@ mod tests {
         assert!(spawn_made_one(None, Some(0x42)) && spawn_made_one(Some(0x41), None));
     }
 
-    /// Steps a wait asked at update 10 through `answers` (one per update from 11 on): the update it spawned at and
-    /// whether the model was loaded then.
-    fn run_wait(requested: bool, answers: impl Fn(u64) -> Option<bool>) -> (u64, bool) {
+    /// Steps a wait asked at update 10 through `answers` (one per update from 11 on): the update its wait ended at
+    /// and how (spawned, with whether the model was loaded then, or given up).
+    fn run_wait(requested: bool, answers: impl Fn(u64) -> Option<bool>) -> (u64, SpawnStep) {
         let wait = SpawnWait {
             key: 0x10d3,
             asked_at: 10,
             requested,
+            asked_when: t0(),
             retry: None,
         };
         for frame in 11..10 + SPAWN_MODEL_WAIT_UPDATES * 2 {
-            if let SpawnStep::Spawn { loaded } = wait.step(answers(frame), frame) {
-                return (frame, loaded);
+            let step = wait.step(answers(frame), frame, long_after());
+            if step != SpawnStep::Wait {
+                return (frame, step);
             }
         }
         panic!("the wait never ended");
@@ -2660,14 +2846,18 @@ mod tests {
     #[test]
     fn a_spawn_waits_for_its_model_then_spawns() {
         // Loaded at the fifth update after it was asked: spawned then, not before.
-        assert_eq!(run_wait(true, |frame| Some(frame >= 15)), (15, true));
+        assert_eq!(
+            run_wait(true, |frame| Some(frame >= 15)),
+            (15, SpawnStep::Spawn { loaded: true })
+        );
         let wait = SpawnWait {
             key: 1,
             asked_at: 10,
             requested: true,
+            asked_when: t0(),
             retry: None,
         };
-        assert_eq!(wait.step(Some(false), 14), SpawnStep::Wait);
+        assert_eq!(wait.step(Some(false), 14, long_after()), SpawnStep::Wait);
     }
 
     #[test]
@@ -2676,41 +2866,362 @@ mod tests {
             key: 1,
             asked_at: 10,
             requested: true,
+            asked_when: t0(),
             retry: None,
         };
-        assert_eq!(wait.step(Some(true), 10), SpawnStep::Spawn { loaded: true });
-        assert_eq!(run_wait(true, |_| Some(true)), (11, true));
+        assert_eq!(
+            wait.step(Some(true), 10, long_after()),
+            SpawnStep::Spawn { loaded: true }
+        );
+        assert_eq!(
+            run_wait(true, |_| Some(true)),
+            (11, SpawnStep::Spawn { loaded: true })
+        );
     }
 
     #[test]
-    fn a_model_never_loaded_spawns_anyway_at_the_timeout() {
+    fn a_model_never_loaded_is_given_up_at_the_timeout() {
+        // The title's spawn is not called with a model not loaded: it would wait for it inside the title's update.
         assert_eq!(
             run_wait(true, |_| Some(false)),
-            (10 + SPAWN_MODEL_WAIT_UPDATES, false)
+            (10 + SPAWN_MODEL_WAIT_UPDATES, SpawnStep::GiveUp)
         );
         let wait = SpawnWait {
             key: 1,
             asked_at: 10,
             requested: true,
+            asked_when: t0(),
             retry: None,
         };
         assert_eq!(
-            wait.step(Some(false), 10 + SPAWN_MODEL_WAIT_UPDATES - 1),
+            wait.step(Some(false), 10 + SPAWN_MODEL_WAIT_UPDATES - 1, long_after()),
             SpawnStep::Wait
+        );
+        // Looked at again, the same: given up at the timeout, not spawned.
+        let again = SpawnWait {
+            retry: Some(Retry {
+                kept: Some(0x41),
+                was_in: false,
+            }),
+            ..wait
+        };
+        assert_eq!(
+            again.step(Some(false), 10 + SPAWN_RETRY_AFTER, long_after()),
+            SpawnStep::Wait
+        );
+        assert_eq!(
+            again.step(Some(false), 10 + SPAWN_MODEL_WAIT_UPDATES, long_after()),
+            SpawnStep::GiveUp
         );
     }
 
     #[test]
-    fn a_model_that_cannot_be_asked_about_spawns_at_once() {
-        // HAS_MODEL_LOADED not callable, or REQUEST_MODEL not called: as before the wait.
+    fn a_model_that_cannot_be_asked_for_or_waited_on_is_not_spawned() {
+        let calls = std::cell::Cell::new(0);
+        let request = |answer: Result<(), String>| {
+            let calls = &calls;
+            move || {
+                calls.set(calls.get() + 1);
+                answer
+            }
+        };
+        let refused = |out: Result<String, String>, why: &str| {
+            out.is_err_and(|line| line.contains(why) && line.contains("not spawned"))
+        };
+        assert!(model_asked(None, true, request(Ok(()))).is_ok());
+        assert_eq!(calls.get(), 1, "asked for, then waited for");
+        let not_found = "native 0x9db903cf05d701c5: not found in this executable";
+        assert!(refused(
+            model_asked(None, true, request(Err(not_found.into()))),
+            not_found
+        ));
+        assert_eq!(calls.get(), 2);
+        assert!(refused(
+            model_asked(None, false, request(Ok(()))),
+            "HAS_MODEL_LOADED not found"
+        ));
+        assert!(refused(
+            model_asked(Some("IS_MODEL_A_VEHICLE"), true, request(Ok(()))),
+            "IS_MODEL_A_VEHICLE says no"
+        ));
+        assert_eq!(
+            calls.get(),
+            2,
+            "a model refused, or not waited for, is not asked for"
+        );
+    }
+
+    #[test]
+    fn a_spawn_given_up_ends_its_placing_and_lets_its_model_go_once() {
+        let wait = SpawnWait {
+            key: 0xA,
+            asked_at: 10,
+            requested: true,
+            asked_when: t0(),
+            retry: None,
+        };
+        let (ended, let_go) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+        let end = |key| ended.borrow_mut().push(key);
+        let go = |key| let_go.borrow_mut().push(key);
+        let line = give_up(wait, true, 10 + SPAWN_MODEL_WAIT_UPDATES, end, go);
+        assert!(line.contains("vehicle 0x000000000000000a not spawned"));
+        assert_eq!(
+            (ended.take(), let_go.take()),
+            (vec![0xA], vec![0xA]),
+            "its placing ended, its model let go once"
+        );
+        let _ = give_up(wait, false, 10 + SPAWN_MODEL_WAIT_UPDATES, end, go);
+        assert_eq!(
+            (ended.take(), let_go.take()),
+            (vec![0xA], vec![]),
+            "a model not asked for is not let go"
+        );
+    }
+
+    #[test]
+    fn a_spawn_whose_model_is_refused_is_counted_down_and_its_placing_ended() {
+        let (counted, ended) = (Cell::new(0), RefCell::new(Vec::new()));
+        let count = || counted.set(counted.get() + 1);
+        let end = |key| ended.borrow_mut().push(key);
+        let refused = "IS_MODEL_IN_CDIMAGE says no: not spawned";
+        assert_eq!(
+            after_model_ask(0x51, Err(refused.into()), count, end),
+            Err(format!("vehicle 0x0000000000000051: {refused}"))
+        );
+        assert_eq!((counted.get(), ended.take()), (1, vec![0x51]));
+        // REQUEST_MODEL not found: refused by ask_for_model's answers, the same.
+        let asked = model_asked(None, true, || {
+            Err("native 0x9db903cf05d701c5: not found".into())
+        });
+        assert!(after_model_ask(0x53, asked, count, end).is_err());
+        assert_eq!((counted.get(), ended.take()), (2, vec![0x53]));
+        // Asked for: it waits, nothing counted down yet.
+        assert_eq!(
+            after_model_ask(0x52, Ok("model asked".into()), count, end),
+            Ok("model asked".to_owned())
+        );
+        assert_eq!((counted.get(), ended.take()), (2, vec![]));
+    }
+
+    #[test]
+    fn a_spawn_given_up_is_taken_out_counted_down_its_model_let_go_once_and_never_spawned() {
+        let given_up = SpawnWait {
+            key: 0xA,
+            asked_at: 10,
+            requested: true,
+            asked_when: t0(),
+            retry: None,
+        };
+        let next = SpawnWait {
+            key: 0xB,
+            asked_at: 12,
+            ..given_up
+        };
+        let (mut waits, mut pending) = (VecDeque::from([given_up, next]), 2);
+        let mut took = Vec::new();
+        // The update of the timeout: the first is given up, the one behind it (its model there) spawned.
+        let step = given_up.step(Some(false), 10 + SPAWN_MODEL_WAIT_UPDATES, long_after());
+        took.push(take_first(&mut waits, &mut pending, step, false));
+        assert_eq!(
+            (waits.len(), pending),
+            (1, 1),
+            "taken out and counted down, once"
+        );
+        assert_eq!(waits.front(), Some(&next), "the one behind it is first now");
+        took.push(take_first(
+            &mut waits,
+            &mut pending,
+            SpawnStep::Spawn { loaded: true },
+            false,
+        ));
+        assert_eq!(
+            (waits.len(), pending),
+            (0, 0),
+            "the list empty, the count back to none"
+        );
+        took.push(take_first(
+            &mut waits,
+            &mut pending,
+            SpawnStep::GiveUp,
+            false,
+        ));
+        assert_eq!(pending, 0, "nothing left to count down");
+        assert_eq!(
+            took,
+            vec![
+                Took::GaveUp {
+                    wait: given_up,
+                    let_model_go: true
+                },
+                Took::Spawn {
+                    wait: next,
+                    loaded: true
+                },
+                Took::Waits,
+            ]
+        );
+        let spawned = took
+            .iter()
+            .filter(|t| matches!(t, Took::Spawn { wait, .. } if wait.key == 0xA));
+        assert_eq!(
+            spawned.count(),
+            0,
+            "the title's spawn is never asked for the one given up"
+        );
+        let let_go = took
+            .iter()
+            .filter(|t| matches!(t, Took::GaveUp { wait, let_model_go: true } if wait.key == 0xA));
+        assert_eq!(let_go.count(), 1, "its model let go once");
+    }
+
+    #[test]
+    fn a_waiting_spawn_stays_first_and_one_made_late_is_taken_as_made_at_its_timeout() {
+        let wait = SpawnWait {
+            key: 0xA,
+            asked_at: 10,
+            requested: true,
+            asked_when: t0(),
+            retry: None,
+        };
+        let (mut waits, mut pending) = (VecDeque::from([wait]), 1);
+        assert_eq!(
+            take_first(&mut waits, &mut pending, SpawnStep::Wait, false),
+            Took::Waits
+        );
+        assert_eq!((waits.len(), pending), (1, 1), "left as it was");
+        // Spawned, it made nothing at once: asked again (counted up), then given up at its timeout. Made late by
+        // its first call, it is taken as made, not given up; either way the count is back to none.
+        assert_eq!(
+            take_first(
+                &mut waits,
+                &mut pending,
+                SpawnStep::Spawn { loaded: true },
+                false
+            ),
+            Took::Spawn { wait, loaded: true }
+        );
+        let retry = Retry {
+            kept: Some(0x41),
+            was_in: false,
+        };
+        assert!(ask_again(&mut waits, &mut pending, wait, 20, t0(), retry));
+        assert_eq!(pending, 1);
+        let again = waits[0];
+        assert_eq!(
+            take_first(&mut waits, &mut pending, SpawnStep::GiveUp, true),
+            Took::Spawn {
+                wait: again,
+                loaded: false
+            }
+        );
+        assert_eq!((waits.len(), pending), (0, 0));
+        let (mut waits, mut pending) = (VecDeque::from([again]), 1);
+        assert_eq!(
+            take_first(&mut waits, &mut pending, SpawnStep::GiveUp, false),
+            Took::GaveUp {
+                wait: again,
+                let_model_go: true
+            }
+        );
+        assert_eq!((waits.len(), pending), (0, 0));
+    }
+
+    #[test]
+    fn a_spawn_waiting_for_its_model_is_logged_every_sixty_updates() {
         let wait = SpawnWait {
             key: 1,
             asked_at: 10,
             requested: true,
+            asked_when: t0(),
             retry: None,
         };
-        assert_eq!(wait.step(None, 10), SpawnStep::Spawn { loaded: false });
-        assert_eq!(run_wait(false, |_| None), (11, false));
+        let due: Vec<u64> = (10..10 + SPAWN_MODEL_WAIT_UPDATES)
+            .filter(|frame| wait_line_due(&wait, *frame))
+            .map(|frame| frame - 10)
+            .collect();
+        assert_eq!(due, vec![60, 120, 180, 240]);
+        let not_asked = SpawnWait {
+            requested: false,
+            ..wait
+        };
+        assert!(
+            !wait_line_due(&not_asked, 70),
+            "a model not asked for is not waited for"
+        );
+    }
+
+    #[test]
+    fn a_model_not_come_is_given_up_only_after_its_updates_and_thirty_seconds_both() {
+        let wait = SpawnWait {
+            key: 1,
+            asked_at: 10,
+            asked_when: t0(),
+            requested: true,
+            retry: None,
+        };
+        let at = |secs| t0() + Duration::from_secs(secs);
+        let timeout = 10 + SPAWN_MODEL_WAIT_UPDATES;
+        // 300 updates in 5 s (60 a second): still waited for, until 30 s have gone by.
+        assert_eq!(wait.step(Some(false), timeout, at(5)), SpawnStep::Wait);
+        assert_eq!(
+            wait.step(Some(false), timeout + 1500, at(29)),
+            SpawnStep::Wait
+        );
+        assert_eq!(
+            wait.step(Some(false), timeout + 1500, at(30)),
+            SpawnStep::GiveUp
+        );
+        // 30 s with fewer than 300 updates (a slow title): still waited for.
+        assert_eq!(wait.step(Some(false), timeout - 1, at(60)), SpawnStep::Wait);
+        assert_eq!(wait.step(Some(false), timeout, at(60)), SpawnStep::GiveUp);
+        // Loaded at any time: spawned.
+        assert_eq!(
+            wait.step(Some(true), timeout, at(5)),
+            SpawnStep::Spawn { loaded: true }
+        );
+        // Asked again: both waits count from then.
+        let retry = Retry {
+            kept: Some(0x41),
+            was_in: false,
+        };
+        let (mut waits, mut pending) = (VecDeque::new(), 0);
+        assert!(ask_again(
+            &mut waits,
+            &mut pending,
+            wait,
+            400,
+            at(40),
+            retry
+        ));
+        let again = waits[0];
+        let timeout = 400 + SPAWN_MODEL_WAIT_UPDATES;
+        assert_eq!(again.step(Some(false), timeout, at(69)), SpawnStep::Wait);
+        assert_eq!(again.step(Some(false), timeout, at(70)), SpawnStep::GiveUp);
+    }
+
+    #[test]
+    fn a_model_with_no_answer_is_given_up_and_one_not_asked_for_spawns_at_once() {
+        // HAS_MODEL_LOADED gives no answer for a model asked for: waited for as one not loaded, never spawned.
+        let wait = SpawnWait {
+            key: 1,
+            asked_at: 10,
+            requested: true,
+            asked_when: t0(),
+            retry: None,
+        };
+        assert_eq!(wait.step(None, 10, long_after()), SpawnStep::Wait);
+        let timeout = 10 + SPAWN_MODEL_WAIT_UPDATES;
+        assert_eq!(
+            wait.step(None, timeout, t0() + Duration::from_secs(29)),
+            SpawnStep::Wait
+        );
+        assert_eq!(wait.step(None, timeout, long_after()), SpawnStep::GiveUp);
+        assert_eq!(run_wait(true, |_| None), (timeout, SpawnStep::GiveUp));
+        // Not asked for: spawned at once, as before the wait.
+        assert_eq!(
+            run_wait(false, |_| None),
+            (11, SpawnStep::Spawn { loaded: false })
+        );
     }
 
     #[test]
