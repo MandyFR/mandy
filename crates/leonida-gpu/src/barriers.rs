@@ -96,12 +96,16 @@ const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
-/// The syncs a shader's read of a constant buffer may have: ALL, DRAW,
-/// VERTEX_SHADING, PIXEL_SHADING, COMPUTE_SHADING, RAYTRACING, ALL_SHADING,
-/// NON_PIXEL_SHADING. (The title's barriers name neither of the last two
-/// alone, [`SYNC_IMAGE`]; the runtime takes both with CONSTANT_BUFFER
-/// access, `device_barrier_tests`.)
-const SYNC_SHADING: u32 = 0x1 | 0x2 | 0x8 | 0x10 | 0x80 | 0x100 | 0x1000 | 0x2000;
+/// The syncs D3D12 allows with CONSTANT_BUFFER access (DirectX-Specs
+/// `D3D12EnhancedBarriers.md`, "Access Bits Barrier Sync Compatibility"):
+/// ALL, DRAW, VERTEX_SHADING, PIXEL_SHADING, COMPUTE_SHADING, ALL_SHADING;
+/// and NON_PIXEL_SHADING, which supersedes VERTEX_SHADING and
+/// COMPUTE_SHADING ("Aggregate Synchronization Scopes"). Not RAYTRACING,
+/// which the table does not list with CONSTANT_BUFFER. (Hardening: the
+/// title's barriers name neither NON_PIXEL_SHADING nor DRAW at all, they
+/// are not in [`SYNC_IMAGE`], and [`Read::take`] makes an entry that names
+/// one [`FULL`], which orders every access, before [`Read::widen`].)
+const SYNC_SHADING: u32 = 0x1 | 0x2 | 0x8 | 0x10 | 0x80 | 0x1000 | 0x2000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
@@ -1195,19 +1199,29 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 /// barrier orders shader writes before later unordered access, not before a
 /// read through the constant cache; nor does it name any other access the
 /// title's barrier may have moved the buffer to.
-pub(crate) fn buffer_barrier_global(bits: u32) -> Option<Global> {
+fn buffer_barrier_global(bits: u32) -> Option<Global> {
     (bits & leonida_shader::emit::CBV_VIEWS != 0).then_some(FULL)
 }
 
-/// A title's legacy barrier that names a buffer, on `list`, behind the
-/// legacy barriers that stand for it: [`buffer_barrier_global`]'s global
-/// barrier, if any.
-pub(crate) fn buffer_wait(list: &HostList) {
-    let Some(global) = buffer_barrier_global(leonida_shader::emit::constants_cbv()) else {
-        return;
-    };
+/// What a title's legacy barrier call records for the buffers it names
+/// (`crate::list` `barrier`), under the bits `bits` of
+/// `LEONIDA_CONSTANTS_CBV`: where it names one (`named_buffer`), a legacy
+/// UAV barrier (buffers have host copies, not resources a barrier can
+/// name: it waits for every shader write before it) and
+/// [`buffer_barrier_global`]'s global barrier ([`buffer_wait`]); nothing
+/// where it names none.
+pub(crate) fn buffer_waits(named_buffer: bool, bits: u32) -> (bool, Option<Global>) {
+    (named_buffer, buffer_barrier_global(bits).filter(|_| named_buffer))
+}
+
+/// [`buffer_waits`]' global barrier `global` on `list`, behind the legacy
+/// barriers of the title's call.
+pub(crate) fn buffer_wait(list: &HostList, global: Global) {
     #[cfg(feature = "diagnostics")]
-    list.note_op(|| format!("wait (ours, after a title barrier on buffers): global {}", global.text()));
+    {
+        list.note_op(|| format!("wait (ours, after a title barrier on buffers): global {}", global.text()));
+        other_barrier(list);
+    }
     record(&list.list7, &[global], &[]);
 }
 
@@ -1657,9 +1671,9 @@ mod coalesce_tests {
     }
 
     /// With `LEONIDA_CONSTANTS_CBV` bit 1 shaders read some shader resources as constant
-    /// buffers: AccessAfter SHADER_RESOURCE also names CONSTANT_BUFFER behind every sync a
-    /// shader's read may have, NON_PIXEL_SHADING and RAYTRACING alone included; not behind a
-    /// sync of no shader (COPY), and not without the bit.
+    /// buffers: AccessAfter SHADER_RESOURCE also names CONSTANT_BUFFER behind every sync D3D12
+    /// allows CONSTANT_BUFFER with, NON_PIXEL_SHADING alone included; not behind one it does not
+    /// (RAYTRACING, COPY), and not without the bit.
     #[test]
     fn shader_resource_reads_behind_every_shading_sync_are_constant_buffer_reads_with_bit_1() {
         use windows::Win32::Graphics::Direct3D12::{
@@ -1682,27 +1696,64 @@ mod coalesce_tests {
             D3D12_BARRIER_SYNC_COMPUTE_SHADING,
             D3D12_BARRIER_SYNC_ALL_SHADING,
             D3D12_BARRIER_SYNC_NON_PIXEL_SHADING,
-            D3D12_BARRIER_SYNC_RAYTRACING,
         ];
         for sync in shading.map(|s| s.0 as u32) {
             assert_eq!(after(sync, CBV_VIEWS), ACCESS_SHADER_RESOURCE | super::ACCESS_CONSTANT_BUFFER, "sync {sync:#x}");
             assert_eq!(after(sync, CBV_UNGUARDED | CBV_HEAP_UNGUARDED), ACCESS_SHADER_RESOURCE, "sync {sync:#x}, no bit 1");
         }
         assert_eq!(after(SYNC_COPY, CBV_VIEWS), ACCESS_SHADER_RESOURCE, "COPY");
+        assert_eq!(after(D3D12_BARRIER_SYNC_RAYTRACING.0 as u32, CBV_VIEWS), ACCESS_SHADER_RESOURCE, "RAYTRACING");
     }
 
-    /// A title's legacy barrier that names a buffer is recorded as a legacy UAV barrier, which
-    /// orders shader writes before later unordered access only. With bit 1, where shaders read
-    /// constants through constant buffer views, a global barrier from every access to every
-    /// access ([`FULL`]) goes beside it, so that the constant cache sees the writes; without it,
-    /// nothing more.
+    /// A title's legacy barrier call that names a buffer is recorded with a legacy UAV barrier,
+    /// which orders shader writes before later unordered access only. With bit 1, where shaders
+    /// read constants through constant buffer views, a global barrier from every access to every
+    /// access ([`FULL`]) goes behind it, so that the constant cache sees the writes; without the
+    /// bit, nothing more; and a call that names no buffer gets neither (`crate::list` `barrier`
+    /// records what [`super::buffer_waits`] says).
     #[test]
     fn a_legacy_buffer_barrier_orders_constant_buffer_reads_with_bit_1() {
         use leonida_shader::emit::{CBV_HEAP_UNGUARDED, CBV_UNGUARDED, CBV_VIEWS};
-        assert_eq!(super::buffer_barrier_global(CBV_VIEWS), Some(FULL));
-        assert_eq!(super::buffer_barrier_global(CBV_VIEWS | CBV_UNGUARDED | CBV_HEAP_UNGUARDED), Some(FULL));
-        assert_eq!(super::buffer_barrier_global(0), None);
-        assert_eq!(super::buffer_barrier_global(CBV_UNGUARDED | CBV_HEAP_UNGUARDED), None);
+        let default = CBV_UNGUARDED | CBV_HEAP_UNGUARDED;
+        assert_eq!(super::buffer_waits(true, CBV_VIEWS), (true, Some(FULL)));
+        assert_eq!(super::buffer_waits(true, CBV_VIEWS | default), (true, Some(FULL)));
+        assert_eq!(super::buffer_waits(true, 0), (true, None));
+        assert_eq!(super::buffer_waits(true, default), (true, None));
+        assert_eq!(super::buffer_waits(false, CBV_VIEWS | default), (false, None));
+    }
+
+    /// With bit 1, CONSTANT_BUFFER goes only beside SHADER_RESOURCE: an AccessAfter of any
+    /// access (COMMON) or of unordered access alone is left as it is, so that no entry, [`FULL`]
+    /// included, is narrowed to constant buffer reads.
+    #[test]
+    fn only_shader_resource_reads_get_constant_buffer_reads_with_bit_1() {
+        use leonida_shader::emit::CBV_VIEWS;
+        let any = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON] };
+        let uav = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS] };
+        let mut read = Read { kept: vec![any, uav, FULL], ..Default::default() };
+        read.widen_with(CBV_VIEWS);
+        assert_eq!(read.kept, vec![any, uav, FULL]);
+    }
+
+    /// A title buffer entry whose SyncAfter names NON_PIXEL_SHADING or RAYTRACING is outside the
+    /// title's mappings ([`super::SYNC_IMAGE`]): [`super::read`] makes it [`FULL`], so the widening
+    /// never sees those syncs from the title.
+    #[test]
+    fn title_entries_naming_non_pixel_or_raytracing_become_full() {
+        for sync in [0x2000u32, 0x100, 0x2000 | 0x80] {
+            let record = super::BufferRecord {
+                sync: [SYNC_COMPUTE_SHADING, sync],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                resource: 0,
+                offset: 0,
+                size: u64::MAX,
+            };
+            let group = super::Group { kind: super::GROUP_BUFFER, count: 1, records: std::ptr::from_ref(&record).cast() };
+            let mut read = Read::default();
+            super::read(1, std::ptr::from_ref(&group).cast(), &mut read);
+            read.widen_with(leonida_shader::emit::CBV_VIEWS);
+            assert_eq!(read.kept, vec![FULL], "sync {sync:#x}");
+        }
     }
 }
 
@@ -2019,11 +2070,40 @@ mod device_barrier_tests {
     use windows::Win32::Graphics::Dxgi::*;
     use windows::core::Interface;
 
-    /// One list with `globals` (behind a legacy UAV barrier with `uav_first`), closed and run:
-    /// what the debug layer said of it (severity, id and text; nothing without the layer), whether
-    /// it closed, and whether it ran with the device left.
+    /// The debug layer's hint that a list sent holds barriers and nothing else
+    /// (`D3D12_MESSAGE_ID` 1356): not a fault of the barriers, and the lists here hold copies too.
+    const ONLY_BARRIERS: i32 = 1356;
+
+    /// A buffer of 256 bytes in the card's memory, in the common state.
+    fn small_buffer(device: &ID3D12Device) -> ID3D12Resource {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: valid descriptions and out pointer.
+        unsafe { device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) }
+            .expect("a buffer");
+        made.expect("a buffer")
+    }
+
+    /// One list with `globals` (behind a legacy UAV barrier with `uav_first`), between a copy of 4
+    /// bytes before them and one after (each between buffers of its own, so that each buffer is
+    /// used in one state), closed and run: what the debug layer said of it (severity, id and
+    /// text; nothing without the layer), whether it closed, and whether it ran with the device
+    /// left.
     fn barriers_said(device: &ID3D12Device, globals: &[Global], uav_first: bool) -> (Vec<(i32, i32, String)>, bool, bool) {
-        // SAFETY: plain D3D12 calls on objects made here; the barriers outlive the call.
+        let [a, b, c, e] = [(); 4].map(|()| small_buffer(device));
+        // SAFETY: plain D3D12 calls on objects made here; the barriers and the buffers outlive the
+        // call and its run (waited for below).
         unsafe {
             let messages = device.cast::<ID3D12InfoQueue>().ok();
             if let Some(m) = &messages {
@@ -2036,10 +2116,12 @@ mod device_barrier_tests {
                 device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("an allocator");
             let list: ID3D12GraphicsCommandList =
                 device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("a list");
+            list.CopyBufferRegion(&b, 0, &a, 0, 4);
             if uav_first {
                 list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
             }
             super::record(&list.cast().expect("a list with enhanced barriers"), globals, &[]);
+            list.CopyBufferRegion(&e, 0, &c, 0, 4);
             let closed = list.Close().is_ok();
             let ran = closed && {
                 queue.ExecuteCommandLists(&[Some(list.cast().expect("a command list"))]);
@@ -2075,23 +2157,54 @@ mod device_barrier_tests {
         }
     }
 
-    /// Global barriers whose SyncAfter is NON_PIXEL_SHADING or RAYTRACING alone, with AccessAfter
+    /// A message the debug layer may say of the lists here that is no fault of the barriers
+    /// under test: the hint that a list holds barriers alone ([`ONLY_BARRIERS`]; the lists here
+    /// hold copies too), and, for the [`FULL`] case, the warning the specification says the layer
+    /// gives for AccessBefore COMMON (`D3D12EnhancedBarriers.md`, "Debug Layer"). Its ID is not
+    /// known here (no debug layer on the machine this was written on): it is told by its text,
+    /// and every message is printed so that it can be pinned.
+    fn allowed(message: &(i32, i32, String), full: bool) -> bool {
+        message.1 == ONLY_BARRIERS || (full && message.0 == 2 && message.2.contains("COMMON"))
+    }
+
+    /// Global barriers whose SyncAfter is NON_PIXEL_SHADING alone, with AccessAfter
     /// SHADER_RESOURCE and CONSTANT_BUFFER (what `Read::widen_with` makes of the title's
-    /// SHADER_RESOURCE behind them with bit 1), and a legacy UAV barrier followed by [`FULL`] in one
-    /// list (a title's legacy barrier on a buffer with bit 1, `buffer_wait`), close and run with the
-    /// device left, on the default adapter and on WARP, and the debug layer, where Windows has it
-    /// (Graphics Tools), says no warning or error of them. A pair a global barrier may not have
-    /// (DEPTH_STENCIL_WRITE before, SHADER_RESOURCE after) does not close: the runtime checks the
-    /// pairs it is given.
+    /// SHADER_RESOURCE behind it with bit 1; ALL_SHADING as a reference), and a legacy UAV barrier
+    /// followed by [`FULL`] in one list (a title's legacy barrier on a buffer with bit 1,
+    /// `buffer_wait`), each between copies, close and run with the device left, on the default
+    /// adapter and on WARP. Where Windows has the debug layer (Graphics Tools) the test turns it on,
+    /// in a process of its own (it removes the devices a process made before it, as
+    /// `descriptor::host`'s test of null views says), and the layer says no corruption, error or
+    /// warning of them but the [`allowed`] ones. Without the layer only the runtime's own checks
+    /// run: a pair a global barrier may not have (DEPTH_STENCIL_WRITE before, SHADER_RESOURCE
+    /// after) does not close.
     #[test]
     #[ignore = "requires D3D12 (device test); the debug layer where Windows has it"]
     fn shading_syncs_with_constant_buffer_reads_close_and_run_on_the_device() {
-        let (non_pixel, raytracing) = (D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0 as u32, D3D12_BARRIER_SYNC_RAYTRACING.0 as u32);
+        const CHILD: &str = "LEONIDA_TEST_BARRIER_DEVICE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                .args([
+                    "--exact",
+                    "barriers::device_barrier_tests::shading_syncs_with_constant_buffer_reads_close_and_run_on_the_device",
+                    "--ignored",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .expect("the test binary started again");
+            let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            eprintln!("{said}");
+            // One test run: a name that matches none passes with 0.
+            assert!(out.status.success() && said.contains("1 passed;"), "{said}");
+            return;
+        }
+        let non_pixel = D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0 as u32;
         let read = ACCESS_SHADER_RESOURCE | ACCESS_CONSTANT_BUFFER;
-        let cases: [(&str, Vec<Global>, bool); 4] = [
+        let cases: [(&str, Vec<Global>, bool); 3] = [
             ("ALL_SHADING", vec![Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], access: [ACCESS_UNORDERED_ACCESS, read] }], false),
             ("NON_PIXEL_SHADING", vec![Global { sync: [SYNC_COMPUTE_SHADING, non_pixel], access: [ACCESS_UNORDERED_ACCESS, read] }], false),
-            ("RAYTRACING", vec![Global { sync: [SYNC_COMPUTE_SHADING, raytracing], access: [ACCESS_UNORDERED_ACCESS, read] }], false),
             ("legacy UAV barrier, then FULL", vec![FULL], true),
         ];
         let refused = Global { sync: [SYNC_ALL, SYNC_ALL], access: [0x20, ACCESS_SHADER_RESOURCE] };
@@ -2124,11 +2237,12 @@ mod device_barrier_tests {
                     .is_ok()
                     && options.EnhancedBarriersSupported.as_bool();
                 assert!(enhanced, "{backend}: no enhanced barriers");
-                for (name, globals, uav_first) in &cases {
-                    let (said, closed, ran) = barriers_said(&device, globals, *uav_first);
+                for (name, globals, full) in &cases {
+                    let (said, closed, ran) = barriers_said(&device, globals, *full);
                     eprintln!("{backend}, {name}: closed {closed}, ran {ran}, said {said:?}");
                     // (Severity 0, 1, 2: corruption, error, warning.)
-                    assert!(closed && ran && said.iter().all(|m| m.0 > 2), "{backend}, {name}: {said:?}");
+                    let faults: Vec<_> = said.iter().filter(|m| m.0 <= 2 && !allowed(m, *full)).collect();
+                    assert!(closed && ran && faults.is_empty(), "{backend}, {name}: {faults:?} of {said:?}");
                 }
                 let (said, closed, _) = barriers_said(&device, &[refused], false);
                 eprintln!("{backend}, a refused pair (control): closed {closed}, said {said:?}");
