@@ -1704,6 +1704,43 @@ mod tests {
         assert_eq!(build(CBV_UNGUARDED), [load, bound, load, bound, load, load, bound]);
         assert_eq!(build(CBV_HEAP_UNGUARDED), [load, load, bound, load, load, bound]);
     }
+
+    /// Four dwords at fixed offsets of a root view: the code proves them without the host's
+    /// bounds, so only bit 8 itself (`CBV_RAW_GROUPS`) decides whether they are one load. Without
+    /// it the module keeps its four loads.
+    #[test]
+    fn adjacent_dwords_are_one_load_only_with_bit_8() {
+        let loads = |bits: u32| {
+            CONSTANTS_CBV_TEST.set(Some(bits));
+            let (_, mut all) = finishing(|| {
+                let mut s = Shader::new(false);
+                s.threads = Some([64, 1, 1]);
+                let b = s.entry;
+                let (h_srv, h_uav) = (s.root_srv_handle(0), s.root_uav_handle(1));
+                let (iu, fu) = (s.m.undef(s.t.i32), s.m.undef(s.t.f32));
+                let (one, four) = (s.m.i8(1), s.m.i32(4));
+                let (res_ret, voidt) = (s.t.res_ret, s.t.void);
+                let read: Vec<V> = (0..4u32)
+                    .map(|k| {
+                        let off = s.m.i32(16 + 4 * k);
+                        let r = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, res_ret, 139, &[h_srv, off, iu, one, four]);
+                        s.m.extract(b, r, 0)
+                    })
+                    .collect();
+                for (k, x) in (0u32..).zip(read) {
+                    let at = s.m.i32(4 * k);
+                    s.op(b, "rawBufferStore.f32", Attr::NoUnwind, voidt, 140, &[h_uav, at, iu, x, fu, fu, fu, one, four]);
+                }
+                s.m.terminate(b, Term::Ret);
+                s.finish()
+            });
+            CONSTANTS_CBV_TEST.set(None);
+            all.pop().expect("a finished module")
+        };
+        let masks = |bits| loads(bits).iter().map(|l| l.0).collect::<Vec<_>>();
+        assert_eq!(masks(CONSTANTS_CBV_DEFAULT), [1, 1, 1, 1]);
+        assert_eq!(masks(CONSTANTS_CBV_DEFAULT | CBV_RAW_GROUPS), [15]);
+    }
 }
 
 #[cfg(test)]

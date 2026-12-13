@@ -9833,7 +9833,8 @@ impl<'a> Lower<'a> {
     /// [`super::shader::BYTES_IN_HEAP`]); the heap slot of the raw view to
     /// read them through, the heap view's then and else the word; and the
     /// byte at which they begin in the heap view (the low 28 bits, in units
-    /// of 16 bytes), which means nothing otherwise.
+    /// of 16 bytes; the low 26 with `CBV_RAW_GROUPS`, which hold every offset
+    /// the host names), which means nothing otherwise.
     fn in_heap(&mut self, entry: V) -> (V, V, V) {
         let c = self.cur;
         let zero = self.s.m.i32(0);
@@ -9898,7 +9899,8 @@ impl<'a> Lower<'a> {
     /// its bytes lie. With the top bit set
     /// ([`super::shader::CONSTANTS_IN_HEAP`]) they are in title memory the
     /// card reads in place: the low 28 bits are their offset, in units of 16
-    /// bytes, in the raw view of that memory at view-heap slot
+    /// bytes (the low 26 with `CBV_RAW_GROUPS`: [`Self::in_heap`]), in the raw
+    /// view of that memory at view-heap slot
     /// [`super::shader::heap_view_slot`]. Otherwise the dword is the heap
     /// slot of a raw view that begins at the constants.
     fn table_constants(&mut self, src: &Source) -> Result<Option<TableConstants>, Why> {
