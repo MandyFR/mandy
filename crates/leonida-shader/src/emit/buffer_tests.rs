@@ -2354,6 +2354,11 @@ mod gpu {
     /// of [`constant_window_slot`]; its bytes from 512 on raw at slot [`PAIR`], as a constant
     /// buffer view at the next.
     fn run_constants(host: &Host, shader: &HostShader, entry: u32, offsets: [u32; 2]) -> Result<Vec<u32>, String> {
+        run_constants_n(host, shader, entry, offsets, 7)
+    }
+
+    /// [`run_constants`], the first `n` dwords it stores (at most 64).
+    fn run_constants_n(host: &Host, shader: &HostShader, entry: u32, offsets: [u32; 2], n: usize) -> Result<Vec<u32>, String> {
         use super::super::{CONSTANT_WINDOW, constant_window_slot, heap_view_slot, null_constants_slot};
         const BYTES: u32 = 4 * CONSTANT_WINDOW;
         let err = |e: windows::core::Error| e.message().to_string();
@@ -2481,7 +2486,7 @@ mod gpu {
             }
             let mut p = std::ptr::null_mut();
             back.Map(0, None, Some(&mut p)).map_err(err)?;
-            let out = std::slice::from_raw_parts(p.cast::<u32>(), 7).to_vec();
+            let out = std::slice::from_raw_parts(p.cast::<u32>(), n).to_vec();
             back.Unmap(0, None);
             Ok(out)
         }
@@ -2532,6 +2537,123 @@ mod gpu {
             }
             let got = run_constants(&host, &forms[1], 0, [0, 0]).unwrap_or_else(|e| panic!("{backend}: {e}"));
             assert_eq!(got, [0; 7], "{backend}: an entry of no constants");
+            ran += 1;
+        }
+        assert!(ran > 0, "no SM 6.6 device");
+    }
+
+    /// A one-group program that reads its table's constant view (as [`build_constants_cs`]) with
+    /// `s_buffer_load_dword{,x2,x4}` at each fixed byte of `reads` (dword count, byte), and stores
+    /// every dword it read, in order, from byte 0 of the raw view at table byte 32.
+    fn fixed_reads_cs(bits: u32, reads: &[(u32, u32)]) -> HostShader {
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend(s_load_dwordx4(8, 4));
+        words.extend([s_load_dwordx4(16, 4)[0], 125 << 25 | 0x20]);
+        let mut sgpr = 20u32;
+        let mut loaded = Vec::new();
+        for &(count, byte) in reads {
+            sgpr = sgpr.next_multiple_of(count);
+            let op = match count {
+                1 => 8,
+                2 => 9,
+                _ => 10,
+            };
+            words.extend(s_buffer_load(op, sgpr, 8, byte, 125));
+            loaded.extend(sgpr..sgpr + count);
+            sgpr += count;
+        }
+        for (k, &s) in loaded.iter().enumerate() {
+            words.push(vop1(0x001, 0, s as u16));
+            words.extend(buffer_store_dword(0, 16, 4 * k as u16));
+        }
+        words.push(S_ENDPGM);
+        let used = |kind, at: u32| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: at,
+            lower_bound: at / 8,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            ],
+            used: vec![used(ResourceType::Cbv, 0), used(ResourceType::Uav, 8)],
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [32, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+        super::super::shader::CONSTANTS_CBV_TEST.set(Some(bits));
+        let shader = super::super::emit(&c, &native, &p, &st, &io, &res);
+        super::super::shader::CONSTANTS_CBV_TEST.set(None);
+        let shader = shader.expect("emit");
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        shader
+    }
+
+    /// Fixed reads of a table's constants at every place in a row (bytes 4, 8 and 12 modulo 16),
+    /// x2 and x4 reads across two rows, reads across the end of the first `CONSTANT_WINDOW`
+    /// bytes (a row through the view, the next raw), and, from constants that begin 0x7ff0 bytes
+    /// into a window, reads that end just under 64 KiB into it: the same dwords raw and through
+    /// constant buffer views (`LEONIDA_CONSTANTS_CBV=1`), the memory's own, on the hardware and on
+    /// WARP. (The constants themselves begin on 16 bytes: a list's dword names them in units of
+    /// 16 bytes, `CONSTANTS_IN_HEAP`, or a view of their own that begins with them.)
+    #[test]
+    fn constants_read_across_rows_and_at_any_dword_of_a_row_are_the_same_through_views() {
+        let heap = super::super::CONSTANTS_IN_HEAP;
+        const READS: [(u32, u32); 9] = [
+            (4, 0x24),
+            (2, 0x2C),
+            (2, 0x48),
+            (4, 0x38),
+            (1, 0x54),
+            (1, 0x5C),
+            (4, 0x7FF8),
+            (4, 0x7FE8),
+            (2, 0x7FFC),
+        ];
+        let n: usize = READS.iter().map(|r| r.0 as usize).sum();
+        let entries: Vec<(u32, u32)> = [0u32, 16, 0x7FF0, 0x8000, 0xFFF0, 0x1_2340]
+            .iter()
+            .map(|&byte| (heap | byte >> 4, byte))
+            .chain([(PAIR, 512)])
+            .collect();
+        let forms = [0, super::super::CBV_VIEWS].map(|bits| fixed_reads_cs(bits, &READS));
+        let mut ran = 0;
+        for (backend, warp) in [("hardware", false), ("WARP", true)] {
+            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(host) = device(warp) else {
+                eprintln!("{backend}: no device");
+                continue;
+            };
+            if forms.iter().any(|f| host.compute_pipeline(f).is_err()) {
+                eprintln!("{backend}: no pipeline");
+                continue;
+            }
+            for &(entry, byte) in &entries {
+                let want: Vec<u32> = READS
+                    .iter()
+                    .flat_map(|&(count, at)| (0..count).map(move |k| constant_at((byte + at + 4 * k) / 4)))
+                    .collect();
+                for (form, what) in forms.iter().zip(["raw", "constant buffer views"]) {
+                    let got = run_constants_n(&host, form, entry, [0, 0], n).unwrap_or_else(|e| panic!("{backend}, {what}: {e}"));
+                    assert_eq!(got, want, "{backend}, {what}: list dword {entry:#x}");
+                }
+            }
             ran += 1;
         }
         assert!(ran > 0, "no SM 6.6 device");
