@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import { t } from '../../lib/i18n/index.svelte'
-  import { dlssNrWithFrameGeneration, isRtx50 } from '../../lib/settings/rules'
+  import { NEURAL_RENDERING, dlssNrWithFrameGeneration, isRtx50, neuralRenderingOn } from '../../lib/settings/rules'
   import { messageOf } from '../../lib/util'
   import { useStores } from '../../lib/state/context'
   import Button from '../../lib/ui/Button.svelte'
@@ -9,24 +9,26 @@
   import { useTouch } from './saveContext'
 
   /**
-   * DLSS 5 (Neural Rendering): offered on a GeForce RTX 50 only, off by default. On, PLAY passes LEONIDA_DLSS_NR=1 and the
-   * folder of NVIDIA's nvngx_dlssnr.dll (the `dlss-nr` runtime), which the player downloads here with a click, from
-   * NVIDIA's RTX Remix release; never by itself. No strength choice: the game's own defaults stay.
+   * DLSS 5 (Neural Rendering): offered on a GeForce RTX 50 only, off by default. The switch is settings.ini's
+   * `neural_rendering`, the key the game's F1 menu writes too: it shows what the file says at each read (Settings opened,
+   * a game ended) and writes `on` or `off` there. PLAY never passes LEONIDA_DLSS_NR (it would lock F1), only the folder
+   * of NVIDIA's nvngx_dlssnr.dll (the `dlss-nr` runtime) once installed, which the player downloads here with a click,
+   * from NVIDIA's RTX Remix release; never by itself. No strength choice: the game's own defaults stay.
    */
   const { hardware, runtimes, settings, commands, notices } = useStores()
   const touch = useTouch()
 
   const shown = $derived(isRtx50(hardware.current))
-  const launch = $derived(settings.config.launch)
+  const on = $derived(neuralRenderingOn(settings.values))
   const pkg = $derived(runtimes.packages.find((p) => p.id === 'dlss-nr'))
-  const withFrameGeneration = $derived(dlssNrWithFrameGeneration(launch, settings.values))
+  const withFrameGeneration = $derived(dlssNrWithFrameGeneration(settings.values))
 
   onMount(() => {
     if (!runtimes.checked) void runtimes.refresh()
   })
 
-  function setOn(on: boolean): void {
-    settings.setLaunch('dlssNr', on)
+  function setOn(value: boolean): void {
+    settings.setValue(NEURAL_RENDERING, value ? 'on' : 'off')
     touch()
   }
 
@@ -42,13 +44,14 @@
 {#if shown}
   <div data-testid="dlss-nr-section">
     <h3>{t('settings.upscaling.section.dlss_nr')}</h3>
-    <div class="row" class:mod={launch.dlssNr} data-row="dlssNr">
+    <div class="row" class:mod={on} data-row="dlssNr">
       <div class="l">
         <b>{t('settings.upscaling.dlssNr.label')}</b>
         <span>{t('settings.upscaling.dlssNr.hint')}</span>
+        <span>{t('settings.upscaling.dlssNr.in_game')}</span>
       </div>
       <div class="ctl">
-        <Switch label={t('settings.upscaling.dlssNr.label')} checked={launch.dlssNr} onchange={setOn} />
+        <Switch label={t('settings.upscaling.dlssNr.label')} checked={on} onchange={setOn} />
       </div>
     </div>
     {#if withFrameGeneration}
@@ -62,7 +65,7 @@
           {:else if pkg.status === 'Installed'}
             <b>{t('settings.upscaling.dlssNr.mismatched')}</b>
           {:else}
-            <b>{launch.dlssNr ? t('settings.upscaling.dlssNr.needed') : t('settings.upscaling.dlssNr.missing')}</b>
+            <b>{on ? t('settings.upscaling.dlssNr.needed') : t('settings.upscaling.dlssNr.missing')}</b>
           {/if}
           <span>{t('settings.upscaling.dlssNr.source')}</span>
           {#if pkg.status !== 'Verified'}

@@ -31,11 +31,6 @@ export interface LaunchOptions {
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
   mfgUnlocker: string
-  /**
-   * DLSS 5 (Neural Rendering), GeForce RTX 50 only: off by default; on passes LEONIDA_DLSS_NR=1 and the DLL's folder,
-   * never the strengths (the game's own defaults stay).
-   */
-  dlssNr: boolean
   /** `default` (nothing passed: the game keeps its own choice, F1 or Alt+Enter), `borderless` or `windowed`. */
   displayMode: string
   /** `default` (nothing passed: the game decides), `on` or `off` (LEONIDA_HDR=1 or 0). */

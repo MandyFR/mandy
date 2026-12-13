@@ -382,11 +382,25 @@ export function isDimmed(row: LayoutRow, read: (id: string) => string | boolean)
 }
 
 /**
+ * The settings.rs keys no row shows and the tab Advanced leaves out too: DLSS 5's switch (`neural_rendering`) has its own
+ * section in Upscaling (DlssNrSection), and its strengths and style keep the game's defaults (changed in F1 only).
+ */
+export const NOT_LISTED: ReadonlySet<string> = new Set([
+  'neural_rendering',
+  'neural_intensity',
+  'neural_tone',
+  'neural_structure',
+  'neural_skin',
+  'neural_style',
+])
+
+/**
  * The definitions no row names (a `setting` or `launch` row of that key): the tab Advanced shows them after its own rows,
- * so nothing of settings.rs goes missing (DittoSR, MVFG and the layer's generator are choices of the rows that name them).
+ * so nothing of settings.rs goes missing (DittoSR, MVFG and the layer's generator are choices of the rows that name them),
+ * save those of NOT_LISTED.
  */
 export function unplacedDefinitions(definitions: Definition[]): Definition[] {
-  const placed = new Set<string>()
+  const placed = new Set<string>(NOT_LISTED)
   for (const sections of Object.values(SETTINGS_LAYOUT)) {
     for (const { rows } of sections) {
       for (const { source } of rows) {

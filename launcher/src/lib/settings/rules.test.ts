@@ -22,6 +22,7 @@ import {
   type RuleState,
   dlssNrWithFrameGeneration,
   isRtx50,
+  neuralRenderingOn,
 } from './rules'
 
 const defaultLaunch: LaunchOptions = {
@@ -42,7 +43,6 @@ const defaultLaunch: LaunchOptions = {
   dstorageCacheGb: null,
   useMfgUnlocker: false,
   mfgUnlocker: '',
-  dlssNr: false,
   displayMode: 'default',
   hdr: 'default',
   advanced: '',
@@ -552,14 +552,19 @@ describe('DLSS 5 (Neural Rendering)', () => {
     expect(isRtx50(card(name))).toBe(want)
   })
 
-  test('off by default', () => {
-    expect(defaultLaunch.dlssNr).toBe(false)
+  test('settings.ini says: off when absent (the game default), on only for on', () => {
+    expect(neuralRenderingOn({})).toBe(false)
+    expect(neuralRenderingOn({ neural_rendering: 'default' })).toBe(false)
+    expect(neuralRenderingOn({ neural_rendering: 'off' })).toBe(false)
+    expect(neuralRenderingOn({ neural_rendering: 'on' })).toBe(true)
+    expect('dlssNr' in defaultLaunch).toBe(false)
   })
 
   test('the frame generation warning holds only with both on', () => {
-    expect(dlssNrWithFrameGeneration({ dlssNr: true }, { frame_generation: '2x' })).toBe(true)
-    expect(dlssNrWithFrameGeneration({ dlssNr: true }, { frame_generation: 'off' })).toBe(false)
-    expect(dlssNrWithFrameGeneration({ dlssNr: true }, {})).toBe(false)
-    expect(dlssNrWithFrameGeneration({ dlssNr: false }, { frame_generation: '4x' })).toBe(false)
+    expect(dlssNrWithFrameGeneration({ neural_rendering: 'on', frame_generation: '2x' })).toBe(true)
+    expect(dlssNrWithFrameGeneration({ neural_rendering: 'on', frame_generation: 'off' })).toBe(false)
+    expect(dlssNrWithFrameGeneration({ neural_rendering: 'on' })).toBe(false)
+    expect(dlssNrWithFrameGeneration({ neural_rendering: 'off', frame_generation: '4x' })).toBe(false)
+    expect(dlssNrWithFrameGeneration({ frame_generation: '4x' })).toBe(false)
   })
 })

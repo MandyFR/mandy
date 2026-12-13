@@ -27,6 +27,55 @@ pub struct Definition {
     launch_only: bool,
 }
 
+/// The `settings.ini` key of DLSS 5 (Neural Rendering), `off` or `on` (the game's default, off). The game's F1 menu
+/// writes it while it runs; SETTINGS › Upscaling shows the same switch (`DlssNrSection.svelte`), so the two agree.
+pub const NEURAL_RENDERING: &str = "neural_rendering";
+
+/// One `settings.ini` key the launcher reads and writes: the game's definition ([`SETTINGS`]) or one of [`OWN`].
+#[derive(Clone, Copy)]
+struct Key {
+    key: &'static str,
+    page: Page,
+    label: &'static str,
+    choices: &'static [title::Choice],
+    /// Given at the launch by its variable, never written into `settings.ini` (`Setting::at_launch`).
+    at_launch: bool,
+}
+
+impl From<&title::Setting> for Key {
+    fn from(def: &title::Setting) -> Self {
+        Key {
+            key: def.key,
+            page: def.page,
+            label: def.label,
+            choices: def.choices,
+            at_launch: def.at_launch(),
+        }
+    }
+}
+
+/// The keys the launcher has a control for that the game's `settings.rs` of this tree may not define yet; the game's own
+/// definition wins as soon as it has one. Not sent with [`definitions`]: their rows are the launcher's own.
+const OWN: &[Key] = &[Key {
+    key: NEURAL_RENDERING,
+    page: Page::Picture,
+    label: "Neural rendering (DLSS 5)",
+    choices: &[
+        title::Choice { text: "off", value: 0.0 },
+        title::Choice { text: "on", value: 1.0 },
+    ],
+    at_launch: false,
+}];
+
+/// Every key the launcher reads and writes: the game's, then those of [`OWN`] the game does not define.
+fn keys() -> impl Iterator<Item = Key> {
+    SETTINGS.iter().map(Key::from).chain(
+        OWN.iter()
+            .copied()
+            .filter(|own| SETTINGS.iter().all(|def| def.key != own.key)),
+    )
+}
+
 pub fn definitions() -> Vec<Definition> {
     SETTINGS
         .iter()
@@ -51,7 +100,7 @@ fn entry(line: &str) -> Option<(&str, &str)> {
     Some((key.trim(), value.split([';', '#']).next()?.trim()))
 }
 
-fn parse_value(def: &title::Setting, value: &str) -> Option<&'static str> {
+fn parse_value(def: &Key, value: &str) -> Option<&'static str> {
     if value.eq_ignore_ascii_case(DEFAULT) {
         return Some(DEFAULT);
     }
@@ -74,10 +123,8 @@ fn parse(text: &str) -> Values {
         .lines()
         .filter_map(entry)
     {
-        if let Some(def) = SETTINGS
-            .iter()
-            .find(|def| !def.at_launch() && def.key == key)
-            && let Some(value) = parse_value(def, value)
+        if let Some(def) = keys().find(|def| !def.at_launch && def.key == key)
+            && let Some(value) = parse_value(&def, value)
         {
             if value == DEFAULT {
                 values.remove(key);
@@ -133,12 +180,12 @@ fn comment_only(line: &str) -> Option<String> {
 }
 
 fn rewrite(text: &str, changes: &Values) -> Result<String> {
-    let defs: HashMap<_, _> = SETTINGS.iter().map(|def| (def.key, def)).collect();
+    let defs: HashMap<_, _> = keys().map(|def| (def.key, def)).collect();
     for (key, value) in changes {
         let def = defs
             .get(key.as_str())
             .with_context(|| format!("Unknown setting {key}"))?;
-        ensure!(!def.at_launch(), "{key} is a launch setting");
+        ensure!(!def.at_launch, "{key} is a launch setting");
         ensure!(
             value == DEFAULT || def.choices.iter().any(|choice| choice.text == value),
             "Invalid value for {}",
@@ -203,7 +250,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
             } else if let Some(comment) = comment_only(line) {
                 out.push(comment);
             }
-        } else if def.at_launch()
+        } else if def.at_launch
             || explicit_defaults.contains(key)
             || value.eq_ignore_ascii_case(DEFAULT)
         {
@@ -216,8 +263,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
     }
 
     for (page, section) in [(Page::Picture, "picture"), (Page::Untested, "untested")] {
-        let additions: Vec<_> = SETTINGS
-            .iter()
+        let additions: Vec<_> = keys()
             .filter_map(|def| {
                 let value = changes.get(def.key)?;
                 (def.page == page && value != DEFAULT && !written.contains(def.key))
@@ -311,6 +357,50 @@ mod tests {
         let text = "taa = 1\ntaa = default\n";
         let cleaned = rewrite(text, &Values::new()).unwrap();
         assert!(parse(&cleaned).is_empty());
+    }
+
+    /// DLSS 5 (Neural Rendering) lives in settings.ini as `neural_rendering`, the key the game's F1 menu writes: absent
+    /// (off, the game's default) until a switch writes it, `on` and `off` read back, the last line wins as in the game.
+    #[test]
+    fn neural_rendering_is_read_and_written_in_settings_ini() {
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(load(temp.path()).unwrap().get(NEURAL_RENDERING), None);
+
+        let on = save(temp.path(), &Values::from([(NEURAL_RENDERING.into(), "on".into())])).unwrap();
+        assert_eq!(on[NEURAL_RENDERING], "on");
+        let text = fs::read_to_string(path(temp.path())).unwrap();
+        assert!(text.contains("[picture]\r\nneural_rendering = on\r\n"), "{text:?}");
+        assert_eq!(load(temp.path()).unwrap()[NEURAL_RENDERING], "on");
+
+        let off = save(temp.path(), &Values::from([(NEURAL_RENDERING.into(), "off".into())])).unwrap();
+        assert_eq!(off[NEURAL_RENDERING], "off");
+        let text = fs::read_to_string(path(temp.path())).unwrap();
+        assert_eq!(text.matches("neural_rendering").count(), 1, "{text:?}");
+        assert!(text.contains("neural_rendering = off"));
+
+        // As the game writes it (F1), in any case; the last line wins; a value it does not know is not read.
+        assert_eq!(parse("[picture]\nneural_rendering = ON\n")[NEURAL_RENDERING], "on");
+        assert_eq!(parse("neural_rendering = on\nneural_rendering = off\n")[NEURAL_RENDERING], "off");
+        assert_eq!(parse("neural_rendering = 1\n")[NEURAL_RENDERING], "on");
+        assert_eq!(parse("neural_rendering = maybe\n").get(NEURAL_RENDERING), None);
+        assert!(rewrite("", &Values::from([(NEURAL_RENDERING.into(), "maybe".into())])).is_err());
+
+        // Back to the default takes the line out.
+        save(temp.path(), &Values::from([(NEURAL_RENDERING.into(), DEFAULT.into())])).unwrap();
+        assert_eq!(load(temp.path()).unwrap().get(NEURAL_RENDERING), None);
+    }
+
+    /// The key is known once, whether the game's settings.rs defines it yet or not; when it does, as an off/on switch
+    /// the launcher writes into settings.ini.
+    #[test]
+    fn neural_rendering_is_one_off_on_key() {
+        let found: Vec<_> = keys().filter(|def| def.key == NEURAL_RENDERING).collect();
+        assert_eq!(found.len(), 1);
+        let def = found[0];
+        assert!(!def.at_launch);
+        assert_eq!(def.page, Page::Picture);
+        let choices: Vec<_> = def.choices.iter().map(|choice| choice.text).collect();
+        assert!(choices.contains(&"off") && choices.contains(&"on"), "{choices:?}");
     }
 
     #[test]

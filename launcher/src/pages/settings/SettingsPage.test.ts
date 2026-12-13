@@ -6,7 +6,7 @@ import App from '../../app/App.svelte'
 import type { Backend } from '../../lib/backend'
 import type { Config, Definition } from '../../lib/backend/types'
 import { i18n } from '../../lib/i18n/index.svelte'
-import { testBackend, type TestBackendOptions } from '../../lib/state/fixtures/testBackend'
+import { processStatus, testBackend, type TestBackendOptions } from '../../lib/state/fixtures/testBackend'
 import type { MotionEnv } from '../../lib/state/motion.svelte'
 import type { Stores } from '../../lib/state/stores'
 import { unplacedDefinitions } from '../../lib/settings/layout'
@@ -933,7 +933,9 @@ describe('DLSS 5 (Neural Rendering)', () => {
   test('offered on an RTX 50, off by default, with its cost and no download until the click', async () => {
     await openNr('NVIDIA GeForce RTX 5090')
     const section = await screen.findByTestId('dlss-nr-section')
-    expect(stores.settings.config.launch.dlssNr).toBe(false)
+    expect(within(section).getByRole('switch', { name: 'DLSS 5 (Neural Rendering)' })).not.toBeChecked()
+    expect(stores.settings.values.neural_rendering).toBeUndefined()
+    expect(within(section).getByText('Can also be switched in game, in the F1 menu.')).toBeInTheDocument()
     expect(within(section).getByText(/About 3\.4 ms per frame on an RTX 5090 in 4K/)).toBeInTheDocument()
     expect(
       within(section).getByText(/about −10 fps there \(55\.4 → 45\.8\) and −9\.5 fps on an RTX 5070 Ti/),
@@ -952,7 +954,8 @@ describe('DLSS 5 (Neural Rendering)', () => {
 
     const user = userEvent.setup()
     await user.click(within(section).getByRole('switch', { name: 'DLSS 5 (Neural Rendering)' }))
-    expect(stores.settings.config.launch.dlssNr).toBe(true)
+    expect(stores.settings.values.neural_rendering).toBe('on')
+    expect('dlssNr' in stores.settings.config.launch).toBe(false)
 
     await user.click(within(section).getByRole('button', { name: 'Download (557 MB)' }))
     await waitFor(() => expect(handle.calls.installRuntimes).toHaveLength(1))
@@ -983,7 +986,68 @@ describe('DLSS 5 (Neural Rendering)', () => {
     expect(within(section).getByTestId('dlss-nr-fg-warning')).toHaveTextContent(
       'DLSS 5 has not been tested with frame generation yet',
     )
-    expect(stores.settings.config.launch.dlssNr).toBe(true)
+    expect(stores.settings.values.neural_rendering).toBe('on')
+  })
+
+  test('the switch writes neural_rendering into settings.ini, on then off', async () => {
+    await openNr('NVIDIA GeForce RTX 5070', 'Verified')
+    const section = await screen.findByTestId('dlss-nr-section')
+    const user = userEvent.setup()
+    const toggle = within(section).getByRole('switch', { name: 'DLSS 5 (Neural Rendering)' })
+    await user.click(toggle)
+    await waitFor(() => expect(handle.calls.saveSettings?.at(-1)?.[1]).toEqual({ neural_rendering: 'on' }))
+    expect(toggle).toBeChecked()
+    await user.click(toggle)
+    await waitFor(() => expect(handle.calls.saveSettings?.at(-1)?.[1]).toEqual({ neural_rendering: 'off' }))
+    expect(toggle).not.toBeChecked()
+    expect(handle.calls.saveConfig?.some(([config]) => 'dlssNr' in (config as Config).launch) ?? false).toBe(false)
+  })
+
+  test('the switch follows settings.ini as F1 left it: at each read, and when a game ends', async () => {
+    let file: Record<string, string> = { neural_rendering: 'on' }
+    await open({
+      tab: /^Upscaling/,
+      gpu: 'NVIDIA GeForce RTX 5080',
+      commands: {
+        loadSettings: async () => ({ ...file }),
+        runtimeStatus: async () => [nr('Verified')],
+      },
+    })
+    const section = await screen.findByTestId('dlss-nr-section')
+    const toggle = () => within(section).getByRole('switch', { name: 'DLSS 5 (Neural Rendering)' })
+    await waitFor(() => expect(toggle()).toBeChecked())
+
+    // Turned off in F1: the next read of settings.ini shows it.
+    file = { neural_rendering: 'off' }
+    await stores.settings.loadValues()
+    await waitFor(() => expect(toggle()).not.toBeChecked())
+
+    // Turned on in F1 during a game: read again when the game ends.
+    file = { neural_rendering: 'on' }
+    handle.emit.status(processStatus({ message: 'Starting Play' }))
+    handle.emit.status(processStatus({ active: false, message: 'Exited', playedSecs: 60 }))
+    await waitFor(() => expect(toggle()).toBeChecked())
+
+    // A line taken out of the file (the game's default) reads as off.
+    file = {}
+    await stores.settings.loadValues()
+    await waitFor(() => expect(toggle()).not.toBeChecked())
+  })
+
+  test('neither its switch nor its strengths are listed among the other settings of Advanced', () => {
+    const keys = [
+      'neural_rendering',
+      'neural_intensity',
+      'neural_tone',
+      'neural_structure',
+      'neural_skin',
+      'neural_style',
+    ]
+    const placed = unplacedDefinitions([...definitions, ...keys.map((key) => def(key, ['off', 'on']))]).map(
+      (d) => d.key,
+    )
+    for (const key of keys) expect(placed).not.toContain(key)
+    expect(placed).toContain('first_person')
   })
 })
 

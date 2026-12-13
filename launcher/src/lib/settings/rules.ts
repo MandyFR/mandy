@@ -135,9 +135,20 @@ export function isRtx50(hardware: Pick<Hardware, 'gpu'> | null | undefined): boo
   return !!hardware?.gpu && /\brtx\s*50[5-9]0\b/i.test(hardware.gpu)
 }
 
+/**
+ * The settings.ini key of DLSS 5 (Neural Rendering): `off` or `on`, absent (`default`) reading as the game's default,
+ * off. The game's F1 menu writes it while it runs, so SETTINGS shows what F1 left at the next read of settings.ini.
+ */
+export const NEURAL_RENDERING = 'neural_rendering'
+
+/** DLSS 5 (Neural Rendering) is on in settings.ini. */
+export function neuralRenderingOn(values: Values): boolean {
+  return settingValue(values, NEURAL_RENDERING) === 'on'
+}
+
 /** DLSS 5 (Neural Rendering) is turned on while frame generation is too: a pairing not tested yet (a warning, nothing blocked). */
-export function dlssNrWithFrameGeneration(launch: Pick<LaunchOptions, 'dlssNr'>, values: Values): boolean {
-  return launch.dlssNr && !['default', 'off'].includes(settingValue(values, 'frame_generation'))
+export function dlssNrWithFrameGeneration(values: Values): boolean {
+  return neuralRenderingOn(values) && !['default', 'off'].includes(settingValue(values, 'frame_generation'))
 }
 
 /** What turning the MFG Unlocker on or off writes: the option itself and the game settings that go with it. */

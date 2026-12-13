@@ -18,7 +18,6 @@ export const TEST_LAUNCH: LaunchOptions = {
   dstorageCacheGb: null,
   useMfgUnlocker: false,
   mfgUnlocker: '',
-  dlssNr: false,
   displayMode: 'default',
   hdr: 'default',
   advanced: '',

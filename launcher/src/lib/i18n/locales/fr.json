@@ -1059,6 +1059,7 @@
   "settings.upscaling.dlssNr.download": "Télécharger (557 Mo)",
   "settings.upscaling.dlssNr.fg_warning": "La génération d’images est allumée aussi : DLSS 5 n’a pas encore été testé avec elle.",
   "settings.upscaling.dlssNr.hint": "GeForce RTX 50 seulement. Environ 3,4 ms par image sur une RTX 5090 en 4K ; mesuré en conduite, environ −10 fps sur cette carte (55,4 → 45,8) et −9,5 fps sur une RTX 5070 Ti. Environ 1 Go de mémoire graphique. Pas encore testé avec la génération d’images.",
+  "settings.upscaling.dlssNr.in_game": "Peut aussi se changer en jeu, dans le menu F1.",
   "settings.upscaling.dlssNr.installed": "La DLL DLSS 5 de NVIDIA est installée et vérifiée.",
   "settings.upscaling.dlssNr.label": "DLSS 5 (Neural Rendering)",
   "settings.upscaling.dlssNr.mismatched": "La DLL DLSS 5 sur le disque n’est pas celle vérifiée : téléchargez-la de nouveau.",

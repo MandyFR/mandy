@@ -1059,6 +1059,7 @@
   "settings.upscaling.dlssNr.download": "Download (557 MB)",
   "settings.upscaling.dlssNr.fg_warning": "Frame generation is on too: DLSS 5 has not been tested with frame generation yet.",
   "settings.upscaling.dlssNr.hint": "GeForce RTX 50 only. About 3.4 ms per frame on an RTX 5090 in 4K; measured while driving, about −10 fps there (55.4 → 45.8) and −9.5 fps on an RTX 5070 Ti. About 1 GB of graphics memory. Not tested with frame generation yet.",
+  "settings.upscaling.dlssNr.in_game": "Can also be switched in game, in the F1 menu.",
   "settings.upscaling.dlssNr.installed": "NVIDIA's DLSS 5 DLL is installed and verified.",
   "settings.upscaling.dlssNr.label": "DLSS 5 (Neural Rendering)",
   "settings.upscaling.dlssNr.mismatched": "The DLSS 5 DLL on disk is not the verified one: download it again.",

@@ -56,9 +56,6 @@ pub struct LaunchOptions {
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
-    /// DLSS 5 (Neural Rendering), GeForce RTX 50 only: LEONIDA_DLSS_NR=1 and LEONIDA_DLSS_NR_DIR when on, nothing
-    /// when off (the game's own default, off). The strengths stay the game's own.
-    pub dlss_nr: bool,
     /// "default" (the game's own choice: F1, Alt+Enter), "borderless" or "windowed": LEONIDA_DISPLAY_MODE.
     pub display_mode: String,
     /// "default" (the game decides), "on" or "off": LEONIDA_HDR.
@@ -88,7 +85,6 @@ impl Default for LaunchOptions {
             dstorage_cache_gb: None,
             use_mfg_unlocker: false,
             mfg_unlocker: PathBuf::new(),
-            dlss_nr: false,
             display_mode: DEFAULT.into(),
             hdr: DEFAULT.into(),
             advanced: String::new(),
@@ -558,6 +554,23 @@ mod tests {
         );
     }
 
+
+    /// DLSS 5 (Neural Rendering) is the game's `neural_rendering` in settings.ini now (shared with its F1 menu): the
+    /// switch an older launcher kept in launcher-config.json (`dlssNr`) is read without error, ignored, and not saved.
+    #[test]
+    fn an_older_config_with_the_dlss_nr_switch_loads_and_drops_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("launcher-config.json");
+        fs::write(&path, r#"{"launch": {"console": "series-x", "dlssNr": true}, "language": "fr"}"#).unwrap();
+        let config = Config::load(temp.path()).unwrap();
+        assert_eq!(config.launch.console, "series-x");
+        assert_eq!(config.language, "fr");
+        config.save(temp.path()).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("dlssNr"), "{saved}");
+        let json = serde_json::to_value(LaunchOptions::default()).unwrap();
+        assert!(json.get("dlssNr").is_none());
+    }
 
     #[test]
     fn display_mode_and_hdr_read_as_game_default_when_missing_and_validate_their_choices() {
