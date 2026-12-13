@@ -12,8 +12,13 @@
 
 <nav aria-label={t('settings.nav.label')}>
   {#each SETTINGS_TABS as item (item.id)}
-    <button type="button" aria-current={tab === item.id ? 'page' : undefined} onclick={() => onselect(item.id)}>
-      {t(item.label)}
+    <button
+      type="button"
+      aria-current={tab === item.id ? 'page' : undefined}
+      title={t(item.label)}
+      onclick={() => onselect(item.id)}
+    >
+      <span class="l">{t(item.label)}</span>
       {#if counts[item.id] > 0}
         <span class="c" title={tn('settings.tab.changed', counts[item.id])}>{counts[item.id]}</span>
       {/if}
@@ -64,7 +69,18 @@
     border-radius: 2px;
     background: var(--cream);
   }
+  /* One line per tab: a label too long for the column is cut with an ellipsis (its full text in the title). */
+  .l {
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  button {
+    gap: 8px;
+  }
   .c {
+    flex: none;
     min-width: 18px;
     height: 18px;
     padding: 0 5px;
