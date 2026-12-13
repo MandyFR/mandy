@@ -902,43 +902,84 @@ describe('Game files', () => {
 })
 
 describe('Saves', () => {
-  const SOURCE: SaveSource = { dataDir: 'D:\\OldMandy\\data', label: 'Old Mandy', slots: 3, newest: 1_765_000_000 }
+  const source = (over: Partial<SaveSource>): SaveSource => ({
+    savesDir: 'D:\\Old\\data\\7952987A\\saves',
+    kind: 'folder',
+    label: 'Old',
+    slots: 1,
+    newest: 1_765_000_000,
+    copied: 0,
+    ...over,
+  })
+  const SOURCES: SaveSource[] = [
+    source({ savesDir: 'C:\\Docs\\Leonida-old\\data\\7952987A\\saves', label: 'Leonida-old', slots: 3 }),
+    source({ savesDir: 'C:\\Local\\Leonida\\d3d12\\data\\7952987A\\saves', kind: 'mandy15', label: '', slots: 2 }),
+    source({ savesDir: 'C:\\Roaming\\app.skuza.vodka\\data\\7952987A\\saves', kind: 'vodka', label: '' }),
+    source({
+      savesDir: 'C:\\Mandy\\data\\7952987A\\saves-backup-1765000000',
+      kind: 'mandyCopy',
+      label: '',
+      copied: 1_765_000_000,
+    }),
+  ]
+  const card = () => screen.getByRole('heading', { name: 'Import saves?' }).closest('section') as HTMLElement
 
-  test('lists the sources found, and Import calls saves.import with the source', async () => {
-    const { user, t } = await openSetup({ commands: { findSaves: () => Promise.resolve([SOURCE]) } })
-    const card = screen.getByRole('heading', { name: 'Import saves?' }).closest('section') as HTMLElement
-    await waitFor(() => expect(within(card).getByText('Old Mandy')).toBeInTheDocument())
-    expect(card).toHaveTextContent('3 saves')
-    expect(card).toHaveTextContent('Newest save: ')
+  test('lists every source found, one row each with its name, count and date', async () => {
+    await openSetup({ commands: { findSaves: () => Promise.resolve(SOURCES) } })
+    const list = await waitFor(() => within(card()).getByRole('radiogroup', { name: 'Saves found' }))
+    const rows = within(list).getAllByRole('radio')
+    expect(rows).toHaveLength(4)
+    expect(within(list).getByRole('radio', { name: /^Leonida-old/ })).toBeInTheDocument()
+    expect(within(list).getByRole('radio', { name: /^Mandy 1\.5/ })).toBeInTheDocument()
+    expect(within(list).getByRole('radio', { name: /^VODKA/ })).toBeInTheDocument()
+    expect(within(list).getByRole('radio', { name: /^Mandy 2, copy of / })).toBeInTheDocument()
+    expect(list).toHaveTextContent('3 saves · ')
+    expect(list).toHaveTextContent('2 saves · ')
+    expect(card()).not.toHaveTextContent(/beta/i)
+    // Nothing chosen yet: Import waits for a row.
+    expect(within(card()).getByRole('button', { name: 'Import' })).toBeDisabled()
+  })
+
+  test('the row chosen is the one Import copies', async () => {
+    const { user, t } = await openSetup({ commands: { findSaves: () => Promise.resolve(SOURCES) } })
+    const list = await waitFor(() => within(card()).getByRole('radiogroup', { name: 'Saves found' }))
+    await user.click(within(list).getByRole('radio', { name: /^Mandy 1\.5/ }))
     const imp = vi.spyOn(stores.saves, 'import')
-    await user.click(within(card).getByRole('button', { name: 'Import' }))
-    expect(imp).toHaveBeenCalledExactlyOnceWith('D:\\OldMandy\\data')
+    await user.click(within(card()).getByRole('button', { name: 'Import' }))
+    expect(imp).toHaveBeenCalledExactlyOnceWith('C:\\Local\\Leonida\\d3d12\\data\\7952987A\\saves')
     await waitFor(() => expect(t.calls.importSaves).toHaveLength(1))
-    await waitFor(() => expect(card).toHaveTextContent('Imported 3 slots (sample).'))
+    expect(t.calls.importSaves?.[0]?.[0]).toBe('C:\\Local\\Leonida\\d3d12\\data\\7952987A\\saves')
+    await waitFor(() => expect(card()).toHaveTextContent('Imported 3 slots (sample).'))
+    // Looked again afterwards: Mandy's previous saves are now a copy to list.
+    await waitFor(() => expect(t.calls.findSaves?.length).toBeGreaterThanOrEqual(2))
   })
 
   test('with nothing found it says so', async () => {
     await openSetup({ commands: { findSaves: () => Promise.resolve([]) } })
-    const card = screen.getByRole('heading', { name: 'Import saves?' }).closest('section') as HTMLElement
-    await waitFor(() => expect(card).toHaveTextContent('No other Mandy saves found'))
+    await waitFor(() => expect(card()).toHaveTextContent('No saves found on this PC'))
+    expect(within(card()).getByRole('button', { name: 'Import' })).toBeDisabled()
   })
 
-  test('Pick folder asks for a folder and looks in it too', async () => {
+  test('Pick a folder asks for a folder, looks in it too and chooses what it holds', async () => {
     const pickFolder = vi.fn().mockResolvedValue('E:\\Elsewhere')
+    const chosen = source({ savesDir: 'E:\\Elsewhere\\data\\7952987A\\saves', kind: 'chosen', label: 'Elsewhere' })
     const { user, t } = await openSetup({
-      commands: { findSaves: () => Promise.resolve([]) },
+      commands: { findSaves: (_data, _game, extra) => Promise.resolve(extra ? [chosen] : []) },
       dialogs: { pickFolder },
     })
-    await user.click(screen.getByRole('button', { name: 'Pick folder' }))
+    await user.click(screen.getByRole('button', { name: 'Pick a folder…' }))
     expect(pickFolder).toHaveBeenCalledTimes(1)
-    await waitFor(() => expect(t.calls.findSaves?.at(-1)?.[1]).toBe('E:\\Elsewhere'))
+    await waitFor(() => expect(t.calls.findSaves?.at(-1)?.[2]).toBe('E:\\Elsewhere'))
+    await waitFor(() => expect(within(card()).getByRole('radio', { name: /^Elsewhere/ })).toBeChecked())
+    await user.click(within(card()).getByRole('button', { name: 'Import' }))
+    await waitFor(() => expect(t.calls.importSaves?.[0]?.[0]).toBe('E:\\Elsewhere\\data\\7952987A\\saves'))
   })
 
   test('a folder dialog that is dismissed changes nothing', async () => {
     const pickFolder = vi.fn().mockResolvedValue(null)
     const { user, t } = await openSetup({ commands: { findSaves: () => Promise.resolve([]) }, dialogs: { pickFolder } })
     await waitFor(() => expect(t.calls.findSaves).toHaveLength(1))
-    await user.click(screen.getByRole('button', { name: 'Pick folder' }))
+    await user.click(screen.getByRole('button', { name: 'Pick a folder…' }))
     expect(t.calls.findSaves).toHaveLength(1)
   })
 })

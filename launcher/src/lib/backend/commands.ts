@@ -106,7 +106,7 @@ export interface Commands {
   removeMod(leonidaExe: string, id: string): Promise<ModsOutcome>
   /** Opens the mod's official repository in the browser. */
   openModPage(id: string): Promise<void>
-  findSaves(dataDir: string, extra: string | null): Promise<SaveSource[]>
+  findSaves(dataDir: string, gameDir: string | null, extra: string | null): Promise<SaveSource[]>
   importSaves(source: string, dataDir: string): Promise<string>
   clearShaderCache(config: Config): Promise<number>
   copyInfo(config: Config, diagnostic: boolean): Promise<string>
@@ -168,7 +168,7 @@ export function createCommands(invoke: InvokeFn): Commands {
     installMod: (leonidaExe, id) => call('install_mod', { leonidaExe, id }),
     removeMod: (leonidaExe, id) => call('remove_mod', { leonidaExe, id }),
     openModPage: (id) => call('open_mod_page', { id }),
-    findSaves: (dataDir, extra) => call('find_saves', { dataDir, extra }),
+    findSaves: (dataDir, gameDir, extra) => call('find_saves', { dataDir, gameDir, extra }),
     importSaves: (source, dataDir) => call('import_saves', { source, dataDir }),
     clearShaderCache: (config) => call('clear_shader_cache', { config }),
     copyInfo: (config, diagnostic) => call('copy_info', { config, diagnostic }),

@@ -5,9 +5,11 @@ import { messageOf } from '../util'
 export interface SavesDeps {
   commands: Pick<Commands, 'findSaves' | 'importSaves'>
   dataDir: () => string
+  /** The configured game folder: VODKA keeps its saves in its `data` (empty: not set). */
+  gameDir?: () => string
 }
 
-/** The saves of other Mandy folders this one can import. */
+/** The saves found on this PC (Mandy 1.5, VODKA, older folders, Mandy's own set-aside copies) that Mandy can import. */
 export class SavesStore {
   #sources = $state<SaveSource[]>([])
   #error = $state<string | null>(null)
@@ -42,7 +44,7 @@ export class SavesStore {
     return this.#results
   }
 
-  /** Looks for saves beside the data folder and in `extra` (kept for the next searches); only the newest search counts. */
+  /** Looks for saves on this PC and in `extra` (kept for the next searches); only the newest search counts. */
   async find(extra?: string): Promise<void> {
     if (extra !== undefined) this.#extra = extra
     const request = ++this.#request
@@ -53,7 +55,7 @@ export class SavesStore {
       return
     }
     try {
-      const sources = await this.#deps.commands.findSaves(dataDir, this.#extra)
+      const sources = await this.#deps.commands.findSaves(dataDir, this.#deps.gameDir?.() || null, this.#extra)
       if (request !== this.#request) return
       this.#sources = sources
       this.#error = null
@@ -62,7 +64,7 @@ export class SavesStore {
     }
   }
 
-  /** Copies a source's saves into the data folder; never rejects: a refusal comes back as its message. */
+  /** Copies a source's saves folder (`savesDir`) into the data folder; never rejects: a refusal comes back as its message. */
   async import(source: string): Promise<string> {
     this.#busy = source
     try {

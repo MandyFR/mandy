@@ -78,9 +78,9 @@ describe('labels', () => {
     expect(t('setup.files.cancelled')).toBe('The check was canceled.')
   })
 
-  test('the newest save has a noun', () => {
-    expect(t('setup.saves.newest', { when: 'Dec 5' })).toBe('Newest save: Dec 5')
+  test('a copy of Mandy 2’s saves is named by its date', () => {
+    expect(t('setup.saves.copy', { when: '12/5/26' })).toBe('Mandy 2, copy of 12/5/26')
     i18n.setLang('fr')
-    expect(t('setup.saves.newest', { when: '5 déc.' })).toBe('Sauvegarde la plus récente : 5 déc.')
+    expect(t('setup.saves.copy', { when: '05/12/2026' })).toBe('Mandy 2, copie du 05/12/2026')
   })
 })

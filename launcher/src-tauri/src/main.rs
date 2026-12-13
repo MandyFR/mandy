@@ -470,9 +470,18 @@ async fn recommend(state: State<'_, Launcher>, config: Config, action: String) -
         .map_err(|error| format!("{error:#}"))
 }
 
+/// The saves Mandy can import (pcsetup::find_saves): looked for off the main thread, the disk walk takes a moment.
 #[tauri::command]
-fn find_saves(data_dir: PathBuf, extra: Option<PathBuf>) -> Vec<pcsetup::SaveSource> {
-    pcsetup::find_saves(&data_dir, extra.as_deref())
+async fn find_saves(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+    game_dir: Option<PathBuf>,
+    extra: Option<PathBuf>,
+) -> Reply<Vec<pcsetup::SaveSource>> {
+    let search = pcsetup::SaveSearch::of_this_pc(Some(state.base.clone()), game_dir);
+    async_runtime::spawn_blocking(move || pcsetup::find_saves(&data_dir, extra.as_deref(), &search))
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]

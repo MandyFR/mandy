@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte'
+  import type { SaveSource } from '../../lib/backend/types'
   import { i18n, LOCALES, t, tn } from '../../lib/i18n/index.svelte'
   import { useStores } from '../../lib/state/context'
   import Button from '../../lib/ui/Button.svelte'
@@ -9,20 +10,51 @@
   const { saves, settings, dialogs, notices } = useStores()
 
   let searching = $state(true)
+  /** The source the player chose (its saves folder): Import copies it. */
+  let selected = $state<string | null>(null)
+  const chosen = $derived(saves.sources.find((source) => source.savesDir === selected) ?? null)
+  const result = $derived(selected === null ? undefined : saves.results[selected])
 
   onMount(() => {
     void saves.find().finally(() => (searching = false))
   })
 
-  const when = (seconds: number): string =>
+  const format = (seconds: number, time: boolean): string =>
     seconds > 0
-      ? new Intl.DateTimeFormat(LOCALES[i18n.lang], { dateStyle: 'medium', timeStyle: 'short' }).format(seconds * 1000)
+      ? new Intl.DateTimeFormat(LOCALES[i18n.lang], {
+          day: '2-digit',
+          month: '2-digit',
+          year: '2-digit',
+          ...(time ? { hour: '2-digit', minute: '2-digit' } : {}),
+        }).format(seconds * 1000)
       : t('setup.saves.unknown_date')
+
+  /** The source's name: an install by its own, a copy by its date, a folder by its name as it is on the disk. */
+  function name(source: SaveSource): string {
+    switch (source.kind) {
+      case 'mandy15':
+        return 'Mandy 1.5'
+      case 'mandy2':
+        return 'Mandy 2'
+      case 'mandyCopy':
+        return t('setup.saves.copy', { when: format(source.copied, false) })
+      case 'vodka':
+        return 'VODKA'
+      default:
+        return source.label
+    }
+  }
+
+  /** The folder shown under a source: its data folder (the saves folder itself for a copy). */
+  const shownFolder = (saves: string): string => saves.replace(/[\\/]7952987A[\\/]saves$/i, '')
 
   async function browse(): Promise<void> {
     try {
       const folder = await dialogs.pickFolder(settings.config.paths.dataDir, t('setup.saves.browse'))
-      if (folder) await saves.find(folder)
+      if (!folder) return
+      await saves.find(folder)
+      const picked = saves.sources.find((source) => source.kind === 'chosen')
+      if (picked) selected = picked.savesDir
     } catch (error) {
       notices.push({
         tone: 'error',
@@ -31,35 +63,46 @@
       })
     }
   }
+
+  async function importChosen(): Promise<void> {
+    if (!chosen) return
+    await saves.import(chosen.savesDir)
+    // Mandy's previous saves are now a copy that can be imported back: list it.
+    await saves.find()
+  }
 </script>
 
 <Card title={t('setup.saves.title')}>
   <div class="saves">
     <p class="intro">{t('setup.saves.intro')}</p>
-    {#each saves.sources as source (source.dataDir)}
-      {@const result = saves.results[source.dataDir]}
-      <div class="src">
-        <div class="info">
-          <b>{source.label}</b>
-          <span>
-            {tn('setup.saves.slots', source.slots)} · {t('setup.saves.newest', { when: when(source.newest) })}
-          </span>
-          <span class="path">{source.dataDir}</span>
-          {#if result}<span class="res" class:failed={result.failed}>{result.text}</span>{/if}
-        </div>
-        <Button
-          variant="primary"
-          small
-          disabled={saves.busy !== null}
-          onclick={() => void saves.import(source.dataDir)}
-        >
-          {t('setup.saves.import')}
-        </Button>
+    {#if saves.sources.length > 0}
+      <div class="list" role="radiogroup" aria-label={t('setup.saves.list')}>
+        {#each saves.sources as source (source.savesDir)}
+          <label class="src" class:on={selected === source.savesDir} title={source.savesDir}>
+            <input type="radio" name="save-source" value={source.savesDir} bind:group={selected} />
+            <span class="info">
+              <b>{name(source)}</b>
+              <span>{tn('setup.saves.slots', source.slots)} · {format(source.newest, true)}</span>
+              <span class="path">{shownFolder(source.savesDir)}</span>
+            </span>
+          </label>
+        {/each}
       </div>
     {:else}
       <p class="intro">{searching ? t('setup.saves.searching') : (saves.error ?? t('setup.saves.none'))}</p>
-    {/each}
-    <Button variant="ghost" small onclick={() => void browse()}>{t('setup.saves.browse')}</Button>
+    {/if}
+    <div class="actions">
+      <Button
+        variant="primary"
+        small
+        disabled={chosen === null || saves.busy !== null}
+        onclick={() => void importChosen()}
+      >
+        {t('setup.saves.import')}
+      </Button>
+      <Button variant="ghost" small onclick={() => void browse()}>{t('setup.saves.browse')}</Button>
+    </div>
+    {#if result}<span class="res" class:failed={result.failed}>{result.text}</span>{/if}
   </div>
 </Card>
 
@@ -74,12 +117,32 @@
     font-size: var(--fs-hint);
     color: var(--mute);
   }
+  .list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    width: 100%;
+    max-height: 232px;
+    overflow-y: auto;
+  }
   .src {
     display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
+    align-items: flex-start;
+    gap: 8px;
     width: 100%;
+    padding: 5px 6px;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+  .src:hover {
+    background: var(--ui-row-hover);
+  }
+  .src.on {
+    background: var(--ui-hover);
+  }
+  .src input {
+    flex: none;
+    margin: 3px 0 0;
   }
   .info {
     display: flex;
@@ -88,17 +151,25 @@
     font-size: var(--fs-hint);
     color: var(--mute);
   }
+  .info > * {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .info b {
     color: var(--fg);
     font-size: var(--fs-control);
   }
   .path {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
     color: var(--sub);
   }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
   .res {
+    font-size: var(--fs-hint);
     color: var(--ok);
   }
   .res.failed {

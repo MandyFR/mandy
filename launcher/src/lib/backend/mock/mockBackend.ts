@@ -246,7 +246,32 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
     },
     openModPage: () => Promise.resolve(),
     findSaves: () =>
-      Promise.resolve([{ dataDir: 'C:\\Example\\OtherData', label: 'Sample saves', slots: 3, newest: 1_765_000_000 }]),
+      Promise.resolve([
+        {
+          savesDir: 'C:\\Example\\Older\\data\\7952987A\\saves',
+          kind: 'folder',
+          label: 'Older',
+          slots: 3,
+          newest: 1_765_000_000,
+          copied: 0,
+        },
+        {
+          savesDir: 'C:\\Example\\Mandy15\\data\\7952987A\\saves',
+          kind: 'mandy15',
+          label: '',
+          slots: 2,
+          newest: 1_764_000_000,
+          copied: 0,
+        },
+        {
+          savesDir: 'C:\\Example\\Mandy2\\data\\7952987A\\saves-backup-1763000000',
+          kind: 'mandyCopy',
+          label: '',
+          slots: 12,
+          newest: 1_762_900_000,
+          copied: 1_763_000_000,
+        },
+      ]),
     importSaves: () => Promise.resolve('Imported 3 slots (sample).'),
     clearShaderCache: () => Promise.resolve(1234),
     copyInfo: () => Promise.resolve('Sample diagnostics text.'),
