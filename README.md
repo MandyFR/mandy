@@ -3,7 +3,7 @@
 **Mandy** runs the Xbox Series build of Grand Theft Auto VI natively on Windows, on Direct3D 12, from a copy the
 player supplies. The console's processor is x86-64 like a PC's, so the game's own code is loaded and run as it is;
 the console's system software is reimplemented, and its graphics programs are translated for the PC's graphics card.
-`leonida.exe` is that compatibility layer; the **Mandy launcher** (`Mandy.exe`) installs, configures, updates and
+`leonida.exe` is that compatibility layer; the **Mandy launcher** (`mandy-launcher.exe` in the release archive) installs, configures, updates and
 starts it.
 
 This page describes **Mandy 2** (version 2.0.0 and later): the new launcher and the runtime it ships with.
@@ -66,9 +66,9 @@ source and let each player supply their own copy.
 1. Download **`mandy-win64.zip`** from the
    [releases page](https://clearfieldswimming.com/leonida/mandy/releases/latest). The release lists the SHA-256 of its
    files (`SHA256SUMS.txt`): in PowerShell, `Get-FileHash .\mandy-win64.zip -Algorithm SHA256`.
-2. **Extract the whole archive** into a folder of its own (not into the game's folder): `Mandy.exe`, `leonida.exe`,
+2. **Extract the whole archive** into a folder of its own (not into the game's folder): `mandy-launcher.exe`, `leonida.exe`,
    the `shader-replace` folder and the other files must stay together.
-3. Run **`Mandy.exe`**. If Windows SmartScreen stops it, choose **More info**, then **Run anyway**.
+3. Run **`mandy-launcher.exe`**. If Windows SmartScreen stops it, choose **More info**, then **Run anyway**.
 
 On its first start the launcher:
 
@@ -171,8 +171,7 @@ place yourself ([docs/environment-variables.md](docs/environment-variables.md) n
    [releases page](https://clearfieldswimming.com/leonida/mandy/releases/latest) and extract it into a folder of its
    own. Besides the launcher it holds `leonida.exe`, `pipeline-recipes.bin` (the shipped pipeline list), the
    `shader-replace` folder and Microsoft's Visual C++ runtime DLLs (`vcruntime140.dll`, `vcruntime140_1.dll`,
-   `msvcp140.dll`), which must stay beside `leonida.exe`. Without the launcher you can ignore `Mandy.exe` (or
-   `mandy-launcher.exe`).
+   `msvcp140.dll`), which must stay beside `leonida.exe`. Without the launcher you can ignore `mandy-launcher.exe`.
 2. Prepare the shaders, once (this is the step the launcher runs before the first game; see above for its length):
 
    ```powershell
