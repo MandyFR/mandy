@@ -420,6 +420,8 @@ async fn install_update(
 /// Community links the launcher may open. Only these fixed URLs are accepted.
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("mandy-releases", "https://git.leonida.now/leonida/mandy/releases"),
+    // Mandy's Discord server, for help and news (the README's link).
+    ("discord", "https://discord.gg/GrandTheftPC"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
     // The licence Intel's XeSS DLLs (the `xess` runtime) are under.
     ("xess-license", "https://github.com/intel/xess/blob/v3.0.2/LICENSE.txt"),
