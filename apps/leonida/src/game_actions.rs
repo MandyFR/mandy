@@ -443,6 +443,51 @@ fn model_asked(
     ))
 }
 
+/// A spawn the title's thread took, once its model was asked for (`asked`, [`Game::ask_for_model`]): asked, it waits
+/// for it (put in the list by the caller); refused, it is counted down at once (`count_down`) and the placing waiting
+/// for it ends (`end_placing`, [`placed::made_nothing`]), so the next vehicle read is the one there was. Neither is
+/// called with a lock of ours held: both take theirs.
+fn after_model_ask(
+    key: u64,
+    asked: Result<String, String>,
+    count_down: impl FnOnce(),
+    end_placing: impl FnOnce(u64),
+) -> Result<String, String> {
+    asked.map_err(|why| {
+        count_down();
+        end_placing(key);
+        format!("vehicle {key:#018x}: {why}")
+    })
+}
+
+/// One spawn taken of those a script or the menu is owed ([`Spawned`]'s `pending`), done or not.
+fn count_down_one() {
+    let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+    spawned.pending = spawned.pending.saturating_sub(1);
+}
+
+/// A spawn given up at update `frame` ([`Took::GaveUp`]): the placing waiting for it ends (`end_placing`,
+/// [`placed::made_nothing`]) and its model is let go when it was asked for (`let_go`, SET_MODEL_AS_NO_LONGER_NEEDED);
+/// the line for the log.
+fn give_up(
+    wait: SpawnWait,
+    let_model_go: bool,
+    frame: u64,
+    end_placing: impl FnOnce(u64),
+    let_go: impl FnOnce(u64),
+) -> String {
+    end_placing(wait.key);
+    if let_model_go {
+        let_go(wait.key);
+    }
+    format!(
+        "update {frame}: vehicle {:#018x} not spawned: model not reported loaded after {} updates \
+         (the title's spawn would wait for it inside the title's update)",
+        wait.key,
+        wait.waited(frame)
+    )
+}
+
 /// What the first waiting spawn comes to at an update ([`take_first`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Took {
@@ -1263,17 +1308,12 @@ impl Game {
                     return Err(why);
                 }
                 // SAFETY: forwarded from this function's contract.
-                let asked = match unsafe { self.ask_for_model(key) } {
-                    Ok(asked) => asked,
-                    Err(why) => {
-                        // Taken, not done: the next vehicle read is the one there was, the placing ends now.
-                        let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
-                        spawned.pending = spawned.pending.saturating_sub(1);
-                        drop(spawned);
-                        placed::made_nothing(key);
-                        return Err(format!("vehicle {key:#018x}: {why}"));
-                    }
-                };
+                let asked = after_model_ask(
+                    key,
+                    unsafe { self.ask_for_model(key) },
+                    count_down_one,
+                    placed::made_nothing,
+                )?;
                 SPAWN_WAITS
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1429,19 +1469,16 @@ impl Game {
             };
             match took {
                 Took::Waits => return,
-                Took::GaveUp { wait, let_model_go } => {
-                    placed::made_nothing(wait.key);
-                    log(&format!(
-                        "update {frame}: vehicle {:#018x} not spawned: model not reported loaded after {} updates \
-                         (the title's spawn would wait for it inside the title's update)",
-                        wait.key,
-                        wait.waited(frame)
-                    ));
-                    if let_model_go {
+                Took::GaveUp { wait, let_model_go } => log(&give_up(
+                    wait,
+                    let_model_go,
+                    frame,
+                    placed::made_nothing,
+                    |key| {
                         // SAFETY: forwarded from this function's contract; SET_MODEL_AS_NO_LONGER_NEEDED takes a model.
-                        let _ = unsafe { self.native(SET_MODEL_AS_NO_LONGER_NEEDED, &[wait.key]) };
-                    }
-                }
+                        let _ = unsafe { self.native(SET_MODEL_AS_NO_LONGER_NEEDED, &[key]) };
+                    },
+                )),
                 // SAFETY: forwarded from this function's contract.
                 Took::Spawn { wait, loaded } => unsafe { self.spawn_taken(wait, loaded, frame) },
             }
@@ -2696,6 +2733,7 @@ mod spawn_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
 
     /// The time the tests' spawns were asked at, and a time long past the least wait for a model.
     fn t0() -> Instant {
@@ -2911,6 +2949,58 @@ mod tests {
             2,
             "a model refused, or not waited for, is not asked for"
         );
+    }
+
+    #[test]
+    fn a_spawn_given_up_ends_its_placing_and_lets_its_model_go_once() {
+        let wait = SpawnWait {
+            key: 0xA,
+            asked_at: 10,
+            requested: true,
+            asked_when: t0(),
+            retry: None,
+        };
+        let (ended, let_go) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+        let end = |key| ended.borrow_mut().push(key);
+        let go = |key| let_go.borrow_mut().push(key);
+        let line = give_up(wait, true, 10 + SPAWN_MODEL_WAIT_UPDATES, end, go);
+        assert!(line.contains("vehicle 0x000000000000000a not spawned"));
+        assert_eq!(
+            (ended.take(), let_go.take()),
+            (vec![0xA], vec![0xA]),
+            "its placing ended, its model let go once"
+        );
+        let _ = give_up(wait, false, 10 + SPAWN_MODEL_WAIT_UPDATES, end, go);
+        assert_eq!(
+            (ended.take(), let_go.take()),
+            (vec![0xA], vec![]),
+            "a model not asked for is not let go"
+        );
+    }
+
+    #[test]
+    fn a_spawn_whose_model_is_refused_is_counted_down_and_its_placing_ended() {
+        let (counted, ended) = (Cell::new(0), RefCell::new(Vec::new()));
+        let count = || counted.set(counted.get() + 1);
+        let end = |key| ended.borrow_mut().push(key);
+        let refused = "IS_MODEL_IN_CDIMAGE says no: not spawned";
+        assert_eq!(
+            after_model_ask(0x51, Err(refused.into()), count, end),
+            Err(format!("vehicle 0x0000000000000051: {refused}"))
+        );
+        assert_eq!((counted.get(), ended.take()), (1, vec![0x51]));
+        // REQUEST_MODEL not found: refused by ask_for_model's answers, the same.
+        let asked = model_asked(None, true, || {
+            Err("native 0x9db903cf05d701c5: not found".into())
+        });
+        assert!(after_model_ask(0x53, asked, count, end).is_err());
+        assert_eq!((counted.get(), ended.take()), (2, vec![0x53]));
+        // Asked for: it waits, nothing counted down yet.
+        assert_eq!(
+            after_model_ask(0x52, Ok("model asked".into()), count, end),
+            Ok("model asked".to_owned())
+        );
+        assert_eq!((counted.get(), ended.take()), (2, vec![]));
     }
 
     #[test]
