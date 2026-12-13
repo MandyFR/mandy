@@ -81,7 +81,8 @@ On its first start the launcher:
   and compiles every pipeline of the list shipped with it (`pipeline-recipes.bin`) before the game starts, with a
   progress bar under PLAY. On an RTX 4070 with an empty cache it took between about 20 and 33 minutes in our
   measurements (89,786 pipelines in 20 minutes, 93,397 in 23 minutes through the launcher, about 33 minutes in
-  another run: [docs/mandy-restore.md](docs/mandy-restore.md)). It is
+  another run: [docs/mandy-restore.md](docs/mandy-restore.md)); on an RTX 4060 with a 6-core Ryzen 5 3600 it took
+  about 92 minutes. The time depends mostly on the processor: let it finish, it is not stuck. It is
   done once, and again after a graphics driver update (compiled pipelines are kept per driver) or a Mandy update
   that changes the shaders; later starts take seconds. What the game meets while playing that the list did not hold
   is made at the next start. How the list works: [docs/pipeline-recipes.md](docs/pipeline-recipes.md);

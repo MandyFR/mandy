@@ -21,7 +21,8 @@ itself before the title whenever it is due, whatever started `leonida.exe`:
 4. notes the list as done in `recipes-done.txt`, then the title starts.
 
 It is required: nothing skips it. On an RTX 4070 with an empty cache it took between about 20 and 33 minutes in our
-measurements ([mandy-restore.md](mandy-restore.md)); `first_start.rs` notes 23.6 frames a second against 12.8 without
+measurements ([mandy-restore.md](mandy-restore.md)), and about 92 minutes on an RTX 4060 with a 6-core Ryzen 5 3600;
+`first_start.rs` notes 23.6 frames a second against 12.8 without
 the list, and no pipeline made in the game, in that run.
 
 ## When it runs again
