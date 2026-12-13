@@ -355,6 +355,19 @@ fn styled(
         "Frame gen \u{b7} ray tracing".to_owned(),
         vec![fg_text, (format!(" \u{b7} {rt}"), t)],
     ));
+    let (nr, nr_ink) = match pill::neural(&up) {
+        crate::dlssnr::Now::Off => (tr("off").to_owned(), t),
+        crate::dlssnr::Now::Running => (tr("on").to_owned(), colour::OK),
+        crate::dlssnr::Now::Waiting => (
+            trf("off: {reason}", &[("reason", tr("waiting for DLSS"))]),
+            colour::WARN,
+        ),
+        crate::dlssnr::Now::Failed => (
+            trf("off: {reason}", &[("reason", tr("not available"))]),
+            colour::WARN,
+        ),
+    };
+    picture.push(row("Neural rendering (DLSS 5)", nr, nr_ink));
     if !badges.is_empty() {
         let warn = badges.iter().any(|(_, k)| *k == look::Chip::Warn);
         picture.push(row(

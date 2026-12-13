@@ -14,12 +14,14 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use leonida_menu::hud::{self, Fg, FgRun, PillData, Tech, Up};
+use leonida_menu::hud::{self, Chip, Fg, FgRun, PillData, Tech, Up};
+use leonida_menu::i18n::{Lang, tr_in};
 use leonida_menu::style::Type;
 
 use super::facts;
 use super::perf::Size;
 use crate::dlssfg::Generator;
+use crate::dlssnr::Now as Neural;
 
 /// How often the numbers change.
 const EVERY: Duration = Duration::from_millis(500);
@@ -76,10 +78,13 @@ pub(super) fn frame() {
     }
     let lang = leonida_menu::i18n::current();
     let generating = Generating::now();
+    let up = upscaler();
+    let mut badges = hud::badges(Some(&up), &frame_generation(&generating), lang);
+    badges.extend(neural_badge(neural(&up), lang));
     let data = PillData {
         fps,
         per: generating.per.max(1),
-        badges: hud::badges(Some(&upscaler()), &frame_generation(&generating), lang),
+        badges,
         shaders_left: crate::pipeline::compiling(),
         lang,
     };
@@ -131,6 +136,21 @@ fn upscaler_of(
         crate::dlss::FSR => Up::Fsr(fsr()),
         crate::dlss::DITTO => Up::Other("DittoSR"),
         _ => Up::Own,
+    }
+}
+
+/// How DLSS Neural Rendering stands, over the upscaler `up`.
+pub(super) fn neural(up: &Up) -> Neural {
+    crate::dlssnr::now(matches!(up, Up::Dlss(..)))
+}
+
+/// Its badge: `NR` while it runs, that it is off where it was asked for and
+/// does not run, none where it is not asked for.
+fn neural_badge(now: Neural, lang: Lang) -> Option<(String, Chip)> {
+    match now {
+        Neural::Off => None,
+        Neural::Running => Some(("NR".to_owned(), Chip::Fg)),
+        Neural::Waiting | Neural::Failed => Some((tr_in(lang, "NR off").to_owned(), Chip::Warn)),
     }
 }
 
@@ -306,6 +326,22 @@ mod tests {
             upscaler_of(crate::dlss::OWN, never, false, || None),
             Up::Own
         );
+    }
+
+    #[test]
+    fn neural_rendering_has_a_badge_only_where_asked_for() {
+        assert_eq!(neural_badge(Neural::Off, Lang::En), None);
+        assert_eq!(
+            neural_badge(Neural::Running, Lang::Fr),
+            Some(("NR".to_owned(), Chip::Fg))
+        );
+        for now in [Neural::Waiting, Neural::Failed] {
+            assert_eq!(
+                neural_badge(now, Lang::En),
+                Some(("NR off".to_owned(), Chip::Warn))
+            );
+        }
+        assert_ne!(tr_in(Lang::Fr, "NR off"), "NR off");
     }
 
     #[test]

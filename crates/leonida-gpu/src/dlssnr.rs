@@ -1,5 +1,7 @@
 //! NVIDIA DLSS Neural Rendering (DLSS 5, `nvngx_dlssnr.dll`) over the
-//! picture DLSS just upscaled. Off unless `LEONIDA_DLSS_NR=1`.
+//! picture DLSS just upscaled. Off unless the settings menu or
+//! `LEONIDA_DLSS_NR=1` turns it on; both it and its strengths may change while
+//! the title runs.
 //!
 //! NGX feature 18, made and evaluated through the same core as super
 //! sampling (`crate::dlss`). NVIDIA publishes no header for it: the feature's
@@ -35,7 +37,7 @@
 //! made it.
 
 use std::ffi::{CStr, CString, c_void};
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -51,32 +53,57 @@ const PICTURE: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 const WRITTEN: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
-/// `LEONIDA_DLSS_NR=1`.
-pub(crate) fn asked() -> bool {
-    static ASKED: OnceLock<bool> = OnceLock::new();
-    *ASKED.get_or_init(|| std::env::var("LEONIDA_DLSS_NR").is_ok_and(|v| v.trim() == "1"))
+/// Asked for: [`UNSET`] until the settings say ([`ask`]), then 0 or 1.
+static ASKED: AtomicU32 = AtomicU32::new(UNSET);
+const UNSET: u32 = u32::MAX;
+
+/// Neural rendering on or off, taken at the next frame (the settings menu;
+/// `LEONIDA_DLSS_NR` wins over the settings file there).
+pub fn ask(on: bool) {
+    ASKED.store(u32::from(on), Relaxed);
 }
 
-/// The folder NGX also looks for the DLL in (`LEONIDA_DLSS_NR_DIR`): none
-/// where neural rendering is not asked for.
-pub(crate) fn folder() -> Option<String> {
-    if !asked() {
-        return None;
+/// As the settings say; before they do, `LEONIDA_DLSS_NR=1`.
+pub(crate) fn asked() -> bool {
+    match ASKED.load(Relaxed) {
+        UNSET => {
+            let on = std::env::var("LEONIDA_DLSS_NR").is_ok_and(|v| v.trim() == "1");
+            // (An answer of the settings' meanwhile stands.)
+            let _ = ASKED.compare_exchange(UNSET, u32::from(on), Relaxed, Relaxed);
+            ASKED.load(Relaxed) == 1
+        }
+        v => v == 1,
     }
+}
+
+/// The folder NGX also looks for the DLL in (`LEONIDA_DLSS_NR_DIR`), whether
+/// or not neural rendering is on yet: NGX takes its folders once, at its
+/// init, and the menu may turn it on later.
+pub(crate) fn folder() -> Option<String> {
     std::env::var("LEONIDA_DLSS_NR_DIR").ok().filter(|d| !d.trim().is_empty())
 }
+
+/// The strengths' places in [`STRENGTHS`], for [`ask_strength`].
+pub const INTENSITY: usize = 0;
+/// Light and colour, overall and locally.
+pub const TONE: usize = 1;
+/// Surfaces and fine detail.
+pub const STRUCTURE: usize = 2;
+pub const SKIN: usize = 3;
+
+/// Each strength's variable and what it is where nothing is set.
+const STRENGTHS: [(&str, f32); 4] = [
+    ("LEONIDA_DLSS_NR_INTENSITY", 1.0),
+    ("LEONIDA_DLSS_NR_TONE", 0.5),
+    ("LEONIDA_DLSS_NR_STRUCTURE", 0.5),
+    ("LEONIDA_DLSS_NR_SKIN", 0.5),
+];
 
 /// How strongly the network changes the picture, 0 to 1 each.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Look {
-    /// `LEONIDA_DLSS_NR_INTENSITY`.
-    intensity: f32,
-    /// `LEONIDA_DLSS_NR_TONE`: light and colour, overall and locally.
-    tone: f32,
-    /// `LEONIDA_DLSS_NR_STRUCTURE`: surfaces and fine detail.
-    structure: f32,
-    /// `LEONIDA_DLSS_NR_SKIN`.
-    skin: f32,
+    /// By [`INTENSITY`], [`TONE`], [`STRUCTURE`] and [`SKIN`].
+    strengths: [f32; 4],
     /// `LEONIDA_DLSS_NR_STYLE`: one of NVIDIA's three; none: the DLL's own.
     style: Option<u32>,
 }
@@ -85,25 +112,95 @@ impl Look {
     /// From the variables' values (`value`, by name). The strengths are
     /// always given: the DLL's own are 0, with which it changes nothing.
     fn read(value: impl Fn(&str) -> Option<String>) -> Look {
-        let strength = |name: &str, default: f32| {
-            value(name)
-                .and_then(|v| v.trim().parse::<f32>().ok())
-                .filter(|v| v.is_finite())
-                .map_or(default, |v| v.clamp(0.0, 1.0))
-        };
         Look {
-            intensity: strength("LEONIDA_DLSS_NR_INTENSITY", 1.0),
-            tone: strength("LEONIDA_DLSS_NR_TONE", 0.5),
-            structure: strength("LEONIDA_DLSS_NR_STRUCTURE", 0.5),
-            skin: strength("LEONIDA_DLSS_NR_SKIN", 0.5),
+            strengths: STRENGTHS.map(|(name, default)| {
+                value(name)
+                    .and_then(|v| v.trim().parse::<f32>().ok())
+                    .filter(|v| v.is_finite())
+                    .map_or(default, |v| v.clamp(0.0, 1.0))
+            }),
             style: value("LEONIDA_DLSS_NR_STYLE").and_then(|v| v.trim().parse().ok()).filter(|v| *v < 3),
         }
     }
+
+    /// Strength `which` as asked; none, or no number: its default.
+    fn set(&mut self, which: usize, value: Option<f32>) {
+        self.strengths[which] =
+            value.filter(|v| v.is_finite()).map_or(STRENGTHS[which].1, |v| v.clamp(0.0, 1.0));
+    }
 }
 
-fn look() -> &'static Look {
-    static LOOK: OnceLock<Look> = OnceLock::new();
-    LOOK.get_or_init(|| Look::read(|name| std::env::var(name).ok()))
+/// The look the next evaluation takes: the variables' until the settings
+/// change it.
+static LOOK: Mutex<Option<Look>> = Mutex::new(None);
+
+fn with_look<T>(f: impl FnOnce(&mut Look) -> T) -> T {
+    let mut held = LOOK.lock().unwrap_or_else(|e| e.into_inner());
+    f(held.get_or_insert_with(|| Look::read(|name| std::env::var(name).ok())))
+}
+
+fn look() -> Look {
+    with_look(|l| *l)
+}
+
+/// Strength `which` ([`INTENSITY`]..[`SKIN`]), 0 to 1, from the next frame
+/// on; none: its default.
+pub fn ask_strength(which: usize, value: Option<f32>) {
+    with_look(|l| l.set(which, value));
+}
+
+/// One of NVIDIA's three looks, 0 to 2; none: the DLL's own.
+pub fn ask_style(style: Option<u32>) {
+    let style = style.filter(|v| *v < 3);
+    if with_look(|l| std::mem::replace(&mut l.style, style)) != style && style.is_none() {
+        // The feature's map keeps the style it was last given: made again,
+        // it starts from the DLL's own.
+        REMAKE.store(true, Relaxed);
+    }
+}
+
+/// The feature is made again at the next evaluation.
+static REMAKE: AtomicBool = AtomicBool::new(false);
+
+/// How neural rendering stands, for the F3 pill and panel and the menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Now {
+    Off,
+    /// The last upscaled frame went through the network.
+    Running,
+    /// On, and no frame has gone through it: DLSS does not upscale, or not yet.
+    Waiting,
+    /// On, and given up for this run.
+    Failed,
+}
+
+/// DLSS is the upscaler that answers ([`now`] asks nothing else of it).
+pub(crate) fn now(dlss_answers: bool) -> Now {
+    now_of(asked(), GIVEN_UP.get().is_some(), dlss_answers && LIVE.load(Relaxed) != 0)
+}
+
+fn now_of(asked: bool, given_up: bool, live: bool) -> Now {
+    match (asked, given_up, live) {
+        (false, ..) => Now::Off,
+        (_, true, _) => Now::Failed,
+        (_, _, true) => Now::Running,
+        _ => Now::Waiting,
+    }
+}
+
+/// 1 while the feature lives and its last evaluation was recorded.
+static LIVE: AtomicU32 = AtomicU32::new(0);
+
+/// For the settings menu: whether it runs, or why not.
+pub fn status() -> String {
+    use leonida_core::i18n::{format, text};
+    match now(crate::dlss::upscaler() == crate::dlss::DLSS) {
+        Now::Off => text("status.neural_off").to_owned(),
+        Now::Running => text("status.neural_active").to_owned(),
+        Now::Waiting if crate::dlss::upscaler() != crate::dlss::DLSS => text("status.neural_needs_dlss").to_owned(),
+        Now::Waiting => text("status.neural_next_frame").to_owned(),
+        Now::Failed => format("status.not_there", &[&GIVEN_UP.get().map_or("", String::as_str)]),
+    }
 }
 
 /// u0 the upscaled picture (read and written), u1 `shown`, u2 `reworked`;
@@ -304,11 +401,15 @@ impl Drop for Feature {
     }
 }
 
-static GIVEN_UP: OnceLock<()> = OnceLock::new();
+/// Why, once given up.
+static GIVEN_UP: OnceLock<String> = OnceLock::new();
 static FEATURE: Mutex<Option<Arc<Feature>>> = Mutex::new(None);
+/// [`FEATURE`] may hold one (read at each frame without its lock).
+static HELD: AtomicBool = AtomicBool::new(false);
 
 fn give_up(why: std::fmt::Arguments<'_>) {
-    if GIVEN_UP.set(()).is_ok() {
+    LIVE.store(0, Relaxed);
+    if GIVEN_UP.set(why.to_string()).is_ok() {
         tracing::warn!("DLSS NR: off for this run, the picture stays as DLSS made it: {why}");
     }
 }
@@ -430,6 +531,8 @@ fn make(ngx: &Ngx, device: &ID3D12Device, list: &HostList, output: [u32; 2]) -> 
     map.set_u32(c"DLSSNR.Height", output[1]);
     map.set_u32(c"DLSSNR.Hint.Render.Preset", 0);
     map.set_f32(c"DLSSNR.ScalingRatio", 1.0);
+    // Its card memory goes with it, at a new size or turned off in the menu.
+    map.set_i32(c"FreeMemOnReleaseFeature", 1);
     // Max quality. The DLL takes 2, 4 and 5 only: another fails the making.
     map.set_i32(c"PerfQualityValue", 2);
     let mut handle = std::ptr::null_mut();
@@ -467,10 +570,23 @@ fn make(ngx: &Ngx, device: &ID3D12Device, list: &HostList, output: [u32; 2]) -> 
     })
 }
 
+/// Turned off, or given up: the feature goes, with its card memory, once the
+/// lists that evaluated it have run (each holds a share).
+fn let_go() {
+    if !HELD.swap(false, Relaxed) {
+        return;
+    }
+    LIVE.store(0, Relaxed);
+    let old = FEATURE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    // Outside the lock: the last share releases the feature.
+    drop(old);
+}
+
 /// DLSS's evaluation was recorded into `list`: neural rendering behind it,
 /// over the same output, where it is asked for.
 pub(crate) fn record(ngx: &Ngx, list: &HostList, state: &mut crate::draw::State, inputs: &Inputs) {
     if !asked() || GIVEN_UP.get().is_some() {
+        let_go();
         return;
     }
     // Diagnostics: on and off in turn (`LEONIDA_AB=<s>,LEONIDA_DLSS_NR`).
@@ -491,9 +607,11 @@ pub(crate) fn record(ngx: &Ngx, list: &HostList, state: &mut crate::draw::State,
     let (feature, old) = {
         let mut slot = FEATURE.lock().unwrap_or_else(|e| e.into_inner());
         match slot.as_ref() {
-            Some(f) if f.output == size => (Some(f.clone()), None),
+            Some(f) if f.output == size && !REMAKE.load(Relaxed) => (Some(f.clone()), None),
             _ => {
                 let made = make(ngx, &host.device, list, size).map(Arc::new);
+                REMAKE.store(false, Relaxed);
+                HELD.store(made.is_some(), Relaxed);
                 (made.clone(), std::mem::replace(&mut *slot, made))
             }
         }
@@ -526,6 +644,7 @@ pub(crate) fn record(ngx: &Ngx, list: &HostList, state: &mut crate::draw::State,
     if succeeded(result) {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| tracing::info!("DLSS NR: first evaluation recorded"));
+        LIVE.store(1, Relaxed);
         passes.dispatch(&host.device, l, &passes.decode, pictures, size, inputs.hdr);
         writes_done(l);
     } else {
@@ -566,11 +685,11 @@ fn set_inputs(map: &Map, feature: &Feature, inputs: &Inputs) {
         map.set_u32(c"DLSSNR.Style", style);
     }
     let strengths: [(&CStr, f32); 5] = [
-        (c"DLSSNR.Intensity", look.intensity),
-        (c"DLSSNR.GlobalToneStrength", look.tone),
-        (c"DLSSNR.LocalToneStrength", look.tone),
-        (c"DLSSNR.LocalStructureStrength", look.structure),
-        (c"DLSSNR.SkinStructureStrength", look.skin),
+        (c"DLSSNR.Intensity", look.strengths[INTENSITY]),
+        (c"DLSSNR.GlobalToneStrength", look.strengths[TONE]),
+        (c"DLSSNR.LocalToneStrength", look.strengths[TONE]),
+        (c"DLSSNR.LocalStructureStrength", look.strengths[STRUCTURE]),
+        (c"DLSSNR.SkinStructureStrength", look.strengths[SKIN]),
     ];
     for (name, strength) in strengths {
         map.set_f32(name, strength);
@@ -579,12 +698,12 @@ fn set_inputs(map: &Map, feature: &Feature, inputs: &Inputs) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Look, PASSES};
+    use super::{INTENSITY, Look, Now, PASSES, SKIN, TONE, now_of};
 
     #[test]
     fn strengths_are_given_where_nothing_is_set_and_kept_in_range() {
         let unset = Look::read(|_| None);
-        assert_eq!(unset, Look { intensity: 1.0, tone: 0.5, structure: 0.5, skin: 0.5, style: None });
+        assert_eq!(unset, Look { strengths: [1.0, 0.5, 0.5, 0.5], style: None });
         let set = Look::read(|name| {
             Some(
                 match name {
@@ -597,8 +716,25 @@ mod tests {
                 .to_owned(),
             )
         });
-        assert_eq!(set, Look { intensity: 0.25, tone: 1.0, structure: 0.5, skin: 0.0, style: Some(2) });
+        assert_eq!(set, Look { strengths: [0.25, 1.0, 0.5, 0.0], style: Some(2) });
         assert_eq!(Look::read(|_| Some("3".to_owned())).style, None);
+    }
+
+    #[test]
+    fn a_strength_of_the_menu_is_kept_in_range_and_default_goes_back() {
+        let mut look = Look::read(|_| Some("0.25".to_owned()));
+        look.set(TONE, Some(3.0));
+        look.set(SKIN, Some(f32::NAN));
+        look.set(INTENSITY, None);
+        assert_eq!(look.strengths, [1.0, 1.0, 0.25, 0.5]);
+    }
+
+    #[test]
+    fn it_runs_only_once_a_frame_went_through_the_network() {
+        assert_eq!(now_of(false, true, true), Now::Off);
+        assert_eq!(now_of(true, true, true), Now::Failed);
+        assert_eq!(now_of(true, false, false), Now::Waiting);
+        assert_eq!(now_of(true, false, true), Now::Running);
     }
 
     /// With the system's compiler, as at the first dispatch.

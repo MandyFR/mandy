@@ -82,8 +82,30 @@ pub fn system() -> Option<Lang> {
     None
 }
 
-/// The language of this run, picked once.
+/// The host's language now, by its tag (`fr`, `pt-BR`).
+pub type HostLanguage = fn() -> &'static str;
+
+static HOST_LANGUAGE: OnceLock<HostLanguage> = OnceLock::new();
+
+/// Takes the host's language, which its settings menu may change while the
+/// game runs: [`current`] follows it from then on. The first call wins; false
+/// when one was already set.
+pub fn set_host_language(language: HostLanguage) -> bool {
+    HOST_LANGUAGE.set(language).is_ok()
+}
+
+/// The language of a host's tag, by its primary part; English for one the
+/// table has no column for.
+fn of_tag(tag: &str) -> Lang {
+    Lang::from_code(tag.split(['-', '_']).next().unwrap_or_default()).unwrap_or(Lang::En)
+}
+
+/// The language to show now: the host's ([`set_host_language`]); without one,
+/// this run's, picked once.
 pub fn current() -> Lang {
+    if let Some(language) = HOST_LANGUAGE.get() {
+        return of_tag(language());
+    }
     static LANG: OnceLock<Lang> = OnceLock::new();
     *LANG.get_or_init(|| pick(std::env::var("LEONIDA_LANGUAGE").ok().as_deref(), system()))
 }
@@ -122,8 +144,8 @@ static HOST: OnceLock<HostLookup> = OnceLock::new();
 /// Takes the host's catalog for the menu's own words ([`WORDS`]). From then on
 /// these words follow the host's language (which may change while the game
 /// runs), not `LEONIDA_LANGUAGE` nor the crate's table; every other text
-/// (the F3 panel's) is translated as before, in the language its caller
-/// passes. The first call wins; false when a lookup was already set.
+/// (the F3 panel's) is translated from the crate's table, in the language its
+/// caller passes ([`current`]). The first call wins; false when a lookup was already set.
 pub fn set_host(lookup: HostLookup) -> bool {
     HOST.set(lookup).is_ok()
 }
@@ -157,7 +179,7 @@ pub fn tr_in(lang: Lang, english: &str) -> &str {
     }
 }
 
-/// `english` in this run's language.
+/// `english` in the language shown now ([`current`]).
 pub fn tr(english: &str) -> &str {
     tr_in(current(), english)
 }
@@ -201,6 +223,31 @@ mod tests {
         );
         assert_eq!(Lang::from_windows(0x0407), Some(Lang::De));
         assert_eq!(Lang::from_windows(0x0410), None, "Italian: not translated");
+    }
+
+    #[test]
+    fn the_hosts_language_is_followed_as_it_changes() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        assert_eq!(
+            ["fr", "pt-BR", "de", "es", "en", "zh-CN", "pl", ""].map(of_tag),
+            [
+                Lang::Fr,
+                Lang::Pt,
+                Lang::De,
+                Lang::Es,
+                Lang::En,
+                Lang::En,
+                Lang::En,
+                Lang::En
+            ]
+        );
+        static NOW: AtomicUsize = AtomicUsize::new(0);
+        assert!(set_host_language(|| ["fr", "en", "de"][NOW.load(Relaxed)]));
+        assert_eq!(tr("ready"), tr_in(Lang::Fr, "ready"));
+        NOW.store(1, Relaxed);
+        assert_eq!(tr("ready"), "ready");
+        NOW.store(2, Relaxed);
+        assert_eq!(current(), Lang::De);
     }
 
     #[test]
