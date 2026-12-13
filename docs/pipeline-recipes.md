@@ -20,8 +20,8 @@ itself before the title whenever it is due, whatever started `leonida.exe`:
    `crates/leonida-gpu/src/pipeline/blobs.rs`);
 4. notes the list as done in `recipes-done.txt`, then the title starts.
 
-It is required: nothing skips it. Measured on this version with an empty cache: about 6 minutes on an RTX 3090 PC,
-about 92 minutes on an RTX 4060 with a 6-core Ryzen 5 3600; the processor sets most of the time.
+It is required: nothing skips it. Measured on this version with an empty cache: about 22 minutes on an RTX 3090 with an
+i9-13900K, about 92 minutes on an RTX 4060 with a 6-core Ryzen 5 3600; the processor sets most of the time.
 
 ## When it runs again
 
