@@ -750,7 +750,7 @@ describe('the Upscaling callout', () => {
       ['frame_generator', 'dlss'],
       ['reflex', 'on'],
     ])
-    expect(setLaunch).toHaveBeenCalledWith('useMfgUnlocker', true)
+    expect(setLaunch).not.toHaveBeenCalledWith('useMfgUnlocker', true)
     expect(within(rowOf('Upscaler')).getByRole('radio', { name: 'DLSS' })).toBeChecked()
   })
 
@@ -769,7 +769,7 @@ describe('the Upscaling callout', () => {
     expect(setLaunch).not.toHaveBeenCalled()
   })
 
-  test('on an RTX 4070 Laptop 8 GB it is the same DLSS setup with the MFG Unlocker, set on the click only', async () => {
+  test('on an RTX 4070 Laptop 8 GB it is the same DLSS setup, set on the click only, and the MFG Unlocker stays off', async () => {
     const setLaunch = vi.fn()
     await open({ tab: /^Upscaling/, gpu: 'NVIDIA GeForce RTX 4070 Laptop GPU' })
     expect(await screen.findByText('Best setup for NVIDIA GeForce RTX 4070 Laptop GPU:')).toBeInTheDocument()
@@ -778,7 +778,7 @@ describe('the Upscaling callout', () => {
     expect(setValue).not.toHaveBeenCalled()
     expect(setLaunch).not.toHaveBeenCalled()
     await userEvent.setup().click(screen.getByRole('button', { name: 'Apply' }))
-    expect(setLaunch.mock.calls).toEqual([['useMfgUnlocker', true]])
+    expect(setLaunch).not.toHaveBeenCalled()
     expect(setValue.mock.calls).toEqual([
       ['upscaler', 'dlss'],
       ['upscaler_mode', 'quality'],

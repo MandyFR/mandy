@@ -45,12 +45,12 @@
   }
 
   /**
-   * The legacy `applyBestPreset`, on a click only: the MFG Unlocker, DLSS Quality, DLSS frame generation 2× and Reflex on
-   * NVIDIA; FSR Quality and FSR frame generation 2× elsewhere.
+   * The legacy `applyBestPreset`, on a click only: DLSS Quality, DLSS frame generation 2× and Reflex on NVIDIA; FSR
+   * Quality and FSR frame generation 2× elsewhere. The MFG Unlocker stays as the player set it (its own row in Settings):
+   * it serves RTX 20 and 30 cards only, and turning it off later must not take the frame generation with it.
    */
   function apply(): void {
     if (nvidia) {
-      settings.setLaunch('useMfgUnlocker', true)
       settings.setValue('upscaler', 'dlss')
       settings.setValue('upscaler_mode', 'quality')
       settings.setValue('frame_generation', '2x')
