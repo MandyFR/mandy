@@ -2061,10 +2061,6 @@ mod device_barrier_tests {
     use windows::Win32::Graphics::Dxgi::*;
     use windows::core::Interface;
 
-    /// The debug layer's hint that a list sent holds barriers and nothing else
-    /// (`D3D12_MESSAGE_ID` 1356): not a fault of the barriers, and the lists here hold copies too.
-    const ONLY_BARRIERS: i32 = 1356;
-
     /// A buffer of 256 bytes in the card's memory, in the common state.
     fn small_buffer(device: &ID3D12Device) -> ID3D12Resource {
         use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -2148,16 +2144,6 @@ mod device_barrier_tests {
         }
     }
 
-    /// A message the debug layer may say of the lists here that is no fault of the barriers
-    /// under test: the hint that a list holds barriers alone ([`ONLY_BARRIERS`]; the lists here
-    /// hold copies too), and, for the [`FULL`] case, the warning the specification says the layer
-    /// gives for AccessBefore COMMON (`D3D12EnhancedBarriers.md`, "Debug Layer"). Its ID is not
-    /// known here (no debug layer on the machine this was written on): it is told by its text,
-    /// and every message is printed so that it can be pinned.
-    fn allowed(message: &(i32, i32, String), full: bool) -> bool {
-        message.1 == ONLY_BARRIERS || (full && message.0 == 2 && message.2.contains("COMMON"))
-    }
-
     /// Global barriers whose SyncAfter is NON_PIXEL_SHADING alone, with AccessAfter
     /// SHADER_RESOURCE and CONSTANT_BUFFER (what `Read::widen_with` makes of the title's
     /// SHADER_RESOURCE behind it with bit 1; ALL_SHADING as a reference), and a legacy UAV barrier
@@ -2165,10 +2151,11 @@ mod device_barrier_tests {
     /// `buffer_wait`), each between copies, close and run with the device left, on the default
     /// adapter and on WARP. Where Windows has the debug layer (Graphics Tools) the test turns it on,
     /// in a process of its own (it removes the devices a process made before it, as
-    /// `descriptor::host`'s test of null views says), and the layer says no corruption, error or
-    /// warning of them but the [`allowed`] ones. Without the layer only the runtime's own checks
-    /// run: a pair a global barrier may not have (DEPTH_STENCIL_WRITE before, SHADER_RESOURCE
-    /// after) does not close.
+    /// `descriptor::host`'s test of null views says), and the layer says nothing of them, at any
+    /// severity (measured with the layer on an RTX 4060 and WARP: no message, not even a hint).
+    /// A pair a global barrier may not have (DEPTH_STENCIL_WRITE before, SHADER_RESOURCE after)
+    /// does not close, and the layer, where it runs, calls it an error (its id 1331 there).
+    /// Without the layer only the runtime's own checks run.
     #[test]
     #[ignore = "requires D3D12 (device test); the debug layer where Windows has it"]
     fn shading_syncs_with_constant_buffer_reads_close_and_run_on_the_device() {
@@ -2228,16 +2215,16 @@ mod device_barrier_tests {
                     .is_ok()
                     && options.EnhancedBarriersSupported.as_bool();
                 assert!(enhanced, "{backend}: no enhanced barriers");
-                for (name, globals, full) in &cases {
-                    let (said, closed, ran) = barriers_said(&device, globals, *full);
+                for (name, globals, uav_first) in &cases {
+                    let (said, closed, ran) = barriers_said(&device, globals, *uav_first);
                     eprintln!("{backend}, {name}: closed {closed}, ran {ran}, said {said:?}");
-                    // (Severity 0, 1, 2: corruption, error, warning.)
-                    let faults: Vec<_> = said.iter().filter(|m| m.0 <= 2 && !allowed(m, *full)).collect();
-                    assert!(closed && ran && faults.is_empty(), "{backend}, {name}: {faults:?} of {said:?}");
+                    assert!(closed && ran && said.is_empty(), "{backend}, {name}: closed {closed}, ran {ran}, said {said:?}");
                 }
                 let (said, closed, _) = barriers_said(&device, &[refused], false);
                 eprintln!("{backend}, a refused pair (control): closed {closed}, said {said:?}");
                 assert!(!closed, "{backend}: a pair no global barrier may have closed");
+                // (Severity 0, 1: corruption, error.)
+                assert!(!layer || said.iter().any(|m| m.0 <= 1), "{backend}: the layer let a refused pair pass: {said:?}");
                 ran += 1;
             }
         }
