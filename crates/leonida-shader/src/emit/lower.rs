@@ -1389,6 +1389,25 @@ thread_local! {
     static LIVE_QUADS: std::cell::Cell<[u32; 2]> = const { std::cell::Cell::new([0; 2]) };
 }
 
+// amd-only: begin
+thread_local! {
+    /// See [`with_kills_going_on`].
+    static KILLS_GO_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with every lane of a pixel program going on past its kills
+/// ([`super::amd::KILLS_GO_ON`]): [`Lower::quad_live`] is true everywhere, so no lane asks
+/// its quad and none leaves at a kill; the killed lanes run on to the export, which
+/// discards them. The lanes of a quad with no live lane run on too, where the console's
+/// are out of EXEC (as at a kill inside a per-lane branch, which goes so already).
+pub(super) fn with_kills_going_on<R>(f: impl FnOnce() -> R) -> R {
+    let was = KILLS_GO_ON.replace(true);
+    let r = f();
+    KILLS_GO_ON.set(was);
+    r
+}
+
+// amd-only: end
 /// The kills of the lowerings on this thread since the last call whose branch a lane takes
 /// by its quad ([`Lower::quad_live`]): those whose quads with no live lane leave there, and
 /// those whose lanes all go on (the kill sits where a quad's lanes may be apart).
@@ -2046,6 +2065,31 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
 /// a wait for the group with a shared-memory fence.
 const MEETING_MODE: u32 = 1 | 8;
 
+// amd-only: begin
+/// `dx.op.barrier`'s mode for a fence of device memory (UAVs, global), no wait for the group.
+const DEVICE_FENCE_MODE: u32 = 2;
+
+/// Whether the instruction `name` gets a device memory fence before it
+/// ([`super::amd::BVH_FENCES`], `on`): a buffer or global atomic of the structure builder
+/// (`builder`: a program of a spilled user-data table).
+fn fence_before_atomic(name: &str, builder: bool, on: bool) -> bool {
+    on && builder && (name.starts_with("buffer_atomic") || name.starts_with("global_atomic"))
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_structure_builders_atomics_get_a_fence_and_only_with_the_form() {
+    for atomic in ["buffer_atomic_add", "global_atomic_cmpswap", "buffer_atomic_umax_x2"] {
+        assert!(fence_before_atomic(atomic, true, true), "{atomic}");
+        assert!(!fence_before_atomic(atomic, false, true), "{atomic}");
+        assert!(!fence_before_atomic(atomic, true, false), "{atomic}");
+    }
+    for other in ["buffer_store_dword", "global_load_dword", "ds_add_u32", "image_atomic_add"] {
+        assert!(!fence_before_atomic(other, true, true), "{other}");
+    }
+}
+
+// amd-only: end
 /// LDS accesses of a console wave run as two host waves, where some sit in blocks that only
 /// some lanes run (`all` is [`all_lane_blocks`]): per IR block, whether the host waves meet (a
 /// group barrier) at its start and before its exit. `None` if barriers cannot keep the
@@ -2634,6 +2678,13 @@ pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+// amd-only: begin
+/// Whether this thread lowers for lane pairs ([`with_lane_pairs`]).
+pub(super) fn in_lane_pairs() -> bool {
+    LANE_PAIRS.get()
+}
+
+// amd-only: end
 /// Runs `f` with console wave64 compute programs lowered as for a host of 64-lane waves and
 /// then rewritten so that every host thread carries console lanes `n` and `n + 32`
 /// ([`super::shader::Shader::pair_lanes`]): a host wave of 32 then is a whole console wave.
@@ -2681,6 +2732,20 @@ pub(super) fn lane_reads(p: &Program, stage: HwStage, wave64: bool) -> [usize; 3
     n
 }
 
+// amd-only: begin
+/// Whether a compute program of these instructions hands data from thread to thread
+/// through views ([`super::amd::COHERENT_VIEWS`]): it has a group barrier, a view read
+/// and a view write or atomic (buffer or image instructions).
+fn hands_over_views<'a>(insts: impl Iterator<Item = &'a Inst> + Clone) -> bool {
+    let view = |i: &Inst| matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. });
+    let mut all = insts;
+    let barrier = all.clone().any(|i| i.name() == "s_barrier");
+    let read = all.clone().any(|i| view(i) && i.name().contains("load"));
+    let write = all.any(|i| view(i) && (i.name().contains("store") || i.name().contains("atomic")));
+    barrier && read && write
+}
+
+// amd-only: end
 /// Whether lowering uses the forms for an adapter limited to 32 lanes.
 pub fn host_uses_wave32() -> bool {
     // (lane pairs: lowered for waves of 64, which the pairing then makes of the host's)
@@ -2691,9 +2756,37 @@ pub fn host_uses_wave32() -> bool {
     if let Some(wave32) = TEST_HOST_WAVE32.get() {
         return wave32;
     }
+    // amd-only: begin
+    if FORCED_WAVE32.get() {
+        return true;
+    }
+    // amd-only: end
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
 }
 
+// amd-only: begin
+thread_local! {
+    /// See [`with_forced_wave32`].
+    static FORCED_WAVE32: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the host's widest waves are 64 lanes (an RDNA card, which runs waves of 32 too).
+pub(super) fn host_runs_wave64() -> bool {
+    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 64
+}
+
+/// Runs `f` (a program's whole translation, its IR included) with the forms of a host of
+/// 32-lane waves ([`host_uses_wave32`]), on a host that runs waves of 64 and of 32
+/// ([`super::amd::WAVE32_RETRY`]). A compute program translated so declares the wave
+/// size it needs (`WaveSize(32)`) where its lanes matter, as on a 32-lane host.
+pub(super) fn with_forced_wave32<R>(f: impl FnOnce() -> R) -> R {
+    let was = FORCED_WAVE32.replace(true);
+    let r = f();
+    FORCED_WAVE32.set(was);
+    r
+}
+
+// amd-only: end
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     let ops: Vec<&Operand> = match &i.fields {
@@ -2946,6 +3039,11 @@ impl<'a> Lower<'a> {
         }
         s.ordered_views = super::by_hash::current_lowering().ordered_views;
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+        // amd-only: begin
+        if matches!(x.native.stage, HwStage::Cs) && super::amd::COHERENT_VIEWS.on() {
+            s.coherent_views = hands_over_views(insts());
+        }
+        // amd-only: end
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
@@ -6944,6 +7042,15 @@ impl<'a> Lower<'a> {
         if !self.s.pixel || at != Some(self.cur_ir) {
             return Ok(t);
         }
+        // amd-only: begin
+        if KILLS_GO_ON.get() {
+            // ([`with_kills_going_on`]: every lane goes on, none asks its quad)
+            if self.quad_live_on.insert(v) {
+                LIVE_QUADS.with(|n| n.set([n.get()[0], n.get()[1] + 1]));
+            }
+            return Ok(t);
+        }
+        // amd-only: end
         let whole = self.quad_whole.get_or_insert_with(|| quad_blocks(self.x.st));
         let live = self.x.st.masks.get(&v).copied();
         let (true, Some(live)) = (whole.as_ref().is_some_and(|w| w[self.cur_ir]), live) else {
@@ -7761,6 +7868,14 @@ impl<'a> Lower<'a> {
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         }
+        // amd-only: begin
+        if fence_before_atomic(name, crate::spill::is_spilled(self.x.native), super::amd::BVH_FENCES.on()) {
+            // the structure builder's writes before its atomic, seen by every group first
+            let mode = self.s.m.i32(DEVICE_FENCE_MODE);
+            let void = self.s.t.void;
+            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        }
+        // amd-only: end
         if let Some(live) = live {
             let r = match &inst.fields {
                 Fields::Image { .. } if name.starts_with("image_bvh") => {
@@ -16801,6 +16916,29 @@ mod int_image_load_tests {
         emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), body)
     }
 
+    // amd-only: begin
+    /// [`emit_image_load_cs`] on a host that is AMD's (`amd`) or not.
+    fn emit_image_load_cs_on(amd: bool, body: &[u32]) -> Vec<u8> {
+        crate::emit::amd::TEST_HOST_AMD.set(Some(amd));
+        let dxil = emit_image_load_cs(body);
+        crate::emit::amd::TEST_HOST_AMD.set(None);
+        dxil
+    }
+
+    /// A compute program that reads a view, meets at a group barrier and writes a view gets
+    /// globally coherent UAVs on an AMD host (`amd::COHERENT_VIEWS`): its DXIL is another
+    /// host's but for them. Without the barrier it is the same on both hosts.
+    #[test]
+    fn coherent_views_on_an_amd_host_only_for_programs_that_meet() {
+        const S_BARRIER: u32 = 0xBF8A_0000;
+        if crate::emit::amd::COHERENT_VIEWS.asked().is_some() {
+            return; // (the switch set where the tests run decides for both hosts)
+        }
+        assert_ne!(emit_image_load_cs_on(true, &[S_BARRIER]), emit_image_load_cs_on(false, &[S_BARRIER]));
+        assert_eq!(emit_image_load_cs_on(true, &[]), emit_image_load_cs_on(false, &[]));
+    }
+
+    // amd-only: end
     /// Calls `record` with the enclosing block's id, the code and the operands of
     /// every record of a DXIL bitcode stream produced by `emit::bitcode::Module`
     /// (unabbreviated LLVM 3.7 records).

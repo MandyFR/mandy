@@ -315,7 +315,11 @@ pub(crate) fn probe_view_limit() {
             made.is_ok()
         };
         let missing_wide_variants = crate::shader_replace::missing_wide_variants();
-        let views = if missing_wide_variants == 0 && fits(UNCAPPED_VIEWS) {
+        let large = large_heap_tried(
+            leonida_shader::emit::host_amd(),
+            leonida_shader::emit::amd::switch_word(std::env::var("LEONIDA_UNCAPPED_VIEWS").ok().as_deref()),
+        );
+        let views = if large && missing_wide_variants == 0 && fits(UNCAPPED_VIEWS) {
             UNCAPPED_VIEWS
         } else {
             PORTABLE_VIEWS
@@ -335,6 +339,16 @@ pub(crate) fn probe_view_limit() {
         );
         leonida_shader::emit::set_view_title_limit(end);
     });
+}
+
+/// Whether [`probe_view_limit`] tries the large view heap ([`UNCAPPED_VIEWS`]) on a host
+/// that is AMD's (`amd`) or not, `LEONIDA_UNCAPPED_VIEWS` saying `asked`. Not on an AMD
+/// card unless asked (`1`): there the larger heap's translations made AMD's compiler
+/// (`amdxc64.dll`) fault on the ray tracing resolve programs, other ports found, and the
+/// portable heap of [`PORTABLE_VIEWS`] is the one every host can take. `0` keeps the
+/// portable heap on any card. Another card probes as before.
+fn large_heap_tried(amd: bool, asked: Option<bool>) -> bool {
+    asked.unwrap_or(!amd)
 }
 
 /// The dynamic slots of a view heap: single slots a list takes for a constant view or a view that is not
@@ -4453,6 +4467,17 @@ fn give_back<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An AMD card keeps the portable view heap unless `LEONIDA_UNCAPPED_VIEWS=1`; another
+    /// card probes the large one as before; `0` keeps the portable heap anywhere.
+    #[test]
+    fn the_large_view_heap_is_not_tried_on_amd_unless_asked() {
+        assert!(!large_heap_tried(true, None));
+        assert!(large_heap_tried(true, Some(true)));
+        assert!(large_heap_tried(false, None));
+        assert!(!large_heap_tried(false, Some(false)));
+        assert!(!large_heap_tried(true, Some(false)));
+    }
 
     #[test]
     fn only_a_view_the_title_made_empty_has_no_elements_on_the_host() {

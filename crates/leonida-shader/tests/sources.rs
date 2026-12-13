@@ -72,7 +72,7 @@ fn sources_holds_every_source_but_the_data_entries_once() {
     let mut files = Vec::new();
     rust_files(&src, &mut files);
     files.sort();
-    let core = leonida_shader::sources();
+    let core = leonida_shader::all_sources();
     let scoped = leonida_shader::scoped_sources();
     let aux = leonida_shader::aux_sources();
     let mut code = 0;
@@ -303,7 +303,7 @@ fn only_modules_declared_for_tests_are_left_out() {
     for name in ["emit/lower.rs", "emit/mod.rs", "lib.rs", "emit/bitcode/opt.rs"] {
         assert!(!test_only(&src, name), "{name}");
     }
-    let sources = leonida_shader::sources();
+    let sources = leonida_shader::all_sources();
     let tests = std::fs::read_to_string(src.join("emit/buffer_tests.rs")).unwrap();
     assert!(!sources.iter().any(|s| *s == tests), "buffer tests in the translator's key");
 }

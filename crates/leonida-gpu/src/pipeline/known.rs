@@ -615,9 +615,12 @@ pub fn interrupted(why: &str) -> bool {
 /// What a driver's cached pipelines depend on besides the title's: the
 /// translator with its settings, and the driver.
 pub fn fingerprint() -> String {
+    // The host first: whether it is an AMD card is part of the translation's key
+    // (`leonida_shader::emit::amd::key_sources`), known once the host is made.
+    let host = crate::host::host();
     let mut h = blake3::Hasher::new();
     h.update(&crate::shader_cache::translation());
-    if let Some(host) = crate::host::host() {
+    if let Some(host) = host {
         h.update(&host.driver().to_le_bytes());
     }
     h.finalize().to_hex()[..16].to_owned()

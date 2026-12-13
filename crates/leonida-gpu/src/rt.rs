@@ -1282,9 +1282,60 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         count(hash, P_BOUND_HOST);
         return Some((s.gpu, array));
     }
+    // A top level in the title's structure memory that no build has made yet: on an AMD
+    // card the dispatch is dropped until one has ([`drop_unbuilt`]), not given the empty one.
+    if drop_unbuilt()
+        && let Some(t) = title.filter(|&t| t != 0 && in_structure_memory(t))
+    {
+        count(hash, P_DROPPED);
+        said_dropped(hash, t, "its top level lies in the title's structure memory and is not built yet");
+        return None;
+    }
     list.keep(&ready.empty);
     count(hash, P_BOUND_EMPTY);
     Some((ready.empty_gpu, pool))
+}
+
+/// Whether `at` lies in a block of the title's structure memory ([`BLOCKS`]): where the
+/// title's top levels are built, built yet or not.
+fn in_structure_memory(at: u64) -> bool {
+    let b = blocks();
+    b.by_gpu.range(..=at).next_back().is_some_and(|(&gpu, block)| at - gpu < block.width)
+}
+
+/// Whether a ray query dispatch whose structures nothing has built is dropped rather than
+/// run: one over a top level of the title's structure memory not built yet ([`structure`]),
+/// and one that walks the console's structures, which nothing builds ([`walks_unbuilt`]).
+/// On an AMD card by default: there such a dispatch (the empty top level traced while the
+/// title's first builds were not recorded yet, with a cold driver cache, or a walk of node
+/// memory no build writes) could run without end and remove the device (`0x887A0006`), other
+/// ports found. Elsewhere it runs as before: the empty top level, or the walks. Ray tracing
+/// stays on either way: only those dispatches wait, and what they would trace is not there.
+/// `LEONIDA_DROP_UNBUILT_RT` `0` or `1` says otherwise on any card.
+fn drop_unbuilt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        leonida_shader::emit::amd::form_on(
+            leonida_shader::emit::amd::switch_word(std::env::var("LEONIDA_DROP_UNBUILT_RT").ok().as_deref()),
+            leonida_shader::emit::host_amd(),
+        )
+    })
+}
+
+/// A dispatch of the program `hash` dropped by [`drop_unbuilt`] (over the top level `title`,
+/// 0 for walks): said once per program.
+fn said_dropped(hash: &str, title: u64, why: &str) {
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|h| h == hash) {
+        said.push(hash.to_owned());
+        tracing::warn!(
+            hash,
+            title = format_args!("{title:#x}"),
+            why,
+            "host ray tracing: a dispatch over structures nothing has built is dropped (LEONIDA_DROP_UNBUILT_RT=0 runs it)"
+        );
+    }
 }
 
 // ---- the prebuilt structures' buffers ----
@@ -2006,8 +2057,13 @@ pub(crate) fn walks_bound(hash: &str) {
 /// nor replaced, whose walks read title memory where nothing
 /// builds a structure. The first of each program is said once; diagnostics builds count the
 /// dispatches by program for the report.
-pub(crate) fn walks_unbuilt(hash: &str) {
-    {
+///
+/// False: the dispatch is dropped ([`drop_unbuilt`]), on an AMD card by default.
+pub(crate) fn walks_unbuilt(hash: &str) -> bool {
+    let run = !drop_unbuilt();
+    if !run {
+        said_dropped(hash, 0, "it walks the console's structures, which nothing builds");
+    } else {
         static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if !said.iter().any(|h| h == hash) {
@@ -2026,6 +2082,7 @@ pub(crate) fn walks_unbuilt(hash: &str) {
             None => u.push((hash.to_owned(), 1)),
         }
     }
+    run
 }
 
 /// [`walks_unbuilt`]'s dispatches since the last report: program, count.

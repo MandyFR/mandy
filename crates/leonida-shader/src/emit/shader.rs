@@ -498,6 +498,10 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
+    // amd-only: begin
+    /// Every UAV heap handle is globally coherent (`super::amd::COHERENT_VIEWS`).
+    pub coherent_views: bool,
+    // amd-only: end
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -587,6 +591,9 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             ordered_views: false,
+            // amd-only: begin
+            coherent_views: false,
+            // amd-only: end
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -903,6 +910,23 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        // amd-only: begin
+        // a pixel program's index alike in every lane, not a constant: read from the first
+        // lane, on an AMD host (`super::amd::HEAP_FIRST_LANE`)
+        let index = if super::amd::first_lane_index(
+            self.pixel,
+            nonuniform,
+            self.m.int_value(index).is_some(),
+            super::lower::in_lane_pairs(),
+            super::amd::HEAP_FIRST_LANE.on(),
+        ) {
+            self.flags |= flags::WAVE_OPS;
+            let i32t = self.t.i32;
+            self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index])
+        } else {
+            index
+        };
+        // amd-only: end
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
@@ -947,6 +971,10 @@ impl Shader {
         } else {
             props.0
         };
+        // amd-only: begin
+        // a UAV of a program of coherent views: globally coherent (bit 14)
+        let props0 = if self.coherent_views && props0 & 0x1000 != 0 { props0 | 0x4000 } else { props0 };
+        // amd-only: end
         self.annotate(block, h, props0, props.1)
     }
 

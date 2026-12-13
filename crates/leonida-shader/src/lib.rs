@@ -65,11 +65,23 @@ pub(crate) const SCOPED_COUNTED: &str = include_str!("emit/counted.rs");
 ///   program inside [`emit::rules_for`].
 /// - Auxiliary/test/non-translator sources ([`aux_sources`]): never executed
 ///   by [`emit::translate`] or [`emit::translate_quad_masked`].
+// amd-only: begin
 pub fn sources() -> &'static [&'static str] {
+    emit::amd::key_sources(all_sources())
+}
+
+/// The translator's core sources as they are on disk, AMD forms included ([`sources`] gives
+/// the text the translation cache's key takes of them, `emit::amd::key_sources`).
+pub fn all_sources() -> &'static [&'static str] {
+// amd-only: end
+// amd-key: pub fn sources() -> &'static [&'static str] {
     &[
         include_str!("bvh.rs"),
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),
+        // amd-only: begin
+        include_str!("emit/amd.rs"),
+        // amd-only: end
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/by_hash.rs"),
