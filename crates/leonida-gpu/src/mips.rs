@@ -2153,6 +2153,13 @@ fn compact_mode() -> Compact {
     })
 }
 
+/// Whether `LEONIDA_TEX_COMPACT` asks for the compaction: with it off,
+/// nothing of it runs nor is counted (the heaps' account included,
+/// `crate::texheap`).
+pub(crate) fn compaction_on() -> bool {
+    compact_mode() != Compact::Off
+}
+
 fn parse_compact(word: Option<&str>) -> Compact {
     match word.map(str::to_ascii_lowercase).as_deref() {
         Some("1" | "on" | "true" | "yes") => Compact::Near,
@@ -2326,25 +2333,25 @@ fn movable(store: &Store, g: &Moving) -> bool {
 }
 
 /// The budget's line's part on the registry's textures (how much of them
-/// a compaction can move) and on the compaction since the start.
+/// a compaction can move) and on the compaction since the start; empty
+/// with it off (the line as before it).
 pub(crate) fn compaction_line() -> String {
+    let mode = compact_mode();
+    if mode == Compact::Off {
+        return String::new();
+    }
     let mb = |b: u64| b >> 20;
     let [all, all_bytes, handles, handle_bytes] = crate::texevents::alive();
     let c: [u64; 5] = std::array::from_fn(|i| COMPACTED[i].load(Relaxed));
-    let mode = compact_mode();
-    let compaction = if mode == Compact::Off {
-        "the compaction off (LEONIDA_TEX_COMPACT)".to_owned()
-    } else {
-        format!(
-            "the compaction ({mode:?}) since the start: {} passes, {} textures moved ({} MB), {} kept textures \
-             dropped from sparse heaps, {} moves refused for room",
-            c[0],
-            c[1],
-            mb(c[2]),
-            c[3],
-            c[4]
-        )
-    };
+    let compaction = format!(
+        "the compaction ({mode:?}) since the start: {} passes, {} textures moved ({} MB), {} kept textures \
+         dropped from sparse heaps, {} moves refused for room",
+        c[0],
+        c[1],
+        mb(c[2]),
+        c[3],
+        c[4]
+    );
     format!(
         "; the registry's textures alive {all} ({} MB), of them the mip handles' {handles} ({} MB); {compaction}",
         mb(all_bytes),

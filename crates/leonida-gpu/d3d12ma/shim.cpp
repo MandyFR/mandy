@@ -20,8 +20,10 @@
 // hundreds of megabytes free (a drive as a Series S: 12 heaps made so with 600 to 870 MB free).
 //
 // The piece is the texture's private data, so it goes back to the allocator when the host destroys
-// the texture, whoever held it last. It is held through a `Held` of this file's, which keeps the bytes
-// each heap of the pools has taken: a heap goes back to the system only once it is empty, and the
+// the texture, whoever held it last. With the account (`ACCOUNT`, asked only with
+// `LEONIDA_TEX_COMPACT`) it is held through a `Held` of this file's, which keeps the bytes each heap
+// of the pools has taken; without it the piece itself is the private data, and nothing of the account
+// is made, locked or read (`Heaps::touches` stays 0): a heap goes back to the system only once it is empty, and the
 // title's streaming leaves most heaps holding a few textures each (a drive at 4K output on a card of
 // 8 GB: 21 heaps of 64 MB holding 440 to 500 MB, 700 to 900 MB of them free while the card was past
 // its budget). `leonida_d3d12ma_pools` says how full the heaps are, `leonida_d3d12ma_sparse` lists
@@ -56,6 +58,8 @@ extern std::atomic<UINT64> g_LeonidaNarrowed;
 // `leonida_d3d12ma_create`'s flags (`texheap.rs`).
 static const UINT32 INFO_CACHE = 1;
 static const UINT32 NARROW_SEARCH = 2;
+// The account of the bytes each heap holds (`Held`), for the compaction (`LEONIDA_TEX_COMPACT`).
+static const UINT32 ACCOUNT = 4;
 
 // A resource description as a key of the answers kept (`allocation_info`): each of its fields in
 // words of its own, so two descriptions are one key only when every field is the same.
@@ -111,10 +115,49 @@ struct Heaps {
     // [0] textures that are no targets, [1] targets, [2] textures placed on 4 KiB (no targets).
     D3D12MA::Pool* pools[3];
     UINT64 block;
-    // The pools' heaps that hold a piece, by heap (`Held`).
+    // With `ACCOUNT`: the pools' heaps that hold a piece, by heap (`Held`). Without it, never
+    // touched.
+    bool account = false;
     std::mutex lock;
     std::unordered_map<ID3D12Heap*, Taken> taken;
+    // Every use of the account (a piece counted or let go, a listing, a heap asked): 0 without it
+    // (the layer's tests read it).
+    std::atomic<UINT64> touches{0};
 };
+
+// Adds a piece of `bytes` in `heap` (of pool `pool`) to the account: whether it is counted. Nothing
+// without the account, for a heap of its own (`pool` -1), or where the map could not take it.
+static bool account_add(Heaps* heaps, ID3D12Heap* heap, UINT64 bytes, int pool) noexcept {
+    if (!heaps->account || pool < 0 || !heap) return false;
+    heaps->touches.fetch_add(1, std::memory_order_relaxed);
+    try {
+        std::lock_guard<std::mutex> g(heaps->lock);
+        Taken& t = heaps->taken[heap];
+        t.bytes += bytes;
+        t.pool = pool;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+// Takes a counted piece of `bytes` out of `heap`'s count. Where the lock cannot be taken (a system
+// error), the bytes stay counted: the heap is held fuller than it is, so it is never listed as
+// sparse for them.
+static void account_sub(Heaps* heaps, ID3D12Heap* heap, UINT64 bytes) noexcept {
+    if (!heaps->account) return;
+    heaps->touches.fetch_add(1, std::memory_order_relaxed);
+    try {
+        std::lock_guard<std::mutex> g(heaps->lock);
+        auto it = heaps->taken.find(heap);
+        if (it != heaps->taken.end()) {
+            it->second.bytes -= (std::min)(it->second.bytes, bytes);
+            // Erased while the heap is still the allocator's: its address is not another's yet.
+            if (it->second.bytes == 0) heaps->taken.erase(it);
+        }
+    } catch (...) {
+    }
+}
 
 // A piece held by its texture (its private data): the allocation, and where it lies for the account.
 // Its last release takes its bytes out of its heap's count and gives the piece back.
@@ -129,15 +172,7 @@ struct Held final : IUnknown {
     bool counted;
 
     Held(Heaps* h, D3D12MA::Allocation* a, int p) : heaps(h), allocation(a), heap(a->GetHeap()), bytes(a->GetSize()), pool(p), counted(false) {
-        if (pool < 0 || !heap) return;
-        try {
-            std::lock_guard<std::mutex> g(heaps->lock);
-            Taken& t = heaps->taken[heap];
-            t.bytes += bytes;
-            t.pool = pool;
-            counted = true;
-        } catch (...) {
-        }
+        counted = account_add(heaps, heap, bytes, pool);
     }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
@@ -151,24 +186,11 @@ struct Held final : IUnknown {
         return E_NOINTERFACE;
     }
     ULONG STDMETHODCALLTYPE AddRef() noexcept override { return ++refs; }
-    // Called by the host from C: nothing is thrown out of it. Where the lock cannot be taken (a
-    // system error), the bytes stay counted: the heap is held fuller than it is, so it is never
-    // listed as sparse for them.
+    // Called by the host from C: nothing is thrown out of it (`account_sub`).
     ULONG STDMETHODCALLTYPE Release() noexcept override {
         const ULONG left = --refs;
         if (left == 0) {
-            if (counted) {
-                try {
-                    std::lock_guard<std::mutex> g(heaps->lock);
-                    auto it = heaps->taken.find(heap);
-                    if (it != heaps->taken.end()) {
-                        it->second.bytes -= (std::min)(it->second.bytes, bytes);
-                        // Erased while the heap is still the allocator's: its address is not another's yet.
-                        if (it->second.bytes == 0) heaps->taken.erase(it);
-                    }
-                } catch (...) {
-                }
-            }
+            if (counted) account_sub(heaps, heap, bytes);
             allocation->Release();
             delete this;
         }
@@ -176,7 +198,8 @@ struct Held final : IUnknown {
     }
 };
 
-// The piece `texture` holds, with a reference; none for a texture not placed here.
+// The piece `texture` holds, with a reference; none for a texture not placed here. Only with the
+// account: without it the private data is the allocation itself, no `Held`.
 static Held* held_by(ID3D12Resource* texture) {
     IUnknown* held = nullptr;
     UINT size = sizeof(held);
@@ -223,6 +246,7 @@ extern "C" HRESULT leonida_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* ad
         return E_OUTOFMEMORY;
     }
     made->info.on = (flags & INFO_CACHE) != 0;
+    made->account = (flags & ACCOUNT) != 0;
     made->allocator = allocator;
     for (int i = 0; i < 3; ++i) made->pools[i] = pools[i];
     made->block = block;
@@ -394,10 +418,22 @@ static bool on_4k(Heaps* heaps, ID3D12Device* device, D3D12_RESOURCE_DESC* desc,
 }
 
 // A texture of `desc` in `state` made in `piece` (of pool `pool`, -1: a heap of its own), which it
-// holds from then on; where it is not made, the piece goes back.
+// holds from then on; where it is not made, the piece goes back. Without the account the texture
+// holds the piece itself, as before the compaction.
 static HRESULT made_in(Heaps* heaps, ID3D12Device* device, D3D12MA::Allocation* piece, int pool,
                        const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES state, ID3D12Resource** texture) {
     *texture = nullptr;
+    if (!heaps->account) {
+        HRESULT hr = device->CreatePlacedResource(piece->GetHeap(), piece->GetOffset(), desc, state, nullptr, IID_PPV_ARGS(texture));
+        if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
+        // The texture holds the piece now; where it does not, this gives the piece back.
+        piece->Release();
+        if (FAILED(hr) && *texture) {
+            (*texture)->Release();
+            *texture = nullptr;
+        }
+        return hr;
+    }
     Held* held = nullptr;
     try {
         held = new Held(heaps, piece, pool);
@@ -503,8 +539,8 @@ extern "C" void leonida_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* byte
 // The pools' heaps, pool by pool ([0] no targets, [1] targets, [2] on 4 KiB): for each, its heaps,
 // their bytes and the bytes of their pieces taken (the allocator's counts), then the free bytes of
 // the heaps that hold at most `most` thousandths of their size, and how many such heaps there are
-// (the account's). Four numbers a pool, twelve in all. Where the account cannot be read (its lock
-// refused), no heap is said to be thin.
+// (the account's). Four numbers a pool, twelve in all. Without the account, or where it cannot be
+// read (its lock refused), no heap is said to be thin.
 extern "C" void leonida_d3d12ma_pools(Heaps* heaps, UINT32 most, UINT64* out) noexcept {
     for (int i = 0; i < 3; ++i) {
         D3D12MA::Statistics s = {};
@@ -515,6 +551,8 @@ extern "C" void leonida_d3d12ma_pools(Heaps* heaps, UINT32 most, UINT64* out) no
         out[i * 4 + 3] = 0;
     }
     UINT64 thin[3] = {0, 0, 0};
+    if (!heaps->account) return;
+    heaps->touches.fetch_add(1, std::memory_order_relaxed);
     try {
         std::lock_guard<std::mutex> g(heaps->lock);
         for (const auto& [heap, t] : heaps->taken) {
@@ -537,11 +575,14 @@ extern "C" void leonida_d3d12ma_pools(Heaps* heaps, UINT32 most, UINT64* out) no
 // The heaps of the pools of textures that are no targets ([0] and [2]) that hold at most `most`
 // thousandths of their size, those that hold least first, at most `cap` of them into `sparse`;
 // `count` is how many. `room` is the free bytes of the other heaps of those pools: what moving
-// the textures out of the sparse ones can take. Where the list could not be made, none.
+// the textures out of the sparse ones can take. Without the account, or where the list could not be
+// made, none.
 extern "C" void leonida_d3d12ma_sparse(Heaps* heaps, UINT32 most, UINT64* sparse, UINT64 cap, UINT64* count,
                                        UINT64* room) noexcept {
     *count = 0;
     *room = 0;
+    if (!heaps->account) return;
+    heaps->touches.fetch_add(1, std::memory_order_relaxed);
     try {
         std::vector<std::pair<UINT64, ID3D12Heap*>> found;
         UINT64 elsewhere = 0;
@@ -568,8 +609,11 @@ extern "C" void leonida_d3d12ma_sparse(Heaps* heaps, UINT32 most, UINT64* sparse
     }
 }
 
-// The heap `texture`'s piece lies in, as a number: 0 for a texture not placed in a pool's heap here.
-extern "C" UINT64 leonida_d3d12ma_heap_of(ID3D12Resource* texture) noexcept {
+// The heap `texture`'s piece lies in, as a number: 0 for a texture not placed in a pool's heap here,
+// and for every texture without the account (`texture` is then not looked at).
+extern "C" UINT64 leonida_d3d12ma_heap_of(Heaps* heaps, ID3D12Resource* texture) noexcept {
+    if (!heaps->account) return 0;
+    heaps->touches.fetch_add(1, std::memory_order_relaxed);
     Held* held = held_by(texture);
     if (!held) return 0;
     const UINT64 heap = held->pool >= 0 ? reinterpret_cast<UINT64>(held->heap) : 0;
@@ -580,10 +624,13 @@ extern "C" UINT64 leonida_d3d12ma_heap_of(ID3D12Resource* texture) noexcept {
 // A texture like `old` (its description, alignment and pool), in the copy destination state, placed
 // in the free space of a heap there is that holds more than `old`'s: no heap is made for it. `old`
 // is left as it is; the caller copies it into the new texture and lets it go. `bytes` is the new
-// piece's size. Fails (E_FAIL) where there is no such place, or `old` is not in a pool's heap
-// (a target's pool is never asked: its textures are the title's to write).
+// piece's size. Fails (E_FAIL) without the account (nothing looked at), where there is no such place,
+// or `old` is not in a pool's heap (a target's pool is never asked: its textures are the title's to
+// write).
 static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old, ID3D12Resource** texture,
                         UINT64* bytes) {
+    if (!heaps->account) return E_FAIL;
+    heaps->touches.fetch_add(1, std::memory_order_relaxed);
     Held* from = held_by(old);
     if (!from) return E_FAIL;
     const int pool = from->pool;
@@ -642,4 +689,31 @@ extern "C" HRESULT leonida_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, 
         *bytes = 0;
         return E_FAIL;
     }
+}
+
+// The account's uses so far (`Heaps::touches`): 0 for allocators made without `ACCOUNT`.
+extern "C" UINT64 leonida_d3d12ma_account_touches(Heaps* heaps) noexcept {
+    return heaps->touches.load(std::memory_order_relaxed);
+}
+
+// For the layer's tests (`texheap.rs`), with no device: a `Heaps` with no allocator nor pools, the
+// account on or off, for the account's own calls (`leonida_d3d12ma_sparse`, `_heap_of`, `_relocate`
+// and the two below, which count and let go a piece of `bytes` in the heap numbered `heap`).
+extern "C" Heaps* leonida_d3d12ma_test_heaps_new(int account, UINT64 block) {
+    Heaps* heaps = new Heaps();
+    heaps->allocator = nullptr;
+    for (D3D12MA::Pool*& pool : heaps->pools) pool = nullptr;
+    heaps->block = block;
+    heaps->account = account != 0;
+    return heaps;
+}
+
+extern "C" void leonida_d3d12ma_test_heaps_free(Heaps* heaps) { delete heaps; }
+
+extern "C" int leonida_d3d12ma_test_account_add(Heaps* heaps, UINT64 heap, UINT64 bytes, int pool) {
+    return account_add(heaps, reinterpret_cast<ID3D12Heap*>(heap), bytes, pool) ? 1 : 0;
+}
+
+extern "C" void leonida_d3d12ma_test_account_sub(Heaps* heaps, UINT64 heap, UINT64 bytes) {
+    account_sub(heaps, reinterpret_cast<ID3D12Heap*>(heap), bytes);
 }

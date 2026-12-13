@@ -487,6 +487,8 @@ fn size_class(bytes: u64) -> usize {
 }
 /// Of [`ALIVE`], the mip handles' textures (`crate::mips`): the ones a
 /// compaction can move; the rest are textures placed at an address.
+/// Counted only with the compaction on (`crate::mips::compaction_on`, read
+/// once for the run, so a texture is counted out as it was counted in).
 static ALIVE_HANDLES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The registry's textures alive and their bytes, and of them the mip
@@ -620,7 +622,11 @@ impl Hosted {
                          footprints were worked out from (said once; counted)"
                     );
                 }
-                self.heap.store(crate::texheap::heap_of(&texture), Relaxed);
+                // Only for the compaction: with it off nothing is asked of
+                // the texture.
+                if crate::mips::compaction_on() {
+                    self.heap.store(crate::texheap::heap_of(&texture), Relaxed);
+                }
                 self.alive(bytes);
                 MADE[self.kind].fetch_add(1, Relaxed);
                 MADE_BY[by as usize].fetch_add(1, Relaxed);
@@ -637,7 +643,7 @@ impl Hosted {
         let sized = &ALIVE_BY[size_class(bytes)];
         sized[0].fetch_add(1, Relaxed);
         sized[1].fetch_add(bytes, Relaxed);
-        if self.kind == MIP_HANDLE {
+        if self.kind == MIP_HANDLE && crate::mips::compaction_on() {
             ALIVE_HANDLES[0].fetch_add(1, Relaxed);
             ALIVE_HANDLES[1].fetch_add(bytes, Relaxed);
         }
@@ -737,7 +743,7 @@ impl Drop for Hosted {
         let by = &ALIVE_BY[size_class(bytes)];
         by[0].fetch_sub(1, Relaxed);
         by[1].fetch_sub(bytes, Relaxed);
-        if self.kind == MIP_HANDLE {
+        if self.kind == MIP_HANDLE && crate::mips::compaction_on() {
             ALIVE_HANDLES[0].fetch_sub(1, Relaxed);
             ALIVE_HANDLES[1].fetch_sub(bytes, Relaxed);
         }
