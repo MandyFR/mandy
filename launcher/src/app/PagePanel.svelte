@@ -3,6 +3,7 @@
   import SetupPage from '../pages/setup/SetupPage.svelte'
   import SettingsPage from '../pages/settings/SettingsPage.svelte'
   import ConsolePage from '../pages/console/ConsolePage.svelte'
+  import ModsPage from '../pages/mods/ModsPage.svelte'
   import type { SettingsTabId } from '../lib/settings/layout'
   import { panelId, tabId, type Page } from './routes'
 
@@ -32,6 +33,7 @@
   {#if page === 'play'}<PlayPage />{/if}
   {#if page === 'setup'}<SetupPage />{/if}
   {#if page === 'settings'}<SettingsPage tab={settingsTab} />{/if}
+  {#if page === 'mods'}<ModsPage />{/if}
   {#if page === 'console'}<ConsolePage />{/if}
 </div>
 

@@ -327,7 +327,7 @@
         "setting.first_person.label": "Vue à la première personne",
         "setting.frame_generation.about": "Images générées entre chaque image du titre : 1 à 3 (2x à 4x ; FSR en génère 1). Nécessite DLSS ou FSR.",
         "setting.frame_generation.label": "Génération d'images",
-        "setting.frame_generator.about": "Générateur d'images intermédiaires : NVIDIA DLSS ou AMD FSR. Compatible avec les deux upscalers.",
+        "setting.frame_generator.about": "Générateur d'images intermédiaires : NVIDIA DLSS ou AMD FSR. Compatible avec les deux upscalers. XeFG : génération d'images Intel XeSS (ses DLL dans un dossier xess à côté de leonida.exe ; choisie au démarrage ; 2x sur les cartes NVIDIA et AMD, jusqu'à 4x sur Intel Arc).",
         "setting.frame_generator.label": "Générateur d'images",
         "setting.frame_rate.about": "Images par seconde visées : définit l'intervalle d'image et le pas minimal de l'horloge du jeu.",
         "setting.frame_rate.label": "Limite d'IPS",
@@ -551,6 +551,7 @@
         "status.not_readied": "non prêt",
         "status.not_there": "Indisponible : {0}.",
         "status.reflex_next_frame": "Transmis au pilote à la prochaine image.",
+        "status.reflex_paused_xefg": "En pause tant que la génération d'images XeSS utilise Intel XeLL.",
         "status.reflex_refused": "Le pilote a refusé ce mode.",
         "status.sharpen_fsr": "Netteté native FSR (RCAS).",
         "status.sharpen_mode_hdr": "HDR linéaire",
@@ -562,6 +563,12 @@
         "status.taken_next_start": "Pris en compte au prochain démarrage.",
         "status.texture_drop_inactive": "inactif : choix de bande du titre non remplacé dans cette version",
         "status.upscaler_missing": "{0} indisponible : {1}.",
-        "status.waits_frame_reset": "En attente de réinitialisation d'image du titre."
+        "status.waits_frame_reset": "En attente de réinitialisation d'image du titre.",
+        "status.xefg_active": "Génération d'images Intel XeSS {0} : {1}x (choisie au démarrage).",
+        "status.xefg_capped": "{0}x demandé ; cette carte reçoit {1}x (le 3x et le 4x demandent un GPU Intel Arc).",
+        "status.xefg_next_start": "La génération d'images XeSS se choisit au démarrage : relancez le jeu pour l'appliquer.",
+        "status.xefg_not_there": "La génération d'images XeSS n'a pas démarré : {0}. Aucune image n'est générée.",
+        "status.xefg_optiscaler": "OptiScaler est à côté de leonida.exe : la génération d'images XeSS native est sautée.",
+        "status.xefg_waiting": "Génération d'images Intel XeSS active (choisie au démarrage), en attente des images de l'upscaler de la couche."
     }
 }

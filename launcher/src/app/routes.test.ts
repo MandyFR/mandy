@@ -2,8 +2,8 @@ import { expect, test } from 'vitest'
 import en from '../lib/i18n/locales/en.json'
 import { PAGES, PAGE_LABEL } from './routes'
 
-test('the four pages in the order of the top bar', () => {
-  expect([...PAGES]).toEqual(['play', 'setup', 'settings', 'console'])
+test('the five pages in the order of the top bar', () => {
+  expect([...PAGES]).toEqual(['play', 'setup', 'settings', 'mods', 'console'])
 })
 
 test('every page has a label id that exists in English', () => {

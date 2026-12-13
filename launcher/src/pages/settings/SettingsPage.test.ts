@@ -6,7 +6,7 @@ import App from '../../app/App.svelte'
 import type { Backend } from '../../lib/backend'
 import type { Config, Definition } from '../../lib/backend/types'
 import { i18n } from '../../lib/i18n/index.svelte'
-import { testBackend, type TestBackendOptions } from '../../lib/state/fixtures/testBackend'
+import { processStatus, testBackend, type TestBackendOptions } from '../../lib/state/fixtures/testBackend'
 import type { MotionEnv } from '../../lib/state/motion.svelte'
 import type { Stores } from '../../lib/state/stores'
 import { unplacedDefinitions } from '../../lib/settings/layout'
@@ -824,6 +824,239 @@ describe('the DLSS INT8 runtime callout', () => {
     })
     await waitFor(() => expect(stores.runtimes.checked).toBe(true))
     expect(screen.queryByText(/Install the DLSS INT8/)).not.toBeInTheDocument()
+  })
+})
+
+describe('XeFG (Intel XeSS frame generation)', () => {
+  const withXefg = definitions.map((d) => (d.key === 'frame_generator' ? { ...d, choices: [...d.choices, 'xefg'] } : d))
+  const xess = {
+    id: 'xess',
+    title: 'Intel XeSS Frame Generation 3.0.2',
+    detail: '',
+    folder: 'xess',
+    status: 'Missing' as const,
+    missing: [],
+    mismatched: [],
+    onRequest: true,
+    license: 'xess-license',
+  }
+  const openXefg = (values: Record<string, string>, gpu = 'NVIDIA GeForce RTX 4070 Laptop GPU') =>
+    open({
+      tab: /^Upscaling/,
+      gpu,
+      values,
+      commands: {
+        runtimeStatus: async () => [xess],
+        installRuntimes: async () => [{ ...xess, status: 'Verified' as const }],
+      },
+      bootstrap: (boot) => ({ ...boot, definitions: withXefg }),
+    })
+
+  test('is a generator choice; its DLLs are offered with Intel’s licence, and only fetched when asked', async () => {
+    await openXefg({ frame_generation: '2x', frame_generator: 'xefg' })
+    await waitFor(() => expect(stores.runtimes.checked).toBe(true))
+    expect(within(rowOf('Generator')).getByRole('radio', { name: 'XeFG' })).toHaveAttribute('aria-checked', 'true')
+    expect(
+      await screen.findByText(/Install the Intel XeSS Frame Generation runtime to use this setting\./),
+    ).toBeInTheDocument()
+    // Nothing installed it by itself at start.
+    expect(handle.calls.installRuntimes ?? []).toHaveLength(0)
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: "Intel's licence" }))
+    await waitFor(() => expect(handle.calls.openLink).toEqual([['xess-license']]))
+    await user.click(screen.getByRole('button', { name: 'Install Intel XeSS Frame Generation' }))
+    await waitFor(() => expect(handle.calls.installRuntimes).toHaveLength(1))
+    expect(handle.calls.installRuntimes![0]![1]).toBe('xess')
+  })
+
+  test('no callout with another generator or frame generation off', async () => {
+    await openXefg({ frame_generation: 'off', frame_generator: 'xefg' })
+    await waitFor(() => expect(stores.runtimes.checked).toBe(true))
+    expect(screen.queryByText(/Intel XeSS Frame Generation runtime/)).not.toBeInTheDocument()
+  })
+
+  test('off an Intel card: 3× and up are not offered, the row says why, and picking XeFG brings 4× to 2×', async () => {
+    await openXefg({ frame_generation: '4x', frame_generator: 'dlss' })
+    const user = userEvent.setup()
+    await user.click(within(rowOf('Generator')).getByRole('radio', { name: 'XeFG' }))
+    await waitFor(() => expect(stores.settings.values.frame_generation).toBe('2x'))
+    const row = rowOf('Frame generation')
+    expect(within(row).getByRole('radio', { name: '3×' })).toBeDisabled()
+    expect(within(row).getByRole('radio', { name: '4×' })).toBeDisabled()
+    expect(within(row).getByRole('radio', { name: '2×' })).not.toBeDisabled()
+    expect(within(row).getByText(/runs at 2× on NVIDIA and AMD cards/)).toBeInTheDocument()
+  })
+
+  test('on an Intel card every multiple is offered', async () => {
+    await openXefg({ frame_generation: '4x', frame_generator: 'xefg' }, 'Intel(R) Arc(TM) B580 Graphics')
+    const row = rowOf('Frame generation')
+    expect(within(row).getByRole('radio', { name: '4×' })).not.toBeDisabled()
+    expect(stores.settings.values.frame_generation).toBe('4x')
+  })
+})
+
+describe('DLSS 5 (Neural Rendering)', () => {
+  const nr = (status: 'Missing' | 'Installed' | 'Verified') => ({
+    id: 'dlss-nr',
+    title: 'NVIDIA DLSS 5 Neural Rendering',
+    detail: '',
+    folder: 'dlssnr',
+    status,
+    missing: status === 'Missing' ? ['nvngx_dlssnr.dll'] : [],
+    mismatched: status === 'Installed' ? ['nvngx_dlssnr.dll'] : [],
+    onRequest: true,
+    license: null,
+  })
+  const openNr = (gpu: string, status: 'Missing' | 'Installed' | 'Verified' = 'Missing', values = {}) =>
+    open({
+      tab: /^Upscaling/,
+      gpu,
+      values,
+      commands: {
+        runtimeStatus: async () => [nr(status)],
+        installRuntimes: async () => [nr('Verified')],
+        removeRuntime: async () => [nr('Missing')],
+      },
+    })
+
+  test.each(['NVIDIA GeForce RTX 4090', 'NVIDIA GeForce RTX 3090', 'AMD Radeon RX 7900 XTX'])(
+    'hidden on a card that is not a GeForce RTX 50 (%s)',
+    async (gpu) => {
+      await openNr(gpu)
+      await waitFor(() => expect(stores.runtimes.checked).toBe(true))
+      expect(screen.getByRole('heading', { name: 'Upscaling' })).toBeInTheDocument()
+      expect(screen.queryByTestId('dlss-nr-section')).not.toBeInTheDocument()
+      expect(screen.queryByRole('switch', { name: 'DLSS 5 (Neural Rendering)' })).not.toBeInTheDocument()
+    },
+  )
+
+  test('offered on an RTX 50, off by default, with its cost and no download until the click', async () => {
+    await openNr('NVIDIA GeForce RTX 5090')
+    const section = await screen.findByTestId('dlss-nr-section')
+    expect(within(section).getByRole('switch', { name: 'DLSS 5 (Neural Rendering)' })).not.toBeChecked()
+    expect(stores.settings.values.neural_rendering).toBeUndefined()
+    expect(within(section).getByText('Can also be switched in game, in the F1 menu.')).toBeInTheDocument()
+    expect(within(section).getByText(/About 3\.4 ms per frame on an RTX 5090 in 4K/)).toBeInTheDocument()
+    expect(
+      within(section).getByText(/about −10 fps there \(55\.4 → 45\.8\) and −9\.5 fps on an RTX 5070 Ti/),
+    ).toBeInTheDocument()
+    expect(within(section).getByText(/About 1 GB of graphics memory/)).toBeInTheDocument()
+    // Only a switch: no strength to choose.
+    expect(within(section).queryByRole('radio')).not.toBeInTheDocument()
+    expect(within(section).queryByText(/Strong/)).not.toBeInTheDocument()
+    expect(within(section).getByText(/Not tested with frame generation yet/)).toBeInTheDocument()
+    expect(within(section).getByText(/557 MB to download, 254 MB kept/)).toBeInTheDocument()
+    expect(
+      within(section).getByText(/taken from NVIDIA's RTX Remix 1\.6\.1 release; we do not redistribute it/),
+    ).toBeInTheDocument()
+    await waitFor(() => expect(stores.runtimes.checked).toBe(true))
+    expect(handle.calls.installRuntimes ?? []).toHaveLength(0)
+
+    const user = userEvent.setup()
+    await user.click(within(section).getByRole('switch', { name: 'DLSS 5 (Neural Rendering)' }))
+    expect(stores.settings.values.neural_rendering).toBe('on')
+    expect('dlssNr' in stores.settings.config.launch).toBe(false)
+
+    await user.click(within(section).getByRole('button', { name: 'Download (557 MB)' }))
+    await waitFor(() => expect(handle.calls.installRuntimes).toHaveLength(1))
+    expect(handle.calls.installRuntimes![0]![1]).toBe('dlss-nr')
+    await user.click(within(section).getByRole('button', { name: "NVIDIA's release" }))
+    await waitFor(() => expect(handle.calls.openLink).toEqual([['dlssnr-source']]))
+  })
+
+  test('once installed: verified, with a button that removes it', async () => {
+    await openNr('NVIDIA GeForce RTX 5070 Ti Laptop GPU', 'Verified')
+    const section = await screen.findByTestId('dlss-nr-section')
+    await waitFor(() =>
+      expect(within(section).getByText("NVIDIA's DLSS 5 DLL is installed and verified.")).toBeInTheDocument(),
+    )
+    expect(within(section).queryByRole('button', { name: 'Download (557 MB)' })).not.toBeInTheDocument()
+    const user = userEvent.setup()
+    await user.click(within(section).getByRole('button', { name: 'Remove' }))
+    await waitFor(() => expect(handle.calls.removeRuntime).toEqual([[expect.any(String), 'dlss-nr']]))
+    await waitFor(() => expect(within(section).getByRole('button', { name: 'Download (557 MB)' })).toBeInTheDocument())
+  })
+
+  test('a warning, nothing blocked, while frame generation is on too', async () => {
+    await openNr('NVIDIA GeForce RTX 5080', 'Verified', { frame_generation: '2x' })
+    const section = await screen.findByTestId('dlss-nr-section')
+    expect(within(section).queryByTestId('dlss-nr-fg-warning')).not.toBeInTheDocument()
+    const user = userEvent.setup()
+    await user.click(within(section).getByRole('switch', { name: 'DLSS 5 (Neural Rendering)' }))
+    expect(within(section).getByTestId('dlss-nr-fg-warning')).toHaveTextContent(
+      'DLSS 5 has not been tested with frame generation yet',
+    )
+    expect(stores.settings.values.neural_rendering).toBe('on')
+  })
+
+  test('the switch writes neural_rendering into settings.ini, on then off', async () => {
+    await openNr('NVIDIA GeForce RTX 5070', 'Verified')
+    const section = await screen.findByTestId('dlss-nr-section')
+    const user = userEvent.setup()
+    const toggle = within(section).getByRole('switch', { name: 'DLSS 5 (Neural Rendering)' })
+    await user.click(toggle)
+    await waitFor(() => expect(handle.calls.saveSettings?.at(-1)?.[1]).toEqual({ neural_rendering: 'on' }))
+    expect(toggle).toBeChecked()
+    await user.click(toggle)
+    await waitFor(() => expect(handle.calls.saveSettings?.at(-1)?.[1]).toEqual({ neural_rendering: 'off' }))
+    expect(toggle).not.toBeChecked()
+    expect(handle.calls.saveConfig?.some(([config]) => 'dlssNr' in (config as Config).launch) ?? false).toBe(false)
+  })
+
+  test('the switch follows settings.ini as F1 left it: at each read, and when a game ends', async () => {
+    let file: Record<string, string> = { neural_rendering: 'on' }
+    await open({
+      tab: /^Upscaling/,
+      gpu: 'NVIDIA GeForce RTX 5080',
+      commands: {
+        loadSettings: async () => ({ ...file }),
+        runtimeStatus: async () => [nr('Verified')],
+      },
+    })
+    const section = await screen.findByTestId('dlss-nr-section')
+    const toggle = () => within(section).getByRole('switch', { name: 'DLSS 5 (Neural Rendering)' })
+    await waitFor(() => expect(toggle()).toBeChecked())
+
+    // Turned off in F1: the next read of settings.ini shows it.
+    file = { neural_rendering: 'off' }
+    await stores.settings.loadValues()
+    await waitFor(() => expect(toggle()).not.toBeChecked())
+
+    // Turned on in F1 during a game: read again when the game ends.
+    file = { neural_rendering: 'on' }
+    handle.emit.status(processStatus({ message: 'Starting Play' }))
+    handle.emit.status(processStatus({ active: false, message: 'Exited', playedSecs: 60 }))
+    await waitFor(() => expect(toggle()).toBeChecked())
+
+    // A line taken out of the file (the game's default) reads as off.
+    file = {}
+    await stores.settings.loadValues()
+    await waitFor(() => expect(toggle()).not.toBeChecked())
+  })
+
+  test('neither its switch nor its strengths are listed among the other settings of Advanced', () => {
+    const keys = [
+      'neural_rendering',
+      'neural_intensity',
+      'neural_tone',
+      'neural_structure',
+      'neural_skin',
+      'neural_style',
+    ]
+    const placed = unplacedDefinitions([...definitions, ...keys.map((key) => def(key, ['off', 'on']))]).map(
+      (d) => d.key,
+    )
+    for (const key of keys) expect(placed).not.toContain(key)
+    expect(placed).toContain('first_person')
+  })
+})
+
+describe('Shortcuts', () => {
+  test('Create shortcuts in Game & Paths › Folders calls the command and says it was done', async () => {
+    await open({ tab: /^Game/ })
+    await userEvent.setup().click(within(rowOf('Shortcuts')).getByRole('button', { name: 'Create shortcuts' }))
+    await waitFor(() => expect(handle.calls.createShortcuts).toHaveLength(1))
+    expect(await screen.findByText('Shortcuts created on the Desktop and in the Start menu')).toBeInTheDocument()
   })
 })
 

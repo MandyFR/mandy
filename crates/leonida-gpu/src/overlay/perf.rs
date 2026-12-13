@@ -109,6 +109,9 @@ fn sized(size: Size) {
 
 /// Frames shown for each of the title's while frame generation runs (0: off).
 pub(super) fn generation() -> u32 {
+    if crate::xefg::presents() {
+        return crate::xefg::shown_each().map_or(0, |(_, n)| n);
+    }
     if crate::slfg::live() {
         let n = crate::slfg::shown_per_frame();
         return if n > 1 { n } else { 0 };

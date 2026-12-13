@@ -5,6 +5,8 @@ import type {
   GameFilesCheck,
   Hardware,
   LauncherStats,
+  ModsOutcome,
+  ModsReport,
   Package,
   PrepareStatus,
   ProcessKind,
@@ -50,10 +52,16 @@ export const COMMAND_NAMES: readonly string[] = [
   'runtime_status',
   'install_runtimes',
   'import_runtime',
+  'remove_runtime',
+  'mods_status',
+  'install_mod',
+  'remove_mod',
+  'open_mod_page',
   'check_update',
   'install_update',
   'open_logs',
   'open_link',
+  'create_shortcuts',
   'pc_checks',
   'pc_fix',
   'fg_tools',
@@ -67,7 +75,8 @@ export interface Commands {
   bootstrap(): Promise<Bootstrap>
   startProcess(config: Config, kind: ProcessKind, diagnostic: boolean): Promise<void>
   stopProcess(): Promise<void>
-  pcChecks(config: Config, consoleProfile: string, texture: string): Promise<SetupCheck[]>
+  /** `upscaler` is settings.ini's `upscaler_mode` (empty: the game's default, Performance). */
+  pcChecks(config: Config, consoleProfile: string, texture: string, upscaler: string): Promise<SetupCheck[]>
   pcFix(config: Config, id: string): Promise<string>
   loadSettings(dataDir: string): Promise<Values>
   saveSettings(dataDir: string, changes: Values): Promise<Values>
@@ -83,6 +92,16 @@ export interface Commands {
   /** `id` null installs every package. */
   installRuntimes(leonidaExe: string, id: string | null): Promise<Package[]>
   importRuntime(leonidaExe: string, id: string, files: string[]): Promise<Package[]>
+  /** Removes a package installed only on request (NVIDIA's DLSS 5 DLL): its files, and its folder when left empty. */
+  removeRuntime(leonidaExe: string, id: string): Promise<Package[]>
+  /** The catalogue's mods and their state in the mods folder of this leonida.exe. */
+  modsStatus(leonidaExe: string): Promise<ModsReport>
+  /** Installs, updates or repairs a mod: its files are downloaded now and checked against the catalogue. */
+  installMod(leonidaExe: string, id: string): Promise<ModsOutcome>
+  /** Removes the files the launcher wrote for a mod. */
+  removeMod(leonidaExe: string, id: string): Promise<ModsOutcome>
+  /** Opens the mod's official repository in the browser. */
+  openModPage(id: string): Promise<void>
   findSaves(dataDir: string, extra: string | null): Promise<SaveSource[]>
   importSaves(source: string, dataDir: string): Promise<string>
   clearShaderCache(config: Config): Promise<number>
@@ -90,6 +109,11 @@ export interface Commands {
   saveLogs(config: Config, diagnostic: boolean): Promise<SavedLogs>
   openLogs(): Promise<void>
   openLink(name: string): Promise<void>
+  /**
+   * Makes Mandy.lnk on the Desktop and in the Start menu, to the launcher's exe where it is now (the same names are
+   * replaced); resolves with the two shortcut files.
+   */
+  createShortcuts(): Promise<string[]>
   fgTools(config: Config): Promise<FgTools | null>
   recommend(config: Config, action: 'read' | 'apply' | 'decline'): Promise<RecommendReport | null>
   prepareStatus(config: Config): Promise<PrepareStatus>
@@ -114,7 +138,8 @@ export function createCommands(invoke: InvokeFn): Commands {
     windowIsForeground: () => call('window_is_foreground'),
     startProcess: (config, kind, diagnostic) => call('start_process', { config, kind, changes: {}, diagnostic }),
     stopProcess: () => call('stop_process'),
-    pcChecks: (config, consoleProfile, texture) => call('pc_checks', { config, console: consoleProfile, texture }),
+    pcChecks: (config, consoleProfile, texture, upscaler) =>
+      call('pc_checks', { config, console: consoleProfile, texture, upscaler }),
     pcFix: (config, id) => call('pc_fix', { config, id }),
     loadSettings: (dataDir) => call('load_settings', { dataDir }),
     saveSettings: (dataDir, changes) => call('save_settings', { dataDir, changes }),
@@ -129,6 +154,11 @@ export function createCommands(invoke: InvokeFn): Commands {
     runtimeStatus: (leonidaExe) => call('runtime_status', { leonidaExe }),
     installRuntimes: (leonidaExe, id) => call('install_runtimes', { leonidaExe, id }),
     importRuntime: (leonidaExe, id, files) => call('import_runtime', { leonidaExe, id, files }),
+    removeRuntime: (leonidaExe, id) => call('remove_runtime', { leonidaExe, id }),
+    modsStatus: (leonidaExe) => call('mods_status', { leonidaExe }),
+    installMod: (leonidaExe, id) => call('install_mod', { leonidaExe, id }),
+    removeMod: (leonidaExe, id) => call('remove_mod', { leonidaExe, id }),
+    openModPage: (id) => call('open_mod_page', { id }),
     findSaves: (dataDir, extra) => call('find_saves', { dataDir, extra }),
     importSaves: (source, dataDir) => call('import_saves', { source, dataDir }),
     clearShaderCache: (config) => call('clear_shader_cache', { config }),
@@ -136,6 +166,7 @@ export function createCommands(invoke: InvokeFn): Commands {
     saveLogs: (config, diagnostic) => call('save_logs', { config, diagnostic }),
     openLogs: () => call('open_logs'),
     openLink: (name) => call('open_link', { name }),
+    createShortcuts: () => call('create_shortcuts'),
     fgTools: (config) => call('fg_tools', { config }),
     recommend: (config, action) => call('recommend', { config, action }),
     prepareStatus: (config) => call('prepare_status', { config }),

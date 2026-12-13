@@ -31,9 +31,9 @@ const rows: Row[] = [
   },
   {
     method: 'pcChecks',
-    run: (c) => c.pcChecks(config, 'Console', 'High'),
+    run: (c) => c.pcChecks(config, 'Console', 'High', 'quality'),
     command: 'pc_checks',
-    args: { config, console: 'Console', texture: 'High' },
+    args: { config, console: 'Console', texture: 'High', upscaler: 'quality' },
   },
   { method: 'pcFix', run: (c) => c.pcFix(config, 'vram'), command: 'pc_fix', args: { config, id: 'vram' } },
   {
@@ -95,6 +95,31 @@ const rows: Row[] = [
     args: { leonidaExe: 'exe', id: 'dlss', files: ['a.zip'] },
   },
   {
+    method: 'removeRuntime',
+    run: (c) => c.removeRuntime('exe', 'dlss-nr'),
+    command: 'remove_runtime',
+    args: { leonidaExe: 'exe', id: 'dlss-nr' },
+  },
+  {
+    method: 'modsStatus',
+    run: (c) => c.modsStatus('exe'),
+    command: 'mods_status',
+    args: { leonidaExe: 'exe' },
+  },
+  {
+    method: 'installMod',
+    run: (c) => c.installMod('exe', 'vicehook'),
+    command: 'install_mod',
+    args: { leonidaExe: 'exe', id: 'vicehook' },
+  },
+  {
+    method: 'removeMod',
+    run: (c) => c.removeMod('exe', 'vicehook'),
+    command: 'remove_mod',
+    args: { leonidaExe: 'exe', id: 'vicehook' },
+  },
+  { method: 'openModPage', run: (c) => c.openModPage('vicehook'), command: 'open_mod_page', args: { id: 'vicehook' } },
+  {
     method: 'findSaves',
     run: (c) => c.findSaves('data', 'extra'),
     command: 'find_saves',
@@ -134,6 +159,12 @@ const rows: Row[] = [
     args: { config, action: 'read' },
   },
   {
+    method: 'createShortcuts',
+    run: (c) => c.createShortcuts(),
+    command: 'create_shortcuts',
+    args: undefined,
+  },
+  {
     method: 'prepareStatus',
     run: (c) => c.prepareStatus(config),
     command: 'prepare_status',
@@ -154,7 +185,7 @@ describe('commands', () => {
   test('the table covers every command exactly once', () => {
     expect(rows.map((r) => r.command).sort()).toEqual([...COMMAND_NAMES].sort())
     expect(new Set(rows.map((r) => r.method)).size).toBe(rows.length)
-    expect(COMMAND_NAMES).toHaveLength(29)
+    expect(COMMAND_NAMES).toHaveLength(35)
   })
 
   test.each(rows)('$method sends $command with the exact arguments', async (row) => {

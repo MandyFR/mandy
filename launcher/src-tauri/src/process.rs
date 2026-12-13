@@ -216,6 +216,20 @@ fn resolve_runtime_dir(root: &Path, game_dir: &Path, subdir: &str, marker: &str)
         .find(|dir| dir.join(marker).is_file())
 }
 
+/// What PLAY says to the game for DLSS 5 (Neural Rendering): LEONIDA_DLSS_NR_DIR, the folder of `nvngx_dlssnr.dll`
+/// (the `dlss-nr` runtime's `dlssnr\`), as soon as the DLL is installed, always as an absolute path; nothing without it.
+/// Whether DLSS 5 is on is the game's `neural_rendering` in settings.ini, which SETTINGS › Upscaling and the game's F1
+/// menu both write: LEONIDA_DLSS_NR is never passed, as it would win over the file and lock the F1 choice. The strengths
+/// are never passed either: the game's own defaults are kept (all at 1 made skin too red).
+fn dlss_nr_env(root: &Path, game_dir: &Path) -> Vec<(&'static str, std::ffi::OsString)> {
+    let Some(dir) = resolve_runtime_dir(root, game_dir, "dlssnr", "nvngx_dlssnr.dll") else {
+        return Vec::new();
+    };
+    // Always an absolute path: a relative one would depend on the game's working folder.
+    let dir = std::path::absolute(&dir).unwrap_or(dir);
+    vec![("LEONIDA_DLSS_NR_DIR", dir.into_os_string())]
+}
+
 fn resolve_mfg_unlocker(
     root: &Path,
     game_dir: &Path,
@@ -436,6 +450,10 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     if let Some(ref dir) = streamline_dir {
         child.env("LEONIDA_STREAMLINE_DIR", dir);
     }
+    // Intel's XeSS frame generation DLLs (the `xess` runtime), for the frame generator XeFG.
+    if let Some(dir) = resolve_runtime_dir(root, &paths.game_dir, "xess", "libxess_fg.dll") {
+        child.env("LEONIDA_XESS_PATH", dir);
+    }
     child.env("LEONIDA_OVERLAY_THEME", overlay_theme_env(&config.theme));
 
     let launch = &config.launch;
@@ -461,6 +479,11 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     }
     if launch.dlss_preset != DEFAULT {
         child.env("LEONIDA_DLSS_PRESET", &launch.dlss_preset);
+    }
+    // DLSS 5 (Neural Rendering): where NVIDIA's DLL is, once the `dlss-nr` runtime is installed (`dlssnr\`). On or off
+    // is settings.ini's `neural_rendering`, shared with the game's F1 menu.
+    for (name, value) in dlss_nr_env(root, &paths.game_dir) {
+        child.env(name, value);
     }
     if launch.dlss_int8 != "off" {
         let dir = resolve_runtime_dir(root, &paths.game_dir, "dlss-int8", "dlssg_sm86.dll")
@@ -3119,6 +3142,78 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
                 "--", "-skipToIIS",
             ]
         );
+    }
+
+    /// DLSS 5 (Neural Rendering): LEONIDA_DLSS_NR is never passed (settings.ini's `neural_rendering` says on or off,
+    /// for the launcher and F1 alike), whatever settings.ini holds; nor are the strengths. Without the DLL, nothing.
+    #[test]
+    fn dlss_nr_switch_is_never_passed() {
+        const STRENGTHS: [&str; 4] =
+            ["LEONIDA_DLSS_NR_INTENSITY", "LEONIDA_DLSS_NR_TONE", "LEONIDA_DLSS_NR_STRUCTURE", "LEONIDA_DLSS_NR_SKIN"];
+        let temp = tempfile::tempdir().unwrap();
+        let (root, _, _, config) = fixture(temp.path());
+        // DLL not installed: nothing of it is passed, with DLSS 5 off or on in settings.ini.
+        assert!(dlss_nr_env(&root, &config.paths.game_dir).is_empty());
+        for value in ["off", "on"] {
+            settings::save(&config.paths.data_dir, &Values::from([(settings::NEURAL_RENDERING.into(), value.into())]))
+                .unwrap();
+            for kind in [Kind::Play, Kind::Shaders] {
+                let child = prepare_command(&config, &root, kind).unwrap();
+                for name in ["LEONIDA_DLSS_NR", "LEONIDA_DLSS_NR_DIR", "LEONIDA_DLSS_NR_STYLE"].into_iter().chain(STRENGTHS) {
+                    assert_eq!(env_value(&child, name), None, "{value} {name}");
+                }
+            }
+        }
+    }
+
+    /// Once NVIDIA's DLL is installed, the game is told where it is, DLSS 5 on or off in settings.ini (F1 can turn it
+    /// on), always as an absolute path, and never LEONIDA_DLSS_NR.
+    #[test]
+    fn dlss_nr_dir_is_passed_once_the_dll_is_installed() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, _, _, config) = fixture(temp.path());
+        fs::create_dir_all(root.join("dlssnr")).unwrap();
+        fs::write(root.join("dlssnr").join("nvngx_dlssnr.dll"), b"dll").unwrap();
+        for value in ["off", "on"] {
+            settings::save(&config.paths.data_dir, &Values::from([(settings::NEURAL_RENDERING.into(), value.into())]))
+                .unwrap();
+            let child = prepare_command(&config, &root, Kind::Play).unwrap();
+            assert_eq!(env_value(&child, "LEONIDA_DLSS_NR"), None, "{value}");
+            let dir = PathBuf::from(env_value(&child, "LEONIDA_DLSS_NR_DIR").expect("the DLL's folder"));
+            assert!(dir.is_absolute(), "{}", dir.display());
+            assert_eq!(dir, root.join("dlssnr"));
+        }
+        let env = dlss_nr_env(&root, &config.paths.game_dir);
+        assert_eq!(env.iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["LEONIDA_DLSS_NR_DIR"]);
+
+        // leonida.exe named by a relative path: absolute still.
+        let relative = temp.path().join("rel");
+        fs::create_dir_all(relative.join("dlssnr")).unwrap();
+        fs::write(relative.join("dlssnr").join("nvngx_dlssnr.dll"), b"dll").unwrap();
+        let cwd_relative = pathdiff_from_cwd(&relative);
+        let env = dlss_nr_env(&cwd_relative, Path::new("game"));
+        assert_eq!(env.len(), 1);
+        assert_eq!(env[0].0, "LEONIDA_DLSS_NR_DIR");
+        assert!(PathBuf::from(&env[0].1).is_absolute());
+    }
+
+    /// `path` relative to the current folder when it can be (same drive), else as it is.
+    fn pathdiff_from_cwd(path: &Path) -> PathBuf {
+        let cwd = std::env::current_dir().unwrap();
+        let (mut base, mut target) = (cwd.components().peekable(), path.components().peekable());
+        while let (Some(a), Some(b)) = (base.peek(), target.peek()) {
+            if a != b {
+                break;
+            }
+            base.next();
+            target.next();
+        }
+        if path.components().next() != cwd.components().next() {
+            return path.to_owned();
+        }
+        let mut out: PathBuf = base.map(|_| "..").collect();
+        out.extend(target);
+        out
     }
 
     #[test]

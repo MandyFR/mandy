@@ -1,7 +1,7 @@
 <script lang="ts">
   import { t, tBackend } from '../../lib/i18n/index.svelte'
   import { useStores } from '../../lib/state/context'
-  import { isRtx20or30 } from '../../lib/settings/rules'
+  import { isRtx20or30, pastTwoTimes, xefgTwoTimesOnly, xefgWrites } from '../../lib/settings/rules'
   import Button from '../../lib/ui/Button.svelte'
   import Drawer from '../../lib/ui/Drawer.svelte'
   import Segmented from '../../lib/ui/Segmented.svelte'
@@ -27,6 +27,8 @@
   const values = $derived(settings.values)
   const resolutions = $derived(settings.definitions.find((d) => d.key === 'resolution')?.choices ?? [])
 
+  const twoTimesOnly = $derived(xefgTwoTimesOnly(values, hardware.current))
+
   const rows = $derived(
     QUICK_ROWS.map((row) => {
       const value = quickValue(row, config, values)
@@ -34,7 +36,14 @@
         row,
         value,
         dim: quickDimmed(row, config, values),
-        options: quickChoices(row, value, resolutions).map((v) => ({ value: v, label: quickLabel(row, v) })),
+        options: quickChoices(row, value, resolutions).map((v) => ({
+          value: v,
+          label: quickLabel(row, v),
+          // XeFG off an Intel card makes 2× only: 3× and up are shown, not offered.
+          ...(row.id === 'frame_generation' && twoTimesOnly && pastTwoTimes(v)
+            ? { disabled: true, title: t('settings.upscaling.xefg.two_times') }
+            : {}),
+        })),
       }
     }),
   )
@@ -44,7 +53,11 @@
     if (!row) return
     const { source } = row
     if (source.kind === 'launch' && isTextLaunchKey(source.key, config.launch)) settings.setLaunch(source.key, value)
-    else if (source.kind === 'setting') settings.setValue(source.key, value)
+    else if (source.kind === 'setting') {
+      const more = xefgWrites(source.key, value, values, hardware.current)
+      settings.setValue(source.key, value)
+      for (const write of more) settings.setValue(write.key, write.value)
+    }
   }
 
   /** The MFG Unlocker is only for an RTX 20 or 30 card, the only ones without DLSS frame generation of their own. */

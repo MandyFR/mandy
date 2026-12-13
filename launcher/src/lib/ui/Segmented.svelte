@@ -4,7 +4,14 @@
     options,
     value,
     onchange,
-  }: { label: string; options: { value: T; label: string }[]; value: T; onchange: (value: T) => void } = $props()
+  }: {
+    label: string
+    /** A `disabled` option is shown but not offered (Intel XeSS frame generation's 3× and up off Intel cards), its
+     *  `title` saying why. */
+    options: { value: T; label: string; disabled?: boolean; title?: string }[]
+    value: T
+    onchange: (value: T) => void
+  } = $props()
 
   let radios: (HTMLButtonElement | undefined)[] = $state([])
   let group: HTMLDivElement | undefined = $state()
@@ -42,9 +49,19 @@
 
   function move(to: number): void {
     const target = options[to]
-    if (!target) return
+    if (!target || target.disabled) return
     radios[to]?.focus()
     if (target.value !== value) onchange(target.value)
+  }
+
+  /** The next option that is offered from `from`, stepping by `step` (wrapping); `from` itself when none is. */
+  function offered(from: number, step: 1 | -1): number {
+    const count = options.length
+    for (let i = 1; i <= count; i++) {
+      const at = (((from + step * i) % count) + count) % count
+      if (!options[at]?.disabled) return at
+    }
+    return from
   }
 
   function onkeydown(event: KeyboardEvent, index: number): void {
@@ -53,17 +70,17 @@
     switch (event.key) {
       case 'ArrowRight':
       case 'ArrowDown':
-        to = index >= last ? 0 : index + 1
+        to = offered(index, 1)
         break
       case 'ArrowLeft':
       case 'ArrowUp':
-        to = index <= 0 ? last : index - 1
+        to = offered(index, -1)
         break
       case 'Home':
-        to = 0
+        to = offered(last, 1)
         break
       case 'End':
-        to = last
+        to = offered(0, -1)
         break
       default:
         return
@@ -86,6 +103,8 @@
       class:on={i === selected}
       aria-checked={i === selected}
       tabindex={i === tabbable ? 0 : -1}
+      disabled={option.disabled}
+      title={option.title}
       bind:this={radios[i]}
       onclick={() => move(i)}
       onkeydown={(event) => onkeydown(event, i)}
@@ -115,6 +134,13 @@
   }
   .opt:hover {
     color: var(--fg);
+  }
+  .opt:disabled {
+    opacity: var(--dim-opacity);
+    cursor: not-allowed;
+  }
+  .opt:disabled:hover {
+    color: var(--mute);
   }
   .opt.on {
     color: var(--ink);

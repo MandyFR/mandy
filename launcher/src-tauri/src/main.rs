@@ -4,10 +4,12 @@ mod config;
 mod diagnostics;
 mod foreground;
 mod hardware;
+mod mods;
 mod pcsetup;
 mod process;
 mod runtimes;
 mod settings;
+mod shortcuts;
 mod stats;
 mod updater;
 
@@ -290,6 +292,95 @@ async fn import_runtime(
     .map_err(|error| error.to_string())?
 }
 
+/// Removes a runtime package installed only on request (NVIDIA's DLSS 5 DLL, Intel's XeSS): `runtimes::remove`.
+#[tauri::command]
+async fn remove_runtime(
+    state: State<'_, Launcher>,
+    leonida_exe: PathBuf,
+    id: String,
+) -> Reply<Vec<runtimes::Status>> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply(runtime_operation(&state, &leonida_exe, |root| runtimes::remove(root, &id)))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// The mods folder of this leonida.exe (`mods::mods_dir`).
+fn mods_folder(exe: &Path) -> Result<PathBuf> {
+    Ok(mods::mods_dir(&process::runtime_dir(exe)?))
+}
+
+/// The catalogue's mods and their state in the mods folder of this leonida.exe. Async: it hashes the installed files.
+#[tauri::command]
+async fn mods_status(leonida_exe: PathBuf) -> Reply<mods::Report> {
+    async_runtime::spawn_blocking(move || reply(mods_folder(&leonida_exe).and_then(|dir| mods::report(&dir))))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[derive(Clone, Serialize)]
+struct ModProgress {
+    id: String,
+    bytes: u64,
+    total: Option<u64>,
+}
+
+/// A change in the mods folder: one at a time, never while the game runs (it holds the mods it loaded).
+fn mod_operation(state: &Launcher, exe: &Path, action: impl FnOnce(&Path) -> Result<Vec<String>>) -> Result<mods::Outcome> {
+    let _operation = state
+        .operations
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!("An installation is already in progress"))?;
+    ensure!(!state.runner.busy(), "Close the game first: it holds the mods it loaded.");
+    let dir = mods_folder(exe)?;
+    let kept = action(&dir)?;
+    Ok(mods::Outcome { report: mods::report(&dir)?, kept })
+}
+
+/// Installs, updates or repairs a mod of the catalogue: its release files downloaded on this click only, each checked
+/// against the catalogue's size and SHA-256 before anything is written (`mods::install`).
+#[tauri::command]
+async fn install_mod(app: AppHandle, state: State<'_, Launcher>, leonida_exe: PathBuf, id: String) -> Reply<mods::Outcome> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply(mod_operation(&state, &leonida_exe, |dir| {
+            use tauri::Emitter;
+            let entry = mods::find(&id)?;
+            ensure!(!entry.pending(), "{} has no checked SHA-256 yet: the launcher does not download it (coming soon)", entry.name);
+            let client = runtimes::client()?;
+            mods::install(entry, dir, &mut |asset| {
+                let mut shown = |bytes, total| {
+                    let _ = app.emit("mod-progress", ModProgress { id: id.clone(), bytes, total });
+                };
+                runtimes::fetch(&client, &asset.url, &asset.name, tempfile::tempfile()?, &mut shown)
+            })
+        }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Removes what the launcher wrote for a mod (`mods::remove`).
+#[tauri::command]
+async fn remove_mod(state: State<'_, Launcher>, leonida_exe: PathBuf, id: String) -> Reply<mods::Outcome> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || reply(mod_operation(&state, &leonida_exe, |dir| mods::remove(&id, dir))))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+/// Opens a mod's official repository, as the catalogue names it (no other address is accepted).
+#[tauri::command]
+fn open_mod_page(id: String) -> Reply<()> {
+    reply((|| {
+        let entry = mods::find(&id)?;
+        ensure!(entry.repo.starts_with("https://github.com/"), "Not a repository address");
+        open_in_browser(&entry.repo)
+    })())
+}
+
 #[tauri::command]
 async fn check_update() -> Reply<updater::UpdateInfo> {
     async_runtime::spawn_blocking(|| reply(updater::check()))
@@ -325,6 +416,10 @@ async fn install_update(
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("mandy-releases", "https://git.leonida.now/leonida/mandy/releases"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
+    // The licence Intel's XeSS DLLs (the `xess` runtime) are under.
+    ("xess-license", "https://github.com/intel/xess/blob/v3.0.2/LICENSE.txt"),
+    // NVIDIA's RTX Remix 1.6.1 release, where the `dlss-nr` runtime takes nvngx_dlssnr.dll from.
+    ("dlssnr-source", "https://github.com/NVIDIAGameWorks/rtx-remix/releases/tag/remix-1.6.1"),
 ];
 
 /// The folder `leonida.exe` runs from (its runtimes, the MFG ini), or the
@@ -334,9 +429,9 @@ fn runtime_root(state: &Launcher, config: &Config) -> PathBuf {
 }
 
 #[tauri::command]
-async fn pc_checks(state: State<'_, Launcher>, config: Config, console: String, texture: String) -> Reply<Vec<pcsetup::Check>> {
+async fn pc_checks(state: State<'_, Launcher>, config: Config, console: String, texture: String, upscaler: String) -> Reply<Vec<pcsetup::Check>> {
     let root = runtime_root(&state, &config);
-    async_runtime::spawn_blocking(move || pcsetup::run_checks(&config, &root, &console, &texture))
+    async_runtime::spawn_blocking(move || pcsetup::run_checks(&config, &root, &console, &texture, &upscaler))
         .await
         .map_err(|error| error.to_string())
 }
@@ -381,6 +476,17 @@ fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: PathBuf) 
     reply(pcsetup::import_saves(&source, &data_dir))
 }
 
+/// "Create shortcuts" (the first start's question, and SETTINGS › Game & Paths): `Mandy.lnk` on the Desktop and in the
+/// Start menu, to this exe where it is now (one moved since is followed); the same names are replaced. Returns the two
+/// shortcut files.
+#[tauri::command]
+async fn create_shortcuts() -> Reply<Vec<PathBuf>> {
+    async_runtime::spawn_blocking(shortcuts::create_for_this_launcher)
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(reply)
+}
+
 #[tauri::command]
 fn open_link(name: String) -> Reply<()> {
     reply((|| {
@@ -389,16 +495,20 @@ fn open_link(name: String) -> Reply<()> {
             .find(|(key, _)| *key == name)
             .map(|(_, url)| *url)
             .context("Unknown link")?;
-        let explorer = std::env::var_os("WINDIR")
-            .map(PathBuf::from)
-            .context("The Windows folder could not be located")?
-            .join("explorer.exe");
-        process::command(explorer)
-            .arg(url)
-            .spawn()
-            .context("Opening the link in your browser")?;
-        Ok(())
+        open_in_browser(url)
     })())
+}
+
+fn open_in_browser(url: &str) -> Result<()> {
+    let explorer = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .context("The Windows folder could not be located")?
+        .join("explorer.exe");
+    process::command(explorer)
+        .arg(url)
+        .spawn()
+        .context("Opening the link in your browser")?;
+    Ok(())
 }
 
 /// Mandy's "Clear shader cache": what the game made in the cache folder (translated shaders, pipeline blobs,
@@ -614,10 +724,16 @@ fn main() {
             runtime_status,
             install_runtimes,
             import_runtime,
+            remove_runtime,
+            mods_status,
+            install_mod,
+            remove_mod,
+            open_mod_page,
             check_update,
             install_update,
             open_logs,
             open_link,
+            create_shortcuts,
             pc_checks,
             pc_fix,
             fg_tools,

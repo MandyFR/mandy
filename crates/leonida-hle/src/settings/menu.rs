@@ -272,6 +272,52 @@ pub(super) fn pick(index: usize) -> Pick {
     index.checked_sub(1)
 }
 
+/// The frame generator chosen is Intel's XeSS (`leonida_gpu::xefg`).
+fn xefg_named(s: &State) -> bool {
+    let xefg = f64::from(leonida_gpu::xefg::GENERATOR);
+    s.opts
+        .iter()
+        .find(|o| o.def.target == Target::FrameGenerator)
+        .and_then(|o| o.written())
+        .is_some_and(|v| (v - xefg).abs() < 1e-4)
+}
+
+/// Whether option `o` offers `pick` in the menu: with XeSS frame generation
+/// on a card that is not Intel's, frame generation offers off and 2x only
+/// (Intel's SDK makes one frame between two there).
+pub(super) fn offered(s: &State, o: usize, pick: Pick) -> bool {
+    let def = s.opts[o].def;
+    let Some(i) = pick else { return true };
+    if def.target != Target::FrameGeneration || !xefg_named(s) {
+        return true;
+    }
+    offered_with_xefg(def.choices[i].value, leonida_gpu::xefg::two_times_only(leonida_gpu::xefg::host_vendor()))
+}
+
+/// [`offered`]'s rule for a frame generation choice of `value` (generated
+/// frames to each: 0 off, 1 for 2x, ...).
+fn offered_with_xefg(value: f64, two_times_only: bool) -> bool {
+    !two_times_only || value <= 1.0
+}
+
+/// After the frame generator became XeSS on a card that is not Intel's: a
+/// frame generation of 3x and up is brought to 2x, as the menu offers.
+fn clamp_for_xefg(s: &mut State) {
+    if !xefg_named(s) || !leonida_gpu::xefg::two_times_only(leonida_gpu::xefg::host_vendor()) {
+        return;
+    }
+    let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FrameGeneration && o.env.is_none()) else {
+        return;
+    };
+    let def = s.opts[o].def;
+    if let Some(i) = s.opts[o].wanted
+        && !offered_with_xefg(def.choices[i].value, true)
+        && let Some(two) = def.choices.iter().position(|c| (c.value - 1.0).abs() < 1e-4)
+    {
+        change(s, o, Some(two));
+    }
+}
+
 /// Whether the menu is shown (the map's mouse stays out of the way while it is).
 pub fn is_open() -> bool {
     super::menu_open()
@@ -649,6 +695,9 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         was,
         opt.text(to)
     );
+    if def.target == Target::FrameGenerator {
+        clamp_for_xefg(s);
+    }
 }
 
 pub(super) fn setting_label(def: &leonida_game::settings::Setting) -> &str {
@@ -667,6 +716,21 @@ fn show(s: &State) {
     if !super::cards::show(s) {
         super::cards::retire();
         overlay::hide();
+    }
+}
+
+#[cfg(test)]
+mod xefg_tests {
+    use super::offered_with_xefg;
+
+    /// XeSS frame generation off Intel cards: off and 2x offered, 3x and up
+    /// not; on Intel cards, all of them.
+    #[test]
+    fn xefg_offers_two_times_only_off_intel_cards() {
+        let values = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
+        let offered: Vec<bool> = values.iter().map(|&v| offered_with_xefg(v, true)).collect();
+        assert_eq!(offered, [true, true, false, false, false, false]);
+        assert!(values.iter().all(|&v| offered_with_xefg(v, false)));
     }
 }
 

@@ -11,6 +11,7 @@
   import PagePanel from './PagePanel.svelte'
   import type { Page } from './routes'
   import Scene from './Scene.svelte'
+  import ShortcutsPrompt from './ShortcutsPrompt.svelte'
   import TopBar from './TopBar.svelte'
 
   let { stores }: { stores: Stores } = $props()
@@ -97,6 +98,10 @@
   <PagePanel {page} {settingsTab} {introing} {uiin} />
   <TopBar {page} onnavigate={navigate} {introing} {uiin} />
   <NoticeHost />
+  <!-- The first start asks once whether to make the shortcuts, after the intro (`shortcutsAsked` in config.json). -->
+  {#if !introing && !stores.settings.config.shortcutsAsked}
+    <ShortcutsPrompt />
+  {/if}
   {#if introing}
     <Intro onuiin={() => (uiin = true)} onend={endIntro} />
   {/if}

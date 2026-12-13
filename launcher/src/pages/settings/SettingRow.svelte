@@ -3,7 +3,13 @@
   import { i18n, pickLanguage, t } from '../../lib/i18n/index.svelte'
   import { LAUNCH_FIELDS } from '../../lib/settings/fields'
   import type { LayoutRow } from '../../lib/settings/layout'
-  import { advancedWrongParts, isNvidiaOrUnknown } from '../../lib/settings/rules'
+  import {
+    advancedWrongParts,
+    isNvidiaOrUnknown,
+    pastTwoTimes,
+    settingValue,
+    xefgTwoTimesOnly,
+  } from '../../lib/settings/rules'
   import { useStores } from '../../lib/state/context'
   import { zoomCap } from '../../lib/state/zoom'
   import { commitRow, type RowInput } from '../../lib/state/settingsActions'
@@ -25,6 +31,7 @@
   import Switch from '../../lib/ui/Switch.svelte'
   import ClearCacheButton from './ClearCacheButton.svelte'
   import PathRow from './PathRow.svelte'
+  import ShortcutsButton from './ShortcutsButton.svelte'
   import { useTouch } from './saveContext'
   import ThemeSwatches from './ThemeSwatches.svelte'
   import { messageOf } from '../../lib/util'
@@ -59,17 +66,28 @@
   })
   const capped = $derived(uiSize ? zoomCap(win.width, win.height, stores.uiScale.setting) : null)
 
+  // XeFG (Intel XeSS frame generation) off an Intel card makes 2× only: the frame generation row says so while it is on,
+  // and offers no 3× and up.
+  const xefgTwoTimes = $derived(
+    row.id === 'frame_generation' && xefgTwoTimesOnly(stores.settings.values, stores.hardware.current),
+  )
+  const xefgNote = $derived(
+    xefgTwoTimes && !['default', 'off'].includes(settingValue(stores.settings.values, 'frame_generation')),
+  )
+
   // A greyed row says why instead of what it does.
   const hint = $derived(
     current.dimmed && row.off
       ? t(row.off)
-      : noProfile
-        ? t('settings.paths.nvProfile.not_nvidia')
-        : row.hint
-          ? rowHint(row, ctx.definitions)
-          : capped !== null
-            ? t('settings.paths.uiSize.capped', { pct: Math.round(capped * 100) })
-            : '',
+      : xefgNote
+        ? t('settings.upscaling.xefg.two_times')
+        : noProfile
+          ? t('settings.paths.nvProfile.not_nvidia')
+          : row.hint
+            ? rowHint(row, ctx.definitions)
+            : capped !== null
+              ? t('settings.paths.uiSize.capped', { pct: Math.round(capped * 100) })
+              : '',
   )
   const text = $derived(String(current.value))
 
@@ -84,7 +102,12 @@
   }
 
   const choices = $derived.by((): Choice[] => {
-    if (row.source.kind === 'setting') return settingChoices(row.source.key, ctx.definitions, text)
+    if (row.source.kind === 'setting') {
+      const list = settingChoices(row.source.key, ctx.definitions, text)
+      if (!xefgTwoTimes) return list
+      const why = t('settings.upscaling.xefg.two_times')
+      return list.map((choice) => (pastTwoTimes(choice.value) ? { ...choice, disabled: true, title: why } : choice))
+    }
     return (row.options ?? []).map((option) => ({
       value: option.value,
       label: option.label
@@ -234,6 +257,8 @@
     {:else if row.control === 'button'}
       {#if row.source.kind === 'action' && row.source.key === 'clearCache'}
         <ClearCacheButton />
+      {:else if row.source.kind === 'action' && row.source.key === 'shortcuts'}
+        <ShortcutsButton />
       {:else}
         <Button
           variant="ghost"

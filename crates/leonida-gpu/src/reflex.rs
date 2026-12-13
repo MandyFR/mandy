@@ -152,6 +152,9 @@ pub fn set(mode: Mode) {
 
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
+    if paused_for_xefg(WANTED.load(Relaxed), crate::xefg::presents(), reflex_with_xefg()) {
+        return leonida_core::i18n::text("status.reflex_paused_xefg").to_owned();
+    }
     let wanted = wanted_now();
     if GIVEN.load(Relaxed) != wanted {
         return leonida_core::i18n::text("status.reflex_next_frame").to_owned();
@@ -168,10 +171,35 @@ pub fn status() -> String {
 /// The calls while the mode is on. A change of what is asked for is given
 /// to the driver first.
 /// The mode asked for; at least on while Streamline generates frames,
-/// which needs Reflex.
+/// which needs Reflex; off while Intel's XeSS frame generation presents
+/// (`crate::xefg`): its latency library (XeLL) sleeps before each frame
+/// itself, and two sleepers fight over present counts that differ (Intel's
+/// swap chain presents the generated frames too). `LEONIDA_REFLEX_WITH_XEFG=1`
+/// keeps both.
 fn wanted_now() -> u8 {
     let wanted = WANTED.load(Relaxed);
+    if paused_for_xefg(wanted, crate::xefg::presents(), reflex_with_xefg()) {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                "Reflex: paused while XeSS frame generation uses Intel XeLL (LEONIDA_REFLEX_WITH_XEFG=1 keeps both)"
+            );
+        }
+        return Mode::Off as u8;
+    }
     if wanted == Mode::Off as u8 && crate::slfg::live() && crate::dlssfg::asked_count() != 0 { Mode::On as u8 } else { wanted }
+}
+
+/// Reflex asked for (`wanted` not off) is paused: Intel's XeSS frame
+/// generation presents and `LEONIDA_REFLEX_WITH_XEFG=1` is not set.
+fn paused_for_xefg(wanted: u8, xefg: bool, both: bool) -> bool {
+    wanted != Mode::Off as u8 && xefg && !both
+}
+
+/// `LEONIDA_REFLEX_WITH_XEFG=1`: NVIDIA Reflex stays on beside XeLL.
+fn reflex_with_xefg() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_REFLEX_WITH_XEFG").is_ok_and(|v| v.trim() == "1"))
 }
 
 fn api() -> Option<&'static Api> {
@@ -566,7 +594,20 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_sleep_enabled;
+    use super::{Mode, parse_sleep_enabled, paused_for_xefg};
+
+    /// Two latency sleepers fight: NVIDIA Reflex pauses while Intel's XeSS
+    /// frame generation presents (with its XeLL), unless both are asked for.
+    #[test]
+    fn reflex_pauses_only_while_xefg_presents() {
+        for mode in [Mode::On, Mode::Boost] {
+            assert!(paused_for_xefg(mode as u8, true, false));
+            assert!(!paused_for_xefg(mode as u8, true, true));
+            assert!(!paused_for_xefg(mode as u8, false, false));
+        }
+        // Off stays off, nothing to pause.
+        assert!(!paused_for_xefg(Mode::Off as u8, true, false));
+    }
 
     #[test]
     fn reflex_sleep_defaults_on_and_honors_disable_values() {

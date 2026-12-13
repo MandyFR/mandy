@@ -327,7 +327,7 @@
         "setting.first_person.label": "Ego-Perspektive",
         "setting.frame_generation.about": "Zwischenbilder pro Titelframe: eins bis drei (2x bis 4x; FSR erzeugt eins). Benötigt DLSS oder FSR.",
         "setting.frame_generation.label": "Frame-Generierung",
-        "setting.frame_generator.about": "Erzeuger für Zwischenbilder: NVIDIA DLSS oder AMD FSR. Beide funktionieren mit jedem Upscaler.",
+        "setting.frame_generator.about": "Erzeuger für Zwischenbilder: NVIDIA DLSS oder AMD FSR. Beide funktionieren mit jedem Upscaler. XeFG: Intel XeSS Frame Generation (DLLs im Ordner xess neben leonida.exe; gilt ab dem Start; 2x auf NVIDIA- und AMD-Karten, bis 4x auf Intel Arc).",
         "setting.frame_generator.label": "Frame-Generator",
         "setting.frame_rate.about": "Angestrebte Bilder pro Sekunde: setzt das Frame-Intervall und den kleinsten Spielzeitschritt.",
         "setting.frame_rate.label": "FPS-Limit",
@@ -551,6 +551,7 @@
         "status.not_readied": "nicht bereit",
         "status.not_there": "Nicht verfügbar: {0}.",
         "status.reflex_next_frame": "Wird beim nächsten Frame an den Treiber übergeben.",
+        "status.reflex_paused_xefg": "Pausiert, solange XeSS Frame Generation Intel XeLL nutzt.",
         "status.reflex_refused": "Der Treiber hat den Modus abgelehnt.",
         "status.sharpen_fsr": "FSR-eigene Schärfung (RCAS).",
         "status.sharpen_mode_hdr": "lineares HDR",
@@ -562,6 +563,12 @@
         "status.taken_next_start": "Wird beim nächsten Start übernommen.",
         "status.texture_drop_inactive": "nicht aktiv: Stufenwahl des Titels in diesem Build nicht ersetzt",
         "status.upscaler_missing": "{0} nicht verfügbar: {1}.",
-        "status.waits_frame_reset": "Wartet auf Frame-Reset des Titels."
+        "status.waits_frame_reset": "Wartet auf Frame-Reset des Titels.",
+        "status.xefg_active": "Intel XeSS {0} Frame Generation: {1}x (beim Start gewählt).",
+        "status.xefg_capped": "{0}x gewünscht; diese Karte bekommt {1}x (3x und 4x brauchen eine Intel-Arc-GPU).",
+        "status.xefg_next_start": "XeSS Frame Generation wird beim Start gewählt: Spiel neu starten, um es anzuwenden.",
+        "status.xefg_not_there": "XeSS Frame Generation ist nicht gestartet: {0}. Es werden keine Bilder erzeugt.",
+        "status.xefg_optiscaler": "OptiScaler liegt neben leonida.exe: die native XeSS Frame Generation wird übersprungen.",
+        "status.xefg_waiting": "Intel XeSS Frame Generation ist an (beim Start gewählt) und wartet auf Bilder vom Upscaler der Ebene."
     }
 }

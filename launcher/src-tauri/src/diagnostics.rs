@@ -443,6 +443,9 @@ pub fn info_text(version: &str, pc: &PcFacts, config: &Config, values: &Values, 
     if launch.use_mfg_unlocker {
         lines.push("MFG Unlocker: on".to_owned());
     }
+    if setting(values, settings::NEURAL_RENDERING) == "on" {
+        lines.push("DLSS 5 (Neural Rendering): on".to_owned());
+    }
     let (advanced, _) = process::parse_advanced(&launch.advanced);
     if !advanced.is_empty() {
         let pairs: Vec<String> = advanced.iter().map(|(k, v)| format!("{k}={}", redact_user_paths(v))).collect();

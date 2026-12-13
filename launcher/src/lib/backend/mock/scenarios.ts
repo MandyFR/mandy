@@ -132,6 +132,7 @@ const sampleConfig: Config = {
   launch: defaultLaunch,
   theme: { preset: 'sunset', colors: {} },
   language: 'en',
+  shortcutsAsked: true,
 }
 
 const emptyConfig: Config = {
@@ -141,7 +142,7 @@ const emptyConfig: Config = {
 
 function bootstrap(config: Config, notice: string | null = null): Bootstrap {
   return {
-    appVersion: '1.9.0',
+    appVersion: '2.0.0',
     config,
     configPath: 'C:\\Example\\Config\\launcher.json',
     defaultLaunch,
@@ -151,10 +152,10 @@ function bootstrap(config: Config, notice: string | null = null): Bootstrap {
 }
 
 const upToDate: UpdateInfo = {
-  currentVersion: '1.9.0',
-  latestVersion: '1.9.0',
+  currentVersion: '2.0.0',
+  latestVersion: '2.0.0',
   updateAvailable: false,
-  releaseName: 'Sample release 1.9.0',
+  releaseName: 'Sample release 2.0.0',
   releaseUrl: '',
   notes: '',
   assetUrl: null,

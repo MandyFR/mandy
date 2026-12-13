@@ -80,3 +80,24 @@ test('aria-checked follows the value prop', async () => {
   expect(screen.getByRole('radio', { name: 'On' })).toHaveAttribute('aria-checked', 'true')
   expect(screen.getByRole('radio', { name: 'Auto' })).toHaveAttribute('aria-checked', 'false')
 })
+
+test('a disabled option is shown with why, cannot be picked, and the arrows step over it', async () => {
+  const onchange = vi.fn()
+  const list = [
+    { value: 'off', label: 'Off' },
+    { value: '2x', label: '2×' },
+    { value: '3x', label: '3×', disabled: true, title: '2× only' },
+    { value: '4x', label: '4×', disabled: true, title: '2× only' },
+  ]
+  render(Segmented, { props: { label: 'Frame generation', options: list, value: '2x', onchange } })
+  const three = screen.getByRole('radio', { name: '3×' })
+  expect(three).toBeDisabled()
+  expect(three).toHaveAttribute('title', '2× only')
+  const user = userEvent.setup()
+  await user.click(three)
+  expect(onchange).not.toHaveBeenCalled()
+  await user.tab()
+  expect(screen.getByRole('radio', { name: '2×' })).toHaveFocus()
+  await user.keyboard('{ArrowRight}')
+  expect(onchange).toHaveBeenLastCalledWith('off')
+})

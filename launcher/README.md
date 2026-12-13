@@ -1,0 +1,24 @@
+# Mandy (launcher)
+
+The desktop launcher, Tauri 2 + Svelte. `pnpm check`, `pnpm lint`, `pnpm test` and `pnpm build` for the front end,
+`cargo test --offline` in `src-tauri`, and `pnpm tauri build` for `Mandy.exe`.
+
+## Releases
+
+The updater (`src-tauri/src/updater.rs`) installs `mandy-win64.zip` from the latest release on Mandy's Forgejo, after
+checking it against `SHA256SUMS.txt`. `scripts/make-release.ps1` makes both files:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File launcher\scripts\make-release.ps1 `
+  -Launcher <Mandy.exe> -Leonida <leonida.exe> -Recipes <pipeline-recipes.bin> -Out <folder> [-Runtime <folder>]
+```
+
+- The zip holds only names the updater extracts, at its root: `mandy-launcher.exe` (the launcher, which the updater
+  puts in place of the running one), `leonida.exe`, `pipeline-recipes.bin`, and with `-Runtime` (a folder holding them)
+  `vcruntime140.dll`, `vcruntime140_1.dll` and `msvcp140.dll`. Nothing else: no game data.
+- The launcher never goes in as `mandy.exe`: the updater writes that as a plain file beside `leonida.exe`, and then
+  deletes `leonida.exe`.
+- `SHA256SUMS.txt` is one line, `<sha256>  mandy-win64.zip`. The script prints the zip's size and SHA-256.
+- Before uploading, check the folder with the updater's own code:
+  `$env:MANDY_RELEASE_DIR='<folder>'; cargo test --offline release_zip -- --ignored` (in `src-tauri`).
+- Then tag the version (`v2.0.0`) and attach both files to its release.

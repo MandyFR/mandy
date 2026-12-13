@@ -77,6 +77,8 @@ export class SettingsStore {
     const config = structuredClone(boot.config)
     // A launch option the stored config does not have yet (saved by an older launcher) reads as its default.
     config.launch = { ...structuredClone(boot.defaultLaunch), ...config.launch }
+    // A config saved before the shortcuts question existed has not asked it yet.
+    config.shortcutsAsked = config.shortcutsAsked === true
     this.#config = config
     this.#defaultLaunch = structuredClone(boot.defaultLaunch)
     this.definitions = boot.definitions
@@ -248,6 +250,13 @@ export class SettingsStore {
    */
   setTheme(id: ThemeId): void {
     this.#config.theme = { preset: THEME_PRESET[id], colors: {} }
+    void this.#saveConfig()
+  }
+
+  /** The first start's shortcuts question was answered (Yes or No): saved with config.json, it is not asked again. */
+  markShortcutsAsked(): void {
+    if (this.#config.shortcutsAsked) return
+    this.#config.shortcutsAsked = true
     void this.#saveConfig()
   }
 

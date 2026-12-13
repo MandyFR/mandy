@@ -752,6 +752,79 @@ mod tests {
         assert!(!allowed_update_url("https://evil.example.com/mandy-win64.zip"));
     }
 
+    /// The names launcher/scripts/make-release.ps1 puts in mandy-win64.zip (its release-entries block) are names this
+    /// updater extracts, at the root and in their case; the launcher goes as mandy-launcher.exe (the self-replace),
+    /// never as mandy.exe (a plain file beside leonida.exe, which the updater then deletes).
+    #[test]
+    fn the_release_script_puts_only_names_the_updater_takes() {
+        let script = include_str!("../../scripts/make-release.ps1");
+        let begin = script.find("# release-entries-begin").expect("release-entries-begin");
+        let end = script.find("# release-entries-end").expect("release-entries-end");
+        let block = &script[begin..end];
+        let mut names: Vec<&str> = Vec::new();
+        for piece in block.split('\'').skip(1).step_by(2) {
+            if piece.contains('.') && !piece.contains(' ') {
+                names.push(piece);
+            }
+        }
+        assert_eq!(
+            names,
+            [
+                "mandy-launcher.exe",
+                "leonida.exe",
+                "pipeline-recipes.bin",
+                "vcruntime140.dll",
+                "vcruntime140_1.dll",
+                "msvcp140.dll"
+            ]
+        );
+        for name in &names {
+            assert_eq!(allowed_release_entry(name), Some(PathBuf::from(name)), "{name}");
+        }
+        assert!(!names.contains(&"mandy.exe"));
+        assert!(script.contains("\"$hash  $AssetName`n\""), "SHA256SUMS.txt line");
+        let line = format!("{}  {ASSET_NAME}\n", "ab".repeat(32));
+        assert_eq!(parse_checksum(&line, ASSET_NAME), Some("ab".repeat(32)));
+    }
+
+    /// A zip make-release.ps1 made: `MANDY_RELEASE_DIR=<its -Out folder> cargo test -- --ignored release_zip`.
+    /// Every entry is one the updater extracts, the launcher is mandy-launcher.exe, no mandy.exe, SHA256SUMS.txt
+    /// holds the zip's SHA-256, and the updater's own extraction takes it into an empty folder.
+    #[test]
+    #[ignore]
+    fn release_zip_is_accepted_by_the_updater() {
+        let dir = PathBuf::from(std::env::var_os("MANDY_RELEASE_DIR").expect("MANDY_RELEASE_DIR"));
+        let zip_path = dir.join(ASSET_NAME);
+        let bytes = fs::read(&zip_path).unwrap();
+        assert!(bytes.len() as u64 <= MAX_RELEASE_ZIP);
+        let sums = fs::read_to_string(dir.join(CHECKSUMS_NAME)).unwrap();
+        let expected = parse_checksum(&sums, ASSET_NAME).expect("a line for mandy-win64.zip");
+        assert_eq!(format!("{:x}", Sha256::digest(&bytes)), expected);
+
+        let mut archive = ZipArchive::new(File::open(&zip_path).unwrap()).unwrap();
+        let mut names = Vec::new();
+        for i in 0..archive.len() {
+            let member = archive.by_index(i).unwrap();
+            let name = member.name().to_owned();
+            assert!(!member.is_dir(), "{name}");
+            assert!(member.size() <= MAX_RELEASE_MEMBER, "{name}");
+            assert_eq!(allowed_release_entry(&name), Some(PathBuf::from(&name)), "{name}");
+            names.push(name);
+        }
+        for required in ["mandy-launcher.exe", "leonida.exe", "pipeline-recipes.bin"] {
+            assert!(names.iter().any(|n| n == required), "{required} missing: {names:?}");
+        }
+        assert!(!names.iter().any(|n| n.eq_ignore_ascii_case("mandy.exe")), "{names:?}");
+
+        let install = tempfile::tempdir().unwrap();
+        let (launcher, installed_mandy_exe) = apply_archive(File::open(&zip_path).unwrap(), install.path()).unwrap();
+        assert!(launcher.is_some(), "the launcher is replaced");
+        assert!(!installed_mandy_exe, "mandy.exe would make the updater delete leonida.exe");
+        assert!(install.path().join("leonida.exe").is_file());
+        assert!(install.path().join("pipeline-recipes.bin").is_file());
+        println!("accepted: {names:?}, sha256 {expected}");
+    }
+
     /// Network: `cargo test -- --ignored mirror_release_is_usable`.
     #[test]
     #[ignore]

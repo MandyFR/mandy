@@ -263,6 +263,9 @@ export function untestedGroups(untested: readonly Definition[]): { id: string; t
 export interface Choice {
   value: string
   label: string
+  /** Shown but not offered, `title` saying why (Intel XeSS frame generation's 3× and up off Intel cards). */
+  disabled?: boolean
+  title?: string
 }
 
 /** The choices of a `setting` row: Auto (the default), then the definition's, each with its translated text. */

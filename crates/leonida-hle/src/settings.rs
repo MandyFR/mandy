@@ -273,6 +273,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" => Some(2.0),
             "3" => Some(3.0),
             "4" if s.target == Target::FrameGenerator => Some(4.0),
+            "5" if s.target == Target::FrameGenerator => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -1278,6 +1279,25 @@ mod tests {
         assert_eq!(parsed_dims("2160p"), Some((3840, 2160)));
         assert_eq!(parse(res, "default"), Some(None));
         assert_eq!(parse(res, "800x600"), None);
+    }
+
+    /// `frame_generator = xefg` in settings.ini (or `LEONIDA_FRAME_GENERATOR=xefg`,
+    /// or its number) names Intel's XeSS frame generation: the number the
+    /// layer reads (`leonida_gpu::xefg::GENERATOR`), never another
+    /// generator's (a value it did not know would fall back to the default,
+    /// DLSS where the card has it, without a word).
+    #[test]
+    fn frame_generator_xefg_names_intels_generator() {
+        let def = SETTINGS.iter().find(|s| s.key == "frame_generator").expect("frame_generator setting exists");
+        let value = |raw: &str| parse(def, raw).flatten().map(|i| def.choices[i].value);
+        let xefg = f64::from(leonida_gpu::xefg::GENERATOR);
+        assert_eq!(value("xefg"), Some(xefg));
+        assert_eq!(value("XeFG"), Some(xefg));
+        assert_eq!(value("5"), Some(xefg));
+        assert_eq!(value("dlss"), Some(1.0));
+        assert_eq!(value("ditto"), Some(4.0));
+        assert_eq!(parse(def, "xess"), None);
+        assert_eq!(parse(def, "default"), Some(None));
     }
 
     #[test]

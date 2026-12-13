@@ -309,7 +309,7 @@ pub(super) fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
 pub(super) fn set_to(s: &mut State, item: Item, to: usize) {
     match item {
         Item::Opt(o) => {
-            if menu::index(s.opts[o].wanted) != to {
+            if menu::index(s.opts[o].wanted) != to && menu::offered(s, o, menu::pick(to)) {
                 menu::change(s, o, menu::pick(to));
             }
         }
@@ -592,7 +592,13 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 None => {
                     let count = s.opts[o].def.choices.len() + 1;
                     let now = menu::index(s.opts[o].wanted);
-                    let next = if back { (now + count - 1) % count } else { (now + 1) % count };
+                    let step = |i: usize| if back { (i + count - 1) % count } else { (i + 1) % count };
+                    // Past what the row does not offer (XeSS frame generation's
+                    // 3x and up off Intel cards, `menu::offered`).
+                    let mut next = step(now);
+                    while next != now && !menu::offered(s, o, menu::pick(next)) {
+                        next = step(next);
+                    }
                     menu::change(s, o, menu::pick(next));
                 }
             },

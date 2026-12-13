@@ -325,7 +325,7 @@
         "setting.first_person.label": "Vista en primera persona",
         "setting.frame_generation.about": "Genera de uno a cinco fotogramas adicionales por cada fotograma del juego (de 2× a 6×). FSR y DittoSR solo generan uno (2×). Requiere DLSS, FSR o DittoSR como escalador.",
         "setting.frame_generation.label": "Generación de fotogramas",
-        "setting.frame_generator.about": "Elige DLSS de NVIDIA, FSR de AMD, MVFG de LEONIDA (hasta 6× en cualquier GPU) o DittoSR (con frame_gen=1 en su archivo .ini). Puedes combinar cualquier generador con cualquier escalador compatible.",
+        "setting.frame_generator.about": "Elige DLSS de NVIDIA, FSR de AMD, MVFG de LEONIDA (hasta 6× en cualquier GPU) o DittoSR (con frame_gen=1 en su archivo .ini). Puedes combinar cualquier generador con cualquier escalador compatible. XeFG: generación de fotogramas Intel XeSS (sus DLL en una carpeta xess junto a leonida.exe; se elige al iniciar; 2× en tarjetas NVIDIA y AMD, hasta 4× en Intel Arc).",
         "setting.frame_generator.label": "Generador de fotogramas",
         "setting.frame_rate.about": "Fotogramas por segundo que busca el juego: el intervalo que pide y el paso mínimo de su reloj.",
         "setting.frame_rate.label": "Límite de fotogramas",
@@ -549,6 +549,7 @@
         "status.not_readied": "no preparado",
         "status.not_there": "No está: {0}.",
         "status.reflex_next_frame": "Se da al controlador en el próximo fotograma del juego.",
+        "status.reflex_paused_xefg": "En pausa mientras la generación de fotogramas XeSS usa Intel XeLL.",
         "status.reflex_refused": "El controlador rechazó el modo.",
         "status.sharpen_fsr": "Nitidez propia de FSR (RCAS).",
         "status.sharpen_mode_hdr": "HDR lineal",
@@ -560,6 +561,12 @@
         "status.taken_next_start": "Se aplica en el próximo inicio.",
         "status.texture_drop_inactive": "sin efecto: la elección de banda del juego no es la de la capa en esta versión",
         "status.upscaler_missing": "{0} no está: {1}.",
-        "status.waits_frame_reset": "Espera al reinicio de fotograma del juego."
+        "status.waits_frame_reset": "Espera al reinicio de fotograma del juego.",
+        "status.xefg_active": "Generación de fotogramas Intel XeSS {0}: {1}x (elegida al iniciar).",
+        "status.xefg_capped": "Se pidió {0}x; esta tarjeta obtiene {1}x (3x y 4x requieren una GPU Intel Arc).",
+        "status.xefg_next_start": "La generación de fotogramas XeSS se elige al iniciar: reinicia el juego para aplicarla.",
+        "status.xefg_not_there": "La generación de fotogramas XeSS no se inició: {0}. No se generan fotogramas.",
+        "status.xefg_optiscaler": "OptiScaler está junto a leonida.exe: se omite la generación de fotogramas XeSS nativa.",
+        "status.xefg_waiting": "La generación de fotogramas Intel XeSS está activa (elegida al iniciar), esperando fotogramas del escalador de la capa."
     }
 }

@@ -324,7 +324,7 @@
         "setting.first_person.label": "Vista in prima persona",
         "setting.frame_generation.about": "Immagini generate tra i frame del gioco: da una a cinque per ognuno (da 2x a 6x; FSR e DittoSR ne fanno una). Richiede upscaling DLSS, FSR o DittoSR.",
         "setting.frame_generation.label": "Generazione di frame",
-        "setting.frame_generator.about": "Cosa genera le immagini tra i frame del gioco: la generazione di frame NVIDIA DLSS, quella di AMD FSR, MVFG, quella del layer (qualsiasi scheda, fino a 6x) o quella di DittoSR (frame_gen=1 nel suo ini). Ognuna funziona con ogni upscaler.",
+        "setting.frame_generator.about": "Cosa genera le immagini tra i frame del gioco: la generazione di frame NVIDIA DLSS, quella di AMD FSR, MVFG, quella del layer (qualsiasi scheda, fino a 6x) o quella di DittoSR (frame_gen=1 nel suo ini). Ognuna funziona con ogni upscaler. XeFG: generazione di frame Intel XeSS (le sue DLL in una cartella xess accanto a leonida.exe; scelta all'avvio; 2x su schede NVIDIA e AMD, fino a 4x su Intel Arc).",
         "setting.frame_generator.label": "Generatore di frame",
         "setting.frame_rate.about": "Frame al secondo a cui punta il gioco: l'intervallo tra i frame che richiede e il passo minimo del suo orologio di gioco.",
         "setting.frame_rate.label": "Limite di frame rate",
@@ -548,6 +548,7 @@
         "status.not_readied": "non pronto",
         "status.not_there": "Non presente: {0}.",
         "status.reflex_next_frame": "Dato al driver al prossimo frame del gioco.",
+        "status.reflex_paused_xefg": "In pausa mentre la generazione di frame XeSS usa Intel XeLL.",
         "status.reflex_refused": "Il driver ha rifiutato la modalità.",
         "status.sharpen_fsr": "La nitidezza di FSR (RCAS).",
         "status.sharpen_mode_hdr": "HDR lineare",
@@ -559,6 +560,12 @@
         "status.taken_next_start": "Preso al prossimo avvio.",
         "status.texture_drop_inactive": "non attivo: la scelta della fascia del gioco non è quella del layer in questa versione",
         "status.upscaler_missing": "{0} non presente: {1}.",
-        "status.waits_frame_reset": "Attende il reset dei frame del gioco."
+        "status.waits_frame_reset": "Attende il reset dei frame del gioco.",
+        "status.xefg_active": "Generazione di frame Intel XeSS {0}: {1}x (scelta all'avvio).",
+        "status.xefg_capped": "Chiesto {0}x; questa scheda ottiene {1}x (3x e 4x richiedono una GPU Intel Arc).",
+        "status.xefg_next_start": "La generazione di frame XeSS si sceglie all'avvio: riavvia il gioco per applicarla.",
+        "status.xefg_not_there": "La generazione di frame XeSS non è partita: {0}. Nessun frame viene generato.",
+        "status.xefg_optiscaler": "OptiScaler è accanto a leonida.exe: la generazione di frame XeSS nativa viene saltata.",
+        "status.xefg_waiting": "La generazione di frame Intel XeSS è attiva (scelta all'avvio), in attesa dei frame dall'upscaler del layer."
     }
 }

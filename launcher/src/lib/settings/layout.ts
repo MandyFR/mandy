@@ -15,7 +15,7 @@ export type FieldSource =
   | { kind: 'setting'; key: string }
   | { kind: 'app'; key: 'language' | 'theme' | 'uiSize' }
   /** A button that does something (no value): the NVIDIA driver profile, the shader cache. */
-  | { kind: 'action'; key: 'nvProfile' | 'clearCache' }
+  | { kind: 'action'; key: 'nvProfile' | 'clearCache' | 'shortcuts' }
 
 /** The sources of the rows that are not a settings.rs key. */
 type OwnSource = Exclude<FieldSource, { kind: 'setting' }>
@@ -113,7 +113,7 @@ const launch = (key: keyof LaunchOptions): OwnSource => ({ kind: 'launch', key }
 const path = (key: keyof Paths): OwnSource => ({ kind: 'path', key })
 const setting = (key: string): Extract<FieldSource, { kind: 'setting' }> => ({ kind: 'setting', key })
 const app = (key: 'language' | 'theme' | 'uiSize'): OwnSource => ({ kind: 'app', key })
-const action = (key: 'nvProfile' | 'clearCache'): OwnSource => ({ kind: 'action', key })
+const action = (key: 'nvProfile' | 'clearCache' | 'shortcuts'): OwnSource => ({ kind: 'action', key })
 
 /** Frame generation reads Off for `default` (the setting's default) and for an explicit `off`. */
 const FRAME_GENERATION_OFF: DimCondition = { id: 'frame_generation', is: ['default', 'off'] }
@@ -307,6 +307,10 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
       }),
       own('dataDir', path('dataDir'), 'path', { label: 'settings.paths.dataDir.label' }),
       own('cacheDir', path('cacheDir'), 'path', { label: 'settings.paths.cacheDir.label' }),
+      own('shortcuts', action('shortcuts'), 'button', {
+        label: 'settings.paths.shortcuts.label',
+        hint: 'settings.paths.shortcuts.hint',
+      }),
     ]),
     section('driver', 'settings.paths.section.driver', [
       own('nvProfile', action('nvProfile'), 'button', {
@@ -378,11 +382,25 @@ export function isDimmed(row: LayoutRow, read: (id: string) => string | boolean)
 }
 
 /**
+ * The settings.rs keys no row shows and the tab Advanced leaves out too: DLSS 5's switch (`neural_rendering`) has its own
+ * section in Upscaling (DlssNrSection), and its strengths and style keep the game's defaults (changed in F1 only).
+ */
+export const NOT_LISTED: ReadonlySet<string> = new Set([
+  'neural_rendering',
+  'neural_intensity',
+  'neural_tone',
+  'neural_structure',
+  'neural_skin',
+  'neural_style',
+])
+
+/**
  * The definitions no row names (a `setting` or `launch` row of that key): the tab Advanced shows them after its own rows,
- * so nothing of settings.rs goes missing (DittoSR, MVFG and the layer's generator are choices of the rows that name them).
+ * so nothing of settings.rs goes missing (DittoSR, MVFG and the layer's generator are choices of the rows that name them),
+ * save those of NOT_LISTED.
  */
 export function unplacedDefinitions(definitions: Definition[]): Definition[] {
-  const placed = new Set<string>()
+  const placed = new Set<string>(NOT_LISTED)
   for (const sections of Object.values(SETTINGS_LAYOUT)) {
     for (const { rows } of sections) {
       for (const { source } of rows) {

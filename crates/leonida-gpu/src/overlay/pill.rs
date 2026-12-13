@@ -160,6 +160,8 @@ pub(super) fn neural_badge(now: Neural, lang: Lang) -> Option<(String, Chip)> {
 pub(super) struct Generating {
     pub(super) per: u32,
     streamline: bool,
+    /// Intel's XeSS frame generation presents (`crate::xefg`).
+    xefg: bool,
     generator: Option<Generator>,
     asked: u32,
 }
@@ -169,6 +171,7 @@ impl Generating {
         Generating {
             per: super::perf::generation(),
             streamline: crate::slfg::live(),
+            xefg: crate::xefg::presents(),
             generator: crate::dlssfg::running(),
             asked: crate::dlssfg::asked_count(),
         }
@@ -189,6 +192,7 @@ fn frame_generation_of(
 ) -> Fg {
     if g.per > 1 {
         let running = match g.generator {
+            _ if g.xefg => FgRun::Other("XeFG", g.per),
             _ if g.streamline => FgRun::Dlss(g.per, dlss_g()),
             Some(Generator::Dlss) => FgRun::Dlss(g.per, dlss_g()),
             Some(Generator::Fsr) => FgRun::Fsr(fsr_fg()),
@@ -203,7 +207,7 @@ fn frame_generation_of(
     let off_reason = match g.asked {
         0 => None,
         // A generator runs and shows no made frames (between loads, or paused).
-        _ if g.streamline || g.generator.is_some() => Some("idle".to_owned()),
+        _ if g.streamline || g.xefg || g.generator.is_some() => Some("idle".to_owned()),
         _ => Some("not started".to_owned()),
     };
     Fg {
@@ -292,9 +296,14 @@ mod tests {
     }
 
     fn fg(per: u32, streamline: bool, generator: Option<Generator>, asked: u32) -> Fg {
+        fg_with(per, streamline, false, generator, asked)
+    }
+
+    fn fg_with(per: u32, streamline: bool, xefg: bool, generator: Option<Generator>, asked: u32) -> Fg {
         let g = Generating {
             per,
             streamline,
+            xefg,
             generator,
             asked,
         };
@@ -363,6 +372,18 @@ mod tests {
             FgRun::Other("DittoSR", 2)
         );
         assert_eq!(fg(2, false, None, 1).off_reason, None);
+    }
+
+    /// Intel's XeSS swap chain presents: the badge names it while it
+    /// generates, and says it is paused (not "not started") while it does not.
+    #[test]
+    fn xefg_is_named_while_its_swap_chain_presents() {
+        assert_eq!(fg_with(2, false, true, None, 1).running, FgRun::Other("XeFG", 2));
+        assert_eq!(fg_with(2, false, true, None, 1).off_reason, None);
+        assert_eq!(fg_with(0, false, true, None, 1).running, FgRun::Off);
+        assert_eq!(fg_with(0, false, true, None, 1).off_reason.as_deref(), Some("idle"));
+        // Frame generation off in the menu: nothing to say.
+        assert_eq!(fg_with(0, false, true, None, 0).off_reason, None);
     }
 
     #[test]

@@ -324,7 +324,7 @@
         "setting.first_person.label": "First-person view",
         "setting.frame_generation.about": "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one). Needs DLSS, FSR or DittoSR upscaling.",
         "setting.frame_generation.label": "Frame generation",
-        "setting.frame_generator.about": "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), or DittoSR's (its ini's frame_gen=1). Each works with each upscaler.",
+        "setting.frame_generator.about": "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), DittoSR's (its ini's frame_gen=1), or XeFG, Intel XeSS frame generation (its DLLs in a xess folder beside leonida.exe; chosen at start; 2x on NVIDIA and AMD cards, up to 4x on Intel Arc). Each works with each upscaler.",
         "setting.frame_generator.label": "Frame generator",
         "setting.frame_rate.about": "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock.",
         "setting.frame_rate.label": "Frame-rate cap",
@@ -548,6 +548,7 @@
         "status.not_readied": "not readied",
         "status.not_there": "Not there: {0}.",
         "status.reflex_next_frame": "Given to the driver at the title's next frame.",
+        "status.reflex_paused_xefg": "Paused while XeSS frame generation uses Intel XeLL.",
         "status.reflex_refused": "The driver refused the mode.",
         "status.sharpen_fsr": "FSR's own sharpening (RCAS).",
         "status.sharpen_mode_hdr": "linear HDR",
@@ -559,6 +560,12 @@
         "status.taken_next_start": "Taken at the next start.",
         "status.texture_drop_inactive": "not in effect: the title's band choice is not the layer's on this build",
         "status.upscaler_missing": "{0} not there: {1}.",
-        "status.waits_frame_reset": "Waits for the title's frame reset."
+        "status.waits_frame_reset": "Waits for the title's frame reset.",
+        "status.xefg_active": "Intel XeSS {0} frame generation: {1}x (chosen at start).",
+        "status.xefg_capped": "{0}x asked; this card gets {1}x (3x and 4x need an Intel Arc GPU).",
+        "status.xefg_next_start": "XeSS frame generation is chosen at start: restart the game to apply.",
+        "status.xefg_not_there": "XeSS frame generation did not start: {0}. No frames are generated.",
+        "status.xefg_optiscaler": "OptiScaler is next to leonida.exe: native XeSS frame generation is skipped.",
+        "status.xefg_waiting": "Intel XeSS frame generation is on (chosen at start), waiting for frames from the layer's upscaler."
     }
 }

@@ -321,7 +321,7 @@
     "setting.first_person.label": "Вид от 1-го лица",
     "setting.frame_generation.about": "Дополнительные кадры между реальными: от 1 до 5 на каждый кадр (от 2x до 6x; FSR и DittoSR делают 1). Требует DLSS, FSR или DittoSR.",
     "setting.frame_generation.label": "Генерация кадров",
-    "setting.frame_generator.about": "Чем генерировать кадры: NVIDIA DLSS FG, AMD FSR, MVFG (встроенный, любая карта, до 6x) или DittoSR (frame_gen=1 в ini). Работает с любым апскейлером.",
+    "setting.frame_generator.about": "Чем генерировать кадры: NVIDIA DLSS FG, AMD FSR, MVFG (встроенный, любая карта, до 6x) или DittoSR (frame_gen=1 в ini). Работает с любым апскейлером. XeFG: генерация кадров Intel XeSS (её DLL в папке xess рядом с leonida.exe; выбирается при запуске; 2x на картах NVIDIA и AMD, до 4x на Intel Arc).",
     "setting.frame_generator.label": "Генератор кадров",
     "setting.frame_rate.about": "Целевой лимит кадров в секунду: задаёт интервал кадра и минимальный шаг игрового таймера.",
     "setting.frame_rate.label": "Лимит FPS",
@@ -545,6 +545,7 @@
     "status.not_readied": "не готово",
     "status.not_there": "Не найдено: {0}.",
     "status.reflex_next_frame": "Передано драйверу на следующем кадре.",
+    "status.reflex_paused_xefg": "На паузе, пока генерация кадров XeSS использует Intel XeLL.",
     "status.reflex_refused": "Драйвер отклонил этот режим.",
     "status.sharpen_fsr": "Родная резкость FSR (RCAS).",
     "status.sharpen_mode_hdr": "линейный HDR",
@@ -556,6 +557,12 @@
     "status.taken_next_start": "Применится при следующем запуске.",
     "status.texture_drop_inactive": "не действует: выбор уровня текстур игры не совпал в этом билде",
     "status.upscaler_missing": "{0} не найден: {1}.",
-    "status.waits_frame_reset": "Ожидает сброса кадра игрой."
+    "status.waits_frame_reset": "Ожидает сброса кадра игрой.",
+    "status.xefg_active": "Генерация кадров Intel XeSS {0}: {1}x (выбрана при запуске).",
+    "status.xefg_capped": "Запрошено {0}x; эта карта получает {1}x (3x и 4x требуют GPU Intel Arc).",
+    "status.xefg_next_start": "Генерация кадров XeSS выбирается при запуске: перезапустите игру, чтобы применить.",
+    "status.xefg_not_there": "Генерация кадров XeSS не запустилась: {0}. Кадры не генерируются.",
+    "status.xefg_optiscaler": "OptiScaler лежит рядом с leonida.exe: встроенная генерация кадров XeSS пропущена.",
+    "status.xefg_waiting": "Генерация кадров Intel XeSS включена (выбрана при запуске), ждёт кадров от апскейлера слоя."
   }
 }

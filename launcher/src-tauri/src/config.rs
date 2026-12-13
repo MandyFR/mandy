@@ -70,7 +70,7 @@ impl Default for LaunchOptions {
         Self {
             console: "series-s".into(),
             resolution: DEFAULT.into(),
-            skip_intro: true,
+            skip_intro: false,
             stream_budget: None,
             card_budget: None,
             ultimate_edition: false,
@@ -120,6 +120,10 @@ pub struct Config {
     pub theme: Theme,
     /// The window's language: one of LANGUAGES, or "" to follow Windows' (the default).
     pub language: String,
+    /// The first start asked whether to make the shortcuts (Desktop and Start menu), whatever the answer: it is not
+    /// asked again. A config saved before the question existed reads false, so it is asked once.
+    #[serde(rename = "shortcutsAsked")]
+    pub shortcuts_asked: bool,
 }
 
 impl Config {
@@ -551,6 +555,23 @@ mod tests {
     }
 
 
+    /// DLSS 5 (Neural Rendering) is the game's `neural_rendering` in settings.ini now (shared with its F1 menu): the
+    /// switch an older launcher kept in launcher-config.json (`dlssNr`) is read without error, ignored, and not saved.
+    #[test]
+    fn an_older_config_with_the_dlss_nr_switch_loads_and_drops_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("launcher-config.json");
+        fs::write(&path, r#"{"launch": {"console": "series-x", "dlssNr": true}, "language": "fr"}"#).unwrap();
+        let config = Config::load(temp.path()).unwrap();
+        assert_eq!(config.launch.console, "series-x");
+        assert_eq!(config.language, "fr");
+        config.save(temp.path()).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("dlssNr"), "{saved}");
+        let json = serde_json::to_value(LaunchOptions::default()).unwrap();
+        assert!(json.get("dlssNr").is_none());
+    }
+
     #[test]
     fn display_mode_and_hdr_read_as_game_default_when_missing_and_validate_their_choices() {
         // A config saved before the two rows existed.
@@ -644,6 +665,23 @@ mod tests {
         let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert!(saved["paths"].get("bindings").is_none(), "{saved}");
         assert_eq!(saved["paths"]["gameDir"], game.to_string_lossy().as_ref());
+    }
+
+    /// The shortcuts question: not asked in a new config, nor in one saved before the field existed; an answer is kept.
+    #[test]
+    fn shortcuts_asked_is_false_by_default_and_in_an_older_config_and_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::initial(dir.path());
+        assert!(!config.shortcuts_asked);
+        assert!(!Config::default().shortcuts_asked);
+        let older: Config = serde_json::from_str(r#"{"launch": {"console": "series-x"}, "language": "fr"}"#).unwrap();
+        assert!(!older.shortcuts_asked);
+        assert_eq!(older.language, "fr");
+        config.shortcuts_asked = true;
+        config.save(dir.path()).unwrap();
+        let text = fs::read_to_string(dir.path().join("launcher-config.json")).unwrap();
+        assert!(text.contains("\"shortcutsAsked\": true"), "{text}");
+        assert!(Config::load(dir.path()).unwrap().shortcuts_asked);
     }
 
     /// A config an editor saved as UTF-8 with a BOM (Notepad's "UTF-8 with BOM") loads with its values; the launcher

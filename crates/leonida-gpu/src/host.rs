@@ -3281,10 +3281,19 @@ fn create() -> windows::core::Result<Host> {
                 tracing::warn!("device-removed data asked (LEONIDA_D3D12_DRED) but this D3D12 gave no settings for it");
             }
         }
+        // Intel's XeSS frame generation (`crate::xefg`), when the player
+        // picked it: fixed for the run here, its DLLs loaded now. One
+        // generator at a time: with it, Streamline is not loaded.
+        crate::xefg::latch();
+        let xefg = crate::xefg::ready();
         // Streamline, only on explicit opt-in (`LEONIDA_FG_BACKEND=streamline`):
         // loaded before the device. Unset, nothing of it is loaded or run.
         if crate::slfg::backend_streamline() {
-            crate::slfg::init();
+            if xefg {
+                tracing::info!("frame generation: Streamline backend not loaded, XeSS frame generation was chosen (one generator at a time)");
+            } else {
+                crate::slfg::init();
+            }
         }
         tracing::info!(build = build_name(), "Mandy (git.leonida.now/leonida/mandy): leonida build {}", build_name());
         let native = !on_wine();
@@ -18072,10 +18081,16 @@ impl Host {
         // frame generation's present and ours alike).
         #[cfg(feature = "diagnostics")]
         crate::ab::shown();
-        // Streamline's frame generation (`crate::slfg`): the swap chain is
-        // its own and generates at our present; leonida's own stays out.
+        // Streamline's frame generation (`crate::slfg`) or Intel's XeSS
+        // (`crate::xefg`): the swap chain is theirs and generates at our
+        // present; leonida's own stays out.
         let streamline = crate::slfg::live();
+        let xefg = crate::xefg::presents();
+        // The frame's colour without the interface, for Intel's swap chain
+        // (`crate::hudless`; `dlssfg::present` takes it on its own path).
+        let hudless_copy = if xefg { crate::hudless::presented(&shown.texture) } else { None };
         if !streamline
+            && !xefg
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
             p.meter.frame(p.hwnd);
@@ -18136,6 +18151,87 @@ impl Host {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                }
+            }
+            // Intel's swap chain: the frame's inputs and its picture without
+            // the interface, tagged on this list (the one that fills the back
+            // buffer, run before the present), here: the first plane is in
+            // the back buffer, the interface planes are not yet. The picture
+            // is the copy made in front of the title's interface composite
+            // where the interface is no plane of the present, else the first
+            // plane; where the picture is scaled or letterboxed to the window
+            // (16:9 output on a 16:10 monitor), through a texture of ours with
+            // the back buffer's geometry (`crate::xefg::hudless_source`).
+            if xefg {
+                use crate::xefg::{Hudless, HudlessSource};
+                let size = [width, height];
+                let fits = |t: &ID3D12Resource| {
+                    let d = t.GetDesc();
+                    (d.Width, d.Height) == (u64::from(width), height)
+                };
+                let source = crate::xefg::hudless_source(
+                    hudless_copy.is_some(),
+                    hudless_copy.as_ref().is_some_and(fits),
+                    !over.is_empty(),
+                    whole,
+                );
+                let ours = match source {
+                    HudlessSource::CopyDrawn | HudlessSource::BackBuffer => {
+                        crate::xefg::hudless_target(&self.device, size, format)
+                    }
+                    HudlessSource::Copy | HudlessSource::FirstPlane => None,
+                };
+                let hudless = match (source, &hudless_copy, &ours) {
+                    (HudlessSource::Copy, Some(copy), _) => Some(Hudless {
+                        texture: copy,
+                        state: D3D12_RESOURCE_STATE_COPY_DEST,
+                        copied: true,
+                        ours: false,
+                    }),
+                    (HudlessSource::FirstPlane, _, _) => Some(Hudless {
+                        texture,
+                        state: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        copied: false,
+                        ours: false,
+                    }),
+                    (HudlessSource::CopyDrawn, Some(copy), Some(target)) => {
+                        // Drawn as the first plane is into the back buffer
+                        // (same viewport, black bars), from the copy at rest.
+                        list.ResourceBarrier(&[
+                            transition(copy, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                            transition(target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                        ]);
+                        let drew = crate::planes::record(self, list, target, size, format, copy, format, false);
+                        list.ResourceBarrier(&[
+                            transition(copy, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                            transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST),
+                        ]);
+                        drew.then_some(Hudless {
+                            texture: target,
+                            state: D3D12_RESOURCE_STATE_COPY_DEST,
+                            copied: true,
+                            ours: true,
+                        })
+                    }
+                    (HudlessSource::BackBuffer, _, Some(target)) => {
+                        to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        list.CopyResource(target, &back);
+                        Some(Hudless {
+                            texture: target,
+                            state: D3D12_RESOURCE_STATE_COPY_DEST,
+                            copied: false,
+                            ours: true,
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(keep) = crate::xefg::tag(list, hudless, size) {
+                    copy.hold(keep);
+                }
+            }
+            if drawn {
+                if state != D3D12_RESOURCE_STATE_RENDER_TARGET {
+                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 }
                 for plane in &over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
@@ -18200,6 +18296,9 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
+                if xefg {
+                    crate::xefg::before_present();
+                }
                 let result = self.present_swap_chain(&p.swap_chain);
                 #[cfg(feature = "diagnostics")]
                 if _copy_marks[0] != 0 && crate::texture_first_use::enabled() {
@@ -18211,6 +18310,9 @@ impl Host {
                 crate::overlay::acknowledge(result, overlay_ack);
                 if streamline {
                     crate::slfg::after_present();
+                }
+                if xefg {
+                    crate::xefg::after_present();
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
@@ -18310,23 +18412,39 @@ impl Host {
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
+            // With Intel's XeSS frame generation (`crate::xefg`, chosen at
+            // start): its proxy swap chain in place of ours; without its DLLs
+            // or where it cannot be made, ours (no frame generation).
+            let intel = crate::xefg::swap_chain(
+                &factory,
+                &self.device,
+                &self.queues[crate::queues::GRAPHICS],
+                hwnd,
+                &desc,
+                self.adapter_vendor_id(),
+            );
             // With Streamline's frame generation: through its factory proxy
             // and on its queue proxy, so the swap chain is its proxy.
-            let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
-                proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
-            });
-            let swap_chain = match proxied {
-                Some(Ok(swap_chain)) => {
+            let proxied = if intel.is_some() {
+                None
+            } else {
+                crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
+                    proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
+                })
+            };
+            let swap_chain = match (intel, proxied) {
+                (Some(intel), _) => intel,
+                (None, Some(Ok(swap_chain))) => {
                     crate::slfg::swap_chain_made(true, None);
                     swap_chain
                 }
-                Some(Err(e)) => {
+                (None, Some(Err(e))) => {
                     crate::slfg::swap_chain_made(false, Some(&e));
                     factory
                         .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                         .cast::<IDXGISwapChain3>()?
                 }
-                None => factory
+                (None, None) => factory
                     .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                     .cast::<IDXGISwapChain3>()?,
             };
@@ -20455,11 +20573,8 @@ impl Host {
         adapter.map_or(0, |a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0))
     }
 
-    /// PCI vendor ID of the adapter running the host device.
-    ///
-    /// Leonida (this base): read by Mandy's `library::allows_static_samplers`, whose callers (`places.rs`) are not
-    /// on this base.
-    #[allow(dead_code)]
+    /// PCI vendor ID of the adapter running the host device (Intel's XeSS
+    /// frame generation's multiplier, `crate::xefg`).
     pub(crate) fn adapter_vendor_id(&self) -> Option<u32> {
         // SAFETY: a plain query on the adapter kept with this device.
         unsafe { self.adapter.as_ref()?.GetDesc1() }.ok().map(|desc| desc.VendorId)

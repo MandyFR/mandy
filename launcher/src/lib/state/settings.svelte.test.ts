@@ -38,6 +38,7 @@ const config: Config = {
   launch,
   theme: { preset: 'mandy', colors: { accent: '#ff0066' } },
   language: '',
+  shortcutsAsked: true,
 }
 
 const boot = (overrides: Partial<Bootstrap> = {}): Bootstrap => ({

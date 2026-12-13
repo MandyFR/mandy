@@ -5,6 +5,7 @@ import { ConsoleStore } from './console.svelte'
 import { FgToolsStore } from './fgtools.svelte'
 import { GameFilesStore } from './gamefiles.svelte'
 import { Flag, Loaded } from './loaded.svelte'
+import { ModsStore } from './mods.svelte'
 import { Motion, createMotionEnv, type MotionEnv } from './motion.svelte'
 import { NoticeStore } from './notices.svelte'
 import type { Notify } from './notify'
@@ -27,6 +28,8 @@ export interface Stores {
   setup: SetupStore
   gamefiles: GameFilesStore
   runtimes: RuntimesStore
+  /** The Mods page: the catalogue and the mods folder. */
+  mods: ModsStore
   saves: SavesStore
   prepare: PrepareStore
   update: UpdateStore
@@ -117,6 +120,14 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
   })
   const processActive = () => profileActive.current || ACTIVE_RUNS.has(run.state.kind)
   const runtimes: RuntimesStore = new RuntimesStore({ commands, events, dialogs, config, processActive, notify })
+  const mods = new ModsStore({
+    commands,
+    events,
+    config,
+    processActive,
+    runtimesBusy: () => runtimes.busy,
+    notify,
+  })
   const update = new UpdateStore({ commands, events, config, processActive, runtimeBusy: () => runtimes.busy, notify })
 
   const motion = new Motion(
@@ -135,6 +146,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     setup,
     gamefiles: new GameFilesStore({ commands, events, config }),
     runtimes,
+    mods,
     saves: new SavesStore({ commands, dataDir: () => settings.config.paths.dataDir }),
     prepare,
     update,

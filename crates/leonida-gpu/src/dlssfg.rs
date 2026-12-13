@@ -183,7 +183,8 @@ impl Generator {
 static ASKED: AtomicU32 = AtomicU32::new(0);
 
 /// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 MVFG,
-/// 4 DittoSR, 0 the default.
+/// 4 DittoSR, 5 Intel XeSS (`crate::xefg`, chosen at start: none of the
+/// layer's own generates), 0 the default.
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 
 /// [`prepare`]'s findings by generator: the raw hardware/driver most frames
@@ -286,6 +287,12 @@ fn pick(
     generates: impl Fn(Generator) -> Option<u32>,
 ) -> (Generator, u32) {
     let generator = choose(named, can);
+    // XeSS frame generation is Intel's swap chain (`crate::xefg`): one
+    // generator at a time, so none of the layer's generates, whether it
+    // presents or (without its DLLs) not.
+    if named == crate::xefg::GENERATOR {
+        return (generator, 0);
+    }
     (generator, generates(generator).map_or(0, |most| count.min(most)))
 }
 
@@ -314,17 +321,26 @@ pub fn ask(count: u32) -> u32 {
     wanted().1
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR; `None`: the
-/// default, DLSS where it can generate, else FSR), from any thread at any
-/// time; taken at the title's next present.
+/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 Intel XeSS;
+/// `None`: the default, DLSS where it can generate, else FSR), from any
+/// thread at any time; taken at the title's next present (XeSS at the
+/// next start, `crate::xefg`).
 pub fn ask_generator(which: Option<u32>) {
-    ASKED_GENERATOR.store(
-        match which {
-            Some(n @ (1..=4)) => n,
-            _ => 0,
-        },
-        Relaxed,
-    );
+    ASKED_GENERATOR.store(named_generator(which), Relaxed);
+}
+
+/// The number [`ask_generator`] keeps for `which`.
+fn named_generator(which: Option<u32>) -> u32 {
+    match which {
+        Some(n @ 1..=4) => n,
+        Some(n) if n == crate::xefg::GENERATOR => n,
+        _ => 0,
+    }
+}
+
+/// The generator last asked for ([`ask_generator`]; 0 the default).
+pub(crate) fn asked_generator() -> u32 {
+    ASKED_GENERATOR.load(Relaxed)
 }
 
 /// For the settings menu: how frame generation stands against what was
@@ -333,6 +349,9 @@ pub fn status() -> String {
     let asked = asked();
     if asked == 0 {
         return String::new();
+    }
+    if let Some(said) = crate::xefg::status() {
+        return said;
     }
     if let Some(said) = crate::slfg::status() {
         return said;
@@ -1188,8 +1207,9 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+    // Streamline's frame generation (`crate::slfg`) and Intel's
+    // (`crate::xefg`) tag the same copies.
+    if generated_each() == 0 && !((crate::slfg::live() || crate::xefg::presents()) && asked() != 0) {
         return;
     }
     let _zone = leonida_tracy::zone!("frame generation: copy the frame's inputs");
@@ -2267,7 +2287,7 @@ mod give_up_tests {
     use super::{
         FAILURES_TO_GIVE_UP, Generator, failures_in_a_row, give_up_line, gives_up,
         refused_at_any_size, result_text, takes_over_from_dlss, to_try,
-        give_up_refused, pick, refusal_to_try, take_refusal,
+        give_up_refused, named_generator, pick, refusal_to_try, take_refusal,
     };
     use std::cell::Cell;
     use std::sync::OnceLock;
@@ -2300,6 +2320,26 @@ mod give_up_tests {
         slots[Generator::Ditto.index()].set("gone".into()).unwrap();
         assert_eq!(pick(3, 2, can(&slots), generates(&slots)), (Generator::Mvfg, 0));
         assert_eq!(pick(4, 2, can(&slots), generates(&slots)), (Generator::Ditto, 0));
+    }
+
+    /// XeSS frame generation named (Intel's swap chain, `crate::xefg`):
+    /// none of the layer's own generates, even where they all could. One
+    /// generator at a time.
+    #[test]
+    fn named_xefg_keeps_every_generator_of_the_layer_off() {
+        let slots = [const { OnceLock::new() }; 4];
+        let xefg = crate::xefg::GENERATOR;
+        for count in 0..=5 {
+            assert_eq!(pick(xefg, count, can(&slots), generates(&slots)).1, 0, "{count}");
+        }
+        assert_eq!(named_generator(Some(xefg)), xefg);
+        // Numbers past it are the default, as before.
+        assert_eq!(named_generator(Some(xefg + 1)), 0);
+        assert_eq!(named_generator(Some(0)), 0);
+        assert_eq!(named_generator(None), 0);
+        for n in 1..=4 {
+            assert_eq!(named_generator(Some(n)), n);
+        }
     }
 
     #[test]
@@ -3138,6 +3178,69 @@ pub(crate) fn report(frames: f64) {
 pub(crate) fn asked_count() -> u32 {
     asked()
 }
+
+/// What XeSS frame generation ([`crate::xefg`]) takes of the frame the
+/// title presents next.
+pub(crate) struct XefgInputs {
+    pub depth: ID3D12Resource,
+    pub vectors: ID3D12Resource,
+    /// The part of the motion vector texture the frame uses (and of the
+    /// depth, at render size).
+    pub vectors_size: [u32; 2],
+    pub vectors_scale: [f32; 2],
+    pub jitter: [f32; 2],
+    pub reset: bool,
+    pub depth_inverted: bool,
+    pub vectors_jittered: bool,
+    pub vectors_at_output: bool,
+    /// World to camera and camera to clip (without jitter), rows as the
+    /// title has them; none without the title's camera.
+    pub camera: Option<([[f32; 4]; 4], [[f32; 4]; 4])>,
+    /// Held until the list that tags them has run.
+    pub keep: Box<dyn std::any::Any + Send>,
+}
+
+/// The inputs of the frame last submitted, taken (each frame's once): none
+/// when the dispatch's sizes or numbers are not usable. Our copies rest in
+/// [`XEFG_INPUT_STATE`] between lists.
+pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
+    let inputs = held(&SUBMITTED).take()?;
+    if !usable(&inputs) {
+        return None;
+    }
+    let camera = inputs
+        .camera
+        .as_ref()
+        .and_then(|c| View::of(c, &inputs))
+        .map(|v| (single(&v.from_world), single(&v.to_clip)));
+    TITLE_FRAMES.fetch_add(1, Relaxed);
+    Some(XefgInputs {
+        depth: inputs.copies.depth.clone(),
+        vectors: inputs.copies.vectors.clone(),
+        vectors_size: inputs.vectors_size,
+        vectors_scale: inputs.vectors_scale,
+        jitter: inputs.jitter,
+        reset: inputs.reset,
+        depth_inverted: inputs.depth_inverted,
+        vectors_jittered: inputs.vectors_jittered,
+        vectors_at_output: inputs.vectors_at_output,
+        camera,
+        keep: Box::new(inputs.copies.clone()),
+    })
+}
+
+/// A frame's inputs can be tagged: its sizes within our copies and its
+/// jitter and motion-vector scale finite.
+fn usable(inputs: &Inputs) -> bool {
+    let sizes_fit = [inputs.render, inputs.vectors_size]
+        .into_iter()
+        .zip(inputs.copies.made_for)
+        .all(|(size, (width, height, _))| !size.contains(&0) && u64::from(size[0]) <= width && size[1] <= height);
+    sizes_fit && inputs.jitter.iter().chain(&inputs.vectors_scale).all(|v| v.is_finite())
+}
+
+/// The state our input copies rest in between lists.
+pub(crate) const XEFG_INPUT_STATE: D3D12_RESOURCE_STATES = INPUT_REST;
 
 /// A frame's inputs for Streamline's frame generation: the copies of its
 /// depth and motion vectors and what its constants are made of.

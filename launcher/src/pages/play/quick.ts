@@ -65,7 +65,14 @@ export function quickChoices(row: LayoutRow, current: string, resolutions: reado
   return current !== '' && !base.includes(current) ? [...base, current] : base
 }
 
-const NAMES: Record<string, string> = { dlss: 'DLSS', fsr: 'FSR', dittosr: 'DittoSR', mvfg: 'MVFG', ditto: 'DittoSR' }
+const NAMES: Record<string, string> = {
+  dlss: 'DLSS',
+  fsr: 'FSR',
+  dittosr: 'DittoSR',
+  mvfg: 'MVFG',
+  ditto: 'DittoSR',
+  xefg: 'XeFG',
+}
 
 /** A value's label in the language: the setting's choice id when the table has it, else the value written plainly. */
 export function quickLabel(row: LayoutRow, value: string): string {

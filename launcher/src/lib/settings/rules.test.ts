@@ -9,12 +9,20 @@ import {
   runtimeNeeded,
   getFieldDimState,
   isFieldModified,
+  isIntelGpu,
   isLaunchModified,
   isNvidiaOrUnknown,
   isRtx20or30,
   isTitleModified,
   mfgUnlockerWrites,
+  optionalAndMissing,
+  pastTwoTimes,
+  xefgTwoTimesOnly,
+  xefgWrites,
   type RuleState,
+  dlssNrWithFrameGeneration,
+  isRtx50,
+  neuralRenderingOn,
 } from './rules'
 
 const defaultLaunch: LaunchOptions = {
@@ -463,5 +471,100 @@ describe('isNvidiaOrUnknown (the one NVIDIA rule: runtime packages, driver profi
     expect(isNvidiaOrUnknown(null)).toBe(true)
     expect(isNvidiaOrUnknown(undefined)).toBe(true)
     expect(isNvidiaOrUnknown({ gpu: '' })).toBe(true)
+  })
+})
+
+describe('XeFG (Intel XeSS frame generation)', () => {
+  const pkg = (id: string, status: Package['status'], onRequest?: boolean): Package => ({
+    id,
+    title: id,
+    detail: '',
+    folder: '',
+    status,
+    missing: [],
+    mismatched: [],
+    ...(onRequest === undefined ? {} : { onRequest }),
+  })
+  const card = (name: string | null): Pick<Hardware, 'gpu'> => ({ gpu: name })
+
+  test('the package installed on request is never installed by itself, whatever the card', () => {
+    const packages = [pkg('fsr', 'Missing', false), pkg('xess', 'Missing', true), pkg('sdl', 'Missing')]
+    expect(autoInstallIds(packages, card('Intel(R) Arc(TM) A770 Graphics'))).toEqual(['fsr', 'sdl'])
+    expect(autoInstallIds(packages, card('NVIDIA GeForce RTX 4070'))).toEqual(['fsr', 'sdl'])
+  })
+
+  test('only a missing package installed on request is optional; on disk it is checked like the others', () => {
+    expect(optionalAndMissing(pkg('xess', 'Missing', true))).toBe(true)
+    expect(optionalAndMissing(pkg('xess', 'Installed', true))).toBe(false)
+    expect(optionalAndMissing(pkg('xess', 'Verified', true))).toBe(false)
+    expect(optionalAndMissing(pkg('fsr', 'Missing'))).toBe(false)
+  })
+
+  test('an Intel card by its name; no name yet is not Intel', () => {
+    expect(isIntelGpu(card('Intel(R) Arc(TM) B580 Graphics'))).toBe(true)
+    expect(isIntelGpu(card('Intel(R) Iris(R) Xe Graphics'))).toBe(true)
+    expect(isIntelGpu(card('NVIDIA GeForce RTX 4070 Laptop GPU'))).toBe(false)
+    expect(isIntelGpu(card('AMD Radeon RX 7800 XT'))).toBe(false)
+    expect(isIntelGpu(card(null))).toBe(false)
+    expect(isIntelGpu(null)).toBe(false)
+  })
+
+  test('2× only with XeFG off an Intel card', () => {
+    expect(xefgTwoTimesOnly({ frame_generator: 'xefg' }, card('NVIDIA GeForce RTX 4070'))).toBe(true)
+    expect(xefgTwoTimesOnly({ frame_generator: 'xefg' }, card('Intel(R) Arc(TM) A770 Graphics'))).toBe(false)
+    expect(xefgTwoTimesOnly({ frame_generator: 'dlss' }, card('NVIDIA GeForce RTX 4070'))).toBe(false)
+    expect(xefgTwoTimesOnly({}, null)).toBe(false)
+  })
+
+  test('past 2× is 3x and up', () => {
+    expect(['off', 'default', '2x'].map(pastTwoTimes)).toEqual([false, false, false])
+    expect(['3x', '4x', '6x'].map(pastTwoTimes)).toEqual([true, true, true])
+  })
+
+  test('picking XeFG off an Intel card brings 3× and up to 2×, as the game menu does', () => {
+    const nvidia = card('NVIDIA GeForce RTX 4070')
+    expect(xefgWrites('frame_generator', 'xefg', { frame_generation: '4x' }, nvidia)).toEqual([
+      { key: 'frame_generation', value: '2x' },
+    ])
+    expect(xefgWrites('frame_generator', 'xefg', { frame_generation: '2x' }, nvidia)).toEqual([])
+    expect(xefgWrites('frame_generator', 'xefg', {}, nvidia)).toEqual([])
+    expect(xefgWrites('frame_generator', 'dlss', { frame_generation: '4x' }, nvidia)).toEqual([])
+    expect(xefgWrites('frame_generator', 'xefg', { frame_generation: '4x' }, card('Intel(R) Arc(TM) A770'))).toEqual([])
+    expect(xefgWrites('frame_generation', '4x', { frame_generator: 'xefg' }, nvidia)).toEqual([])
+  })
+})
+
+describe('DLSS 5 (Neural Rendering)', () => {
+  const card = (name: string | null) => ({ gpu: name })
+  test.each([
+    ['NVIDIA GeForce RTX 5090', true],
+    ['NVIDIA GeForce RTX 5080', true],
+    ['NVIDIA GeForce RTX 5070 Ti', true],
+    ['NVIDIA GeForce RTX 5060 Laptop GPU', true],
+    ['NVIDIA GeForce RTX 5050', true],
+    ['NVIDIA GeForce RTX 4090', false],
+    ['NVIDIA GeForce RTX 3050', false],
+    ['NVIDIA GeForce RTX 2080 Ti', false],
+    ['AMD Radeon RX 9070 XT', false],
+    ['Intel(R) Arc(TM) B580 Graphics', false],
+    [null, false],
+  ])('%s is an RTX 50: %s', (name, want) => {
+    expect(isRtx50(card(name))).toBe(want)
+  })
+
+  test('settings.ini says: off when absent (the game default), on only for on', () => {
+    expect(neuralRenderingOn({})).toBe(false)
+    expect(neuralRenderingOn({ neural_rendering: 'default' })).toBe(false)
+    expect(neuralRenderingOn({ neural_rendering: 'off' })).toBe(false)
+    expect(neuralRenderingOn({ neural_rendering: 'on' })).toBe(true)
+    expect('dlssNr' in defaultLaunch).toBe(false)
+  })
+
+  test('the frame generation warning holds only with both on', () => {
+    expect(dlssNrWithFrameGeneration({ neural_rendering: 'on', frame_generation: '2x' })).toBe(true)
+    expect(dlssNrWithFrameGeneration({ neural_rendering: 'on', frame_generation: 'off' })).toBe(false)
+    expect(dlssNrWithFrameGeneration({ neural_rendering: 'on' })).toBe(false)
+    expect(dlssNrWithFrameGeneration({ neural_rendering: 'off', frame_generation: '4x' })).toBe(false)
+    expect(dlssNrWithFrameGeneration({ frame_generation: '4x' })).toBe(false)
   })
 })
