@@ -97,8 +97,11 @@ pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
 /// The syncs a shader's read of a constant buffer may have: ALL, DRAW,
-/// VERTEX_SHADING, PIXEL_SHADING, COMPUTE_SHADING, ALL_SHADING.
-const SYNC_SHADING: u32 = 0x1 | 0x2 | 0x8 | 0x10 | 0x80 | 0x1000;
+/// VERTEX_SHADING, PIXEL_SHADING, COMPUTE_SHADING, RAYTRACING, ALL_SHADING,
+/// NON_PIXEL_SHADING. (The title's barriers name neither of the last two
+/// alone, [`SYNC_IMAGE`]; the runtime takes both with CONSTANT_BUFFER
+/// access, `device_barrier_tests`.)
+const SYNC_SHADING: u32 = 0x1 | 0x2 | 0x8 | 0x10 | 0x80 | 0x100 | 0x1000 | 0x2000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
@@ -748,6 +751,11 @@ impl Read {
     /// (vkd3d-proton's mapping of the two has both already; D3D12 does not
     /// promise it.)
     fn widen(&mut self) {
+        self.widen_with(leonida_shader::emit::constants_cbv());
+    }
+
+    /// [`Self::widen`] under the bits `bits` of `LEONIDA_CONSTANTS_CBV`.
+    fn widen_with(&mut self, bits: u32) {
         for g in &mut self.kept {
             let before = *g;
             if g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
@@ -760,7 +768,7 @@ impl Read {
             // constant buffers (the constants of its tables).
             if g.access[1] & ACCESS_SHADER_RESOURCE != 0
                 && g.sync[1] & SYNC_SHADING != 0
-                && leonida_shader::emit::constants_cbv_views()
+                && bits & leonida_shader::emit::CBV_VIEWS != 0
             {
                 g.access[1] |= ACCESS_CONSTANT_BUFFER;
             }
@@ -1178,6 +1186,29 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
     };
     let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
     title_groups(list, 1, std::ptr::from_ref(&group).cast());
+}
+
+/// The global barrier that goes beside the legacy UAV barrier standing for a
+/// title's legacy barrier that names a buffer (`crate::list` `barrier`),
+/// under the bits `bits` of `LEONIDA_CONSTANTS_CBV`: with bit 1, where
+/// shaders read constants through constant buffer views, [`FULL`]. A UAV
+/// barrier orders shader writes before later unordered access, not before a
+/// read through the constant cache; nor does it name any other access the
+/// title's barrier may have moved the buffer to.
+pub(crate) fn buffer_barrier_global(bits: u32) -> Option<Global> {
+    (bits & leonida_shader::emit::CBV_VIEWS != 0).then_some(FULL)
+}
+
+/// A title's legacy barrier that names a buffer, on `list`, behind the
+/// legacy barriers that stand for it: [`buffer_barrier_global`]'s global
+/// barrier, if any.
+pub(crate) fn buffer_wait(list: &HostList) {
+    let Some(global) = buffer_barrier_global(leonida_shader::emit::constants_cbv()) else {
+        return;
+    };
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| format!("wait (ours, after a title barrier on buffers): global {}", global.text()));
+    record(&list.list7, &[global], &[]);
 }
 
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
@@ -1615,6 +1646,55 @@ mod coalesce_tests {
         read.coalesce_globals();
         assert_eq!(read.kept, vec![pre_widened]);
     }
+
+    /// With `LEONIDA_CONSTANTS_CBV` bit 1 shaders read some shader resources as constant
+    /// buffers: AccessAfter SHADER_RESOURCE also names CONSTANT_BUFFER behind every sync a
+    /// shader's read may have, NON_PIXEL_SHADING and RAYTRACING alone included; not behind a
+    /// sync of no shader (COPY), and not without the bit.
+    #[test]
+    fn shader_resource_reads_behind_every_shading_sync_are_constant_buffer_reads_with_bit_1() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_SYNC_DRAW, D3D12_BARRIER_SYNC_NON_PIXEL_SHADING, D3D12_BARRIER_SYNC_PIXEL_SHADING,
+            D3D12_BARRIER_SYNC_RAYTRACING, D3D12_BARRIER_SYNC_VERTEX_SHADING,
+        };
+        use leonida_shader::emit::{CBV_HEAP_UNGUARDED, CBV_UNGUARDED, CBV_VIEWS};
+        let after = |sync: u32, bits: u32| {
+            let g = Global { sync: [SYNC_COMPUTE_SHADING, sync], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+            let mut read = Read { kept: vec![g], ..Default::default() };
+            read.widen_with(bits);
+            read.kept[0].access[1]
+        };
+        let shading = [
+            D3D12_BARRIER_SYNC_ALL,
+            D3D12_BARRIER_SYNC_DRAW,
+            D3D12_BARRIER_SYNC_VERTEX_SHADING,
+            D3D12_BARRIER_SYNC_PIXEL_SHADING,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_SYNC_ALL_SHADING,
+            D3D12_BARRIER_SYNC_NON_PIXEL_SHADING,
+            D3D12_BARRIER_SYNC_RAYTRACING,
+        ];
+        for sync in shading.map(|s| s.0 as u32) {
+            assert_eq!(after(sync, CBV_VIEWS), ACCESS_SHADER_RESOURCE | super::ACCESS_CONSTANT_BUFFER, "sync {sync:#x}");
+            assert_eq!(after(sync, CBV_UNGUARDED | CBV_HEAP_UNGUARDED), ACCESS_SHADER_RESOURCE, "sync {sync:#x}, no bit 1");
+        }
+        assert_eq!(after(SYNC_COPY, CBV_VIEWS), ACCESS_SHADER_RESOURCE, "COPY");
+    }
+
+    /// A title's legacy barrier that names a buffer is recorded as a legacy UAV barrier, which
+    /// orders shader writes before later unordered access only. With bit 1, where shaders read
+    /// constants through constant buffer views, a global barrier from every access to every
+    /// access ([`FULL`]) goes beside it, so that the constant cache sees the writes; without it,
+    /// nothing more.
+    #[test]
+    fn a_legacy_buffer_barrier_orders_constant_buffer_reads_with_bit_1() {
+        use leonida_shader::emit::{CBV_HEAP_UNGUARDED, CBV_UNGUARDED, CBV_VIEWS};
+        assert_eq!(super::buffer_barrier_global(CBV_VIEWS), Some(FULL));
+        assert_eq!(super::buffer_barrier_global(CBV_VIEWS | CBV_UNGUARDED | CBV_HEAP_UNGUARDED), Some(FULL));
+        assert_eq!(super::buffer_barrier_global(0), None);
+        assert_eq!(super::buffer_barrier_global(CBV_UNGUARDED | CBV_HEAP_UNGUARDED), None);
+    }
 }
 
 #[cfg(feature = "diagnostics")]
@@ -1914,5 +1994,139 @@ mod tests {
         assert_eq!(r.kept[0].sync, [SYNC_DEPTH_STENCIL, SYNC_ALL]);
         assert_eq!(r.kept[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
         assert_eq!(r.any_access, 1);
+    }
+}
+
+/// The global barriers the layer records for shader reads through constant buffer views, on the
+/// device (ignored: a device test, and one that turns the debug layer on where Windows has it).
+#[cfg(test)]
+mod device_barrier_tests {
+    use super::{
+        ACCESS_CONSTANT_BUFFER, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, FULL, Global, SYNC_ALL, SYNC_ALL_SHADING,
+        SYNC_COMPUTE_SHADING,
+    };
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::*;
+    use windows::core::Interface;
+
+    /// One list with `globals` (behind a legacy UAV barrier with `uav_first`), closed and run:
+    /// what the debug layer said of it (severity, id and text; nothing without the layer), whether
+    /// it closed, and whether it ran with the device left.
+    fn barriers_said(device: &ID3D12Device, globals: &[Global], uav_first: bool) -> (Vec<(i32, i32, String)>, bool, bool) {
+        // SAFETY: plain D3D12 calls on objects made here; the barriers outlive the call.
+        unsafe {
+            let messages = device.cast::<ID3D12InfoQueue>().ok();
+            if let Some(m) = &messages {
+                m.ClearStoredMessages();
+            }
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .expect("a queue");
+            let alloc: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("an allocator");
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("a list");
+            if uav_first {
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+            }
+            super::record(&list.cast().expect("a list with enhanced barriers"), globals, &[]);
+            let closed = list.Close().is_ok();
+            let ran = closed && {
+                queue.ExecuteCommandLists(&[Some(list.cast().expect("a command list"))]);
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
+                queue.Signal(&fence, 1).expect("a signal");
+                let since = std::time::Instant::now();
+                while fence.GetCompletedValue() < 1 && since.elapsed().as_secs() < 30 {
+                    std::thread::yield_now();
+                }
+                fence.GetCompletedValue() >= 1 && device.GetDeviceRemovedReason().is_ok()
+            };
+            let said = messages
+                .map(|m| {
+                    (0..m.GetNumStoredMessages())
+                        .map(|i| {
+                            let mut len = 0;
+                            let _ = m.GetMessage(i, None, &mut len);
+                            let mut bytes = vec![0u64; len.div_ceil(8)];
+                            let message = bytes.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                            match m.GetMessage(i, Some(message), &mut len) {
+                                Ok(()) => (
+                                    (*message).Severity.0,
+                                    (*message).ID.0,
+                                    std::ffi::CStr::from_ptr((*message).pDescription.cast()).to_string_lossy().into_owned(),
+                                ),
+                                Err(e) => (0, 0, format!("unreadable message: {e}")),
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            (said, closed, ran)
+        }
+    }
+
+    /// Global barriers whose SyncAfter is NON_PIXEL_SHADING or RAYTRACING alone, with AccessAfter
+    /// SHADER_RESOURCE and CONSTANT_BUFFER (what `Read::widen_with` makes of the title's
+    /// SHADER_RESOURCE behind them with bit 1), and a legacy UAV barrier followed by [`FULL`] in one
+    /// list (a title's legacy barrier on a buffer with bit 1, `buffer_wait`), close and run with the
+    /// device left, on the default adapter and on WARP, and the debug layer, where Windows has it
+    /// (Graphics Tools), says no warning or error of them. A pair a global barrier may not have
+    /// (DEPTH_STENCIL_WRITE before, SHADER_RESOURCE after) does not close: the runtime checks the
+    /// pairs it is given.
+    #[test]
+    #[ignore = "requires D3D12 (device test); the debug layer where Windows has it"]
+    fn shading_syncs_with_constant_buffer_reads_close_and_run_on_the_device() {
+        let (non_pixel, raytracing) = (D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0 as u32, D3D12_BARRIER_SYNC_RAYTRACING.0 as u32);
+        let read = ACCESS_SHADER_RESOURCE | ACCESS_CONSTANT_BUFFER;
+        let cases: [(&str, Vec<Global>, bool); 4] = [
+            ("ALL_SHADING", vec![Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], access: [ACCESS_UNORDERED_ACCESS, read] }], false),
+            ("NON_PIXEL_SHADING", vec![Global { sync: [SYNC_COMPUTE_SHADING, non_pixel], access: [ACCESS_UNORDERED_ACCESS, read] }], false),
+            ("RAYTRACING", vec![Global { sync: [SYNC_COMPUTE_SHADING, raytracing], access: [ACCESS_UNORDERED_ACCESS, read] }], false),
+            ("legacy UAV barrier, then FULL", vec![FULL], true),
+        ];
+        let refused = Global { sync: [SYNC_ALL, SYNC_ALL], access: [0x20, ACCESS_SHADER_RESOURCE] };
+        let mut ran = 0;
+        // SAFETY: plain D3D12 and DXGI calls with valid out pointers.
+        unsafe {
+            let mut debug: Option<ID3D12Debug> = None;
+            let layer = D3D12GetDebugInterface(&mut debug).is_ok() && debug.is_some();
+            if let Some(debug) = &debug {
+                debug.EnableDebugLayer();
+            }
+            eprintln!("debug layer: {}", if layer { "on" } else { "not available (no Graphics Tools): the runtime's own checks only" });
+            let dxgi: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("DXGI");
+            let adapters: [(&str, Option<IDXGIAdapter>); 2] =
+                [("hardware", dxgi.EnumAdapters(0).ok()), ("WARP", dxgi.EnumWarpAdapter().ok())];
+            for (backend, adapter) in adapters {
+                let Some(adapter) = adapter else {
+                    eprintln!("{backend}: no adapter");
+                    continue;
+                };
+                let mut device: Option<ID3D12Device> = None;
+                if let Err(e) = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) {
+                    eprintln!("{backend}: no device ({e})");
+                    continue;
+                }
+                let device = device.expect("a device");
+                let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+                let enhanced = device
+                    .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut options).cast(), size_of_val(&options) as u32)
+                    .is_ok()
+                    && options.EnhancedBarriersSupported.as_bool();
+                assert!(enhanced, "{backend}: no enhanced barriers");
+                for (name, globals, uav_first) in &cases {
+                    let (said, closed, ran) = barriers_said(&device, globals, *uav_first);
+                    eprintln!("{backend}, {name}: closed {closed}, ran {ran}, said {said:?}");
+                    // (Severity 0, 1, 2: corruption, error, warning.)
+                    assert!(closed && ran && said.iter().all(|m| m.0 > 2), "{backend}, {name}: {said:?}");
+                }
+                let (said, closed, _) = barriers_said(&device, &[refused], false);
+                eprintln!("{backend}, a refused pair (control): closed {closed}, said {said:?}");
+                assert!(!closed, "{backend}: a pair no global barrier may have closed");
+                ran += 1;
+            }
+        }
+        assert!(ran > 0, "no device");
     }
 }
