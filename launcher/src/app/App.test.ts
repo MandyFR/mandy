@@ -600,7 +600,7 @@ describe('status chip', () => {
 describe('version and update', () => {
   test('the version label shows v and the app version', async () => {
     await startPlain()
-    expect(screen.getByRole('button', { name: 'v1.9.0' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'v2.0.0' })).toBeInTheDocument()
     expect(screen.queryByTestId('update-pill')).not.toBeInTheDocument()
   })
 
@@ -608,7 +608,7 @@ describe('version and update', () => {
     const t = await startPlain({ scenario: 'update-ready' })
     const pill = await screen.findByTestId('update-pill')
     expect(pill).toHaveTextContent('Update 1.10.0')
-    expect(screen.queryByRole('button', { name: 'v1.9.0' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'v2.0.0' })).not.toBeInTheDocument()
     await userEvent.setup().click(pill)
     const card = screen.getByRole('dialog', { name: 'Mandy 1.10.0' })
     expect(card).toHaveTextContent('12 MB · checked with SHA-256')
@@ -723,8 +723,8 @@ describe('version and update', () => {
     let release: () => void = () => {}
     let gate = false
     const info = {
-      currentVersion: '1.9.0',
-      latestVersion: '1.9.0',
+      currentVersion: '2.0.0',
+      latestVersion: '2.0.0',
       updateAvailable: false,
       releaseName: '',
       releaseUrl: '',
@@ -741,7 +741,7 @@ describe('version and update', () => {
     await waitFor(() => expect(stores.update.state.kind).toBe('up-to-date'))
     gate = true
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
-    fireEvent.click(screen.getByRole('button', { name: 'v1.9.0' }))
+    fireEvent.click(screen.getByRole('button', { name: 'v2.0.0' }))
     flushSync()
     expect(stores.update.state.kind).toBe('checking')
     expect(screen.getByRole('button', { name: 'Checking…' })).toBeInTheDocument()
@@ -751,14 +751,14 @@ describe('version and update', () => {
     await vi.advanceTimersByTimeAsync(2900)
     expect(screen.getByRole('button', { name: 'Up to date' })).toBeInTheDocument()
     await vi.advanceTimersByTimeAsync(200)
-    expect(screen.getByRole('button', { name: 'v1.9.0' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'v2.0.0' })).toBeInTheDocument()
   })
 
   test('a failed manual check raises an error notice', async () => {
     await startPlain({ commands: { checkUpdate: () => Promise.reject(new Error('offline')) } })
     await waitFor(() => expect(stores.update.state.kind).toBe('failed'))
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-    await userEvent.setup().click(screen.getByRole('button', { name: 'v1.9.0' }))
+    await userEvent.setup().click(screen.getByRole('button', { name: 'v2.0.0' }))
     const alert = await screen.findByRole('alert')
     expect(alert).toHaveTextContent('Could not check for updates')
     expect(alert).toHaveTextContent('offline')
