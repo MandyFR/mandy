@@ -71,6 +71,9 @@ pub(crate) struct Pending {
     /// one-time draw unknown to [`Pending::lasting`] can only be lost once
     /// per pipeline, not forever (#335).
     dropped_once: AtomicBool,
+    /// Leonida: refused because `warm-bad.txt` lists it ([`Pending::make`]): its draws and
+    /// dispatches are dropped for that ([`listed_out`]).
+    listed: AtomicBool,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -107,6 +110,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            listed: AtomicBool::new(false),
             base: None,
         }
     }
@@ -128,6 +132,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            listed: AtomicBool::new(false),
             base: Some(base.clone()),
         }
     }
@@ -153,6 +158,7 @@ impl Pending {
         if let Some(why) = super::guard::bad_reason(&self.key) {
             tracing::warn!(pipeline = %self.key, shaders = ?self.shaders, "{}", super::guard::not_made(&why));
             NOT_MADE_BAD.fetch_add(1, Ordering::Relaxed);
+            self.listed.store(true, Ordering::Relaxed);
             self.refuse();
             return;
         }
@@ -1913,6 +1919,22 @@ static FINISHED: AtomicU64 = AtomicU64::new(0);
 /// Pipelines not made because `warm-bad.txt` lists them ([`Pending::make`]).
 static NOT_MADE_BAD: AtomicU64 = AtomicU64::new(0);
 
+/// Leonida (tests): a pipeline refused because `warm-bad.txt` lists its key `key`, as [`Pending::make`] refuses it.
+#[cfg(test)]
+pub(crate) fn refused_for_a_list(key: &str) -> Arc<Pending> {
+    let mut p = Pending::new(Vec::new(), None);
+    p.key = key.to_owned();
+    super::guard::bad_keys(|keys| keys.insert(p.key.clone(), "exit code: 0xc0000005".to_owned()));
+    p.make();
+    Arc::new(p)
+}
+
+/// Leonida: whether `p` was refused because `warm-bad.txt` lists it ([`Pending::make`]): a
+/// draw or dispatch with it is dropped for that, which `crate::draw` counts apart.
+pub(crate) fn listed_out(p: &Pending) -> bool {
+    p.listed.load(Ordering::Relaxed)
+}
+
 /// One left the queue made.
 fn finished() {
     FINISHED.fetch_add(1, Ordering::Relaxed);
@@ -3390,11 +3412,12 @@ mod tests {
         let before = NOT_MADE_BAD.load(Ordering::Relaxed);
         p.make();
         assert!(matches!(p.made.get(), Some(None)), "no host pipeline for it");
-        assert_eq!(
-            NOT_MADE_BAD.load(Ordering::Relaxed),
-            before + 1,
-            "refused for warm-bad.txt"
-        );
+        // (At least: the count is the whole process's, and `draw`'s test of a listed dispatch refuses one too, in
+        // parallel.)
+        assert!(NOT_MADE_BAD.load(Ordering::Relaxed) > before, "refused for warm-bad.txt");
+        // Leonida: and known as refused for the list, so that its draws and dispatches are counted apart.
+        assert!(listed_out(&p));
+        assert!(!listed_out(&Pending::new(Vec::new(), None)), "a pipeline not refused");
     }
 
     /// Leonida (Mandy's `early_start`): the title's creation starts a pipeline only when an earlier run drew or

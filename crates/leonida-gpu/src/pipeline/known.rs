@@ -11,7 +11,8 @@
 //! compiled when a draw wants it. Making all of them in the running title
 //! (`LEONIDA_EARLY_ALL=1`) ended it inside the driver's compiler; made here,
 //! a compiler that crashes or hangs ends a child process, costs that pipeline
-//! alone and is named in `warm-bad.txt`.
+//! alone and is named in `warm-bad.txt`: tried again once, then out for good
+//! if it ends a process again ([`TWICE`]).
 //!
 //! Two files beside the library, both only ever added to (a torn end is cut
 //! off): `known-shaders.bin` (stage, hash, length, container) and
@@ -518,6 +519,17 @@ pub fn keys(dir: &Path) -> Vec<String> {
     all
 }
 
+/// Leonida: the key of each pipeline the game learned in `dir` (`learned-pipelines.bin`), whatever
+/// `LEONIDA_PIPELINE_LEARN` says: with it off, [`keys`] leaves them out, and a `warm-bad.txt` line of one is neither
+/// made again nor to be taken out (the game still makes such a pipeline when it meets it).
+pub fn learned_keys(dir: &Path) -> Vec<String> {
+    let mut all = Vec::new();
+    walk_entries_read(&dir.join(LEARNED), |_, e| {
+        all.push(e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect());
+    });
+    all
+}
+
 /// `LEONIDA_WARM_BAD_FP=1` (off by default): `warm-bad.txt` lines carry the fingerprint
 /// ([`fingerprint`]) a pipeline ended a process on, and [`bad_keys`] keeps it out only under that
 /// one; the game's guard reads it the same way. Off: every line is out for good, as before.
@@ -563,6 +575,25 @@ pub fn bad_why(line: &str) -> &str {
     let why = after_word(line);
     let why = if why.starts_with("fp=") { after_word(why) } else { why };
     why.trim_end()
+}
+
+/// The pipelines kept out, beside the pipeline library: each ended a precompile's process (`leonida warm`), and the
+/// game never makes one (`guard`), nor does any earlier build that shares the folder.
+pub const BAD_FILE: &str = "warm-bad.txt";
+
+/// What a [`BAD_FILE`] line's reason ends with when its pipeline ended a precompile's process a second time, in a
+/// precompile after the one of its first line: out for good. A line without it (every line an earlier build wrote) is
+/// a first end, which a process ended from outside (Task Manager, `Stop-Process`, a bench that ends the game, the game
+/// itself ended) cannot be told from by its exit code: the next precompile makes that pipeline again, and takes the
+/// line out once it is made. Every line keeps the pipeline out of the game meanwhile, in this build and in earlier
+/// ones (which read the first word of each line).
+pub const TWICE: &str = "(twice)";
+
+/// Whether `why`, what a [`BAD_FILE`] line says after its key ([`bad_why`]), ends with [`TWICE`]: its pipeline is out
+/// for good.
+pub fn twice(why: &str) -> bool {
+    let why = why.trim_end();
+    why == TWICE || why.strip_suffix(TWICE).is_some_and(|rest| rest.ends_with(char::is_whitespace))
 }
 
 /// How a process ends that was interrupted: STATUS_CONTROL_C_EXIT (Ctrl+C or Ctrl+Break in its
@@ -1119,6 +1150,23 @@ mod tests {
         assert_eq!(bad_keys(&text, fp), HashSet::from([b, d]));
         // The older form `<fingerprint> <key>` gives no reason: out as before.
         assert_eq!(bad_keys(&format!("{fp} {a}\n"), fp), HashSet::from([a]));
+    }
+
+    /// A `warm-bad.txt` line is of a second end of a process when its reason ends with the mark, spaces after it
+    /// allowed; a line of a first end (every line an earlier build wrote) is not, nor one where the mark is part of a
+    /// word. A marked line still keeps its pipeline out, and an interrupt's never does.
+    #[test]
+    fn a_second_end_of_a_process_is_told_by_its_mark() {
+        let (a, fp) = ("0123456789abcdef0123456789abcdef", "00000000000000aa");
+        assert!(twice(&format!("exit code: 0xc0000005 {TWICE}")));
+        assert!(twice(&format!("hung for 180 s {TWICE}  ")));
+        assert!(twice(TWICE));
+        assert!(!twice("exit code: 0xc0000005"));
+        assert!(!twice(""));
+        assert!(!twice("x(twice)"));
+        let line = format!("{a} fp={fp} exit code: 0xc0000005 {TWICE}");
+        assert!(twice(bad_why(&line)));
+        assert_eq!(bad_keys(&line, fp), HashSet::from([a]));
     }
 
     /// The book is cut only at the end of what was read: a file that cannot

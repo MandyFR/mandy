@@ -208,7 +208,16 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let due = due_now(&text, &id, || !blobs || steps.kept(&pipelines, &identity));
     // Leonida (this base): the list made, pipelines the game met since that no precompile made make it due.
-    let met = if due == Due::Done { met_due(&pipelines, &text, &id, &identity) } else { None };
+    // Leonida (this base): and pipelines that ended a precompile's process once ([`suspects_due`]), which the game keeps
+    // out until a precompile makes them again; counted with those met, as pipelines the game met not made yet.
+    let met = if due == Due::Done {
+        match (met_due(&pipelines, &text, &id, &identity), suspects_due(&pipelines, &identity)) {
+            (None, None) => None,
+            (met, suspects) => Some(met.unwrap_or(0) + suspects.unwrap_or(0)),
+        }
+    } else {
+        None
+    };
     match (due, met) {
         (Due::Done, None) => {
             say!("{NOTHING_DUE} ({} ms)", began.elapsed().as_millis());
@@ -293,6 +302,37 @@ fn met_due(pipelines: &Path, note: &str, id: &str, fingerprint: &str) -> Option<
         .filter(|key| !done.contains(key.as_str()) && !bad.contains(key.as_str()))
         .count();
     (unmade > 0).then_some(unmade)
+}
+
+/// Leonida (this base): how many pipelines `warm-bad.txt` in `pipelines` lists as suspects (they ended a precompile's
+/// process once, `warm::strikes`: every line an earlier build wrote among them; under `fingerprint` with
+/// `LEONIDA_WARM_BAD_FP`): the game keeps them out, and the next precompile makes them again (their line taken out once
+/// made or found marked made, marked out for good if one ends a process again). `None` when there is none; cheap
+/// without the file, the usual case.
+fn suspects_due(pipelines: &Path, fingerprint: &str) -> Option<usize> {
+    suspects_due_with(pipelines, fingerprint, leonida_hle::known_pipelines::learn_on())
+}
+
+/// [`suspects_due`] with the learned list in the precompile's or not (`learn`, `LEONIDA_PIPELINE_LEARN`): left out, a
+/// learned pipeline's line is not counted (no precompile makes it, nor takes the line out, `warm::settle_strikes`:
+/// counted, every start would be due).
+fn suspects_due_with(pipelines: &Path, fingerprint: &str, learn: bool) -> Option<usize> {
+    use leonida_hle::known_pipelines as known;
+    let text = std::fs::read_to_string(pipelines.join(known::BAD_FILE)).ok()?;
+    let bad_fp = known::bad_fp_on().then_some(fingerprint);
+    let (_, mut suspects) = crate::warm::strikes(&text, bad_fp);
+    if !learn && !suspects.is_empty() {
+        let learned = keys_from(&std::fs::read(pipelines.join(LEARNED)).unwrap_or_default(), 0);
+        for key in &learned {
+            suspects.remove(key.as_str());
+        }
+    }
+    if suspects.is_empty() {
+        return None;
+    }
+    // (Review I3: not left out once marked made. A precompile stopped after it made a suspect, before its tidy, left
+    // the line, which the game still reads: the next start's precompile plans nothing for it and takes the line out.)
+    Some(suspects.len())
 }
 
 /// Leonida (this base): the bytes of the book and of the learned list the last precompile of the list `id` went
@@ -847,6 +887,56 @@ mod tests {
         meet(&dir, LEARNED, &[0xcd]);
         assert_eq!(met_due(&dir, &seen, "L-x", fp), Some(1), "learned another since");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Leonida (this base): a pipeline that ended a precompile's process once (a line of `warm-bad.txt` without the mark
+    /// of a second end, every line an earlier build wrote among them) makes a start with the list made due until a
+    /// precompile made it for this fingerprint or it ended a process again; nothing without the file, nor with an
+    /// interrupt's line alone.
+    #[test]
+    fn a_pipeline_that_ended_a_process_once_makes_the_start_due() {
+        let dir = met_dir("suspect");
+        let (fp, a, b) = ("00000000000000aa", "ab".repeat(16), "cd".repeat(16));
+        assert_eq!(suspects_due(&dir, fp), None, "no file");
+        let bad = dir.join("warm-bad.txt");
+        std::fs::write(&bad, format!("{a} exit code: 0xc000013a\n")).unwrap();
+        assert_eq!(suspects_due(&dir, fp), None, "an interrupt's line");
+        std::fs::write(&bad, format!("{a} exit code: 0xffffffff\n{b} hung for 180 s\n")).unwrap();
+        assert_eq!(suspects_due(&dir, fp), Some(2), "an earlier build's lines");
+        // Marked made by a precompile stopped before it took the line out (review I3): still due, as the game still
+        // keeps it out.
+        std::fs::write(dir.join("warm-done.txt"), format!("{} {a}\n", crate::warm::driver_mark(fp))).unwrap();
+        assert_eq!(suspects_due(&dir, fp), Some(2), "one marked made, its line still there");
+        std::fs::write(&bad, format!("{a} exit code: 0xffffffff\n{b} hung for 180 s\n{b} exit code: 0xc0000005 (twice)\n"))
+            .unwrap();
+        assert_eq!(suspects_due(&dir, fp), Some(1), "the other out for good");
+        std::fs::write(&bad, format!("{a} exit code: 0xffffffff (twice)\n{b} exit code: 0xc0000005 (twice)\n")).unwrap();
+        assert_eq!(suspects_due(&dir, fp), None, "both out for good");
+        // Review minors: a blank line is no suspect; with the learned list left out, a learned pipeline's line is not
+        // counted (nothing would take it out), with it in, it is.
+        std::fs::write(&bad, "\n\n").unwrap();
+        assert_eq!(suspects_due(&dir, fp), None, "blank lines");
+        meet(&dir, LEARNED, &[0xab]);
+        std::fs::write(&bad, format!("{a} exit code: 1\n{b} exit code: 1\n")).unwrap();
+        assert_eq!(suspects_due_with(&dir, fp, false), Some(1), "the learned one left out");
+        assert_eq!(suspects_due_with(&dir, fp, true), Some(2), "the learned list in");
+        std::fs::write(&bad, format!("{a} exit code: 1\n")).unwrap();
+        assert_eq!(suspects_due_with(&dir, fp, false), None, "only the learned one");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Leonida (this base, review I2/I3/F2): a start with the list made and nothing met is due while `warm-bad.txt`
+    /// holds a suspect, even one marked made (a precompile stopped before its tidy), and says it as pipelines met not
+    /// made yet; once the suspect is marked out for good, nothing is due.
+    #[test]
+    fn a_start_with_a_suspect_left_makes_the_list_again() {
+        let root = sides_root("suspect");
+        let text = side_output(&root, "suspect", "suspect", &[]);
+        let _ = std::fs::remove_dir_all(&root);
+        let said = text.lines().find_map(|l| l.strip_prefix("suspect ")).unwrap_or_else(|| panic!("{text}"));
+        let made = "identity+locked+folder,make+locked+recipes";
+        assert_eq!(said.trim(), format!("{made}|identity+locked+folder,kept,make+locked+recipes|identity+locked+folder,kept"));
+        assert_eq!(text.lines().filter(|l| *l == format!("{MET_DUE}: 1")).count(), 1, "{text}");
     }
 
     /// Leonida (this base): a pipeline the title created while playing that the book did not hold (a record the book
@@ -1587,6 +1677,29 @@ mod tests {
             let note = std::fs::read_to_string(note_path(&game).unwrap()).unwrap();
             let note = note.replace(&list_id(&list).unwrap(), "L").lines().collect::<Vec<_>>().join(";");
             println!("{what} {}#{note}", runs.join("|"));
+            return;
+        }
+        if mode == "suspect" {
+            // `ensure` with noted steps, three times for one fingerprint: a first start; after a precompile that left a
+            // suspect in `warm-bad.txt` (marked made: it was stopped before its tidy); after a second end marked it out.
+            let (game, list) = (root.join("title").join("title.exe"), root.join("list.bin"));
+            let pipelines = note_path(&game).unwrap().parent().unwrap().to_path_buf();
+            let key = "ab".repeat(16);
+            let mut runs = Vec::new();
+            for start in 0..3 {
+                if start == 1 {
+                    std::fs::write(pipelines.join("warm-bad.txt"), format!("{key} exit code: 0xffffffff\n")).unwrap();
+                    let mark = crate::warm::driver_mark("B1");
+                    std::fs::write(pipelines.join("warm-done.txt"), format!("{mark} {key}\n")).unwrap();
+                }
+                if start == 2 {
+                    std::fs::write(pipelines.join("warm-bad.txt"), format!("{key} exit code: 0xffffffff (twice)\n")).unwrap();
+                }
+                let mut steps = Noted { identity: "B1", naming: "N1", blobs: true, asked: Vec::new() };
+                ensure_with(&game, &list, &mut steps);
+                runs.push(steps.asked.join(","));
+            }
+            println!("{what} {}", runs.join("|"));
             return;
         }
         if mode == "steps" || mode == "no-blobs" {
