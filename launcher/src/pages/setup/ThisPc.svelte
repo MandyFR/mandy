@@ -35,7 +35,7 @@
 <Card title={t('setup.pc.title')}>
   <dl class="pc">
     <dt>{t('setup.pc.card')}</dt>
-    <dd>{gpu}</dd>
+    <dd title={gpu}>{gpu}</dd>
     <dt>{t('setup.pc.vram')}</dt>
     <dd>{vram}</dd>
     <dt>{t('setup.pc.driver')}</dt>
@@ -48,14 +48,22 @@
 <style>
   .pc {
     display: grid;
-    grid-template-columns: auto 1fr;
+    grid-template-columns: auto minmax(0, 1fr);
     gap: 5px 14px;
     font-size: var(--fs-control);
   }
   dt {
     color: var(--sub);
   }
+  /* One line each: a long card name is cut with an ellipsis, its full name in the title. */
+  dt {
+    white-space: nowrap;
+  }
   dd {
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
     margin: 0;
     text-align: right;
     font-weight: var(--fw-semi);

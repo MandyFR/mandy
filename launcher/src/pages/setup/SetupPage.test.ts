@@ -906,7 +906,7 @@ describe('Saves', () => {
 
   test('lists the sources found, and Import calls saves.import with the source', async () => {
     const { user, t } = await openSetup({ commands: { findSaves: () => Promise.resolve([SOURCE]) } })
-    const card = screen.getByRole('heading', { name: 'Saves from another install?' }).closest('section') as HTMLElement
+    const card = screen.getByRole('heading', { name: 'Import saves?' }).closest('section') as HTMLElement
     await waitFor(() => expect(within(card).getByText('Old Mandy')).toBeInTheDocument())
     expect(card).toHaveTextContent('3 saves')
     expect(card).toHaveTextContent('Newest save: ')
@@ -919,7 +919,7 @@ describe('Saves', () => {
 
   test('with nothing found it says so', async () => {
     await openSetup({ commands: { findSaves: () => Promise.resolve([]) } })
-    const card = screen.getByRole('heading', { name: 'Saves from another install?' }).closest('section') as HTMLElement
+    const card = screen.getByRole('heading', { name: 'Import saves?' }).closest('section') as HTMLElement
     await waitFor(() => expect(card).toHaveTextContent('No other Mandy saves found'))
   })
 
