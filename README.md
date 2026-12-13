@@ -79,8 +79,9 @@ On its first start the launcher:
   Paths*);
 - **prepares the shaders before the first game**. This step is required: `leonida.exe` translates the game's shaders
   and compiles every pipeline of the list shipped with it (`pipeline-recipes.bin`) before the game starts, with a
-  progress bar under PLAY. On an RTX 4070 with an empty cache it took about 20 to 25 minutes (89,786 pipelines in
-  20 minutes alone, 93,397 in 23 minutes through the launcher: [docs/mandy-restore.md](docs/mandy-restore.md)). It is
+  progress bar under PLAY. On an RTX 4070 with an empty cache it took between about 20 and 33 minutes in our
+  measurements (89,786 pipelines in 20 minutes, 93,397 in 23 minutes through the launcher, about 33 minutes in
+  another run: [docs/mandy-restore.md](docs/mandy-restore.md)). It is
   done once, and again after a graphics driver update (compiled pipelines are kept per driver) or a Mandy update
   that changes the shaders; later starts take seconds. What the game meets while playing that the list did not hold
   is made at the next start. How the list works: [docs/pipeline-recipes.md](docs/pipeline-recipes.md);
