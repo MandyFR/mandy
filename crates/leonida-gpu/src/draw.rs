@@ -8889,3 +8889,36 @@ mod picks_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod single_pair_tests {
+    /// With constants read through constant buffer views (`LEONIDA_CONSTANTS_CBV` bit 1), the
+    /// shader reads a table entry the layout names as constants through the constant buffer
+    /// view in the slot behind its single (`leonida_shader::emit`, `table_constants`). Only a
+    /// constant view's own arm and `null_constants` write their own view there: a single
+    /// handed out for anything else (a refused view, another view's record) must not show
+    /// what an earlier list left in that slot. So `State::single` makes the slot behind every
+    /// single it hands out a null constant buffer view, and singles are taken nowhere else.
+    #[test]
+    fn every_single_handed_out_has_a_null_constant_view_behind_it() {
+        let whole = include_str!("draw.rs").replace("\r\n", "\n");
+        let source = &whole[..whole.find("mod single_pair_tests").expect("this module")];
+        let start = source.find("    fn single(&mut self, heap_key: usize").expect("State::single");
+        let body = &source[start..];
+        let body = &body[..body.find("\n    }\n").expect("its end")];
+        let taken = body.find("let index = self.take_single(heap_key, host)?;").expect("the single taken");
+        let null = body
+            .find("if leonida_shader::emit::constants_cbv_views() {\n            host.null_constants_at(index + 1);\n        }")
+            .expect("the slot behind it made a null constant view where singles go in pairs");
+        assert!(taken < null, "the null view written once the single is taken");
+        assert!(body.trim_end().ends_with("Some(index)"), "then the single handed out");
+        assert!(!body.contains("return"), "no other way out of State::single");
+        assert_eq!(source.matches("self.take_single(").count(), 1, "singles taken only through State::single");
+        assert_eq!(source.matches("take_single(").count(), 2, "take_single: its definition and that one call");
+        let take = source.find("    fn take_single(&mut self, heap_key: usize").expect("take_single");
+        let take_end = take + source[take..].find("\n    }\n").expect("its end");
+        assert_eq!(source.matches("self.singles.1.pop()").count(), 1, "one place pops a single");
+        let pop = source.find("self.singles.1.pop()").expect("the pop");
+        assert!(take < pop && pop < take_end, "the pop is take_single's");
+    }
+}
