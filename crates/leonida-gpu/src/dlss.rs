@@ -1831,6 +1831,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     vectors_scale: scale,
                     vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
                     depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
+                    hdr: ctx.flags & FFX_HDR != 0,
                     reset,
                     dispatch,
                 },

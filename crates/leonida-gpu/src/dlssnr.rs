@@ -22,6 +22,9 @@
 //! 3. `decode`: the output times what the network changed (`reworked` over
 //!    `shown`, both linear again), clamped. Black stays black.
 //!
+//! Without the context's FFX_HDR the output is already such a picture: it is
+//! copied as it is, and what the network made of it is written back.
+//!
 //! Both pictures of ours are at the output's size and rest in the unordered
 //! access state. The output stays in the unordered access layout the title
 //! hands it in. Root signature, pipelines and heap are ours: the title's next
@@ -104,9 +107,9 @@ fn look() -> &'static Look {
 }
 
 /// u0 the upscaled picture (read and written), u1 `shown`, u2 `reworked`;
-/// b0 the picture's size.
+/// b0 the picture's size and whether it is linear HDR (FFX_HDR).
 const PASSES: &str = r#"
-cbuffer Size : register(b0) { uint2 size; };
+cbuffer Picture : register(b0) { uint2 size; uint hdr; };
 RWTexture2D<float4> upscaled : register(u0);
 RWTexture2D<float4> shown : register(u1);
 RWTexture2D<float4> reworked : register(u2);
@@ -122,6 +125,10 @@ void encode(uint3 id : SV_DispatchThreadID) {
     // No number, or infinite: black, which the network leaves alone.
     if (any(isnan(rgb)) || any(isinf(rgb))) rgb = 0.0;
     rgb = max(rgb, 0.0);
+    if (!hdr) {
+        shown[id.xy] = float4(saturate(rgb), 1.0);
+        return;
+    }
     float largest = max(max(rgb.r, rgb.g), rgb.b);
     shown[id.xy] = float4(pow(saturate(rgb / (HALF + largest)), 1.0 / GAMMA), 1.0);
 }
@@ -130,6 +137,11 @@ void encode(uint3 id : SV_DispatchThreadID) {
 void decode(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= size)) return;
     float4 c = upscaled[id.xy];
+    if (!hdr) {
+        float3 made = reworked[id.xy].rgb;
+        if (!any(isnan(made)) && !any(isinf(made))) upscaled[id.xy] = float4(saturate(made), c.a);
+        return;
+    }
     float3 before = to_linear(shown[id.xy].rgb);
     float3 after = to_linear(reworked[id.xy].rgb);
     if (any(isnan(after)) || any(isinf(after))) return;
@@ -141,6 +153,8 @@ void decode(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+/// Root constants of the passes: the size, then HDR.
+const CONSTANTS: u32 = 3;
 /// Dispatches whose three views are kept before their slots come round again.
 const RING: u32 = 64;
 
@@ -168,7 +182,7 @@ impl Passes {
             OffsetInDescriptorsFromTableStart: 0,
         };
         let params = [
-            crate::host::root_param_constants(0, 2),
+            crate::host::root_param_constants(0, CONSTANTS),
             D3D12_ROOT_PARAMETER {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                 Anonymous: D3D12_ROOT_PARAMETER_0 {
@@ -227,7 +241,9 @@ impl Passes {
         pipeline: &ID3D12PipelineState,
         pictures: [(&ID3D12Resource, DXGI_FORMAT); 3],
         size: [u32; 2],
+        hdr: bool,
     ) {
+        let constants = [size[0], size[1], u32::from(hdr)];
         let slot = self.next.fetch_add(1, Relaxed) % RING * 3;
         // SAFETY: an open list; slots of our heap; live resources; our heap,
         // root signature and pipelines, which live as long as the process.
@@ -245,7 +261,7 @@ impl Passes {
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);
             list.SetComputeRootSignature(&self.root);
             list.SetPipelineState(pipeline);
-            list.SetComputeRoot32BitConstants(0, 2, size.as_ptr().cast(), 0);
+            list.SetComputeRoot32BitConstants(0, CONSTANTS, constants.as_ptr().cast(), 0);
             let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.gpu + u64::from(slot) * u64::from(self.step) };
             list.SetComputeRootDescriptorTable(1, table);
             list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
@@ -387,6 +403,8 @@ pub(crate) struct Inputs {
     /// The vectors are at the output's size, not the render's.
     pub vectors_at_output: bool,
     pub depth_inverted: bool,
+    /// The output is linear HDR (FFX_HDR), not a 0 to 1 picture.
+    pub hdr: bool,
     pub reset: bool,
     /// The context dispatch's number: one that does not follow the last
     /// evaluation restarts the history.
@@ -415,6 +433,8 @@ fn make(ngx: &Ngx, device: &ID3D12Device, list: &HostList, output: [u32; 2]) -> 
     // Max quality. The DLL takes 2, 4 and 5 only: another fails the making.
     map.set_i32(c"PerfQualityValue", 2);
     let mut handle = std::ptr::null_mut();
+    let own_used = || crate::host::host().and_then(|h| h.video_memory_groups()).map(|[own, _]| own[1]);
+    let before = own_used();
     // SAFETY: an open host list, a map of the core's and its out pointer.
     let result = unsafe { (ngx.create)(list.list.as_raw(), NGX_FEATURE_NEURAL_RENDERING, params, &mut handle) };
     if !succeeded(result) || handle.is_null() {
@@ -430,7 +450,10 @@ fn make(ngx: &Ngx, device: &ID3D12Device, list: &HostList, output: [u32; 2]) -> 
     tracing::info!(
         output = format_args!("{}x{}", output[0], output[1]),
         look = ?look(),
-        "DLSS NR: feature made"
+        pictures_mb = (u64::from(output[0]) * u64::from(output[1]) * 8 * 2) >> 20,
+        card_mb = before.zip(own_used()).map(|(b, a)| (a as i64 - b as i64) >> 20),
+        "DLSS NR: feature made (pictures_mb: our two pictures, counted with sharpening; card_mb: what the card's own \
+         memory in use grew by around the feature's making, by the system's count)"
     );
     Some(Feature {
         handle: handle as usize,
@@ -485,7 +508,7 @@ pub(crate) fn record(ngx: &Ngx, list: &HostList, state: &mut crate::draw::State,
     let l = &list.list;
     let pictures = [(output, typed(desc.Format)), (&feature.shown, PICTURE), (&feature.reworked, PICTURE)];
     writes_done(l);
-    passes.dispatch(&host.device, l, &passes.encode, pictures, size);
+    passes.dispatch(&host.device, l, &passes.encode, pictures, size, inputs.hdr);
     transition(l, &feature.shown, [WRITTEN, READ]);
     let result = {
         let _held = crate::dlss::lock();
@@ -503,7 +526,7 @@ pub(crate) fn record(ngx: &Ngx, list: &HostList, state: &mut crate::draw::State,
     if succeeded(result) {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| tracing::info!("DLSS NR: first evaluation recorded"));
-        passes.dispatch(&host.device, l, &passes.decode, pictures, size);
+        passes.dispatch(&host.device, l, &passes.decode, pictures, size, inputs.hdr);
         writes_done(l);
     } else {
         give_up(format_args!("an evaluation failed ({})", result_text(result)));
