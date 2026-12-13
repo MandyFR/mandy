@@ -11,6 +11,7 @@ head and the hardware it ran on.
 | The legacy product (`v_mul_legacy_f32`, `v_mac_legacy_f32`, `v_mad_legacy_f32`) as the plain product where the factors prove it exact | `LEONIDA_LEGACY_MUL` (on) | `crates/leonida-shader/src/emit/lmul.rs`, `lower.rs` (`Lower::legacy_mul`) | A positive normal constant times a factor never -0 nor a negative denormal, or two finite factors never below +0 and never denormal: the zero test cannot change the result | `legacy_mul_tests` in `lower.rs` (both forms on the CPU over ±0, denormals, infinities and NaNs) |
 | One raw load of two to four dwords for adjacent one-dword raw loads, where the code proves the first dword's byte on four bytes and the last one below 2^32; for that proof, the host's bounds on a view's shift (at most `0xfc`) and on a list entry's offset in the heap view (below 2^30) stated in the code | `LEONIDA_CONSTANTS_CBV` bit `8` (off) | `crates/leonida-shader/src/emit/bitcode/groups.rs` (`Module::group_raw_loads`), `shader.rs` (`Shader::finish`, `SHIFT_MASK`, `IN_HEAP_UNITS`), `lower.rs` (`Lower::shift_at`, `Lower::in_heap`) | See below | `groups::tests` (CPU); `a_table_view_s_fixed_dwords_are_read_in_fours_with_bit_8`, `a_heap_view_s_dwords_are_read_as_one_past_its_shift_with_bit_8` (emitted DXIL, validated by `dxil.dll`); `leonida-gpu` `every_view_shift_the_host_writes_keeps_its_bits_through_the_translator_s_mask`, `every_heap_view_offset_the_host_names_keeps_its_bits_through_the_translator_s_mask`; GPU test `groups_read_what_their_dwords_read_including_across_a_view_s_end` (RTX 3090, driver 621.40; WARP) |
 | Table constants read at fixed offsets in their first 32 KiB through constant buffer views | `LEONIDA_CONSTANTS_CBV` bit `1` (off) | `lower.rs` (`Lower::table_constants`, `Lower::table_row`), `leonida-gpu` `descriptor/host.rs` (`HostHeap::window_whole`) | The row lies whole in a 64 KiB window the host makes only where all of it shows; the window shows the same bytes as the raw view | `constants_cbv_changes_only_rows_at_fixed_offsets_and_bounded_offsets`; GPU test `constants_are_the_same_raw_and_through_constant_buffer_views` |
+| A table's buffer view read by scalar loads at offsets fixed in the code, in its first 32 KiB, through the heap view's constant buffer windows, where the list's word names its bytes in the heap view and says their window is whole | `LEONIDA_CONSTANTS_CBV` bit `16` (off) | `lower.rs` (`Lower::window_reads`, `Lower::window_dwords`), `shader.rs` (`WINDOW_WHOLE`, `constant_windows`), `leonida-gpu` `draw.rs` (`heap_bytes_word`), `descriptor/host.rs` (`HostHeap::window_whole`), `barriers.rs` (`Read::widen_with`) | See below | `bit_16_reads_a_table_view_s_fixed_dwords_in_rows_of_a_window`, `bit_16_leaves_every_other_read_as_it_is`, `bit_16_with_bit_8_keeps_its_rows_and_groups_its_raw_loads`, `the_window_flag_is_set_only_with_bit_16_and_a_whole_window`, `shader_resource_reads_are_constant_buffer_reads_too_with_bit_1_or_bit_16`; GPU test `bit_16_reads_what_raw_loads_read_through_windows_whole_or_not` |
 
 ## Bit 4: why a heap view needs no bound
 
@@ -74,3 +75,40 @@ switch to the listed programs, for measurements only.
 
 The masks also give `CBV_UNGUARDED` (bit 2) and `CBV_HEAP_UNGUARDED` (bit 4) bounds to use: with bit 8,
 accesses through shifted views at fixed offsets lose their `UMin` where those rules allow.
+
+## Bit 16: why a window's row reads what the raw load reads
+
+1. **What is read.** A scalar load of one to sixteen dwords (`s_buffer_load_dword[xN]`) through a buffer
+   view a table names (`lower.rs` `smem`), at a byte `b` fixed in the code (no `soffset`, on four bytes),
+   of a descriptor loaded from the table for the whole wave (not a lane's own, not a choice). Each dword
+   with `b < 32 KiB` is read either way, behind a branch on the list's word, which is the same for the
+   wave; the other dwords, and every read at a byte the code computes, are the raw loads of bit `16` off.
+2. **The raw read.** A word in heap form (`BYTES_IN_HEAP`, bit 31) names the view's first byte at
+   `B = units * 16` in the heap view, and the raw load reads the heap view's byte `B + b`: the heap form has
+   no end. Any other word (a slot of the view's own) is read raw, as before.
+3. **The window's row.** Window `w = B >> 15` is a constant buffer view of the 64 KiB from `w * 32 KiB` of
+   the same buffer (`HostHeap::heap_view`, at `constant_window_slot() + w`). `B & 0x7fff` is at most
+   32 KiB - 16 and `b` is below 32 KiB, so the row `((B & 0x7fff) + b) >> 4` lies in the window whole, and
+   component `(b >> 2) & 3` of it is the dword at `B + b`.
+4. **Only where the window shows it.** The window shows the heap view's bytes only if all its 64 KiB lie
+   in the heap view and it has a slot: `HostHeap::window_whole` (`w` below `whole_windows`). The host sets
+   bit 30 of the word (`WINDOW_WHOLE`) only with bit `16` and only then (`draw.rs` `heap_bytes_word`), and
+   the program reads the window only where both top bits are set; otherwise the raw load (an offset in the
+   heap view's last 32 to 64 KiB, past the windows that have slots, or the host's bit off).
+5. **Every other reader drops bit 30.** The translation tells the heap form by bit 31 alone and takes the
+   offset as `word << 4` in 32 bits (or `word & 0x03ff_ffff` with bit `8`); a heap-form word names no slot.
+   The host tests bit 31 alone (`draw.rs`, `shows.rs`). Hand-written replacements take every entry as a slot
+   (`shader_replace.rs`), so the host gives them a list of their own with a view in place of each heap-form
+   word of a buffer view (`State::stage_lists`).
+6. **The constant cache sees the writes.** With bit `16`, as with bit `1`, the host makes the windows and
+   reserves their slots (`constant_windows`), and every AccessAfter `SHADER_RESOURCE` with a shading sync
+   also names `CONSTANT_BUFFER` (`Read::widen_with`).
+7. **On the device.** The GPU test runs the raw form and bit `16` (alone and with bit `8`) on the card and
+   on WARP and compares every dword with the memory's: words with the flag at the start of each whole
+   window, inside it and in its last row below its half; words in heap form without it, in a whole window
+   and in the windows that are not whole (their views null), up to the heap view's last row; and a view
+   at a slot of its own. It passes on an RTX 3090 (driver 621.40) and on WARP. Dropping the flag check,
+   the wrong component, window `B >> 14`, a row that leaves out `B`, or no raw branch each fail it.
+
+Bit `16` changes no other translation (`bit_16_leaves_every_other_read_as_it_is`), and with it off every
+program is translated byte for byte as before. With bit `8` the raw loads it keeps are still grouped.

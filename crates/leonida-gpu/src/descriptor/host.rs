@@ -546,7 +546,7 @@ impl HostHeap {
         };
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
-        let fixed = if leonida_shader::emit::constants_cbv_views() && !sampler {
+        let fixed = if leonida_shader::emit::constant_windows() && !sampler {
             // (the heap view, the loop report's, the constants' windows and the null constants)
             leonida_shader::emit::null_constants_slot() - leonida_shader::emit::heap_view_slot() + 1
         } else if cfg!(feature = "diagnostics") && leonida_shader::emit::loop_report() {
@@ -618,7 +618,7 @@ impl HostHeap {
             crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
             #[cfg(feature = "diagnostics")]
             crate::loopreport::show(&h, dynamic_base);
-            if leonida_shader::emit::constants_cbv_views() && dynamic_base == leonida_shader::emit::heap_view_slot() {
+            if leonida_shader::emit::constant_windows() && dynamic_base == leonida_shader::emit::heap_view_slot() {
                 let first = leonida_shader::emit::constant_window_slot();
                 (first..=leonida_shader::emit::null_constants_slot()).for_each(|slot| h.null_constants_at(slot));
             }
@@ -1177,8 +1177,9 @@ impl HostHeap {
         self.raw_at(self.dynamic_base, &buffer, 0, len);
         // The same bytes as constant buffer views, 64 KiB each from every 32 KiB
         // (`leonida_shader::emit::CONSTANT_WINDOW`), before any list names an offset:
-        // the windows that show all their 64 KiB (`Self::window_whole`).
-        if leonida_shader::emit::constants_cbv_views() {
+        // the windows that show all their 64 KiB (`Self::window_whole`). For a table's
+        // constants (`CBV_VIEWS`) and for its views' bytes (`CBV_SRV_WINDOWS`).
+        if leonida_shader::emit::constant_windows() {
             use leonida_shader::emit::{CONSTANT_WINDOW, constant_window_slot};
             let windows = whole_windows(len);
             for k in 0..windows {
@@ -1197,13 +1198,13 @@ impl HostHeap {
         within(from, from + len)
     }
 
-    /// With `LEONIDA_CONSTANTS_CBV` (`leonida_shader::emit::CBV_VIEWS`):
-    /// whether the window of the heap view's constant buffer views that an
-    /// offset of `units` (16 bytes each, as [`Self::heap_view`] gives it)
-    /// lies in shows all its 64 KiB, so that every row a shader reads there
-    /// through it (in the constants' first
-    /// `leonida_shader::emit::CONSTANT_WINDOW` bytes) is the raw view's row.
-    /// False before the heap view is made.
+    /// With `LEONIDA_CONSTANTS_CBV` (`leonida_shader::emit::CBV_VIEWS`,
+    /// `CBV_SRV_WINDOWS`): whether the window of the heap view's constant
+    /// buffer views that an offset of `units` (16 bytes each, as
+    /// [`Self::heap_view`] gives it) lies in shows all its 64 KiB, so that
+    /// every row a shader reads there through it (in the constants' or the
+    /// view's first `leonida_shader::emit::CONSTANT_WINDOW` bytes) is the raw
+    /// view's row. False before the heap view is made.
     pub(crate) fn window_whole(&self, units: u32) -> bool {
         use std::sync::atomic::Ordering::Acquire;
         let (range, _) = &self.heap_view;

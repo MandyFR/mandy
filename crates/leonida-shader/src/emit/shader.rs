@@ -100,7 +100,8 @@ pub const SHIFT_STRUCTURE: u32 = 0x80;
 /// The dword of a buffer view may say the same of the view's bytes
 /// ([`BYTES_IN_HEAP`]), except where the shader takes the dword as a slot
 /// alone ([`super::HostShader::slot_views`]): the host then makes no view
-/// of them.
+/// of them. With [`CBV_SRV_WINDOWS`] such a dword also says whether the
+/// window of their offset is whole ([`WINDOW_WHOLE`]).
 pub const SLOT_TABLES: u8 = 252;
 
 /// The bit of a constant view's dword in a table's list ([`SLOT_TABLES`])
@@ -115,6 +116,17 @@ pub const CONSTANTS_IN_HEAP: u32 = 1 << 31;
 /// bytes reads what lies after them in the title's memory. At no entry of
 /// [`super::HostShader::slot_views`].
 pub const BYTES_IN_HEAP: u32 = CONSTANTS_IN_HEAP;
+
+/// The bit of a buffer view's dword in a table's list ([`SLOT_TABLES`]) in heap form
+/// ([`BYTES_IN_HEAP`]) that says the window of the view's offset ([`CONSTANT_WINDOW`],
+/// [`constant_window_slot`]) shows all its 64 KiB of the heap view, so that a row read in the
+/// view's first [`CONSTANT_WINDOW`] bytes through it is the heap view's row
+/// ([`CBV_SRV_WINDOWS`]). The host sets it only with [`CBV_SRV_WINDOWS`] and only there
+/// (`leonida-gpu` `HostHeap::window_whole`). Every other reader of the word drops it: the
+/// offset is the word shifted left by 4 in 32 bits (or masked by [`IN_HEAP_UNITS`]), the heap
+/// form is told by the top bit alone, and a hand-written replacement takes every entry as a slot
+/// (the host shows it a view in place of a word in heap form).
+pub const WINDOW_WHOLE: u32 = 1 << 30;
 
 /// The most bytes the view at [`heap_view_slot`] may show: a list's dword
 /// names an offset in 28 bits of 16 bytes ([`CONSTANTS_IN_HEAP`]), and the
@@ -132,7 +144,7 @@ pub fn heap_view_slot() -> u32 {
 }
 
 /// `LEONIDA_CONSTANTS_CBV` (a bitmask: [`CBV_VIEWS`], [`CBV_UNGUARDED`],
-/// [`CBV_HEAP_UNGUARDED`], [`CBV_RAW_GROUPS`]); [`CONSTANTS_CBV_DEFAULT`] when unset, empty or not a
+/// [`CBV_HEAP_UNGUARDED`], [`CBV_RAW_GROUPS`], [`CBV_SRV_WINDOWS`]); [`CONSTANTS_CBV_DEFAULT`] when unset, empty or not a
 /// number, `0` for none. One of [`crate::SWITCHES`]; each program's cache key
 /// also takes the bits its own translation takes ([`constants_cbv_for`]).
 pub fn constants_cbv() -> u32 {
@@ -210,6 +222,18 @@ pub const CBV_HEAP_UNGUARDED: u32 = 4;
 /// [`IN_HEAP_UNITS`]) stated in the code, which such a proof needs. Off by default.
 pub const CBV_RAW_GROUPS: u32 = 8;
 
+/// [`constants_cbv`] bit: a table view's dwords read with scalar loads at bytes fixed in the
+/// code, in the view's first [`CONSTANT_WINDOW`] bytes, go through the heap view's constant
+/// buffer windows ([`constant_window_slot`], `cbufferLoadLegacy`) where the list's word names
+/// the view's bytes in the heap view and the host says their window is whole ([`WINDOW_WHOLE`]),
+/// behind a branch the wave takes as one; elsewhere, and for reads at bytes the code computes,
+/// further on, or of a descriptor a lane has of its own, they are the raw loads they are
+/// without the bit. The console reads them once per wave with scalar loads, as a table's
+/// constants (whose bit is [`CBV_VIEWS`]); a raw load goes through the memory path of buffers.
+/// The host makes the windows with either bit ([`constant_windows`]) and sets the flag only
+/// with this one: this bit is the host's too. Off by default.
+pub const CBV_SRV_WINDOWS: u32 = 16;
+
 /// With [`CBV_RAW_GROUPS`]: the bits of a dword of the host's table of view shifts
 /// ([`SLOT_SHIFTS`]) a program keeps. The host writes 0, 4, 8 or 12 there (`leonida-gpu`
 /// `descriptor/host.rs` `raw_window`: a raw view's start below the title's on 16 bytes, from a
@@ -225,10 +249,25 @@ pub const SHIFT_MASK: u32 = 0xfc;
 /// they keep their bits, and the program then knows an offset below 2^30.
 pub const IN_HEAP_UNITS: u32 = 0x03ff_ffff;
 
-/// Whether [`CBV_VIEWS`] is set: the host makes the views (whatever
-/// `LEONIDA_CONSTANTS_CBV_ONLY` names, [`constants_cbv_for`]).
+/// Whether [`CBV_VIEWS`] is set: the host makes the views of a table's constants (whatever
+/// `LEONIDA_CONSTANTS_CBV_ONLY` names, [`constants_cbv_for`]): behind their single slots, and
+/// the windows over the heap view, which [`CBV_SRV_WINDOWS`] has made too ([`constant_windows`]).
 pub fn constants_cbv_views() -> bool {
     constants_cbv() & CBV_VIEWS != 0
+}
+
+/// Whether the host makes the constant buffer windows over the heap view
+/// ([`constant_window_slot`]) and orders constant buffer reads after writes: with
+/// [`CBV_VIEWS`] or [`CBV_SRV_WINDOWS`] ([`constant_windows_of`] of [`constants_cbv`]).
+pub fn constant_windows() -> bool {
+    constant_windows_of(constants_cbv())
+}
+
+/// [`constant_windows`] under the bits `bits` of [`constants_cbv`]: shaders read shader
+/// resources through the windows with [`CBV_VIEWS`] (a table's constants) and with
+/// [`CBV_SRV_WINDOWS`] (a table view's bytes).
+pub fn constant_windows_of(bits: u32) -> bool {
+    bits & (CBV_VIEWS | CBV_SRV_WINDOWS) != 0
 }
 
 /// The bits of [`constants_cbv`] the translation of the program of hash
@@ -276,7 +315,7 @@ thread_local! {
     pub(crate) static CONSTANTS_CBV_TEST: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
-/// With [`constants_cbv_views`], the constant buffer views over the memory that
+/// With [`constant_windows`], the constant buffer views over the memory that
 /// [`heap_view_slot`] shows raw: view `i`, at heap slot
 /// [`constant_window_slot`] + `i`, shows the 64 KiB (the most a constant
 /// buffer view may) from byte `i * CONSTANT_WINDOW` on. A row read at byte
@@ -1577,6 +1616,19 @@ mod tests {
         assert_eq!(parse_constants_cbv(Some("0")), 0);
         assert_eq!(parse_constants_cbv(Some(" 7 ")), 7);
         assert_eq!(parse_constants_cbv(Some("0x6")), 6);
+    }
+
+    /// The host makes the heap view's constant buffer windows (and orders constant buffer reads
+    /// after writes) for bit 1, which reads a table's constants through them, and for bit 16,
+    /// which reads a table view's bytes through them; for no other bit.
+    #[test]
+    fn the_constant_windows_are_made_for_bit_1_or_bit_16() {
+        assert!(!constant_windows_of(0));
+        assert!(!constant_windows_of(CONSTANTS_CBV_DEFAULT | CBV_RAW_GROUPS));
+        assert!(constant_windows_of(CBV_VIEWS));
+        assert!(constant_windows_of(CBV_SRV_WINDOWS));
+        assert!(constant_windows_of(CONSTANTS_CBV_DEFAULT | CBV_SRV_WINDOWS));
+        assert!(constant_windows_of(CBV_VIEWS | CBV_SRV_WINDOWS));
     }
 
     /// Hand-written offsets of the forms the translation reads the host's

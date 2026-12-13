@@ -2858,4 +2858,362 @@ mod gpu {
         }
         assert!(ran > 0, "no SM 6.6 device");
     }
+
+    // `LEONIDA_CONSTANTS_CBV` bit 16 (`CBV_SRV_WINDOWS`): a table view's dwords at bytes fixed in
+    // the code, read through the heap view's constant buffer windows.
+
+    /// The reads [`srv_windows_cs`] makes at bytes fixed in the code, each (`s_buffer_load` op:
+    /// 8 one dword, 9 two, 10 four; first SGPR; byte): one dword at 0, at 4 and at 12 (a row
+    /// each), two at 0x1C (across two rows), four at 0x7FF0 (the last row of the first
+    /// `CONSTANT_WINDOW` bytes), four at 0x7FF8 (two in that row, two in the row past it) and one
+    /// at 0x8000 (past it).
+    const SRV_FIXED: [(u32, u32, u32); 7] =
+        [(8, 20, 0), (8, 21, 4), (8, 22, 12), (9, 24, 0x1C), (10, 28, 0x7FF0), (10, 32, 0x7FF8), (8, 36, 0x8000)];
+    /// The SGPRs [`srv_windows_cs`] stores, in order: those [`SRV_FIXED`] reads, then the two
+    /// dwords read at the byte in root constant `s0`.
+    const SRV_STORED: [u16; 16] = [20, 21, 22, 24, 25, 28, 29, 30, 31, 32, 33, 34, 35, 36, 38, 39];
+    /// The rows of a constant buffer view bit 16 reads [`SRV_FIXED`]'s dwords in: one for each
+    /// read of one dword below the window's half, two for the pair across rows, one for the four
+    /// in the last row, one for the first two of the four at 0x7FF8; none past it.
+    const SRV_ROWS: usize = 7;
+    /// The dwords two reads of [`SRV_FIXED`] at bytes fixed in the code both read in the
+    /// window's first half (at 0x7FF8 and 0x7FFC, by the reads of four at 0x7FF0 and 0x7FF8).
+    const SRV_SHARED: usize = 2;
+
+    /// A one-group program that reads its table's raw view (an SRV at table byte 0, descriptor in
+    /// `s[8:11]`) at the bytes of [`SRV_FIXED`] and two dwords at byte `s0` (a root constant),
+    /// and stores the SGPRs of [`SRV_STORED`] in that order from byte 0 of the raw view at table
+    /// byte 32; translated with `LEONIDA_CONSTANTS_CBV=bits`.
+    fn srv_windows_cs(bits: u32) -> HostShader {
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend(s_load_dwordx4(8, 4));
+        words.extend([s_load_dwordx4(16, 4)[0], 125 << 25 | 0x20]);
+        for (op, dst, byte) in SRV_FIXED {
+            words.extend(s_buffer_load(op, dst, 8, byte, 125));
+        }
+        words.extend(s_buffer_load(9, 38, 8, 0, 0));
+        for (k, &s) in SRV_STORED.iter().enumerate() {
+            words.push(vop1(0x001, 0, s));
+            words.extend(buffer_store_dword(0, 16, 4 * k as u16));
+        }
+        words.push(S_ENDPGM);
+        let used = |kind, at: u32| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: at,
+            lower_bound: at / 8,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            ],
+            used: vec![used(ResourceType::Srv, 0), used(ResourceType::Uav, 8)],
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [32, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+        super::super::shader::CONSTANTS_CBV_TEST.set(Some(bits));
+        let shader = super::super::emit(&c, &native, &p, &st, &io, &res);
+        super::super::shader::CONSTANTS_CBV_TEST.set(None);
+        let shader = shader.expect("emit");
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        shader
+    }
+
+    /// The rows of constant buffer views [`srv_windows_cs`]`(bits)` emits.
+    fn srv_rows(bits: u32) -> usize {
+        let (_, names) = super::super::shader::recording(|| srv_windows_cs(bits));
+        names.iter().filter(|x| *x == "cbufferLoadLegacy.i32").count()
+    }
+
+    /// With bit 16, the dwords of a table's view read at bytes fixed in the code in its first
+    /// `CONSTANT_WINDOW` bytes are also read as rows of a constant buffer view ([`SRV_ROWS`]);
+    /// the dwords past the window's half and at the byte the code computes have no row. (The
+    /// program's root constants are rows of a constant buffer with or without the bit.) Every
+    /// dword keeps its raw load (for a list dword that names no whole window): in the finished
+    /// program, the same loads as without the bit but the dwords at 0x7FF8 and 0x7FFC, which
+    /// both reads of four dwords read: one load each without the bit (in one block), one in
+    /// each read's raw branch with it ([`SRV_SHARED`]). The list's dword each read takes again
+    /// for its check, and the list's and the shifts' dwords a later block takes again for the
+    /// view's handle and shift, are the reads of the block above (`bitcode::opt::FIXED`).
+    #[test]
+    fn bit_16_reads_a_table_view_s_fixed_dwords_in_rows_of_a_window() {
+        use super::super::shader::{CBV_SRV_WINDOWS, CONSTANTS_CBV_DEFAULT};
+        for base in [0, CONSTANTS_CBV_DEFAULT] {
+            assert_eq!(srv_rows(base | CBV_SRV_WINDOWS), srv_rows(base) + SRV_ROWS, "rows, bits {base} and 16");
+            let raw = |bits| finished_loads(|| srv_windows_cs(bits));
+            let (off, on) = (raw(base), raw(base | CBV_SRV_WINDOWS));
+            assert!(off.len() >= SRV_STORED.len() - 3, "every dword a raw load: {off:x?}");
+            assert_eq!(on.len(), off.len() + SRV_SHARED, "bits {base} and 16: {on:x?} of {off:x?}");
+        }
+    }
+
+    /// Bit 16 changes no other read: a table's constant view at bytes fixed and computed
+    /// ([`constants_cs`], with and without bit 1, with bit 8) and a view the program picks from
+    /// the heap are translated byte for byte as without it.
+    #[test]
+    fn bit_16_leaves_every_other_read_as_it_is() {
+        use super::super::shader::{CBV_RAW_GROUPS, CBV_SRV_WINDOWS, CBV_VIEWS, CONSTANTS_CBV_DEFAULT, CONSTANTS_CBV_TEST};
+        let others = [0, CONSTANTS_CBV_DEFAULT, CONSTANTS_CBV_DEFAULT | CBV_VIEWS, CONSTANTS_CBV_DEFAULT | CBV_RAW_GROUPS];
+        for bits in others {
+            assert!(constants_cs(bits, true).dxil == constants_cs(bits | CBV_SRV_WINDOWS, true).dxil, "constants, bits {bits}");
+        }
+        // (A view picked from the heap at the byte in root constant 3, read at a fixed byte.)
+        let mut picked = vec![s_mov_b32(7, 0x80)];
+        picked.extend(s_load_dwordx4_at(12, 6, 3));
+        picked.extend(s_buffer_load(10, 20, 12, GROUP_AT, 125));
+        for k in 0..4 {
+            picked.push(vop1(0x001, 0, sgpr(20 + k)));
+            picked.extend(buffer_store_dword(0, 8, 4 * u16::from(k)));
+        }
+        let form = |bits| {
+            CONSTANTS_CBV_TEST.set(Some(bits));
+            let s = build_cs(&picked, true);
+            CONSTANTS_CBV_TEST.set(None);
+            s.dxil
+        };
+        for bits in others {
+            assert!(form(bits) == form(bits | CBV_SRV_WINDOWS), "a view picked from the heap, bits {bits}");
+        }
+    }
+
+    /// Bits 16 and 8 together: the rows of bit 16, and the raw loads it keeps (for a list dword
+    /// that names no whole window) still read in groups where bit 8 groups them: the four dwords
+    /// at 0x7FF0 are one load.
+    #[test]
+    fn bit_16_with_bit_8_keeps_its_rows_and_groups_its_raw_loads() {
+        use super::super::shader::{CBV_RAW_GROUPS, CBV_SRV_WINDOWS, CONSTANTS_CBV_DEFAULT};
+        let bits = CONSTANTS_CBV_DEFAULT | CBV_SRV_WINDOWS | CBV_RAW_GROUPS;
+        assert_eq!(srv_rows(bits), srv_rows(CONSTANTS_CBV_DEFAULT | CBV_RAW_GROUPS) + SRV_ROWS);
+        let loads = finished_loads(|| srv_windows_cs(bits));
+        assert!(wide(&loads).iter().any(|l| l.0 == 15), "the four dwords at 0x7FF0 in one load: {loads:x?}");
+        let alone = finished_loads(|| srv_windows_cs(CONSTANTS_CBV_DEFAULT | CBV_SRV_WINDOWS));
+        assert!(wide(&alone).is_empty(), "no group without bit 8: {alone:x?}");
+    }
+
+    /// The bytes of the memory [`run_srv_windows`] shows in its heap view: four windows' worth, of
+    /// which the first three are whole (the host's `whole_windows`).
+    const SRV_MEMORY: u32 = 4 * super::super::CONSTANT_WINDOW;
+
+    /// Runs `shader` ([`srv_windows_cs`]) with its table's list dword `entry` and root constant
+    /// `s0`: the dwords it stores. The memory (dword `i` [`constant_at`]`(i)`, twice
+    /// [`SRV_MEMORY`] bytes) is raw at [`heap_view_slot`] (its first [`SRV_MEMORY`] bytes), by the
+    /// constant buffer views of the whole windows at [`constant_window_slot`] as the host makes
+    /// them (64 KiB from every `CONSTANT_WINDOW` bytes; the windows that are not whole null), and
+    /// raw at slot [`PAIR`] from byte 512 on, [`SRV_MEMORY`] bytes; the host's table of shifts says 0.
+    fn run_srv_windows(host: &Host, shader: &HostShader, entry: u32, s0: u32) -> Result<Vec<u32>, String> {
+        use super::super::{CONSTANT_WINDOW, CONSTANT_WINDOWS, constant_window_slot, heap_view_slot};
+        let err = |e: windows::core::Error| e.message().to_string();
+        let (root, pso) = host.compute_pipeline(shader)?;
+        let device = &host.device;
+        // SAFETY: D3D12 calls on live objects with valid descriptions; what the list uses
+        // outlives its execution (waited for below).
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .map_err(err)?;
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err)?;
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).map_err(err)?;
+            let target = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+            let zeros = buffer(device, 1 << 18, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+            let back = buffer(device, 256, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            // (Past the heap view, bytes of the buffer still: WARP removes its device on a raw read
+            // past the buffer's own end.)
+            let memory = buffer(device, u64::from(2 * SRV_MEMORY), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let lists = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            // (As the host's, a dword for every slot the program may name: an in-heap entry names
+            // the last, and a root view has no bounds.)
+            let shift_bytes = 4 * super::super::SLOT_STRIDES_COUNT;
+            let shifts = buffer(device, u64::from(shift_bytes), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            for (b, len) in [(&memory, 2 * SRV_MEMORY), (&lists, 256), (&shifts, shift_bytes)] {
+                let mut p = std::ptr::null_mut();
+                b.Map(0, None, Some(&mut p)).map_err(err)?;
+                std::ptr::write_bytes(p.cast::<u8>(), 0, len as usize);
+                let words = p.cast::<u32>();
+                if std::ptr::eq(b, &memory) {
+                    (0..len / 4).for_each(|i| words.add(i as usize).write(constant_at(i)));
+                } else if std::ptr::eq(b, &lists) {
+                    words.write(entry);
+                }
+                b.Unmap(0, None);
+            }
+            let made = |kind, n| {
+                device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: n,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+            };
+            let heap = made(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, PAIR + 1).map_err(err)?;
+            let samplers = made(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 1).map_err(err)?;
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            let at = |slot: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + slot as usize * step };
+            let raw = |slot: u32, from: u32, len: u32| {
+                let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: u64::from(from / 4),
+                            NumElements: len / 4,
+                            StructureByteStride: 0,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        },
+                    },
+                };
+                device.CreateShaderResourceView(&memory, Some(&desc), at(slot));
+            };
+            let cbv = |slot: u32, first: Option<u32>| {
+                let desc = first.map_or_else(Default::default, |first| D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                    BufferLocation: memory.GetGPUVirtualAddress() + u64::from(first),
+                    SizeInBytes: 2 * CONSTANT_WINDOW,
+                });
+                device.CreateConstantBufferView(Some(&desc), at(slot));
+            };
+            let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV { NumElements: 64, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() },
+                },
+            };
+            device.CreateUnorderedAccessView(&target, None, Some(&uav), at(0));
+            raw(heap_view_slot(), 0, SRV_MEMORY);
+            let whole = SRV_MEMORY / CONSTANT_WINDOW - 1;
+            for k in 0..CONSTANT_WINDOWS {
+                cbv(constant_window_slot() + k, (k < whole).then(|| k * CONSTANT_WINDOW));
+            }
+            raw(PAIR, 512, SRV_MEMORY);
+            list.SetDescriptorHeaps(&[Some(heap.clone()), Some(samplers.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            let mut views: Vec<(u8, u8)> = shader
+                .root_cbvs
+                .iter()
+                .map(|&r| (r, 0))
+                .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
+                .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
+                .collect();
+            views.sort_unstable();
+            views.dedup();
+            for (k, &(slot, kind)) in views.iter().enumerate() {
+                let param = 1 + k as u32;
+                let va = match slot {
+                    s if s == super::super::SLOT_TABLES => lists.GetGPUVirtualAddress(),
+                    s if s == super::super::SLOT_SHIFTS => shifts.GetGPUVirtualAddress(),
+                    _ => zeros.GetGPUVirtualAddress(),
+                };
+                match kind {
+                    0 => list.SetComputeRootConstantBufferView(param, va),
+                    1 => list.SetComputeRootShaderResourceView(param, va),
+                    _ => return Err("a root UAV".to_owned()),
+                }
+            }
+            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                if let (RootType::Constants, 0, 0) = (u.root, u.slot, u.dword) {
+                    ud[u.index as usize] = s0;
+                }
+            }
+            list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+            list.Dispatch(1, 1, 1);
+            list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyBufferRegion(&back, 0, &target, 0, 256);
+            list.Close().map_err(err)?;
+            queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
+            queue.Signal(&fence, 1).map_err(err)?;
+            let since = std::time::Instant::now();
+            while fence.GetCompletedValue() < 1 {
+                device.GetDeviceRemovedReason().map_err(err)?;
+                if since.elapsed().as_secs() > 60 {
+                    return Err("the dispatch did not complete".to_owned());
+                }
+                std::thread::yield_now();
+            }
+            let mut p = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut p)).map_err(err)?;
+            let out = std::slice::from_raw_parts(p.cast::<u32>(), SRV_STORED.len()).to_vec();
+            back.Unmap(0, None);
+            Ok(out)
+        }
+    }
+
+    /// Every dword read with bit 16 (alone and with bit 8) is the memory's, as without it, on the
+    /// device and on WARP: for list dwords that name bytes in the heap view with the host's flag
+    /// of a whole window (`WINDOW_WHOLE`), at the start of each whole window, inside it and in
+    /// its last row below its half (where a row 0x7FFC bytes on is the window's last); in the heap
+    /// view without the flag, in a whole window (as the host names bytes without bit 16) and in the
+    /// windows that are not whole (whose views are null), up to the heap view's last row (the
+    /// dwords past its end read zero); and a view at a slot of its own.
+    #[test]
+    fn bit_16_reads_what_raw_loads_read_through_windows_whole_or_not() {
+        use super::super::shader::{CBV_RAW_GROUPS, CBV_SRV_WINDOWS, CONSTANTS_CBV_DEFAULT};
+        use super::super::{BYTES_IN_HEAP, WINDOW_WHOLE};
+        // (list dword, the memory's byte the view's byte 0 is, the view's bytes from there)
+        let mut cases: Vec<(u32, u32, u32)> = Vec::new();
+        for byte in [0, 16, 0x7FF0, 0x8000, 0x8010, 0xFFF0, 0x1_2340] {
+            cases.push((BYTES_IN_HEAP | WINDOW_WHOLE | byte >> 4, byte, SRV_MEMORY - byte));
+        }
+        for byte in [16, 0x1_8000, 0x1_8010, SRV_MEMORY - 16] {
+            cases.push((BYTES_IN_HEAP | byte >> 4, byte, SRV_MEMORY - byte));
+        }
+        cases.push((PAIR, 512, SRV_MEMORY));
+        let forms = [
+            CONSTANTS_CBV_DEFAULT,
+            CONSTANTS_CBV_DEFAULT | CBV_SRV_WINDOWS,
+            CONSTANTS_CBV_DEFAULT | CBV_SRV_WINDOWS | CBV_RAW_GROUPS,
+        ]
+        .map(srv_windows_cs);
+        assert!(forms[0].dxil != forms[1].dxil, "bit 16 changes the translation");
+        let mut ran = 0;
+        for (backend, warp) in [("hardware", false), ("WARP", true)] {
+            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(host) = device(warp) else {
+                eprintln!("{backend}: no device");
+                continue;
+            };
+            if forms.iter().any(|f| host.compute_pipeline(f).is_err()) {
+                eprintln!("{backend}: no pipeline");
+                continue;
+            }
+            for &(entry, base, bytes) in &cases {
+                for s0 in [0x40, 0x7FFC] {
+                    let at = |o: u32| if o < bytes { constant_at((base + o) / 4) } else { 0 };
+                    let mut want: Vec<u32> = SRV_FIXED
+                        .iter()
+                        .flat_map(|&(op, _, byte)| (0..1 << (op - 8)).map(move |k| byte + 4 * k))
+                        .map(at)
+                        .collect();
+                    want.extend([at(s0), at(s0 + 4)]);
+                    for (form, what) in forms.iter().zip(["raw loads", "bit 16", "bits 16 and 8"]) {
+                        let got = run_srv_windows(&host, form, entry, s0)
+                            .unwrap_or_else(|e| panic!("{backend}, {what}: {e} (list dword {entry:#x}, s0 {s0:#x})"));
+                        assert_eq!(got, want, "{backend}, {what}: list dword {entry:#x}, s0 {s0:#x}");
+                    }
+                }
+            }
+            ran += 1;
+        }
+        assert!(ran > 0, "no SM 6.6 device");
+    }
 }

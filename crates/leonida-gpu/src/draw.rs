@@ -7508,7 +7508,19 @@ fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle:
     let units = host.heap_view(at, len)?;
     let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
     copy.refresh(list, at, u64::from(len), Ask::sized(Who::TableSrv, u64::from(len)));
-    Some(leonida_shader::emit::BYTES_IN_HEAP | units)
+    Some(heap_bytes_word(units, leonida_shader::emit::constants_cbv(), |units| host.window_whole(units)))
+}
+
+/// The list's word for bytes at `units` (16 bytes each) of the heap view
+/// (`leonida_shader::emit::BYTES_IN_HEAP`), under the bits `bits` of `LEONIDA_CONSTANTS_CBV`:
+/// with bit 16 (`leonida_shader::emit::CBV_SRV_WINDOWS`), where `whole` says the window of
+/// that offset shows all its 64 KiB (`HostHeap::window_whole`), also the flag that says so
+/// (`leonida_shader::emit::WINDOW_WHOLE`), on which programs read the bytes through that window.
+/// Without the flag they read them raw.
+fn heap_bytes_word(units: u32, bits: u32, whole: impl FnOnce(u32) -> bool) -> u32 {
+    use leonida_shader::emit::{BYTES_IN_HEAP, CBV_SRV_WINDOWS, WINDOW_WHOLE};
+    let flag = if bits & CBV_SRV_WINDOWS != 0 && whole(units) { WINDOW_WHOLE } else { 0 };
+    BYTES_IN_HEAP | flag | units
 }
 
 /// A list's entry (its index and class) with what a walk found: what its
@@ -7902,6 +7914,36 @@ fn describe_constant(address: u64, size: u32) -> String {
     match crate::host::constant_preview(address as usize) {
         Some(values) => format!("{label} {values:?}"),
         None => label,
+    }
+}
+
+#[cfg(test)]
+mod bytes_word_tests {
+    use super::heap_bytes_word;
+    use leonida_shader::emit::{
+        BYTES_IN_HEAP, CBV_HEAP_UNGUARDED, CBV_RAW_GROUPS, CBV_SRV_WINDOWS, CBV_UNGUARDED, CBV_VIEWS, WINDOW_WHOLE,
+    };
+
+    /// A list's word for bytes in the heap view carries the flag of a whole window
+    /// (`WINDOW_WHOLE`) only with bit 16 (`CBV_SRV_WINDOWS`) and only where the window of its
+    /// offset is whole; else it is the word it was without bit 16.
+    #[test]
+    fn the_window_flag_is_set_only_with_bit_16_and_a_whole_window() {
+        let units = 0x0123_4567;
+        let default = CBV_UNGUARDED | CBV_HEAP_UNGUARDED;
+        for bits in [0, CBV_VIEWS, default, default | CBV_VIEWS | CBV_RAW_GROUPS] {
+            assert_eq!(heap_bytes_word(units, bits, |_| true), BYTES_IN_HEAP | units, "bits {bits}");
+        }
+        for bits in [CBV_SRV_WINDOWS, default | CBV_SRV_WINDOWS, default | CBV_VIEWS | CBV_RAW_GROUPS | CBV_SRV_WINDOWS] {
+            let asked = std::cell::Cell::new(None);
+            let whole = |u| {
+                asked.set(Some(u));
+                true
+            };
+            assert_eq!(heap_bytes_word(units, bits, whole), BYTES_IN_HEAP | WINDOW_WHOLE | units, "bits {bits}");
+            assert_eq!(asked.get(), Some(units), "the window of the word's own offset");
+            assert_eq!(heap_bytes_word(units, bits, |_| false), BYTES_IN_HEAP | units, "bits {bits}, not whole");
+        }
     }
 }
 

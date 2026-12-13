@@ -8690,25 +8690,25 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
+            // With `CBV_SRV_WINDOWS`, the dwords at bytes fixed in the code in the view's first
+            // `CONSTANT_WINDOW` bytes also through a window of the heap view
+            // ([`Self::window_dwords`]).
+            let fixed = match addr {
+                V::Const(_) if matches!(soffset, Operand::Scalar { code: NULL, .. }) && extra.is_none() => {
+                    Some(*offset as u32)
+                }
+                _ => None,
+            };
+            if let Some(through) = self.window_reads(src, fixed, count) {
+                let base = fixed.ok_or("a view read through a window at a byte the code computes")?;
+                let x = self.window_dwords(src, (h, shift), (addr, base), &through)?;
+                for (k, x) in x.into_iter().enumerate() {
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+                return Ok(());
+            }
             for k in 0..count {
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, addr, off);
-                let a = match shift {
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(c, r, 0);
-                let x = self.as_int(x);
+                let x = self.raw_view_dword(h, shift, addr, k);
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
@@ -10035,6 +10035,136 @@ impl<'a> Lower<'a> {
         );
         let x = self.s.m.extract(c, r, 0);
         self.as_int(x)
+    }
+
+    /// The dword at byte `addr + 4 k` of a table's view, read raw through its handle `h` (the
+    /// view's bytes `shift` early, [`Self::view_shift`]), in the current block.
+    fn raw_view_dword(&mut self, h: V, shift: Option<V>, addr: V, k: u32) -> V {
+        let c = self.cur;
+        let off = self.s.m.i32(4 * k);
+        let a = self.s.m.bin(c, Bin::Add, addr, off);
+        let a = match shift {
+            Some(shift) => self.shifted(a, shift),
+            None => a,
+        };
+        let mask = self.s.m.i8(1);
+        let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, a, u, mask, al],
+        );
+        let x = self.s.m.extract(c, r, 0);
+        self.as_int(x)
+    }
+
+    /// With [`super::shader::CBV_SRV_WINDOWS`], for a read of `count` dwords of the view `src`
+    /// names in a table at byte `fixed` (an offset fixed in the code): which of them are read
+    /// through a window ([`Self::window_dwords`]), those whose byte lies in the view's first
+    /// [`super::shader::CONSTANT_WINDOW`] bytes. None (all raw, as without the bit) for a byte the
+    /// code computes or one not on four bytes, a descriptor that is not loaded whole from a
+    /// table for the wave (a choice of descriptors, a lane's own, a waterfall loop's), and a read
+    /// none of whose dwords lies there.
+    fn window_reads(&self, src: &Source, fixed: Option<u32>, count: u32) -> Option<Vec<bool>> {
+        use super::shader::{CBV_SRV_WINDOWS, CONSTANT_WINDOW};
+        if super::shader::program_cbv() & CBV_SRV_WINDOWS == 0 {
+            return None;
+        }
+        let base = fixed.filter(|b| b % 4 == 0)?;
+        let Source::Loaded { load, .. } = src else {
+            return None;
+        };
+        if self.x.res.waterfall.loads.contains(load) || !self.through_tables(src, true) {
+            return None;
+        }
+        let through: Vec<bool> =
+            (0..count).map(|k| base.checked_add(4 * k).is_some_and(|b| b < CONSTANT_WINDOW)).collect();
+        through.contains(&true).then_some(through)
+    }
+
+    /// The dwords from byte `base` (fixed in the code) of the table's view `src` ([`Self::window_reads`]),
+    /// in the current block, which this leaves at their join. Those of `through` are read either
+    /// way, by a branch on the list's word that is the same for the wave: where both its top bits
+    /// say the view's bytes lie in the heap view ([`super::shader::BYTES_IN_HEAP`]) at an offset
+    /// whose window is whole ([`super::shader::WINDOW_WHOLE`]), as rows of that window's constant
+    /// buffer view (one row for the dwords of the read that share it); else raw through `h` and
+    /// `shift`, as without [`super::shader::CBV_SRV_WINDOWS`]. The others raw after the join.
+    ///
+    /// The same bits either way. The word names the view's first byte at `B`, a multiple of 16,
+    /// in the heap view, which a raw read at byte `b` of the view reads at `B + b` (the heap form
+    /// has no end, [`super::shader::BYTES_IN_HEAP`]). Window `w = B >> 15` shows the 64 KiB from
+    /// `w << 15` on of the memory the heap view shows; `B & 0x7fff` is at most 32 KiB - 16 and
+    /// `b` below 32 KiB, so the row `((B & 0x7fff) + b) >> 4` lies in the window whole, and
+    /// where the window is whole (all its 64 KiB inside the heap view, and a slot for it) it is
+    /// the heap view's row there, byte for byte. The flag says so: the host sets it only then
+    /// (`leonida-gpu` `HostHeap::window_whole`). Without it (an offset in the heap view's last
+    /// 32 to 64 KiB or past the windows that have slots, the host's bit off, a view at a slot of
+    /// its own), the read is the raw one.
+    fn window_dwords(
+        &mut self,
+        src: &Source,
+        (h, shift): (V, Option<V>),
+        (addr, base): (V, u32),
+        through: &[bool],
+    ) -> Result<Vec<V>, Why> {
+        use super::shader::{CONSTANT_WINDOW, constant_window_slot};
+        let &Source::Loaded { load, first } = src else {
+            return Err("a view read through a window that is not loaded from a table");
+        };
+        let c = self.cur;
+        let word = self.heap_index(load, first, false)?;
+        let [thirty, both, zero] = [30, 3, 0].map(|k| self.s.m.i32(k));
+        let top = self.s.m.bin(c, Bin::LShr, word, thirty);
+        let whole = self.s.m.cmp(c, pred::EQ, top, both);
+        let picked: Vec<u32> = (0..through.len() as u32).filter(|&k| through[k as usize]).collect();
+        // In a whole window: its rows.
+        let at = self.begin_guarded(Some(whole));
+        let b = self.cur;
+        let [four, log, inside, windows] =
+            [4, CONSTANT_WINDOW.trailing_zeros(), CONSTANT_WINDOW - 1, constant_window_slot()].map(|k| self.s.m.i32(k));
+        // (The shift drops the flags: offsets are below 2^32 bytes.)
+        let offset = self.s.m.bin(b, Bin::Shl, word, four);
+        let window = self.s.m.bin(b, Bin::LShr, offset, log);
+        let slot = self.s.m.bin(b, Bin::Add, window, windows);
+        let view = self.s.heap_handle(b, slot, false, false, (13, 0x1_0000));
+        let at_byte = self.s.m.bin(b, Bin::And, offset, inside);
+        let first_row = self.s.m.bin(b, Bin::LShr, at_byte, four);
+        let mut rows: HashMap<u32, V> = HashMap::new();
+        let mut rowed = Vec::with_capacity(picked.len());
+        for &k in &picked {
+            let byte = base + 4 * k;
+            let row = match rows.get(&(byte >> 4)) {
+                Some(&r) => r,
+                None => {
+                    let n = self.s.m.i32(byte >> 4);
+                    let n = self.s.m.bin(b, Bin::Add, first_row, n);
+                    let r = self.s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[view, n]);
+                    rows.insert(byte >> 4, r);
+                    r
+                }
+            };
+            rowed.push((self.s.m.extract(b, row, (byte >> 2) & 3), zero));
+        }
+        let rowed = self.end_guarded(at, &rowed);
+        // Else raw.
+        let other = self.s.m.cmp(self.cur, pred::NE, top, both);
+        let at = self.begin_guarded(Some(other));
+        let mut either = Vec::with_capacity(picked.len());
+        for (&k, &x) in picked.iter().zip(&rowed) {
+            either.push((self.raw_view_dword(h, shift, addr, k), x));
+        }
+        let mut either = self.end_guarded(at, &either).into_iter();
+        let mut out = Vec::with_capacity(through.len());
+        for (k, &t) in through.iter().enumerate() {
+            out.push(match t {
+                true => either.next().expect("a dword read either way"),
+                false => self.raw_view_dword(h, shift, addr, k as u32),
+            });
+        }
+        Ok(out)
     }
 
     /// A read of the table's constant view `src` names, for

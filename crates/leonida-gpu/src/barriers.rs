@@ -748,6 +748,11 @@ impl Read {
     /// (vkd3d-proton's mapping of the two has both already; D3D12 does not
     /// promise it.)
     fn widen(&mut self) {
+        self.widen_with(leonida_shader::emit::constants_cbv());
+    }
+
+    /// [`Self::widen`] under the bits `bits` of `LEONIDA_CONSTANTS_CBV`.
+    fn widen_with(&mut self, bits: u32) {
         for g in &mut self.kept {
             let before = *g;
             if g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
@@ -757,10 +762,11 @@ impl Read {
                 g.access[1] |= ACCESS_SHADER_RESOURCE;
             }
             // What the title's shaders read as shader resources some read here as
-            // constant buffers (the constants of its tables).
+            // constant buffers (the constants of its tables with bit 1, its tables'
+            // views' bytes with bit 16: `leonida_shader::emit::constant_windows_of`).
             if g.access[1] & ACCESS_SHADER_RESOURCE != 0
                 && g.sync[1] & SYNC_SHADING != 0
-                && leonida_shader::emit::constants_cbv_views()
+                && leonida_shader::emit::constant_windows_of(bits)
             {
                 g.access[1] |= ACCESS_CONSTANT_BUFFER;
             }
@@ -1614,6 +1620,31 @@ mod coalesce_tests {
         read.host_access();
         read.coalesce_globals();
         assert_eq!(read.kept, vec![pre_widened]);
+    }
+
+    /// Shaders read shader resources through constant buffer views with `LEONIDA_CONSTANTS_CBV`
+    /// bit 1 (a table's constants) and bit 16 (a table view's bytes): with either, AccessAfter
+    /// SHADER_RESOURCE with a shading sync also names CONSTANT_BUFFER, so that the constant cache
+    /// sees the writes before; with neither, nothing is added.
+    #[test]
+    fn shader_resource_reads_are_constant_buffer_reads_too_with_bit_1_or_bit_16() {
+        use leonida_shader::emit::{CBV_HEAP_UNGUARDED, CBV_RAW_GROUPS, CBV_SRV_WINDOWS, CBV_UNGUARDED, CBV_VIEWS};
+        let g = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let after = |bits| {
+            let mut read = Read { kept: vec![g], ..Default::default() };
+            read.widen_with(bits);
+            read.kept[0].access[1]
+        };
+        let default = CBV_UNGUARDED | CBV_HEAP_UNGUARDED;
+        for bits in [0, default, default | CBV_RAW_GROUPS] {
+            assert_eq!(after(bits), ACCESS_SHADER_RESOURCE, "bits {bits}");
+        }
+        for bits in [CBV_VIEWS, CBV_SRV_WINDOWS, default | CBV_SRV_WINDOWS, default | CBV_VIEWS | CBV_SRV_WINDOWS] {
+            assert_eq!(after(bits), ACCESS_SHADER_RESOURCE | super::ACCESS_CONSTANT_BUFFER, "bits {bits}");
+        }
     }
 }
 

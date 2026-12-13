@@ -851,6 +851,26 @@ mod tests {
         assert_eq!(base, key(CONSTANTS_CBV_DEFAULT));
     }
 
+    /// Bit 16 (`CBV_SRV_WINDOWS`) is in the key too, alone and with bit 8.
+    #[test]
+    fn bit_16_of_constants_cbv_is_its_own_key() {
+        use super::super::shader::{CBV_RAW_GROUPS, CBV_SRV_WINDOWS, CONSTANTS_CBV_DEFAULT, CONSTANTS_CBV_TEST};
+        let c = super::super::container::build(&[(b"SFI0", &[0; 8])]);
+        let key = |bits| {
+            CONSTANTS_CBV_TEST.set(Some(bits));
+            let k = rules_for(&c);
+            CONSTANTS_CBV_TEST.set(None);
+            k
+        };
+        let base = key(CONSTANTS_CBV_DEFAULT);
+        let windows = key(CONSTANTS_CBV_DEFAULT | CBV_SRV_WINDOWS);
+        let both = key(CONSTANTS_CBV_DEFAULT | CBV_SRV_WINDOWS | CBV_RAW_GROUPS);
+        assert_ne!(base, windows);
+        assert_ne!(windows, both);
+        assert_ne!(both, key(CONSTANTS_CBV_DEFAULT | CBV_RAW_GROUPS));
+        assert_eq!(windows, key(CONSTANTS_CBV_DEFAULT | CBV_SRV_WINDOWS));
+    }
+
     fn cs_program(wave64: bool, threads: [u32; 3]) -> crate::native::NativeProgram {
         crate::native::NativeProgram {
             stage: crate::native::HwStage::Cs,
