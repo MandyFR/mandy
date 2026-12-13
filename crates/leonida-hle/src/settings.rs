@@ -31,7 +31,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use leonida_game::hooks::SettingsManager;
-use leonida_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
+use leonida_game::settings::{BLOCK_SIZE, Kind, Neural, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, MouseAct, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP,
@@ -280,6 +280,16 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
         },
+        // As `leonida_gpu::dlssnr` takes them.
+        Target::NeuralRendering => match text.trim() {
+            "0" => Some(0.0),
+            "1" => Some(1.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
+        Target::NeuralStrength(_) => {
+            text.trim().parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0))
+        }
+        Target::NeuralStyle => text.trim().parse::<u32>().ok().filter(|v| *v < 3).map(f64::from),
         Target::Exposure => match text.trim() {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
@@ -351,6 +361,17 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => leonida_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => leonida_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => leonida_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        Target::NeuralRendering => leonida_gpu::dlssnr::ask(value == Some(1.0)),
+        Target::NeuralStrength(part) => leonida_gpu::dlssnr::ask_strength(
+            match part {
+                Neural::Intensity => leonida_gpu::dlssnr::INTENSITY,
+                Neural::Tone => leonida_gpu::dlssnr::TONE,
+                Neural::Structure => leonida_gpu::dlssnr::STRUCTURE,
+                Neural::Skin => leonida_gpu::dlssnr::SKIN,
+            },
+            value.map(|v| v as f32),
+        ),
+        Target::NeuralStyle => leonida_gpu::dlssnr::ask_style(value.map(|v| v as u32)),
         Target::Exposure => leonida_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HudPlacement => leonida_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => leonida_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
@@ -406,6 +427,8 @@ fn ours_status(target: Target) -> String {
         Target::FrameGeneration => leonida_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => leonida_gpu::dlss::status(),
         Target::Sharpening => leonida_gpu::sharpen::status(),
+        Target::NeuralRendering => leonida_gpu::dlssnr::status(),
+        Target::NeuralStrength(_) | Target::NeuralStyle => String::new(),
         Target::Exposure => leonida_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => leonida_gpu::dlssfg::status(),
@@ -635,6 +658,8 @@ pub fn load(path: PathBuf) {
             );
         }
     }
+    // The F3 pill and panel speak the menu's language from here on.
+    leonida_menu::i18n::set_host_language(leonida_core::i18n::language);
     let file = file::File::parse(&text);
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
@@ -976,6 +1001,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::NeuralRendering
+            | Target::NeuralStrength(_)
+            | Target::NeuralStyle
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -1022,6 +1050,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::NeuralRendering
+            | Target::NeuralStrength(_)
+            | Target::NeuralStyle
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure

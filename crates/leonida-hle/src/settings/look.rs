@@ -128,6 +128,12 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.upscaling",
         &[
             ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
+            (
+                "look.section.neural",
+                &[
+                    "neural_rendering", "neural_intensity", "neural_tone", "neural_structure", "neural_skin", "neural_style",
+                ],
+            ),
             ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
         ],
     ),

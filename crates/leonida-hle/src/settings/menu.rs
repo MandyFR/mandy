@@ -588,11 +588,27 @@ pub(super) fn set_keyboard_driving(s: &mut State, on: bool) {
     });
 }
 
+/// The place of neural rendering's "on" among its choices; none for another
+/// option.
+pub(super) fn neural_on(def: &leonida_game::settings::Setting) -> Pick {
+    (def.target == leonida_game::settings::Target::NeuralRendering)
+        .then(|| def.choices.iter().position(|c| c.value == 1.0))
+        .flatten()
+}
+
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
 pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let opt = &mut s.opts[o];
     if opt.wanted == to {
+        return;
+    }
+    // Neural rendering is not turned on where it cannot run: why, instead.
+    if to.is_some()
+        && neural_on(opt.def) == to
+        && let Some(why) = leonida_gpu::dlssnr::missing()
+    {
+        s.menu.note = Some(why.to_owned());
         return;
     }
     let (was, def) = (opt.text(opt.wanted), opt.def);

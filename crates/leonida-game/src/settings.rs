@@ -22,6 +22,18 @@ pub enum Kind {
     F32,
 }
 
+/// What a strength of neural rendering is of ([`Target::NeuralStrength`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Neural {
+    /// All of its change.
+    Intensity,
+    /// Light and colour.
+    Tone,
+    /// Surfaces and fine detail.
+    Structure,
+    Skin,
+}
+
 /// What an option sets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
@@ -39,6 +51,13 @@ pub enum Target {
     /// The upscaled picture's sharpening (`leonida_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
+    /// DLSS Neural Rendering over DLSS's picture (`leonida_gpu::dlssnr`):
+    /// 0 off, 1 on.
+    NeuralRendering,
+    /// How strongly it changes one part of the picture, 0 to 1.
+    NeuralStrength(Neural),
+    /// Which of NVIDIA's looks it gives, 0 to 2.
+    NeuralStyle,
     /// Live exposure brightness offset in EV (`leonida_gpu::planes`): -2.0 to +2.0.
     Exposure,
     HudPlacement,
@@ -76,6 +95,10 @@ impl Target {
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
+            Target::NeuralRendering => Some("off"),
+            Target::NeuralStrength(Neural::Intensity) => Some("1"),
+            Target::NeuralStrength(_) => Some("0.5"),
+            Target::NeuralStyle => Some("the DLL's own"),
             Target::Exposure => Some("0.0 EV"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
@@ -98,6 +121,9 @@ impl Target {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::NeuralRendering
+            | Target::NeuralStrength(_)
+            | Target::NeuralStyle
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -197,6 +223,8 @@ const fn c(text: &'static str, value: f64) -> Choice {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+/// The strengths neural rendering is offered at.
+const NEURAL_STRENGTH: &[Choice] = &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
@@ -363,6 +391,66 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LEONIDA_SHARPENING"),
+    },
+    Setting {
+        key: "neural_rendering",
+        page: Page::Picture,
+        label: "Neural rendering (DLSS 5)",
+        about: "NVIDIA DLSS Neural Rendering over the picture DLSS upscaled: it redraws light, surfaces and skin. GeForce RTX 50 cards with DLSS only, and NVIDIA's nvngx_dlssnr.dll is needed. It costs frame rate and about 1 GB of the card's memory.",
+        target: Target::NeuralRendering,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LEONIDA_DLSS_NR"),
+    },
+    Setting {
+        key: "neural_intensity",
+        page: Page::Picture,
+        label: "Neural rendering: overall",
+        about: "How much of neural rendering's change reaches the picture.",
+        target: Target::NeuralStrength(Neural::Intensity),
+        choices: NEURAL_STRENGTH,
+        when: When::Now,
+        env: Some("LEONIDA_DLSS_NR_INTENSITY"),
+    },
+    Setting {
+        key: "neural_tone",
+        page: Page::Picture,
+        label: "Neural rendering: light and colour",
+        about: "How strongly neural rendering changes light and colour.",
+        target: Target::NeuralStrength(Neural::Tone),
+        choices: NEURAL_STRENGTH,
+        when: When::Now,
+        env: Some("LEONIDA_DLSS_NR_TONE"),
+    },
+    Setting {
+        key: "neural_structure",
+        page: Page::Picture,
+        label: "Neural rendering: surfaces",
+        about: "How strongly neural rendering changes surfaces and fine detail.",
+        target: Target::NeuralStrength(Neural::Structure),
+        choices: NEURAL_STRENGTH,
+        when: When::Now,
+        env: Some("LEONIDA_DLSS_NR_STRUCTURE"),
+    },
+    Setting {
+        key: "neural_skin",
+        page: Page::Picture,
+        label: "Neural rendering: skin",
+        about: "How strongly neural rendering changes skin.",
+        target: Target::NeuralStrength(Neural::Skin),
+        choices: NEURAL_STRENGTH,
+        when: When::Now,
+        env: Some("LEONIDA_DLSS_NR_SKIN"),
+    },
+    Setting {
+        key: "neural_style",
+        page: Page::Picture,
+        label: "Neural rendering: style",
+        about: "Which of NVIDIA's three looks neural rendering gives the picture; default leaves the DLL's own.",
+        target: Target::NeuralStyle,
+        choices: &[c("style 1", 0.0), c("style 2", 1.0), c("style 3", 2.0)],
+        when: When::Now,
+        env: Some("LEONIDA_DLSS_NR_STYLE"),
     },
     Setting {
         key: "hud_placement",

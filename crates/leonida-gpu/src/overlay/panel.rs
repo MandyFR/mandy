@@ -313,7 +313,7 @@ fn styled(
         ),
         None => row("Output", format!("{}{hdr}", size([output.0, output.1])), t),
     });
-    let upscaler = match (&up, &feature) {
+    let mut upscaler = match (&up, &feature) {
         (look::Up::Dlss(..), Some(f)) => {
             // (Preset 0 is NGX's default for the mode.)
             let preset = if f.preset == "0" {
@@ -340,6 +340,18 @@ fn styled(
         (look::Up::Simple | look::Up::Other(_), _) => row("Upscaler", name, t),
         _ => row("Upscaler", name, m),
     };
+    // Neural rendering works over the upscaler's picture: the pill's badge of
+    // it ends the line (why it is off is in the F1 menu).
+    if let (Line::Row(_, runs), Some((text, chip))) =
+        (&mut upscaler, pill::neural_badge(pill::neural(&up), lang))
+    {
+        let ink = if chip == look::Chip::Warn {
+            colour::WARN
+        } else {
+            colour::OK
+        };
+        runs.push((format!(" \u{b7} {text}"), ink));
+    }
     picture.push(upscaler);
     let fg_text = match (fg.running.name(), &fg.off_reason) {
         (Some(name), _) => (name, colour::TEXT),

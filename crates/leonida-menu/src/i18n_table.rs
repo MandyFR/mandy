@@ -244,6 +244,7 @@ pub(crate) const TABLE: &[(&str, [&str; 4])] = &[
     ("off: {reason}", ["non : {reason}", "no: {reason}", "não: {reason}", "aus: {reason}"]),
     ("on", ["oui", "sí", "sim", "an"]),
     ("hardware", ["matériel", "hardware", "hardware", "Hardware"]),
+    ("NR off", ["NR coupé", "NR apagado", "NR desligado", "NR aus"]),
     ("Badge", ["Badge", "Insignia", "Distintivo", "Abzeichen"]),
     ("Draws · dropped", ["Dessins · abandonnés", "Dibujos · descartados", "Desenhos · descartados", "Zeichnungen · verworfen"]),
     ("Game RAM", ["RAM du jeu", "RAM del juego", "RAM do jogo", "Spiel-RAM"]),

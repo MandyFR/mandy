@@ -64,6 +64,22 @@ fn fixed(s: &State, item: Item) -> bool {
     }
 }
 
+/// The values of a row, `count` of them, that cannot be chosen: all of one
+/// that is [`fixed`], neural rendering's "on" where the run lacks what it
+/// needs (its status says what). Empty: all can.
+fn dimmed(s: &State, item: Item, count: usize) -> Vec<bool> {
+    if fixed(s, item) {
+        return vec![true; count];
+    }
+    match item {
+        Item::Opt(o) if leonida_gpu::dlssnr::missing().is_some() => {
+            let on = super::menu::neural_on(s.opts[o].def).map(|i| super::menu::index(Some(i)));
+            if on.is_some() { (0..count).map(|i| Some(i) == on).collect() } else { Vec::new() }
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// The tone of what a row's notes say of it: applies now, waits, or only
 /// tells.
 fn tone_of(mark: Mark) -> Tone {
@@ -143,11 +159,7 @@ pub(super) fn menu_view(s: &State) -> MenuView {
                     shown: value.clone(),
                     mark,
                     changed: *pending,
-                    disabled: if item.is_some_and(|i| fixed(s, i)) {
-                        vec![true; values.len()]
-                    } else {
-                        Vec::new()
-                    },
+                    disabled: item.map_or_else(Vec::new, |i| dimmed(s, i, values.len())),
                     impact: None,
                     default,
                 }));
@@ -165,11 +177,7 @@ pub(super) fn menu_view(s: &State) -> MenuView {
             chosen: v
                 .choosing
                 .or_else(|| v.options.iter().position(|(_, on)| *on)),
-            disabled: if picked_item.is_some_and(|i| fixed(s, i)) {
-                vec![true; v.options.len()]
-            } else {
-                Vec::new()
-            },
+            disabled: picked_item.map_or_else(Vec::new, |i| dimmed(s, i, v.options.len())),
             default: card.default,
             status: status_of(&v.notes, tone_of(card.mark)),
         }),
