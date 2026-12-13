@@ -1559,10 +1559,13 @@ pub(crate) fn graphics_heap() -> Vec<(u64, u64)> {
 
 /// `len` bytes at `from` were read by one of the two functions every read
 /// of title memory goes through (`crate::host::copy_mapped`, `read_into`).
+#[cfg_attr(feature = "diagnostics", track_caller)]
 pub(crate) fn read_any(from: usize, len: usize) {
     count(from, from + len, Count::AllReads, Count::AllRead);
     #[cfg(feature = "diagnostics")]
     crate::finals::read(from, len);
+    #[cfg(feature = "diagnostics")]
+    crate::titlecensus::read(from, len, std::panic::Location::caller());
 }
 
 /// Title memory `[from, from + len)` was compared with what shaders left in

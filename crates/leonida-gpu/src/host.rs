@@ -14263,6 +14263,7 @@ impl HostList {
                     {
                         add(C::Copies, 1);
                         add(C::CopyBytes, len as u64);
+                        crate::titlecensus::title_copy(dst, src, len);
                     }
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
@@ -15150,6 +15151,7 @@ pub(crate) fn constant_preview(at: usize) -> Option<[f32; 4]> {
 /// [`read_into`] with no count of reads inside buffers the GPU owns: for
 /// the one reader that is meant to read them, the upload of a taken
 /// buffer's bytes to its copy on the card (`crate::shadow`).
+#[cfg_attr(feature = "diagnostics", track_caller)]
 pub(crate) fn read_title(src: *const u8, dst: &mut [u8]) -> bool {
     #[cfg(feature = "diagnostics")]
     crate::regions::read_any(src as usize, dst.len());

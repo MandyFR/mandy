@@ -1,0 +1,387 @@
+//! `LEONIDA_TITLE_REBAR_CENSUS=1` (diagnostics builds): what the layer still
+//! does, each frame, for the title's write-combined heap. Counters only;
+//! nothing changes how the heap is handled.
+//!
+//! It answers the questions a later stage of `LEONIDA_TITLE_REBAR` (the heap
+//! as card memory the CPU maps) must have answered first: what the write
+//! watch still asks there, what is copied, read and written there and by
+//! whom, which plan its buffers' copies take, and whether the card refuses
+//! copies. The heap's live and peak bytes, the card's memory, readback
+//! objects, buffer-object uploads and open locks already have lines of their
+//! own (`crate::hostmem`, `crate::host`, `crate::copyback`, `crate::bufobj`).
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// The counters, in report order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum K {
+    WatchAsks,
+    WatchPages,
+    WatchUs,
+    TitleCopies,
+    TitleCopyBytes,
+    KernelWrites,
+    KernelWriteBytes,
+    WriteLocks,
+    WriteLockBytes,
+    ReadLocks,
+    ReadLockBytes,
+    MadeUploaded,
+    MadeUploadedBytes,
+    MadeOwned,
+    MadeOwnedBytes,
+    MadeFed,
+    MadeFedBytes,
+    MadeMirrored,
+    MadeMirroredBytes,
+    RefusedNotReady,
+    RefusedPcMemory,
+    RefusedBudget,
+    RefusedMost,
+    RefusedNotMade,
+}
+
+const KINDS: usize = K::RefusedNotMade as usize + 1;
+/// Read sites kept apart; reads from more places count as [`OTHER`].
+pub(crate) const SITES_MOST: usize = 32;
+/// The site the reads past [`SITES_MOST`] places are kept under.
+pub(crate) const OTHER: &str = "other places";
+
+/// Whether `value` turns the census on: `1` or `on`, spaces and case ignored.
+pub(crate) fn parse(value: Option<&str>) -> bool {
+    matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1" | "on"))
+}
+
+/// `LEONIDA_TITLE_REBAR_CENSUS`, read once.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse(std::env::var("LEONIDA_TITLE_REBAR_CENSUS").ok().as_deref()))
+}
+
+/// Counters and the layer's reads of the heap by call site.
+pub(crate) struct Census {
+    counts: [AtomicU64; KINDS],
+    sites: Mutex<Vec<Site>>,
+}
+
+impl Census {
+    pub(crate) const fn new() -> Self {
+        Self { counts: [const { AtomicU64::new(0) }; KINDS], sites: Mutex::new(Vec::new()) }
+    }
+
+    pub(crate) fn add(&self, k: K, n: u64) {
+        self.counts[k as usize].fetch_add(n, Relaxed);
+    }
+
+    /// The layer read `len` bytes of the heap at `site`.
+    pub(crate) fn read(&self, site: &'static std::panic::Location<'static>, len: usize) {
+        self.note(site.file(), site.line(), len);
+    }
+
+    /// A read of `len` bytes from `file`:`line`.
+    pub(crate) fn note(&self, file: &'static str, line: u32, len: usize) {
+        let mut sites = self.sites.lock().unwrap_or_else(|e| e.into_inner());
+        let known = sites.iter().position(|s| s.line == line && s.file == file);
+        let full = sites.iter().filter(|s| s.file != OTHER).count() >= SITES_MOST;
+        let at = match known {
+            Some(at) => at,
+            None if !full => {
+                sites.push(Site { file, line, reads: 0, bytes: 0 });
+                sites.len() - 1
+            }
+            None => match sites.iter().position(|s| s.file == OTHER) {
+                Some(at) => at,
+                None => {
+                    sites.push(Site { file: OTHER, line: 0, reads: 0, bytes: 0 });
+                    sites.len() - 1
+                }
+            },
+        };
+        sites[at].reads += 1;
+        sites[at].bytes += len as u64;
+    }
+
+    /// The counters since the last take, and the read sites by bytes, most first.
+    pub(crate) fn take(&self) -> ([u64; KINDS], Vec<Site>) {
+        let counts = std::array::from_fn(|k| self.counts[k].swap(0, Relaxed));
+        let mut sites = std::mem::take(&mut *self.sites.lock().unwrap_or_else(|e| e.into_inner()));
+        sites.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(b.reads.cmp(&a.reads)));
+        (counts, sites)
+    }
+}
+
+/// The report's lines for `counts` and `sites` over `frames` frames.
+pub(crate) fn lines(counts: &[u64; KINDS], sites: &[Site], frames: f64) -> Vec<String> {
+    let n = |k: K| counts[k as usize] as f64 / frames;
+    let mb = |k: K| counts[k as usize] as f64 / 1e6 / frames;
+    let mut out = vec![
+        format!(
+            "title rebar census per frame, write-combined heap: write watch {:.1} asks, {:.1} 4-KiB pages found \
+             written, {:.2} ms; title copies {:.1} ({:.2} MB); kernel writes {:.1} ({:.2} MB); write locks closed {:.1} \
+             ({:.2} MB locked); read locks {:.1} ({:.2} MB)",
+            n(K::WatchAsks),
+            n(K::WatchPages),
+            n(K::WatchUs) / 1e3,
+            n(K::TitleCopies),
+            mb(K::TitleCopyBytes),
+            n(K::KernelWrites),
+            mb(K::KernelWriteBytes),
+            n(K::WriteLocks),
+            mb(K::WriteLockBytes),
+            n(K::ReadLocks),
+            mb(K::ReadLockBytes),
+        ),
+        format!(
+            "  copies planned (made or not), by plan: uploaded {:.1} ({:.2} MB), owned {:.1} ({:.2} MB), fed {:.1} \
+             ({:.2} MB), mirrored {:.1} ({:.2} MB)",
+            n(K::MadeUploaded),
+            mb(K::MadeUploadedBytes),
+            n(K::MadeOwned),
+            mb(K::MadeOwnedBytes),
+            n(K::MadeFed),
+            mb(K::MadeFedBytes),
+            n(K::MadeMirrored),
+            mb(K::MadeMirroredBytes),
+        ),
+        format!(
+            "  card copies refused (any memory): card not ready {:.1}, PC memory floor {:.1}, card budget {:.1}, \
+             the layer's card-copy most {:.1}, not made {:.1}",
+            n(K::RefusedNotReady),
+            n(K::RefusedPcMemory),
+            n(K::RefusedBudget),
+            n(K::RefusedMost),
+            n(K::RefusedNotMade),
+        ),
+    ];
+    if sites.is_empty() {
+        out.push("  layer reads: none".to_owned());
+    }
+    for s in sites {
+        out.push(format!(
+            "  layer reads at {}:{}: {:.1} ({:.2} MB)",
+            s.file,
+            s.line,
+            s.reads as f64 / frames,
+            s.bytes as f64 / 1e6 / frames
+        ));
+    }
+    out
+}
+
+#[cfg(feature = "diagnostics")]
+static CENSUS: Census = Census::new();
+
+/// Logs the census per frame and starts it again (with `crate::copystat`'s lines).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn report(frames: f64) {
+    if !on() || frames <= 0.0 {
+        return;
+    }
+    let (counts, sites) = CENSUS.take();
+    for line in lines(&counts, &sites, frames) {
+        tracing::debug!("{line}");
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+fn heap(at: usize, len: usize) -> bool {
+    on() && crate::regions::meets_wc_heap(at, len.max(1))
+}
+
+/// The write watch asked about `[from, to)` and found `pages` written, in `us`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn watch_asked(from: usize, to: usize, pages: usize, us: u64) {
+    if heap(from, to.saturating_sub(from)) {
+        CENSUS.add(K::WatchAsks, 1);
+        CENSUS.add(K::WatchPages, pages as u64);
+        CENSUS.add(K::WatchUs, us);
+    }
+}
+
+/// A copy step of the title's from `src` to `dst`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn title_copy(dst: usize, src: usize, len: usize) {
+    if heap(dst, len) || heap(src, len) {
+        CENSUS.add(K::TitleCopies, 1);
+        CENSUS.add(K::TitleCopyBytes, len as u64);
+    }
+}
+
+/// The runtime wrote title memory `[at, at + len)` (a file or DirectStorage read).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn kernel_wrote(at: usize, len: usize) {
+    if heap(at, len) {
+        CENSUS.add(K::KernelWrites, 1);
+        CENSUS.add(K::KernelWriteBytes, len as u64);
+    }
+}
+
+/// A write lock over `[at, at + len)` closes.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn write_lock_closed(at: usize, len: usize) {
+    if heap(at, len) {
+        CENSUS.add(K::WriteLocks, 1);
+        CENSUS.add(K::WriteLockBytes, len as u64);
+    }
+}
+
+/// A read lock over `[at, at + len)` opens.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn read_locked(at: usize, len: usize) {
+    if heap(at, len) {
+        CENSUS.add(K::ReadLocks, 1);
+        CENSUS.add(K::ReadLockBytes, len as u64);
+    }
+}
+
+/// A copy of `[at, at + len)` is planned by `shadow::lookup` with plan `made` (one of the `Made*` counters;
+/// `bytes` its bytes counter): counted when planned, so a copy that is then not made, a fed plan that
+/// falls back to a mirrored copy, or a lost race counts too.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn copy_made(made: K, bytes: K, at: usize, len: usize) {
+    if heap(at, len) {
+        CENSUS.add(made, 1);
+        CENSUS.add(bytes, len as u64);
+    }
+}
+
+/// A card copy was refused, for the reason `why` (one of the `Refused*` counters).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn card_refused(why: K) {
+    if on() {
+        CENSUS.add(why, 1);
+    }
+}
+
+/// The layer read `len` bytes of title memory at `at`, from `site`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn read(at: usize, len: usize, site: &'static std::panic::Location<'static>) {
+    if heap(at, len) {
+        CENSUS.read(site, len);
+    }
+}
+
+/// Reads of the heap from one place in the layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Site {
+    pub(crate) file: &'static str,
+    pub(crate) line: u32,
+    pub(crate) reads: u64,
+    pub(crate) bytes: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_on_only_for_one_or_on() {
+        for on in ["1", "on", " ON ", "On"] {
+            assert!(parse(Some(on)), "{on:?}");
+        }
+        for off in [None, Some(""), Some("0"), Some("off"), Some("yes"), Some("2")] {
+            assert!(!parse(off), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn take_returns_the_counts_since_the_last_take() {
+        let census = Census::new();
+        census.add(K::WatchAsks, 2);
+        census.add(K::WatchAsks, 1);
+        census.add(K::RefusedBudget, 5);
+        let (counts, _) = census.take();
+        assert_eq!((counts[K::WatchAsks as usize], counts[K::RefusedBudget as usize]), (3, 5));
+        assert_eq!(counts.iter().sum::<u64>(), 8);
+        assert_eq!(census.take().0, [0; KINDS], "taken: the next take starts from zero");
+    }
+
+    #[test]
+    fn reads_are_kept_by_site_most_bytes_first() {
+        let census = Census::new();
+        let here = std::panic::Location::caller();
+        let there = {
+            #[track_caller]
+            fn at() -> &'static std::panic::Location<'static> {
+                std::panic::Location::caller()
+            }
+            at()
+        };
+        census.read(here, 100);
+        census.read(there, 4096);
+        census.read(here, 100);
+        let (_, sites) = census.take();
+        assert_eq!(sites.len(), 2);
+        assert_eq!((sites[0].line, sites[0].reads, sites[0].bytes), (there.line(), 1, 4096));
+        assert_eq!((sites[1].line, sites[1].reads, sites[1].bytes), (here.line(), 2, 200));
+        assert!(census.take().1.is_empty());
+    }
+
+    #[test]
+    fn sites_are_told_apart_by_file_and_line_not_by_address() {
+        let census = Census::new();
+        let site = std::panic::Location::caller();
+        let copy: &'static std::panic::Location<'static> = Box::leak(Box::new(*site));
+        census.read(site, 1);
+        census.read(copy, 2);
+        let (_, sites) = census.take();
+        assert_eq!(sites.len(), 1, "{sites:?}");
+        assert_eq!((sites[0].reads, sites[0].bytes), (2, 3));
+    }
+
+    #[test]
+    fn reads_past_the_site_table_are_kept_as_one_other_site() {
+        let census = Census::new();
+        for line in 1..=SITES_MOST as u32 + 3 {
+            census.note("a.rs", line, 10);
+        }
+        let (_, sites) = census.take();
+        assert_eq!(sites.len(), SITES_MOST + 1, "{sites:?}");
+        let other = sites.iter().find(|s| s.file == OTHER).expect("the other places");
+        assert_eq!((other.reads, other.bytes), (3, 30));
+    }
+
+    #[test]
+    fn lines_say_each_count_per_frame() {
+        let mut counts = [0; KINDS];
+        counts[K::WatchAsks as usize] = 20;
+        counts[K::WatchPages as usize] = 400;
+        counts[K::WatchUs as usize] = 3000;
+        counts[K::TitleCopies as usize] = 10;
+        counts[K::TitleCopyBytes as usize] = 2_000_000;
+        counts[K::KernelWrites as usize] = 4;
+        counts[K::KernelWriteBytes as usize] = 1_000_000;
+        counts[K::WriteLocks as usize] = 30;
+        counts[K::WriteLockBytes as usize] = 6_000_000;
+        counts[K::ReadLocks as usize] = 2;
+        counts[K::ReadLockBytes as usize] = 8192;
+        counts[K::MadeMirrored as usize] = 6;
+        counts[K::MadeMirroredBytes as usize] = 12_000_000;
+        counts[K::RefusedBudget as usize] = 2;
+        let sites = vec![Site { file: "src/host.rs", line: 14421, reads: 40, bytes: 4_000_000 }];
+        assert_eq!(
+            lines(&counts, &sites, 2.0),
+            vec![
+                "title rebar census per frame, write-combined heap: write watch 10.0 asks, 200.0 4-KiB pages found \
+                 written, 1.50 ms; title copies 5.0 (1.00 MB); kernel writes 2.0 (0.50 MB); write locks closed 15.0 (3.00 MB \
+                 locked); read locks 1.0 (0.00 MB)"
+                    .to_owned(),
+                "  copies planned (made or not), by plan: uploaded 0.0 (0.00 MB), owned 0.0 (0.00 MB), fed 0.0 \
+                 (0.00 MB), mirrored 3.0 (6.00 MB)"
+                    .to_owned(),
+                "  card copies refused (any memory): card not ready 0.0, PC memory floor 0.0, card budget 1.0, \
+                 the layer's card-copy most 0.0, not made 0.0"
+                    .to_owned(),
+                "  layer reads at src/host.rs:14421: 20.0 (2.00 MB)".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn lines_say_when_the_layer_read_nothing_of_the_heap() {
+        let said = lines(&[0; KINDS], &[], 1.0);
+        assert_eq!(said.last().map(String::as_str), Some("  layer reads: none"));
+    }
+}

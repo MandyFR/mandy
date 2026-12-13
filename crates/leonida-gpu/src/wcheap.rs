@@ -652,6 +652,10 @@ pub fn locked(lock: Lock) {
     if lock.ptr == 0 || lock.size == 0 {
         return;
     }
+    #[cfg(feature = "diagnostics")]
+    if lock.mode == 1 {
+        crate::titlecensus::read_locked(lock.ptr, lock.size);
+    }
     // A readback object: a read lock finds the newest copy landed, counted
     // by what that is (`crate::copyback::readbacks`).
     if let Some(rb) = lock.resource.and_then(|r| crate::copyback::readbacks::at(r.memory)) {
@@ -750,6 +754,10 @@ const NOT_FINALS: usize = 5;
 pub fn unlocking(lock: Lock) {
     if lock.ptr == 0 || lock.size == 0 {
         return;
+    }
+    #[cfg(feature = "diagnostics")]
+    if lock.mode != 1 {
+        crate::titlecensus::write_lock_closed(lock.ptr, lock.size);
     }
     // A readback object: a CPU write found at the close goes up whole.
     if let Some(rb) = lock.resource.and_then(|r| crate::copyback::readbacks::at(r.memory)) {
