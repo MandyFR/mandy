@@ -31,9 +31,9 @@ const rows: Row[] = [
   },
   {
     method: 'pcChecks',
-    run: (c) => c.pcChecks(config, 'Console', 'High', 'quality'),
+    run: (c) => c.pcChecks(config, 'Console', 'High'),
     command: 'pc_checks',
-    args: { config, console: 'Console', texture: 'High', upscaler: 'quality' },
+    args: { config, console: 'Console', texture: 'High' },
   },
   { method: 'pcFix', run: (c) => c.pcFix(config, 'vram'), command: 'pc_fix', args: { config, id: 'vram' } },
   {

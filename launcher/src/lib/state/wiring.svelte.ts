@@ -5,6 +5,7 @@ import type { Backend } from '../backend'
 import type { PreparedFor, ProcessKind } from '../backend/types'
 import { t, tBackend } from '../i18n/index.svelte'
 import { advancedCacheDir } from '../settings/rules'
+import { gameRecommendation } from './gameRecommendation'
 import type { Stores } from './stores'
 
 /** The same pipelines record: made for the same exe, card, driver and cache folder (or no record on either side). */
@@ -103,7 +104,7 @@ function showRunErrors(stores: Stores): () => void {
  * first run back, legacy `refreshReady`). Everything else is started and arrives on its own, each store showing its own
  * loading state:
  * the PC checks (after the settings values, which they send: texture detail decides the VRAM check on a small card),
- * the runtime packages (the top bar badge counts a missing one), the stats, frame generation tools, recommendation, the hardware (then the MFG default for the card) and the
+ * the runtime packages (the top bar badge counts a missing one), the stats, frame generation tools, the game's recommendation (when shown: gameRecommendation.ts), the hardware (then the MFG default for the card) and the
  * launcher update check (network). Once both the packages and the card are known, the missing packages install
  * themselves (legacy `autoInstallRuntimes`). A rejection of any of them is handled here.
  */
@@ -113,7 +114,8 @@ export async function bootStores(stores: Stores): Promise<void> {
   quiet(values.then(() => stores.setup.refresh()))
   quiet(stores.stats.refresh())
   quiet(stores.fgTools.refresh())
-  quiet(stores.recommend.refresh())
+  // Read only for the card on PLAY, which is not shown (gameRecommendation.ts).
+  if (gameRecommendation.shown) quiet(stores.recommend.refresh())
   const hardware = stores.hardware.refresh().then(() => stores.settings.applyMfgDefault(stores.hardware.current))
   quiet(hardware)
   quiet(stores.update.check())

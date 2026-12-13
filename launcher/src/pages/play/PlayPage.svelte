@@ -2,6 +2,7 @@
   import { tick } from 'svelte'
   import { t, tBackend } from '../../lib/i18n/index.svelte'
   import { useNavigate, useStores } from '../../lib/state/context'
+  import { gameRecommendation } from '../../lib/state/gameRecommendation'
   import type { PlayScreen } from '../../lib/state/playScreen'
   import { compileFraction, compileSteps, headlineId, notOpacity, shownRun } from '../../lib/state/playView'
   import { takeFirstSetupVisit } from '../../lib/state/setupSeen'
@@ -139,7 +140,10 @@
         }}
       />
     {/if}
-    <RecommendCard />
+    <!-- Not shown: the game's recommendation contradicts the launcher's own (gameRecommendation.ts). -->
+    {#if gameRecommendation.shown}
+      <RecommendCard />
+    {/if}
   </div>
 
   <div class="copy" class:first-run={screen === 'first-run'}>

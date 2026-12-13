@@ -11,6 +11,7 @@ import { choiceId } from './choices'
 import { LAUNCH_FIELDS, PATH_FIELDS } from './fields'
 import { getFieldDimState } from './rules'
 import {
+  NOT_LISTED,
   SETTINGS_LAYOUT,
   isDimmed,
   unplacedDefinitions,
@@ -210,12 +211,14 @@ describe('dependencies', () => {
 })
 
 describe('unplacedDefinitions', () => {
-  test('returns exactly the definitions no row names', () => {
-    const placed = new Set(
-      allRows
+  test('returns exactly the definitions no row names, save those of NOT_LISTED', () => {
+    // NOT_LISTED: DLSS 5's keys, shown by their own section in Upscaling (DlssNrSection) or left to F1.
+    const placed = new Set([
+      ...NOT_LISTED,
+      ...allRows
         .filter(({ row }) => row.source.kind === 'setting' || row.source.kind === 'launch')
         .map(({ row }) => row.source.key),
-    )
+    ])
     const everything = definitionKeys.map(def)
     const unplaced = unplacedDefinitions(everything).map((d) => d.key)
     expect(unplaced).toEqual(definitionKeys.filter((k) => !placed.has(k)))
@@ -237,6 +240,13 @@ describe('unplacedDefinitions', () => {
     }
     for (const key of ['upscaler', 'frame_generator', 'frame_generation', 'resolution', 'taa'])
       expect(unplaced).not.toContain(key)
+  })
+  test('NOT_LISTED names keys settings.rs has, and none that a row shows', () => {
+    const shown = new Set(allRows.map(({ row }) => ('key' in row.source ? row.source.key : row.id)))
+    for (const key of NOT_LISTED) {
+      expect(definitionKeys, key).toContain(key)
+      expect(shown.has(key), key).toBe(false)
+    }
   })
   test('keeps the order and the objects it is given', () => {
     const a = def('first_person')
