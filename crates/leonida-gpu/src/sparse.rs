@@ -50,7 +50,8 @@
 //! every send that maps a chunk of theirs is followed by a signal of a fence of its own on the
 //! graphics queue (`Host::geometry_tiles_sent`), and the copy queue waits for it before the
 //! copies of that submission or any later one (`Host::copies_behind_tiles`): a copy into a
-//! piece runs with the piece's chunks mapped. An unmapping needs no such wait: a chunk is
+//! piece runs with the piece's chunks mapped. (With `LEONIDA_COPY_SEND_FIRST` a batched send
+//! puts that submission's copies that write no piece before the wait, the pieces' after it.) An unmapping needs no such wait: a chunk is
 //! unmapped only when no piece holds it, and one a piece takes after that is mapped anew, behind
 //! the unmapping on the same queue. A copy queued for a piece released since
 //! may run with its chunk unmapped, and is dropped there: such a buffer is reserved only from

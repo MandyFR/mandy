@@ -543,6 +543,39 @@ static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// was put on the queue).
 static COPY_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// With `LEONIDA_CARD_TIMES`: the copies sent to the copy queue since the
+/// start ([`Host::copy_send_refs`]), and how many of them had been sent when
+/// the copy queue was last told to wait for tile mappings
+/// ([`Host::copies_behind_tiles`]).
+static COPIES_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TILE_WAIT_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Since the last frame line, with `LEONIDA_CARD_TIMES`, of the waits put on
+/// a host queue for the copy queue (the second of [`COPY_WAITS`]): the copies
+/// they stood behind ([`CopyLedger::behind`]); then for each of
+/// [`CopyWaitKinds`]' `unsent`, `tiles` and `drained`, the waits and copies:
+/// for `unsent` those sent after the copy queue's last signal, for `tiles`
+/// those sent after its last wait for tile mappings up to the value waited
+/// for (a lower bound where an older such wait is still pending too), for
+/// `drained` those the wait stood behind ([`copy_wait_counts`]).
+static COPY_WAIT_KINDS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// Since the last frame line: batched sends whose copies that write no piece
+/// went to the copy queue ahead of its wait for tile mappings
+/// (`LEONIDA_COPY_SEND_FIRST`, [`send_copies_around_tiles`]), and those
+/// copies as handed to the send (before contiguous ones are joined). A split
+/// whose wait the fence made needless between the ask and the wait counts
+/// too (rare: the fence must get there in between).
+static SENT_FIRST: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// With `LEONIDA_CARD_TIMES`: `local`'s copies (per [`CopyClass`], copies then
+/// bytes, as [`COPY_COUNTS`]) counted in [`COPIES_TOTAL`].
+fn copies_sent_total(local: &[u64; 2 * COPY_CLASSES]) {
+    if crate::cardzones::times() {
+        COPIES_TOTAL.fetch_add(local.iter().step_by(2).sum(), Ordering::Relaxed);
+    }
+}
+
 /// Since the last frame line: per [`CopyClass`], the copies the copy queue
 /// was sent and their bytes; then its lists (each an `ExecuteCommandLists`
 /// call of its own) and its fence signals.
@@ -1201,6 +1234,8 @@ mod copy_runs_tests {
 pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let kinds = COPY_WAIT_KINDS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let first = SENT_FIRST.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
         return;
     }
@@ -1217,7 +1252,12 @@ pub(crate) fn copy_line(frames: f64) {
     copy_say!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
-         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
+         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached; of those, with \
+         LEONIDA_CARD_TIMES: copies they stood behind {:.1}; on a value whose copies were not all sent {:.2} ({:.1} \
+         copies sent after the copy queue's last signal); with the copy queue held by its wait for tile mappings the \
+         graphics queue had not run {:.2} ({:.1} copies sent behind that wait); with the waiting queue's own work all \
+         run {:.2} ({:.1} copies); sends whose copies that write no piece went ahead of the copy queue's wait for \
+         tile mappings (LEONIDA_COPY_SEND_FIRST) {:.2} ({:.1} copies before contiguous ones are joined)",
         h.0,
         h.1,
         o.0,
@@ -1230,7 +1270,304 @@ pub(crate) fn copy_line(frames: f64) {
         n(c[COPY_SIGNAL_COUNT]),
         n(waits[0]),
         n(waits[1]),
+        n(kinds[0]),
+        n(kinds[1]),
+        n(kinds[2]),
+        n(kinds[3]),
+        n(kinds[4]),
+        n(kinds[5]),
+        n(kinds[6]),
+        n(first[0]),
+        n(first[1]),
     );
+}
+
+/// A batched send of a submission's copies (`Host::small_and_heap_send`),
+/// `copies` with the pieces' first (`pieces` of them), around the tile
+/// mappings of the pieces' buffers: the mappings go to the graphics queue
+/// (`map_tiles`, `crate::sparse::send`) and the copy queue waits for them
+/// (`wait_for_tiles`, `Host::copies_behind_tiles`) before it runs anything
+/// sent to it after that wait; `send` sends copies to the copy queue
+/// (`Host::copy_send_refs`). Whether copies went ahead of the wait.
+///
+/// As before the switch: the wait, then every copy in one send. The
+/// mappings' signal is on the graphics queue behind all that was sent to it
+/// before, and the graphics queue waits for the copy queue right after it
+/// (`Host::behind_copies`), so a copy behind that wait starts only once the
+/// graphics queue has got there and stands waiting for it. With `first`
+/// (`LEONIDA_COPY_SEND_FIRST`), where that wait is due (`wait_due`, asked
+/// only then), the copies that write no piece go before it: they write the
+/// fed heap's and the title buffers' copies, none of them a reserved buffer
+/// whose mapping is pending, so they need none of it, and the copy queue can
+/// run them while the graphics queue still runs its earlier work. The
+/// pieces' copies follow the wait in their order. Nothing else moves: the
+/// graphics queue's operations are the same, and its lists still go behind
+/// one signal of the copy queue's fence after all of these copies.
+fn send_copies_around_tiles<T>(
+    first: bool,
+    copies: &[T],
+    pieces: usize,
+    map_tiles: impl FnOnce(),
+    wait_due: impl FnOnce() -> bool,
+    wait_for_tiles: impl FnOnce(),
+    mut send: impl FnMut(&[T]),
+) -> bool {
+    if pieces == 0 {
+        send(copies);
+        return false;
+    }
+    map_tiles();
+    if first && pieces < copies.len() && wait_due() {
+        send(&copies[pieces..]);
+        wait_for_tiles();
+        send(&copies[..pieces]);
+        return true;
+    }
+    wait_for_tiles();
+    send(copies);
+    false
+}
+
+#[cfg(test)]
+mod copy_send_first_tests {
+    use super::send_copies_around_tiles;
+    use std::cell::RefCell;
+
+    /// What [`send_copies_around_tiles`] did, in order, and whether it says
+    /// copies went ahead of the wait, for `copies` whose first `pieces` are
+    /// the pieces', the copy queue's wait for tile mappings due or not.
+    fn steps(first: bool, copies: &[&str], pieces: usize, due: bool) -> (Vec<String>, bool) {
+        let log = RefCell::new(Vec::new());
+        let ahead = send_copies_around_tiles(
+            first,
+            copies,
+            pieces,
+            || log.borrow_mut().push("tiles mapped".to_string()),
+            || {
+                log.borrow_mut().push("asked whether a wait is due".to_string());
+                due
+            },
+            || log.borrow_mut().push("copy queue waits for the tiles".to_string()),
+            |sent: &[&str]| log.borrow_mut().push(format!("sent {}", sent.join(" "))),
+        );
+        (log.into_inner(), ahead)
+    }
+
+    /// Two pieces' copies, then one of the fed heap and one of a buffer
+    /// object.
+    const MIXED: [&str; 4] = ["p1", "p2", "h1", "o1"];
+
+    /// Off (the default): the mappings, the copy queue's wait for them, then
+    /// every copy in one send, pieces first, as before the switch, whether a
+    /// wait is due or not; nothing more is asked of the card.
+    #[test]
+    fn switched_off_the_wait_comes_before_every_copy_in_one_send() {
+        for due in [false, true] {
+            let (log, ahead) = steps(false, &MIXED, 2, due);
+            assert_eq!(log, ["tiles mapped", "copy queue waits for the tiles", "sent p1 p2 h1 o1"]);
+            assert!(!ahead);
+        }
+    }
+
+    /// No piece's copy: nothing mapped or waited for here, one send, on or
+    /// off.
+    #[test]
+    fn without_pieces_nothing_is_mapped_and_all_go_in_one_send() {
+        for first in [false, true] {
+            let (log, ahead) = steps(first, &["h1", "o1"], 0, true);
+            assert_eq!(log, ["sent h1 o1"]);
+            assert!(!ahead);
+        }
+    }
+
+    /// On, with a wait due: the copies that write no piece go before the
+    /// wait, the pieces' after it, each in its order.
+    #[test]
+    fn switched_on_copies_that_write_no_piece_go_before_the_wait() {
+        let (log, ahead) = steps(true, &MIXED, 2, true);
+        assert_eq!(
+            log,
+            ["tiles mapped", "asked whether a wait is due", "sent h1 o1", "copy queue waits for the tiles", "sent p1 p2"]
+        );
+        assert!(ahead);
+    }
+
+    /// On, but with no wait due, or with nothing but pieces' copies: as off,
+    /// in one send.
+    #[test]
+    fn switched_on_one_send_where_nothing_would_go_ahead_of_a_wait() {
+        let (log, ahead) = steps(true, &MIXED, 2, false);
+        assert_eq!(
+            log,
+            ["tiles mapped", "asked whether a wait is due", "copy queue waits for the tiles", "sent p1 p2 h1 o1"]
+        );
+        assert!(!ahead);
+        let (log, ahead) = steps(true, &["p1", "p2"], 2, true);
+        assert_eq!(log, ["tiles mapped", "copy queue waits for the tiles", "sent p1 p2"]);
+        assert!(!ahead);
+    }
+}
+
+/// The copies sent to the copy queue up to each of its fence's last
+/// [`COPY_LEDGER_KEPT`] signals (`LEONIDA_CARD_TIMES`), for the copy line's
+/// counts of what a wait for the copy queue stood behind
+/// ([`Host::behind_copies`]). The values are signalled one by one from 1.
+#[derive(Default)]
+struct CopyLedger {
+    signals: std::collections::VecDeque<(u64, u64)>,
+}
+
+/// The signals [`CopyLedger`] keeps: far more than a frame's (about nine).
+const COPY_LEDGER_KEPT: usize = 512;
+
+impl CopyLedger {
+    /// The copy queue's fence was signalled with `value` once `total` copies
+    /// had been sent to the queue.
+    fn signalled(&mut self, value: u64, total: u64) {
+        if self.signals.len() == COPY_LEDGER_KEPT {
+            self.signals.pop_front();
+        }
+        self.signals.push_back((value, total));
+    }
+
+    /// The last value signalled (0: none).
+    fn last(&self) -> u64 {
+        self.signals.back().map_or(0, |&(value, _)| value)
+    }
+
+    /// The copies sent up to the signal of `value`: that of the last kept
+    /// signal at or below it; a value below every kept one (signals let go
+    /// of) counts as the oldest kept, 0 as none.
+    fn at(&self, value: u64) -> u64 {
+        if value == 0 {
+            return 0;
+        }
+        match self.signals.partition_point(|&(v, _)| v <= value).checked_sub(1) {
+            Some(i) => self.signals[i].1,
+            None => self.signals.front().map_or(0, |&(_, total)| total),
+        }
+    }
+
+    /// The copies a wait for `value` stands behind with the fence at `done`:
+    /// those sent after the signal of `done` up to that of `value`.
+    fn behind(&self, done: u64, value: u64) -> u64 {
+        self.at(value).saturating_sub(self.at(done))
+    }
+}
+
+static COPY_LEDGER: Mutex<CopyLedger> = Mutex::new(CopyLedger { signals: std::collections::VecDeque::new() });
+
+/// What a wait put on a host queue for the copy queue's fence at a value
+/// stood behind when it was put ([`Host::behind_copies`], the copy line's
+/// counts): `unsent`, a value above the copy queue's last signal, so copies
+/// of it not all sent (never: the signal goes first, so this checks it);
+/// `tiles`, the copy queue told to wait for tile mappings the graphics queue
+/// had not run ([`Host::copies_behind_tiles`]), which holds every copy sent
+/// to it after that wait until the graphics queue gets there; `drained`, the
+/// waiting queue with everything signalled on it run, so the card has
+/// nothing of that queue's to run until the copies are done.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CopyWaitKinds {
+    unsent: bool,
+    tiles: bool,
+    drained: bool,
+}
+
+/// [`CopyWaitKinds`] of a wait for `value`, from the copy queue's last
+/// signal, the tile mappings' fence value the copy queue was last told to
+/// wait for and the value it has reached, and the waiting queue's last
+/// signal and the value it has reached.
+fn copy_wait_kinds(
+    value: u64,
+    signalled: u64,
+    tiles_waited: u64,
+    tiles_done: u64,
+    queue_signalled: u64,
+    queue_done: u64,
+) -> CopyWaitKinds {
+    CopyWaitKinds { unsent: value > signalled, tiles: tiles_waited > tiles_done, drained: queue_done >= queue_signalled }
+}
+
+/// What one wait adds to [`COPY_WAIT_KINDS`], in its order: `behind`, the
+/// copies it stood behind; then for `unsent`, `tiles` and `drained` in turn,
+/// one wait and its copies if it is of that kind: `unsent_copies` (sent after
+/// the copy queue's last signal), `tile_copies` (sent behind the copy queue's
+/// last wait for tile mappings, up to the value waited for) and `behind`.
+fn copy_wait_counts(kinds: CopyWaitKinds, behind: u64, unsent_copies: u64, tile_copies: u64) -> [u64; 7] {
+    let one = |of: bool, copies: u64| if of { [1, copies] } else { [0, 0] };
+    let [u, t, d] = [one(kinds.unsent, unsent_copies), one(kinds.tiles, tile_copies), one(kinds.drained, behind)];
+    [behind, u[0], u[1], t[0], t[1], d[0], d[1]]
+}
+
+#[cfg(test)]
+mod copy_wait_count_tests {
+    use super::{COPY_LEDGER_KEPT, CopyLedger, CopyWaitKinds, copy_wait_counts, copy_wait_kinds};
+
+    /// The copies behind every wait, and each kind's wait and copies in its
+    /// own two places.
+    #[test]
+    fn a_wait_counts_its_copies_under_each_kind_it_stood_behind() {
+        let none = CopyWaitKinds::default();
+        assert_eq!(copy_wait_counts(none, 40, 3, 7), [40, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(copy_wait_counts(CopyWaitKinds { unsent: true, ..none }, 40, 3, 7), [40, 1, 3, 0, 0, 0, 0]);
+        assert_eq!(copy_wait_counts(CopyWaitKinds { tiles: true, ..none }, 40, 3, 7), [40, 0, 0, 1, 7, 0, 0]);
+        assert_eq!(copy_wait_counts(CopyWaitKinds { drained: true, ..none }, 40, 3, 7), [40, 0, 0, 0, 0, 1, 40]);
+        assert_eq!(
+            copy_wait_counts(CopyWaitKinds { unsent: true, tiles: true, drained: true }, 40, 3, 7),
+            [40, 1, 3, 1, 7, 1, 40]
+        );
+    }
+
+    /// A wait stands behind the copies sent after the signal the fence has
+    /// reached, up to the signal it waits for.
+    #[test]
+    fn a_wait_stands_behind_the_copies_sent_between_the_fence_and_its_value() {
+        let mut ledger = CopyLedger::default();
+        assert_eq!((ledger.last(), ledger.at(0), ledger.at(3)), (0, 0, 0));
+        ledger.signalled(1, 10);
+        ledger.signalled(2, 25);
+        ledger.signalled(3, 25);
+        ledger.signalled(4, 40);
+        assert_eq!(ledger.last(), 4);
+        assert_eq!(ledger.at(0), 0);
+        assert_eq!(ledger.at(2), 25);
+        assert_eq!(ledger.at(9), 40);
+        assert_eq!(ledger.behind(0, 4), 40);
+        assert_eq!(ledger.behind(1, 4), 30);
+        assert_eq!(ledger.behind(2, 3), 0);
+        assert_eq!(ledger.behind(4, 2), 0);
+    }
+
+    /// Past the signals kept, an older value counts from the oldest kept:
+    /// fewer copies, never more.
+    #[test]
+    fn signals_let_go_of_count_from_the_oldest_kept() {
+        let mut ledger = CopyLedger::default();
+        let extra = 10;
+        for value in 1..=(COPY_LEDGER_KEPT as u64 + extra) {
+            ledger.signalled(value, 2 * value);
+        }
+        assert_eq!(ledger.signals.len(), COPY_LEDGER_KEPT);
+        assert_eq!(ledger.at(0), 0);
+        assert_eq!(ledger.at(3), 2 * (extra + 1));
+        assert_eq!(ledger.behind(3, extra + 1), 0);
+        assert_eq!(ledger.behind(extra + 1, extra + 2), 2);
+    }
+
+    /// Each kind from its own two values.
+    #[test]
+    fn a_wait_is_told_apart_by_what_it_stood_behind() {
+        let none = CopyWaitKinds::default();
+        // Signalled, no tile wait pending, the queue with work left.
+        assert_eq!(copy_wait_kinds(5, 5, 3, 3, 10, 9), none);
+        assert_eq!(copy_wait_kinds(6, 5, 3, 3, 10, 9), CopyWaitKinds { unsent: true, ..none });
+        assert_eq!(copy_wait_kinds(5, 5, 4, 3, 10, 9), CopyWaitKinds { tiles: true, ..none });
+        assert_eq!(copy_wait_kinds(5, 5, 3, 3, 10, 10), CopyWaitKinds { drained: true, ..none });
+        assert_eq!(
+            copy_wait_kinds(5, 4, 7, 2, 0, 0),
+            CopyWaitKinds { unsent: true, tiles: true, drained: true }
+        );
+    }
 }
 
 /// A retired object, dropped on whatever thread finishes the submission.
@@ -8416,10 +8753,6 @@ impl Host {
         };
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
-            if !pieces.is_empty() {
-                crate::sparse::send(self);
-                self.copies_behind_tiles();
-            }
             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
             for c in &pieces {
                 copies.push(CopyRef {
@@ -8453,7 +8786,27 @@ impl Host {
                     });
                 }
             }
-            self.copy_send_refs(number, &copies);
+            // The pieces' copies first, behind the copy queue's wait for their
+            // chunks' mappings; with `LEONIDA_COPY_SEND_FIRST` the others may go
+            // ahead of that wait ([`send_copies_around_tiles`]), so the first
+            // `pieces.len()` must be the pieces' and only those.
+            debug_assert!(
+                copies[..pieces.len()].iter().all(|c| matches!(c.class, CopyClass::Pieces))
+                    && copies[pieces.len()..].iter().all(|c| !matches!(c.class, CopyClass::Pieces))
+            );
+            let ahead = send_copies_around_tiles(
+                crate::perf_flags::copy_send_first(),
+                &copies,
+                pieces.len(),
+                || crate::sparse::send(self),
+                || self.tiles_wait_due(),
+                || self.copies_behind_tiles(),
+                |part| self.copy_send_refs(number, part),
+            );
+            if ahead {
+                SENT_FIRST[0].fetch_add(1, Ordering::Relaxed);
+                SENT_FIRST[1].fetch_add((copies.len() - pieces.len()) as u64, Ordering::Relaxed);
+            }
             drop(copies);
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
@@ -8748,6 +9101,7 @@ impl Host {
                         COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
                     }
                 }
+                copies_sent_total(&local);
                 COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
                 COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
                 return;
@@ -8780,6 +9134,7 @@ impl Host {
                     COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
                 }
             }
+            copies_sent_total(&local);
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
             COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
         }
@@ -8791,6 +9146,11 @@ impl Host {
     /// [`Host::copy_send`] is.
     fn signal_copies(&self) {
         if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
+            if crate::cardzones::times()
+                && let Some(host) = host_if_initialized()
+            {
+                host.watch_copies();
+            }
             let value = self.copy_sent.load(Ordering::Acquire) + 1;
             // SAFETY: our queue and its fence.
             if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
@@ -8798,6 +9158,12 @@ impl Host {
             }
             self.copy_sent.store(value, Ordering::Release);
             COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
+            if crate::cardzones::times() {
+                COPY_LEDGER
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .signalled(value, COPIES_TOTAL.load(Ordering::Relaxed));
+            }
         }
     }
 
@@ -8820,7 +9186,8 @@ impl Host {
         waited[queue] = value;
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
         // SAFETY: a plain query.
-        if unsafe { self.copy_fence.GetCompletedValue() } >= value {
+        let done = unsafe { self.copy_fence.GetCompletedValue() };
+        if done >= value {
             return;
         }
         // SAFETY: our queue and the copy queue's fence, at a value whose
@@ -8829,7 +9196,92 @@ impl Host {
             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
-        crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
+        crate::cardzones::behind_copy(queue, value);
+        if crate::cardzones::times() {
+            self.count_copy_wait(queue, value, done);
+        }
+    }
+
+    /// With `LEONIDA_CARD_TIMES`: what a wait just put on host queue `queue`
+    /// for the copy queue's fence at `value`, with the fence at `done`, stood
+    /// behind ([`CopyWaitKinds`], counted in [`COPY_WAIT_KINDS`]). Under the
+    /// submission lock, as [`Host::behind_copies`].
+    fn count_copy_wait(&self, queue: usize, value: u64, done: u64) {
+        // SAFETY: plain queries.
+        let (tiles_done, queue_done) =
+            unsafe { (self.tiles_fence.GetCompletedValue(), self.fences[queue].GetCompletedValue()) };
+        let ledger = COPY_LEDGER.lock().unwrap_or_else(|e| e.into_inner());
+        let kinds = copy_wait_kinds(
+            value,
+            ledger.last(),
+            self.tiles_waited.load(Ordering::Relaxed),
+            tiles_done,
+            self.signalled[queue].load(Ordering::Acquire),
+            queue_done,
+        );
+        let counts = copy_wait_counts(
+            kinds,
+            ledger.behind(done, value),
+            COPIES_TOTAL.load(Ordering::Relaxed).saturating_sub(ledger.at(ledger.last())),
+            ledger.at(value).saturating_sub(TILE_WAIT_AT.load(Ordering::Relaxed)),
+        );
+        for (count, add) in COPY_WAIT_KINDS.iter().zip(counts) {
+            if add != 0 {
+                count.fetch_add(add, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// With `LEONIDA_CARD_TIMES`: a thread that watches the copy queue's
+    /// fence and tells `crate::cardzones` when it saw each value reached
+    /// ([`crate::cardzones::copies_done`]), started at the first signal.
+    fn watch_copies(&'static self) {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            let spawned = std::thread::Builder::new().name("leonida copy fence watch".into()).spawn(move || {
+                // SAFETY: an event of our own, never closed (the thread runs
+                // to the end of the process).
+                let Ok(event) = (unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) })
+                else {
+                    return;
+                };
+                // SAFETY: raises this thread's own priority, so that its wake
+                // behind the card's signal is short.
+                unsafe {
+                    let _ = windows::Win32::System::Threading::SetThreadPriority(
+                        windows::Win32::System::Threading::GetCurrentThread(),
+                        windows::Win32::System::Threading::THREAD_PRIORITY_HIGHEST,
+                    );
+                }
+                let (mut seen, mut asked) = (0u64, 0u64);
+                loop {
+                    // SAFETY: our fence and event. Asked once per value: a
+                    // wait that timed out waits again for the same signal.
+                    unsafe {
+                        if asked <= seen {
+                            if self.copy_fence.SetEventOnCompletion(seen + 1, event).is_err() {
+                                return;
+                            }
+                            asked = seen + 1;
+                        }
+                        let _ = WaitForSingleObject(event, 100);
+                    }
+                    let at = crate::cardzones::qpc_now();
+                    // SAFETY: a plain query.
+                    let now = unsafe { self.copy_fence.GetCompletedValue() };
+                    if now == u64::MAX {
+                        return;
+                    }
+                    if now > seen {
+                        crate::cardzones::copies_done(seen + 1, now, at);
+                        seen = now;
+                    }
+                }
+            });
+            if let Err(e) = spawned {
+                tracing::warn!(error = %e, "card times: no thread to watch the copy queue's fence");
+            }
+        });
     }
 
     /// Ahead of submission `number`'s lists and of everything else of it:
@@ -10604,6 +11056,15 @@ impl Host {
         true
     }
 
+    /// Host queue `queue`'s clock and the performance counter, read
+    /// together (`crate::cardzones`).
+    pub(crate) fn queue_clock_pair(&self, queue: usize) -> Option<(u64, u64)> {
+        let (mut card, mut ours) = (0, 0);
+        // SAFETY: a plain query of our queue.
+        unsafe { self.queues[queue].GetClockCalibration(&mut card, &mut ours).ok()? };
+        Some((card, ours))
+    }
+
     /// What host queue `queue`'s clock reads now, the clock its lists'
     /// timestamps are taken from, and its ticks a second.
     pub(crate) fn queue_clock(&self, queue: usize) -> Option<(u64, u64)> {
@@ -10903,7 +11364,9 @@ impl Host {
     /// what is sent after its own wait: the fence's signal is on the
     /// graphics queue before this wait is on the copy queue, and a host
     /// queue's wait for the copy queue ([`Host::behind_copies`]) is for a
-    /// signal the copy queue got before or gets behind this.
+    /// signal the copy queue got before or gets behind this. With
+    /// `LEONIDA_COPY_SEND_FIRST` a batched send puts the copies that write no
+    /// piece before this wait ([`send_copies_around_tiles`]).
     fn copies_behind_tiles(&self) {
         let value = self.tiles_sent.load(Ordering::Relaxed);
         if value <= self.tiles_waited.load(Ordering::Relaxed) {
@@ -10920,6 +11383,18 @@ impl Host {
             fail(format_args!("the copy queue could not be told to wait for the tile mappings ({e})"));
         }
         crate::pieces::copies_waited();
+        if crate::cardzones::times() {
+            TILE_WAIT_AT.store(COPIES_TOTAL.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+    }
+
+    /// Whether [`Host::copies_behind_tiles`] would now tell the copy queue to
+    /// wait for tile mappings the graphics queue has not run (its same two
+    /// tests; the fence may get there before it is called).
+    fn tiles_wait_due(&self) -> bool {
+        let value = self.tiles_sent.load(Ordering::Relaxed);
+        // SAFETY: a plain query.
+        value > self.tiles_waited.load(Ordering::Relaxed) && unsafe { self.tiles_fence.GetCompletedValue() } < value
     }
 
     /// The title's waits put a submission to host queue `queue` behind the

@@ -577,6 +577,98 @@ pub(crate) fn behind(queue: usize, what: u8) {
     }
 }
 
+/// Per host queue, the highest value of the copy queue's fence it was
+/// told to wait for since a submission's first lists were last sent to it
+/// ([`behind_copy`]; 0: none).
+static COPY_VALUES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Host queue `queue` was told to wait for the copy queue's fence to reach
+/// `value`: [`behind`] for [`WAIT_COPY`], and the value, which the report
+/// holds against the time the copies were seen done ([`copies_done`]).
+/// With the sums on only.
+pub(crate) fn behind_copy(queue: usize, value: u64) {
+    if times() {
+        WAITS[queue].fetch_or(WAIT_COPY, Ordering::Relaxed);
+        COPY_VALUES[queue].fetch_max(value, Ordering::Relaxed);
+    }
+}
+
+/// The copy queue's fence values seen reached, in order: the first and
+/// last value of each step and the moment (the performance counter) the
+/// thread that watches the fence saw it ([`copies_done`]). That thread wakes
+/// behind the card's signal, so a moment is late by a wake: tens of
+/// microseconds.
+struct CopiesDone {
+    steps: std::collections::VecDeque<(u64, u64, u64)>,
+}
+
+static COPIES_DONE: Mutex<CopiesDone> = Mutex::new(CopiesDone { steps: std::collections::VecDeque::new() });
+
+/// The steps [`CopiesDone`] keeps: far more than a report's submissions.
+const COPIES_DONE_KEPT: usize = 8192;
+
+impl CopiesDone {
+    fn add(&mut self, first: u64, last: u64, at: u64) {
+        if last < first {
+            return;
+        }
+        if self.steps.len() == COPIES_DONE_KEPT {
+            self.steps.pop_front();
+        }
+        self.steps.push_back((first, last, at));
+    }
+
+    /// When the fence was seen at `value` or above, if a kept step holds it.
+    fn at(&self, value: u64) -> Option<u64> {
+        let i = self.steps.partition_point(|&(_, last, _)| last < value);
+        self.steps.get(i).filter(|&&(first, _, _)| first <= value).map(|&(_, _, at)| at)
+    }
+}
+
+/// The thread that watches the copy queue's fence saw it reach the values
+/// `first..=last` at `at` (the performance counter). With the sums on only.
+pub(crate) fn copies_done(first: u64, last: u64, at: u64) {
+    if times() {
+        COPIES_DONE.lock().unwrap_or_else(|e| e.into_inner()).add(first, last, at);
+    }
+}
+
+/// The performance counter's frequency, read once.
+fn qpc_frequency() -> u64 {
+    static HZ: OnceLock<u64> = OnceLock::new();
+    *HZ.get_or_init(|| {
+        let mut hz = 0i64;
+        // SAFETY: writes one integer.
+        unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut hz) };
+        hz.max(0) as u64
+    })
+}
+
+/// The performance counter now.
+pub(crate) fn qpc_now() -> u64 {
+    let mut count = 0i64;
+    // SAFETY: writes one integer.
+    unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut count) };
+    count.max(0) as u64
+}
+
+/// What the card's clock read at performance-counter moment `at`, from a
+/// pair read together (`card` ticks at `hz` and `qpc` at `qpf`).
+fn card_at(card: u64, qpc: u64, at: u64, hz: u64, qpf: u64) -> u64 {
+    if qpf == 0 {
+        return card;
+    }
+    let ticks = card as i128 + (at as i128 - qpc as i128) * hz as i128 / qpf as i128;
+    ticks.clamp(0, u64::MAX as i128) as u64
+}
+
+/// A stretch `from..to` of the card's clock split at `done`: the part
+/// before it and the part after.
+fn split_at(from: u64, to: u64, done: u64) -> (u64, u64) {
+    let cut = done.clamp(from, to.max(from));
+    (cut - from, to.max(from) - cut)
+}
+
 /// What a submission stood behind, for the report: the waits `behind`
 /// (`WAIT_` bits) put on its queue ahead of it.
 fn behind_name(behind: u8) -> &'static str {
@@ -591,23 +683,29 @@ fn behind_name(behind: u8) -> &'static str {
 
 /// How lists came to their queue: the submission they were sent as, by a
 /// number of its own (0: none taken); what the queue's clock read before
-/// the call that sent its first lists (0: not read); and the waits put on
-/// the queue ahead of them (`WAIT_` bits).
+/// the call that sent its first lists (0: not read), and the performance
+/// counter read with it; the waits put on the queue ahead of them (`WAIT_`
+/// bits), and the copy queue's fence value of the wait for it (0: none).
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Sending {
     submission: u64,
     clock: u64,
+    qpc: u64,
     behind: u8,
+    copy: u64,
 }
 
 impl Sending {
     /// A submission about to go to host queue `queue`.
     fn now(host: &crate::host::Host, queue: usize) -> Self {
         static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+        let (clock, qpc) = host.queue_clock_pair(queue).unwrap_or((0, 0));
         Sending {
             submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
-            clock: host.queue_clock(queue).map_or(0, |(now, _)| now),
+            clock,
+            qpc,
             behind: WAITS[queue].swap(0, Ordering::Relaxed),
+            copy: COPY_VALUES[queue].swap(0, Ordering::Relaxed),
         }
     }
 }
@@ -615,7 +713,7 @@ impl Sending {
 thread_local! {
     /// How the submission this thread prepares was sent, from its first
     /// lists' send on.
-    static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, behind: 0 }) };
+    static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, qpc: 0, behind: 0, copy: 0 }) };
 }
 
 /// Before lists of the submission this thread prepares go to host queue
@@ -631,6 +729,7 @@ pub(crate) fn sending(host: &crate::host::Host, queue: usize) {
         // A wait put between a submission's sends holds lists inside it,
         // not the next submission.
         WAITS[queue].store(0, Ordering::Relaxed);
+        COPY_VALUES[queue].store(0, Ordering::Relaxed);
     }
 }
 
@@ -869,6 +968,14 @@ struct Gaps {
     sent_lead: [Sum; 8],
     /// Before a submission's first list, when it was sent not read.
     unknown: Sum,
+    /// Of `sent_behind[WAIT_COPY]`: the part before the copies waited for
+    /// were seen done, the part after, and stretches with no moment seen
+    /// for them ([`copies_done`]); and how long after the submission was
+    /// sent the copies were seen done.
+    copy_running: Sum,
+    copy_after: Sum,
+    copy_unseen: Sum,
+    copy_done_after_send: Sum,
     /// `inside` and `sent`, by the last kind of work before the stretch.
     after: std::collections::HashMap<String, Sum>,
 }
@@ -895,11 +1002,13 @@ const SENT_LATE_MS: u64 = 1;
 /// sending thread before the call that sends, so what the host's own
 /// queueing of the call takes counts as time the queue had the list.
 /// `late`: [`SENT_LATE_MS`] in the queue's ticks.
-fn between(queue: usize, late: u64) -> Gaps {
+fn between(queue: usize, late: u64, hz: u64) -> Gaps {
     let mut spans = SPANS[queue].lock().unwrap_or_else(|e| e.into_inner());
     let mut landed = std::mem::take(&mut spans.spans);
     landed.sort_unstable_by_key(|s| s.start);
     let mut gaps = Gaps::default();
+    let qpf = qpc_frequency();
+    let done = COPIES_DONE.lock().unwrap_or_else(|e| e.into_inner());
     for s in landed {
         if spans.reach != 0 && s.start > spans.reach {
             let gap = s.start - spans.reach;
@@ -920,6 +1029,18 @@ fn between(queue: usize, late: u64) -> Gaps {
                 gaps.sent_lead[behind].add(lead);
                 if lead < late {
                     gaps.sent_late[behind].add(s.start - cut);
+                }
+                if s.sent.behind & 7 == WAIT_COPY && s.sent.copy != 0 {
+                    match done.at(s.sent.copy).filter(|_| s.sent.qpc != 0) {
+                        Some(at) => {
+                            let seen = card_at(s.sent.clock, s.sent.qpc, at, hz, qpf);
+                            let (running, after) = split_at(cut, s.start, seen);
+                            gaps.copy_running.add(running);
+                            gaps.copy_after.add(after);
+                            gaps.copy_done_after_send.add(seen.saturating_sub(s.sent.clock).max(1));
+                        }
+                        None => gaps.copy_unseen.add(s.start - cut),
+                    }
                 }
                 s.start - cut
             };
@@ -965,7 +1086,7 @@ pub(crate) fn report() {
             .and_then(|h| h.queue_clock(queue))
             .map(|(_, hz)| hz)
             .filter(|&hz| hz != 0);
-        let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
+        let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000), hz.unwrap_or(0));
         let Some(sums) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
             continue;
         };
@@ -997,7 +1118,7 @@ pub(crate) fn report() {
         for (behind, s) in gaps.sent_behind.into_iter().enumerate() {
             if s.stretches > 0 {
                 let (late, lead) = (gaps.sent_late[behind], gaps.sent_lead[behind]);
-                stood.push(format!(
+                let mut line = format!(
                     "{}{tag} {:.3} ms in {:.1} stretches, of them {:.3} ms in {:.1} before a submission sent under \
                      {SENT_LATE_MS} ms before the list ahead of it ended or after; {:.1} were sent before that, by {:.2} \
                      ms on average and {:.2} at most",
@@ -1009,7 +1130,27 @@ pub(crate) fn report() {
                     lead.stretches as f64 / frames,
                     ms(lead.ticks) / lead.stretches.max(1) as f64,
                     ms(lead.longest),
-                ));
+                );
+                if behind == usize::from(WAIT_COPY) {
+                    let (running, after, unseen, done) =
+                        (gaps.copy_running, gaps.copy_after, gaps.copy_unseen, gaps.copy_done_after_send);
+                    line.push_str(&format!(
+                        " (of all the time behind a wait for the copy queue alone: {:.3} ms in {:.1} stretches before \
+                         the copies waited for were seen done, the copy queue still at them; {:.3} ms in {:.1} after, \
+                         the copies done and the queue not begun yet; {:.3} ms in {:.1} with the copies not seen done; \
+                         the copies seen done {:.2} ms after their submission was sent on average, {:.2} at most; \
+                         seen on the CPU, a wake late)",
+                        ms(running.ticks) / frames,
+                        running.stretches as f64 / frames,
+                        ms(after.ticks) / frames,
+                        after.stretches as f64 / frames,
+                        ms(unseen.ticks) / frames,
+                        unseen.stretches as f64 / frames,
+                        ms(done.ticks) / done.stretches.max(1) as f64,
+                        ms(done.longest),
+                    ));
+                }
+                stood.push(line);
             }
             gap(s, format!("{BETWEEN}: a submission sent and not begun, {}{tag}", behind_name(behind as u8)));
         }
@@ -1098,6 +1239,55 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
         Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
+    }
+}
+
+#[cfg(test)]
+mod copy_wait_tests {
+    use super::{CopiesDone, card_at, split_at};
+
+    /// A value is found in the step that reached it; one never seen or
+    /// let go of is not found.
+    #[test]
+    fn a_copy_fence_value_is_found_in_the_step_that_reached_it() {
+        let mut done = CopiesDone { steps: Default::default() };
+        assert_eq!(done.at(1), None);
+        done.add(1, 3, 100);
+        done.add(4, 4, 200);
+        done.add(6, 9, 300);
+        done.add(10, 9, 400);
+        assert_eq!(done.at(1), Some(100));
+        assert_eq!(done.at(3), Some(100));
+        assert_eq!(done.at(4), Some(200));
+        assert_eq!(done.at(5), None);
+        assert_eq!(done.at(9), Some(300));
+        assert_eq!(done.at(10), None);
+        for step in 0..super::COPIES_DONE_KEPT as u64 {
+            done.add(100 + step, 100 + step, step);
+        }
+        assert_eq!(done.at(2), None);
+        assert_eq!(done.at(100 + super::COPIES_DONE_KEPT as u64 - 1), Some(super::COPIES_DONE_KEPT as u64 - 1));
+    }
+
+    /// The card's clock at another moment, from a pair read together, at
+    /// either clock's rate; before or after the pair.
+    #[test]
+    fn a_moment_on_the_cpu_is_put_on_the_cards_clock() {
+        assert_eq!(card_at(1_000_000, 50_000, 60_000, 1_000_000_000, 10_000_000), 2_000_000);
+        assert_eq!(card_at(1_000_000, 50_000, 40_000, 1_000_000_000, 10_000_000), 0);
+        assert_eq!(card_at(5_000_000, 50_000, 45_000, 1_000_000_000, 10_000_000), 4_500_000);
+        assert_eq!(card_at(7, 1, 2, 3, 0), 7);
+    }
+
+    /// The time a submission stood behind the copy queue: the part before
+    /// its copies were done and the part after, which add up to it.
+    #[test]
+    fn a_stretch_is_split_where_the_copies_were_done() {
+        assert_eq!(split_at(100, 200, 150), (50, 50));
+        assert_eq!(split_at(100, 200, 50), (0, 100));
+        assert_eq!(split_at(100, 200, 500), (100, 0));
+        assert_eq!(split_at(100, 100, 150), (0, 0));
+        assert_eq!(split_at(100, 90, 95), (0, 0));
     }
 }
 

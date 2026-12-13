@@ -52,6 +52,16 @@ pub(crate) fn opt_copy_batch() -> bool {
     env_bool(&ON, "LEONIDA_OPT_COPY_BATCH", "copy-upload batching & coalescing")
 }
 
+/// `LEONIDA_COPY_SEND_FIRST`: in a batched copy send (`opt_copy_batch`)
+/// whose copy queue must wait for new tile mappings of the pieces' buffers,
+/// the copies that write no piece go to the copy queue before that wait and
+/// the pieces' after it (`Host::small_and_heap_send`). Off until asked for
+/// (`1`).
+pub(crate) fn copy_send_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_COPY_SEND_FIRST", "copies that write no piece sent ahead of the copy queue's wait for tile mappings")
+}
+
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
