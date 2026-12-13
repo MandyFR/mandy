@@ -144,7 +144,7 @@ pub fn heap_view_slot() -> u32 {
 }
 
 /// `LEONIDA_CONSTANTS_CBV` (a bitmask: [`CBV_VIEWS`], [`CBV_UNGUARDED`],
-/// [`CBV_HEAP_UNGUARDED`], [`CBV_RAW_GROUPS`], [`CBV_SRV_WINDOWS`]); [`CONSTANTS_CBV_DEFAULT`] when unset, empty or not a
+/// [`CBV_HEAP_UNGUARDED`], [`CBV_RAW_GROUPS`], [`CBV_SRV_WINDOWS`], [`CBV_SRV_PER_READ`], [`CBV_SRV_PS_CS`]); [`CONSTANTS_CBV_DEFAULT`] when unset, empty or not a
 /// number, `0` for none. One of [`crate::SWITCHES`]; each program's cache key
 /// also takes the bits its own translation takes ([`constants_cbv_for`]).
 pub fn constants_cbv() -> u32 {
@@ -226,13 +226,28 @@ pub const CBV_RAW_GROUPS: u32 = 8;
 /// code, in the view's first [`CONSTANT_WINDOW`] bytes, go through the heap view's constant
 /// buffer windows ([`constant_window_slot`], `cbufferLoadLegacy`) where the list's word names
 /// the view's bytes in the heap view and the host says their window is whole ([`WINDOW_WHOLE`]),
-/// behind a branch the wave takes as one; elsewhere, and for reads at bytes the code computes,
+/// behind a branch the wave takes as one: one for each run of such reads of one descriptor in a
+/// block (up to an instruction that may write memory), whose rows are each read once (with
+/// [`CBV_SRV_PER_READ`], one for each read); elsewhere, and for reads at bytes the code computes,
 /// further on, or of a descriptor a lane has of its own, they are the raw loads they are
 /// without the bit. The console reads them once per wave with scalar loads, as a table's
 /// constants (whose bit is [`CBV_VIEWS`]); a raw load goes through the memory path of buffers.
 /// The host makes the windows with either bit ([`constant_windows`]) and sets the flag only
 /// with this one: this bit is the host's too. Off by default.
 pub const CBV_SRV_WINDOWS: u32 = 16;
+
+/// [`constants_cbv`] bit, with [`CBV_SRV_WINDOWS`]: its reads through the windows take one
+/// branch each, the window's rows in one guarded block and the raw loads in another (the form it
+/// had first), instead of one branch for each run of reads of a descriptor in a block. Kept so
+/// that the two forms can be compared. A program's bit only (the host does the same either way);
+/// nothing without [`CBV_SRV_WINDOWS`]. Off by default.
+pub const CBV_SRV_PER_READ: u32 = 32;
+
+/// [`constants_cbv`] bit, with [`CBV_SRV_WINDOWS`]: its reads through the windows only in pixel
+/// and compute programs; vertex and mesh programs keep their raw loads, as without it. Kept so
+/// that the stages where the windows pay can be told apart. A program's bit only (the host does
+/// the same either way); nothing without [`CBV_SRV_WINDOWS`]. Off by default.
+pub const CBV_SRV_PS_CS: u32 = 64;
 
 /// With [`CBV_RAW_GROUPS`]: the bits of a dword of the host's table of view shifts
 /// ([`SLOT_SHIFTS`]) a program keeps. The host writes 0, 4, 8 or 12 there (`leonida-gpu`
@@ -1403,6 +1418,18 @@ impl Shader {
                 all.push(self.m.raw_loads());
             }
         });
+        #[cfg(test)]
+        FINISHED_ROWS.with(|r| {
+            if let Some(all) = r.borrow_mut().as_mut() {
+                all.push(self.m.constant_rows());
+            }
+        });
+        #[cfg(test)]
+        FINISHED_SHAPES.with(|r| {
+            if let Some(all) = r.borrow_mut().as_mut() {
+                all.push(self.m.shape());
+            }
+        });
         let bitcode = self.m.write();
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
@@ -1781,6 +1808,40 @@ pub(crate) fn finishing<T>(f: impl FnOnce() -> T) -> (T, Vec<Vec<(u8, u32, i64)>
     FINISHED.with(|r| *r.borrow_mut() = Some(Vec::new()));
     let out = f();
     let all = FINISHED.with(|r| r.borrow_mut().take()).unwrap_or_default();
+    (out, all)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// While set ([`finishing_rows`]): of each module finished on this thread, the rows of its
+    /// constant buffer loads ([`super::bitcode::Module::constant_rows`]).
+    static FINISHED_ROWS: std::cell::RefCell<Option<Vec<Vec<Result<i64, i64>>>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// While set ([`finishing_shapes`]): of each module finished on this thread, its conditional
+    /// branches, constant buffer loads and heap handles ([`super::bitcode::Module::shape`]).
+    static FINISHED_SHAPES: std::cell::RefCell<Option<Vec<[usize; 3]>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f`, and gives the conditional branches, constant buffer loads and heap handles of each
+/// module it finished ([`FINISHED_SHAPES`]) with its result.
+#[cfg(test)]
+pub(crate) fn finishing_shapes<T>(f: impl FnOnce() -> T) -> (T, Vec<[usize; 3]>) {
+    FINISHED_SHAPES.with(|r| *r.borrow_mut() = Some(Vec::new()));
+    let out = f();
+    let all = FINISHED_SHAPES.with(|r| r.borrow_mut().take()).unwrap_or_default();
+    (out, all)
+}
+
+/// Runs `f`, and gives the rows of the constant buffer loads of each module it finished
+/// ([`FINISHED_ROWS`]) with its result.
+#[cfg(test)]
+pub(crate) fn finishing_rows<T>(f: impl FnOnce() -> T) -> (T, Vec<Vec<Result<i64, i64>>>) {
+    FINISHED_ROWS.with(|r| *r.borrow_mut() = Some(Vec::new()));
+    let out = f();
+    let all = FINISHED_ROWS.with(|r| r.borrow_mut().take()).unwrap_or_default();
     (out, all)
 }
 

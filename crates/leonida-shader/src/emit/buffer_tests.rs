@@ -2863,19 +2863,39 @@ mod gpu {
     // the code, read through the heap view's constant buffer windows.
 
     /// The reads [`srv_windows_cs`] makes at bytes fixed in the code, each (`s_buffer_load` op:
-    /// 8 one dword, 9 two, 10 four; first SGPR; byte): one dword at 0, at 4 and at 12 (a row
-    /// each), two at 0x1C (across two rows), four at 0x7FF0 (the last row of the first
-    /// `CONSTANT_WINDOW` bytes), four at 0x7FF8 (two in that row, two in the row past it) and one
-    /// at 0x8000 (past it).
-    const SRV_FIXED: [(u32, u32, u32); 7] =
-        [(8, 20, 0), (8, 21, 4), (8, 22, 12), (9, 24, 0x1C), (10, 28, 0x7FF0), (10, 32, 0x7FF8), (8, 36, 0x8000)];
+    /// 8 one dword, 9 two, 10 four, 11 eight, 12 sixteen; first SGPR; byte): one dword at 0, at 4
+    /// and at 12 (a row each), two at 0x1C (across two rows and two 32-byte blocks), four at
+    /// 0x7FF0 (the last row of the first `CONSTANT_WINDOW` bytes), four at 0x7FF8 (two in that row,
+    /// two in the row past it), one at 0x8000 (past it), four at 0x24 (across two rows of one
+    /// 32-byte block), eight at 0x40 (two rows) and sixteen at 0x200 (four rows).
+    const SRV_FIXED: [(u32, u32, u32); 10] = [
+        (8, 20, 0),
+        (8, 21, 4),
+        (8, 22, 12),
+        (9, 24, 0x1C),
+        (10, 28, 0x7FF0),
+        (10, 32, 0x7FF8),
+        (8, 36, 0x8000),
+        (10, 40, 0x24),
+        (11, 44, 0x40),
+        (12, 52, 0x200),
+    ];
     /// The SGPRs [`srv_windows_cs`] stores, in order: those [`SRV_FIXED`] reads, then the two
     /// dwords read at the byte in root constant `s0`.
-    const SRV_STORED: [u16; 16] = [20, 21, 22, 24, 25, 28, 29, 30, 31, 32, 33, 34, 35, 36, 38, 39];
-    /// The rows of a constant buffer view bit 16 reads [`SRV_FIXED`]'s dwords in: one for each
-    /// read of one dword below the window's half, two for the pair across rows, one for the four
-    /// in the last row, one for the first two of the four at 0x7FF8; none past it.
-    const SRV_ROWS: usize = 7;
+    const SRV_STORED: [u16; 44] = [
+        20, 21, 22, 24, 25, 28, 29, 30, 31, 32, 33, 34, 35, 36, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53,
+        54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 38, 39,
+    ];
+    /// The rows of a constant buffer view bit 16 reads [`SRV_FIXED`]'s dwords in, each the row
+    /// of its first dword after the view's first row (the list's offset's), per read: 0, 0, 0
+    /// (the dwords at 0, 4 and 12), 1 and 2 (the pair at 0x1C), 0x7FF (the four at 0x7FF0), 0x7FF
+    /// (the first two of the four at 0x7FF8), none past the window's half, 2 and 3 (the four at
+    /// 0x24), 4 and 5 (the eight at 0x40), 0x20 to 0x23 (the sixteen at 0x200).
+    const SRV_ROW_INDICES: [i64; 15] = [0, 0, 0, 1, 2, 0x7FF, 0x7FF, 2, 3, 4, 5, 0x20, 0x21, 0x22, 0x23];
+    const SRV_ROWS: usize = SRV_ROW_INDICES.len();
+    /// The distinct rows of [`SRV_ROW_INDICES`]: those bit 16 reads in its form of one branch per
+    /// run, where all of [`SRV_FIXED`] is one run and each row is read once.
+    const SRV_RUN_ROWS: [i64; 11] = [0, 1, 2, 3, 4, 5, 0x20, 0x21, 0x22, 0x23, 0x7FF];
     /// The dwords two reads of [`SRV_FIXED`] at bytes fixed in the code both read in the
     /// window's first half (at 0x7FF8 and 0x7FFC, by the reads of four at 0x7FF0 and 0x7FF8).
     const SRV_SHARED: usize = 2;
@@ -2942,24 +2962,364 @@ mod gpu {
     }
 
     /// With bit 16, the dwords of a table's view read at bytes fixed in the code in its first
-    /// `CONSTANT_WINDOW` bytes are also read as rows of a constant buffer view ([`SRV_ROWS`]);
-    /// the dwords past the window's half and at the byte the code computes have no row. (The
-    /// program's root constants are rows of a constant buffer with or without the bit.) Every
-    /// dword keeps its raw load (for a list dword that names no whole window): in the finished
-    /// program, the same loads as without the bit but the dwords at 0x7FF8 and 0x7FFC, which
-    /// both reads of four dwords read: one load each without the bit (in one block), one in
-    /// each read's raw branch with it ([`SRV_SHARED`]). The list's dword each read takes again
-    /// for its check, and the list's and the shifts' dwords a later block takes again for the
-    /// view's handle and shift, are the reads of the block above (`bitcode::opt::FIXED`).
+    /// `CONSTANT_WINDOW` bytes are also read as rows of a constant buffer view; the dwords past
+    /// the window's half and at the byte the code computes have no row. (The program's root
+    /// constants are rows of a constant buffer with or without the bit.) Every dword keeps its
+    /// raw load (for a list dword that names no whole window). In bit 16's form of one branch
+    /// per run, all of [`SRV_FIXED`] is one run (one descriptor, no store between): each row is
+    /// read once ([`SRV_RUN_ROWS`]), and the finished program has the same raw loads as without
+    /// the bit (the run's raw branch holds them all, the others lie after it). In the form of
+    /// one branch per read (bit 32), each read reads its own rows ([`SRV_ROWS`]) and has its own
+    /// raw branch: the dwords at 0x7FF8 and 0x7FFC, which both reads of four dwords read, are a
+    /// load in each ([`SRV_SHARED`]). The list's dword each read takes again for its check, and
+    /// the list's and the shifts' dwords a later block takes again for the view's handle and
+    /// shift, are the reads of the block above (`bitcode::opt::FIXED`). Bit 32 alone changes
+    /// nothing.
     #[test]
     fn bit_16_reads_a_table_view_s_fixed_dwords_in_rows_of_a_window() {
-        use super::super::shader::{CBV_SRV_WINDOWS, CONSTANTS_CBV_DEFAULT};
+        use super::super::shader::{CBV_SRV_PER_READ, CBV_SRV_WINDOWS, CONSTANTS_CBV_DEFAULT};
         for base in [0, CONSTANTS_CBV_DEFAULT] {
-            assert_eq!(srv_rows(base | CBV_SRV_WINDOWS), srv_rows(base) + SRV_ROWS, "rows, bits {base} and 16");
+            let (run, per_read) = (base | CBV_SRV_WINDOWS, base | CBV_SRV_WINDOWS | CBV_SRV_PER_READ);
+            assert_eq!(srv_rows(run), srv_rows(base) + SRV_RUN_ROWS.len(), "rows, bits {base} and 16");
+            assert_eq!(srv_rows(per_read), srv_rows(base) + SRV_ROWS, "rows, bits {base}, 16 and 32");
             let raw = |bits| finished_loads(|| srv_windows_cs(bits));
-            let (off, on) = (raw(base), raw(base | CBV_SRV_WINDOWS));
+            let off = raw(base);
             assert!(off.len() >= SRV_STORED.len() - 3, "every dword a raw load: {off:x?}");
-            assert_eq!(on.len(), off.len() + SRV_SHARED, "bits {base} and 16: {on:x?} of {off:x?}");
+            let on = raw(run);
+            assert_eq!(on.len(), off.len(), "bits {base} and 16: {on:x?} of {off:x?}");
+            let on = raw(per_read);
+            assert_eq!(on.len(), off.len() + SRV_SHARED, "bits {base}, 16 and 32: {on:x?} of {off:x?}");
+            assert!(srv_windows_cs(base | CBV_SRV_PER_READ).dxil == srv_windows_cs(base).dxil, "bit 32 alone, bits {base}");
+        }
+    }
+
+    /// With bit 16 each window row [`srv_windows_cs`] reads is the view's first row in its
+    /// window (from the list's offset) plus the row of a dword there: each of
+    /// [`SRV_RUN_ROWS`] once in the form of one branch per run, the rows of each read
+    /// ([`SRV_ROW_INDICES`]) in the form of one branch per read (bit 32). The root constants'
+    /// rows (constants) are the same with and without the bit, and without it no row is computed.
+    #[test]
+    fn bit_16_reads_each_dword_in_its_own_row_after_the_view_s_first() {
+        use super::super::shader::{CBV_SRV_PER_READ, CBV_SRV_WINDOWS, CONSTANTS_CBV_DEFAULT, finishing_rows};
+        let rows = |bits| finishing_rows(|| srv_windows_cs(bits)).1.pop().expect("a finished module");
+        let off = rows(CONSTANTS_CBV_DEFAULT);
+        assert!(off.iter().all(Result::is_ok), "no computed row without the bit: {off:?}");
+        let fixed = |r: &[Result<i64, i64>]| r.iter().filter_map(|r| r.ok()).collect::<Vec<_>>();
+        for (bits, want) in [
+            (CONSTANTS_CBV_DEFAULT | CBV_SRV_WINDOWS, &SRV_RUN_ROWS[..]),
+            (CONSTANTS_CBV_DEFAULT | CBV_SRV_WINDOWS | CBV_SRV_PER_READ, &SRV_ROW_INDICES[..]),
+        ] {
+            let on = rows(bits);
+            assert_eq!(fixed(&on), fixed(&off), "the root constants' rows, bits {bits}");
+            let mut windowed: Vec<i64> = on.iter().filter_map(|r| r.err()).collect();
+            windowed.sort_unstable();
+            let mut want = want.to_vec();
+            want.sort_unstable();
+            assert_eq!(windowed, want, "bits {bits}: {on:?}");
+        }
+    }
+
+    /// A body that loads the raw view at table byte 32 into `s[16:19]` and `views` table views
+    /// (table bytes 64, 96, ... into `s[20:23]`, `s[24:27]`, ...), then reads one dword of each
+    /// at each byte `4 k` for `k` below `reads`, view after view, adds each into `s101` (from 0),
+    /// and after the reads before each of `stores` (an index into them) stores `s101`: with
+    /// [`table_cs`]`(body, &[101], &its_used(views), bits)`, `views * reads` one-dword reads at
+    /// bytes fixed in the code, every one of which the program needs.
+    fn many_reads(views: u32, reads: u32, stores: &[u32]) -> Vec<u32> {
+        let mut body = vec![s_mov_b32(101, 0x80)];
+        body.extend([s_load_dwordx4(16, 4)[0], 125 << 25 | 0x20]);
+        for j in 0..views {
+            body.extend([s_load_dwordx4(20 + 4 * j as u8, 4)[0], 125 << 25 | (0x40 + 0x20 * j)]);
+        }
+        let mut n = 0;
+        for k in 0..reads {
+            for j in 0..views {
+                if stores.contains(&n) {
+                    body.push(vop1(0x001, 0, 101));
+                    body.extend(buffer_store_dword(0, 16, 4));
+                }
+                body.extend(s_buffer_load(8, 100, 20 + 4 * j, 4 * k, 125));
+                body.push(sop2(0x00, 101, 101, 100));
+                n += 1;
+            }
+        }
+        body
+    }
+
+    /// The table entries of [`many_reads`]`(views, ..)`: the raw view at dword 8, the views from
+    /// dword 16 on.
+    fn many_used(views: u32) -> Vec<(ResourceType, u32)> {
+        let mut used = vec![(ResourceType::Uav, 8)];
+        used.extend((0..views).map(|j| (ResourceType::Srv, 16 + 8 * j)));
+        used
+    }
+
+    /// The conditional branches, constant buffer loads and heap handles of the finished
+    /// [`many_reads`]`(views, reads, stores)` with `bits`.
+    fn many_shape(views: u32, reads: u32, stores: &[u32], bits: u32) -> [usize; 3] {
+        let body = many_reads(views, reads, stores);
+        let (_, mut shapes) =
+            super::super::shader::finishing_shapes(|| table_cs(&body, &[101], &many_used(views), bits));
+        shapes.pop().expect("a finished module")
+    }
+
+    /// [`many_reads`]`(views, reads, &[])` as a console mesh program of one wave (the table in
+    /// user data 0, `s8` after the 8 system SGPRs, so the raw view in `s[12:15]` from table
+    /// dword 0 and the views in `s[16:19]`, `s[20:23]`, ... from dwords 8, 16, ...; no export),
+    /// finished with `bits`: its conditional branches, constant buffer loads and heap handles, and
+    /// its DXIL.
+    fn mesh_shape(views: u32, reads: u32, bits: u32) -> ([usize; 3], Vec<u8>) {
+        let mut words = vec![s_mov_b32(9, 0x80), s_mov_b32(101, 0x80)];
+        words.extend(s_load_dwordx4(12, 8));
+        for j in 0..views {
+            words.extend([s_load_dwordx4(16 + 4 * j as u8, 8)[0], 125 << 25 | (0x20 + 0x20 * j)]);
+        }
+        for k in 0..reads {
+            for j in 0..views {
+                words.extend(s_buffer_load(8, 100, 16 + 4 * j, 4 * k, 125));
+                words.push(sop2(0x00, 101, 101, 100));
+            }
+        }
+        words.push(vop1(0x001, 0, 101));
+        words.extend(buffer_store_dword(0, 12, 0));
+        words.push(S_ENDPGM);
+        let used = |kind, at: u32| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: at,
+            lower_bound: at / 8,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        };
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: std::iter::once(used(ResourceType::Uav, 0))
+                .chain((0..views).map(|j| used(ResourceType::Srv, 8 + 8 * j)))
+                .collect(),
+            io: StageIo::Ms(crate::native::MeshIo {
+                outputs: Vec::new(),
+                clip_cntl: 0,
+                threads: 32,
+                max_vertices: 3,
+                max_primitives: 1,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+        super::super::shader::CONSTANTS_CBV_TEST.set(Some(bits));
+        let (shader, mut shapes) =
+            super::super::shader::finishing_shapes(|| super::super::emit(&c, &native, &p, &st, &io, &res));
+        super::super::shader::CONSTANTS_CBV_TEST.set(None);
+        let shader = shader.expect("emit");
+        assert_eq!(shader.stage, HwStage::Ms);
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        (shapes.pop().expect("a finished module"), shader.dxil)
+    }
+
+    /// For the record (`--nocapture`), the same 300 reads of 20 views as a mesh program: one
+    /// branch and one window handle per view with bit 16, two branches per read with bit 32.
+    /// With bit 64 bit 16 reads through the windows in pixel and compute programs only: the mesh
+    /// program is translated as without bit 16, byte for byte, and the compute program of
+    /// [`bit_16_s_forms_on_300_reads_of_20_views`] as with bit 16 alone.
+    #[test]
+    fn bit_16_s_forms_on_a_mesh_program_and_bit_64() {
+        use super::super::shader::{CBV_SRV_PER_READ, CBV_SRV_PS_CS, CBV_SRV_WINDOWS, CONSTANTS_CBV_DEFAULT};
+        let base = CONSTANTS_CBV_DEFAULT;
+        let (off, off_dxil) = mesh_shape(20, 15, base);
+        let (run, _) = mesh_shape(20, 15, base | CBV_SRV_WINDOWS);
+        let (per_read, _) = mesh_shape(20, 15, base | CBV_SRV_WINDOWS | CBV_SRV_PER_READ);
+        let (ps_cs, ps_cs_dxil) = mesh_shape(20, 15, base | CBV_SRV_WINDOWS | CBV_SRV_PS_CS);
+        eprintln!("mesh, 300 reads of 20 views [branches, cbufferLoadLegacy, createHandleFromHeap]:");
+        eprintln!("  without bit 16:            {off:?}");
+        eprintln!("  bit 16, one branch a run:  {run:?}");
+        eprintln!("  bit 16, one branch a read: {per_read:?}");
+        eprintln!("  bits 16 and 64:            {ps_cs:?}");
+        assert_eq!(run[0], off[0] + 20, "mesh, one branch a run");
+        assert_eq!(per_read[0], off[0] + 600, "mesh, one branch a read");
+        assert!(ps_cs_dxil == off_dxil, "mesh with bit 64: {ps_cs:?} for {off:?}");
+        let body = many_reads(20, 15, &[]);
+        let cs = |bits| table_cs(&body, &[101], &many_used(20), bits).dxil;
+        assert!(cs(base | CBV_SRV_WINDOWS | CBV_SRV_PS_CS) == cs(base | CBV_SRV_WINDOWS), "compute with bit 64");
+    }
+
+    /// Bit 16 takes one branch for a run of reads of one view in a block: 40 one-dword reads at
+    /// bytes 0 to 0x9C take one, and read their ten rows once each, through one window's handle;
+    /// in the form of one branch per read (bit 32) they take two each (the window's block and
+    /// the raw one), and a row and a handle each. A store ends a run: the same reads with a store
+    /// before the 21st take two branches.
+    #[test]
+    fn bit_16_takes_one_branch_for_a_run_of_reads_of_a_view() {
+        use super::super::shader::{CBV_SRV_PER_READ, CBV_SRV_WINDOWS, CONSTANTS_CBV_DEFAULT};
+        let base = CONSTANTS_CBV_DEFAULT;
+        let [branches, rows, handles] = many_shape(1, 40, &[], base);
+        let run = many_shape(1, 40, &[], base | CBV_SRV_WINDOWS);
+        assert_eq!(run, [branches + 1, rows + 10, handles + 1], "one run");
+        let per_read = many_shape(1, 40, &[], base | CBV_SRV_WINDOWS | CBV_SRV_PER_READ);
+        assert_eq!(per_read[..2], [branches + 80, rows + 40], "one branch per read: {per_read:?}");
+        let [split_branches, split_rows, _] = many_shape(1, 40, &[20], base);
+        let split = many_shape(1, 40, &[20], base | CBV_SRV_WINDOWS);
+        assert_eq!(split[..2], [split_branches + 2, split_rows + 10], "two runs: {split:?}");
+    }
+
+    /// For the record (`--nocapture`): what a program of 300 one-dword reads of 20 views (15
+    /// each, at bytes 0 to 0x38, view after view) takes without bit 16 and in each of its forms:
+    /// conditional branches, constant buffer loads and heap handles. One run per view: 20
+    /// branches and 20 window handles for one branch per run; 600 branches for one per read.
+    #[test]
+    fn bit_16_s_forms_on_300_reads_of_20_views() {
+        use super::super::shader::{CBV_SRV_PER_READ, CBV_SRV_WINDOWS, CONSTANTS_CBV_DEFAULT};
+        let base = CONSTANTS_CBV_DEFAULT;
+        let [branches, rows, handles] = many_shape(20, 15, &[], base);
+        let run = many_shape(20, 15, &[], base | CBV_SRV_WINDOWS);
+        let per_read = many_shape(20, 15, &[], base | CBV_SRV_WINDOWS | CBV_SRV_PER_READ);
+        eprintln!("300 reads of 20 views [branches, cbufferLoadLegacy, createHandleFromHeap]:");
+        eprintln!("  without bit 16:            {:?}", [branches, rows, handles]);
+        eprintln!("  bit 16, one branch a run:  {run:?}");
+        eprintln!("  bit 16, one branch a read: {per_read:?}");
+        assert_eq!(run[0], branches + 20);
+        assert_eq!(per_read[0], branches + 600);
+        assert_eq!(run[1], rows + 20 * 4, "four rows of each view");
+    }
+
+    /// A one-group program of `body` behind `s5 = 0` (the table's high dword; user data `s4` is
+    /// the table), with table entries `used` (kind, dword), that stores the operands `stored`
+    /// (VALU source codes: an SGPR, or 256 + a VGPR) in that order from byte 0 of the raw view in
+    /// `s[16:19]`, which `body` loads; translated with `LEONIDA_CONSTANTS_CBV=bits`.
+    fn table_cs(body: &[u32], stored: &[u16], used: &[(ResourceType, u32)], bits: u32) -> HostShader {
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(body);
+        for (k, &s) in stored.iter().enumerate() {
+            words.push(vop1(0x001, 0, s));
+            words.extend(buffer_store_dword(0, 16, 4 * k as u16));
+        }
+        words.push(S_ENDPGM);
+        let used = used
+            .iter()
+            .map(|&(kind, at)| UsedResource {
+                kind,
+                root: RootType::Table,
+                table_offset_dwords: at,
+                lower_bound: at / 8,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            })
+            .collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            ],
+            used,
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [32, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+        super::super::shader::CONSTANTS_CBV_TEST.set(Some(bits));
+        let shader = super::super::emit(&c, &native, &p, &st, &io, &res);
+        super::super::shader::CONSTANTS_CBV_TEST.set(None);
+        let shader = shader.expect("emit");
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        shader
+    }
+
+    // Synthetic GFX10 words for [`table_cs`]'s bodies.
+    const fn sop2(op: u32, sdst: u32, ssrc0: u32, ssrc1: u32) -> u32 {
+        0x8000_0000 | op << 23 | sdst << 16 | ssrc1 << 8 | ssrc0
+    }
+    const fn sopc(op: u32, ssrc0: u32, ssrc1: u32) -> u32 {
+        0xBF00_0000 | op << 16 | ssrc1 << 8 | ssrc0
+    }
+
+    /// The listing of `body` behind [`table_cs`]'s first word (and an end).
+    fn listing(body: &[u32]) -> Vec<String> {
+        let code: Vec<u8> = body.iter().chain(&[S_ENDPGM]).flat_map(|w| w.to_le_bytes()).collect();
+        crate::gfx10::decode(&code).expect("decode").iter().map(|i| i.text(false)).collect()
+    }
+
+    /// A read of a table view's dword at a fixed byte with GLC or DLC set (the console code asks
+    /// for the value past the scalar cache) is not read through a window with bit 16: the
+    /// translation is the one without the bit, in either form. Nor does a run of reads take it
+    /// in: behind a plain read of one dword at 0x20 (row 2), the read with GLC or DLC adds no
+    /// row of its own (rows 1 and 2 for its four dwords from 0x10 and the one at 0x20 would).
+    #[test]
+    fn bit_16_reads_a_scalar_load_past_the_cache_raw() {
+        use super::super::shader::{CBV_SRV_PER_READ, CBV_SRV_WINDOWS, CONSTANTS_CBV_DEFAULT, recording};
+        for (bit, what) in [(1u32 << 16, "glc"), (1 << 14, "dlc")] {
+            let mut body = s_load_dwordx4(8, 4).to_vec();
+            body.extend([s_load_dwordx4(16, 4)[0], 125 << 25 | 0x20]);
+            let read = s_buffer_load(10, 20, 8, 0x10, 125);
+            body.extend([read[0] | bit, read[1]]);
+            assert!(listing(&body)[2].contains(what), "{:?}", listing(&body));
+            let used = [(ResourceType::Srv, 0), (ResourceType::Uav, 8)];
+            let form = |bits| table_cs(&body, &[20, 21, 22, 23], &used, bits).dxil;
+            for base in [0, CONSTANTS_CBV_DEFAULT] {
+                assert!(form(base) == form(base | CBV_SRV_WINDOWS), "{what}, bits {base}");
+                assert!(form(base) == form(base | CBV_SRV_WINDOWS | CBV_SRV_PER_READ), "{what}, bits {base} and 32");
+            }
+            let mut behind = s_load_dwordx4(8, 4).to_vec();
+            behind.extend([s_load_dwordx4(16, 4)[0], 125 << 25 | 0x20]);
+            behind.extend(s_buffer_load(8, 24, 8, 0x20, 125));
+            behind.extend([read[0] | bit, read[1]]);
+            let rows = |bits| {
+                let (_, names) = recording(|| table_cs(&behind, &[20, 21, 22, 23, 24], &used, bits));
+                names.iter().filter(|x| *x == "cbufferLoadLegacy.i32").count()
+            };
+            let base = CONSTANTS_CBV_DEFAULT;
+            assert_eq!(rows(base | CBV_SRV_WINDOWS), rows(base) + 1, "{what}: the plain read's row alone");
+        }
+    }
+
+    /// Bit 16 reads through a window only a descriptor loaded whole from a table for the wave: a
+    /// table view chosen by SCC between two entries (`s_cselect_b64`) is read at a fixed byte as
+    /// without the bit, byte for byte (no translation error either).
+    #[test]
+    fn bit_16_reads_a_chosen_view_raw() {
+        use super::super::shader::{CBV_SRV_WINDOWS, CONSTANTS_CBV_DEFAULT};
+        // Entry 0 or entry 1 (byte 0x20) by root constant 0; the raw view at byte 0x40.
+        let mut chosen = s_load_dwordx4(8, 4).to_vec();
+        chosen.extend([s_load_dwordx4(12, 4)[0], 125 << 25 | 0x20]);
+        chosen.push(sopc(0x06, 0, 0x80));
+        chosen.push(sop2(0x0B, 8, 8, 12));
+        chosen.push(sop2(0x0B, 10, 10, 14));
+        chosen.extend(s_buffer_load(8, 20, 8, 0x10, 125));
+        chosen.extend([s_load_dwordx4(16, 4)[0], 125 << 25 | 0x40]);
+        let used = [(ResourceType::Srv, 0), (ResourceType::Srv, 8), (ResourceType::Uav, 16)];
+        for base in [0, CONSTANTS_CBV_DEFAULT] {
+            let form = |bits| table_cs(&chosen, &[20], &used, bits).dxil;
+            assert!(form(base) == form(base | CBV_SRV_WINDOWS), "bits {base}: {:?}", listing(&chosen));
         }
     }
 
@@ -2997,13 +3357,15 @@ mod gpu {
     /// at 0x7FF0 are one load.
     #[test]
     fn bit_16_with_bit_8_keeps_its_rows_and_groups_its_raw_loads() {
-        use super::super::shader::{CBV_RAW_GROUPS, CBV_SRV_WINDOWS, CONSTANTS_CBV_DEFAULT};
-        let bits = CONSTANTS_CBV_DEFAULT | CBV_SRV_WINDOWS | CBV_RAW_GROUPS;
-        assert_eq!(srv_rows(bits), srv_rows(CONSTANTS_CBV_DEFAULT | CBV_RAW_GROUPS) + SRV_ROWS);
-        let loads = finished_loads(|| srv_windows_cs(bits));
-        assert!(wide(&loads).iter().any(|l| l.0 == 15), "the four dwords at 0x7FF0 in one load: {loads:x?}");
-        let alone = finished_loads(|| srv_windows_cs(CONSTANTS_CBV_DEFAULT | CBV_SRV_WINDOWS));
-        assert!(wide(&alone).is_empty(), "no group without bit 8: {alone:x?}");
+        use super::super::shader::{CBV_RAW_GROUPS, CBV_SRV_PER_READ, CBV_SRV_WINDOWS, CONSTANTS_CBV_DEFAULT};
+        for (form, rows) in [(0, SRV_RUN_ROWS.len()), (CBV_SRV_PER_READ, SRV_ROWS)] {
+            let bits = CONSTANTS_CBV_DEFAULT | CBV_SRV_WINDOWS | CBV_RAW_GROUPS | form;
+            assert_eq!(srv_rows(bits), srv_rows(CONSTANTS_CBV_DEFAULT | CBV_RAW_GROUPS) + rows, "bits {bits}");
+            let loads = finished_loads(|| srv_windows_cs(bits));
+            assert!(wide(&loads).iter().any(|l| l.0 == 15), "the four dwords at 0x7FF0 in one load, bits {bits}: {loads:x?}");
+            let alone = finished_loads(|| srv_windows_cs(CONSTANTS_CBV_DEFAULT | CBV_SRV_WINDOWS | form));
+            assert!(wide(&alone).is_empty(), "no group without bit 8, bits {bits}: {alone:x?}");
+        }
     }
 
     /// The bytes of the memory [`run_srv_windows`] shows in its heap view: four windows' worth, of
@@ -3017,6 +3379,13 @@ mod gpu {
     /// them (64 KiB from every `CONSTANT_WINDOW` bytes; the windows that are not whole null), and
     /// raw at slot [`PAIR`] from byte 512 on, [`SRV_MEMORY`] bytes; the host's table of shifts says 0.
     fn run_srv_windows(host: &Host, shader: &HostShader, entry: u32, s0: u32) -> Result<Vec<u32>, String> {
+        run_srv_windows_over(host, shader, entry, s0, false)
+    }
+
+    /// [`run_srv_windows`], with `marked` the windows over a buffer of the memory's complement
+    /// (dword `i` the complement of [`constant_at`]`(i)`), so that a dword read through a window
+    /// reads the complement of what the raw views read.
+    fn run_srv_windows_over(host: &Host, shader: &HostShader, entry: u32, s0: u32, marked: bool) -> Result<Vec<u32>, String> {
         use super::super::{CONSTANT_WINDOW, CONSTANT_WINDOWS, constant_window_slot, heap_view_slot};
         let err = |e: windows::core::Error| e.message().to_string();
         let (root, pso) = host.compute_pipeline(shader)?;
@@ -3036,18 +3405,21 @@ mod gpu {
             // (Past the heap view, bytes of the buffer still: WARP removes its device on a raw read
             // past the buffer's own end.)
             let memory = buffer(device, u64::from(2 * SRV_MEMORY), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let complement = buffer(device, u64::from(2 * SRV_MEMORY), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
             let lists = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
             // (As the host's, a dword for every slot the program may name: an in-heap entry names
             // the last, and a root view has no bounds.)
             let shift_bytes = 4 * super::super::SLOT_STRIDES_COUNT;
             let shifts = buffer(device, u64::from(shift_bytes), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
-            for (b, len) in [(&memory, 2 * SRV_MEMORY), (&lists, 256), (&shifts, shift_bytes)] {
+            for (b, len) in [(&memory, 2 * SRV_MEMORY), (&complement, 2 * SRV_MEMORY), (&lists, 256), (&shifts, shift_bytes)] {
                 let mut p = std::ptr::null_mut();
                 b.Map(0, None, Some(&mut p)).map_err(err)?;
                 std::ptr::write_bytes(p.cast::<u8>(), 0, len as usize);
                 let words = p.cast::<u32>();
                 if std::ptr::eq(b, &memory) {
                     (0..len / 4).for_each(|i| words.add(i as usize).write(constant_at(i)));
+                } else if std::ptr::eq(b, &complement) {
+                    (0..len / 4).for_each(|i| words.add(i as usize).write(!constant_at(i)));
                 } else if std::ptr::eq(b, &lists) {
                     words.write(entry);
                 }
@@ -3084,7 +3456,7 @@ mod gpu {
             };
             let cbv = |slot: u32, first: Option<u32>| {
                 let desc = first.map_or_else(Default::default, |first| D3D12_CONSTANT_BUFFER_VIEW_DESC {
-                    BufferLocation: memory.GetGPUVirtualAddress() + u64::from(first),
+                    BufferLocation: if marked { &complement } else { &memory }.GetGPUVirtualAddress() + u64::from(first),
                     SizeInBytes: 2 * CONSTANT_WINDOW,
                 });
                 device.CreateConstantBufferView(Some(&desc), at(slot));
@@ -3167,7 +3539,7 @@ mod gpu {
     /// dwords past its end read zero); and a view at a slot of its own.
     #[test]
     fn bit_16_reads_what_raw_loads_read_through_windows_whole_or_not() {
-        use super::super::shader::{CBV_RAW_GROUPS, CBV_SRV_WINDOWS, CONSTANTS_CBV_DEFAULT};
+        use super::super::shader::{CBV_RAW_GROUPS, CBV_SRV_PER_READ, CBV_SRV_WINDOWS, CONSTANTS_CBV_DEFAULT};
         use super::super::{BYTES_IN_HEAP, WINDOW_WHOLE};
         // (list dword, the memory's byte the view's byte 0 is, the view's bytes from there)
         let mut cases: Vec<(u32, u32, u32)> = Vec::new();
@@ -3182,6 +3554,8 @@ mod gpu {
             CONSTANTS_CBV_DEFAULT,
             CONSTANTS_CBV_DEFAULT | CBV_SRV_WINDOWS,
             CONSTANTS_CBV_DEFAULT | CBV_SRV_WINDOWS | CBV_RAW_GROUPS,
+            CONSTANTS_CBV_DEFAULT | CBV_SRV_WINDOWS | CBV_SRV_PER_READ,
+            CONSTANTS_CBV_DEFAULT | CBV_SRV_WINDOWS | CBV_SRV_PER_READ | CBV_RAW_GROUPS,
         ]
         .map(srv_windows_cs);
         assert!(forms[0].dxil != forms[1].dxil, "bit 16 changes the translation");
@@ -3205,11 +3579,65 @@ mod gpu {
                         .map(at)
                         .collect();
                     want.extend([at(s0), at(s0 + 4)]);
-                    for (form, what) in forms.iter().zip(["raw loads", "bit 16", "bits 16 and 8"]) {
+                    for (form, what) in
+                        forms.iter().zip(["raw loads", "bit 16", "bits 16 and 8", "bits 16 and 32", "bits 16, 32 and 8"])
+                    {
                         let got = run_srv_windows(&host, form, entry, s0)
                             .unwrap_or_else(|e| panic!("{backend}, {what}: {e} (list dword {entry:#x}, s0 {s0:#x})"));
                         assert_eq!(got, want, "{backend}, {what}: list dword {entry:#x}, s0 {s0:#x}");
                     }
+                }
+            }
+            ran += 1;
+        }
+        assert!(ran > 0, "no SM 6.6 device");
+    }
+
+    /// Bit 16 takes the window path where the list's word says so, and only there: with the
+    /// windows over the memory's complement ([`run_srv_windows_over`]), on the device and on
+    /// WARP, a word in heap form with the flag of a whole window reads the complement for every
+    /// fixed dword of [`SRV_FIXED`] in the view's first `CONSTANT_WINDOW` bytes and the memory
+    /// for the rest (the dwords past it, the two at a computed byte); a word without the flag,
+    /// and the translation without bit 16 with the flag, read the memory everywhere.
+    #[test]
+    fn bit_16_takes_the_window_path_where_the_list_says_it_is_whole() {
+        use super::super::shader::{CBV_SRV_PER_READ, CBV_SRV_WINDOWS, CONSTANTS_CBV_DEFAULT};
+        use super::super::{BYTES_IN_HEAP, CONSTANT_WINDOW, WINDOW_WHOLE};
+        let on = srv_windows_cs(CONSTANTS_CBV_DEFAULT | CBV_SRV_WINDOWS);
+        let per_read = srv_windows_cs(CONSTANTS_CBV_DEFAULT | CBV_SRV_WINDOWS | CBV_SRV_PER_READ);
+        let off = srv_windows_cs(CONSTANTS_CBV_DEFAULT);
+        let mut ran = 0;
+        for (backend, warp) in [("hardware", false), ("WARP", true)] {
+            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(host) = device(warp) else {
+                eprintln!("{backend}: no device");
+                continue;
+            };
+            if [&on, &per_read, &off].iter().any(|f| host.compute_pipeline(f).is_err()) {
+                eprintln!("{backend}: no pipeline");
+                continue;
+            }
+            for byte in [0u32, 0x8010, 0x1_2340] {
+                for (flag, shader, windowed) in [
+                    (WINDOW_WHOLE, &on, true),
+                    (0, &on, false),
+                    (WINDOW_WHOLE, &per_read, true),
+                    (0, &per_read, false),
+                    (WINDOW_WHOLE, &off, false),
+                ] {
+                    let entry = BYTES_IN_HEAP | flag | byte >> 4;
+                    let s0 = 0x40;
+                    let bytes = SRV_MEMORY - byte;
+                    let at = |o: u32| if o < bytes { constant_at((byte + o) / 4) } else { 0 };
+                    let mut want: Vec<u32> = SRV_FIXED
+                        .iter()
+                        .flat_map(|&(op, _, b)| (0..1 << (op - 8)).map(move |k| b + 4 * k))
+                        .map(|o| if windowed && o < CONSTANT_WINDOW { !at(o) } else { at(o) })
+                        .collect();
+                    want.extend([at(s0), at(s0 + 4)]);
+                    let got = run_srv_windows_over(&host, shader, entry, s0, true)
+                        .unwrap_or_else(|e| panic!("{backend}: {e} (list dword {entry:#x})"));
+                    assert_eq!(got, want, "{backend}: list dword {entry:#x}, windowed {windowed}");
                 }
             }
             ran += 1;

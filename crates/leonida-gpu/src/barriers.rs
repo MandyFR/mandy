@@ -1191,13 +1191,15 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 
 /// The global barrier that goes beside the legacy UAV barrier standing for a
 /// title's legacy barrier that names a buffer (`crate::list` `barrier`),
-/// under the bits `bits` of `LEONIDA_CONSTANTS_CBV`: with bit 1, where
-/// shaders read constants through constant buffer views, [`FULL`]. A UAV
+/// under the bits `bits` of `LEONIDA_CONSTANTS_CBV`: with bit 1 or bit 16,
+/// where shaders read a table's constants or its views' bytes through
+/// constant buffer views (`leonida_shader::emit::constant_windows_of`),
+/// [`FULL`]. A UAV
 /// barrier orders shader writes before later unordered access, not before a
 /// read through the constant cache; nor does it name any other access the
 /// title's barrier may have moved the buffer to.
 pub(crate) fn buffer_barrier_global(bits: u32) -> Option<Global> {
-    (bits & leonida_shader::emit::CBV_VIEWS != 0).then_some(FULL)
+    leonida_shader::emit::constant_windows_of(bits).then_some(FULL)
 }
 
 /// A title's legacy barrier that names a buffer, on `list`, behind the
@@ -1720,6 +1722,16 @@ mod coalesce_tests {
         assert_eq!(super::buffer_barrier_global(CBV_VIEWS | CBV_UNGUARDED | CBV_HEAP_UNGUARDED), Some(FULL));
         assert_eq!(super::buffer_barrier_global(0), None);
         assert_eq!(super::buffer_barrier_global(CBV_UNGUARDED | CBV_HEAP_UNGUARDED), None);
+    }
+
+    /// With bit 16 too, where shaders read a table view's bytes through the same constant buffer
+    /// views, a title's legacy barrier on a buffer gets [`FULL`] beside its UAV barrier.
+    #[test]
+    fn a_legacy_buffer_barrier_orders_constant_buffer_reads_with_bit_16() {
+        use leonida_shader::emit::{CBV_HEAP_UNGUARDED, CBV_RAW_GROUPS, CBV_SRV_WINDOWS, CBV_UNGUARDED};
+        assert_eq!(super::buffer_barrier_global(CBV_SRV_WINDOWS), Some(FULL));
+        assert_eq!(super::buffer_barrier_global(CBV_SRV_WINDOWS | CBV_UNGUARDED | CBV_HEAP_UNGUARDED | CBV_RAW_GROUPS), Some(FULL));
+        assert_eq!(super::buffer_barrier_global(CBV_RAW_GROUPS | CBV_UNGUARDED), None);
     }
 }
 

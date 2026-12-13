@@ -601,6 +601,10 @@ struct Lower<'a> {
     /// Where a table's constant view's constants are read
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), TableConstants>,
+    /// With `CBV_SRV_WINDOWS` in its form of one branch per run (without `CBV_SRV_PER_READ`): the
+    /// dwords through windows of each read of a run that its first read has read for all of them
+    /// ([`Self::window_run`]), by read, for the IR block being lowered.
+    window_runs: HashMap<Site, Vec<V>>,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -849,6 +853,20 @@ fn round16(p: &Program) -> Vec<Option<u8>> {
             return entry.into_iter().map(Option::flatten).collect();
         }
     }
+}
+
+/// Whether `inst` ends a run of bit 16's view reads ([`Lower::window_run`]): it may write memory
+/// (a store, an atomic, an export), wait for the group's other waves, or drop or write back a
+/// cache.
+fn ends_window_run(inst: &Inst) -> bool {
+    let name = inst.name();
+    matches!(inst.fields, Fields::Exp { .. })
+        || matches!(inst.fields, Fields::Flat { .. }) && !name.starts_with("global_load_")
+        || name.contains("store")
+        || name.contains("atomic")
+        || name.contains("_inv")
+        || name.contains("_wb")
+        || name == "s_barrier"
 }
 
 /// Where the constants of a table's constant view are read
@@ -3236,6 +3254,7 @@ impl<'a> Lower<'a> {
             strides: HashMap::new(),
             shifts: HashMap::new(),
             constants: HashMap::new(),
+            window_runs: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -3989,6 +4008,8 @@ impl<'a> Lower<'a> {
                     self.lds_meeting();
                 }
             }
+            // (A run of bit 16's reads lies in one IR block.)
+            self.window_runs.clear();
             let mut i = 0;
             self.mode16 = self.round16[b];
             while i < p.blocks[b].insts.len() {
@@ -8551,6 +8572,7 @@ impl<'a> Lower<'a> {
             data,
             offset,
             soffset,
+            cache,
             ..
         } = &inst.fields
         else {
@@ -8692,16 +8714,25 @@ impl<'a> Lower<'a> {
             let shift = self.view_shift(src)?;
             // With `CBV_SRV_WINDOWS`, the dwords at bytes fixed in the code in the view's first
             // `CONSTANT_WINDOW` bytes also through a window of the heap view
-            // ([`Self::window_dwords`]).
+            // ([`Self::window_dwords`]); not a read the code asks past the scalar cache for (GLC,
+            // DLC): the constant cache is the one D3D12 keeps longest.
             let fixed = match addr {
-                V::Const(_) if matches!(soffset, Operand::Scalar { code: NULL, .. }) && extra.is_none() => {
+                V::Const(_)
+                    if matches!(soffset, Operand::Scalar { code: NULL, .. })
+                        && extra.is_none()
+                        && !cache.glc
+                        && !cache.dlc =>
+                {
                     Some(*offset as u32)
                 }
                 _ => None,
             };
-            if let Some(through) = self.window_reads(src, fixed, count) {
-                let base = fixed.ok_or("a view read through a window at a byte the code computes")?;
-                let x = self.window_dwords(src, (h, shift), (addr, base), &through)?;
+            if let Some((base, through)) = self.window_reads(src, fixed, count) {
+                let x = if super::shader::program_cbv() & super::shader::CBV_SRV_PER_READ != 0 {
+                    self.window_dwords(src, (h, shift), (addr, base), &through)?
+                } else {
+                    self.run_dwords(site, src, (h, shift), addr, &through)?
+                };
                 for (k, x) in x.into_iter().enumerate() {
                     self.write(inst, Reg::S(code + k as u8), x, None);
                 }
@@ -10062,17 +10093,23 @@ impl<'a> Lower<'a> {
     }
 
     /// With [`super::shader::CBV_SRV_WINDOWS`], for a read of `count` dwords of the view `src`
-    /// names in a table at byte `fixed` (an offset fixed in the code): which of them are read
-    /// through a window ([`Self::window_dwords`]), those whose byte lies in the view's first
-    /// [`super::shader::CONSTANT_WINDOW`] bytes. None (all raw, as without the bit) for a byte the
-    /// code computes or one not on four bytes, a descriptor that is not loaded whole from a
-    /// table for the wave (a choice of descriptors, a lane's own, a waterfall loop's), and a read
-    /// none of whose dwords lies there.
-    fn window_reads(&self, src: &Source, fixed: Option<u32>, count: u32) -> Option<Vec<bool>> {
-        use super::shader::{CBV_SRV_WINDOWS, CONSTANT_WINDOW};
-        if super::shader::program_cbv() & CBV_SRV_WINDOWS == 0 {
+    /// names in a table at byte `fixed` (an offset fixed in the code): its byte and which of its
+    /// dwords are read through a window ([`Self::window_dwords`]), those whose byte lies in the
+    /// view's first [`super::shader::CONSTANT_WINDOW`] bytes. None (all raw, as without the bit)
+    /// for a byte the code computes or one not on four bytes, a descriptor that is not loaded
+    /// whole from a table for the wave (a choice of descriptors, a lane's own, a waterfall
+    /// loop's), a read none of whose dwords lies there, and with
+    /// [`super::shader::CBV_SRV_PS_CS`] a program that is not a pixel or compute one.
+    fn window_reads(&self, src: &Source, fixed: Option<u32>, count: u32) -> Option<(u32, Vec<bool>)> {
+        use super::shader::{CBV_SRV_PS_CS, CBV_SRV_WINDOWS, CONSTANT_WINDOW};
+        let bits = super::shader::program_cbv();
+        if bits & CBV_SRV_WINDOWS == 0
+            || bits & CBV_SRV_PS_CS != 0 && !matches!(self.x.native.stage, HwStage::Ps | HwStage::Cs)
+        {
             return None;
         }
+        // (The console's scalar load drops a byte's low two bits, and a row's component would
+        // too; a raw read at such a byte is not defined in D3D12. Kept raw, as it was.)
         let base = fixed.filter(|b| b % 4 == 0)?;
         let Source::Loaded { load, .. } = src else {
             return None;
@@ -10082,7 +10119,7 @@ impl<'a> Lower<'a> {
         }
         let through: Vec<bool> =
             (0..count).map(|k| base.checked_add(4 * k).is_some_and(|b| b < CONSTANT_WINDOW)).collect();
-        through.contains(&true).then_some(through)
+        through.contains(&true).then_some((base, through))
     }
 
     /// The dwords from byte `base` (fixed in the code) of the table's view `src` ([`Self::window_reads`]),
@@ -10165,6 +10202,169 @@ impl<'a> Lower<'a> {
             });
         }
         Ok(out)
+    }
+
+    /// The dwords of a read of the table's view `src` at byte `addr` (fixed in the code) by the
+    /// instruction at `site`, in bit 16's form of one branch per run (without
+    /// [`super::shader::CBV_SRV_PER_READ`]): those of `through` as the run of reads that `site`
+    /// is in has read them ([`Self::window_run`], made at the run's first read: this one, unless
+    /// a read before it in the block took it in), the others raw here.
+    fn run_dwords(
+        &mut self,
+        site: Site,
+        src: &Source,
+        (h, shift): (V, Option<V>),
+        addr: V,
+        through: &[bool],
+    ) -> Result<Vec<V>, Why> {
+        let ran = match self.window_runs.remove(&site) {
+            Some(ran) => ran,
+            None => {
+                self.window_run(site, src, (h, shift))?;
+                self.window_runs.remove(&site).ok_or("a view read its run of reads left out")?
+            }
+        };
+        let mut ran = ran.into_iter();
+        let mut out = Vec::with_capacity(through.len());
+        for (k, &t) in through.iter().enumerate() {
+            out.push(match t {
+                true => ran.next().ok_or("a view's dword its run of reads left out")?,
+                false => self.raw_view_dword(h, shift, addr, k as u32),
+            });
+        }
+        Ok(out)
+    }
+
+    /// [`Self::window_reads`] of the instruction at `site`, where it is a scalar load of the view
+    /// `src` names (the same descriptor, loaded whole from a table) at a byte fixed in the code;
+    /// None for any other instruction.
+    fn window_read_at(&self, site: Site, src: &Source) -> Option<(u32, Vec<bool>)> {
+        let inst = &self.x.p.blocks[site.0].insts[site.1];
+        let Fields::Smem { data: Some(Operand::Scalar { .. }), offset, soffset, cache, .. } = &inst.fields else {
+            return None;
+        };
+        let count = match inst.name().strip_prefix("s_buffer_load_dword")? {
+            "" => 1,
+            "x2" => 2,
+            "x4" => 4,
+            "x8" => 8,
+            "x16" => 16,
+            _ => return None,
+        };
+        if self.scalar.get(&site).is_some_and(|a| a.param == CODE || a.param == MEMORY)
+            || self.descriptors.get(&(site, false)) != Some(&src)
+        {
+            return None;
+        }
+        // (A descriptor loaded from a table has no built offset, `built_offset`.)
+        let fixed = (matches!(soffset, Operand::Scalar { code: NULL, .. }) && !cache.glc && !cache.dlc)
+            .then_some(*offset as u32);
+        self.window_reads(src, fixed, count)
+    }
+
+    /// Bit 16's form of one branch per run (without [`super::shader::CBV_SRV_PER_READ`]): from
+    /// the read at `site` of the view `src` names at a byte fixed in the code
+    /// ([`Self::window_reads`]), the run of such reads of the same descriptor in its IR block, up
+    /// to the block's end, a whole-wave section, or the first instruction that may write memory,
+    /// wait for the group's other waves or drop or write back a cache ([`ends_window_run`]); this
+    /// read alone where it lies in a [`Span`] (what the span's loads write lives in the span).
+    /// One branch on the list's word for all of them, made here, as [`Self::window_dwords`]
+    /// makes for one read: where it names a whole window, the rows of its constant buffer view
+    /// the run's dwords lie in, each row read once; else every dword raw through `h` and `shift`.
+    /// Their joins, by read, go in [`Self::window_runs`].
+    ///
+    /// The run's later reads take their dwords here rather than where they lie, and they are the
+    /// same bytes: the descriptor is the same (the same load, which lies before this read), the
+    /// list's word too (the host's table, which no program writes), and no instruction between
+    /// may change the bytes or what the view's cache holds. A later read in a span (loads that a
+    /// wave with no lane left skips) is read here by such a wave all the same: loads with no
+    /// effect, a row of a window (in it whole) or a raw read (zero past the view's end).
+    fn window_run(&mut self, site: Site, src: &Source, (h, shift): (V, Option<V>)) -> Result<(), Why> {
+        use super::shader::{CONSTANT_WINDOW, constant_window_slot};
+        let &Source::Loaded { load, first } = src else {
+            return Err("a view read through a window that is not loaded from a table");
+        };
+        let (b, i) = site;
+        // (A whole-wave section's own instructions, behind its first, are not lowered one by one.)
+        let end = match self.sections.get(&b) {
+            Some(s) if s.contains_key(&i) => i + 1,
+            Some(s) => s.keys().copied().filter(|&k| k > i).min().unwrap_or(usize::MAX),
+            None => usize::MAX,
+        };
+        let mut run = Vec::new();
+        for j in i..self.x.p.blocks[b].insts.len().min(end) {
+            if j > i && (self.span.is_some() || ends_window_run(&self.x.p.blocks[b].insts[j])) {
+                break;
+            }
+            if let Some(read) = self.window_read_at((b, j), src) {
+                run.push(((b, j), read));
+            }
+        }
+        if run.first().is_none_or(|r| r.0 != site) {
+            return Err("a run of view reads that does not begin at its first read");
+        }
+        let c = self.cur;
+        let word = self.heap_index(load, first, false)?;
+        let [thirty, both] = [30, 3].map(|k| self.s.m.i32(k));
+        let top = self.s.m.bin(c, Bin::LShr, word, thirty);
+        let whole = self.s.m.cmp(c, pred::EQ, top, both);
+        let (windowed, raw, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::CondBr(whole, windowed, raw));
+        // In a whole window: its rows, each read once.
+        let w = windowed;
+        let [four, log, inside, windows] =
+            [4, CONSTANT_WINDOW.trailing_zeros(), CONSTANT_WINDOW - 1, constant_window_slot()].map(|k| self.s.m.i32(k));
+        // (The shift drops the flags: offsets are below 2^32 bytes.)
+        let offset = self.s.m.bin(w, Bin::Shl, word, four);
+        let window = self.s.m.bin(w, Bin::LShr, offset, log);
+        let slot = self.s.m.bin(w, Bin::Add, window, windows);
+        let view = self.s.heap_handle(w, slot, false, false, (13, 0x1_0000));
+        let at_byte = self.s.m.bin(w, Bin::And, offset, inside);
+        let first_row = self.s.m.bin(w, Bin::LShr, at_byte, four);
+        let picked = |through: &[bool]| (0..through.len() as u32).filter(|&k| through[k as usize]).collect::<Vec<u32>>();
+        let mut rows: HashMap<u32, V> = HashMap::new();
+        let mut rowed = Vec::new();
+        for (_, (base, through)) in &run {
+            for k in picked(&through[..]) {
+                let byte = base + 4 * k;
+                let row = match rows.get(&(byte >> 4)) {
+                    Some(&r) => r,
+                    None => {
+                        let n = self.s.m.i32(byte >> 4);
+                        let n = self.s.m.bin(w, Bin::Add, first_row, n);
+                        let r = self.s.op(w, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[view, n]);
+                        rows.insert(byte >> 4, r);
+                        r
+                    }
+                };
+                rowed.push(self.s.m.extract(w, row, (byte >> 2) & 3));
+            }
+        }
+        self.s.m.terminate(w, Term::Br(join));
+        // Else raw.
+        self.cur = raw;
+        let mut raws = Vec::with_capacity(rowed.len());
+        for (_, (base, through)) in &run {
+            let addr = self.s.m.i32(*base);
+            for k in picked(&through[..]) {
+                raws.push(self.raw_view_dword(h, shift, addr, k));
+            }
+        }
+        let tail = self.cur;
+        self.s.m.terminate(tail, Term::Br(join));
+        self.cur = join;
+        let mut joined = Vec::with_capacity(rowed.len());
+        for (x, r) in rowed.into_iter().zip(raws) {
+            let phi = self.s.m.phi(join, self.s.t.i32);
+            self.s.m.set_phi(phi, vec![(x, w), (r, tail)]);
+            joined.push(phi);
+        }
+        let mut joined = joined.into_iter();
+        for (at, (_, through)) in run {
+            let n = through.iter().filter(|&&t| t).count();
+            self.window_runs.insert(at, joined.by_ref().take(n).collect());
+        }
+        Ok(())
     }
 
     /// A read of the table's constant view `src` names, for

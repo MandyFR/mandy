@@ -333,6 +333,44 @@ impl Module {
             })
             .collect()
     }
+
+    /// For tests: the module's conditional branches, `cbufferLoadLegacy` calls and
+    /// `createHandleFromHeap` calls.
+    pub(crate) fn shape(&self) -> [usize; 3] {
+        let calls = |name: &str| {
+            self.blocks
+                .iter()
+                .flat_map(|b| &b.body)
+                .filter(|&&i| matches!(&self.insts[i as usize].op, super::Op::Call(f, _) if self.funcs[*f as usize].name.starts_with(name)))
+                .count()
+        };
+        let branches = self.blocks.iter().filter(|b| matches!(b.term, Some(super::Term::CondBr(..)))).count();
+        [branches, calls("dx.op.cbufferLoadLegacy."), calls("dx.op.createHandleFromHeap")]
+    }
+
+    /// For tests: the row of each `cbufferLoadLegacy` of the module, in block order: `Ok(c)` for a
+    /// constant row `c`, `Err(c)` for a row computed as `x + c` (`Err(0)`: one computed otherwise,
+    /// which for a row the code adds 0 to is `x` itself).
+    pub(crate) fn constant_rows(&self) -> Vec<Result<i64, i64>> {
+        self.blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter_map(|&i| match &self.insts[i as usize].op {
+                super::Op::Call(f, a) if self.funcs[*f as usize].name.starts_with("dx.op.cbufferLoadLegacy.") => {
+                    let row = a[2];
+                    Some(match (self.int_value(row), row) {
+                        (Some(c), _) => Ok(c),
+                        (None, V::Inst(j)) => match self.insts[j as usize].op {
+                            super::Op::Bin(Bin::Add, _, y) => Err(self.int_value(y).unwrap_or(0)),
+                            _ => Err(0),
+                        },
+                        _ => Err(0),
+                    })
+                }
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]

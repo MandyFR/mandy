@@ -6438,6 +6438,12 @@ static FILL_LATE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic
 /// graphics heap read where they are, in the heap view
 /// (`crate::draw`'s `table_constants`).
 pub(crate) static CONSTANTS_IN_PLACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Since the last frame-rate line, with `LEONIDA_CONSTANTS_CBV` bit 16
+/// (`leonida_shader::emit::CBV_SRV_WINDOWS`): list words written for a table
+/// view's bytes in the heap view (`crate::draw`'s `bytes_word`), with the flag
+/// of a whole window (`leonida_shader::emit::WINDOW_WHOLE`: programs read the
+/// view's fixed dwords through the windows) and without it.
+pub(crate) static BYTES_WORDS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 /// Constant views whose bytes are in a buffer on the card
 /// (`crate::draw` `table_constants`, `root_view`). Tables' views of what
 /// flights write: bound where they are, copied for not lying on 256 bytes,
@@ -7764,6 +7770,16 @@ fn late_line(frames: f64) {
             "  tables' constant views in the fed graphics heap, read in the heap view with no copy: {:.1} a frame",
             CONSTANTS_IN_PLACE.swap(0, Ordering::Relaxed) as f64 / frames,
         );
+        if leonida_shader::emit::constants_cbv() & leonida_shader::emit::CBV_SRV_WINDOWS != 0 {
+            let b: Vec<f64> = BYTES_WORDS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+            tracing::debug!(
+                "  table views' bytes named in the heap view (LEONIDA_CONSTANTS_CBV bit 16), list words a frame: {:.1} \
+                 with the flag of a whole window (their fixed dwords read through the constant windows), {:.1} \
+                 without it (read raw)",
+                b[0],
+                b[1],
+            );
+        }
         let c: Vec<f64> = CARD_CONSTANTS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::debug!(
             "  constant views of bytes in a buffer on the card, a frame: tables' views of what flights write {:.1} \

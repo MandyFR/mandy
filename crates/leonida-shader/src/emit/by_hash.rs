@@ -869,6 +869,10 @@ mod tests {
         assert_ne!(windows, both);
         assert_ne!(both, key(CONSTANTS_CBV_DEFAULT | CBV_RAW_GROUPS));
         assert_eq!(windows, key(CONSTANTS_CBV_DEFAULT | CBV_SRV_WINDOWS));
+        // (Bit 32, the form of one branch per read.)
+        let per_read = key(CONSTANTS_CBV_DEFAULT | CBV_SRV_WINDOWS | super::super::shader::CBV_SRV_PER_READ);
+        assert_ne!(windows, per_read);
+        assert_ne!(base, per_read);
     }
 
     fn cs_program(wave64: bool, threads: [u32; 3]) -> crate::native::NativeProgram {

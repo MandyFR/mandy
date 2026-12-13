@@ -353,6 +353,13 @@ fn whole_windows(len: u64) -> u32 {
     (len / step).saturating_sub(1).min(u64::from(leonida_shader::emit::CONSTANT_WINDOWS)) as u32
 }
 
+/// [`HostHeap::window_whole`] in a heap view of `len` bytes: whether the window that an offset of
+/// `units` (16 bytes each) lies in is one of the [`whole_windows`].
+fn window_whole_in(units: u32, len: u64) -> bool {
+    let window = u64::from(units) * 16 / u64::from(leonida_shader::emit::CONSTANT_WINDOW);
+    window < u64::from(whole_windows(len))
+}
+
 /// The most elements a buffer view may have (`D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP`):
 /// a raw view is at most 512 MiB. A raw view of more is refused ([`buffer_view_ok`]); ours
 /// stop there ([`HostHeap::raw_at`], [`heap_view_bytes`]). So every raw view of the heap is
@@ -1213,8 +1220,7 @@ impl HostHeap {
         if end == 0 || start == u64::MAX {
             return false;
         }
-        let window = u64::from(units) * 16 / u64::from(leonida_shader::emit::CONSTANT_WINDOW);
-        window < u64::from(whole_windows(end - start))
+        window_whole_in(units, end - start)
     }
 
     /// The null slot that ends the title's slots in a view heap, what a
@@ -4454,6 +4460,52 @@ fn give_back<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The windows that show all their 64 KiB of a heap view of `len` bytes, at most the slots
+    /// there are for them: none below 64 KiB, one at 64 KiB, two at 96 KiB, every window up to
+    /// the one that ends at `len`; and no more than `CONSTANT_WINDOWS` in a larger heap view.
+    #[test]
+    fn whole_windows_end_inside_the_heap_view_and_have_slots() {
+        use leonida_shader::emit::{CONSTANT_WINDOW, CONSTANT_WINDOWS};
+        let w = u64::from(CONSTANT_WINDOW);
+        for (len, whole) in [
+            (0, 0),
+            (2 * w - 1, 0),
+            (2 * w, 1),
+            (3 * w - 1, 1),
+            (3 * w, 2),
+            (4 * w, 3),
+            (256 << 20, CONSTANT_WINDOWS - 1),
+            ((256 << 20) + w, CONSTANT_WINDOWS),
+            ((256 << 20) + 2 * w, CONSTANT_WINDOWS),
+            (512 << 20, CONSTANT_WINDOWS),
+        ] {
+            assert_eq!(whole_windows(len), whole, "{len:#x} bytes");
+        }
+        for len in [0, 2 * w, 3 * w + 16, 100 * w + 4, 512 << 20] {
+            let n = u64::from(whole_windows(len));
+            assert!(n == 0 || (n - 1) * w + 2 * w <= len, "{len:#x}: window {} ends past the view", n - 1);
+        }
+    }
+
+    /// An offset lies in a whole window up to the last byte of the last whole window, and not
+    /// from the first byte of the window after it; nor past the windows that have slots, nor in
+    /// a heap view of no bytes.
+    #[test]
+    fn a_window_is_whole_up_to_the_last_that_shows_all_its_bytes() {
+        use leonida_shader::emit::{CONSTANT_WINDOW, CONSTANT_WINDOWS};
+        let units = |byte: u64| (byte / 16) as u32;
+        let (w, len) = (u64::from(CONSTANT_WINDOW), 4 * u64::from(CONSTANT_WINDOW));
+        assert!(window_whole_in(units(0), len));
+        assert!(window_whole_in(units(3 * w - 16), len), "the last whole window's last row");
+        assert!(!window_whole_in(units(3 * w), len), "the first window that ends past the view");
+        assert!(!window_whole_in(units(4 * w - 16), len));
+        let big = 512 << 20;
+        let last = u64::from(CONSTANT_WINDOWS) * w;
+        assert!(window_whole_in(units(last - 16), big), "the last window with a slot");
+        assert!(!window_whole_in(units(last), big), "past the windows with slots");
+        assert!(!window_whole_in(0, 0));
+    }
 
     /// The translator states the host's view shifts in the code as at most
     /// `leonida_shader::emit::SHIFT_MASK` (`LEONIDA_CONSTANTS_CBV` bit 8,

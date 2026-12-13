@@ -5913,6 +5913,7 @@ impl State {
                 }
                 let entry = match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
                     Some(word) => {
+                        note_bytes_word(&crate::host::BYTES_WORDS, word, leonida_shader::emit::constants_cbv());
                         built.bytes.push(slot);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
@@ -7523,6 +7524,16 @@ fn heap_bytes_word(units: u32, bits: u32, whole: impl FnOnce(u32) -> bool) -> u3
     BYTES_IN_HEAP | flag | units
 }
 
+/// Counts `word`, a list word [`heap_bytes_word`] wrote under the bits `bits` of
+/// `LEONIDA_CONSTANTS_CBV`, in `counts` (with the flag of a whole window, without it) where bit 16
+/// is set (`crate::host::BYTES_WORDS`).
+fn note_bytes_word(counts: &[std::sync::atomic::AtomicU64; 2], word: u32, bits: u32) {
+    if bits & leonida_shader::emit::CBV_SRV_WINDOWS != 0 {
+        let at = usize::from(word & leonida_shader::emit::WINDOW_WHOLE == 0);
+        counts[at].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// A list's entry (its index and class) with what a walk found: what its
 /// word is ([`Own`]), whether its work is owed again ([`OWED`]) and how long
 /// the work done stands ([`Lasts`]).
@@ -7944,6 +7955,20 @@ mod bytes_word_tests {
             assert_eq!(asked.get(), Some(units), "the window of the word's own offset");
             assert_eq!(heap_bytes_word(units, bits, |_| false), BYTES_IN_HEAP | units, "bits {bits}, not whole");
         }
+    }
+
+    /// With bit 16 each word written for bytes in the heap view is counted, with the flag of a
+    /// whole window or without it; without the bit, none.
+    #[test]
+    fn heap_form_words_are_counted_with_and_without_the_window_flag_with_bit_16() {
+        use super::note_bytes_word;
+        let counts: [std::sync::atomic::AtomicU64; 2] = Default::default();
+        let default = CBV_UNGUARDED | CBV_HEAP_UNGUARDED;
+        note_bytes_word(&counts, BYTES_IN_HEAP | WINDOW_WHOLE | 5, CBV_SRV_WINDOWS);
+        note_bytes_word(&counts, BYTES_IN_HEAP | 5, CBV_SRV_WINDOWS);
+        note_bytes_word(&counts, BYTES_IN_HEAP | 6, default | CBV_SRV_WINDOWS | CBV_RAW_GROUPS);
+        note_bytes_word(&counts, BYTES_IN_HEAP | 7, default | CBV_VIEWS);
+        assert_eq!(counts.map(std::sync::atomic::AtomicU64::into_inner), [1, 2]);
     }
 }
 
