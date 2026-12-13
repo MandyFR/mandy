@@ -712,11 +712,8 @@ pub fn run(
         .filter(|(of, _)| *of == mark)
         .map(|(_, key)| key)
         .collect();
-    // Leonida (this base): a suspect this precompile made (answered, or marked made by it or an earlier one) loses its
-    // line of a first end in `warm-bad.txt`, and so does one no longer known. Interrupted or not: what was made was.
-    let struck: HashSet<&str> = struck.iter().map(|&n| keys[n].as_str()).collect();
-    let cleared = cleared(answered.iter().map(|&n| keys[n].as_str()), &made_now, &struck);
-    tidy_bad(&bad_file, bad_fp, &keys, &cleared);
+    // Leonida (this base): interrupted or not, what was made was ([`settle_strikes`]).
+    let struck = settle_strikes(&bad_file, bad_fp, &keys, &answered, &struck, &made_now);
     // An interrupted precompile is being stopped: its store would start a process too ([`drive`]).
     if interrupted.into_inner() {
         note_interrupted(true);
@@ -868,12 +865,30 @@ fn write_bad(out: &mut impl Write, key: &str, why: &str, fingerprint: Option<&st
     out.write_all(format!("{}\n", bad_line(key, why, fingerprint)).as_bytes())
 }
 
-/// Leonida (this base): `warm-bad.txt` (`bad`) after a precompile ([`bad_left`]): without the lines of a first end of
-/// the pipelines it made (`cleared`, [`cleared`]) and of those no longer known (`keys`), so that a start after it is not
-/// due for them again (`first_start`). Written whole, then renamed; left as it is when nothing goes.
-fn tidy_bad(bad: &Path, fingerprint: Option<&str>, keys: &[String], cleared: &HashSet<&str>) {
-    let Ok(text) = std::fs::read_to_string(bad) else { return };
+/// Leonida (this base): what a precompile does with `warm-bad.txt` (`bad`) at its end: a suspect it made (`answered`,
+/// numbers in `keys`, or marked made by it or an earlier one, `made`) loses its line of a first end, and so does one no
+/// longer known (not in `keys`); a pipeline that ended a process in it (`struck`) never does ([`cleared`]). The keys of
+/// those, for the store step.
+fn settle_strikes<'a>(
+    bad: &Path,
+    fingerprint: Option<&str>,
+    keys: &'a [String],
+    answered: &HashSet<usize>,
+    struck: &HashSet<usize>,
+    made: &HashSet<&'a str>,
+) -> HashSet<&'a str> {
+    let struck: HashSet<&str> = struck.iter().map(|&n| keys[n].as_str()).collect();
+    let cleared = cleared(answered.iter().map(|&n| keys[n].as_str()), made, &struck);
     let known: HashSet<&str> = keys.iter().map(String::as_str).collect();
+    tidy_bad(bad, fingerprint, &known, &cleared);
+    struck
+}
+
+/// Leonida (this base): `warm-bad.txt` (`bad`) after a precompile ([`bad_left`]): without the lines of a first end of
+/// the pipelines it made (`cleared`, [`cleared`]) and of those no longer known (`known`), so that a start after it is
+/// not due for them again (`first_start`). Written whole, then renamed; left as it is when nothing goes.
+fn tidy_bad(bad: &Path, fingerprint: Option<&str>, known: &HashSet<&str>, cleared: &HashSet<&str>) {
+    let Ok(text) = std::fs::read_to_string(bad) else { return };
     let left = bad_left(&text, fingerprint, |key| known.contains(key) && !cleared.contains(key));
     if left.lines().count() == text.lines().count() {
         return;
@@ -2597,10 +2612,11 @@ d x
         let bad = dir.join(known::BAD_FILE);
         let keys: Vec<String> = ["k0", "k1", "k2"].map(str::to_owned).into();
         std::fs::write(&bad, "k0 exit code: 1\nk1 exit code: 1 (twice)\nk2 exit code: 1\nk9 exit code: 1\n").unwrap();
-        tidy_bad(&bad, None, &keys, &HashSet::from(["k0", "k1"]));
+        let known: HashSet<&str> = keys.iter().map(String::as_str).collect();
+        tidy_bad(&bad, None, &known, &HashSet::from(["k0", "k1"]));
         assert_eq!(std::fs::read_to_string(&bad).unwrap(), "k1 exit code: 1 (twice)\nk2 exit code: 1\n");
         // Nothing to clear: left as it is.
-        tidy_bad(&bad, None, &keys, &HashSet::new());
+        tidy_bad(&bad, None, &known, &HashSet::new());
         assert_eq!(std::fs::read_to_string(&bad).unwrap(), "k1 exit code: 1 (twice)\nk2 exit code: 1\n");
         assert!(!dir.join("warm-bad.txt.tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -2616,6 +2632,31 @@ d x
         let struck = HashSet::from(["s", "x"]);
         let cleared = cleared(["a", "s"], &made, &struck);
         assert_eq!(cleared, HashSet::from(["a", "m"]));
+    }
+
+    /// Leonida (this base, review minors): at its end a precompile takes out of `warm-bad.txt` the first-end lines of
+    /// what it answered (k0) and of what is marked made (k2), never of what ended a process in it (k1: answered too,
+    /// and marked made by an earlier precompile), nor of what it did not answer (k3); an unknown one (k8) goes. It gives
+    /// what ended a process.
+    #[test]
+    fn a_precompile_settles_its_strikes_in_warm_bad() {
+        let dir = strikes_dir("settle");
+        let bad = dir.join(known::BAD_FILE);
+        let keys: Vec<String> = ["k0", "k1", "k2", "k3"].map(str::to_owned).into();
+        std::fs::write(
+            &bad,
+            "k0 exit code: 1\nk1 exit code: 1\nk2 exit code: 1\nk3 exit code: 1\nk8 exit code: 1\nk1 exit code: 0xc0000005 (twice)\n",
+        )
+        .unwrap();
+        let (answered, struck) = (HashSet::from([0, 1]), HashSet::from([1]));
+        let made = HashSet::from(["k1", "k2"]);
+        let struck = settle_strikes(&bad, None, &keys, &answered, &struck, &made);
+        assert_eq!(struck, HashSet::from(["k1"]));
+        assert_eq!(
+            std::fs::read_to_string(&bad).unwrap(),
+            "k1 exit code: 1\nk3 exit code: 1\nk1 exit code: 0xc0000005 (twice)\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An empty folder of its own for a test of two strikes.
