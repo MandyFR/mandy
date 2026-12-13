@@ -304,6 +304,21 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) first (the rules, the claim before a pul
 [AGENTS.md](AGENTS.md) before letting a coding agent work on the repository. Never attach game files, extracted
 assets, generated shaders, or logs and screenshots that quote them to issues or pull requests.
 
+## The people behind Mandy
+
+Mandy 2 was made by a small team, on their own PCs and in their own time:
+
+- **OreoFR**: maintainer, the releases, the launcher and the Direct3D 12 work.
+- **MoonEyes**: maintainer, the translator and the runtime, and the reviews that keep both honest.
+- **DadaCap**: coordination, the benches and the first measurements that set the direction.
+- **Enlighted** (underlight3d): tests and measurements on RTX 3090 and RTX 5070 Ti, first starts and pipeline lists.
+- **Tweek**: reviews, the release checks, tests on RTX 5090 and launcher work.
+- **TheGeogeo**: Direct3D 12 performance work.
+- **Vayko**: reviews.
+
+Thank you as well to everyone who contributed to Leonida and to Mandy 1, whose work this version stands on, to the
+players who tested it and sent us their reports, and to the projects listed below.
+
 ## Credits
 
 - **[larpcity/larp](https://github.com/larpcity/larp)** (formerly `gamingwithhomie/larp`, GPL-3.0-or-later), by
