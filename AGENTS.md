@@ -1,61 +1,119 @@
-# AGENTS.md — Contributor & AI Agent Rules for `mandy/leonida`
+# Guide for coding agents
 
-Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex, Cursor, Copilot, custom harnesses) and contributors must follow these rules before creating issues, opening PRs, or posting reviews.
+Read this before changing anything here, together with [CONTRIBUTING.md](CONTRIBUTING.md) (the rules for every
+contributor, the claim before a pull request and the tests to run) and [docs/architecture.md](docs/architecture.md)
+(how the crates fit together). This file adds what an agent tends to get wrong.
 
-## 1. Hard Invariants (Never Violate)
-- **PR #376 PSO blob scoping (`crates/leonida-gpu/src/pipeline/blobs.rs`):** Never weaken native Windows per-adapter / per-driver / per-PIX scoping. `legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory` must pass.
-- **Platform gating (`CONTRIBUTING.md` Rule 2):** AMD-only and Linux/Wine-only workarounds must be gated behind `is_amd()` / `on_wine()` or target `amd-test` / `linux-test` — never break Windows NVIDIA `main`.
-- **No binaries or copyrighted assets:** Never commit `.exe`, `.dll`, `.pdb`, `.zip`, game dumps, proprietary SDKs, or trademarked game titles.
-- **Pure LF on `linux/*`:** Every `linux/*.sh` and `linux/*.env` file must be pure LF (`0` CR bytes) and pass `bash -n`.
-- **Valid `locales/*.json`:** Every locale file must parse as valid UTF-8 JSON (checked in Hygiene CI).
-- **Shader cache & milestones:**
-  - `Cache: NONE` (does not touch `crates/leonida-shader/`, `shaders/`, `crates/leonida-gpu/src/shader_cache.rs`, or blob keys) -> target the active `Cache: NONE` milestone.
-  - `Cache: PARTIAL` / `Cache: FULL` (touches `crates/leonida-shader/`, `shaders/`, or `crates/leonida-gpu/src/shader_cache.rs`) -> batch into the active `Cache: FULL` milestone. Any new `crates/leonida-shader/src/` module outside `emit/by_hash/*.rs` and `emit/sites/table.rs` must be registered in `leonida_shader::sources()` (`crates/leonida-shader/src/lib.rs`) so stale translations are never silently reused.
+## What this is
 
-## 2. Issues & Bug Reports (NEVER Create Duplicates)
-- **Start at the grouped backlog (issue 2714):** Check issue 2714 (*Backlog: open issues grouped into fixes*) before claiming work or filing a new issue. When closing or merging duplicates, name it in code format (`` `#2714` ``), never as a link (see [docs/backlog-maintenance.md](docs/backlog-maintenance.md)).
-- **Updating the backlogs:** Don't edit the `#2714` or `#2704` descriptions. Claims, list fixes and *Backlog update* comments, and who may post each, are in [docs/backlog-maintenance.md](docs/backlog-maintenance.md).
-- **Mandatory search before filing:** Before running `gh issue create` (or opening a new issue), **always search** open and recently closed issues (`gh issue list -R mandy/leonida --state all --search "<keywords>"`).
-- **Append to existing issues instead of opening a new one:** If a matching open issue already exists (same crash code, same GPU/driver symptom, or same feature), **post your hardware, build commit, and logs as a comment (`gh issue comment`) on that existing issue** — do NOT open a duplicate.
-- **Required fields for bug reports:** Exact **LEONIDA version/commit**, **cache state (`fresh cache` vs `existing cache` from which prior version)**, GPU + driver, OS/Proton, profile (`series-s` / `series-x`), env vars/mods, and `bin\leonida.exe zip-logs` (plus `LEONIDA_D3D12_DRED=1` for `0x887A0005` / `0x887A0006` GPU hangs).
-- **Stay strictly on-topic:** No speculative threads, off-topic chat, or logless one-liners.
+Mandy runs the Xbox Series build of the game natively on Windows, on Direct3D 12, from the player's own copy.
+`leonida.exe` (`apps/leonida` and the crates under `crates/`, Rust) maps the game's executable, binds its imports to
+our implementation of the console's system APIs, translates its shaders to DXIL and runs its Direct3D 12 work on the
+PC's. The Mandy launcher (`launcher/`, Tauri 2) installs, configures, updates and starts it. Nothing of the game is
+in the repository. Version 2 is developed on the `beta` branch; `main` holds the earlier runtime.
 
-## 3. Opening Pull Requests ("Should This Land?" Gate)
-- **Check `#2704` and existing PRs first:** Check **[#2704](https://git.leonida.now/leonida/mandy/issues/2704)** (*Backlog: review the rebased PRs, then rebase the stale ones*) and search open PRs (`gh pr list -R mandy/leonida --search "<keywords>"`) before opening a competing PR; list any overlapping PRs in the description and explain why yours is needed or how it stacks.
-- **Map to one Project Goal (`goal:*` label):** Every PR should clearly serve one of the 8 active goals:
-  1. `goal:shader-compile-speed` — Faster cold shader translation & pipeline compilation (bit-exact DXIL, zero visual regression)
-  2. `goal:pipeline-caching` — Reliable pipeline/blob caching & fewer rebuilds (preserving PR #376)
-  3. `goal:stability-crashes` — Fixing crashes, hangs, watchdogs, DXGI device removals, and VRAM/RAM leaks
-  4. `goal:frame-pacing-perf` — Measurable CPU/GPU frame-time p99 & hitch reductions (backed by before/after A/B numbers)
-  5. `goal:visual-accuracy` — Fixing confirmed shadow/lighting/reflection/upscaler bugs (with before/after screenshots)
-  6. `goal:amd-linux-parity` — Bringing Windows AMD Radeon and Linux/Proton/SteamOS to parity cleanly behind runtime gates
-  7. `goal:input-audio-ux` — Fixing controller/KBM input bugs, audio stutter/crackle, and clean F10/launcher UX
-  8. `goal:security-ci` — Supply-chain hardening, CI speed/reliability, and anti-malware defenses
-- **Explicit Non-Goals (will be declined or parked):**
-  - **Env-var sprawl:** No new `LEONIDA_*` environment variables or `options.ini` switches unless the PR states a concrete plan to either promote it to default or remove it.
-  - **Game mods / DMCA risk:** This repo is strictly a compatibility layer. Requests or PRs involving game content mods, copyrighted assets, trademarked icons/logos, or third-party repacks are off the table.
-  - **Unmeasured micro-optimizations:** Perf PRs that add locks, `unsafe`, or code complexity without real before/after benchmarks or frame-time p99 numbers will be parked/declined.
-  - **Blind prompt-driven PRs (no issue or reproduction):** Do not open PRs from vague prompts (e.g., "fix audio cracks", "optimize CPU") without a linked GitHub issue and concrete reproduction steps, log evidence, or a profiler hotspot on current `main`.
-  - **Mega-PR bundles & speculative refactors:** One focused change per PR so `git bisect` stays clean.
-- **State net cost:** In the PR body, state approximate lines added/removed, any new `LEONIDA_*` flags, and any new hot-path work.
-- **Before / After evidence required for `perf`, `shader`, and `gpu` PRs:** Include measured numbers (`leonida translate --jobs 8 <path>` wall time — pass the same input path for both measurements, or use the same `LEONIDA_GAME_DIR` when omitting the path — DXIL byte delta, FPS / frame-time p99, or VRAM/RAM delta). For `leonida-shader/`, confirm both **wave32 (NVIDIA)** and **wave64 (AMD)** impact. For `leonida-gpu/` / RT, check D3D12/Vulkan spec validity (Debug Layer / validation / DRED).
-- **Regression test required (code/bugfix PRs):** Add a unit test covering the fixed edge case or invariant (not required for pure `docs/`, `locales/*.json`, or `linux/*.sh` PRs).
-- **Honest verification:** Only check build/test/hardware boxes you actually ran.
+## Hard rules
 
-## 4. Reviewing Pull Requests (Humans & Review Agents)
-- **Step 1 — "Should This Land?" Gate (BEFORE line-by-line code review):**
-  Ask first: *(1) Do we actually need this — is there a linked issue plus a real reproduction or profiled hotspot on `main`? (2) Does it add bloat, unnecessary complexity, or env-var sprawl? (3) Is it overengineered (could a smaller targeted fix do the job)? (4) Are there overlapping open PRs?*
-  Every reviewer (human or AI) has 4 explicit verdicts:
-  - **`APPROVE`** — Passes both "Should This Land?" and correctness/safety checks (with hardware A/B evidence when required).
-  - **`REQUEST-CHANGES`** — Wanted change, needs concrete fixes or missing A/B hardware benchmarks.
-  - **`PARK`** (add `parked` label) — Potentially useful, but missing proof, superseded by an active stack, or stale/unresponsive author; close with a clear summary so it can be reopened cleanly later.
-  - **`DECLINE`** (add `declined` label) — Fails the "Should This Land?" gate (non-goal, blind/unreproduced fix, bloat/overengineering, env-var sprawl, unmeasured complexity, or duplicate of a better PR); close rather than nitpicking forever.
-- **Review related PRs together, merge separately:** When multiple open PRs touch the same issue, area, or non-hub files, review the group together, pick the merge order, and park/close duplicates — do **not** squash unrelated PRs into one mega-PR (keep `git bisect` intact).
-- **Always read all existing reviews and comments first** so you never repeat already-raised points or miss fixes pushed in later commits.
-- **Verify against the exact PR head SHA** and real source lines — never guess line numbers or spec rules.
-- **Be concrete and concise:** Cite `file:line`, explain the exact bug/spec rule, and use `COMMENT` (not `APPROVE`) if runtime/hardware checks are still needed.
-- **Fork CI safety:** Never click "Approve and run" on a first-time fork PR modifying `.github/workflows/`, `**/.cargo/`, `**/build.rs`, `**/Cargo.toml`, or launcher/shell scripts without inspecting every changed line first.
+These are CONTRIBUTING.md's, restated because an agent breaks them most easily:
 
-## 5. Release Candidates & Revert-First Policy
-- **Soak before tagging stable:** Test release candidates on Windows NVIDIA, Windows AMD, and Linux/Proton (pre-release channels) before cutting a stable tag.
-- **Revert first on regressions:** When a merged PR causes a confirmed visual, crash, or performance regression, **revert it first** cleanly instead of stacking speculative band-aid fixes on top of a broken commit.
+- **No game data, ever**: no archives, executables, carved files, shaders in any form (DXBC, DXIL, FSSM,
+  disassembly, SPIR-V, compiled pipelines), textures, audio, saves, screenshots, or logs and reports that quote them,
+  in commits, issues, pull requests or test fixtures. A test that needs a shader builds its input by hand; a test
+  that needs the game reads `LEONIDA_GAME_DIR` and skips when it is unset. Before every commit, run
+  `python -I tools/no-game-data/check_no_game_data.py` (or pass the files): it reads the first bytes of each file, so
+  it catches a renamed file the extension check in CI misses. The rules in full: [docs/asset-policy.md](docs/asset-policy.md).
+- **No keys, decryption or protection workarounds.** If a format turns out to be encrypted, write that down and stop
+  there.
+- **Nothing online**: no Xbox Live or Rockstar services or domains.
+- **Fix, don't disable**: a shader the translator gets wrong gets a rule or a fix at its cause, not a skip list; a
+  crash gets its cause found, not the feature switched off.
+- **Never push directly to `beta` or `main`**, and never merge your own pull request. Every change goes through a
+  branch and a pull request.
+- **No binaries and no proprietary SDK files** in the repository: the launcher downloads them from their publishers.
+
+## Claim before you start
+
+- Work is claimed in the coordination issue before a pull request is opened: the open issue titled "Coordinating
+  who works on what". It moves to a new issue when the thread gets long, so look it up instead of using an old
+  number. The forge is Forgejo (Gitea's API; `gh` does not reach it), and reading needs no account:
+
+  ```sh
+  curl -s "https://clearfieldswimming.com/api/v1/repos/leonida/mandy/issues?state=open&type=issues&q=Coordinating%20who%20works%20on%20what" |
+    python -I -c "import json, sys; [print(i['number'], i['title']) for i in json.load(sys.stdin)]"
+  ```
+
+  The search reads whole issues, not titles alone: the coordination issue is the open one whose title starts with
+  "Coordinating who works on what". If you cannot reach the forge, say so to the user rather than guessing that a
+  thing is unclaimed.
+- Check its tables and the open pull requests first. If someone has claimed the item or has a pull request for it,
+  stop and tell the user instead of writing it a second time.
+- Put the item ID in the pull request, and `Depends on: #N` for every pull request yours builds on.
+- Found work you won't do yourself? Post it in the coordination issue as `finding: <one line>`, with where it is
+  (file and line), why it matters, and whether it needs game files or particular hardware.
+- **The launcher goes through OreoFR.** A pull request that changes `launcher/` is claimed with him in the
+  coordination issue first and needs his review or written OK before it is merged.
+- The original repository (`ItsNotRexed/Leonida`) went private on 23 November 2026. A `#N` written before that is an
+  old number and links nowhere: do not cite one as if it could be read. Numbers quoted in comments of code taken from
+  other projects are those projects' numbers, not this forge's.
+
+## Before you guess, look
+
+- What a switch, file or format does may already be written: [docs/environment-variables.md](docs/environment-variables.md)
+  for every `LEONIDA_*` variable and subcommand, the module documentation (`//!`) of the file you touch, and the
+  other notes indexed by [docs/README.md](docs/README.md). Quote the file a claim comes from, or call it a hypothesis.
+- Show that a new test **fails without the fix**, not just that it passes with it: run it on `beta`, or revert only
+  the source the change touches and run it again. Say which you did.
+- **Say which GPU answered.** When no card is named, `D3D12CreateDevice(None, ..)` takes Windows' default adapter,
+  which on a PC whose monitor hangs off the motherboard is the processor's integrated graphics. Print the adapter's
+  vendor id in a GPU test's output, or name the card: a number that does not say which card produced it is not a
+  measurement of a card.
+- Measure a performance change against the same build with the change switched off, on the same PC, place and
+  settings, and give the numbers (frame rate, frame-time percentiles, memory). The first runs after a new
+  `leonida.exe` folder or an empty cache are slower: compare warm runs.
+
+## Test without the game first
+
+None of these need game files. Run one crate while you iterate (`cargo test -p <crate>`), and the whole set once
+before the pull request:
+
+```powershell
+cargo test --workspace
+cargo check --workspace --features diagnostics
+cargo test -p leonida-gpu --lib -- pipeline::blobs pipeline::library
+cargo test -p leonida-shader --features diagnostics
+cargo build --release -p leonida
+python -I tools/no-game-data/check_no_game_data.py
+```
+
+The toolchain is pinned in [`rust-toolchain.toml`](rust-toolchain.toml) and the build is Windows (MSVC). GPU tests
+that need a Direct3D 12 device with shader model 6.6 are `#[ignore]`d: run them with `-- --ignored` on a PC with one
+and say which card it was. A skipped or ignored test is not a pass, and CI has no GPU.
+
+For the launcher, from `launcher/`: `pnpm install --frozen-lockfile`, then `pnpm check`, `pnpm lint`, `pnpm test`,
+`pnpm i18n`, and `cargo test` in `launcher/src-tauri`.
+
+## Traps
+
+- **Shader cache impact.** A change to `crates/leonida-shader/`, `shaders/` or `crates/leonida-gpu/src/shader_cache.rs`,
+  or to what a pipeline's key is made of, makes every player translate or compile again. State `NONE`, `PARTIAL` or
+  `FULL` in the pull request ([docs/releases.md](docs/releases.md)). A new module of the translator that changes its
+  output is registered in `leonida_shader::sources()` (`crates/leonida-shader/src/lib.rs`), so a stale translation is
+  never reused.
+- **Compiled pipelines are kept per card and driver** (`crates/leonida-gpu/src/pipeline/blobs.rs`); keep that scoping
+  and its tests.
+- **Vendor workarounds stay gated** (`is_amd()`, `on_wine()`): what NVIDIA cards on Windows do must not change.
+- **The first start is required.** `leonida.exe run` makes the pipeline list before the title when it is due
+  (`apps/leonida/src/first_start.rs`); a change there decides how long every new player waits. Read
+  [docs/pipeline-recipes.md](docs/pipeline-recipes.md) first.
+- **New switches**: a new `LEONIDA_*` variable comes with its line in [docs/environment-variables.md](docs/environment-variables.md)
+  and a plan to make it the default or remove it.
+- **Public text**: the README and what players see call this version "version 2" or "V2".
+
+## Conventions
+
+- Python tools run with `python -I` and use only the standard library.
+- A text file a tool writes names its encoding and line ending (`encoding="utf-8", newline="\n"`), so the same
+  input gives the same bytes on every platform. `locales/*.json` stays valid UTF-8 JSON.
+- Format Rust with `cargo fmt` (the repository's [`rustfmt.toml`](rustfmt.toml)).
+- In the pull request, say that it was AI-assisted and which models were used, what you tested, and on which GPU and
+  driver. Have a separate, read-only reviewer go over the diff before opening or updating it.
