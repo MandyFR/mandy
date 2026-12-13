@@ -139,6 +139,70 @@ pub(crate) fn opt_rt_counters_card() -> bool {
     env_bool(&ON, "LEONIDA_OPT_RT_COUNTERS_CARD", "ray-tracing counters in the card's memory")
 }
 
+/// Whether D3D12 Memory Allocator's search of a heap of the placed
+/// textures' pools walks only its free lists that can hold the texture
+/// (`LEONIDA_TEXHEAP_NARROW_SEARCH`, `d3d12ma/D3D12MemAlloc.cpp`; off by
+/// default). The same piece is found: only lists that cannot hold it are
+/// left out.
+pub(crate) fn texheap_narrow_search() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_TEXHEAP_NARROW_SEARCH", "placed textures' heap search narrowed to the lists that fit")
+}
+
+/// Whether the device's answer to `GetResourceAllocationInfo` for a placed
+/// texture's description is kept and given again, and the texture's bytes
+/// taken from its placing instead of asked a second time
+/// (`LEONIDA_TEXHEAP_INFO_CACHE`, `d3d12ma/shim.cpp`; off by default).
+pub(crate) fn texheap_info_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_TEXHEAP_INFO_CACHE", "placed textures' allocation info kept by description")
+}
+
+/// Whether a read-only committed title texture is made not resident and
+/// handed to the paging queue, the host queues waiting for it on the card
+/// (`LEONIDA_ASYNC_RESIDENT`, `crate::pagein`; off by default).
+pub(crate) fn async_resident() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_ASYNC_RESIDENT", "read-only title textures made resident by the paging queue")
+}
+
+/// Whether the mip reads' transient buffers are blocks of power-of-two
+/// classes kept for later reads, not zeroed, made before the handles' lock
+/// (`LEONIDA_MIPS_READ_POOL`, `crate::mips`; off by default). The bytes no
+/// storage request brought are zeroed once all have landed.
+pub fn mips_read_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_MIPS_READ_POOL", "mip read buffers kept and reused")
+}
+
+/// Whether the logs of ended views and of host copy changes keep 262,144
+/// entries each instead of 16,384 and 4,096, read by direct index
+/// (`LEONIDA_STREAM_HISTORY`, `crate::descriptor::history_window`; off by
+/// default). A burst of releases that overflowed the short logs made the
+/// next heap pass look at every slot of the heap.
+pub(crate) fn stream_history() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_STREAM_HISTORY", "long logs of ended views and copy changes")
+}
+
+/// Whether the host copies of buffer objects and of title buffers up to
+/// 1 MiB are placed in 16 MiB heaps shared by many instead of each being
+/// committed on its own (`LEONIDA_SHADOW_SLABS`, `crate::ownedslab`; off by
+/// default).
+pub(crate) fn shadow_slabs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_SHADOW_SLABS", "small host copies placed in shared heaps")
+}
+
+/// Whether descriptor record readers use 4,096 hashed stripes and sleep on
+/// the stripe's word (`WaitOnAddress`) after 32 spins, instead of 64 stripes
+/// and 2,048 spins then 1 ms sleeps (`LEONIDA_DESCRIPTOR_READ_PARK`,
+/// `crate::descriptor::read_record`; off by default).
+pub(crate) fn descriptor_read_park() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_DESCRIPTOR_READ_PARK", "descriptor readers on 4,096 stripes, parked on the writer")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{flag_asked, flag_on};

@@ -58,6 +58,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   - Use **`series-s.cmd`** (not `series-x.cmd`).
   - Leave the streaming budget in the launcher (or `stream_budget` in the `F1` menu) at default: on cards under 10 GiB the streaming budget is already lowered to a third of the card's memory (`play.log`: `the title's pool budget lowered from ...`). Do not set it below that value: a starved budget can crash at `+0x2279daa` (section 3). Lower **Texture Detail** in `F10` instead.
   - Close VRAM-heavy background apps (web browsers, Wallpaper Engine, hardware-accelerated overlays).
+  - On 8 GB cards and smaller, leonida plans with 512 MB less than the system's budget by default (`LEONIDA_VRAM_MARGIN_MB`; `play.log`: `card memory margin: ...`). Its effect is not measured yet.
 
 ### D. `Error: no replacement shaders: none of these folders exists`
 - **Cause:** You ran `leonida.exe` outside the Leonida runtime folder. (A source build run from `target\release\` finds `target\shader-replace` on its own; with a custom `CARGO_TARGET_DIR`, set `LEONIDA_SHADER_REPLACE` to the repository's `target\shader-replace`.)

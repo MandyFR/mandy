@@ -174,7 +174,8 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 
 /// The pool budget to lower the title's to: the launch's own where it asked
 /// for one, else — on a card whose dedicated memory is under 10 GiB — a
-/// third of the smaller of that and the process's current card budget,
+/// third of the smaller of that and the process's current card budget
+/// (before a small card's margin, `crate::cardmem`, [`process_budget`]),
 /// else none (the title's stands). The classification is by the adapter's
 /// physical memory, not the process budget (which moves with other
 /// processes and `--card-budget`): a large card under pressure is not a
@@ -192,6 +193,14 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
         return 0;
     }
     (process_budget.min(physical) / 3) & !0xFFFF
+}
+
+/// The process's card budget [`auto_stream_budget`] goes by, in bytes (0:
+/// no figures): the budget before a small card's margin
+/// (`crate::cardmem::Figures::unplanned`), so the margin does not lower the
+/// title's automatic stream budget.
+fn process_budget(figures: Option<crate::cardmem::Figures>) -> u64 {
+    figures.map_or(0, |f| f.unplanned)
 }
 
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
@@ -214,7 +223,8 @@ fn budget_from(from: u8) -> &'static str {
 /// the place of the title's, with the category budgets lowered in its
 /// ratio. Where the launch asked for none and the adapter's dedicated
 /// memory is under 10 GiB, a third of the smaller of that and the
-/// process's card budget is asked for instead ([`auto_stream_budget`]).
+/// process's card budget (before a small card's margin) is asked for
+/// instead ([`auto_stream_budget`]).
 ///
 /// The title's budgets are constants its graphics init sets by the console
 /// it sees (`xmem_set_stream_budgets`: the pool's and one for each
@@ -238,7 +248,7 @@ fn lower_budget() {
     let from = if asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
-    let process = crate::cardmem::figures().map_or(0, |f| f.budget);
+    let process = process_budget(crate::cardmem::figures());
     let asked = auto_stream_budget(asked, process, physical);
     if asked == 0 {
         return;
@@ -1349,6 +1359,28 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 0, 0), 0);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+    }
+
+    #[test]
+    fn the_automatic_stream_budget_goes_by_the_budget_before_a_small_cards_margin() {
+        const MIB: u64 = 1 << 20;
+        // An 8 GB card's figures with 512 MB of margin: 7,300 MB, not the
+        // planned 6,788.
+        let small = crate::cardmem::Figures {
+            budget: 6788 * MIB,
+            unplanned: 7300 * MIB,
+            system: 7300 * MIB,
+            margin: 512 * MIB,
+            used: 0,
+        };
+        assert_eq!(process_budget(Some(small)), 7300 * MIB);
+        assert_eq!(process_budget(None), 0);
+        // So the title's pool budget is a third of 7,300 MB, as before the
+        // margin.
+        assert_eq!(
+            auto_stream_budget(0, process_budget(Some(small)), 8 << 30),
+            ((7300 * MIB) / 3) & !0xFFFF
+        );
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {

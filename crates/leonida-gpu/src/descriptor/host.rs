@@ -3632,6 +3632,9 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                 {
                     return None;
                 }
+                // A list already sent may read the slot: a texture still
+                // paged in (`LEONIDA_ASYNC_RESIDENT`) is waited for first.
+                crate::pagein::settle(texture);
                 // SAFETY: a live texture and a slot of our heap.
                 unsafe {
                     device.CreateShaderResourceView(
@@ -3699,6 +3702,9 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             {
                 return None;
             }
+            // (Unordered textures are made resident at their creation; kept
+            // in step with the shader view above all the same.)
+            crate::pagein::settle(texture);
             // SAFETY: a live texture and a slot of our heap.
             unsafe {
                 device.CreateUnorderedAccessView(

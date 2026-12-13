@@ -31,7 +31,20 @@ The configuration, folders and switches are described under [`docs/`](docs/).
 - **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GPL-3.0), by skuza: the desktop launcher in
   `launcher/` comes from its `v0.4.13` launcher, renamed and put in Mandy's look. Its fonts (Archivo) are under
   the SIL Open Font License, kept beside them (`launcher/src/assets/fonts/OFL.txt`). The launcher's monospace font,
-  JetBrains Mono, is under the same license (`launcher/src/assets/fonts/OFL-JetBrainsMono.txt`).
+  JetBrains Mono, is under the same license (`launcher/src/assets/fonts/OFL-JetBrainsMono.txt`). Its `v0.6.1`
+  (`a3afc7a`, itself adapting work by iPixzl, `ba78cbc` and `a0267cf`) is the source of four switches, adapted,
+  off by default: the narrowed heap search and the allocation-info cache of the placed textures' allocator
+  (`LEONIDA_TEXHEAP_NARROW_SEARCH`, `LEONIDA_TEXHEAP_INFO_CACHE`), the asynchronous residency of read-only textures
+  (`LEONIDA_ASYNC_RESIDENT`, `crates/leonida-gpu/src/pagein.rs`) and the kept mip read buffers with their storage
+  queue change (`LEONIDA_MIPS_READ_POOL`). Its `v0.6.2` (`bc10254`, GPL-3.0-or-later, itself adapting work by
+  s3lverd and qwe4559999) is the source of three more, off by default: the longer logs of ended views and copy
+  changes (`LEONIDA_STREAM_HISTORY`), the small host copies placed in shared heaps (`LEONIDA_SHADOW_SLABS`,
+  `crates/leonida-gpu/src/ownedslab.rs`) and the descriptor readers' 4,096 stripes with parking
+  (`LEONIDA_DESCRIPTOR_READ_PARK`). Taken nearly as written there: the logs' index window (`history_window`), the
+  bounded look back of one view (`met_in_long`, its `met_in`), the stripe constants and hashing, the last writer's
+  wake (`Writing::drop`), `wait_for_writer` and most of these switches' tests. Written here: the switch gate of
+  each, the three sets of shared heaps (one per kind of copy, with their bounds and residency priority) and the
+  CPU-time line (`crates/leonida-gpu/src/stallcost.rs`).
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a

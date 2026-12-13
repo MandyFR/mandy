@@ -590,14 +590,22 @@ impl Hosted {
             .get_or_init(|| {
                 let _zone = leonida_tracy::zone!("texture events: a host texture for the placement");
                 let host = crate::host::host()?;
-                let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
+                let Some((texture, placed)) = crate::resource::placed_host_texture(&self.title) else {
                     NOT_MADE.fetch_add(1, Relaxed);
                     return None;
                 };
                 // SAFETY: plain queries on a live resource and device.
                 let (made, bytes) = unsafe {
                     let made = texture.GetDesc();
-                    (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
+                    // With `LEONIDA_TEXHEAP_INFO_CACHE`: the bytes of its piece,
+                    // the device's answer for the description it was placed
+                    // with (`made`), not asked again.
+                    let bytes = if crate::perf_flags::texheap_info_cache() && placed != 0 {
+                        placed
+                    } else {
+                        host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes
+                    };
+                    (made, bytes)
                 };
                 // What the footprints go by ([`footprints`]).
                 let d = &self.desc;
