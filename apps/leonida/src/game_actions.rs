@@ -1224,7 +1224,17 @@ impl Game {
                     return Err(why);
                 }
                 // SAFETY: forwarded from this function's contract.
-                let (requested, asked) = unsafe { self.ask_for_model(key) };
+                let (requested, asked) = match unsafe { self.ask_for_model(key) } {
+                    Ok(asked) => asked,
+                    Err(why) => {
+                        // Taken, not done: the next vehicle read is the one there was, the placing ends now.
+                        let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+                        spawned.pending = spawned.pending.saturating_sub(1);
+                        drop(spawned);
+                        placed::made_nothing(key);
+                        return Err(format!("vehicle {key:#018x}: {why}"));
+                    }
+                };
                 SPAWN_WAITS
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1307,12 +1317,15 @@ impl Game {
     }
 
     /// Asks the title to stream the model of `key` (REQUEST_MODEL); whether it was asked, and a line for the log.
-    /// IS_MODEL_IN_CDIMAGE and IS_MODEL_A_VEHICLE, when found, are looked at first: a key they do not know spawns at
-    /// once, as before (not refused: that they take the spawn's key is not checked).
+    /// IS_MODEL_IN_CDIMAGE and IS_MODEL_A_VEHICLE, when found, are looked at first: a key either says no to is not
+    /// spawned (the error), as the title's spawn, called with a model it does not load, waits for it on this thread
+    /// ([`SpawnStep::GiveUp`]). They take the same model argument as REQUEST_MODEL and HAS_MODEL_LOADED, which
+    /// answered for the spawn's key in every run; neither ever said no to a key the menu or a script asked for (the
+    /// three models spawned through the wait by 13/12/2026).
     ///
     /// # Safety
     /// On the title's thread, from the deferred call.
-    unsafe fn ask_for_model(&self, key: u64) -> (bool, String) {
+    unsafe fn ask_for_model(&self, key: u64) -> Result<(bool, String), String> {
         for (hash, name) in [
             (IS_MODEL_IN_CDIMAGE, "IS_MODEL_IN_CDIMAGE"),
             (IS_MODEL_A_VEHICLE, "IS_MODEL_A_VEHICLE"),
@@ -1324,14 +1337,13 @@ impl Game {
             if let Ok(out) = unsafe { self.native(hash, &[key]) }
                 && out[0] as u32 == 0
             {
-                return (
-                    false,
-                    format!("{name} says no: spawned at once, without waiting for the model"),
-                );
+                return Err(format!(
+                    "{name} says no: not spawned (the title's spawn would wait for a model it does not load)"
+                ));
             }
         }
         // SAFETY: as above; REQUEST_MODEL takes a model and a flag.
-        match unsafe { self.native(REQUEST_MODEL, &[key, 0]) } {
+        Ok(match unsafe { self.native(REQUEST_MODEL, &[key, 0]) } {
             Ok(_) if self.natives.find(HAS_MODEL_LOADED).is_some() => (
                 true,
                 format!(
@@ -1347,7 +1359,7 @@ impl Game {
                 false,
                 format!("{why}: spawned at once, without waiting for the model"),
             ),
-        }
+        })
     }
 
     /// Spawns the waiting vehicles whose model is loaded, or that waited long enough, in the order asked, and gives
