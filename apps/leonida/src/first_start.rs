@@ -208,7 +208,16 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let due = due_now(&text, &id, || !blobs || steps.kept(&pipelines, &identity));
     // Leonida (this base): the list made, pipelines the game met since that no precompile made make it due.
-    let met = if due == Due::Done { met_due(&pipelines, &text, &id, &identity) } else { None };
+    // Leonida (this base): and pipelines that ended a precompile's process once ([`suspects_due`]), which the game keeps
+    // out until a precompile makes them again; counted with those met, as pipelines the game met not made yet.
+    let met = if due == Due::Done {
+        match (met_due(&pipelines, &text, &id, &identity), suspects_due(&pipelines, &identity)) {
+            (None, None) => None,
+            (met, suspects) => Some(met.unwrap_or(0) + suspects.unwrap_or(0)),
+        }
+    } else {
+        None
+    };
     match (due, met) {
         (Due::Done, None) => {
             say!("{NOTHING_DUE} ({} ms)", began.elapsed().as_millis());
@@ -293,6 +302,26 @@ fn met_due(pipelines: &Path, note: &str, id: &str, fingerprint: &str) -> Option<
         .filter(|key| !done.contains(key.as_str()) && !bad.contains(key.as_str()))
         .count();
     (unmade > 0).then_some(unmade)
+}
+
+/// Leonida (this base): how many pipelines `warm-suspect.txt` in `pipelines` lists (they ended a precompile's process
+/// once, `warm::blamer`) that no precompile has made since for `fingerprint` and that `warm-bad.txt` does not list:
+/// the game keeps them out, and the next precompile makes them again (out of the list once made, out for good if one
+/// ends a process again). `None` when there is none; cheap without the file, the usual case.
+fn suspects_due(pipelines: &Path, fingerprint: &str) -> Option<usize> {
+    use leonida_hle::known_pipelines as known;
+    let text = std::fs::read_to_string(pipelines.join(known::SUSPECT_FILE)).ok()?;
+    let bad_fp = known::bad_fp_on().then_some(fingerprint);
+    let suspects = crate::warm::bad_listed(&text, bad_fp);
+    if suspects.is_empty() {
+        return None;
+    }
+    let bad = std::fs::read_to_string(pipelines.join(known::BAD_FILE)).unwrap_or_default();
+    let bad = crate::warm::bad_listed(&bad, bad_fp);
+    let done = std::fs::read_to_string(pipelines.join("warm-done.txt")).unwrap_or_default();
+    let done = crate::warm::marked(&done, &crate::warm::driver_mark(fingerprint));
+    let due = suspects.iter().filter(|key| !bad.contains(*key) && !done.contains(*key)).count();
+    (due > 0).then_some(due)
 }
 
 /// Leonida (this base): the bytes of the book and of the learned list the last precompile of the list `id` went
@@ -846,6 +875,27 @@ mod tests {
         assert_eq!(met_due(&dir, &format!("seen L-y {book} {learned}\n"), "L-x", fp), Some(1), "another list's");
         meet(&dir, LEARNED, &[0xcd]);
         assert_eq!(met_due(&dir, &seen, "L-x", fp), Some(1), "learned another since");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Leonida (this base): a pipeline that ended a precompile's process once (`warm-suspect.txt`) makes a start with
+    /// the list made due until a precompile made it for this fingerprint or put it in `warm-bad.txt`; nothing without
+    /// the file, nor with an interrupt's line alone.
+    #[test]
+    fn a_pipeline_that_ended_a_process_once_makes_the_start_due() {
+        let dir = met_dir("suspect");
+        let (fp, a, b) = ("00000000000000aa", "ab".repeat(16), "cd".repeat(16));
+        assert_eq!(suspects_due(&dir, fp), None, "no file");
+        let suspect = dir.join("warm-suspect.txt");
+        std::fs::write(&suspect, format!("{a} exit code: 0xc000013a\n")).unwrap();
+        assert_eq!(suspects_due(&dir, fp), None, "an interrupt's line");
+        std::fs::write(&suspect, format!("{a} exit code: 0xffffffff\n{b} hung for 180 s\n")).unwrap();
+        assert_eq!(suspects_due(&dir, fp), Some(2));
+        std::fs::write(dir.join("warm-done.txt"), format!("{} {a}\n", crate::warm::driver_mark(fp))).unwrap();
+        assert_eq!(suspects_due(&dir, fp), Some(1), "one made for this fingerprint");
+        assert_eq!(suspects_due(&dir, "00000000000000bb"), Some(2), "made for another one only");
+        std::fs::write(dir.join("warm-bad.txt"), format!("{b} exit code: 0xc0000005\n")).unwrap();
+        assert_eq!(suspects_due(&dir, fp), None, "the other out for good");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

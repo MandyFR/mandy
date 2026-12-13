@@ -11,7 +11,8 @@
 //! compiled when a draw wants it. Making all of them in the running title
 //! (`LEONIDA_EARLY_ALL=1`) ended it inside the driver's compiler; made here,
 //! a compiler that crashes or hangs ends a child process, costs that pipeline
-//! alone and is named in `warm-bad.txt`.
+//! alone and is named in `warm-suspect.txt`, then in `warm-bad.txt` if it
+//! ends a process again ([`SUSPECT_FILE`]).
 //!
 //! Two files beside the library, both only ever added to (a torn end is cut
 //! off): `known-shaders.bin` (stage, hash, length, container) and
@@ -563,6 +564,27 @@ pub fn bad_why(line: &str) -> &str {
     let why = after_word(line);
     let why = if why.starts_with("fp=") { after_word(why) } else { why };
     why.trim_end()
+}
+
+/// The pipelines out for good, beside the pipeline library: each ended a precompile's process twice, in two
+/// precompiles (`leonida warm`); the game never makes one (`guard`).
+pub const BAD_FILE: &str = "warm-bad.txt";
+
+/// The pipelines that ended a precompile's process once, beside [`BAD_FILE`] and in its line form: the game keeps
+/// them out as it does [`BAD_FILE`]'s, and the next precompile makes them again. Made, a pipeline leaves this list;
+/// ended a process again, it goes to [`BAD_FILE`]. A process ended from outside (Task Manager, `Stop-Process`, a bench
+/// that ends the game, the game itself ended) cannot be told from a crash of the driver's compiler by its exit code:
+/// one such end no longer keeps a pipeline out for good.
+pub const SUSPECT_FILE: &str = "warm-suspect.txt";
+
+/// The first line of a [`BAD_FILE`] written under two strikes ([`SUSPECT_FILE`]). A file without it was written by
+/// an earlier build, which listed a pipeline at its first end of a process: the precompile moves its lines to
+/// [`SUSPECT_FILE`] once, so each is tried once more.
+pub const TWO_STRIKES: &str = "# two strikes: a pipeline listed here ended a precompile's process twice (warm-suspect.txt: once)";
+
+/// Whether `text`, a [`BAD_FILE`], was written under two strikes ([`TWO_STRIKES`]).
+pub fn two_strikes(text: &str) -> bool {
+    text.lines().any(|line| line.trim_end() == TWO_STRIKES)
 }
 
 /// How a process ends that was interrupted: STATUS_CONTROL_C_EXIT (Ctrl+C or Ctrl+Break in its
@@ -1119,6 +1141,20 @@ mod tests {
         assert_eq!(bad_keys(&text, fp), HashSet::from([b, d]));
         // The older form `<fingerprint> <key>` gives no reason: out as before.
         assert_eq!(bad_keys(&format!("{fp} {a}\n"), fp), HashSet::from([a]));
+    }
+
+    /// A `warm-bad.txt` is of two strikes when its header line is in it (spaces after it allowed); an earlier
+    /// build's file, empty or of lines alone, is not. The header is a comment: it keeps no pipeline out.
+    #[test]
+    fn a_bad_list_of_two_strikes_is_told_by_its_header() {
+        let a = "0123456789abcdef0123456789abcdef";
+        assert!(two_strikes(&format!("{TWO_STRIKES}\n")));
+        assert!(two_strikes(&format!("{TWO_STRIKES}  \r\n{a} exit code: 0xc0000005\n")));
+        assert!(!two_strikes(""));
+        assert!(!two_strikes(&format!("{a} exit code: 0xc0000005\n")));
+        assert!(!two_strikes("# two strikes\n"));
+        assert!(TWO_STRIKES.starts_with('#'));
+        assert!(bad_keys(&format!("{TWO_STRIKES}\n"), "00000000000000aa").is_empty());
     }
 
     /// The book is cut only at the end of what was read: a file that cannot
