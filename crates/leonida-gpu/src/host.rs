@@ -7773,6 +7773,13 @@ fn late_line(frames: f64) {
              legacy barrier calls and ends an open render pass)",
             c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11],
         );
+        let u: Vec<f64> = CONSTANTS_UAV_BARRIERS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        tracing::debug!(
+            "  UAV barriers ahead of those copies, a frame: {:.1} on every resource, {:.1} on the source buffer alone \
+             (LEONIDA_UAV_BARRIER_SCOPED)",
+            u[0],
+            u[1],
+        );
         let w: Vec<f64> = WIDE_REFRESH.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64).collect();
         let lw: Vec<f64> = crate::watch::LOCK_WAITS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64).collect();
         tracing::debug!(
@@ -13212,17 +13219,25 @@ impl HostList {
         let constants = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
             | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
             | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        // What shaders of this list wrote to the copy before, first: behind
+        // every unordered write of the list, or with
+        // `LEONIDA_UAV_BARRIER_SCOPED` behind those to the copy's buffer
+        // alone where no other resource shows its bytes
+        // (`Shadow::bytes_shared`, [`constants_uav_scope`]).
+        let scope = constants_uav_scope(crate::perf_flags::uav_barrier_scoped(), shadow.bytes_shared());
+        CONSTANTS_UAV_BARRIERS[scope as usize].fetch_add(1, Ordering::Relaxed);
+        let uav = uav_barrier_on(match scope {
+            UavScope::Every => None,
+            UavScope::Source => Some(&shadow.buffer),
+        });
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
             if *readable {
-                self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST), uav]);
+            } else {
+                self.list.ResourceBarrier(&[uav]);
             }
-            // What shaders of this list wrote to the copy before, first.
-            self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                ..Default::default()
-            }]);
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             *readable = true;
@@ -19156,6 +19171,242 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
     }
     text
+}
+
+/// A UAV barrier: every unordered access to `resource` recorded before it
+/// is done before any access after it, or with `None` every unordered
+/// access to any resource.
+pub(crate) fn uav_barrier_on(resource: Option<&ID3D12Resource>) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: a borrowed pointer; the barrier never releases it.
+                pResource: std::mem::ManuallyDrop::new(resource.map(|r| unsafe { std::mem::transmute_copy(r) })),
+            }),
+        },
+    }
+}
+
+/// What the UAV barrier ahead of a draw's constants copied on the card
+/// names (`HostList::card_constants_at`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UavScope {
+    /// Every resource: every unordered write of the list so far is done.
+    Every = 0,
+    /// The buffer the bytes are copied from alone.
+    Source = 1,
+}
+
+/// The barrier's scope ahead of a constants copy from a host copy:
+/// [`UavScope::Source`] only when asked (`scoped`,
+/// `LEONIDA_UAV_BARRIER_SCOPED`) and when no resource other than the
+/// copy's buffer may show its bytes to a shader that writes them
+/// (`bytes_shared`, `crate::shadow::Shadow::bytes_shared`). D3D12 orders
+/// by a UAV barrier on a resource only the unordered accesses made
+/// through that resource; a write through another resource over the same
+/// memory (the alias pool's members) needs the barrier on every resource.
+pub(crate) fn constants_uav_scope(scoped: bool, bytes_shared: bool) -> UavScope {
+    if scoped && !bytes_shared { UavScope::Source } else { UavScope::Every }
+}
+
+/// UAV barriers recorded ahead of a draw's constants copied on the card, by
+/// [`UavScope`]: on every resource, on the source buffer alone.
+pub(crate) static CONSTANTS_UAV_BARRIERS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(test)]
+mod constants_uav_scope_tests {
+    //! A model of a host list's unordered writes, UAV barriers and the
+    //! constants copies of `HostList::card_constants_at`, with D3D12's
+    //! rule for a UAV barrier: it orders the unordered accesses recorded
+    //! before it through the resource it names, or through every resource
+    //! when it names none. A copy reads memory; every write recorded
+    //! before it to any byte of that memory, through any resource, must
+    //! be ordered before it, or the copy may read stale bytes.
+
+    use super::{UavScope, constants_uav_scope, uav_barrier_on};
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER_TYPE_UAV;
+
+    /// A resource: the memory it shows (`[start, end)` of one heap), and
+    /// whether it is placed in the alias pool, where it may overlap others
+    /// (as `Shadow::bytes_shared` says of a host copy).
+    #[derive(Clone, Copy)]
+    struct Res {
+        heap: u32,
+        start: u64,
+        end: u64,
+        in_pool: bool,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Op {
+        /// A shader's unordered write through resource `res`, bytes
+        /// `[from, to)` of it.
+        Write { res: usize, from: u64, to: u64 },
+        /// A UAV barrier on one resource, or on every one.
+        Barrier(Option<usize>),
+        /// A constants copy reading `[from, to)` of resource `res`.
+        Read { res: usize, from: u64, to: u64 },
+    }
+
+    fn overlap(a: &Res, a_from: u64, a_to: u64, b: &Res, b_from: u64, b_to: u64) -> bool {
+        a.heap == b.heap && a.start + a_from < b.start + b_to && b.start + b_from < a.start + a_to
+    }
+
+    /// The reads (index in `ops`) a write before them reaches unordered.
+    fn uncovered(resources: &[Res], ops: &[Op]) -> Vec<usize> {
+        let mut bad = Vec::new();
+        for (j, op) in ops.iter().enumerate() {
+            let Op::Read { res: r, from: rf, to: rt } = *op else { continue };
+            for (i, w) in ops[..j].iter().enumerate() {
+                let Op::Write { res: wr, from: wf, to: wt } = *w else { continue };
+                if !overlap(&resources[wr], wf, wt, &resources[r], rf, rt) {
+                    continue;
+                }
+                let ordered = ops[i + 1..j]
+                    .iter()
+                    .any(|b| matches!(b, Op::Barrier(None)) || matches!(b, Op::Barrier(Some(x)) if *x == wr));
+                if !ordered {
+                    bad.push(j);
+                }
+            }
+        }
+        bad
+    }
+
+    /// A small deterministic generator (no crate for it here).
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self, below: u64) -> u64 {
+            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) % below
+        }
+    }
+
+    /// Resources as the layer places them: committed buffers (a heap each),
+    /// buffers placed with others in a shared heap at ranges never placed
+    /// twice, and alias-pool members of one heap that overlap one another
+    /// (buffers and textures alike).
+    fn placements(rng: &mut Lcg) -> Vec<Res> {
+        let mut resources = Vec::new();
+        let mut heap = 0;
+        for _ in 0..3 {
+            heap += 1;
+            resources.push(Res { heap, start: 0, end: 4096, in_pool: false });
+        }
+        heap += 1;
+        let mut at = 0;
+        for _ in 0..3 {
+            let len = 256 * (1 + rng.next(8));
+            resources.push(Res { heap, start: at, end: at + len, in_pool: false });
+            at += len;
+        }
+        heap += 1;
+        for _ in 0..4 {
+            let start = 256 * rng.next(8);
+            let len = 256 * (1 + rng.next(8));
+            resources.push(Res { heap, start, end: start + len, in_pool: true });
+        }
+        resources
+    }
+
+    /// A list of writes and constants copies, each copy behind the barrier
+    /// `card_constants_at` records for it.
+    fn list(rng: &mut Lcg, resources: &[Res], scope: impl Fn(&Res) -> UavScope) -> Vec<Op> {
+        let mut ops = Vec::new();
+        for _ in 0..24 {
+            let res = rng.next(resources.len() as u64) as usize;
+            let size = resources[res].end - resources[res].start;
+            let from = rng.next(size / 16) * 16;
+            let to = (from + 16 * (1 + rng.next(16))).min(size);
+            if rng.next(2) == 0 {
+                ops.push(Op::Write { res, from, to });
+            } else {
+                ops.push(Op::Barrier(match scope(&resources[res]) {
+                    UavScope::Every => None,
+                    UavScope::Source => Some(res),
+                }));
+                ops.push(Op::Read { res, from, to });
+            }
+        }
+        ops
+    }
+
+    /// Placements as the model makes them: only alias-pool members overlap
+    /// another resource, what `Shadow::bytes_shared` relies on.
+    #[test]
+    fn only_pool_members_overlap() {
+        let mut rng = Lcg(7);
+        for _ in 0..200 {
+            let resources = placements(&mut rng);
+            for (a, ra) in resources.iter().enumerate() {
+                for (b, rb) in resources.iter().enumerate() {
+                    if a != b && overlap(ra, 0, ra.end - ra.start, rb, 0, rb.end - rb.start) {
+                        assert!(ra.in_pool && rb.in_pool, "resources {a} and {b} overlap outside the pool");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every write a constants copy reads stays ordered before it, with the
+    /// switch off and on.
+    #[test]
+    fn every_write_read_by_a_copy_is_ordered() {
+        for scoped in [false, true] {
+            let mut rng = Lcg(0x5EED);
+            for round in 0..2_000 {
+                let resources = placements(&mut rng);
+                let ops = list(&mut rng, &resources, |r| constants_uav_scope(scoped, r.in_pool));
+                let bad = uncovered(&resources, &ops);
+                assert!(bad.is_empty(), "scoped {scoped}, round {round}: reads {bad:?} unordered");
+            }
+        }
+    }
+
+    /// Without the pool's exception the model finds the stale read: a
+    /// texture of the pool written over the bytes a copy reads through
+    /// another member. The rule's exception is what keeps it ordered.
+    #[test]
+    fn a_pool_member_needs_the_barrier_on_every_resource() {
+        let resources = [
+            Res { heap: 1, start: 0, end: 1024, in_pool: true },
+            Res { heap: 1, start: 512, end: 2048, in_pool: true },
+        ];
+        let read = |scope: UavScope| {
+            vec![
+                Op::Write { res: 1, from: 0, to: 64 },
+                Op::Barrier(match scope {
+                    UavScope::Every => None,
+                    UavScope::Source => Some(0),
+                }),
+                Op::Read { res: 0, from: 512, to: 768 },
+            ]
+        };
+        assert_eq!(uncovered(&resources, &read(UavScope::Source)), vec![2]);
+        assert!(uncovered(&resources, &read(constants_uav_scope(true, true))).is_empty());
+    }
+
+    /// The scope asked for and the copy's memory.
+    #[test]
+    fn scope_follows_switch_and_shared_bytes() {
+        assert_eq!(constants_uav_scope(false, false), UavScope::Every);
+        assert_eq!(constants_uav_scope(false, true), UavScope::Every);
+        assert_eq!(constants_uav_scope(true, true), UavScope::Every);
+        assert_eq!(constants_uav_scope(true, false), UavScope::Source);
+    }
+
+    /// With no resource the barrier is the one recorded before the switch:
+    /// a UAV barrier naming none.
+    #[test]
+    fn barrier_on_no_resource_names_none() {
+        let b = uav_barrier_on(None);
+        assert_eq!(b.Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
+        // SAFETY: the union member the type says.
+        assert!(unsafe { b.Anonymous.UAV.pResource.is_none() });
+    }
 }
 
 pub(crate) fn transition(

@@ -203,6 +203,17 @@ pub(crate) fn descriptor_read_park() -> bool {
     env_asked(&ON, "LEONIDA_DESCRIPTOR_READ_PARK", "descriptor readers on 4,096 stripes, parked on the writer")
 }
 
+/// Whether the barrier ahead of a draw's constants copied on the card
+/// (`HostList::card_constants_at`) waits only for the unordered writes to the
+/// buffer the bytes are copied from, instead of every unordered write of
+/// the list (`LEONIDA_UAV_BARRIER_SCOPED`; off by default). A copy whose
+/// bytes another resource may also show (the alias pool,
+/// `crate::poolheap`) keeps the barrier on every resource either way.
+pub(crate) fn uav_barrier_scoped() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_UAV_BARRIER_SCOPED", "constants copies behind a barrier on their source alone")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{flag_asked, flag_on};

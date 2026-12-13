@@ -146,6 +146,11 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// Of a copy of memory the GPU owns: `buffer` is placed in the title's
+    /// alias pool (`crate::poolheap`), where other resources of the pool
+    /// (textures among them) may lie over the same bytes
+    /// ([`Shadow::bytes_shared`]).
+    in_pool: bool,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -2023,6 +2028,7 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            in_pool: false,
         }
     }
 
@@ -2070,6 +2076,7 @@ impl Shadow {
             }
             buffer
         });
+        let in_pool = pooled.is_some();
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
         // committed buffer is.
         let mut slab = None;
@@ -2093,6 +2100,7 @@ impl Shadow {
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
+        shadow.in_pool = in_pool;
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -2111,6 +2119,25 @@ impl Shadow {
             "host copy: of memory the GPU owns, made in the card's memory"
         );
         Some(shadow)
+    }
+
+    /// Whether a resource other than `buffer` may show the buffer's bytes
+    /// to a shader that writes them: only a copy placed in the title's
+    /// alias pool, where the pool's other members, textures among them,
+    /// lie over the bytes they share pages with (`crate::poolheap`).
+    ///
+    /// Every other copy's bytes are written on the card through `buffer`
+    /// alone: a committed buffer has memory of its own; a copy placed with
+    /// others (`crate::ownedslab`) has a range no other is placed in; the
+    /// buffers placed over the fed heap's lines ([`Shadow::on_element`])
+    /// are made for shader views only, never unordered ones
+    /// (`crate::descriptor::host` `buffer_uav` makes those on `buffer`);
+    /// a piece's memory is in one buffer of pieces at a time
+    /// (`crate::sparse`). So a UAV barrier on `buffer` orders every
+    /// shader write of those bytes, which `HostList::card_constants_at`
+    /// relies on with `LEONIDA_UAV_BARRIER_SCOPED`.
+    pub(crate) fn bytes_shared(&self) -> bool {
+        self.in_pool
     }
 
     /// Whether the memory is the GPU's (`crate::regions::owned`): the
