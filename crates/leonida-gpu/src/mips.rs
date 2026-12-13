@@ -2102,10 +2102,13 @@ pub(crate) fn submission() {
 // subresource copied on the card into it, and the handles that show it
 // exchanged to it as a change's completion exchanges them ([`exchange`]:
 // the copy goes ahead of the submission whose drain has it, and the slots
-// showing the handles are made again after it). The kept textures in those
-// heaps are dropped: nothing shows them. A heap left empty goes back to the
-// system (D3D12 Memory Allocator frees an empty heap while the process is
-// past its budget, or when another is empty).
+// showing the handles are made again after it). A pass moves only within
+// the free space the fuller heaps have (the listing's `room`): none, no
+// pass. The kept textures of a heap a texture was moved out of in the pass
+// are dropped then (nothing shows them); those of a heap nothing could
+// leave stay kept. A heap left empty goes back to the system (D3D12 Memory
+// Allocator frees an empty heap while the process is past its budget, or
+// when another is empty).
 //
 // The copy is of the same texture, byte for byte, and what a slot shows
 // changes only after it: the picture is the same. What moves: a texture
@@ -2182,8 +2185,9 @@ fn compact_pressed(mode: Compact, figures: Option<(u64, u64, u64)>) -> bool {
 /// The frame of the last pass, plus one.
 static COMPACT_FRAME: AtomicU64 = AtomicU64::new(0);
 /// Since the start: passes, textures moved, their bytes, kept textures
-/// dropped from sparse heaps, moves refused for room.
-static COMPACTED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// dropped from sparse heaps, moves refused for room, passes not made for
+/// no free space in fuller heaps.
+static COMPACTED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// A pass of the compaction, at most once a frame, where its switch and the
 /// card's figures ask for one. Never waits for the handles' lock.
@@ -2200,11 +2204,62 @@ fn compaction() {
     if !compact_pressed(mode, figures) {
         return;
     }
-    let Some((sparse, _room)) = crate::texheap::sparse(COMPACT_HEAPS) else { return };
+    let Some((sparse, room)) = crate::texheap::sparse(COMPACT_HEAPS) else { return };
+    if room == 0 {
+        COMPACTED[5].fetch_add(1, Relaxed);
+        return;
+    }
     let Ok(mut guard) = MIPS.try_lock() else { return };
     let Some(m) = guard.as_mut() else { return };
     COMPACTED[0].fetch_add(1, Relaxed);
-    compact(m, &sparse);
+    compact(m, &sparse, room);
+}
+
+/// What a pass may still move: the free bytes of the fuller heaps (the
+/// listing's `room`), and the pass's caps ([`COMPACT_BYTES`],
+/// [`COMPACT_TEXTURES`], [`COMPACT_REFUSED`]).
+#[derive(Debug)]
+struct PassBudget {
+    room: u64,
+    bytes: u64,
+    moved: usize,
+    refused: u32,
+}
+
+impl PassBudget {
+    fn new(room: u64) -> PassBudget {
+        PassBudget { room, bytes: 0, moved: 0, refused: 0 }
+    }
+
+    /// Nothing more to move: no room left, or a cap reached.
+    fn done(&self) -> bool {
+        self.room == 0 || self.moved >= COMPACT_TEXTURES || self.bytes >= COMPACT_BYTES || self.refused >= COMPACT_REFUSED
+    }
+
+    /// Whether a texture of `bytes` fits in the room left (a smaller one
+    /// after it may still).
+    fn fits(&self, bytes: u64) -> bool {
+        bytes <= self.room
+    }
+
+    /// A texture of `bytes` moved into a fuller heap.
+    fn moved(&mut self, bytes: u64) {
+        self.room = self.room.saturating_sub(bytes);
+        self.bytes += bytes;
+        self.moved += 1;
+    }
+
+    /// A move the allocator refused (no place for it in a fuller heap).
+    fn refused(&mut self) {
+        self.refused += 1;
+    }
+}
+
+/// Whether a pass drops the kept textures of `heap`: only where a texture
+/// was moved out of it in the pass (`moved_from`), so a heap nothing could
+/// leave keeps them.
+fn drops_kept_of(moved_from: &std::collections::HashSet<u64>, heap: u64) -> bool {
+    heap != 0 && moved_from.contains(&heap)
 }
 
 /// The subresources of a texture of `desc` with one plane; none for a
@@ -2244,12 +2299,10 @@ struct Moving {
 /// One pass: the kept textures in the `sparse` heaps (the emptiest first)
 /// leave the store, and the textures shown there move, the emptiest heap's
 /// first (comment above).
-fn compact(m: &mut Mips, sparse: &[u64]) {
+fn compact(m: &mut Mips, sparse: &[u64], room: u64) {
     let Some(host) = crate::host::host() else { return };
     let rank = |heap: u64| if heap == 0 { None } else { sparse.iter().position(|&h| h == heap) };
     let frame = crate::frame::current();
-    let dropped = m.store.drop_kept_where(frame, |s| rank(s.hosted.heap()).is_some());
-    COMPACTED[3].fetch_add(dropped, Relaxed);
     let mut moving: HashMap<*const Hosted, Moving> = HashMap::new();
     let mut blocked: std::collections::HashSet<*const Hosted> = std::collections::HashSet::new();
     for (index, slot) in m.slots.iter().enumerate() {
@@ -2273,12 +2326,17 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
         .map(|(_, g)| g)
         .collect();
     order.sort_by_key(|g| g.rank);
-    let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);
+    let mut budget = PassBudget::new(room);
+    let mut moved_from = std::collections::HashSet::new();
     for g in order {
-        if moved >= COMPACT_TEXTURES || bytes >= COMPACT_BYTES || refused >= COMPACT_REFUSED {
+        if budget.done() {
             break;
         }
         let Some(old) = g.hosted.made() else { continue };
+        if !g.hosted.bytes().is_some_and(|b| budget.fits(b)) {
+            continue;
+        }
+        let from = g.hosted.heap();
         let Some(count) = single_plane_subresources(g.hosted.desc()) else { continue };
         // Every handle's shown levels, before anything is placed.
         let shown: Vec<(u64, u32, Arc<Shape>)> = g
@@ -2294,7 +2352,7 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
             continue;
         }
         let Some((texture, size)) = crate::texheap::relocate(host, old) else {
-            refused += 1;
+            budget.refused();
             COMPACTED[4].fetch_add(1, Relaxed);
             continue;
         };
@@ -2312,11 +2370,15 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
         {
             s.hosted = new;
         }
-        moved += 1;
-        bytes += size;
+        budget.moved(size);
+        moved_from.insert(from);
     }
-    COMPACTED[1].fetch_add(moved as u64, Relaxed);
-    COMPACTED[2].fetch_add(bytes, Relaxed);
+    COMPACTED[1].fetch_add(budget.moved as u64, Relaxed);
+    COMPACTED[2].fetch_add(budget.bytes, Relaxed);
+    if !moved_from.is_empty() {
+        let dropped = m.store.drop_kept_where(frame, |s| drops_kept_of(&moved_from, s.hosted.heap()));
+        COMPACTED[3].fetch_add(dropped, Relaxed);
+    }
 }
 
 /// Whether `g`'s texture may move: every user the store counts for it shows
@@ -2342,15 +2404,16 @@ pub(crate) fn compaction_line() -> String {
     }
     let mb = |b: u64| b >> 20;
     let [all, all_bytes, handles, handle_bytes] = crate::texevents::alive();
-    let c: [u64; 5] = std::array::from_fn(|i| COMPACTED[i].load(Relaxed));
+    let c: [u64; 6] = std::array::from_fn(|i| COMPACTED[i].load(Relaxed));
     let compaction = format!(
         "the compaction ({mode:?}) since the start: {} passes, {} textures moved ({} MB), {} kept textures \
-         dropped from sparse heaps, {} moves refused for room",
+         dropped from sparse heaps, {} moves refused for room, {} passes not made for no room in fuller heaps",
         c[0],
         c[1],
         mb(c[2]),
         c[3],
-        c[4]
+        c[4],
+        c[5]
     );
     format!(
         "; the registry's textures alive {all} ({} MB), of them the mip handles' {handles} ({} MB); {compaction}",
@@ -2361,7 +2424,10 @@ pub(crate) fn compaction_line() -> String {
 
 #[cfg(test)]
 mod compact_tests {
-    use super::{Compact, compact_pressed, parse_compact, single_plane_subresources};
+    use super::{
+        COMPACT_BYTES, COMPACT_REFUSED, COMPACT_TEXTURES, Compact, PassBudget, compact_pressed, drops_kept_of,
+        parse_compact, single_plane_subresources,
+    };
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
@@ -2405,6 +2471,46 @@ mod compact_tests {
         assert_eq!(single_plane_subresources(&d), Some(11));
         d.Format = DXGI_FORMAT_R24G8_TYPELESS;
         assert_eq!(single_plane_subresources(&d), None);
+    }
+
+    /// With no free space in the fuller heaps a pass moves nothing; a
+    /// texture larger than the room left is passed over for a smaller one,
+    /// and each move takes its bytes from the room.
+    #[test]
+    fn a_pass_moves_only_within_the_room_of_the_fuller_heaps() {
+        assert!(PassBudget::new(0).done(), "no room: no pass");
+        let mut b = PassBudget::new(3 << 20);
+        assert!(!b.done());
+        assert!(!b.fits(4 << 20), "larger than the room");
+        assert!(b.fits(2 << 20));
+        b.moved(2 << 20);
+        assert!(!b.fits(2 << 20), "the room left is 1 MB");
+        assert!(b.fits(1 << 20));
+        b.moved(1 << 20);
+        assert!(b.done(), "the room is used up");
+        // The caps.
+        let mut b = PassBudget::new(u64::MAX);
+        b.moved(COMPACT_BYTES);
+        assert!(b.done());
+        let mut b = PassBudget::new(u64::MAX);
+        (0..COMPACT_TEXTURES).for_each(|_| b.moved(1));
+        assert!(b.done());
+        let mut b = PassBudget::new(u64::MAX);
+        (0..COMPACT_REFUSED).for_each(|_| b.refused());
+        assert!(b.done());
+    }
+
+    /// The kept textures of a sparse heap are dropped only where a texture
+    /// was moved out of it in the pass: with no move (no room, or every move
+    /// refused), none is.
+    #[test]
+    fn kept_textures_go_only_from_a_heap_a_texture_left() {
+        let none = std::collections::HashSet::new();
+        assert!(!drops_kept_of(&none, 0x1000));
+        let moved: std::collections::HashSet<u64> = [0x1000].into();
+        assert!(drops_kept_of(&moved, 0x1000));
+        assert!(!drops_kept_of(&moved, 0x2000), "a sparse heap nothing left");
+        assert!(!drops_kept_of(&moved, 0), "a texture of no pool's heap");
     }
 }
 
