@@ -748,6 +748,12 @@ impl Read {
     /// (vkd3d-proton's mapping of the two has both already; D3D12 does not
     /// promise it.)
     fn widen(&mut self) {
+        self.widen_with(leonida_shader::emit::constants_cbv_views());
+    }
+
+    /// [`Self::widen`], with `constant_views` for whether the translated shaders read a
+    /// table's constants through constant buffer views (`LEONIDA_CONSTANTS_CBV` bit 1).
+    fn widen_with(&mut self, constant_views: bool) {
         for g in &mut self.kept {
             let before = *g;
             if g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
@@ -760,7 +766,7 @@ impl Read {
             // constant buffers (the constants of its tables).
             if g.access[1] & ACCESS_SHADER_RESOURCE != 0
                 && g.sync[1] & SYNC_SHADING != 0
-                && leonida_shader::emit::constants_cbv_views()
+                && constant_views
             {
                 g.access[1] |= ACCESS_CONSTANT_BUFFER;
             }
@@ -1477,7 +1483,7 @@ pub(crate) fn sync_seen(list: &HostList, cache: bool, flags: u32, control: u32, 
 #[cfg(test)]
 mod coalesce_tests {
     use super::{
-        ACCESS_COMMON, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_INDEX_BUFFER,
+        ACCESS_COMMON, ACCESS_CONSTANT_BUFFER, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_INDEX_BUFFER,
         ACCESS_INDIRECT_ARGUMENT, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, FULL, Global, Read, SYNC_ALL,
         SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_EXECUTE_INDIRECT,
     };
@@ -1609,11 +1615,20 @@ mod coalesce_tests {
             sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING],
             access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
         };
-        let mut read = Read { kept: vec![raw_indirect, pre_widened], ..Default::default() };
-        read.widen();
-        read.host_access();
-        read.coalesce_globals();
-        assert_eq!(read.kept, vec![pre_widened]);
+        // Whatever `LEONIDA_CONSTANTS_CBV` says: without constant buffer views (bit 1) the
+        // shading reads gain no constant-buffer access, with them both gain it, and they still
+        // merge.
+        for constant_views in [false, true] {
+            let mut read = Read { kept: vec![raw_indirect, pre_widened], ..Default::default() };
+            read.widen_with(constant_views);
+            read.host_access();
+            read.coalesce_globals();
+            let mut want = pre_widened;
+            if constant_views {
+                want.access[1] |= ACCESS_CONSTANT_BUFFER;
+            }
+            assert_eq!(read.kept, vec![want], "constant views {constant_views}");
+        }
     }
 }
 
