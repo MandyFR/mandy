@@ -4454,6 +4454,42 @@ fn give_back<T>(
 mod tests {
     use super::*;
 
+    /// The translator states the host's view shifts in the code as at most
+    /// `leonida_shader::emit::SHIFT_MASK` (`LEONIDA_CONSTANTS_CBV` bit 8,
+    /// `CBV_RAW_GROUPS`), which keeps every value the table holds: the shifts
+    /// `raw_window` gives (the only ones `write_shift` writes besides 0) and
+    /// `SHIFT_STRUCTURE`. A shift it would change fails here.
+    #[test]
+    fn every_view_shift_the_host_writes_keeps_its_bits_through_the_translator_s_mask() {
+        use leonida_shader::emit::{SHIFT_MASK, SHIFT_STRUCTURE};
+        let mut seen = std::collections::BTreeSet::new();
+        for offset in (0..256u64).step_by(4).chain([0xffff_fff0, 0x1_0000_0004]) {
+            for (first, element) in [(0, 4), (1, 4), (3, 4), (5, 12), (7, 20)] {
+                if let Some((_, _, shift)) = raw_window(offset, first, 4, element) {
+                    assert_eq!(shift & SHIFT_MASK, shift, "offset {offset:#x}, first {first}, element {element}");
+                    seen.insert(shift);
+                }
+            }
+        }
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 4, 8, 12]);
+        assert_eq!(SHIFT_STRUCTURE & SHIFT_MASK, SHIFT_STRUCTURE);
+    }
+
+    /// The translator states a table list's offset in the heap view in the
+    /// code as at most `leonida_shader::emit::IN_HEAP_UNITS` units of 16 bytes
+    /// (`LEONIDA_CONSTANTS_CBV` bit 8): `HostHeap::heap_view` gives units only
+    /// of bytes inside the view, at most `heap_view_bytes`' bytes, so at most
+    /// that many over 16 (a view of no bytes at its very end). A heap view
+    /// that could show more fails here.
+    #[test]
+    fn every_heap_view_offset_the_host_names_keeps_its_bits_through_the_translator_s_mask() {
+        use leonida_shader::emit::IN_HEAP_UNITS;
+        let most = heap_view_bytes(u64::MAX) / 16;
+        assert!(most <= u64::from(IN_HEAP_UNITS), "{most:#x} units of 16 bytes");
+        let most = most as u32;
+        assert_eq!(most & IN_HEAP_UNITS, most);
+    }
+
     #[test]
     fn only_a_view_the_title_made_empty_has_no_elements_on_the_host() {
         // The world-entry view of our logs and #2297: raw, 0 elements, well

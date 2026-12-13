@@ -9842,9 +9842,17 @@ impl<'a> Lower<'a> {
         let in_heap = self.s.m.cmp(c, pred::NE, flag, zero);
         let heap_view = self.s.m.i32(super::shader::heap_view_slot());
         let slot = self.s.m.select(c, in_heap, heap_view, entry);
-        // (The shift drops the flag: offsets are below 2^32 bytes.)
+        // (The shift drops the flag: offsets are below 2^32 bytes.) With `CBV_RAW_GROUPS`, the
+        // host's bound on the units stated in the code ([`super::shader::IN_HEAP_UNITS`]: every
+        // offset the host names keeps its bits), so that offsets past it are proven below 2^32.
         let four = self.s.m.i32(4);
-        let offset = self.s.m.bin(c, Bin::Shl, entry, four);
+        let units = if super::shader::program_cbv() & super::shader::CBV_RAW_GROUPS != 0 {
+            let keep = self.s.m.i32(super::shader::IN_HEAP_UNITS);
+            self.s.m.bin(c, Bin::And, entry, keep)
+        } else {
+            entry
+        };
+        let offset = self.s.m.bin(c, Bin::Shl, units, four);
         (in_heap, slot, offset)
     }
 
@@ -10295,7 +10303,15 @@ impl<'a> Lower<'a> {
             &[h, byte, iu, mask, align],
         );
         let f = self.s.m.extract(c, r, 0);
-        self.as_int(f)
+        let shift = self.as_int(f);
+        // With `CBV_RAW_GROUPS`, the host's bound on its shifts stated in the code
+        // ([`super::shader::SHIFT_MASK`]: every value the host writes keeps its bits), so that
+        // offsets through the view are proven below 2^32 and on four bytes.
+        if super::shader::program_cbv() & super::shader::CBV_RAW_GROUPS != 0 {
+            let keep = self.s.m.i32(super::shader::SHIFT_MASK);
+            return self.s.m.bin(c, Bin::And, shift, keep);
+        }
+        shift
     }
 
     /// The byte offset `off` through a raw view that begins `shift` bytes

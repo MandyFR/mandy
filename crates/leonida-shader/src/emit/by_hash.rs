@@ -833,6 +833,24 @@ mod tests {
         assert_eq!(rules_for(b"not-a-dxbc"), NO_RULES);
     }
 
+    /// The bits of `LEONIDA_CONSTANTS_CBV` a program is translated with are in its key, so a
+    /// translation kept with one set of bits (with or without bit 8, `CBV_RAW_GROUPS`, say) is
+    /// never served to a run with another.
+    #[test]
+    fn each_set_of_constants_cbv_bits_is_its_own_key() {
+        use super::super::shader::{CBV_RAW_GROUPS, CONSTANTS_CBV_DEFAULT, CONSTANTS_CBV_TEST};
+        let c = super::super::container::build(&[(b"SFI0", &[0; 8])]);
+        let key = |bits| {
+            CONSTANTS_CBV_TEST.set(Some(bits));
+            let k = rules_for(&c);
+            CONSTANTS_CBV_TEST.set(None);
+            k
+        };
+        let (base, groups) = (key(CONSTANTS_CBV_DEFAULT), key(CONSTANTS_CBV_DEFAULT | CBV_RAW_GROUPS));
+        assert_ne!(base, groups);
+        assert_eq!(base, key(CONSTANTS_CBV_DEFAULT));
+    }
+
     fn cs_program(wave64: bool, threads: [u32; 3]) -> crate::native::NativeProgram {
         crate::native::NativeProgram {
             stage: crate::native::HwStage::Cs,

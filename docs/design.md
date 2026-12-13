@@ -9,6 +9,7 @@ head and the hardware it ran on.
 | No `UMin(offset, 0x7fffffc0)` on a raw load or store of 32-bit components through a descriptor heap view, when the access is one dword, or when the code bounds its offset by 2^32 less its width | `LEONIDA_CONSTANTS_CBV` bit `4` (on) | `crates/leonida-shader/src/emit/shader.rs` (`Shader::op`, `Shader::heap_access_bounded`), `bitcode.rs` (`Module::from_heap`, `Module::u32_bound`) | See below | Heap-bounds conformance test, 244 cases (`test/heap-view-bounds` at 3d0d51468), RTX 4070, RTX 4060, WARP; `heap_dwords_lose_their_bound_and_root_views_keep_it` |
 | No `UMin(offset, limit)` where the code computes the offset so that it is at most the limit already | `LEONIDA_CONSTANTS_CBV` bit `2` (on) | `shader.rs` (`Shader::op`), `bitcode.rs` (`Module::u32_bound`) | `UMin(x, limit)` is `x` for every `x` at most `limit`: the same value on every host, root views included | `offsets_the_code_bounds`, `bounds_left_out_only_where_the_code_bounds_the_offset` |
 | The legacy product (`v_mul_legacy_f32`, `v_mac_legacy_f32`, `v_mad_legacy_f32`) as the plain product where the factors prove it exact | `LEONIDA_LEGACY_MUL` (on) | `crates/leonida-shader/src/emit/lmul.rs`, `lower.rs` (`Lower::legacy_mul`) | A positive normal constant times a factor never -0 nor a negative denormal, or two finite factors never below +0 and never denormal: the zero test cannot change the result | `legacy_mul_tests` in `lower.rs` (both forms on the CPU over ±0, denormals, infinities and NaNs) |
+| One raw load of two to four dwords for adjacent one-dword raw loads, where the code proves the first dword's byte on four bytes and the last one below 2^32; for that proof, the host's bounds on a view's shift (at most `0xfc`) and on a list entry's offset in the heap view (below 2^30) stated in the code | `LEONIDA_CONSTANTS_CBV` bit `8` (off) | `crates/leonida-shader/src/emit/bitcode/groups.rs` (`Module::group_raw_loads`), `shader.rs` (`Shader::finish`, `SHIFT_MASK`, `IN_HEAP_UNITS`), `lower.rs` (`Lower::shift_at`, `Lower::in_heap`) | See below | `groups::tests` (CPU); `a_table_view_s_fixed_dwords_are_read_in_fours_with_bit_8`, `a_heap_view_s_dwords_are_read_as_one_past_its_shift_with_bit_8` (emitted DXIL, validated by `dxil.dll`); `leonida-gpu` `every_view_shift_the_host_writes_keeps_its_bits_through_the_translator_s_mask`, `every_heap_view_offset_the_host_names_keeps_its_bits_through_the_translator_s_mask`; GPU test `groups_read_what_their_dwords_read_including_across_a_view_s_end` (open on the RTX 3090, see below) |
 | Table constants read at fixed offsets in their first 32 KiB through constant buffer views | `LEONIDA_CONSTANTS_CBV` bit `1` (off) | `lower.rs` (`Lower::table_constants`, `Lower::table_row`), `leonida-gpu` `descriptor/host.rs` (`HostHeap::window_whole`) | The row lies whole in a 64 KiB window the host makes only where all of it shows; the window shows the same bytes as the raw view | `constants_cbv_changes_only_rows_at_fixed_offsets_and_bounded_offsets`; GPU test `constants_are_the_same_raw_and_through_constant_buffer_views` |
 
 ## Bit 4: why a heap view needs no bound
@@ -39,3 +40,35 @@ head and the hardware it ran on.
 
 The switch defaults to `6`, bits `2` and `4`. `LEONIDA_CONSTANTS_CBV=0` translates as before both rules. `LEONIDA_CONSTANTS_CBV_ONLY=<file>` limits the
 switch to the listed programs, for measurements only.
+
+## Bit 8: why one load reads what the one-dword loads read
+
+1. **What is merged.** Raw loads of one 32-bit dword (component mask 1, alignment 4) in one block, with no
+   store, atomic, barrier or other call with an effect between them, through the same handle value, whose
+   results nothing reads but their first component. Their byte offsets are sums of the same terms and of
+   constants `c, c + 4, ...` modulo 2^32 (`add`, `sub` and disjoint `or` of constants, `and` with a mask of
+   low bits). At most four make a group. The scalar loads of several dwords through a table's buffer view
+   (`lower.rs` `smem`) are lowered one dword at a time; they are what this finds.
+2. **No offset wraps.** `Module::u32_bound` of the first dword's offset plus the group's bytes is at most
+   2^32, so each dword's offset is the first one's plus its own bytes, exactly (a group whose last dword
+   might pass 2^32 would read zeros where the one-dword load reads the view's start). The select of a shifted
+   view (`lower.rs` `shifted`: `off + shift`, or `off` where that wraps) is read through for dwords of the
+   same shift: the bound is the sum's, so no dword's sum wraps either and each select picks its sum.
+3. **On four bytes.** The first dword's offset has its low two bits known zero, as every dword then does.
+4. **The host's bounds, stated.** A view's shift is a dword the program reads from the host (`t253`), and
+   a list entry's offset in the heap view is made of a dword of the list (`t252`), so the code cannot bound
+   them. The host writes only 0, 4, 8 or 12 as a shift (`raw_window`, `write_shift` its table's one
+   writer, over a table made of zeros) and `SHIFT_STRUCTURE` (`0x80`), and names only bytes inside the heap
+   view, at most 2^29 of them (`HostHeap::heap_view`, `heap_view_bytes`). With bit 8 the program keeps
+   `shift & 0xfc` and `(entry & 0x03ff_ffff) << 4`: the same values for everything the host writes, and
+   bounds the proof can use. Tests in `leonida-gpu` fail if the host could write a value the masks change.
+   (A program run without the host's table bound reads an unset root view there, with or without bit 8.)
+5. **Past a view's end.** Each dword of a wider raw load past a heap view's end reads zero as the one-dword
+   load did, where the device bounds-checks per dword (the heap-bounds conformance test: RTX 4070, RTX 4060,
+   WARP). **Open:** on an RTX 3090 (driver 621.40) the GPU test's first run of the merged form did not
+   complete and the driver logged an error, in its first case (a group that begins at a view's end, on a
+   byte 8 past 16), where the one-dword form gave the expected zeros. Until that is understood the bit
+   stays off.
+
+The masks also give `CBV_UNGUARDED` (bit 2) and `CBV_HEAP_UNGUARDED` (bit 4) bounds to use: with bit 8,
+accesses through shifted views at fixed offsets lose their `UMin` where those rules allow.
