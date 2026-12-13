@@ -107,6 +107,10 @@ pub mod sites;
 mod container;
 mod counted;
 pub mod lmul;
+pub mod hpairs;
+/// The 16-bit pairs kept packed, translated with each level.
+#[cfg(test)]
+mod hpairs_tests;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;
