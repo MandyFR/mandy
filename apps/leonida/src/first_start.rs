@@ -1223,8 +1223,9 @@ mod tests {
     }
 
     /// Leonida (this base, review B F2): the warm-up the first start runs puts the shipped recipes into the book first
-    /// (`recipes::before_warm`, `LEONIDA_PIPELINE_RECIPES`): here a recipe whose container the player's files lack is
-    /// noted as missing (`recipes-missing.txt`) in the pipelines folder.
+    /// (`recipes::before_warm`, `LEONIDA_PIPELINE_RECIPES`). Here the player's files hold no shader archive (a game
+    /// folder that is not the game's, as a lone exe in Downloads made it in 2.0.0): the recipe is left out but not
+    /// noted as missing (`recipes-missing.txt` stays empty), so the next start with the right folder takes it.
     #[test]
     fn the_warm_up_puts_the_shipped_recipes_into_the_book_first() {
         let root = sides_root("seeding");
@@ -1241,7 +1242,7 @@ mod tests {
         std::fs::create_dir_all(root.join("no shaders")).unwrap();
         let said = side(&root, "seeding", "missing", &[("LEONIDA_PIPELINE_RECIPES", recipes.to_str().unwrap())]);
         let _ = std::fs::remove_dir_all(&root);
-        assert_eq!(said, "5a".repeat(16));
+        assert_eq!(said, "");
     }
 
     /// Leonida (this base): a setting that neither the translation nor the blobs' names read (a launcher's or a
