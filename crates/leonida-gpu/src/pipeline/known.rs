@@ -519,6 +519,17 @@ pub fn keys(dir: &Path) -> Vec<String> {
     all
 }
 
+/// Leonida: the key of each pipeline the game learned in `dir` (`learned-pipelines.bin`), whatever
+/// `LEONIDA_PIPELINE_LEARN` says: with it off, [`keys`] leaves them out, and a `warm-bad.txt` line of one is neither
+/// made again nor to be taken out (the game still makes such a pipeline when it meets it).
+pub fn learned_keys(dir: &Path) -> Vec<String> {
+    let mut all = Vec::new();
+    walk_entries_read(&dir.join(LEARNED), |_, e| {
+        all.push(e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect());
+    });
+    all
+}
+
 /// `LEONIDA_WARM_BAD_FP=1` (off by default): `warm-bad.txt` lines carry the fingerprint
 /// ([`fingerprint`]) a pipeline ended a process on, and [`bad_keys`] keeps it out only under that
 /// one; the game's guard reads it the same way. Off: every line is out for good, as before.

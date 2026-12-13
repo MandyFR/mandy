@@ -310,10 +310,23 @@ fn met_due(pipelines: &Path, note: &str, id: &str, fingerprint: &str) -> Option<
 /// made or found marked made, marked out for good if one ends a process again). `None` when there is none; cheap
 /// without the file, the usual case.
 fn suspects_due(pipelines: &Path, fingerprint: &str) -> Option<usize> {
+    suspects_due_with(pipelines, fingerprint, leonida_hle::known_pipelines::learn_on())
+}
+
+/// [`suspects_due`] with the learned list in the precompile's or not (`learn`, `LEONIDA_PIPELINE_LEARN`): left out, a
+/// learned pipeline's line is not counted (no precompile makes it, nor takes the line out, `warm::settle_strikes`:
+/// counted, every start would be due).
+fn suspects_due_with(pipelines: &Path, fingerprint: &str, learn: bool) -> Option<usize> {
     use leonida_hle::known_pipelines as known;
     let text = std::fs::read_to_string(pipelines.join(known::BAD_FILE)).ok()?;
     let bad_fp = known::bad_fp_on().then_some(fingerprint);
-    let (_, suspects) = crate::warm::strikes(&text, bad_fp);
+    let (_, mut suspects) = crate::warm::strikes(&text, bad_fp);
+    if !learn && !suspects.is_empty() {
+        let learned = keys_from(&std::fs::read(pipelines.join(LEARNED)).unwrap_or_default(), 0);
+        for key in &learned {
+            suspects.remove(key.as_str());
+        }
+    }
     if suspects.is_empty() {
         return None;
     }
@@ -899,6 +912,16 @@ mod tests {
         assert_eq!(suspects_due(&dir, fp), Some(1), "the other out for good");
         std::fs::write(&bad, format!("{a} exit code: 0xffffffff (twice)\n{b} exit code: 0xc0000005 (twice)\n")).unwrap();
         assert_eq!(suspects_due(&dir, fp), None, "both out for good");
+        // Review minors: a blank line is no suspect; with the learned list left out, a learned pipeline's line is not
+        // counted (nothing would take it out), with it in, it is.
+        std::fs::write(&bad, "\n\n").unwrap();
+        assert_eq!(suspects_due(&dir, fp), None, "blank lines");
+        meet(&dir, LEARNED, &[0xab]);
+        std::fs::write(&bad, format!("{a} exit code: 1\n{b} exit code: 1\n")).unwrap();
+        assert_eq!(suspects_due_with(&dir, fp, false), Some(1), "the learned one left out");
+        assert_eq!(suspects_due_with(&dir, fp, true), Some(2), "the learned list in");
+        std::fs::write(&bad, format!("{a} exit code: 1\n")).unwrap();
+        assert_eq!(suspects_due_with(&dir, fp, false), None, "only the learned one");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -105,7 +105,8 @@ fn listed_entry<'a>(line: &'a str, fingerprint: Option<&str>) -> Option<(&'a str
         Some(fingerprint) => known::bad_entry(line, fingerprint),
         None => {
             let why = known::bad_why(line);
-            let key = line.split(' ').next()?;
+            // (A blank line, or one that begins with a space, names no pipeline.)
+            let key = line.split(' ').next().filter(|key| !key.is_empty())?;
             (!line.trim_start().starts_with('#') && !known::interrupted(why)).then_some((key, why))
         }
     }
@@ -712,8 +713,10 @@ pub fn run(
         .filter(|(of, _)| *of == mark)
         .map(|(_, key)| key)
         .collect();
-    // Leonida (this base): interrupted or not, what was made was ([`settle_strikes`]).
-    let struck = settle_strikes(&bad_file, bad_fp, &keys, &answered, &struck, &made_now);
+    // Leonida (this base): interrupted or not, what was made was ([`settle_strikes`]). With the learned list left out
+    // (`LEONIDA_PIPELINE_LEARN=0`) its keys still count as known: their lines stay, as nothing here makes them.
+    let learned_out = if known::learn_on() { Vec::new() } else { known::learned_keys(&dir) };
+    let struck = settle_strikes(&bad_file, bad_fp, &keys, &learned_out, &answered, &struck, &made_now);
     // An interrupted precompile is being stopped: its store would start a process too ([`drive`]).
     if interrupted.into_inner() {
         note_interrupted(true);
@@ -867,19 +870,20 @@ fn write_bad(out: &mut impl Write, key: &str, why: &str, fingerprint: Option<&st
 
 /// Leonida (this base): what a precompile does with `warm-bad.txt` (`bad`) at its end: a suspect it made (`answered`,
 /// numbers in `keys`, or marked made by it or an earlier one, `made`) loses its line of a first end, and so does one no
-/// longer known (not in `keys`); a pipeline that ended a process in it (`struck`) never does ([`cleared`]). The keys of
-/// those, for the store step.
+/// longer known (neither in `keys` nor in `learned_out`, the learned list when it is left out of `keys`); a pipeline
+/// that ended a process in it (`struck`) never does ([`cleared`]). The keys of those, for the store step.
 fn settle_strikes<'a>(
     bad: &Path,
     fingerprint: Option<&str>,
     keys: &'a [String],
+    learned_out: &[String],
     answered: &HashSet<usize>,
     struck: &HashSet<usize>,
     made: &HashSet<&'a str>,
 ) -> HashSet<&'a str> {
     let struck: HashSet<&str> = struck.iter().map(|&n| keys[n].as_str()).collect();
     let cleared = cleared(answered.iter().map(|&n| keys[n].as_str()), made, &struck);
-    let known: HashSet<&str> = keys.iter().map(String::as_str).collect();
+    let known: HashSet<&str> = keys.iter().chain(learned_out).map(String::as_str).collect();
     tidy_bad(bad, fingerprint, &known, &cleared);
     struck
 }
@@ -2636,27 +2640,37 @@ d x
 
     /// Leonida (this base, review minors): at its end a precompile takes out of `warm-bad.txt` the first-end lines of
     /// what it answered (k0) and of what is marked made (k2), never of what ended a process in it (k1: answered too,
-    /// and marked made by an earlier precompile), nor of what it did not answer (k3); an unknown one (k8) goes. It gives
-    /// what ended a process.
+    /// and marked made by an earlier precompile), nor of what it did not answer (k3), nor of a learned pipeline while
+    /// the learned list is left out (k9: nothing made it); an unknown one (k8) goes. It gives what ended a process.
     #[test]
     fn a_precompile_settles_its_strikes_in_warm_bad() {
         let dir = strikes_dir("settle");
         let bad = dir.join(known::BAD_FILE);
         let keys: Vec<String> = ["k0", "k1", "k2", "k3"].map(str::to_owned).into();
+        let learned_out = vec!["k9".to_owned()];
         std::fs::write(
             &bad,
-            "k0 exit code: 1\nk1 exit code: 1\nk2 exit code: 1\nk3 exit code: 1\nk8 exit code: 1\nk1 exit code: 0xc0000005 (twice)\n",
+            "k0 exit code: 1\nk1 exit code: 1\nk2 exit code: 1\nk3 exit code: 1\nk8 exit code: 1\nk9 exit code: 1\nk1 exit code: 0xc0000005 (twice)\n",
         )
         .unwrap();
         let (answered, struck) = (HashSet::from([0, 1]), HashSet::from([1]));
         let made = HashSet::from(["k1", "k2"]);
-        let struck = settle_strikes(&bad, None, &keys, &answered, &struck, &made);
+        let struck = settle_strikes(&bad, None, &keys, &learned_out, &answered, &struck, &made);
         assert_eq!(struck, HashSet::from(["k1"]));
         assert_eq!(
             std::fs::read_to_string(&bad).unwrap(),
-            "k1 exit code: 1\nk3 exit code: 1\nk1 exit code: 0xc0000005 (twice)\n"
+            "k1 exit code: 1\nk3 exit code: 1\nk9 exit code: 1\nk1 exit code: 0xc0000005 (twice)\n"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Leonida (this base, review minor): a blank line of `warm-bad.txt`, or one that begins with a space, names no
+    /// pipeline: no suspect, nothing kept out.
+    #[test]
+    fn a_blank_line_names_no_pipeline() {
+        let text = "\n \n k1 exit code: 1\nk2 exit code: 1\n";
+        assert_eq!(strikes(text, None), (HashSet::new(), HashSet::from(["k2"])));
+        assert_eq!(bad_listed(text, None), HashSet::from(["k2"]));
     }
 
     /// An empty folder of its own for a test of two strikes.
