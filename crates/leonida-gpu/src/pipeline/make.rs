@@ -1919,6 +1919,16 @@ static FINISHED: AtomicU64 = AtomicU64::new(0);
 /// Pipelines not made because `warm-bad.txt` lists them ([`Pending::make`]).
 static NOT_MADE_BAD: AtomicU64 = AtomicU64::new(0);
 
+/// Leonida (tests): a pipeline refused because `warm-bad.txt` lists its key `key`, as [`Pending::make`] refuses it.
+#[cfg(test)]
+pub(crate) fn refused_for_a_list(key: &str) -> Arc<Pending> {
+    let mut p = Pending::new(Vec::new(), None);
+    p.key = key.to_owned();
+    super::guard::bad_keys(|keys| keys.insert(p.key.clone(), "exit code: 0xc0000005".to_owned()));
+    p.make();
+    Arc::new(p)
+}
+
 /// Leonida: whether `p` was refused because `warm-bad.txt` lists it ([`Pending::make`]): a
 /// draw or dispatch with it is dropped for that, which `crate::draw` counts apart.
 pub(crate) fn listed_out(p: &Pending) -> bool {

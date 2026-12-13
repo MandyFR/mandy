@@ -683,6 +683,23 @@ pub(crate) fn is_listed_out(this: This) -> bool {
     !this.is_null() && make::listed_out(&pipeline(this).host)
 }
 
+/// Leonida (tests): a title pipeline, as the title holds one (never freed), whose host pipeline is refused because
+/// `warm-bad.txt` lists its key `key`.
+#[cfg(test)]
+pub(crate) fn listed_title_pipeline_for_test(key: &str) -> This {
+    let host = make::refused_for_a_list(key);
+    let pipeline = Box::leak(Box::new(Pipeline {
+        object: Object::new(&FUNCTIONS),
+        packet: [0; 8],
+        host,
+        quad: OnceLock::new(),
+        builder: false,
+        shaders: Vec::new(),
+        bound: std::sync::atomic::AtomicBool::new(false),
+    }));
+    std::ptr::from_ref(pipeline).cast()
+}
+
 pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
 }

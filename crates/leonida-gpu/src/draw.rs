@@ -1636,6 +1636,16 @@ fn count_listed(this: This) {
     count_listed_in(&LISTED, crate::pipeline::is_listed_out(this));
 }
 
+/// Leonida: the host pipeline of the title pipeline `this` for a dispatch (direct or indirect), as
+/// [`crate::pipeline::host_pipeline`]; when there is none, a drop [`count_listed`] counts if a list keeps it out.
+fn host_or_listed<'a>(this: This) -> Option<&'a HostPipeline> {
+    let p = crate::pipeline::host_pipeline(this);
+    if p.is_none() {
+        count_listed(this);
+    }
+    p
+}
+
 /// [`count_listed`] on `counter`, for a pipeline `listed` or not.
 fn count_listed_in(counter: &AtomicU64, listed: bool) {
     if listed {
@@ -4486,13 +4496,12 @@ impl State {
             );
             return;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = host_or_listed(self.pipeline as This) else {
             once!(
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "dispatch: dropped, no host pipeline"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
-            count_listed(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -7131,8 +7140,7 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            count_listed(self.pipeline as This);
+        let Some(p) = host_or_listed(self.pipeline as This) else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
@@ -8248,6 +8256,21 @@ mod tests {
         assert_eq!(listed_text(0), "");
         assert_eq!(listed_text(2), ", 2 since the last line for a pipeline listed bad or suspect");
         // A pipeline that is not one (no pipeline set) is never counted.
+        assert!(!crate::pipeline::is_listed_out(std::ptr::null()));
+    }
+
+    /// Leonida (review C1/C2): a dispatch, direct or indirect, whose pipeline a list keeps out finds no host pipeline
+    /// ([`host_or_listed`], what both sites ask) and is counted in [`LISTED`]. (The count is the whole process's: other
+    /// tests count none, being without such a pipeline.)
+    #[test]
+    fn a_dispatch_of_a_listed_pipeline_is_counted() {
+        let this = crate::pipeline::listed_title_pipeline_for_test("0123456789abcdef0123456789abcd02");
+        assert!(crate::pipeline::is_listed_out(this));
+        let before = LISTED.load(Ordering::Relaxed);
+        assert!(host_or_listed(this).is_none());
+        assert!(host_or_listed(this).is_none());
+        assert!(LISTED.load(Ordering::Relaxed) >= before + 2);
+        // No pipeline set: none, and not counted.
         assert!(!crate::pipeline::is_listed_out(std::ptr::null()));
     }
 
