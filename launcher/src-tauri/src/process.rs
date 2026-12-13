@@ -216,17 +216,26 @@ fn resolve_runtime_dir(root: &Path, game_dir: &Path, subdir: &str, marker: &str)
         .find(|dir| dir.join(marker).is_file())
 }
 
-/// What PLAY says to the game for DLSS 5 (Neural Rendering): nothing while it is off; on, LEONIDA_DLSS_NR=1 and the
-/// folder of `nvngx_dlssnr.dll` (the `dlss-nr` runtime's `dlssnr\`). The strengths are never passed: the game's own
-/// defaults are kept (all at 1 made skin too red).
+/// What PLAY says to the game for DLSS 5 (Neural Rendering). LEONIDA_DLSS_NR_DIR, the folder of `nvngx_dlssnr.dll` (the
+/// `dlss-nr` runtime's `dlssnr\`), as soon as the DLL is installed, even with the switch off, so that DLSS 5 can be
+/// turned on in the game's own menu (F1); with the switch on, LEONIDA_DLSS_NR=1 and the folder whether the DLL is there
+/// or not (the game then says it is missing). The folder is always absolute. The strengths are never passed: the
+/// game's own defaults are kept (all at 1 made skin too red).
 fn dlss_nr_env(root: &Path, game_dir: &Path, launch: &config::LaunchOptions) -> Vec<(&'static str, std::ffi::OsString)> {
-    if !launch.dlss_nr {
-        return Vec::new();
-    }
-    let dir = resolve_runtime_dir(root, game_dir, "dlssnr", "nvngx_dlssnr.dll").unwrap_or_else(|| root.join("dlssnr"));
+    let installed = resolve_runtime_dir(root, game_dir, "dlssnr", "nvngx_dlssnr.dll");
+    let dir = match installed {
+        Some(dir) => dir,
+        None if launch.dlss_nr => root.join("dlssnr"),
+        None => return Vec::new(),
+    };
     // Always an absolute path: a relative one would depend on the game's working folder.
     let dir = std::path::absolute(&dir).unwrap_or(dir);
-    vec![("LEONIDA_DLSS_NR", "1".into()), ("LEONIDA_DLSS_NR_DIR", dir.into_os_string())]
+    let mut env = Vec::with_capacity(2);
+    if launch.dlss_nr {
+        env.push(("LEONIDA_DLSS_NR", "1".into()));
+    }
+    env.push(("LEONIDA_DLSS_NR_DIR", dir.into_os_string()));
+    env
 }
 
 fn resolve_mfg_unlocker(
@@ -3151,7 +3160,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             ["LEONIDA_DLSS_NR_INTENSITY", "LEONIDA_DLSS_NR_TONE", "LEONIDA_DLSS_NR_STRUCTURE", "LEONIDA_DLSS_NR_SKIN"];
         let temp = tempfile::tempdir().unwrap();
         let (root, _, _, mut config) = fixture(temp.path());
-        // Off by default: nothing of it is passed.
+        // Off by default, DLL not installed: nothing of it is passed.
         assert!(!config.launch.dlss_nr);
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         for name in ["LEONIDA_DLSS_NR", "LEONIDA_DLSS_NR_DIR"].into_iter().chain(STRENGTHS) {
@@ -3178,6 +3187,57 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         // The shader step is not told.
         let shaders = prepare_command(&config, &root, Kind::Shaders).unwrap();
         assert_eq!(env_value(&shaders, "LEONIDA_DLSS_NR"), None);
+    }
+
+    /// Once NVIDIA's DLL is installed, the game is told where it is even with the switch off (DLSS 5 can then be turned
+    /// on in the game's F1 menu), always as an absolute path; LEONIDA_DLSS_NR=1 still follows the switch only.
+    #[test]
+    fn dlss_nr_dir_is_passed_once_the_dll_is_installed_even_when_off() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, _, _, mut config) = fixture(temp.path());
+        fs::create_dir_all(root.join("dlssnr")).unwrap();
+        fs::write(root.join("dlssnr").join("nvngx_dlssnr.dll"), b"dll").unwrap();
+        assert!(!config.launch.dlss_nr);
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert_eq!(env_value(&child, "LEONIDA_DLSS_NR"), None);
+        let dir = PathBuf::from(env_value(&child, "LEONIDA_DLSS_NR_DIR").expect("the DLL's folder"));
+        assert!(dir.is_absolute(), "{}", dir.display());
+        assert_eq!(dir, root.join("dlssnr"));
+
+        config.launch.dlss_nr = true;
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert_eq!(env_value(&child, "LEONIDA_DLSS_NR").as_deref(), Some("1"));
+        assert_eq!(env_value(&child, "LEONIDA_DLSS_NR_DIR").map(PathBuf::from), Some(root.join("dlssnr")));
+
+        // Off, installed, leonida.exe named by a relative path: absolute still, and the switch not passed.
+        let relative = temp.path().join("rel");
+        fs::create_dir_all(relative.join("dlssnr")).unwrap();
+        fs::write(relative.join("dlssnr").join("nvngx_dlssnr.dll"), b"dll").unwrap();
+        config.launch.dlss_nr = false;
+        let cwd_relative = pathdiff_from_cwd(&relative);
+        let env = dlss_nr_env(&cwd_relative, Path::new("game"), &config.launch);
+        assert_eq!(env.len(), 1);
+        assert_eq!(env[0].0, "LEONIDA_DLSS_NR_DIR");
+        assert!(PathBuf::from(&env[0].1).is_absolute());
+    }
+
+    /// `path` relative to the current folder when it can be (same drive), else as it is.
+    fn pathdiff_from_cwd(path: &Path) -> PathBuf {
+        let cwd = std::env::current_dir().unwrap();
+        let (mut base, mut target) = (cwd.components().peekable(), path.components().peekable());
+        while let (Some(a), Some(b)) = (base.peek(), target.peek()) {
+            if a != b {
+                break;
+            }
+            base.next();
+            target.next();
+        }
+        if path.components().next() != cwd.components().next() {
+            return path.to_owned();
+        }
+        let mut out: PathBuf = base.map(|_| "..").collect();
+        out.extend(target);
+        out
     }
 
     #[test]
