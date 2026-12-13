@@ -980,9 +980,15 @@ pub fn prepare() -> Result<String, String> {
     };
     // The model's folder, searched after the program's own (or `dlss\` beside `leonida.exe`).
     let model = model_folder();
-    // Kept for the run: NGX may look in the folder after init returns.
+    let neural = crate::dlssnr::folder();
+    // Kept for the run: NGX may look in the folders after init returns.
     let paths: &'static [*const u16] = Box::leak(
-        model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
+        model
+            .as_deref()
+            .into_iter()
+            .chain(neural.as_deref())
+            .map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr())
+            .collect(),
     );
     let log = std::env::var_os("LEONIDA_DLSS_LOG").is_some_and(|v| v == "1");
     let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
@@ -1813,6 +1819,22 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
+            crate::dlssnr::record(
+                ngx,
+                list,
+                state,
+                &crate::dlssnr::Inputs {
+                    output: out,
+                    depth,
+                    vectors,
+                    render,
+                    vectors_scale: scale,
+                    vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+                    depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
+                    reset,
+                    dispatch,
+                },
+            );
             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
