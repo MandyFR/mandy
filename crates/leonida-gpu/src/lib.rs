@@ -124,6 +124,7 @@ pub mod reflex;
 pub mod regions;
 #[cfg(any(feature = "diagnostics", test))]
 mod titlecensus;
+pub mod titlebar;
 mod residency;
 pub mod resource;
 mod cache_generations;

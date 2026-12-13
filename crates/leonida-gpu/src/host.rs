@@ -19331,6 +19331,23 @@ impl Host {
         self.card_mapped_buffer_as(pool, size, false)
     }
 
+    /// A heap in the card's memory that the CPU maps, with one buffer over
+    /// all of it, mapped: what a range of title memory would be made of
+    /// (`crate::titlebar`). `GPU_UPLOAD` only, and made directly, not through
+    /// the allocator library, so that the mapping is one heap's. Not counted
+    /// in a pool: only `LEONIDA_TITLE_REBAR=probe` makes one, and releases it
+    /// at once. `each` is told before and after each of the three calls.
+    pub(crate) fn title_mapped_heap(
+        &self,
+        size: u64,
+        each: &mut dyn FnMut(crate::titlebar::Call, bool),
+    ) -> Result<crate::titlebar::Mapped, crate::titlebar::NoMap> {
+        if !crate::titlebar::gpu_upload_supported(&self.device) {
+            return Err(crate::titlebar::NoMap { call: None, hresult: 0, removed: None });
+        }
+        crate::titlebar::mapped_heap(&self.device, size, each)
+    }
+
     /// [`Host::card_mapped_buffer`], with `uav` one shaders may also write
     /// (unordered access). Uses `D3D12_HEAP_TYPE_GPU_UPLOAD` when advertised,
     /// or opt-in NVAPI CPU-visible VRAM (`nvapi_cvv = on` / `LEONIDA_CVV=1`) on

@@ -1,0 +1,2048 @@
+//! Title memory in card memory the CPU maps (`LEONIDA_TITLE_REBAR`): the
+//! address side only. Nothing of the title's memory moves here, and with
+//! the switch unset nothing here runs but [`classes`].
+//!
+//! The title's GPU addresses are CPU addresses. For a range of title
+//! memory to *be* a card resource (a `D3D12_HEAP_TYPE_GPU_UPLOAD` heap the
+//! CPU maps over the bus), the mapping must lie where the title's memory
+//! may lie: at or above 4 GiB, ending at or under 2^40, on a 2 MiB line.
+//! D3D12 has no way to ask for an address: `Map` returns one. So the
+//! address is steered from outside. The free stretches of the process's
+//! address space the mapping must not take are reserved (held) for the
+//! length of the call that assigns the address, then released:
+//!
+//! - [`Mode::Loose`] first: only what lies outside the window is held, and
+//!   every free stretch inside it stays whole. Other threads' allocations
+//!   then still succeed (they land in the window).
+//! - [`Mode::Tight`] if the loose landing is off the 2 MiB line: the head
+//!   of one stretch is held so that it starts on the line, and every other
+//!   stretch that could take the size is held. [`Want::slack`] free
+//!   addresses are always left after the target: a mapping may take more
+//!   address space than its size. **While tight holds stand, an allocation
+//!   of about the size or more by any other thread fails (it does not
+//!   wait), and a failed allocation ends a Rust thread's process.**
+//!
+//! A landing is judged by where it is ([`landing`]), not by whether it is
+//! the planned address.
+//!
+//! `LEONIDA_TITLE_REBAR=probe` makes one such mapping at the start, of the
+//! size the title's write-combined heap has, says where it landed, and
+//! releases it ([`probe_at_start`]). That is the moment a later stage
+//! would make the real mapping: before the title starts, to be handed out
+//! when the title reserves its heap (the size is ours, not the title's).
+//! The probe creates the host device earlier than a start without it
+//! does, so a run with the probe is never a measured run.
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+use windows_sys::Win32::System::Memory::{
+    MEM_FREE, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
+    VirtualQuery,
+};
+
+/// Address space is given out on 64 KiB lines.
+pub const GRAIN: usize = 64 << 10;
+/// The smallest mapping worth steering.
+pub const LEAST: usize = 64 << 20;
+/// More holds than this: the address space is too cut up, no plan.
+pub const HOLDS_MOST: usize = 4096;
+/// Free addresses left after a tight target unless the caller says
+/// otherwise, for a mapping that takes more address space than its size.
+pub const SLACK: usize = 64 << 20;
+/// How long the probe's holds may stand. Past it they are released while
+/// the call under them still runs ([`attempt`]); the mapping then lands
+/// where it may, and the probe line says so. A design figure, not a
+/// measured one. It cannot shorten the system's own search for addresses:
+/// a release waits for that search to end (measured); [`Want::down_most`]
+/// keeps the holds out of a long one.
+pub const HOLD_MOST: Duration = Duration::from_secs(1);
+/// How far down from where searches start ([`search_start`]) the probe may
+/// steer by default: 64 GiB, under a second by the rates measured on one PC
+/// (a design figure). `LEONIDA_TITLE_REBAR=probe,slow` lifts it.
+pub const DOWN_MOST: usize = 64 << 30;
+
+/// Which of the three calls that make the mapping the holds stand around.
+/// Which call assigns the address is not known for any driver yet (the
+/// device probe test reports it); until then, all three.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Around {
+    #[default]
+    All,
+    Heap,
+    Buffer,
+    Map,
+}
+
+impl Around {
+    fn starts(self, call: Call) -> bool {
+        matches!(
+            (self, call),
+            (Around::All | Around::Heap, Call::Heap) | (Around::Buffer, Call::Buffer) | (Around::Map, Call::Map)
+        )
+    }
+
+    fn ends(self, call: Call) -> bool {
+        matches!(
+            (self, call),
+            (Around::All | Around::Map, Call::Map) | (Around::Heap, Call::Heap) | (Around::Buffer, Call::Buffer)
+        )
+    }
+}
+
+/// What `LEONIDA_TITLE_REBAR` asks for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Classes {
+    /// `probe`: one steered mapping at the start, reported and released.
+    pub probe: bool,
+    /// `wc`: the write-combined heap. Read, not built: nothing follows it.
+    pub wc: bool,
+    /// `windows`: loose windows as views. Read, not built.
+    pub windows: bool,
+    /// `hold-heap`, `hold-buffer`, `hold-map`: the probe's holds stand
+    /// around that call only.
+    pub around: Around,
+    /// `slow`: the probe steers however far down from where searches start
+    /// its landing lies ([`DOWN_MOST`] otherwise).
+    pub slow: bool,
+}
+
+/// The classes `value` names: words between commas, spaces and case
+/// ignored. Unset, empty, `0` and `off` name none. `Err`: the first word
+/// that is not known.
+pub fn parse_words(value: Option<&str>) -> Result<Classes, String> {
+    let mut classes = Classes::default();
+    let value = value.unwrap_or("").trim().to_ascii_lowercase();
+    if matches!(value.as_str(), "" | "0" | "off") {
+        return Ok(classes);
+    }
+    for word in value.split(',').map(str::trim).filter(|w| !w.is_empty()) {
+        match word {
+            "probe" => classes.probe = true,
+            "wc" => classes.wc = true,
+            "windows" => classes.windows = true,
+            "hold-heap" => classes.around = Around::Heap,
+            "hold-buffer" => classes.around = Around::Buffer,
+            "hold-map" => classes.around = Around::Map,
+            "slow" => classes.slow = true,
+            unknown => return Err(unknown.to_owned()),
+        }
+    }
+    Ok(classes)
+}
+
+/// [`parse_words`], with a value that holds an unknown word naming no
+/// class at all: a misspelt switch must not half-apply.
+pub fn parse(value: Option<&str>) -> Classes {
+    parse_words(value).unwrap_or_default()
+}
+
+/// `LEONIDA_TITLE_REBAR`, read once.
+pub fn classes() -> Classes {
+    static CLASSES: OnceLock<Classes> = OnceLock::new();
+    *CLASSES.get_or_init(|| {
+        let value = std::env::var("LEONIDA_TITLE_REBAR").ok();
+        let classes = match parse_words(value.as_deref()) {
+            Ok(classes) => classes,
+            Err(word) => {
+                tracing::warn!(word, "LEONIDA_TITLE_REBAR: unknown word; the switch is off");
+                Classes::default()
+            }
+        };
+        if classes.wc || classes.windows {
+            tracing::warn!("LEONIDA_TITLE_REBAR: `wc` and `windows` are not built; only `probe` does anything");
+        }
+        classes
+    })
+}
+
+/// A run of addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stretch {
+    pub base: usize,
+    pub len: usize,
+}
+
+impl Stretch {
+    pub fn end(&self) -> usize {
+        self.base + self.len
+    }
+}
+
+fn span(from: usize, to: usize) -> Option<Stretch> {
+    (to > from).then(|| Stretch { base: from, len: to - from })
+}
+
+/// The mapping wanted and where it may lie.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Want {
+    /// Its size in bytes.
+    pub size: usize,
+    /// The line its first address must be on (a power of two, 64 KiB or more).
+    pub align: usize,
+    /// The window: no address of it under `lowest`, none at or over `end`.
+    pub lowest: usize,
+    pub end: usize,
+    /// The largest size planned for. The caller's: how large one mapping
+    /// may be is a figure per card, and the probe is what measures it.
+    pub most: usize,
+    /// Tight only: free addresses left after the target.
+    pub slack: usize,
+    /// Whether free stretches under `lowest` are held too. Off once the
+    /// title runs: its 32-bit requests are served from there.
+    pub hold_low: bool,
+    /// The most the system's search may have to cross downward to reach the
+    /// target ([`crossing`]); past it no hold is taken and nothing is made.
+    /// `usize::MAX`: no limit.
+    pub down_most: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Loose,
+    Tight,
+}
+
+/// What to hold so that a mapping lands in the window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Steer {
+    pub mode: Mode,
+    /// The lowest address the mapping can take that is usable.
+    pub at: usize,
+    /// The free stretches left unheld that can take a usable mapping.
+    /// Tight: one, from `at`.
+    pub open: Vec<Stretch>,
+    /// What to reserve while the address is assigned.
+    pub holds: Vec<Stretch>,
+}
+
+/// The plan for `want` over the free stretches `free` (ascending, apart,
+/// on 64 KiB lines: [`free_stretches`]). `None`: the size is under
+/// [`LEAST`] or over `want.most`, nothing in the window can take it, or
+/// the holds would pass [`HOLDS_MOST`].
+pub fn plan(free: &[Stretch], want: Want, mode: Mode) -> Option<Steer> {
+    if want.size < LEAST
+        || want.size > want.most
+        || !want.align.is_power_of_two()
+        || want.align < GRAIN
+        || want.lowest >= want.end
+    {
+        return None;
+    }
+    // A free stretch in three parts: under the window, in it, over it.
+    let parts = |f: &Stretch| {
+        [
+            span(f.base, f.end().min(want.lowest)),
+            span(f.base.max(want.lowest), f.end().min(want.end)),
+            span(f.base.max(want.end), f.end()),
+        ]
+    };
+    // The lowest usable address in a part that lies in the window.
+    let fit = |mid: Stretch| {
+        let at = mid.base.checked_next_multiple_of(want.align)?;
+        (at.checked_add(want.size)? <= mid.end()).then_some(at)
+    };
+    let mut holds = Vec::new();
+    let mut open = Vec::new();
+    let at;
+    match mode {
+        Mode::Loose => {
+            let mut lowest_fit = None;
+            for f in free {
+                let [low, mid, high] = parts(f);
+                if let Some(mid) = mid
+                    && let Some(at) = fit(mid)
+                {
+                    open.push(mid);
+                    lowest_fit.get_or_insert(at);
+                }
+                // A part outside is held if it could take the mapping, or
+                // if it touches free space inside: a mapping could start
+                // or end in it.
+                let outside = |part: &Stretch| mid.is_some() || part.len >= want.size;
+                holds.extend(low.filter(|low| want.hold_low && outside(low)));
+                holds.extend(high.filter(outside));
+            }
+            at = lowest_fit?;
+        }
+        Mode::Tight => {
+            let (target, target_at) =
+                free.iter().enumerate().find_map(|(i, f)| Some((i, fit(parts(f)[1]?)?)))?;
+            at = target_at;
+            for (i, f) in free.iter().enumerate() {
+                if i != target {
+                    // Any other stretch that could take the size, whole.
+                    let from = if want.hold_low { f.base } else { f.base.max(want.lowest) };
+                    holds.extend(span(from, f.end()).filter(|_| f.len >= want.size));
+                    continue;
+                }
+                let [low, mid, high] = parts(f);
+                let mid = mid?;
+                holds.extend(low.filter(|_| want.hold_low));
+                holds.extend(span(mid.base, at));
+                // Never closer to the target than the slack.
+                let kept = at
+                    .saturating_add(want.size)
+                    .saturating_add(want.slack)
+                    .checked_next_multiple_of(GRAIN)
+                    .map_or(mid.end(), |kept| kept.min(mid.end()));
+                holds.extend(span(kept, mid.end()));
+                holds.extend(high);
+                open.push(Stretch { base: at, len: kept - at });
+            }
+        }
+    }
+    (holds.len() <= HOLDS_MOST).then_some(Steer { mode, at, open, holds })
+}
+
+/// Where the system's search for a reservation with no base starts now in
+/// this process: the address one of 64 KiB is given (released at once); 0
+/// if it is refused.
+///
+/// Measured on one PC (Windows 11, `tests/titlebar_hold_cost.rs`): the
+/// search goes up from a start of the process's own, chosen at random above
+/// 2^40 at first, and is quick past held stretches (under a millisecond a
+/// TiB). Only when nothing above the start fits does it go down from the
+/// start, slowly (some 4 to 13 s of the system's time a TiB of taken
+/// addresses crossed), and only that moves the start: down, to where it
+/// landed. While it goes down, every other thread's reservation with no
+/// base waits for it, and releasing the holds waits for it too. A driver
+/// that reserves a mapping's addresses the same way (the 3090's does, at
+/// `CreateHeap`) goes through the same search.
+pub fn search_start() -> usize {
+    // SAFETY: reserves 64 KiB anywhere, released at once.
+    let at = unsafe { VirtualAlloc(std::ptr::null(), GRAIN, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+    if at != 0 {
+        // SAFETY: releases the reservation made above.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+    at
+}
+
+/// The taken addresses a search from `start` ([`search_start`]) crosses
+/// downward to land in one of the plan's open stretches: nothing if one
+/// holds the size at or above the start (the search goes up to it);
+/// otherwise from the start down to the top of the nearest fit under it.
+/// `usize::MAX` with no start known or nothing open that fits.
+pub fn crossing(start: usize, steer: &Steer, want: &Want) -> usize {
+    if start == 0 {
+        return usize::MAX;
+    }
+    let above = steer.open.iter().any(|o| o.base.max(start).checked_add(want.size).is_some_and(|end| end <= o.end()));
+    if above {
+        return 0;
+    }
+    steer
+        .open
+        .iter()
+        .map(|o| o.end().min(start))
+        .zip(&steer.open)
+        .filter(|&(top, o)| top >= o.base && top - o.base >= want.size)
+        .map(|(top, _)| start - top)
+        .min()
+        .unwrap_or(usize::MAX)
+}
+
+/// Where a mapping landed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Landing {
+    /// In the window and on the line: title memory could be there.
+    Usable(usize),
+    /// In the window, off the line.
+    Misaligned(usize),
+    /// Some of it outside the window.
+    OutOfWindow(usize),
+    /// No mapping.
+    Refused,
+}
+
+/// The verdict on a mapping at `addr` that takes `len` bytes of address
+/// space (what it really takes, when that is more than its size).
+pub fn landing(addr: usize, len: usize, want: &Want) -> Landing {
+    if addr == 0 {
+        return Landing::Refused;
+    }
+    match addr.checked_add(len) {
+        Some(end) if addr >= want.lowest && end <= want.end => {
+            if addr.is_multiple_of(want.align) {
+                Landing::Usable(addr)
+            } else {
+                Landing::Misaligned(addr)
+            }
+        }
+        _ => Landing::OutOfWindow(addr),
+    }
+}
+
+/// Whether a heap of `size` leaves `floor` bytes of the card's budget
+/// unused, with `used` of `budget` in use now.
+pub fn room(budget: u64, used: u64, size: u64, floor: u64) -> bool {
+    budget.checked_sub(used).and_then(|left| left.checked_sub(size)).is_some_and(|left| left >= floor)
+}
+
+/// What was free in `before` and is not in `after` (both ascending): the
+/// address space taken between two walks.
+pub fn consumed(before: &[Stretch], after: &[Stretch]) -> Vec<Stretch> {
+    let mut taken = Vec::new();
+    for b in before {
+        let mut at = b.base;
+        for a in after.iter().filter(|a| a.base < b.end() && a.end() > b.base) {
+            taken.extend(span(at, a.base));
+            at = at.max(a.end());
+        }
+        taken.extend(span(at, b.end()));
+    }
+    taken
+}
+
+/// Whether a heap of `size` made between two readings of the card's own
+/// memory in use fails to show in them: it grew by less than nine tenths
+/// of the heap, so the system has likely put the heap in the PC's memory
+/// instead (no return code says so).
+pub fn off_card(before: u64, after: u64, size: u64) -> bool {
+    after.saturating_sub(before) < size / 10 * 9
+}
+
+fn query(at: usize) -> Option<MEMORY_BASIC_INFORMATION> {
+    // SAFETY: a plain query that fills our structure.
+    unsafe {
+        let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        (VirtualQuery(at as *const _, &mut info, size_of_val(&info)) != 0).then_some(info)
+    }
+}
+
+/// The end of the addresses a program may use.
+pub fn user_top() -> usize {
+    use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+    // SAFETY: a plain query that fills our structure.
+    let info = unsafe {
+        let mut info: SYSTEM_INFO = std::mem::zeroed();
+        GetSystemInfo(&mut info);
+        info
+    };
+    (info.lpMaximumApplicationAddress as usize + 1).next_multiple_of(GRAIN)
+}
+
+/// The free stretches of this process's address space under `top`,
+/// ascending, cut to the 64 KiB lines a reservation can start and end on.
+/// A walk, true when taken: other threads allocate.
+pub fn free_stretches(top: usize) -> Vec<Stretch> {
+    let mut free = Vec::new();
+    let mut at = GRAIN;
+    while at < top {
+        let Some(info) = query(at) else { break };
+        let end = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(top);
+        if end <= at {
+            break;
+        }
+        if info.State == MEM_FREE {
+            free.extend(span(at.next_multiple_of(GRAIN), end / GRAIN * GRAIN));
+        }
+        at = end;
+    }
+    free
+}
+
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// Reservations that stand now, over every [`Held`].
+pub fn live_holds() -> usize {
+    LIVE.load(Relaxed)
+}
+
+/// Reserved stretches of address space; released when dropped.
+pub struct Held(Vec<usize>);
+
+impl Held {
+    /// Reserves every stretch of `holds`. `None`, with what it took
+    /// released: one of them is off the 64 KiB lines, or is free and still
+    /// refused. A part another thread took meanwhile is passed over (it
+    /// is not free any more, which is all a hold is for).
+    pub fn take(holds: &[Stretch]) -> Option<Held> {
+        let mut held = Held(Vec::new());
+        holds.iter().all(|h| held.reserve(*h)).then_some(held)
+    }
+
+    /// How many reservations it stands on (more than the stretches when
+    /// one was too long for a single reservation).
+    pub fn pieces(&self) -> usize {
+        self.0.len()
+    }
+
+    fn reserve(&mut self, hold: Stretch) -> bool {
+        if hold.len == 0 || !hold.base.is_multiple_of(GRAIN) || !hold.len.is_multiple_of(GRAIN) {
+            return false;
+        }
+        let end = hold.end();
+        let (mut at, mut piece) = (hold.base, hold.len);
+        // A stretch refused whole is held in pieces, halved until one is
+        // taken. The tries are bounded: a hold is not worth a stall.
+        for _ in 0..256 {
+            if at >= end {
+                return true;
+            }
+            let len = piece.min(end - at);
+            // SAFETY: reserves addresses only, at a base no one holds.
+            if !unsafe { VirtualAlloc(at as *const _, len, MEM_RESERVE, PAGE_NOACCESS) }.is_null() {
+                self.0.push(at);
+                LIVE.fetch_add(1, Relaxed);
+                at += len;
+                continue;
+            }
+            let Some(info) = query(at) else { return false };
+            let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+            if info.State != MEM_FREE {
+                // Taken by another thread since the walk.
+                at = region_end.next_multiple_of(GRAIN).max(at + GRAIN);
+            } else if region_end < at + len {
+                // Free, but for less than asked: up to what is taken.
+                piece = (region_end - at) / GRAIN * GRAIN;
+                if piece == 0 {
+                    at += GRAIN;
+                    piece = hold.len;
+                }
+            } else if len > GRAIN {
+                piece = (len / 2).next_multiple_of(GRAIN);
+            } else {
+                return false;
+            }
+        }
+        at >= end
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        for &at in &self.0 {
+            // SAFETY: releases a reservation this value made.
+            unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+            LIVE.fetch_sub(1, Relaxed);
+        }
+    }
+}
+
+/// The calls that make the mapping, in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Call {
+    Heap,
+    Buffer,
+    Map,
+}
+
+/// A heap in the card's memory, one buffer over all of it, mapped.
+/// Unmapped and released when dropped.
+pub(crate) struct Mapped {
+    pub(crate) data: *mut u8,
+    // In this order: the buffer goes before the heap it is placed in.
+    buffer: ID3D12Resource,
+    _heap: ID3D12Heap,
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        // SAFETY: the buffer was mapped once, by `mapped_heap`.
+        unsafe { self.buffer.Unmap(0, None) };
+    }
+}
+
+/// Why there is no mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NoMap {
+    /// The call that refused; `None`: the host has no such heaps.
+    pub(crate) call: Option<Call>,
+    pub(crate) hresult: i32,
+    /// The device's removal reason, if the refusal removed it.
+    pub(crate) removed: Option<i32>,
+}
+
+/// Whether the host has heaps in the card's memory that the CPU maps
+/// (`GPUUploadHeapSupported`: a large BAR, a recent system and driver).
+pub(crate) fn gpu_upload_supported(device: &ID3D12Device) -> bool {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+    // SAFETY: a plain query into a struct of its size.
+    let asked = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS16,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    };
+    asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
+}
+
+/// A `D3D12_HEAP_TYPE_GPU_UPLOAD` heap of `size` bytes for buffers, one
+/// placed buffer over all of it, mapped. Not through the allocator
+/// library: the mapping is one heap's. `each` is told before (`false`)
+/// and after (`true`) each of the three calls, a failed one included.
+pub(crate) fn mapped_heap(
+    device: &ID3D12Device,
+    size: u64,
+    each: &mut dyn FnMut(Call, bool),
+) -> Result<Mapped, NoMap> {
+    let refused = |call, e: windows::core::Error| NoMap {
+        call: Some(call),
+        hresult: e.code().0,
+        // SAFETY: a plain query of a live device.
+        removed: unsafe { device.GetDeviceRemovedReason() }.err().map(|e| e.code().0),
+    };
+    let heap_desc = D3D12_HEAP_DESC {
+        SizeInBytes: size,
+        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    each(Call::Heap, false);
+    // SAFETY: plain creation.
+    let made = unsafe { device.CreateHeap(&heap_desc, &mut heap) };
+    each(Call::Heap, true);
+    let heap = match (made, heap) {
+        (Ok(()), Some(heap)) => heap,
+        (made, _) => return Err(refused(Call::Heap, made.err().unwrap_or_else(windows::core::Error::empty))),
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    each(Call::Buffer, false);
+    // SAFETY: plain creation, in a heap that outlives the buffer (`Mapped`).
+    let made =
+        unsafe { device.CreatePlacedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) };
+    each(Call::Buffer, true);
+    let buffer = match (made, buffer) {
+        (Ok(()), Some(buffer)) => buffer,
+        (made, _) => return Err(refused(Call::Buffer, made.err().unwrap_or_else(windows::core::Error::empty))),
+    };
+    let mut data = std::ptr::null_mut();
+    each(Call::Map, false);
+    // SAFETY: plain mapping of a CPU-visible buffer.
+    let made = unsafe { buffer.Map(0, None, Some(&mut data)) };
+    each(Call::Map, true);
+    match made {
+        Ok(()) if !data.is_null() => Ok(Mapped { data: data.cast(), buffer, _heap: heap }),
+        made => Err(refused(Call::Map, made.err().unwrap_or_else(windows::core::Error::empty))),
+    }
+}
+
+/// The address space the allocation `at` lies in takes, from its first
+/// address: what the mapping really holds, which may be more than its size.
+fn extent(at: usize) -> Option<Stretch> {
+    let base = query(at)?.AllocationBase as usize;
+    let mut end = base;
+    for _ in 0..4096 {
+        match query(end) {
+            Some(info) if info.State != MEM_FREE && info.AllocationBase as usize == base => {
+                end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+            }
+            _ => break,
+        }
+    }
+    (base != 0).then_some(Stretch { base, len: end.saturating_sub(base) })
+}
+
+/// The threads of this process now.
+fn thread_count() -> Option<usize> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    // SAFETY: a snapshot we own, walked into our structure and closed.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut entry: THREADENTRY32 = std::mem::zeroed();
+        entry.dwSize = size_of::<THREADENTRY32>() as u32;
+        let (me, mut count) = (GetCurrentProcessId(), 0);
+        let mut more = Thread32First(snapshot, &mut entry);
+        while more != 0 {
+            count += usize::from(entry.th32OwnerProcessID == me);
+            more = Thread32Next(snapshot, &mut entry);
+        }
+        CloseHandle(snapshot);
+        Some(count)
+    }
+}
+
+/// One mapping made under a plan, and what was seen of it.
+pub(crate) struct Try {
+    /// `None`: no steering.
+    pub(crate) mode: Option<Mode>,
+    /// The plan's address and holds; `None` under a mode: no plan, and
+    /// then no mapping was made.
+    pub(crate) planned: Option<(usize, usize)>,
+    /// The reservations the holds took; `None`: they could not be taken,
+    /// and the mapping was made without them.
+    pub(crate) pieces: Option<usize>,
+    /// Not steered: where searches start, how far down from there it
+    /// would have to land, and the limit ([`Want::down_most`]).
+    pub(crate) slow: Option<(usize, usize, usize)>,
+    /// How long taking the holds took.
+    pub(crate) take_ms: f64,
+    /// How long the holds stood, from the first reservation taken to the
+    /// last released.
+    pub(crate) held_ms: f64,
+    /// The holds were released at the limit, before the calls they were to
+    /// stand around were done.
+    pub(crate) cut: bool,
+    /// How long each of the three calls took, in call order; `None`: not
+    /// made. The walks `trace` asks for are not counted in.
+    pub(crate) calls_ms: [Option<f64>; 3],
+    pub(crate) landed: usize,
+    /// The address space the mapping takes (`VirtualQuery`).
+    pub(crate) extent: Option<Stretch>,
+    pub(crate) verdict: Landing,
+    /// The card's own memory in use before the heap and with it.
+    pub(crate) local: [Option<u64>; 2],
+    pub(crate) refusal: Option<NoMap>,
+    /// With `trace`: the address space each call took, in call order.
+    /// Read by the device probe test only.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) took: [Vec<Stretch>; 3],
+    /// The mapping, alive until this is dropped.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) mapped: Option<Mapped>,
+}
+
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1e3
+}
+
+/// The holds of one [`attempt`], shared with the thread that releases them
+/// at the limit.
+struct Stand {
+    state: std::sync::Mutex<Standing>,
+    wake: std::sync::Condvar,
+}
+
+struct Standing {
+    held: Option<Held>,
+    since: Option<Instant>,
+    pieces: Option<usize>,
+    take_ms: f64,
+    held_ms: f64,
+    cut: bool,
+    over: bool,
+}
+
+impl Stand {
+    fn new() -> Self {
+        let state = Standing {
+            held: None,
+            since: None,
+            pieces: Some(0),
+            take_ms: 0.0,
+            held_ms: 0.0,
+            cut: false,
+            over: false,
+        };
+        Self { state: std::sync::Mutex::new(state), wake: std::sync::Condvar::new() }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Standing> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn take(&self, holds: &[Stretch]) {
+        let mut s = self.lock();
+        let since = Instant::now();
+        let held = Held::take(holds);
+        s.take_ms = ms(since.elapsed());
+        s.pieces = held.as_ref().map(Held::pieces);
+        s.since = held.is_some().then_some(since);
+        s.held = held;
+        self.wake.notify_all();
+    }
+
+    fn release(&self) {
+        let mut s = self.lock();
+        if let (Some(held), Some(since)) = (s.held.take(), s.since) {
+            drop(held);
+            s.held_ms = ms(since.elapsed());
+        }
+    }
+
+    /// The calls are done: what still stands is released, and the watch ends.
+    fn finish(&self) {
+        self.release();
+        self.lock().over = true;
+        self.wake.notify_all();
+    }
+
+    /// Releases the holds once they have stood `most`, unless they are
+    /// released first.
+    fn watch(&self, most: Duration) {
+        let mut s = self.lock();
+        while !s.over {
+            let since = match s.since {
+                Some(since) if s.held.is_some() => since,
+                _ => {
+                    s = self.wake.wait(s).unwrap_or_else(std::sync::PoisonError::into_inner);
+                    continue;
+                }
+            };
+            let left = most.saturating_sub(since.elapsed());
+            if left.is_zero() {
+                drop(s.held.take());
+                s.held_ms = ms(since.elapsed());
+                s.cut = true;
+                continue;
+            }
+            s = self.wake.wait_timeout(s, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+        }
+    }
+}
+
+/// Makes the mapping with `map` under the plan for `want` in `mode`,
+/// holding around the calls `around` names, for `most` at the longest: past
+/// it a thread of its own releases the holds while the call under them
+/// still runs. `trace` walks the free stretches before and after each call
+/// (slower: the holds stand longer).
+pub(crate) fn attempt(
+    want: &Want,
+    mode: Option<Mode>,
+    around: Around,
+    most: Duration,
+    trace: bool,
+    local: &dyn Fn() -> Option<u64>,
+    map: &dyn Fn(&mut dyn FnMut(Call, bool)) -> Result<Mapped, NoMap>,
+) -> Try {
+    let top = user_top();
+    let steer = mode.and_then(|mode| plan(&free_stretches(top), *want, mode));
+    let mut t = Try {
+        mode,
+        planned: steer.as_ref().map(|s| (s.at, s.holds.len())),
+        pieces: Some(0),
+        slow: None,
+        take_ms: 0.0,
+        held_ms: 0.0,
+        cut: false,
+        calls_ms: [None; 3],
+        landed: 0,
+        extent: None,
+        verdict: Landing::Refused,
+        local: [local(), None],
+        refusal: None,
+        took: Default::default(),
+        mapped: None,
+    };
+    if mode.is_some() && steer.is_none() {
+        return t;
+    }
+    // Before any hold: a search that would have to go far down from where
+    // searches start would stand for seconds under the holds, with every
+    // other thread's reservations waiting ([`search_start`]).
+    if let Some(steer) = &steer {
+        let start = search_start();
+        let down = crossing(start, steer, want);
+        if down > want.down_most {
+            t.slow = Some((start, down, want.down_most));
+            return t;
+        }
+    }
+    let stand = Stand::new();
+    let mut before = Vec::new();
+    let mut started: [Option<Instant>; 3] = [None; 3];
+    let (mut calls_ms, mut took) = ([None; 3], <[Vec<Stretch>; 3]>::default());
+    let made = std::thread::scope(|scope| {
+        // However this closure ends, a call's panic included: what still
+        // stands is released and the watch ends, or the scope would wait
+        // for the watch for ever.
+        struct Finish<'a>(&'a Stand);
+        impl Drop for Finish<'_> {
+            fn drop(&mut self) {
+                self.0.finish();
+            }
+        }
+        let finish = Finish(&stand);
+        // Started before any hold is taken: its own stack is not asked for
+        // under them.
+        if steer.is_some() {
+            let watch = std::thread::Builder::new().name("title rebar holds".to_owned()).stack_size(64 << 10);
+            if let Err(e) = watch.spawn_scoped(scope, || stand.watch(most)) {
+                tracing::warn!(%e, "title rebar: no thread to release the holds at the limit");
+            }
+        }
+        let made = map(&mut |call, done| {
+            let i = call as usize;
+            if !done {
+                if let Some(steer) = &steer
+                    && around.starts(call)
+                {
+                    stand.take(&steer.holds);
+                }
+                if trace {
+                    before = free_stretches(top);
+                }
+                started[i] = Some(Instant::now());
+                return;
+            }
+            calls_ms[i] = started[i].map(|s| ms(s.elapsed()));
+            if trace {
+                took[i] = consumed(&before, &free_stretches(top));
+            }
+            if around.ends(call) {
+                stand.release();
+            }
+        });
+        // A call that failed before the one the holds end at.
+        drop(finish);
+        made
+    });
+    let s = stand.lock();
+    (t.pieces, t.take_ms, t.held_ms, t.cut) = (s.pieces, s.take_ms, s.held_ms, s.cut);
+    drop(s);
+    (t.calls_ms, t.took) = (calls_ms, took);
+    match made {
+        Ok(mapped) => {
+            t.landed = mapped.data as usize;
+            t.extent = extent(t.landed);
+            let len = t.extent.map_or(want.size, |e| e.end().saturating_sub(t.landed).max(want.size));
+            t.verdict = landing(t.landed, len, want);
+            t.local[1] = local();
+            t.mapped = Some(mapped);
+        }
+        Err(refusal) => t.refusal = Some(refusal),
+    }
+    t
+}
+
+/// A [`Try`] in one line.
+pub(crate) fn line(t: &Try, size: usize, threads: Option<usize>) -> String {
+    use std::fmt::Write;
+    let mut s = match t.mode {
+        None => "not steered".to_owned(),
+        Some(mode) => format!("{mode:?}").to_lowercase(),
+    };
+    let _ = write!(s, ", {} MiB", size >> 20);
+    match (t.mode, t.planned) {
+        (Some(_), None) => {
+            s.push_str(": no plan (nothing free in the window takes it, or too many holds); nothing mapped");
+            return s;
+        }
+        (Some(_), Some((at, holds))) => {
+            let _ = write!(s, ": planned {at:#x} under {holds} holds");
+            if let Some((start, down, most)) = t.slow {
+                if start == 0 {
+                    s.push_str("; NOT STEERED: no reservation with no base was given to find where searches start");
+                } else {
+                    let _ = write!(
+                        s,
+                        "; NOT STEERED: base-less searches start at {start:#x}, {} GiB above where this one must \
+                         land, past the limit of {} GiB (the system crosses that downward under the holds, some \
+                         seconds a TiB, every other thread's reservations waiting)",
+                        down >> 30,
+                        most >> 30
+                    );
+                }
+                s.push_str("; nothing held, nothing mapped");
+                return s;
+            }
+            match t.pieces {
+                Some(pieces) => {
+                    let _ = write!(s, " ({pieces} reservations taken in {:.2} ms, stood {:.2} ms", t.take_ms, t.held_ms);
+                    if t.cut {
+                        s.push_str(", RELEASED AT THE LIMIT before the calls were done");
+                    }
+                    s.push_str(");");
+                }
+                None => s.push_str(" (NOT TAKEN: mapped without them);"),
+            }
+        }
+        (None, _) => s.push(':'),
+    }
+    let calls: Vec<String> = [Call::Heap, Call::Buffer, Call::Map]
+        .into_iter()
+        .zip(t.calls_ms)
+        .filter_map(|(call, ms)| ms.map(|ms| format!("{call:?} {ms:.2} ms")))
+        .collect();
+    if !calls.is_empty() {
+        let _ = write!(s, " calls {};", calls.join(", "));
+    }
+    if let Some(no) = t.refusal {
+        let call = no.call.map_or("the host has no GPU_UPLOAD heaps".to_owned(), |c| format!("{c:?}"));
+        let _ = write!(s, " refused at {call} ({:#010x})", no.hresult as u32);
+        if let Some(removed) = no.removed {
+            let _ = write!(s, ", DEVICE REMOVED ({:#010x})", removed as u32);
+        }
+        return s;
+    }
+    let verdict = match t.verdict {
+        Landing::Usable(_) => "usable",
+        Landing::Misaligned(_) => "OFF THE LINE",
+        Landing::OutOfWindow(_) => "OUT OF THE WINDOW",
+        Landing::Refused => "refused",
+    };
+    let _ = write!(s, " landed {:#x}: {verdict}", t.landed);
+    match t.extent {
+        Some(e) => {
+            let over = e.len.saturating_sub(size) >> 10;
+            let _ = write!(s, "; takes {:#x}+{:#x} ({over} KiB over its size)", e.base, e.len);
+        }
+        None => s.push_str("; extent unknown"),
+    }
+    match t.local {
+        [Some(before), Some(after)] => {
+            let _ = write!(s, "; card memory in use {} -> {} MiB", before >> 20, after >> 20);
+            if off_card(before, after, size as u64) {
+                s.push_str(" (GREW BY LESS THAN THE HEAP: likely in the PC's memory)");
+            }
+        }
+        _ => s.push_str("; card memory in use unknown"),
+    }
+    if let Some(threads) = threads {
+        let _ = write!(s, "; {threads} threads");
+    }
+    s
+}
+
+/// `LEONIDA_TITLE_REBAR=probe`: one steered mapping of `size` bytes (the
+/// write-combined heap's, the only size a later stage would map) made
+/// now, reported and released. Nothing unless the switch says `probe`.
+///
+/// Call it where the real mapping would be made: at the start, before the
+/// title runs and before the upscaler's libraries load. It creates the
+/// host device. Refused before anything is created unless the host has
+/// `GPU_UPLOAD` heaps on a card with memory of its own and the heap
+/// leaves the layer's fifth of the budget free.
+///
+/// If a thread of the process fails an allocation while tight holds
+/// stand, the process ends there and the last line is never written:
+/// that outcome ends the steering route, it is not to be retried.
+pub fn probe_at_start(size: u64) {
+    let classes = classes();
+    if !classes.probe {
+        return;
+    }
+    let say = |text: String| {
+        println!("title rebar    {text}");
+        tracing::info!("title rebar probe: {text}");
+    };
+    let Some(host) = crate::host::host() else {
+        return say("no host device: nothing mapped".to_owned());
+    };
+    if crate::host::on_wine() {
+        return say("not probed under Wine: nothing mapped".to_owned());
+    }
+    if host.adapter_memory() == 0 {
+        return say("the card has no memory of its own: nothing mapped".to_owned());
+    }
+    let Some([budget, used, ..]) = host.video_memory() else {
+        return say("the system gives no figures for the card's memory: nothing mapped".to_owned());
+    };
+    // The line the layer holds its own card copies to (`cardmem::may_place`),
+    // which also counts the heap with what the layer has placed.
+    if !room(budget, used, size, budget - budget / 10 * 8) || !crate::cardmem::may_place(size) {
+        return say(format!(
+            "no room: {} MiB wanted with {} of {} MiB in use: nothing mapped",
+            size >> 20,
+            used >> 20,
+            budget >> 20
+        ));
+    }
+    let want = Want {
+        size: size as usize,
+        align: 2 << 20,
+        lowest: 1 << 32,
+        end: 1 << 40,
+        most: size as usize,
+        slack: SLACK,
+        hold_low: true,
+        // `slow`: the first steering of the process measured, whatever it costs.
+        down_most: if classes.slow { usize::MAX } else { DOWN_MOST },
+    };
+    let local = || host.video_memory().map(|[_, used, ..]| used);
+    let map = |each: &mut dyn FnMut(Call, bool)| host.title_mapped_heap(size, each);
+    let threads = thread_count();
+    let before = search_start();
+    let mut t = attempt(&want, Some(Mode::Loose), classes.around, HOLD_MOST, false, &local, &map);
+    say(line(&t, want.size, threads));
+    if matches!(t.verdict, Landing::Misaligned(_)) {
+        // Released first: the card holds one such heap at a time.
+        drop(t);
+        t = attempt(&want, Some(Mode::Tight), classes.around, HOLD_MOST, false, &local, &map);
+        say(line(&t, want.size, threads));
+    }
+    drop(t);
+    say(released_line(live_holds(), [before, search_start()]));
+}
+
+/// The probe's last line, once everything it made is released, with where
+/// the system's searches started before the probe and start now (0:
+/// unknown).
+pub(crate) fn released_line(live: usize, [before, after]: [usize; 2]) -> String {
+    let mut s = format!("released; {live} holds left standing");
+    if before != 0 && after != 0 {
+        use std::fmt::Write;
+        let _ = write!(s, "; base-less searches started at {before:#x} before the probe, at {after:#x} now");
+        if after < before {
+            s.push_str(" (MOVED DOWN: later reservations of the process land from there)");
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: usize = 1 << 20;
+    const GIB: usize = 1 << 30;
+    const TOP: usize = 1 << 40;
+
+    fn want(size: usize) -> Want {
+        Want { size, align: 2 * MIB, lowest: 4 * GIB, end: TOP, most: 4 * GIB, slack: 64 * MIB, hold_low: true, down_most: usize::MAX }
+    }
+
+    fn s(base: usize, len: usize) -> Stretch {
+        Stretch { base, len }
+    }
+
+    /// `free` less `holds`, written apart from the code under test.
+    fn minus(free: &[Stretch], holds: &[Stretch]) -> Vec<Stretch> {
+        let mut left = Vec::new();
+        for f in free {
+            let mut at = f.base;
+            let mut cuts: Vec<Stretch> =
+                holds.iter().copied().filter(|h| h.base < f.end() && h.end() > f.base).collect();
+            cuts.sort_by_key(|h| h.base);
+            for h in cuts {
+                if h.base > at {
+                    left.push(s(at, h.base - at));
+                }
+                at = at.max(h.end());
+            }
+            if at < f.end() {
+                left.push(s(at, f.end() - at));
+            }
+        }
+        left
+    }
+
+    #[test]
+    fn parse_off_by_default() {
+        for value in [None, Some(""), Some("0"), Some("off"), Some("  "), Some("OFF")] {
+            assert_eq!(parse(value), Classes::default(), "{value:?}");
+            assert_eq!(parse_words(value), Ok(Classes::default()), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn parse_words_and_ignores_spaces_and_case() {
+        assert_eq!(parse(Some("probe")), Classes { probe: true, ..Classes::default() });
+        assert_eq!(parse(Some("wc")), Classes { wc: true, ..Classes::default() });
+        assert_eq!(parse(Some("wc,windows")), Classes { wc: true, windows: true, ..Classes::default() });
+        assert_eq!(parse(Some(" Probe , WC ,")), Classes { probe: true, wc: true, ..Classes::default() });
+        assert_eq!(
+            parse(Some("probe,hold-map")),
+            Classes { probe: true, around: Around::Map, ..Classes::default() }
+        );
+        assert_eq!(parse(Some("probe,hold-heap")).around, Around::Heap);
+        assert_eq!(parse(Some("probe,hold-buffer")).around, Around::Buffer);
+        assert_eq!(parse(Some("probe")).around, Around::All);
+    }
+
+    #[test]
+    fn parse_unknown_word_stays_off() {
+        assert_eq!(parse(Some("wc,all")), Classes::default());
+        assert_eq!(parse_words(Some("wc,all")), Err("all".to_owned()));
+        assert_eq!(parse(Some("1")), Classes::default());
+    }
+
+    #[test]
+    fn plan_loose_holds_only_outside_the_window() {
+        let free = [s(GIB, GIB), s(8 * GIB, 10 * GIB), s(TOP + GIB, 100 * GIB)];
+        let steer = plan(&free, want(64 * MIB), Mode::Loose).expect("a plan");
+        assert_eq!(steer.mode, Mode::Loose);
+        assert_eq!(steer.holds, vec![s(GIB, GIB), s(TOP + GIB, 100 * GIB)]);
+        assert_eq!(steer.open, vec![s(8 * GIB, 10 * GIB)]);
+        assert_eq!(steer.at, 8 * GIB);
+    }
+
+    #[test]
+    fn plan_loose_cuts_a_stretch_that_crosses_the_window_edges() {
+        // Even a short piece outside is held when it touches free space
+        // inside: a mapping could start in it.
+        let free = [s(4 * GIB - 16 * MIB, TOP - 4 * GIB + 32 * MIB)];
+        let steer = plan(&free, want(64 * MIB), Mode::Loose).expect("a plan");
+        assert_eq!(steer.holds, vec![s(4 * GIB - 16 * MIB, 16 * MIB), s(TOP, 16 * MIB)]);
+        assert_eq!(steer.open, vec![s(4 * GIB, TOP - 4 * GIB)]);
+    }
+
+    #[test]
+    fn plan_loose_leaves_outside_stretches_smaller_than_the_size() {
+        let free = [s(GIB, 32 * MIB), s(8 * GIB, GIB), s(TOP + GIB, 63 * MIB)];
+        let steer = plan(&free, want(64 * MIB), Mode::Loose).expect("a plan");
+        assert_eq!(steer.holds, vec![]);
+    }
+
+    #[test]
+    fn plan_leaves_the_low_4gib_when_asked() {
+        let free = [s(GIB, GIB), s(4 * GIB - 16 * MIB, GIB), s(TOP + GIB, GIB)];
+        for mode in [Mode::Loose, Mode::Tight] {
+            let steer = plan(&free, Want { hold_low: false, ..want(64 * MIB) }, mode).expect("a plan");
+            assert!(steer.holds.iter().all(|h| h.base >= 4 * GIB), "{mode:?} {:?}", steer.holds);
+        }
+    }
+
+    #[test]
+    fn plan_tight_aligns_to_2mib_and_holds_the_head() {
+        let free = [s(8 * GIB + GRAIN, GIB)];
+        let steer = plan(&free, want(64 * MIB), Mode::Tight).expect("a plan");
+        assert_eq!(steer.at, 8 * GIB + 2 * MIB);
+        assert!(steer.holds.contains(&s(8 * GIB + GRAIN, 2 * MIB - GRAIN)), "{:?}", steer.holds);
+    }
+
+    #[test]
+    fn plan_tight_picks_the_lowest_fit_in_the_window() {
+        let free = [s(GIB, GIB), s(5 * GIB, 32 * MIB), s(6 * GIB, GIB), s(9 * GIB, GIB), s(TOP + GIB, GIB)];
+        let steer = plan(&free, want(64 * MIB), Mode::Tight).expect("a plan");
+        assert_eq!(steer.at, 6 * GIB);
+    }
+
+    #[test]
+    fn plan_tight_leaves_one_candidate() {
+        let free = [
+            s(GIB, GIB),
+            s(5 * GIB, 32 * MIB),
+            s(6 * GIB + GRAIN, GIB),
+            s(9 * GIB, GIB),
+            s(TOP - GIB, 3 * GIB),
+            s(TOP + 8 * GIB, 100 * GIB),
+        ];
+        let w = want(64 * MIB);
+        let steer = plan(&free, w, Mode::Tight).expect("a plan");
+        let fits: Vec<Stretch> =
+            minus(&free, &steer.holds).into_iter().filter(|f| f.len >= w.size).collect();
+        assert_eq!(fits, vec![s(steer.at, w.size + w.slack)]);
+        assert_eq!(steer.open, fits);
+        assert_eq!(steer.at % w.align, 0);
+        for h in &steer.holds {
+            assert_eq!((h.base % GRAIN, h.len % GRAIN), (0, 0), "{h:?}");
+            assert!(free.iter().any(|f| f.base <= h.base && h.end() <= f.end()), "{h:?} is not free");
+        }
+    }
+
+    #[test]
+    fn plan_tight_never_holds_the_tail_closer_than_the_slack() {
+        let free = [s(8 * GIB, GIB)];
+        for slack in [0, 2 * MIB, 64 * MIB] {
+            let w = Want { slack, ..want(64 * MIB) };
+            let steer = plan(&free, w, Mode::Tight).expect("a plan");
+            assert_eq!(steer.holds, vec![s(8 * GIB + w.size + slack, GIB - w.size - slack)], "slack {slack}");
+        }
+        // Less room after the target than the slack: nothing of the tail is held.
+        let short = [s(8 * GIB, 100 * MIB)];
+        let steer = plan(&short, want(64 * MIB), Mode::Tight).expect("a plan");
+        assert_eq!(steer.holds, vec![]);
+        assert_eq!(steer.open, vec![s(8 * GIB, 100 * MIB)]);
+    }
+
+    #[test]
+    fn plan_tight_holds_what_touches_the_target_past_the_window() {
+        // The target's stretch runs past the window's end: the part past
+        // it is held whatever its size, or a mapping could end above it.
+        let free = [s(TOP - 80 * MIB, 96 * MIB)];
+        let steer = plan(&free, want(64 * MIB), Mode::Tight).expect("a plan");
+        assert_eq!(steer.at, TOP - 80 * MIB);
+        assert_eq!(steer.holds, vec![s(TOP, 16 * MIB)]);
+    }
+
+    #[test]
+    fn plan_refuses_a_fit_that_ends_past_the_window() {
+        let free = [s(TOP - 32 * MIB, GIB)];
+        for mode in [Mode::Loose, Mode::Tight] {
+            assert_eq!(plan(&free, want(64 * MIB), mode), None, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn plan_refuses_sizes_out_of_range_and_takes_its_upper_bound_from_the_want() {
+        let free = [s(8 * GIB, 16 * GIB)];
+        for mode in [Mode::Loose, Mode::Tight] {
+            assert_eq!(plan(&free, want(LEAST - GRAIN), mode), None);
+            assert_eq!(plan(&free, Want { most: 3 * GIB, ..want(0xF000_0000) }, mode), None);
+            assert!(plan(&free, Want { most: 0xF000_0000, ..want(0xF000_0000) }, mode).is_some());
+            assert_eq!(plan(&free, Want { align: 3 * MIB, ..want(64 * MIB) }, mode), None);
+        }
+    }
+
+    #[test]
+    fn plan_refuses_no_fit() {
+        let free = [s(GIB, GIB), s(8 * GIB, 32 * MIB), s(TOP + GIB, GIB)];
+        for mode in [Mode::Loose, Mode::Tight] {
+            assert_eq!(plan(&free, want(64 * MIB), mode), None, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn plan_refuses_too_many_holds() {
+        let mut free = vec![s(8 * GIB, GIB)];
+        free.extend((0..=HOLDS_MOST).map(|i| s(TOP + GIB + i * 2 * GIB, GIB)));
+        for mode in [Mode::Loose, Mode::Tight] {
+            assert_eq!(plan(&free, want(64 * MIB), mode), None, "{mode:?}");
+        }
+        free.truncate(HOLDS_MOST + 1);
+        assert!(plan(&free, want(64 * MIB), Mode::Loose).is_some());
+    }
+
+    #[test]
+    fn landing_verdicts() {
+        let w = want(64 * MIB);
+        assert_eq!(landing(0, w.size, &w), Landing::Refused);
+        assert_eq!(landing(8 * GIB, w.size, &w), Landing::Usable(8 * GIB));
+        assert_eq!(landing(4 * GIB, w.size, &w), Landing::Usable(4 * GIB));
+        assert_eq!(landing(TOP - w.size, w.size, &w), Landing::Usable(TOP - w.size));
+        assert_eq!(landing(8 * GIB + GRAIN, w.size, &w), Landing::Misaligned(8 * GIB + GRAIN));
+        assert_eq!(landing(2 * GIB, w.size, &w), Landing::OutOfWindow(2 * GIB));
+        assert_eq!(landing(4 * GIB - 2 * MIB, w.size, &w), Landing::OutOfWindow(4 * GIB - 2 * MIB));
+        // Its end past the window, by the length the mapping really takes.
+        assert_eq!(landing(TOP - w.size, w.size + GRAIN, &w), Landing::OutOfWindow(TOP - w.size));
+        assert_eq!(landing(TOP + GIB, w.size, &w), Landing::OutOfWindow(TOP + GIB));
+        assert_eq!(landing(usize::MAX - GRAIN, w.size, &w), Landing::OutOfWindow(usize::MAX - GRAIN));
+    }
+
+    #[test]
+    fn room_needs_the_floor_left_after_the_heap() {
+        assert!(room(24_000, 4_000, 4_000, 16_000));
+        assert!(!room(24_000, 4_001, 4_000, 16_000));
+        assert!(!room(24_000, 4_000, 4_001, 16_000));
+        assert!(room(24_000, 0, 24_000, 0));
+        assert!(!room(24_000, 25_000, 0, 1), "use over the budget");
+        assert!(!room(0, 0, 1, 0));
+        assert!(!room(u64::MAX, u64::MAX - 1, u64::MAX, u64::MAX), "no overflow");
+    }
+
+    #[test]
+    fn consumed_names_what_left_the_free_list() {
+        let before = [s(GIB, GIB), s(8 * GIB, GIB), s(16 * GIB, GIB)];
+        assert_eq!(consumed(&before, &before), vec![]);
+        let after = [s(GIB, GIB), s(8 * GIB, 16 * MIB), s(8 * GIB + 80 * MIB, GIB - 80 * MIB)];
+        assert_eq!(consumed(&before, &after), vec![s(8 * GIB + 16 * MIB, 64 * MIB), s(16 * GIB, GIB)]);
+        // What became free in between is not counted.
+        assert_eq!(consumed(&after, &before), vec![]);
+    }
+
+    #[test]
+    fn off_card_is_a_use_that_grew_by_less_than_nine_tenths_of_the_heap() {
+        assert!(!off_card(1000, 1064, 64));
+        assert!(!off_card(1000, 1054, 64));
+        assert!(off_card(1000, 1053, 64));
+        assert!(off_card(1000, 1000, 64));
+        assert!(off_card(1000, 900, 64), "the use fell");
+        assert!(!off_card(1000, 1000, 0));
+    }
+
+    #[test]
+    fn the_holds_start_and_end_at_the_calls_asked() {
+        let calls = [Call::Heap, Call::Buffer, Call::Map];
+        let at = |around: Around| {
+            (
+                calls.iter().copied().filter(|&c| around.starts(c)).collect::<Vec<_>>(),
+                calls.iter().copied().filter(|&c| around.ends(c)).collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(at(Around::All), (vec![Call::Heap], vec![Call::Map]));
+        assert_eq!(at(Around::Heap), (vec![Call::Heap], vec![Call::Heap]));
+        assert_eq!(at(Around::Buffer), (vec![Call::Buffer], vec![Call::Buffer]));
+        assert_eq!(at(Around::Map), (vec![Call::Map], vec![Call::Map]));
+    }
+
+    fn tried() -> Try {
+        Try {
+            mode: Some(Mode::Tight),
+            planned: Some((8 * GIB, 7)),
+            pieces: Some(9),
+            slow: None,
+            take_ms: 0.25,
+            held_ms: 1.5,
+            cut: false,
+            calls_ms: [Some(0.4), Some(0.1), Some(0.9)],
+            landed: 8 * GIB,
+            extent: Some(s(8 * GIB, 64 * MIB + GRAIN)),
+            verdict: Landing::Usable(8 * GIB),
+            local: [Some(1000 << 20), Some(1064 << 20)],
+            refusal: None,
+            took: Default::default(),
+            mapped: None,
+        }
+    }
+
+    #[test]
+    fn line_says_the_plan_the_landing_what_it_takes_and_the_cards_use() {
+        assert_eq!(
+            line(&tried(), 64 * MIB, Some(12)),
+            "tight, 64 MiB: planned 0x200000000 under 7 holds (9 reservations taken in 0.25 ms, stood 1.50 ms); \
+             calls Heap 0.40 ms, Buffer 0.10 ms, Map 0.90 ms; \
+             landed 0x200000000: usable; takes 0x200000000+0x4010000 (64 KiB over its size); \
+             card memory in use 1000 -> 1064 MiB; 12 threads"
+        );
+        let plain = Try {
+            mode: None,
+            planned: None,
+            extent: None,
+            local: [None, None],
+            verdict: Landing::OutOfWindow(TOP + GIB),
+            landed: TOP + GIB,
+            ..tried()
+        };
+        assert_eq!(
+            line(&plain, 64 * MIB, None),
+            "not steered, 64 MiB: calls Heap 0.40 ms, Buffer 0.10 ms, Map 0.90 ms; \
+             landed 0x10040000000: OUT OF THE WINDOW; extent unknown; card memory in use unknown"
+        );
+        let off = Try { verdict: Landing::Misaligned(8 * GIB + GRAIN), mode: Some(Mode::Loose), ..tried() };
+        assert!(line(&off, 64 * MIB, None).contains(": OFF THE LINE;"), "{}", line(&off, 64 * MIB, None));
+    }
+
+    #[test]
+    fn line_says_holds_released_at_the_limit_and_only_the_calls_made() {
+        let t = Try { cut: true, held_ms: 1000.0, ..tried() };
+        let said = line(&t, 64 * MIB, None);
+        assert!(
+            said.contains("(9 reservations taken in 0.25 ms, stood 1000.00 ms, RELEASED AT THE LIMIT before the calls were done);"),
+            "{said}"
+        );
+        let no = NoMap { call: Some(Call::Heap), hresult: 0x8007_000E_u32 as i32, removed: None };
+        let t = Try { calls_ms: [Some(2.0), None, None], refusal: Some(no), landed: 0, ..tried() };
+        let said = line(&t, 64 * MIB, None);
+        assert!(said.ends_with("; calls Heap 2.00 ms; refused at Heap (0x8007000e)"), "{said}");
+    }
+
+    #[test]
+    fn line_flags_a_heap_the_cards_use_does_not_show() {
+        let t = Try { local: [Some(1000 << 20), Some(1010 << 20)], ..tried() };
+        let said = line(&t, 64 * MIB, None);
+        assert!(said.contains("1000 -> 1010 MiB (GREW BY LESS THAN THE HEAP: likely in the PC's memory)"), "{said}");
+        assert!(!line(&tried(), 64 * MIB, None).contains("GREW BY LESS"));
+    }
+
+    #[test]
+    fn line_says_a_refusal_its_code_and_a_removed_device() {
+        let no = NoMap { call: Some(Call::Heap), hresult: 0x8007_000E_u32 as i32, removed: None };
+        let t = Try { refusal: Some(no), verdict: Landing::Refused, landed: 0, ..tried() };
+        let said = line(&t, 64 * MIB, None);
+        assert!(said.ends_with("; refused at Heap (0x8007000e)"), "{said}");
+        let gone = NoMap { removed: Some(0x887A_0005_u32 as i32), call: Some(Call::Map), ..no };
+        let said = line(&Try { refusal: Some(gone), ..t }, 64 * MIB, None);
+        assert!(said.ends_with("; refused at Map (0x8007000e), DEVICE REMOVED (0x887a0005)"), "{said}");
+    }
+
+    #[test]
+    fn parse_slow_lifts_the_limit_on_the_downward_search() {
+        let c = parse(Some("probe,slow"));
+        assert!(c.probe && c.slow, "{c:?}");
+        assert!(!parse(Some("probe")).slow);
+    }
+
+    #[test]
+    fn crossing_is_down_to_the_nearest_open_fit_when_none_is_above() {
+        let w = want(64 * MIB);
+        let loose = Steer { mode: Mode::Loose, at: 8 * GIB, open: vec![s(8 * GIB, GIB), s(32 * GIB, GIB)], holds: vec![] };
+        // A fit at or above the start: the search goes up to it, crossing nothing.
+        assert_eq!(crossing(8 * GIB, &loose, &w), 0);
+        assert_eq!(crossing(16 * GIB, &loose, &w), 0);
+        assert_eq!(crossing(32 * GIB + GIB / 2, &loose, &w), 0);
+        // None above: down past what is taken to the top of the nearest fit.
+        assert_eq!(crossing(40 * GIB, &loose, &w), 7 * GIB);
+        assert_eq!(crossing(TOP + GIB, &loose, &w), TOP + GIB - 33 * GIB);
+        // The start inside a stretch, too near its end for the size: the fit
+        // just under the start crosses nothing taken.
+        assert_eq!(crossing(33 * GIB - 32 * MIB, &loose, &w), 0);
+    }
+
+    #[test]
+    fn crossing_for_a_tight_plan_is_down_to_its_one_open_stretch() {
+        let w = want(64 * MIB);
+        let tight = Steer { mode: Mode::Tight, at: 8 * GIB, open: vec![s(8 * GIB, 128 * MIB)], holds: vec![] };
+        assert_eq!(crossing(TOP + GIB, &tight, &w), TOP + GIB - 8 * GIB - 128 * MIB);
+        assert_eq!(crossing(16 * GIB, &tight, &w), 16 * GIB - 8 * GIB - 128 * MIB);
+        assert_eq!(crossing(8 * GIB, &tight, &w), 0);
+        assert_eq!(crossing(4 * GIB, &tight, &w), 0);
+        // No start known (the reservation was refused), or nothing open: no estimate holds.
+        assert_eq!(crossing(0, &tight, &w), usize::MAX);
+        assert_eq!(crossing(TOP, &Steer { open: vec![], ..tight }, &w), usize::MAX);
+    }
+
+    #[test]
+    fn search_start_is_a_base_less_reservations_address() {
+        let start = search_start();
+        assert!(start != 0 && start.is_multiple_of(GRAIN), "{start:#x}");
+    }
+
+    #[test]
+    fn attempt_does_not_steer_when_the_search_would_cross_too_far_down() {
+        let _one = one();
+        let start = search_start();
+        if start < 128 * GIB {
+            println!("searches start at {start:#x}: no window 64 GiB under it to test with");
+            return;
+        }
+        // A window wholly under where searches start, 64 GiB short of it,
+        // and no downward crossing allowed.
+        let end = (start - 64 * GIB) / (2 * MIB) * (2 * MIB);
+        let w = Want { end, down_most: 0, ..want(64 * MIB) };
+        let t = attempt(&w, Some(Mode::Loose), Around::All, HOLD_MOST, false, &|| None, &|_| {
+            panic!("mapped though not to be steered")
+        });
+        let (from, down, most) = t.slow.expect("not steered for the downward search");
+        assert!(from >= end && down >= 64 * GIB && most == 0, "{from:#x} {down:#x} {most}");
+        assert_eq!((t.pieces, t.held_ms, t.verdict, t.calls_ms), (Some(0), 0.0, Landing::Refused, [None; 3]));
+        assert_eq!(live_holds(), 0);
+    }
+
+    #[test]
+    fn line_says_why_a_search_was_not_steered() {
+        let t = Try {
+            mode: Some(Mode::Loose),
+            slow: Some((0x1c5_0000_0000, 900 * GIB, 64 * GIB)),
+            calls_ms: [None; 3],
+            verdict: Landing::Refused,
+            landed: 0,
+            ..tried()
+        };
+        assert_eq!(
+            line(&t, 64 * MIB, None),
+            "loose, 64 MiB: planned 0x200000000 under 7 holds; NOT STEERED: base-less searches start at \
+             0x1c500000000, 900 GiB above where this one must land, past the limit of 64 GiB (the system \
+             crosses that downward under the holds, some seconds a TiB, every other thread's reservations \
+             waiting); nothing held, nothing mapped"
+        );
+    }
+
+    #[test]
+    fn released_line_says_only_what_was_seen() {
+        // Nothing observes the allocations other threads made while the
+        // holds stood: a refusal in code that handles it (the driver's, the
+        // system's) does not end the process. The line must not say none
+        // failed.
+        assert_eq!(released_line(0, [0, 0]), "released; 0 holds left standing");
+        assert_eq!(released_line(2, [0, 0]), "released; 2 holds left standing");
+        // Where the system's searches start, before the probe and after: a
+        // steered landing moves it down for good.
+        assert_eq!(
+            released_line(0, [0x1c5_1000_0000, 0xff_0000_0000]),
+            "released; 0 holds left standing; base-less searches started at 0x1c510000000 before the probe, \
+             at 0xff00000000 now (MOVED DOWN: later reservations of the process land from there)"
+        );
+        assert_eq!(
+            released_line(0, [0x1c5_1000_0000, 0x1c5_1000_0000]),
+            "released; 0 holds left standing; base-less searches started at 0x1c510000000 before the probe, \
+             at 0x1c510000000 now"
+        );
+    }
+
+    #[test]
+    fn line_says_no_plan_and_holds_that_were_not_taken() {
+        let t = Try { planned: None, verdict: Landing::Refused, landed: 0, ..tried() };
+        let said = line(&t, 64 * MIB, None);
+        assert!(said.starts_with("tight, 64 MiB: no plan") && said.ends_with("nothing mapped"), "{said}");
+        let said = line(&Try { pieces: None, ..tried() }, 64 * MIB, None);
+        assert!(said.contains("under 7 holds (NOT TAKEN: mapped without them); calls Heap"), "{said}");
+    }
+
+    /// `attempt` with a stand-in for the device: the three calls are told
+    /// in order and the first one refuses or the last one does.
+    ///
+    /// The other tests of this binary allocate beside it, so the window
+    /// here is all of the address space but its last 64 GiB, and the holds
+    /// are loose: nothing another thread would be given is held. (With
+    /// the title's window and searches starting above it, the system's own
+    /// search goes down past the holds, for seconds:
+    /// `tests/titlebar_hold_cost.rs`.)
+    fn attempt_with(around: Around, fail_at: Call) -> (Try, Vec<(Call, bool, usize)>) {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let no = NoMap { call: Some(fail_at), hresult: -1, removed: None };
+        let w = Want { lowest: 0, end: user_top() - 64 * GIB, ..want(64 * MIB) };
+        let t = attempt(&w, Some(Mode::Loose), around, HOLD_MOST, false, &|| Some(7), &|each| {
+            for call in [Call::Heap, Call::Buffer, Call::Map] {
+                each(call, false);
+                seen.borrow_mut().push((call, false, live_holds()));
+                each(call, true);
+                seen.borrow_mut().push((call, true, live_holds()));
+                if call == fail_at {
+                    break;
+                }
+            }
+            Err(no)
+        });
+        (t, seen.into_inner())
+    }
+
+    /// The count of standing holds is the process's: one test with holds at a time.
+    fn one() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[test]
+    fn attempt_holds_only_around_the_call_asked() {
+        let _one = one();
+        for (around, first, last) in [
+            (Around::All, Call::Heap, Call::Map),
+            (Around::Heap, Call::Heap, Call::Heap),
+            (Around::Buffer, Call::Buffer, Call::Buffer),
+            (Around::Map, Call::Map, Call::Map),
+        ] {
+            let (t, seen) = attempt_with(around, Call::Map);
+            assert_eq!(seen.len(), 6, "{around:?}: every call is told before and after");
+            for (call, done, live) in seen {
+                let standing = (call as usize, done) >= (first as usize, false) && (call as usize, done) < (last as usize, true);
+                assert_eq!(live > 0, standing, "{around:?}: holds standing at {call:?} done={done}");
+            }
+            assert_eq!(live_holds(), 0);
+            assert!(t.pieces.is_some_and(|p| p > 0) && t.held_ms > 0.0, "{around:?}: {:?} {}", t.pieces, t.held_ms);
+            assert_eq!((t.verdict, t.landed, t.local), (Landing::Refused, 0, [Some(7), None]));
+            assert_eq!(t.refusal.map(|no| no.call), Some(Some(Call::Map)));
+        }
+    }
+
+    #[test]
+    fn attempt_releases_the_holds_when_a_call_before_their_end_refuses() {
+        let _one = one();
+        let (t, seen) = attempt_with(Around::All, Call::Heap);
+        assert_eq!(seen.len(), 2);
+        assert!(seen[1].2 > 0, "the holds still stand when the heap is refused: they end at Map");
+        assert_eq!(live_holds(), 0, "and are released before attempt returns");
+        assert!(t.held_ms > 0.0);
+        assert_eq!(t.refusal.map(|no| no.call), Some(Some(Call::Heap)));
+    }
+
+    #[test]
+    fn attempt_without_a_plan_maps_nothing() {
+        // No free stretch takes a size no address space has.
+        let w = Want { size: usize::MAX / 2, most: usize::MAX, ..want(64 * MIB) };
+        let t = attempt(&w, Some(Mode::Loose), Around::All, HOLD_MOST, false, &|| None, &|_| {
+            panic!("mapped without a plan")
+        });
+        assert_eq!((t.planned, t.verdict), (None, Landing::Refused));
+        assert!(line(&t, w.size, None).contains("no plan"));
+    }
+
+    /// A stand-in for the device whose `slow` call takes `ms`; it refuses
+    /// at Map. What `live_holds` was at the start and the end of the slow
+    /// call is returned with the try.
+    fn attempt_slow(around: Around, slow: Call, ms: u64, most: Duration) -> (Try, [usize; 2]) {
+        let seen = std::cell::Cell::new([0, 0]);
+        let w = Want { lowest: 0, end: user_top() - 64 * GIB, ..want(64 * MIB) };
+        let t = attempt(&w, Some(Mode::Loose), around, most, false, &|| None, &|each| {
+            for call in [Call::Heap, Call::Buffer, Call::Map] {
+                each(call, false);
+                if call == slow {
+                    let first = live_holds();
+                    std::thread::sleep(Duration::from_millis(ms));
+                    seen.set([first, live_holds()]);
+                }
+                each(call, true);
+            }
+            Err(NoMap { call: Some(Call::Map), hresult: -1, removed: None })
+        });
+        (t, seen.get())
+    }
+
+    #[test]
+    fn attempt_releases_the_holds_at_the_limit_while_a_call_runs() {
+        let _one = one();
+        let (t, [first, last]) = attempt_slow(Around::All, Call::Buffer, 600, Duration::from_millis(50));
+        assert!(first > 0, "the holds stood when the slow call began");
+        assert_eq!(last, 0, "and were released at the limit, before it ended");
+        assert!(t.cut);
+        assert!((50.0..550.0).contains(&t.held_ms), "stood {} ms", t.held_ms);
+        assert_eq!(live_holds(), 0);
+    }
+
+    #[test]
+    fn attempt_unwinds_and_releases_the_holds_when_a_call_panics() {
+        let _one = one();
+        let (sent, got) = std::sync::mpsc::channel();
+        // On a thread of its own, so a hang fails the test instead of the run.
+        std::thread::spawn(move || {
+            let w = Want { lowest: 0, end: user_top() - 64 * GIB, ..want(64 * MIB) };
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                attempt(&w, Some(Mode::Loose), Around::All, HOLD_MOST, false, &|| None, &|each| {
+                    each(Call::Heap, false);
+                    panic!("a call that panics under the holds");
+                })
+            }))
+            .is_err();
+            let _ = sent.send((unwound, live_holds()));
+        });
+        let (unwound, live) = got.recv_timeout(Duration::from_secs(20)).expect("attempt hung after a panic under the holds");
+        assert!(unwound);
+        assert_eq!(live, 0, "holds left standing");
+    }
+
+    #[test]
+    fn attempt_does_not_cut_holds_that_end_in_time() {
+        let _one = one();
+        let (t, [first, last]) = attempt_slow(Around::All, Call::Buffer, 20, Duration::from_secs(30));
+        assert!(first > 0 && last > 0, "the holds stood all through the call");
+        assert!(!t.cut);
+        assert!(t.held_ms >= 20.0, "stood {} ms", t.held_ms);
+        assert_eq!(live_holds(), 0);
+    }
+
+    #[test]
+    fn attempt_times_each_call_and_the_taking_of_the_holds() {
+        let _one = one();
+        let (t, _) = attempt_slow(Around::Map, Call::Buffer, 40, HOLD_MOST);
+        let [heap, buffer, map] = t.calls_ms;
+        assert!(heap.is_some_and(|ms| ms < 40.0), "{heap:?}");
+        assert!(buffer.is_some_and(|ms| ms >= 40.0), "{buffer:?}");
+        assert!(map.is_some(), "the refused call is timed too");
+        assert!(t.take_ms >= 0.0 && t.take_ms <= t.held_ms, "taken in {} ms, stood {} ms", t.take_ms, t.held_ms);
+        assert!(t.held_ms < 40.0, "held around Map only, not the slow Buffer call: {} ms", t.held_ms);
+        // A call never made is not timed.
+        let (t, _) = attempt_slow(Around::All, Call::Map, 0, HOLD_MOST);
+        assert!(t.calls_ms.iter().all(Option::is_some));
+        let w = Want { lowest: 0, end: user_top() - 64 * GIB, ..want(64 * MIB) };
+        let t = attempt(&w, Some(Mode::Loose), Around::All, HOLD_MOST, false, &|| None, &|each| {
+            each(Call::Heap, false);
+            each(Call::Heap, true);
+            Err(NoMap { call: Some(Call::Heap), hresult: -1, removed: None })
+        });
+        assert_eq!((t.calls_ms[1], t.calls_ms[2]), (None, None));
+    }
+
+    /// Bytes a second written to `len` bytes at `at`, `threads` at a time
+    /// each on its own part: from a 1 MiB source in order, or in 256-byte
+    /// pieces at scattered places.
+    fn write_rate(at: *mut u8, len: usize, threads: usize, scattered: bool) -> f64 {
+        let source = vec![0x5a_u8; MIB];
+        let part = len / threads / MIB * MIB;
+        let at = at as usize;
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            for t in 0..threads {
+                let source = &source;
+                scope.spawn(move || {
+                    let base = (at + t * part) as *mut u8;
+                    if scattered {
+                        let mut x = 0x9e37_79b9_usize + t;
+                        for _ in 0..part / 256 {
+                            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                            let to = (x >> 20) % (part / 256) * 256;
+                            // SAFETY: 256 bytes inside this thread's part of the mapping.
+                            unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), base.add(to), 256) };
+                        }
+                    } else {
+                        for to in (0..part).step_by(MIB) {
+                            // SAFETY: 1 MiB inside this thread's part of the mapping.
+                            unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), base.add(to), MIB) };
+                        }
+                    }
+                });
+            }
+        });
+        (part * threads) as f64 / started.elapsed().as_secs_f64()
+    }
+
+    /// Write and read rates of `len` bytes at `at`, in one line.
+    fn rates(what: &str, at: *mut u8, len: usize) -> String {
+        let gbs = |rate: f64| rate / 1e9;
+        let w1 = write_rate(at, len, 1, false);
+        let w4 = write_rate(at, len, 4, false);
+        let s1 = write_rate(at, len, 1, true);
+        let s4 = write_rate(at, len, 4, true);
+        let mut back = vec![0_u8; MIB];
+        let started = Instant::now();
+        // SAFETY: the first 1 MiB of the mapping, written above.
+        unsafe { std::ptr::copy_nonoverlapping(at, back.as_mut_ptr(), MIB) };
+        let read = MIB as f64 / started.elapsed().as_secs_f64();
+        std::hint::black_box(&back);
+        format!(
+            "{what}: writes in order {:.2} GB/s (1 thread) {:.2} (4); scattered 256-byte writes {:.2} GB/s (1) {:.2} (4); 1 MiB read back {:.3} GB/s",
+            gbs(w1),
+            gbs(w4),
+            gbs(s1),
+            gbs(s4),
+            gbs(read)
+        )
+    }
+
+    /// What the system's calls answer on mapped card memory at `at`: recorded, not judged.
+    fn facts(at: usize) -> String {
+        use windows_sys::Win32::Foundation::GetLastError;
+        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+        use windows_sys::Win32::System::Memory::{GetWriteWatch, PAGE_READONLY, VirtualProtect};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let info = query(at);
+        // SAFETY: calls on one page of a live mapping; each may refuse, and what it answers is the record.
+        unsafe {
+            let mut old = 0;
+            let protected = VirtualProtect(at as *const _, 4096, PAGE_READONLY, &mut old);
+            let protect_error = GetLastError();
+            if protected != 0 {
+                VirtualProtect(at as *const _, 4096, old, &mut old);
+            }
+            let (mut pages, mut count, mut grain) = ([std::ptr::null_mut(); 16], 16_usize, 0_u32);
+            let watch = GetWriteWatch(0, at as *const _, GRAIN, pages.as_mut_ptr(), &mut count, &mut grain);
+            let watch_error = GetLastError();
+            let (mut buffer, mut read) = ([0_u8; 4096], 0_usize);
+            let rpm = ReadProcessMemory(GetCurrentProcess(), at as *const _, buffer.as_mut_ptr().cast(), 4096, &mut read);
+            let rpm_error = GetLastError();
+            format!(
+                "VirtualQuery state {:#x} type {:#x} protect {:#x} region {:#x}; VirtualProtect(READONLY) {} (error {protect_error}); GetWriteWatch {watch} (error {watch_error}); ReadProcessMemory {} with {read} bytes (error {rpm_error})",
+                info.map_or(0, |i| i.State),
+                info.map_or(0, |i| i.Type),
+                info.map_or(0, |i| i.Protect),
+                info.map_or(0, |i| i.RegionSize),
+                protected != 0,
+                rpm != 0,
+            )
+        }
+    }
+
+    /// Where `Map` lands on this card, plain and steered, per size; which
+    /// of the three calls takes the address space; what the mapping
+    /// takes; what the system's calls answer on it; write rates against
+    /// an UPLOAD buffer and the PC's memory in the same run.
+    ///
+    /// Run it alone, with no game running:
+    /// `cargo test -p leonida-gpu --lib -- --ignored --nocapture --test-threads 1 title_rebar_probe`.
+    /// Each row is made on a device of its own, sizes ascending, so a
+    /// refusal that removes the device cannot spoil a later row. A size
+    /// the card has no room for is passed over. It asserts only that the
+    /// smallest size lands usable when steered, and that no hold is left.
+    #[test]
+    #[ignore = "GPU: needs a D3D12 device with GPU_UPLOAD; run only when no game is running"]
+    fn title_rebar_probe() {
+        let _one = one();
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory1, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+            DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3, IDXGIFactory6,
+        };
+        // SAFETY: plain creation and queries.
+        let factory: IDXGIFactory6 = unsafe { CreateDXGIFactory1() }.expect("a DXGI factory");
+        let adapter: IDXGIAdapter3 =
+            unsafe { factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) }.expect("an adapter");
+        let figures = || {
+            let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            // SAFETY: a plain query that fills our structure.
+            unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own) }
+                .ok()
+                .map(|()| (own.Budget, own.CurrentUsage))
+        };
+        let local = || figures().map(|(_, used)| used);
+        let device = || {
+            let mut device: Option<ID3D12Device> = None;
+            // SAFETY: plain creation.
+            unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("D3D12CreateDevice");
+            device.expect("a device")
+        };
+        if !gpu_upload_supported(&device()) {
+            println!("skipped: this device has no GPU_UPLOAD heaps");
+            return;
+        }
+        let started = Instant::now();
+        // The GPU hold this test runs under lasts 30 minutes at most.
+        let late = || started.elapsed() > Duration::from_secs(25 * 60);
+        // The holds are never cut here: how long they stand by themselves is
+        // what is measured.
+        let uncut = Duration::from_secs(600);
+        let fits = |size: usize| {
+            let Some((budget, used)) = figures() else { panic!("no figures for the card's memory") };
+            let fits = room(budget, used, size as u64, budget - budget / 10 * 8);
+            if !fits {
+                println!("{} MiB: passed over, no room ({} of {} MiB in use)", size >> 20, used >> 20, budget >> 20);
+            }
+            fits
+        };
+        // K1 first: 20 tries at the size a later stage maps (the title's
+        // write-combined heap), each with a plain mapping and then the
+        // in-game probe's own steering (loose, tight if off the line), each
+        // on a device of its own.
+        // If the card refuses one mapping of the heap's size, the tries are
+        // made at 3 GiB (a later stage would then map part of the heap).
+        // Where base-less reservations of this process start now: the system
+        // searches up from there, and down from there only when nothing fits
+        // above (slowly, about 7-9 s a TiB of taken addresses crossed on the
+        // PC it was measured on; and only that moves the start, down).
+        let start = || {
+            // SAFETY: reserves 64 KiB anywhere and releases it at once.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), 64 << 10, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+            if at != 0 {
+                // SAFETY: releases the reservation made above.
+                unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+            }
+            at
+        };
+        println!("[start] base-less reservations start at {:#x}", start());
+        // A driver that places its mappings from the top down would make a
+        // steered mapping cross some 127 TiB of holds down (a quarter of an
+        // hour by the figure above): no steered row then.
+        let mut steer_ok = true;
+        let mut stage3 = 0xF000_0000_usize;
+        if fits(stage3) {
+            let device = device();
+            let w = Want { size: stage3, align: 2 * MIB, lowest: 4 * GIB, end: TOP, most: stage3, slack: SLACK, hold_low: true, down_most: usize::MAX };
+            let t = attempt(&w, None, Around::All, uncut, false, &local, &|each| mapped_heap(&device, stage3 as u64, each));
+            println!("[K1 size check] {}", line(&t, stage3, thread_count()));
+            if t.landed >= user_top() - (16 << 40) {
+                steer_ok = false;
+                println!("[K1] Map placed it in the top 16 TiB (from the top down): no steered row");
+            }
+            if t.refusal.is_some() {
+                stage3 = 3 * GIB;
+                println!("[K1] the card refuses one mapping of 3840 MiB: the tries are made at 3072 MiB");
+            }
+        }
+        let w = Want { size: stage3, align: 2 * MIB, lowest: 4 * GIB, end: TOP, most: stage3, slack: SLACK, hold_low: true, down_most: usize::MAX };
+        let (mut usable, mut stood, mut maps) = (0, Vec::new(), [Vec::new(), Vec::new()]);
+        let mut tries = 0;
+        for n in 0..20 {
+            if late() || !fits(stage3) {
+                break;
+            }
+            tries += 1;
+            for steered in [false, true] {
+                if steered && !steer_ok {
+                    continue;
+                }
+                if steered {
+                    println!("[K1 try {n}] base-less reservations start at {:#x}", start());
+                }
+                let device = device();
+                let map = |each: &mut dyn FnMut(Call, bool)| mapped_heap(&device, stage3 as u64, each);
+                let mut t = attempt(&w, steered.then_some(Mode::Loose), Around::All, uncut, false, &local, &map);
+                let mut said = line(&t, stage3, thread_count());
+                if steered && matches!(t.verdict, Landing::Misaligned(_)) {
+                    drop(t);
+                    t = attempt(&w, Some(Mode::Tight), Around::All, uncut, false, &local, &map);
+                    said = format!("{said}\n        then {}", line(&t, stage3, thread_count()));
+                }
+                println!("[K1 try {n}, {}] {said}", if steered { "steered" } else { "plain" });
+                if let Some(ms) = t.calls_ms[2] {
+                    maps[usize::from(steered)].push(ms);
+                }
+                if steered {
+                    usable += usize::from(matches!(t.verdict, Landing::Usable(_)));
+                    stood.push(t.held_ms);
+                }
+            }
+        }
+        let most = |v: &[f64]| v.iter().copied().fold(0.0_f64, f64::max);
+        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
+        println!(
+            "[K1] {} MiB: steered usable {usable} of {tries}; holds stood mean {:.1} ms, most {:.1} ms; \
+             Map took mean {:.1} ms plain, {:.1} ms steered (most {:.1} ms)",
+            stage3 >> 20,
+            mean(&stood),
+            most(&stood),
+            mean(&maps[0]),
+            mean(&maps[1]),
+            most(&maps[1])
+        );
+        let mut smallest_usable = false;
+        for size in [64 * MIB, GIB, 2 * GIB, 3 * GIB, 0xF000_0000] {
+            if late() {
+                println!("{} MiB and up: left out, the time for this test is up", size >> 20);
+                break;
+            }
+            if !fits(size) {
+                continue;
+            }
+            let w = Want { size, align: 2 * MIB, lowest: 4 * GIB, end: TOP, most: size, slack: SLACK, hold_low: true, down_most: usize::MAX };
+            // The call the plain row shows taking address space, if it is one call.
+            let mut taker = None;
+            let rows = [
+                ("plain", None, SLACK, Around::All),
+                ("loose", Some(Mode::Loose), SLACK, Around::All),
+                ("tight, exact fit", Some(Mode::Tight), 0, Around::All),
+                ("tight, 2 MiB slack", Some(Mode::Tight), 2 * MIB, Around::All),
+                ("tight", Some(Mode::Tight), SLACK, Around::All),
+                ("tight, held around the taking call only", Some(Mode::Tight), SLACK, Around::Map),
+            ];
+            for (n, (name, mode, slack, around)) in rows.into_iter().enumerate() {
+                if mode.is_some() && !steer_ok {
+                    continue;
+                }
+                let around = if n == 5 {
+                    let Some(taker) = taker else {
+                        println!("{name}: passed over, the plain row did not name one call");
+                        continue;
+                    };
+                    taker
+                } else {
+                    around
+                };
+                let device = device();
+                let t = attempt(&Want { slack, ..w }, mode, around, uncut, true, &local, &|each| {
+                    mapped_heap(&device, size as u64, each)
+                });
+                println!("[{name}, held around {around:?}] {}", line(&t, size, thread_count()));
+                for (call, took) in [Call::Heap, Call::Buffer, Call::Map].into_iter().zip(&t.took) {
+                    let bytes: usize = took.iter().map(|s| s.len).sum();
+                    let holds_landing = took.iter().any(|s| s.base <= t.landed && t.landed < s.end());
+                    println!(
+                        "    {call:?} took {} stretches, {} KiB of address space{}",
+                        took.len(),
+                        bytes >> 10,
+                        if holds_landing { ", the landing among them" } else { "" }
+                    );
+                    if n == 0 && holds_landing {
+                        taker = Some(match call {
+                            Call::Heap => Around::Heap,
+                            Call::Buffer => Around::Buffer,
+                            Call::Map => Around::Map,
+                        });
+                    }
+                }
+                if mode.is_some() && size == 64 * MIB && matches!(t.verdict, Landing::Usable(_)) {
+                    smallest_usable = true;
+                }
+                if n == 4 && t.mapped.is_some() {
+                    println!("    {}", facts(t.landed));
+                    let span = size.min(64 * MIB);
+                    println!("    {}", rates("mapped card memory", t.landed as *mut u8, span));
+                    let mut ram = vec![0_u8; span];
+                    println!("    {}", rates("the PC's memory", ram.as_mut_ptr(), span));
+                    let mut upload: Option<ID3D12Resource> = None;
+                    let mut data = std::ptr::null_mut();
+                    // SAFETY: plain creation and mapping of an upload buffer, unmapped below.
+                    let made = unsafe {
+                        device
+                            .CreateCommittedResource(
+                                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+                                D3D12_HEAP_FLAG_NONE,
+                                &D3D12_RESOURCE_DESC {
+                                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                                    Width: span as u64,
+                                    Height: 1,
+                                    DepthOrArraySize: 1,
+                                    MipLevels: 1,
+                                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                    ..Default::default()
+                                },
+                                D3D12_RESOURCE_STATE_GENERIC_READ,
+                                None,
+                                &mut upload,
+                            )
+                            .and_then(|()| upload.as_ref().expect("the buffer").Map(0, None, Some(&mut data)))
+                    };
+                    match made {
+                        Ok(()) => println!("    {}", rates("an UPLOAD buffer", data.cast(), span)),
+                        Err(e) => println!("    no UPLOAD buffer to compare with: {e}"),
+                    }
+                }
+                drop(t);
+            }
+        }
+        assert_eq!(live_holds(), 0, "holds left standing");
+        assert!(smallest_usable, "64 MiB did not land usable under any steered row");
+    }
+}

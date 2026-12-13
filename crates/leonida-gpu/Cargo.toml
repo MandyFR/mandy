@@ -19,7 +19,7 @@ leonida-menu.workspace = true
 leonida-pipeline.workspace = true
 leonida-shader.workspace = true
 leonida-lua.workspace = true
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 windows = { workspace = true, features = [
     "Win32_Devices_Display",
     "Win32_Graphics_Direct3D",
@@ -42,6 +42,12 @@ cc = "1"
 [dev-dependencies]
 leonida-shader = { workspace = true, features = ["host"] }
 tempfile.workspace = true
+
+[[test]]
+# Steps that reserve the process's address space and check what the system
+# says of it: run in order on one thread, with no harness thread beside them.
+name = "titlebar_steer"
+harness = false
 
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).

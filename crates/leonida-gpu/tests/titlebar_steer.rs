@@ -1,0 +1,286 @@
+//! `leonida_gpu::titlebar` against the real process: the free-stretch walk,
+//! the holds, and steering a plain reservation. No device, no game.
+//!
+//! Its own test runner (`harness = false`): every step runs in order on the
+//! main thread, and no other thread of the runner exists. The steps read
+//! and reserve the process's address space and check what the system says
+//! of it afterwards, so any other thread that allocates beside them can make
+//! them fail; while tight holds stand, an allocation of the steered size by
+//! another thread fails outright. The standard runner keeps a thread of its
+//! own beside each test's, and runs tests side by side: a lock between tests
+//! does not stop it.
+//!
+//! Arguments as the standard runner's, for what `cargo test` passes: names
+//! to filter by (`--exact`, `--skip NAME`), `--list`, `--ignored` (there are
+//! none: nothing runs) and `--include-ignored`; the others are accepted and
+//! have no effect.
+
+use std::io::Write;
+use std::time::Instant;
+
+use leonida_gpu::titlebar::{
+    GRAIN, Held, Landing, Mode, Stretch, Want, crossing, free_stretches, landing, live_holds, plan, search_start,
+    user_top,
+};
+use windows_sys::Win32::System::Memory::{
+    MEM_FREE, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
+    VirtualQuery,
+};
+
+const MIB: usize = 1 << 20;
+const GIB: usize = 1 << 30;
+const TOP: usize = 1 << 40;
+
+const STEPS: &[(&str, fn())] = &[
+    ("user_top_is_the_end_of_user_addresses", user_top_is_the_end_of_user_addresses),
+    ("free_stretches_are_free_sorted_and_on_64k_lines", free_stretches_are_free_sorted_and_on_64k_lines),
+    ("held_reserves_then_releases", held_reserves_then_releases),
+    ("a_hold_that_cannot_be_taken_releases_what_it_took", a_hold_that_cannot_be_taken_releases_what_it_took),
+    ("the_stretch_above_the_window_can_be_held_and_released", the_stretch_above_the_window_can_be_held_and_released),
+    ("a_plain_reservation_without_holds_is_recorded", a_plain_reservation_without_holds_is_recorded),
+    ("loose_steering_brings_a_plain_reservation_into_the_window", loose_steering_brings_a_plain_reservation_into_the_window),
+    ("tight_steering_lands_a_plain_reservation_usable", tight_steering_lands_a_plain_reservation_usable),
+];
+
+/// The standard runner's options that take a value.
+const WITH_VALUE: &[&str] = &["--test-threads", "--skip", "--format", "--color", "--logfile", "-Z", "--shuffle-seed"];
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let (mut filters, mut skips) = (Vec::new(), Vec::new());
+    let (mut list, mut exact, mut ignored_only) = (false, false, false);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--list" => list = true,
+            "--exact" => exact = true,
+            "--ignored" => ignored_only = true,
+            "--skip" => skips.extend(args.next()),
+            a if a.starts_with("--skip=") => skips.push(a["--skip=".len()..].to_owned()),
+            a if WITH_VALUE.contains(&a) => {
+                args.next();
+            }
+            a if a.starts_with('-') => {}
+            _ => filters.push(arg),
+        }
+    }
+    let chosen: Vec<&(&str, fn())> = STEPS
+        .iter()
+        .filter(|(name, _)| {
+            let wanted = |f: &String| if exact { name == f } else { name.contains(f.as_str()) };
+            (filters.is_empty() || filters.iter().any(wanted)) && !skips.iter().any(|s| name.contains(s.as_str()))
+        })
+        .filter(|_| !ignored_only)
+        .collect();
+    if list {
+        for (name, _) in &chosen {
+            println!("{name}: test");
+        }
+        return;
+    }
+    println!("\nrunning {} tests, one at a time on one thread", chosen.len());
+    let mut failed = Vec::new();
+    for (name, step) in chosen.iter().copied() {
+        print!("test {name} ... ");
+        let _ = std::io::stdout().flush();
+        let started = Instant::now();
+        // A failed step unwinds through its holds, which release on drop.
+        match std::panic::catch_unwind(step) {
+            Ok(()) => println!("ok ({:.1?})", started.elapsed()),
+            Err(_) => {
+                println!("FAILED");
+                failed.push(*name);
+            }
+        }
+        assert_eq!(live_holds(), 0, "{name} left holds standing");
+    }
+    println!(
+        "\ntest result: {}. {} passed; {} failed",
+        if failed.is_empty() { "ok" } else { "FAILED" },
+        chosen.len() - failed.len(),
+        failed.len()
+    );
+    if !failed.is_empty() {
+        println!("failures: {failed:?}");
+        std::process::exit(101);
+    }
+}
+
+fn want() -> Want {
+    Want { size: 64 * MIB, align: 2 * MIB, lowest: 4 * GIB, end: TOP, most: 64 * MIB, slack: 64 * MIB, hold_low: true, down_most: usize::MAX }
+}
+
+fn query(at: usize) -> MEMORY_BASIC_INFORMATION {
+    // SAFETY: a plain query that fills our structure.
+    unsafe {
+        let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        assert_ne!(VirtualQuery(at as *const _, &mut info, size_of_val(&info)), 0, "VirtualQuery({at:#x})");
+        info
+    }
+}
+
+fn user_top_is_the_end_of_user_addresses() {
+    let top = user_top();
+    assert!(top > TOP && top <= 1 << 47 && top.is_multiple_of(GRAIN), "{top:#x}");
+}
+
+fn free_stretches_are_free_sorted_and_on_64k_lines() {
+    let free = free_stretches(user_top());
+    assert!(free.len() > 1, "{} stretches", free.len());
+    for pair in free.windows(2) {
+        assert!(pair[0].end() <= pair[1].base, "{pair:x?}");
+    }
+    for f in &free {
+        assert!(f.len > 0 && f.base.is_multiple_of(GRAIN) && f.len.is_multiple_of(GRAIN), "{f:x?}");
+        let info = query(f.base);
+        assert_eq!(info.State, MEM_FREE, "{f:x?}");
+        assert!(info.BaseAddress as usize + info.RegionSize >= f.end(), "{f:x?}");
+    }
+    assert!(free.iter().any(|f| f.base >= TOP && f.len >= 1 << 44), "the stretch above the window");
+}
+
+fn held_reserves_then_releases() {
+    let free = free_stretches(user_top());
+    let target = free.iter().find(|f| f.len >= 64 * MIB && f.base >= 4 * GIB).expect("a free stretch");
+    let hold = Stretch { base: target.base, len: 64 * MIB };
+    let held = Held::take(&[hold]).expect("the hold");
+    assert_eq!(held.pieces(), 1);
+    assert_eq!(live_holds(), 1);
+    let info = query(hold.base);
+    assert_eq!((info.State, info.RegionSize), (MEM_RESERVE, hold.len));
+    drop(held);
+    assert_eq!(live_holds(), 0);
+    assert_eq!(query(hold.base).State, MEM_FREE);
+}
+
+fn a_hold_that_cannot_be_taken_releases_what_it_took() {
+    let free = free_stretches(user_top());
+    let target = free.iter().find(|f| f.len >= 64 * MIB && f.base >= 4 * GIB).expect("a free stretch");
+    // The second hold is off the 64 KiB lines: it cannot be reserved as asked.
+    let good = Stretch { base: target.base, len: 16 * MIB };
+    let bad = Stretch { base: target.base + 32 * MIB + 4096, len: GRAIN };
+    assert!(Held::take(&[good, bad]).is_none());
+    assert_eq!(live_holds(), 0);
+    assert_eq!(query(good.base).State, MEM_FREE);
+}
+
+/// The whole stretch above the window (some 127 TiB) can be held: in one
+/// reservation, or in pieces when one is refused.
+fn the_stretch_above_the_window_can_be_held_and_released() {
+    let free = free_stretches(user_top());
+    let above: Vec<Stretch> = free.iter().copied().filter(|f| f.base >= TOP && f.len >= 64 * MIB).collect();
+    let largest = *above.iter().max_by_key(|f| f.len).expect("a stretch above the window");
+    assert!(largest.len >= 1 << 44, "{largest:x?}");
+    let started = Instant::now();
+    let held = Held::take(&above).expect("the holds above the window");
+    let taken = started.elapsed();
+    let pieces = held.pieces();
+    for at in [largest.base, largest.base + largest.len / 2, largest.end() - GRAIN] {
+        assert_eq!(query(at).State, MEM_RESERVE, "{at:#x}");
+    }
+    let started = Instant::now();
+    drop(held);
+    let released = started.elapsed();
+    assert_eq!(live_holds(), 0);
+    for at in [largest.base, largest.base + largest.len / 2, largest.end() - GRAIN] {
+        assert_eq!(query(at).State, MEM_FREE, "{at:#x}");
+    }
+    print!(
+        "[held {} stretches above 2^40 ({} GiB in the largest) in {pieces} reservations, taken in {taken:.3?}, \
+         released in {released:.3?}] ",
+        above.len(),
+        largest.len >> 30
+    );
+}
+
+/// The most a steering step lets the system's search cross downward: past
+/// it (a start far above the window, on some machine) the step is passed
+/// over, said so, as the search would stand for minutes (several seconds a
+/// TiB on the PC it was measured on).
+const DOWN_MOST: usize = 4 << 40;
+
+/// Whether a steering step may run with this plan: no, and said so, when
+/// the search would cross more than [`DOWN_MOST`] downward.
+fn affordable(steer: &leonida_gpu::titlebar::Steer) -> bool {
+    let start = search_start();
+    let down = crossing(start, steer, &want());
+    let ok = down <= DOWN_MOST;
+    if !ok {
+        print!("[passed over: searches start at {start:#x}, {} GiB above the landing] ", down >> 30);
+    }
+    ok
+}
+
+fn reserve_under(steer: &leonida_gpu::titlebar::Steer) -> usize {
+    let started = Instant::now();
+    let held = Held::take(&steer.holds).expect("the holds");
+    let taken = started.elapsed();
+    // SAFETY: reserves addresses only; the base is the system's choice.
+    let at = unsafe { VirtualAlloc(std::ptr::null(), want().size, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+    let searched = started.elapsed() - taken;
+    let pieces = held.pieces();
+    drop(held);
+    let stood = started.elapsed();
+    // How long the system's own search for a free stretch takes under the
+    // holds is the time the holds must stand: recorded, not judged.
+    print!(
+        "[{pieces} reservations taken in {taken:.3?}; the system's search under them took {searched:.3?}; \
+         released in {:.3?}; stood {stood:.3?} in all] ",
+        stood - searched - taken
+    );
+    assert_eq!(live_holds(), 0);
+    if at != 0 {
+        // SAFETY: releases the reservation made above.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+    at
+}
+
+/// The same reservation with nothing held: where the system puts it by
+/// itself, and how long its search takes. Recorded for comparison.
+fn a_plain_reservation_without_holds_is_recorded() {
+    let w = want();
+    let started = Instant::now();
+    // SAFETY: reserves addresses only; the base is the system's choice.
+    let at = unsafe { VirtualAlloc(std::ptr::null(), w.size, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+    let searched = started.elapsed();
+    assert_ne!(at, 0);
+    // SAFETY: releases the reservation made above.
+    unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    print!("[not steered: landed {at:#x}: {:x?}; the system's search took {searched:.3?}] ", landing(at, w.size, &w));
+}
+
+/// Loose: only what lies outside the window is held, and the system's own
+/// search then lands inside it. (The 2 MiB line is not forced.)
+///
+/// This and the next step prove the mechanism against the kernel's search
+/// for `VirtualAlloc` only. A driver's mapping may be placed by another
+/// path: they do not stand in for the device probe.
+fn loose_steering_brings_a_plain_reservation_into_the_window() {
+    let w = want();
+    let free = free_stretches(user_top());
+    let steer = plan(&free, w, Mode::Loose).expect("a loose plan");
+    if !affordable(&steer) {
+        return;
+    }
+    let at = reserve_under(&steer);
+    let verdict = landing(at, w.size, &w);
+    print!("[loose: {} holds, landed {at:#x}: {verdict:x?}] ", steer.holds.len());
+    assert!(matches!(verdict, Landing::Usable(_) | Landing::Misaligned(_)), "{verdict:x?}");
+}
+
+/// Tight: the one free stretch left that can take the size starts on a
+/// 2 MiB line in the window, with slack after it. With no other thread,
+/// the first try lands there.
+fn tight_steering_lands_a_plain_reservation_usable() {
+    let w = want();
+    let free = free_stretches(user_top());
+    let steer = plan(&free, w, Mode::Tight).expect("a tight plan");
+    if !affordable(&steer) {
+        return;
+    }
+    let at = reserve_under(&steer);
+    let verdict = landing(at, w.size, &w);
+    print!("[tight: {} holds, wanted {:#x}, landed {at:#x}: {verdict:x?}] ", steer.holds.len(), steer.at);
+    let open = steer.open[0];
+    assert!(matches!(verdict, Landing::Usable(a) if a >= open.base && a + w.size <= open.end()), "{verdict:x?}");
+}
