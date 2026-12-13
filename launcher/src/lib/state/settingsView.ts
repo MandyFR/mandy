@@ -1,0 +1,333 @@
+import type { Config, Definition, LaunchOptions, Values } from '../backend/types'
+import { t, tId, type MessageId } from '../i18n/index.svelte'
+import { choiceId } from '../settings/choices'
+import { SETTINGS_LAYOUT, isDimmed, unplacedDefinitions, type LayoutRow, type SettingsTabId } from '../settings/layout'
+import type { ThemeId } from './theme'
+
+export type RowValue = string | number | boolean
+
+/** What a row reads: the settings store's data and the window's own settings. */
+export interface RowContext {
+  config: Config
+  /** settings.ini as it shows (an absent key is `default`). */
+  values: Values
+  definitions: readonly Definition[]
+  /** The launch options the launcher starts with: a row differs from them when it is "changed". */
+  defaultLaunch: LaunchOptions
+  app: { language: string; theme: ThemeId; uiSize: number | 'auto' }
+}
+
+export interface RowState {
+  value: RowValue
+  isDefault: boolean
+  dimmed: boolean
+}
+
+const TAB_OF = new WeakMap<LayoutRow, SettingsTabId>()
+const TABS = Object.keys(SETTINGS_LAYOUT) as SettingsTabId[]
+for (const tab of TABS) for (const section of SETTINGS_LAYOUT[tab]) for (const row of section.rows) TAB_OF.set(row, tab)
+
+function tabOf(row: LayoutRow): SettingsTabId | undefined {
+  const known = TAB_OF.get(row)
+  if (known) return known
+  return TABS.find((tab) => SETTINGS_LAYOUT[tab].some((section) => section.rows.some((r) => r.id === row.id)))
+}
+
+/** The window's interface size as the option value of its row: `auto`, or the percent (`115`). */
+export function uiSizeOption(size: number | 'auto'): string {
+  return size === 'auto' ? 'auto' : String(Math.round(size * 100))
+}
+
+/** The value of a row and whether it is the default (paths, buttons and unreadable sources are never "changed"). */
+function valueAndDefault(row: LayoutRow, ctx: RowContext): { value: RowValue; isDefault: boolean } {
+  const { source } = row
+  switch (source.kind) {
+    case 'setting': {
+      const value = ctx.values[source.key] ?? 'default'
+      return { value, isDefault: value === 'default' }
+    }
+    case 'launch': {
+      const current = ctx.config.launch[source.key]
+      const value = current === null ? '' : current
+      if (source.key === 'advanced') return { value, isDefault: String(current).trim() === '' }
+      return { value, isDefault: current === ctx.defaultLaunch[source.key] }
+    }
+    case 'app': {
+      if (source.key === 'language') return { value: ctx.app.language, isDefault: ctx.app.language === '' }
+      if (source.key === 'theme') return { value: ctx.app.theme, isDefault: ctx.app.theme === 'sunset' }
+      return { value: uiSizeOption(ctx.app.uiSize), isDefault: ctx.app.uiSize === 'auto' }
+    }
+    case 'path':
+      return { value: ctx.config.paths[source.key], isDefault: true }
+    case 'action':
+      return { value: '', isDefault: true }
+  }
+}
+
+/** The state of one row: its value, whether it is at its default and whether a row it depends on greys it out. */
+export function rowState(row: LayoutRow, ctx: RowContext): RowState {
+  const { value, isDefault } = valueAndDefault(row, ctx)
+  const tab = tabOf(row)
+  const sameTab = tab ? SETTINGS_LAYOUT[tab].flatMap((section) => section.rows) : []
+  const dimmed = isDimmed(row, (id) => {
+    const other = sameTab.find((r) => r.id === id)
+    if (!other) return ''
+    const read = valueAndDefault(other, ctx).value
+    return typeof read === 'number' ? String(read) : read
+  })
+  return { value, isDefault, dimmed }
+}
+
+/**
+ * How many settings of a tab differ from their default: the rows the page marks as changed (`rowState`: title settings
+ * and launch options), and on Advanced the definitions no row shows (not the launch-only ones). Paths and buttons never
+ * count; nor do the window's own rows (language, theme, interface size): they apply at once, where the count says
+ * "applies at next start", and Reset leaves them.
+ */
+export function tabModifiedCount(tab: SettingsTabId, ctx: RowContext): number {
+  let count = 0
+  for (const section of SETTINGS_LAYOUT[tab]) {
+    for (const row of section.rows) {
+      if (row.source.kind !== 'app' && !valueAndDefault(row, ctx).isDefault) count++
+    }
+  }
+  if (tab === 'advanced') {
+    count += unplacedDefinitions([...ctx.definitions]).filter(
+      (definition) => !definition.launchOnly && (ctx.values[definition.key] ?? 'default') !== 'default',
+    ).length
+  }
+  return count
+}
+
+/** Lowercase, accents and other combining marks removed: "Détail" and "detail" compare equal. */
+export function fold(text: string): string {
+  return text.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
+}
+
+/**
+ * The rows of every tab whose label or hint holds the query (case and accents ignored), in nav order; only the tabs
+ * with a hit. A blank query has no hits.
+ */
+export function searchRows(
+  query: string,
+  label: (row: LayoutRow) => string,
+  hint: (row: LayoutRow) => string,
+  /** Rows the layout does not hold (the definitions no row places), after the tab's own. */
+  extra: Partial<Record<SettingsTabId, LayoutRow[]>> = {},
+): { tab: SettingsTabId; rows: LayoutRow[] }[] {
+  const needle = fold(query.trim())
+  if (needle === '') return []
+  const hits: { tab: SettingsTabId; rows: LayoutRow[] }[] = []
+  for (const tab of TABS) {
+    const rows = [...SETTINGS_LAYOUT[tab].flatMap((section) => section.rows), ...(extra[tab] ?? [])].filter(
+      (row) => fold(label(row)).includes(needle) || fold(hint(row)).includes(needle),
+    )
+    if (rows.length > 0) hits.push({ tab, rows })
+  }
+  return hits
+}
+
+/** The definition a setting row stands for; none for a row of another kind. */
+export function definitionOfRow(row: LayoutRow, definitions: readonly Definition[]): Definition | undefined {
+  const source = row.source
+  return source.kind === 'setting' ? definitions.find((d) => d.key === source.key) : undefined
+}
+
+/**
+ * The name a settings row shows: the locale files' text, else (a setting a newer game has, which they do not know yet)
+ * the backend's English label. The row, the search and the recommended-settings card all read it here.
+ */
+export function rowLabel(row: LayoutRow, definitions: readonly Definition[]): string {
+  return tId(row.label, definitionOfRow(row, definitions)?.label ?? row.label)
+}
+
+/** The hint a settings row shows: the locale files' text, else the backend's English description; '' when none. */
+export function rowHint(row: LayoutRow, definitions: readonly Definition[]): string {
+  return row.hint ? tId(row.hint, definitionOfRow(row, definitions)?.description ?? row.hint) : ''
+}
+
+/** A setting's name by its key (a recommended-settings line has no row): the same text `rowLabel` gives its row. */
+export function settingLabel(key: string, definitions: readonly Definition[]): string {
+  return tId(`setting.${key}.label`, definitions.find((d) => d.key === key)?.label ?? key)
+}
+
+/**
+ * What search matches: the text the row shows, but never an id. A name or hint that fell back to its own message id
+ * (nothing knows the setting) is not text the player can see, so it matches nothing.
+ */
+export function searchText(shown: string, id: string | undefined): string {
+  return shown === id ? '' : shown
+}
+
+/** A definition no row places, as a row: Off / On definitions are segmented, any other a select. */
+export function definitionRow(definition: Definition): LayoutRow {
+  const stem = `setting.${definition.key}`
+  const switchLike = definition.choices.length > 0 && definition.choices.every((c) => c === 'off' || c === 'on')
+  return {
+    id: definition.key,
+    source: { kind: 'setting', key: definition.key },
+    control: switchLike ? 'segmented' : 'select',
+    label: `${stem}.label` as MessageId,
+    hint: `${stem}.hint` as MessageId,
+  }
+}
+
+/** The definitions the backend keeps on its "untested" page (their effect has not been checked). */
+export function untestedDefinitions(definitions: readonly Definition[]): Definition[] {
+  return definitions.filter((definition) => definition.advanced)
+}
+
+/** The five groups of the mockup's fold: the key prefixes each takes, in the order the rules are tried. */
+const UNTESTED_GROUPS: { id: string; title: MessageId; prefixes: string[] }[] = [
+  {
+    id: 'shadows',
+    title: 'settings.untested.group.shadows',
+    prefixes: ['shadow_', 'directional_', 'local_shadow', 'rt_', 'bvh_', 'world_height_shadow'],
+  },
+  {
+    id: 'lighting',
+    title: 'settings.untested.group.lighting',
+    prefixes: [
+      'global_illumination',
+      'lighting_',
+      'subsurface_',
+      'volumetrics_',
+      'alpha_transmission',
+      'lens_flares',
+      'timecycle',
+    ],
+  },
+  {
+    id: 'water',
+    title: 'settings.untested.group.water',
+    prefixes: ['water_', 'mirror_', 'reflection_', 'ssro_'],
+  },
+  {
+    id: 'detail',
+    title: 'settings.untested.group.detail',
+    prefixes: ['texture_', 'decoration_', 'grass_', 'small_cull', 'people_', 'imposter_'],
+  },
+  {
+    id: 'world',
+    title: 'settings.untested.group.world',
+    prefixes: [
+      'desired_fps',
+      'graphics_quality_preset',
+      'particle_',
+      'tessellation',
+      'async_compute',
+      'damage_',
+      'decal_',
+      'deepsurface_',
+      'fur_',
+      'hair_',
+      'object_detail',
+      'pom_',
+      'sharpen_',
+      'transfer_',
+      'tree_',
+      'vehicle_',
+      'weapon_',
+      'map_',
+      'vrs_',
+    ],
+  },
+]
+
+/** The order the groups are shown in (the mockup's). */
+const GROUP_ORDER = ['world', 'shadows', 'lighting', 'water', 'detail']
+
+/**
+ * The untested definitions in the mockup's five groups (a fixed table of key prefixes): every key lands in exactly one
+ * group, a key no prefix knows in `other`, which is last. Groups with no key are left out; the order of the
+ * definitions is kept inside a group.
+ */
+export function untestedGroups(untested: readonly Definition[]): { id: string; title: MessageId; keys: string[] }[] {
+  const byId = new Map<string, string[]>()
+  const other: string[] = []
+  for (const { key } of untested) {
+    const group = UNTESTED_GROUPS.find(({ prefixes }) => prefixes.some((prefix) => key.startsWith(prefix)))
+    if (!group) other.push(key)
+    else byId.set(group.id, [...(byId.get(group.id) ?? []), key])
+  }
+  const result = GROUP_ORDER.flatMap((id) => {
+    const keys = byId.get(id)
+    const group = UNTESTED_GROUPS.find((g) => g.id === id)
+    return keys && group ? [{ id, title: group.title, keys }] : []
+  })
+  if (other.length > 0) result.push({ id: 'other', title: 'settings.untested.group.other', keys: other })
+  return result
+}
+
+/** A choice as the page shows it: the value written to the file or the config, and its text. */
+export interface Choice {
+  value: string
+  label: string
+  /** Shown but not offered, `title` saying why (Intel XeSS frame generation's 3× and up off Intel cards). */
+  disabled?: boolean
+  title?: string
+}
+
+/** The choices of a `setting` row: Auto (the default), then the definition's, each with its translated text. */
+export function settingChoices(key: string, definitions: readonly Definition[], current?: string): Choice[] {
+  const definition = definitions.find((d) => d.key === key)
+  const values = ['default', ...(definition?.choices ?? [])]
+  if (current !== undefined && !values.includes(current)) values.push(current)
+  return values.map((value) => ({
+    value,
+    label: tId(choiceId(key, value), value === 'default' ? t('settings.option.auto') : value),
+  }))
+}
+
+/** What a slider shows next to it for a value (the mockup's formats; gamma is the title's own formula). */
+export function sliderText(row: LayoutRow, value: number): string {
+  switch (row.id) {
+    case 'gamma':
+      // settings.rs: "gamma x 0.0533 + 1.6", 2.4 at the title's default of 15.
+      return (value * 0.0533 + 1.6).toFixed(2)
+    case 'motion_blur_scale':
+      return `${value.toFixed(2)}×`
+    case 'upscaler_sharpening':
+      return value === 0 ? tId(choiceId('upscaler_sharpening', 'off'), 'off') : value.toFixed(1)
+    default:
+      return String(value)
+  }
+}
+
+/**
+ * Where a `setting` slider sits while its key is not in the file: the definition's own default. The layer's text
+ * (`defaultDetail`: `off` for the sharpening) or, for a field of the title's, the number its description gives
+ * ("the title's default of 15", "the title's default is 16").
+ */
+function definitionDefault(definition: Definition | undefined): number | null {
+  if (!definition) return null
+  const detail = definition.defaultDetail
+  if (detail === 'off' && definition.choices.includes('off')) return 0
+  if (detail !== null && detail.trim() !== '' && Number.isFinite(Number(detail))) return Number(detail)
+  const described = /default (?:of|is) (-?\d+(?:\.\d+)?)/.exec(definition.description)
+  return described ? Number(described[1]) : null
+}
+
+/** The number a `setting` slider shows for the file's text; a key that is not in the file shows the definition's default. */
+export function settingSliderValue(row: LayoutRow, text: string, definition: Definition | undefined): number {
+  const number = Number(text)
+  if (text !== 'default' && Number.isFinite(number)) return number
+  if (text === 'off') return 0
+  return definitionDefault(definition) ?? row.range?.min ?? 0
+}
+
+/**
+ * The text to write for a `setting` slider moved to `value`: the nearest value the definition offers (the lower one on a
+ * tie), `off` for 0 where it has no `0`. Always the step that was chosen: `default` is only ever written by a reset.
+ */
+export function settingSliderText(value: number, definition: Definition | undefined): string {
+  const choices = definition?.choices ?? []
+  const numeric = choices.map((choice) => ({ choice, number: Number(choice) })).filter((c) => Number.isFinite(c.number))
+  if (value === 0 && choices.includes('off') && !choices.includes('0')) return 'off'
+  if (numeric.length === 0) return String(value)
+  const nearest = numeric.reduce((best, candidate) => {
+    const gap = Math.abs(candidate.number - value) - Math.abs(best.number - value)
+    return gap < 0 || (gap === 0 && candidate.number < best.number) ? candidate : best
+  })
+  return nearest.choice
+}

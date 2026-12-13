@@ -1,0 +1,64 @@
+<script lang="ts">
+  import { formatCount } from '../../lib/i18n/format'
+  import { t, tId } from '../../lib/i18n/index.svelte'
+  import { useStores } from '../../lib/state/context'
+  import Card from './Card.svelte'
+
+  const { hardware, settings } = useStores()
+
+  const NONE = '—'
+
+  /** "series-x" and "Series X" both read "Series X"; the settings tables may carry a translation. */
+  function presetName(id: string): string {
+    if (id.trim() === '') return NONE
+    const slug = id
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+    const plain = id
+      .trim()
+      .split(/[-_\s]+/)
+      .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+      .join(' ')
+    return tId(`setting.console.choice.${slug}`, plain)
+  }
+
+  const gpu = $derived(hardware.current?.gpu || NONE)
+  const vram = $derived.by(() => {
+    const bytes = hardware.current?.vramBytes
+    return bytes ? t('setup.pc.gb', { n: formatCount(Math.round(bytes / 1024 ** 3)) }) : NONE
+  })
+  const driver = $derived(hardware.current?.driver || NONE)
+  const preset = $derived(presetName(settings.config.launch.console))
+</script>
+
+<Card title={t('setup.pc.title')}>
+  <dl class="pc">
+    <dt>{t('setup.pc.card')}</dt>
+    <dd>{gpu}</dd>
+    <dt>{t('setup.pc.vram')}</dt>
+    <dd>{vram}</dd>
+    <dt>{t('setup.pc.driver')}</dt>
+    <dd>{driver}</dd>
+    <dt>{t('setup.pc.preset')}</dt>
+    <dd>{preset}</dd>
+  </dl>
+</Card>
+
+<style>
+  .pc {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 5px 14px;
+    font-size: var(--fs-control);
+  }
+  dt {
+    color: var(--sub);
+  }
+  dd {
+    margin: 0;
+    text-align: right;
+    font-weight: var(--fw-semi);
+    font-variant-numeric: tabular-nums;
+  }
+</style>

@@ -1,0 +1,131 @@
+<script lang="ts">
+  import { untrack } from 'svelte'
+  import type { SettingsTabId } from '../lib/settings/layout'
+  import { provideNavigate, provideStores } from '../lib/state/context'
+  import { takeFirstSetupVisit } from '../lib/state/setupSeen'
+  import type { Stores } from '../lib/state/stores'
+  import { zoomFor } from '../lib/state/zoom'
+  import { withViewTransition } from '../lib/ui/viewTransition'
+  import Intro from './Intro.svelte'
+  import NoticeHost from './NoticeHost.svelte'
+  import PagePanel from './PagePanel.svelte'
+  import type { Page } from './routes'
+  import Scene from './Scene.svelte'
+  import SelfInstallPrompt from './SelfInstallPrompt.svelte'
+  import ShortcutsPrompt from './ShortcutsPrompt.svelte'
+  import TopBar from './TopBar.svelte'
+
+  let { stores }: { stores: Stores } = $props()
+
+  // The stores of a mounted shell never change: the components below read them from the context.
+  // svelte-ignore state_referenced_locally
+  provideStores(stores)
+
+  let page = $state<Page>('play')
+  /** The SETTINGS tab a page asked for when it went there (none: its first tab). */
+  let settingsTab = $state<SettingsTabId>()
+  // The intro plays once per launch, unless motion is reduced; a press anywhere skips it.
+  // svelte-ignore state_referenced_locally
+  let introing = $state(stores.motion.intro)
+  let uiin = $state(false)
+
+  let size = $state({ width: window.innerWidth, height: window.innerHeight })
+  const zoom = $derived(zoomFor(size.width, size.height, stores.uiScale.setting))
+  const playing = $derived(stores.run.state.kind === 'playing')
+
+  function navigate(next: Page, tab?: SettingsTabId): void {
+    if (next === page || introing) return
+    settingsTab = tab
+    if (stores.motion.animate) withViewTransition(() => (page = next)).catch(() => {})
+    else page = next
+  }
+
+  // Pages go to another page through the same function as the tabs.
+  provideNavigate(navigate)
+
+  // The very first opening on this PC shows PC SETUP once, as the previous launcher did (`takeFirstSetupVisit`). With
+  // the welcome on screen, its Continue does it (PlayPage): nothing opens behind it. Without the welcome (both paths
+  // found by themselves) it opens at once, as soon as a page may change (after the intro).
+  // svelte-ignore state_referenced_locally
+  const welcome = stores.screen === 'first-run'
+  $effect(() => {
+    if (introing || welcome) return
+    untrack(() => {
+      if (takeFirstSetupVisit()) navigate('setup')
+    })
+  })
+
+  // The start after an install removes the old copy (or says what to delete by hand).
+  // svelte-ignore state_referenced_locally
+  void stores.selfInstall.finish()
+
+  function endIntro(): void {
+    introing = false
+    uiin = false
+  }
+
+  // The document's own attributes: the theme and whether continuous animations may run.
+  $effect(() => {
+    const root = document.documentElement
+    root.dataset.theme = stores.settings.theme
+    return () => delete root.dataset.theme
+  })
+  $effect(() => {
+    const root = document.documentElement
+    root.dataset.motion = stores.motion.animate ? 'on' : 'off'
+    return () => delete root.dataset.motion
+  })
+
+  $effect(() => {
+    const onResize = () => (size = { width: window.innerWidth, height: window.innerHeight })
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  })
+</script>
+
+<!--
+  The frame is 1040 x 700 at zoom 1; under a zoom it is as many CSS pixels smaller, so it still fills the window, and never under 1040 x 700 (the zoom is capped by the window).
+  The press that skips the intro is a convenience on the whole window, not a control: it has no role.
+-->
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div
+  class="win"
+  class:introing
+  class:uiin
+  data-testid="app-frame"
+  data-page={page}
+  style:zoom
+  style:width="{size.width / zoom}px"
+  style:height="{size.height / zoom}px"
+  onpointerdown={() => introing && endIntro()}
+>
+  <Scene {page} animate={stores.motion.animate} dim={playing} {introing} />
+  <PagePanel {page} {settingsTab} {introing} {uiin} />
+  <TopBar {page} onnavigate={navigate} {introing} {uiin} />
+  <NoticeHost />
+  <!-- A launcher run from where the release was unpacked installs itself first, before anything else is asked. -->
+  {#if !introing && stores.selfInstall.shown}
+    <SelfInstallPrompt />
+  {:else if !introing && !stores.settings.config.shortcutsAsked}
+    <!-- The first start asks once whether to make the shortcuts, after the intro (`shortcutsAsked` in config.json). -->
+    <ShortcutsPrompt />
+  {/if}
+  {#if introing}
+    <Intro onuiin={() => (uiin = true)} onend={endIntro} />
+  {/if}
+</div>
+
+<style>
+  .win {
+    position: absolute;
+    left: 0;
+    top: 0;
+    overflow: hidden;
+    /* Clips like hidden but is no scroll container (a focus() or a find cannot slide the interface sideways); the line
+       above is for a browser without `clip`. */
+    overflow: clip;
+    background: var(--win-bg);
+    color: var(--fg);
+    isolation: isolate;
+  }
+</style>

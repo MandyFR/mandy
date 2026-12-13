@@ -1,0 +1,229 @@
+<script lang="ts">
+  import type { UpdateInfo, UpdateProgress } from '../lib/backend/types'
+  import { formatCount } from '../lib/i18n/format'
+  import { t } from '../lib/i18n/index.svelte'
+  import { useStores } from '../lib/state/context'
+  import Button from '../lib/ui/Button.svelte'
+
+  const { update, notices, version } = useStores()
+
+  /** "Up to date" shows on the version label this long after a manual check that found nothing. */
+  const UP_TO_DATE_MS = 3000
+  const MB = 1024 * 1024
+
+  /**
+   * The update on offer. Kept while the state moves on to a new check, an install or a failure (the pill must not vanish
+   * under the player's finger); dropped once a check finds nothing newer.
+   */
+  let known = $state<UpdateInfo | null>(null)
+  $effect.pre(() => {
+    const state = update.state
+    if (state.kind === 'available') known = state.info
+    else if (state.kind === 'up-to-date') known = null
+  })
+
+  let open = $state(false)
+  let upToDate = $state(false)
+  let flashTimer: ReturnType<typeof setTimeout> | undefined
+  let card = $state<HTMLElement>()
+  let pill = $state<HTMLButtonElement>()
+
+  const checking = $derived(update.state.kind === 'checking')
+  const installing = $derived(update.state.kind === 'installing')
+  const mb = (bytes: number) => formatCount(Math.max(1, Math.round(bytes / MB)))
+
+  /** What the card says while it installs, and how far along the bar is (null: unknown). */
+  function installView(progress: UpdateProgress | null): { text: string; fraction: number | null } {
+    switch (progress?.stage) {
+      case 'downloading':
+        if (progress.total !== null && progress.total > 0) {
+          return {
+            text: t('update.downloading', { done: mb(progress.bytes), size: mb(progress.total) }),
+            fraction: Math.min(1, progress.bytes / progress.total),
+          }
+        }
+        return { text: t('update.downloading_plain'), fraction: null }
+      case 'verifying':
+        return { text: t('update.verifying'), fraction: 1 }
+      case 'installing':
+        return { text: t('update.installing'), fraction: 1 }
+      case 'restarting':
+        return { text: t('update.restarting'), fraction: 1 }
+      default:
+        return { text: t('update.preparing'), fraction: null }
+    }
+  }
+
+  const view = $derived.by(() => {
+    const state = update.state
+    return state.kind === 'installing' ? installView(state.progress) : null
+  })
+
+  async function checkNow(): Promise<void> {
+    await update.check()
+    const state = update.state
+    if (state.kind === 'up-to-date') {
+      upToDate = true
+      clearTimeout(flashTimer)
+      flashTimer = setTimeout(() => (upToDate = false), UP_TO_DATE_MS)
+    } else if (state.kind === 'failed') {
+      notices.push({ tone: 'error', title: t('update.check_failed'), body: state.message })
+    }
+  }
+
+  async function install(): Promise<void> {
+    await update.install()
+    const state = update.state
+    if (state.kind === 'failed') notices.push({ tone: 'error', title: t('update.failed'), body: state.message })
+  }
+
+  $effect(() => () => clearTimeout(flashTimer))
+
+  // Nothing to show once there is no update: the card closes with it.
+  $effect(() => {
+    if (known === null) open = false
+  })
+
+  // A press outside the card and the pill closes it (not while it installs); Escape too, unless a control inside already
+  // used it (a nested handler that took Escape wins, as in the drawer).
+  $effect(() => {
+    if (!open) return
+    const onPress = (event: PointerEvent) => {
+      if (installing) return
+      const target = event.target as Node | null
+      if (target && (card?.contains(target) || pill?.contains(target))) return
+      open = false
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.defaultPrevented && !installing) open = false
+    }
+    document.addEventListener('pointerdown', onPress, true)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('pointerdown', onPress, true)
+      document.removeEventListener('keydown', onKey)
+    }
+  })
+</script>
+
+{#if known}
+  <button
+    type="button"
+    class="upd"
+    data-testid="update-pill"
+    data-bar-popup
+    bind:this={pill}
+    aria-haspopup="dialog"
+    aria-expanded={open}
+    onclick={() => (open = !open)}
+  >
+    <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M6 1.5v7M3 5.5l3 3 3-3M2 10.5h8" /></svg>
+    <span>{t('top.update_pill', { version: known.latestVersion })}</span>
+  </button>
+  {#if open}
+    <div class="card" role="dialog" aria-label={t('update.title', { version: known.latestVersion })} bind:this={card}>
+      <b>{t('update.title', { version: known.latestVersion })}</b>
+      {#if view}
+        <p>{view.text}</p>
+        <div class="bar"><i style:transform="scaleX({view.fraction ?? 0})"></i></div>
+      {:else}
+        {#if known.assetSize !== null}<p>{t('update.size', { size: mb(known.assetSize) })}</p>{/if}
+        <div class="acts">
+          <Button variant="ghost" small onclick={() => (open = false)}>{t('update.later')}</Button>
+          <Button variant="primary" small disabled={checking || installing} onclick={() => void install()}>
+            {t('update.go')}
+          </Button>
+        </div>
+      {/if}
+    </div>
+  {/if}
+{:else}
+  <button type="button" class="ver" disabled={checking} onclick={() => void checkNow()}>
+    {checking ? t('top.checking') : upToDate ? t('top.up_to_date') : t('top.version', { version })}
+  </button>
+{/if}
+
+<style>
+  /* A button (it checks for updates) drawn as the mockup's plain version text: no padding. */
+  .ver {
+    padding: 0;
+    font-size: var(--fs-hint);
+    color: var(--sub);
+  }
+  .ver:hover:not(:disabled) {
+    color: var(--fg);
+  }
+  .ver:disabled {
+    cursor: default;
+  }
+  .upd {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    height: 26px;
+    padding: 0 10px;
+    border-radius: var(--r-update-pill);
+    font-size: var(--fs-hint);
+    font-weight: var(--fw-bold);
+    background: var(--cream);
+    color: var(--ink);
+  }
+  .upd svg {
+    width: 12px;
+    height: 12px;
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 2;
+  }
+  .card {
+    position: absolute;
+    top: var(--update-card-top);
+    right: var(--update-card-right);
+    width: var(--update-card-w);
+    z-index: 9;
+    padding: var(--update-card-pad);
+    border-radius: var(--r-update);
+    background: var(--surface-update);
+    box-shadow: var(--shadow-update);
+    transform-origin: 85% 0;
+    animation: card-in var(--dur-update-move) var(--ease-out) both;
+  }
+  .card b {
+    display: block;
+    font-size: var(--fs-card-title);
+    font-weight: var(--fw-card);
+    margin-bottom: 3px;
+  }
+  .card p {
+    font-size: var(--fs-control);
+    color: var(--mute);
+    font-variant-numeric: tabular-nums;
+  }
+  .acts {
+    display: flex;
+    gap: 8px;
+    justify-content: flex-end;
+    margin-top: 14px;
+  }
+  .bar {
+    height: 4px;
+    border-radius: var(--r-bar);
+    background: var(--update-track);
+    overflow: hidden;
+    margin-top: 12px;
+  }
+  .bar i {
+    display: block;
+    height: 100%;
+    width: 100%;
+    background: var(--grad);
+    transform-origin: 0 50%;
+    transition: transform var(--dur-update-fade) linear;
+  }
+  @keyframes card-in {
+    from {
+      opacity: 0;
+      transform: translateY(-6px) scale(0.98);
+    }
+  }
+</style>

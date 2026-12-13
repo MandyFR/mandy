@@ -1,0 +1,94 @@
+# The shipped pipeline list and the first start
+
+The game creates on the order of 90,000 pipelines (shader programs with their graphics states). Made while playing,
+each one is a stutter the first time a place is seen. Mandy ships the **recipes** of the pipelines our own tours
+of the map met, `pipeline-recipes.bin`, so that a new player's first start makes all of them before the title,
+from the player's own copy of the game, on the player's card and driver.
+
+## What the first start does
+
+`leonida.exe first-start "<game exe>"` (`apps/leonida/src/first_start.rs`), which `leonida.exe run` also starts by
+itself before the title whenever it is due, whatever started `leonida.exe`:
+
+1. translates every shader of the game's own `shaders.rpf` into the cache;
+2. puts the shipped recipes into the player's **book** (`known-pipelines.bin`, with the shaders in
+   `known-shaders.bin`, in the cache's `pipelines` folder): each recipe names its shaders by the hash of their
+   containers, which are looked up in the player's `shaders.rpf`. A recipe whose shader is not found there is counted,
+   left out and noted in `recipes-missing.txt`;
+3. makes every pipeline of the book in processes of their own (`leonida.exe warm`) and keeps each as a compiled
+   file, in a folder for this card and driver (`pipelines\blobs-<vendor>-<device>-<driver>-<hash>\`,
+   `crates/leonida-gpu/src/pipeline/blobs.rs`);
+4. notes the list as done in `recipes-done.txt`, then the title starts.
+
+It is required: nothing skips it. Measured on this version with an empty cache: about 22 minutes on an RTX 3090 with an
+i9-13900K, about 92 minutes on an RTX 4060 with a 6-core Ryzen 5 3600; the processor sets most of the time.
+
+## When it runs again
+
+Once per shipped list, translation and driver. `recipes-done.txt` notes the list's hash, the book's fingerprint of the
+translation and the driver, the source that names compiled pipelines and the replacement shaders in use; a change of
+any of them makes the first start due again:
+
+- **a new graphics driver**: it has a blobs folder of its own, empty, so the whole list is compiled again (the
+  earlier driver's folder of the same card is removed by itself);
+- **a new translation** or replacement shaders: the list is gone over again, and only a pipeline whose compiled file
+  is not there is compiled;
+- **pipelines the game met while playing** that no precompile has made yet: the game writes them in the book (or,
+  for the pipelines it makes that the title never created, in `learned-pipelines.bin`), and the next start makes
+  them first (`pipelines: the game met pipelines while playing that are not made yet: <n>`).
+
+A first start the player closed, or one cut short (a crash, the PC turned off), is taken up again at the next start.
+One that failed twice for the same list with an error (a driver that cannot make the pipelines) is not tried a third
+time: the game starts, says so, and compiles what is missing while playing. A pipeline whose process ends badly is
+listed in `warm-bad.txt`; it is tried again once, and after a second bad end it is left out for good.
+
+The launcher shows the progress under PLAY (`MANDY_LAUNCHER=1` makes `leonida.exe` write `@progress` lines for it)
+and in PC Setup's *Shaders* card, where *Compile now* runs the same step alone. The variables of the book and of the
+precompile (`LEONIDA_PIPELINE_BOOK`, `LEONIDA_PIPELINE_LEARN`, `LEONIDA_PIPELINE_RECIPES`,
+`LEONIDA_PIPELINE_CACHE_DIR`, ...) and every detail of `first-start` and `warm` are in
+[environment-variables.md](environment-variables.md).
+
+## What the file holds
+
+Design and format: `crates/leonida-gpu/src/pipeline/known/recipes.rs`. The file starts with `LNPRCP01`, then one
+record per pipeline key, sorted by key:
+
+| Field | Size |
+|---|---|
+| length of what follows | u32 |
+| origin: 0 created by the title, 1 learned in the game | u8 |
+| tags (0 for none) | u16 |
+| key | 16 bytes |
+| number of shaders | u8 |
+| per shader: stage number (bit 7: a masked twin) | u8 |
+| per shader: hash of the title's container | 32 bytes |
+| per masked shader: the row of its form | u32 |
+| whether a graphics state follows | u8 |
+| graphics state: depth bounds, depth bias clamp and slope, blend, sample mask, rasterizer, depth-stencil, strip cut, topology, target and depth formats, sample count and quality, input layout (semantic names, indices, formats, slots, offsets, classes, step rates) | as the book writes it |
+
+**Only descriptions travel.** The exporter checks every record field by field (`check_record`): a record with a byte
+more, a value the book would not write back the same, or a semantic name that is not a plain identifier is refused,
+and the whole file is refused if it holds the start of a DXBC, XBCH, FSSM or SPIR-V file anywhere. It never reads
+`known-shaders.bin`, translations, compiled pipelines or the driver's cache. **Never share** those files, or anything
+else from the cache folder: they come from the game. Check a file before sending it with
+`python -I tools/no-game-data/check_no_game_data.py <file>`.
+
+## Making the file
+
+From the pipeline cache folders of the PCs and runs to merge (one folder each; the records of the books and learned
+lists are merged, one per key):
+
+```powershell
+leonida pipeline-recipes export -o pipeline-recipes.bin <cache>\pipelines <other PC's cache>\pipelines
+leonida pipeline-recipes check pipeline-recipes.bin "<game folder or shaders.rpf>"   # how many a copy can describe
+```
+
+A recipe whose shader container the title builds or changes at run time is not in the archive: `check` counts those
+before a release.
+
+## Pipeline tags
+
+`LEONIDA_PIPELINE_TAGS=1` (off by default) orders the precompile from the keys' tags (`pipeline-tags.txt` beside
+the book, `pipeline-list.txt` beside the executable or `LEONIDA_PIPELINE_LIST`): the slow and most drawn first,
+nothing left out (`crates/leonida-gpu/src/pipeline/tags.rs`). In this version the game writes no tags yet, so the
+order does not change.

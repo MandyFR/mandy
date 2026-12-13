@@ -1,5 +1,11 @@
-blank_issues_enabled: true
+blank_issues_enabled: false
 contact_links:
-  - name: How to build
-    url: https://github.com/ProjectLeonida/mandy#how-to-build
-    about: Prerequisites, Build.bat and the make_game.py options
+  - name: Setup Help & Community Chat (Fluxer)
+    url: https://fluxer.gg/AIsq2bg7
+    about: Ask general installation, controls, or tuning questions on Fluxer before opening an issue.
+  - name: Troubleshooting & Crash Guide
+    url: https://git.leonida.now/leonida/mandy/blob/main/docs/troubleshooting-and-crashes.md
+    about: Check known errors (0x887A0005/0006, exit codes, black world, audio, cache) first.
+  - name: Frequently Asked Questions
+    url: https://git.leonida.now/leonida/mandy/blob/main/docs/faq.md
+    about: Read the FAQ for common questions on saves, performance, upscalers, and updates.

@@ -1,0 +1,97 @@
+// The rows of the quick settings drawer (INVENTORY 3.5): the layout's own rows for these keys, with the few choices the
+// drawer offers for each. The full lists are SETTINGS's (T17); a value outside the short list shows as an extra choice.
+
+import type { Config, LaunchOptions, Values } from '../../lib/backend/types'
+import { t, tId } from '../../lib/i18n/index.svelte'
+import { choiceId } from '../../lib/settings/choices'
+import { SETTINGS_LAYOUT, isDimmed, type LayoutRow } from '../../lib/settings/layout'
+import { settingValue } from '../../lib/settings/rules'
+
+export const QUICK_IDS = [
+  'console',
+  'resolution',
+  'upscaler',
+  'upscaler_mode',
+  'frame_generation',
+  'frame_generator',
+  'frame_rate',
+] as const
+
+const ALL_ROWS: LayoutRow[] = [...SETTINGS_LAYOUT.graphics, ...SETTINGS_LAYOUT.upscaling].flatMap((s) => s.rows)
+
+/** The layout's rows for the QUICK ids, in the drawer's order. */
+export const QUICK_ROWS: LayoutRow[] = QUICK_IDS.map((id) => {
+  const row = ALL_ROWS.find((r) => r.id === id)
+  if (!row) throw new Error(`quick settings: no layout row "${id}"`)
+  return row
+})
+
+/** The sizes the backend accepts (settings.rs), for when the definitions are not there. */
+const RESOLUTIONS = ['3840x2160', '5120x1440', '3440x1440', '2560x1440', '1920x1080', '1664x936', '1280x720']
+
+const SHORT_LISTS: Record<string, readonly string[]> = {
+  console: ['series-s', 'series-x'],
+  upscaler: ['default', 'off', 'dlss', 'fsr'],
+  upscaler_mode: ['default', 'native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'],
+  frame_generation: ['off', '2x', '3x', '4x'],
+  frame_generator: ['default', 'dlss', 'fsr'],
+  frame_rate: ['default', '30', '40', '60'],
+}
+
+/** The launch options that hold text. */
+export type TextLaunchKey = {
+  [K in keyof LaunchOptions]: LaunchOptions[K] extends string ? K : never
+}[keyof LaunchOptions]
+
+/** Whether a launch option holds text: the only kind a drawer control (which gives text) may write. */
+export function isTextLaunchKey(key: keyof LaunchOptions, launch: LaunchOptions): key is TextLaunchKey {
+  return typeof launch[key] === 'string'
+}
+
+/** The current value of a quick row as the control shows it (frame generation reads Off for its default). */
+export function quickValue(row: LayoutRow, config: Config, values: Values): string {
+  const { source } = row
+  if (source.kind === 'launch') return String(config.launch[source.key] ?? '')
+  const value = source.kind === 'setting' ? settingValue(values, source.key) : ''
+  return row.id === 'frame_generation' && value === 'default' ? 'off' : value
+}
+
+/** The values a quick row offers: its short list, the current value if that is not in it. */
+export function quickChoices(row: LayoutRow, current: string, resolutions: readonly string[]): string[] {
+  const base =
+    row.id === 'resolution'
+      ? ['default', ...(resolutions.length > 0 ? resolutions : RESOLUTIONS)]
+      : [...(SHORT_LISTS[row.id] ?? [])]
+  return current !== '' && !base.includes(current) ? [...base, current] : base
+}
+
+const NAMES: Record<string, string> = {
+  dlss: 'DLSS',
+  fsr: 'FSR',
+  dittosr: 'DittoSR',
+  mvfg: 'MVFG',
+  ditto: 'DittoSR',
+  xefg: 'XeFG',
+}
+
+/** A value's label in the language: the setting's choice id when the table has it, else the value written plainly. */
+export function quickLabel(row: LayoutRow, value: string): string {
+  if (row.id === 'console') return value === 'series-s' ? 'Series S' : value === 'series-x' ? 'Series X' : value
+  if (row.id === 'resolution') {
+    if (value === 'default') return t('drawer.resolution.auto')
+    return value.replace(/^(\d+)\s*x\s*(\d+)$/i, '$1 × $2')
+  }
+  if (value === 'default') return t('play.summary.auto')
+  const key = row.source.key
+  const plain =
+    NAMES[value] ?? (/^\d+x$/i.test(value) ? value.replace(/x$/i, '×') : value.charAt(0).toUpperCase() + value.slice(1))
+  return tId(choiceId(String(key), value), plain)
+}
+
+/** Whether a quick row is dimmed by the value of the others (the layout's rule). */
+export function quickDimmed(row: LayoutRow, config: Config, values: Values): boolean {
+  return isDimmed(row, (id) => {
+    const other = QUICK_ROWS.find((r) => r.id === id)
+    return other ? quickValue(other, config, values) : ''
+  })
+}

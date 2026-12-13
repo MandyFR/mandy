@@ -1,0 +1,136 @@
+{
+  "events": [
+    { "type": "start-requested" },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "Starting Play",
+        "done": null,
+        "total": null,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    { "type": "log", "lines": [{ "source": "launcher", "text": "Play • sample/leonida.exe" }] },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "Game running",
+        "done": null,
+        "total": null,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@note First start with this pipeline list: sample text",
+        "done": null,
+        "total": null,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 0",
+        "done": 0,
+        "total": 5000,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 900",
+        "done": 800,
+        "total": 5000,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@note The pipeline list is a sample note, shown beside the bar",
+        "done": null,
+        "total": null,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "@pipelines 60",
+        "done": 4900,
+        "total": 5000,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": true,
+        "message": "",
+        "done": null,
+        "total": null,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": null
+      }
+    },
+    { "type": "log", "lines": [{ "source": "stdout", "text": "loading the title" }] },
+    { "type": "log", "lines": [{ "source": "stdout", "text": "frame 57.3 fps, 17.4 ms/frame" }] },
+    {
+      "type": "status",
+      "status": {
+        "kind": "play",
+        "active": false,
+        "message": "Play finished",
+        "done": null,
+        "total": null,
+        "failed": false,
+        "diagnostic": false,
+        "reason": null,
+        "playedSecs": 1800
+      }
+    }
+  ],
+  "kinds": ["ready", "starting", "preparing", "playing", "ready"],
+  "final": { "kind": "ready" }
+}

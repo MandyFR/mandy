@@ -1,0 +1,729 @@
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+
+use crate::settings::{self, DEFAULT, SETTINGS};
+
+pub const GAME_EXE: &str = "game_scarlett_master.exe";
+pub const THEME_TOKENS: &[&str] = &[
+    "bg",
+    "bg-elevated",
+    "surface",
+    "surface-hover",
+    "border",
+    "border-strong",
+    "fg",
+    "fg-muted",
+    "fg-subtle",
+    "accent",
+    "accent-fg",
+    "ok",
+    "warn",
+    "danger",
+];
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Paths {
+    pub game_dir: PathBuf,
+    pub leonida_exe: PathBuf,
+    pub data_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub shader_replace: PathBuf,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LaunchOptions {
+    pub console: String,
+    pub resolution: String,
+    pub skip_intro: bool,
+    pub stream_budget: Option<u64>,
+    pub card_budget: Option<u64>,
+    pub ultimate_edition: bool,
+    pub vice_city_pack: bool,
+    pub dlss_preset: String,
+    pub dlss_int8: String,
+    pub rt: String,
+    pub mip_bias: Option<f32>,
+    pub subrender_workers: u8,
+    pub lazy_pipelines: bool,
+    pub ultrawide: bool,
+    pub dstorage_cache_gb: Option<u64>,
+    pub use_mfg_unlocker: bool,
+    pub mfg_unlocker: PathBuf,
+    /// "default" (the game's own choice: F1, Alt+Enter), "borderless" or "windowed": LEONIDA_DISPLAY_MODE.
+    pub display_mode: String,
+    /// "default" (the game decides), "on" or "off": LEONIDA_HDR.
+    pub hdr: String,
+    /// Mandy's advanced options: LEONIDA_* variables as NAME=value, separated by ; or new lines, passed last at
+    /// PLAY (they win over the launcher's own).
+    pub advanced: String,
+}
+
+impl Default for LaunchOptions {
+    fn default() -> Self {
+        Self {
+            console: "series-s".into(),
+            resolution: DEFAULT.into(),
+            skip_intro: false,
+            stream_budget: None,
+            card_budget: None,
+            ultimate_edition: false,
+            vice_city_pack: false,
+            dlss_preset: DEFAULT.into(),
+            dlss_int8: "off".into(),
+            rt: "hardware".into(),
+            mip_bias: None,
+            subrender_workers: 8,
+            lazy_pipelines: false,
+            ultrawide: false,
+            dstorage_cache_gb: None,
+            use_mfg_unlocker: false,
+            mfg_unlocker: PathBuf::new(),
+            display_mode: DEFAULT.into(),
+            hdr: DEFAULT.into(),
+            advanced: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Theme {
+    pub preset: String,
+    pub colors: settings::Values,
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        Self {
+            preset: "mandy".into(),
+            colors: Default::default(),
+        }
+    }
+}
+
+/// The languages the launcher's window is translated into (launcher/src/lib/i18n/locales/<code>.json; English is the
+/// source text). The game takes each of them as LEONIDA_LANGUAGE too (pt as its pt-BR).
+pub const LANGUAGES: &[&str] = &["en", "fr", "es", "pt", "de"];
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Config {
+    pub paths: Paths,
+    pub launch: LaunchOptions,
+    pub theme: Theme,
+    /// The window's language: one of LANGUAGES, or "" to follow Windows' (the default).
+    pub language: String,
+    /// The first start asked whether to make the shortcuts (Desktop and Start menu), whatever the answer: it is not
+    /// asked again. A config saved before the question existed reads false, so it is asked once.
+    #[serde(rename = "shortcutsAsked")]
+    pub shortcuts_asked: bool,
+    /// The folder Mandy installed itself in when the player chose one (`selfinstall.rs`); empty: the default folder,
+    /// or not installed yet. A config saved before the field existed reads empty.
+    #[serde(rename = "installDir")]
+    pub install_dir: PathBuf,
+}
+
+impl Config {
+    pub fn initial(base: &Path) -> Self {
+        let from_env = |key| {
+            env::var_os(key)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        let cwd = env::current_dir().ok();
+        let launcher = env::current_exe().ok();
+        let beside = launcher.as_deref().and_then(Path::parent);
+        let game_dir = from_env("LEONIDA_GAME_DIR")
+            .or_else(|| {
+                [cwd.as_deref(), beside, beside.and_then(Path::parent)]
+                    .into_iter()
+                    .flatten()
+                    .find(|dir| dir.join(GAME_EXE).is_file())
+                    .map(Path::to_owned)
+            })
+            .or_else(find_game_dir)
+            .unwrap_or_default();
+        let leonida_exe = [beside, cwd.as_deref(), Some(game_dir.as_path())]
+            .into_iter()
+            .flatten()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .flat_map(|dir| {
+                // The game's runtime is leonida.exe; the launcher is Mandy.exe, never taken for it.
+                [dir.join("leonida.exe"), dir.join("bin").join("leonida.exe")]
+            })
+            .find(|file| file.is_file() && !is_this_launcher(file))
+            .unwrap_or_default();
+        let data_dir = from_env("LEONIDA_DATA_DIR")
+            .unwrap_or_else(|| default_data_dir(beside, &game_dir, base));
+        Self {
+            paths: Paths {
+                game_dir,
+                leonida_exe,
+                data_dir,
+                cache_dir: from_env("LEONIDA_CACHE_DIR").unwrap_or_else(|| default_cache_dir(beside, base)),
+                shader_replace: from_env("LEONIDA_SHADER_REPLACE").unwrap_or_default(),
+            },
+            ..Self::default()
+        }
+    }
+
+    pub fn load(base: &Path) -> Result<Self> {
+        let path = base.join("launcher-config.json");
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let mut config: Self = serde_json::from_slice(settings::without_bom(&bytes))
+                    .with_context(|| format!("Reading {}", path.display()))?;
+                let beside = env::current_exe()
+                    .ok()
+                    .and_then(|exe| exe.parent().map(Path::to_owned));
+                let mut changed = migrate_core_exe(&mut config.paths, beside.as_deref());
+                // A language this launcher does not have (an edited file, a newer launcher's): follow Windows.
+                if !config.language.is_empty() && !LANGUAGES.contains(&config.language.as_str()) {
+                    config.language.clear();
+                    changed = true;
+                }
+                // A saved config without the game's folder: look for it once more (a copy added since).
+                if config.paths.game_dir.as_os_str().is_empty()
+                    && let Some(dir) = find_game_dir()
+                {
+                    config.paths.game_dir = dir;
+                    changed = true;
+                }
+                if changed {
+                    let _ = config.save(base);
+                }
+                Ok(config)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::initial(base)),
+            Err(error) => Err(error).with_context(|| format!("Opening {}", path.display())),
+        }
+    }
+
+    pub fn save(&self, base: &Path) -> Result<()> {
+        self.validate()?;
+        let mut bytes = serde_json::to_vec_pretty(self)?;
+        bytes.push(b'\n');
+        settings::atomic_write(&base.join("launcher-config.json"), &bytes)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let options = &self.launch;
+        ensure!(
+            matches!(options.console.as_str(), "series-x" | "series-s"),
+            "Choose a console"
+        );
+        ensure!(
+            options.resolution == DEFAULT
+                || SETTINGS.iter().any(|def| {
+                    def.key == "resolution"
+                        && def
+                            .choices
+                            .iter()
+                            .any(|choice| choice.text == options.resolution)
+                }),
+            "Choose a supported resolution"
+        );
+        ensure!(
+            matches!(
+                options.dlss_preset.as_str(),
+                "default" | "M" | "L" | "K" | "J" | "E" | "D" | "C" | "B" | "A"
+            ),
+            "Choose a supported DLSS preset"
+        );
+        ensure!(
+            matches!(
+                options.dlss_int8.as_str(),
+                "off"
+                    | "auto-precision"
+                    | "auto-performance"
+                    | "m-int8"
+                    | "m-perf"
+                    | "l-int8"
+                    | "l-perf"
+            ),
+            "Choose a supported DLSS INT8 mode"
+        );
+        ensure!(
+            matches!(options.rt.as_str(), "hardware" | "off"),
+            "Choose a ray tracing mode"
+        );
+        ensure!(
+            matches!(options.display_mode.as_str(), "default" | "borderless" | "windowed"),
+            "Choose a display mode"
+        );
+        ensure!(
+            matches!(options.hdr.as_str(), "default" | "on" | "off"),
+            "Choose an HDR mode"
+        );
+        ensure!(
+            options.mip_bias.is_none_or(f32::is_finite),
+            "Mip bias must be a finite number"
+        );
+        ensure!(
+            (1..=16).contains(&options.subrender_workers),
+            "Subrender workers must be between 1 and 16"
+        );
+        for (label, value) in [
+            ("Stream budget", options.stream_budget),
+            ("Card budget", options.card_budget),
+        ] {
+            ensure!(
+                value.is_none_or(|amount| (1..=(u64::MAX >> 20)).contains(&amount)),
+                "{label} must be a positive number of MB"
+            );
+        }
+        ensure!(
+            options
+                .dstorage_cache_gb
+                .is_none_or(|amount| amount <= (u64::MAX >> 30)),
+            "DirectStorage cache cap is too large"
+        );
+        ensure!(
+            self.language.is_empty() || LANGUAGES.contains(&self.language.as_str()),
+            "Unknown language"
+        );
+        ensure!(
+            matches!(
+                self.theme.preset.as_str(),
+                "mandy" | "ember" | "obsidian" | "paper" | "zinc" | "chalk"
+            ),
+            "Unknown theme"
+        );
+        for (key, value) in &self.theme.colors {
+            let digits = value.strip_prefix('#').unwrap_or("");
+            ensure!(
+                THEME_TOKENS.contains(&key.as_str())
+                    && digits.len() == 6
+                    && digits.bytes().all(|digit| digit.is_ascii_hexdigit()),
+                "Invalid theme color {key}"
+            );
+        }
+        Ok(())
+    }
+}
+
+pub fn absolute(path: &Path) -> Result<PathBuf> {
+    ensure!(path.is_absolute(), "Choose an absolute path");
+    // Keep the user-facing Windows path syntax for arguments and environment variables.
+    Ok(path.to_owned())
+}
+
+fn is_in_source_tree(path: &Path) -> bool {
+    path.ancestors().any(|dir| dir.join(".leonida-root").is_file())
+}
+
+pub fn writable_dir(path: &Path) -> Result<PathBuf> {
+    let path = absolute(path)?;
+    let parent = path
+        .ancestors()
+        .find(|dir| dir.exists())
+        .context("This drive does not exist")?;
+    let resolved = parent.canonicalize()?;
+    ensure!(resolved.is_dir(), "{} is a file", parent.display());
+    ensure!(
+        !is_in_source_tree(&resolved),
+        "Choose a folder outside the LEONIDA source tree"
+    );
+    Ok(path)
+}
+
+/// The game's own id: a data folder holding it is one leonida.exe writes (saves, settings).
+const TITLE_ID: &str = "7952987A";
+
+/// Where the saves and settings live when nothing says: the package's `data\` (the parent of `bin\` that holds
+/// the launcher, or the launcher's own folder), else the game folder's `data\` only when it already holds the game's
+/// id (the game dump has a `data\` of its own, with `ttdb`, that must never be taken for it), else the launcher's
+/// config folder.
+fn default_data_dir(beside: Option<&Path>, game_dir: &Path, base: &Path) -> PathBuf {
+    let packaged = beside
+        .into_iter()
+        .flat_map(|dir| [dir.parent().map(|p| p.join("data")), Some(dir.join("data"))])
+        .flatten()
+        .find(|dir| dir.is_absolute() && dir.join(TITLE_ID).is_dir());
+    if let Some(dir) = packaged {
+        return dir;
+    }
+    let in_game = game_dir.join("data");
+    if in_game.is_absolute() && in_game.join(TITLE_ID).is_dir() {
+        return in_game;
+    }
+    base.join("data")
+}
+
+/// Where the pipelines and shaders live when nothing says: the package's `cache\` (beside the `data\` that holds the
+/// game's id, the parent of `bin\`), the folder the package's `.bat` files use, so the launcher and a start without
+/// it share one warm cache; else the launcher's config folder.
+fn default_cache_dir(beside: Option<&Path>, base: &Path) -> PathBuf {
+    beside
+        .into_iter()
+        .flat_map(|dir| [dir.parent().map(Path::to_path_buf), Some(dir.to_path_buf())])
+        .flatten()
+        .find(|root| root.is_absolute() && root.join("data").join(TITLE_ID).is_dir())
+        .map(|root| root.join("cache"))
+        .unwrap_or_else(|| base.join("cache"))
+}
+
+pub fn data_dir(path: &Path) -> Result<PathBuf> {
+    let dir = writable_dir(path)?;
+    writable_dir(&dir.join("7952987A"))?;
+    Ok(dir)
+}
+
+pub fn validate_path(key: &str, path: &Path) -> Result<()> {
+    match key {
+        "gameDir" => {
+            ensure!(
+                absolute(path)?.join(GAME_EXE).is_file(),
+                "Select the folder containing {GAME_EXE}"
+            );
+        }
+        "leonidaExe" => {
+            ensure!(
+                absolute(path)?.is_file()
+                    && path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
+                "Select the game's runtime (leonida.exe)"
+            );
+        }
+        "dataDir" => {
+            data_dir(path)?;
+        }
+        "cacheDir" => {
+            writable_dir(path)?;
+        }
+        "shaderReplace" => {
+            ensure!(
+                path.as_os_str().is_empty() || absolute(path)?.is_dir(),
+                "Select a shader replacement folder"
+            );
+        }
+        "mfgUnlocker" => {
+            let ext = "dll";
+            ensure!(
+                path.as_os_str().is_empty()
+                    || (absolute(path)?.is_file()
+                        && path
+                            .extension()
+                            .is_some_and(|given| given.eq_ignore_ascii_case(ext))),
+                "Select an existing .{ext} file"
+            );
+        }
+        _ => anyhow::bail!("Unknown path field"),
+    }
+    Ok(())
+}
+
+/// The runtime's exe as configured stays as it is: the runtime is leonida.exe, and the launcher (Mandy.exe) is
+/// never taken for it (an older rule moved a configured leonida.exe to a mandy.exe beside it, which is now the
+/// launcher itself and made it start itself again and again). A configured path that is this launcher is cleared.
+pub fn migrate_core_exe(paths: &mut Paths, _beside: Option<&Path>) -> bool {
+    if !paths.leonida_exe.as_os_str().is_empty() && is_this_launcher(&paths.leonida_exe) {
+        paths.leonida_exe = PathBuf::new();
+        return true;
+    }
+    false
+}
+
+/// Whether `file` is this launcher's own exe (Mandy.exe): it must never be taken for the game's runtime, which
+/// it would start again and again.
+fn is_this_launcher(file: &std::path::Path) -> bool {
+    let canon = |p: &std::path::Path| std::fs::canonicalize(p).ok();
+    std::env::current_exe().ok().and_then(|me| canon(&me)).is_some_and(|me| canon(file) == Some(me))
+}
+
+/// The game's folder found on this PC without asking: the usual places a copy is kept (the user's Documents,
+/// Desktop, Downloads and Games folders, and the root, Games, XboxGames and Program Files folders of every
+/// drive), a few levels down, skipping Windows' own folders. Bounded (depth, folders looked at) so a first start
+/// stays quick; the first folder holding the game's exe wins.
+pub fn find_game_dir() -> Option<PathBuf> {
+    const DEPTH: usize = 4;
+    const MAX_FOLDERS: usize = 40_000;
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(home) = env::var_os("USERPROFILE").map(PathBuf::from) {
+        for sub in ["Documents", "Desktop", "Downloads", "Games", "OneDrive/Documents", "OneDrive/Desktop"] {
+            roots.push(home.join(sub));
+        }
+    }
+    for letter in b'C'..=b'Z' {
+        let drive = PathBuf::from(format!("{}:\\", letter as char));
+        if !drive.is_dir() {
+            continue;
+        }
+        for sub in ["Games", "XboxGames", "Jeux", "Program Files", "Program Files (x86)"] {
+            roots.push(drive.join(sub));
+        }
+        roots.push(drive);
+    }
+    let skip = |name: &str| {
+        let n = name.to_ascii_lowercase();
+        n.starts_with('$')
+            || n.starts_with('.')
+            || matches!(
+                n.as_str(),
+                "windows" | "programdata" | "appdata" | "system volume information" | "recovery" | "node_modules"
+                    | "perflogs" | "msocache" | "windowsapps"
+            )
+    };
+    let mut seen = 0usize;
+    for root in roots {
+        let mut queue = std::collections::VecDeque::from([(root, 0usize)]);
+        while let Some((dir, depth)) = queue.pop_front() {
+            if dir.join(GAME_EXE).is_file() {
+                return Some(dir);
+            }
+            seen += 1;
+            if seen > MAX_FOLDERS || depth >= DEPTH {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let Ok(kind) = entry.file_type() else { continue };
+                if kind.is_dir() && !kind.is_symlink() && !skip(&entry.file_name().to_string_lossy()) {
+                    queue.push_back((entry.path(), depth + 1));
+                }
+            }
+        }
+        if seen > MAX_FOLDERS {
+            break;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+
+    #[test]
+    fn cache_folder_is_the_packages_one_the_bat_files_use() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("pkg").join("bin");
+        let base = root.path().join("base");
+        std::fs::create_dir_all(&bin).unwrap();
+        // No package data yet: the launcher's own.
+        assert_eq!(super::default_cache_dir(Some(&bin), &base), base.join("cache"));
+        std::fs::create_dir_all(root.path().join("pkg").join("data").join("7952987A")).unwrap();
+        assert_eq!(super::default_cache_dir(Some(&bin), &base), root.path().join("pkg").join("cache"));
+        assert_eq!(super::default_cache_dir(None, &base), base.join("cache"));
+    }
+
+    #[test]
+    fn data_folder_is_the_packages_never_the_game_dumps_own() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("pkg").join("bin");
+        let game = root.path().join("game");
+        let base = root.path().join("base");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(game.join("data").join("ttdb")).unwrap();
+        // The game dump's data (ttdb) is not taken; nothing else: the launcher's own.
+        assert_eq!(super::default_data_dir(Some(&bin), &game, &base), base.join("data"));
+        // The package's data with the game's id wins.
+        std::fs::create_dir_all(root.path().join("pkg").join("data").join("7952987A")).unwrap();
+        assert_eq!(super::default_data_dir(Some(&bin), &game, &base), root.path().join("pkg").join("data"));
+        // Without a package, a game data folder that already holds the id is taken.
+        std::fs::create_dir_all(game.join("data").join("7952987A")).unwrap();
+        assert_eq!(super::default_data_dir(None, &game, &base), game.join("data"));
+    }
+
+    use super::*;
+
+    #[test]
+    fn dlss_int8_defaults_to_off_and_validates_modes() {
+        let mut config: Config =
+            serde_json::from_str(r#"{"launch": {"dlssPreset": "K"}}"#).unwrap();
+        assert_eq!(config.launch.dlss_int8, "off");
+        for mode in [
+            "off",
+            "auto-precision",
+            "auto-performance",
+            "m-int8",
+            "m-perf",
+            "l-int8",
+            "l-perf",
+        ] {
+            config.launch.dlss_int8 = mode.into();
+            config.validate().unwrap();
+        }
+        config.launch.dlss_int8 = "unsupported".into();
+        assert_eq!(
+            config.validate().unwrap_err().to_string(),
+            "Choose a supported DLSS INT8 mode"
+        );
+    }
+
+
+    /// DLSS 5 (Neural Rendering) is the game's `neural_rendering` in settings.ini now (shared with its F1 menu): the
+    /// switch an older launcher kept in launcher-config.json (`dlssNr`) is read without error, ignored, and not saved.
+    #[test]
+    fn an_older_config_with_the_dlss_nr_switch_loads_and_drops_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("launcher-config.json");
+        fs::write(&path, r#"{"launch": {"console": "series-x", "dlssNr": true}, "language": "fr"}"#).unwrap();
+        let config = Config::load(temp.path()).unwrap();
+        assert_eq!(config.launch.console, "series-x");
+        assert_eq!(config.language, "fr");
+        config.save(temp.path()).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("dlssNr"), "{saved}");
+        let json = serde_json::to_value(LaunchOptions::default()).unwrap();
+        assert!(json.get("dlssNr").is_none());
+    }
+
+    #[test]
+    fn display_mode_and_hdr_read_as_game_default_when_missing_and_validate_their_choices() {
+        // A config saved before the two rows existed.
+        let mut config: Config =
+            serde_json::from_str(r#"{"launch": {"console": "series-x"}}"#).unwrap();
+        assert_eq!(config.launch.display_mode, "default");
+        assert_eq!(config.launch.hdr, "default");
+        let json = serde_json::to_value(&config.launch).unwrap();
+        assert_eq!(json["displayMode"], "default");
+        assert_eq!(json["hdr"], "default");
+        for mode in ["default", "borderless", "windowed"] {
+            config.launch.display_mode = mode.into();
+            config.validate().unwrap();
+        }
+        config.launch.display_mode = "fullscreen".into();
+        assert_eq!(config.validate().unwrap_err().to_string(), "Choose a display mode");
+        config.launch.display_mode = "default".into();
+        for hdr in ["default", "on", "off"] {
+            config.launch.hdr = hdr.into();
+            config.validate().unwrap();
+        }
+        config.launch.hdr = "1".into();
+        assert_eq!(config.validate().unwrap_err().to_string(), "Choose an HDR mode");
+    }
+
+    #[test]
+    fn language_is_kept_validated_and_an_unknown_one_follows_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::initial(dir.path());
+        assert_eq!(config.language, "");
+        for code in LANGUAGES {
+            config.language = (*code).into();
+            config.save(dir.path()).unwrap();
+            assert_eq!(Config::load(dir.path()).unwrap().language, *code);
+        }
+        config.language = "xx".into();
+        assert_eq!(
+            config.validate().unwrap_err().to_string(),
+            "Unknown language"
+        );
+        let path = dir.path().join("launcher-config.json");
+        let text = fs::read_to_string(&path)
+            .unwrap()
+            .replace("\"language\": \"de\"", "\"language\": \"xx\"");
+        fs::write(&path, text).unwrap();
+        assert_eq!(Config::load(dir.path()).unwrap().language, "");
+    }
+
+    #[test]
+    fn config_round_trips_paths_launch_and_palette() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::initial(dir.path());
+        config.launch.resolution = "2560x1440".into();
+        config.launch.card_budget = Some(6144);
+        config.theme.preset = "paper".into();
+        config
+            .theme
+            .colors
+            .insert("accent".into(), "#333333".into());
+        config.save(dir.path()).unwrap();
+        assert_eq!(Config::load(dir.path()).unwrap(), config);
+        config
+            .theme
+            .colors
+            .insert("accent".into(), "#xyzxyz".into());
+        assert!(config.save(dir.path()).is_err());
+        assert_eq!(
+            Config::load(dir.path()).unwrap().theme.colors["accent"],
+            "#333333"
+        );
+    }
+
+    /// A config an older launcher saved, with the bindings file path it kept (`paths.bindings`, gone since the keys
+    /// are set in the game's own menu), loads with its other values; saved back, it has no bindings path.
+    #[test]
+    fn an_older_config_with_a_bindings_path_loads_and_is_saved_back_without_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("Game");
+        let mut config = Config::initial(dir.path());
+        config.paths.game_dir = game.clone();
+        config.launch.resolution = "2560x1440".into();
+        config.save(dir.path()).unwrap();
+        let path = dir.path().join("launcher-config.json");
+        let mut json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        json["paths"]["bindings"] = serde_json::Value::String(game.join("bindings.ini").to_string_lossy().into_owned());
+        fs::write(&path, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+
+        let loaded = Config::load(dir.path()).unwrap();
+        assert_eq!(loaded, config);
+        loaded.save(dir.path()).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(saved["paths"].get("bindings").is_none(), "{saved}");
+        assert_eq!(saved["paths"]["gameDir"], game.to_string_lossy().as_ref());
+    }
+
+    /// The shortcuts question: not asked in a new config, nor in one saved before the field existed; an answer is kept.
+    #[test]
+    fn shortcuts_asked_is_false_by_default_and_in_an_older_config_and_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::initial(dir.path());
+        assert!(!config.shortcuts_asked);
+        assert!(!Config::default().shortcuts_asked);
+        let older: Config = serde_json::from_str(r#"{"launch": {"console": "series-x"}, "language": "fr"}"#).unwrap();
+        assert!(!older.shortcuts_asked);
+        assert_eq!(older.language, "fr");
+        config.shortcuts_asked = true;
+        config.save(dir.path()).unwrap();
+        let text = fs::read_to_string(dir.path().join("launcher-config.json")).unwrap();
+        assert!(text.contains("\"shortcutsAsked\": true"), "{text}");
+        assert!(Config::load(dir.path()).unwrap().shortcuts_asked);
+    }
+
+    /// The install folder: empty in a new config and in one saved before the field existed; a saved one is kept.
+    #[test]
+    fn install_dir_is_empty_by_default_and_in_an_older_config_and_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::initial(dir.path());
+        assert!(config.install_dir.as_os_str().is_empty());
+        let older: Config =
+            serde_json::from_str(r#"{"launch": {"console": "series-x"}, "shortcutsAsked": true}"#).unwrap();
+        assert!(older.install_dir.as_os_str().is_empty());
+        assert!(older.shortcuts_asked);
+        config.install_dir = dir.path().join("Mandy Launcher");
+        config.save(dir.path()).unwrap();
+        let text = fs::read_to_string(dir.path().join("launcher-config.json")).unwrap();
+        assert!(text.contains("\"installDir\""), "{text}");
+        assert_eq!(Config::load(dir.path()).unwrap().install_dir, dir.path().join("Mandy Launcher"));
+    }
+
+    /// A config an editor saved as UTF-8 with a BOM (Notepad's "UTF-8 with BOM") loads with its values; the launcher
+    /// writes it back without one.
+    #[test]
+    fn a_config_saved_with_a_utf8_bom_loads_and_is_written_back_without_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::initial(dir.path());
+        config.paths.game_dir = dir.path().join("Game");
+        config.launch.resolution = "2560x1440".into();
+        config.language = "fr".into();
+        config.save(dir.path()).unwrap();
+        let path = dir.path().join("launcher-config.json");
+        let with_bom = |text: &str| [b"\xEF\xBB\xBF".as_slice(), text.as_bytes()].concat();
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, with_bom(&text)).unwrap();
+        assert_eq!(Config::load(dir.path()).unwrap(), config);
+        // A load that writes the file back (here: a language this launcher does not have) writes no BOM.
+        fs::write(&path, with_bom(&text.replace("\"language\": \"fr\"", "\"language\": \"xx\""))).unwrap();
+        assert_eq!(Config::load(dir.path()).unwrap().language, "");
+        let written = fs::read(&path).unwrap();
+        assert!(written.starts_with(b"{"), "{:?}", &written[..3]);
+    }
+}

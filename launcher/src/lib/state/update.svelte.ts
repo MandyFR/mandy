@@ -1,0 +1,76 @@
+import type { Commands } from '../backend/commands'
+import type { Events } from '../backend/events'
+import type { Config } from '../backend/types'
+import { t } from '../i18n/index.svelte'
+import type { Notify } from './notify'
+import type { UpdateState } from './playScreen'
+import { messageOf } from '../util'
+
+export interface UpdateDeps {
+  commands: Pick<Commands, 'checkUpdate' | 'installUpdate'>
+  events: Pick<Events, 'onUpdateProgress'>
+  config: () => Config
+  /** A game, shader or profile run is active: the update waits. */
+  processActive: () => boolean
+  /** Runtimes are installing: the update waits. */
+  runtimeBusy: () => boolean
+  /** Says why an install has to wait (the update stays on offer). */
+  notify: Notify
+}
+
+/** The key of the notice that says why an install waits: a refusal said again replaces it. */
+const REFUSED = 'update.refused'
+
+/** The launcher's own update: the check, then the download and install (the app restarts when it ends). */
+export class UpdateStore {
+  #state = $state<UpdateState>({ kind: 'idle' })
+  readonly #deps: UpdateDeps
+
+  constructor(deps: UpdateDeps) {
+    this.#deps = deps
+  }
+
+  get state(): UpdateState {
+    return this.#state
+  }
+
+  /** Ignored while a check or an install is on. */
+  async check(): Promise<void> {
+    if (this.#state.kind === 'checking' || this.#state.kind === 'installing') return
+    this.#state = { kind: 'checking' }
+    try {
+      const info = await this.#deps.commands.checkUpdate()
+      this.#state = info.updateAvailable ? { kind: 'available', info } : { kind: 'up-to-date' }
+    } catch (error) {
+      this.#state = { kind: 'failed', message: messageOf(error) }
+    }
+  }
+
+  /**
+   * Ignored while a check or an install is on. While a run is active or runtimes install it waits: the update stays on
+   * offer and a notice says why. After a good start the state stays `installing`: the launcher restarts.
+   */
+  async install(): Promise<void> {
+    if (this.#state.kind === 'checking' || this.#state.kind === 'installing') return
+    if (this.#deps.processActive()) {
+      this.#deps.notify({ tone: 'warn', title: t('update.error.process_running'), key: REFUSED })
+      return
+    }
+    if (this.#deps.runtimeBusy()) {
+      this.#deps.notify({ tone: 'warn', title: t('update.error.runtime_busy'), key: REFUSED })
+      return
+    }
+    this.#state = { kind: 'installing', progress: null }
+    let unlisten: (() => void) | undefined
+    try {
+      unlisten = await this.#deps.events.onUpdateProgress((progress) => {
+        if (this.#state.kind === 'installing') this.#state = { kind: 'installing', progress }
+      })
+      await this.#deps.commands.installUpdate(this.#deps.config().paths.leonidaExe)
+    } catch (error) {
+      this.#state = { kind: 'failed', message: messageOf(error) }
+    } finally {
+      unlisten?.()
+    }
+  }
+}

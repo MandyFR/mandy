@@ -1,0 +1,437 @@
+import type { Commands } from '../backend/commands'
+import type { Bootstrap, Config, Definition, Hardware, LaunchOptions, Paths, Values } from '../backend/types'
+import { i18n, pickLanguage, t, type Lang } from '../i18n/index.svelte'
+import { SETTINGS_LAYOUT, unplacedDefinitions, type SettingsTabId } from '../settings/layout'
+import { applyMfgDefault, mfgUnlockerWrites } from '../settings/rules'
+import { tabModifiedCount } from './settingsView'
+import { CHECKED_AT_START } from './setupRules'
+import { THEME_PRESET, themeFromPreset, type ThemeId } from './theme'
+import { messageOf } from '../util'
+
+/** Title settings changed within this time are written together. */
+export const SETTING_WRITE_DELAY_MS = 300
+
+/** The record without `key` (the same object when it has none). */
+function without<K extends string>(errors: Partial<Record<K, string>>, key: K): Partial<Record<K, string>> {
+  if (!(key in errors)) return errors
+  const rest = { ...errors }
+  delete rest[key]
+  return rest
+}
+
+/**
+ * The launcher's configuration (config.json), the game's settings (settings.ini) and the theme and language the window
+ * shows. Writes are promise chains, so two are never in flight together and they land in the order they were made.
+ */
+export class SettingsStore {
+  readonly definitions: Definition[]
+  readonly #commands: Pick<Commands, 'saveConfig' | 'loadSettings' | 'saveSettings' | 'checkPath'>
+  readonly #defaultLaunch: LaunchOptions
+
+  #config = $state<Config>() as Config
+  /** settings.ini as the backend last gave it. */
+  #loaded = $state<Values>({})
+  /** Changes not written yet (the 300 ms batch). */
+  #pending = $state<Values>({})
+  #busy = $state(0)
+  /** Writes (config.json and settings.ini) that finished without error since the store was made. */
+  #saves = $state(0)
+  /** One error per write queue: a write that works in one must not hide the failure of the other. */
+  #configError = $state<string | null>(null)
+  #valuesError = $state<string | null>(null)
+  /** Why the last read of settings.ini failed: kept apart, so a read that works clears it and not a write's error. */
+  #readError = $state<string | null>(null)
+  /**
+   * What the backend said about an edit it refused (setPath), by path key: the saved path is unchanged, so this only
+   * shows on its row. A path accepted later removes it.
+   */
+  #editErrors = $state<Partial<Record<keyof Paths, string>>>({})
+  /**
+   * What the backend said about a saved path it refused at start (checkSavedPaths): that path is the one in use, so it
+   * locks PLAY until a good one is saved.
+   */
+  #savedErrors = $state<Partial<Record<keyof Paths, string>>>({})
+
+  #timer: ReturnType<typeof setTimeout> | undefined
+  #configQueue: Promise<void> = Promise.resolve()
+  #settingsQueue: Promise<void> = Promise.resolve()
+  /** Writes of settings.ini started and not finished. */
+  #valueWrites = 0
+  #loadRequest = 0
+  /** The newest `loadValues` read (it never rejects). */
+  #lastRead: Promise<void> = Promise.resolve()
+  /** `setPath` calls not finished (the check, then the save): `flush` waits for them. */
+  #pathChanges: readonly Promise<string | null>[] = []
+  /** MFG Unlocker switches whose settings.ini write has not answered yet (they answer in order). */
+  #mfgWrites = 0
+  /** The newest MFG Unlocker switch: only its refusal puts the option back. */
+  #mfgSwitch = 0
+  /** What a refused switch puts the option back to: its value before the oldest switch settings.ini has not agreed with. */
+  #mfgAgreed = false
+
+  constructor(
+    deps: { commands: Pick<Commands, 'saveConfig' | 'loadSettings' | 'saveSettings' | 'checkPath'> },
+    boot: Bootstrap,
+  ) {
+    this.#commands = deps.commands
+    const config = structuredClone(boot.config)
+    // A launch option the stored config does not have yet (saved by an older launcher) reads as its default.
+    config.launch = { ...structuredClone(boot.defaultLaunch), ...config.launch }
+    // A config saved before the shortcuts question existed has not asked it yet.
+    config.shortcutsAsked = config.shortcutsAsked === true
+    this.#config = config
+    this.#defaultLaunch = structuredClone(boot.defaultLaunch)
+    this.definitions = boot.definitions
+  }
+
+  get config(): Config {
+    return this.#config
+  }
+
+  /** The game's settings as they show: the file's values with the changes not written yet. An absent key is `default`. */
+  get values(): Values {
+    const merged: Values = { ...this.#loaded }
+    for (const [key, value] of Object.entries(this.#pending)) {
+      if (value === 'default') delete merged[key]
+      else merged[key] = value
+    }
+    return merged
+  }
+
+  /** The launch options as the launcher starts them: what a row compares with to show it is changed. */
+  get defaultLaunch(): LaunchOptions {
+    return this.#defaultLaunch
+  }
+
+  get theme(): ThemeId {
+    return themeFromPreset(this.#config.theme.preset)
+  }
+
+  /**
+   * The backend's message for each path it refused, until a good one replaces it: a refused edit, else the saved path
+   * refused at start. What the rows and the first run show.
+   */
+  get pathErrors(): Partial<Record<keyof Paths, string>> {
+    return { ...this.#savedErrors, ...this.#editErrors }
+  }
+
+  /** The saved paths the backend refused at start (first-run blockers); a refused edit is not one. */
+  get savedPathErrors(): Partial<Record<keyof Paths, string>> {
+    return this.#savedErrors
+  }
+
+  /** A write is in progress. */
+  get saving(): boolean {
+    return this.#busy > 0
+  }
+
+  /** How many writes finished without error: a page shows "Saved" when this goes up and `error` is null. */
+  get saves(): number {
+    return this.#saves
+  }
+
+  /**
+   * The text of the last write or read that failed (config.json first); null once the queue that failed wrote again (a
+   * read's error also goes when a read works).
+   */
+  get error(): string | null {
+    return this.#configError ?? this.#valuesError ?? this.#readError
+  }
+
+  /**
+   * Reads settings.ini again. A change made since the request started wins over the answer. When a newer read takes
+   * over (a data folder change starts one), this resolves only once that one has answered: what a caller wants after
+   * `await loadValues()` is `values` as they will stay.
+   */
+  async loadValues(): Promise<void> {
+    const dataDir = this.#config.paths.dataDir
+    if (!dataDir) return
+    const request = ++this.#loadRequest
+    const read = (async () => {
+      try {
+        const snapshot = await this.#commands.loadSettings(dataDir)
+        if (request !== this.#loadRequest || this.#valueWrites > 0) return
+        this.#loaded = snapshot
+        this.#readError = null
+      } catch (error) {
+        if (request === this.#loadRequest) this.#readError = messageOf(error)
+      }
+    })()
+    this.#lastRead = read
+    let waited = read
+    await waited
+    while (this.#lastRead !== waited) {
+      waited = this.#lastRead
+      await waited
+    }
+  }
+
+  /** A launch option: saved with config.json. */
+  setLaunch<K extends keyof LaunchOptions>(key: K, value: LaunchOptions[K]): void {
+    this.#config.launch[key] = value
+    void this.#saveConfig()
+  }
+
+  /**
+   * A path (or the custom MFG Unlocker DLL, a launch option checked as one): the backend checks it first. The error text
+   * comes back and nothing changes when it is refused; null when it is kept.
+   */
+  async setPath(key: keyof Paths | 'mfgUnlocker', value: string): Promise<string | null> {
+    const change = this.#setPath(key, value)
+    this.#pathChanges = [...this.#pathChanges, change]
+    try {
+      return await change
+    } finally {
+      this.#pathChanges = this.#pathChanges.filter((other) => other !== change)
+    }
+  }
+
+  async #setPath(key: keyof Paths | 'mfgUnlocker', value: string): Promise<string | null> {
+    const previous = key === 'mfgUnlocker' ? this.#config.launch.mfgUnlocker : this.#config.paths[key]
+    // The same path is asked about again only while it stands refused: it may have been fixed on disk since.
+    const refused = key !== 'mfgUnlocker' && (key in this.#editErrors || key in this.#savedErrors)
+    if (value === previous && !refused) return null
+    try {
+      await this.#commands.checkPath(key, value)
+    } catch (error) {
+      const message = messageOf(error)
+      // The saved path is unchanged: the refusal shows on its row and locks nothing.
+      if (key !== 'mfgUnlocker') this.#editErrors = { ...this.#editErrors, [key]: message }
+      return message
+    }
+    if (key !== 'mfgUnlocker') {
+      this.#editErrors = without(this.#editErrors, key)
+      this.#savedErrors = without(this.#savedErrors, key)
+    }
+    // What waits is written to the folder it was made for.
+    if (key === 'dataDir') await this.#writeValues()
+    if (key === 'mfgUnlocker') this.#config.launch.mfgUnlocker = value
+    else this.#config.paths[key] = value
+    await this.#saveConfig()
+    if (key === 'dataDir') {
+      this.#loadRequest++
+      this.#loaded = {}
+      await this.loadValues()
+    }
+    return null
+  }
+
+  /**
+   * Asks the backend about the saved game folder, leonida.exe, data and cache folders (legacy `refreshReady` at start):
+   * one it refuses (moved, deleted or made read-only since the last start) keeps its message in `savedPathErrors`,
+   * which makes it a first-run blocker. An empty path is not asked about; a path changed while it was checked keeps the
+   * newer answer.
+   */
+  async checkSavedPaths(): Promise<void> {
+    await Promise.all(
+      CHECKED_AT_START.map(async (key) => {
+        const value = this.#config.paths[key]
+        if (value.trim() === '') return
+        try {
+          await this.#commands.checkPath(key, value)
+        } catch (error) {
+          if (this.#config.paths[key] === value) this.#savedErrors = { ...this.#savedErrors, [key]: messageOf(error) }
+        }
+      }),
+    )
+  }
+
+  /** A title setting (settings.ini): shown at once, written with the others changed within 300 ms. */
+  setValue(key: string, value: string): void {
+    this.#pending = { ...this.#pending, [key]: value }
+    clearTimeout(this.#timer)
+    this.#timer = setTimeout(() => void this.#writeValues(), SETTING_WRITE_DELAY_MS)
+  }
+
+  /**
+   * The theme, for the launcher and the game: the game gets the preset with the colours of config.json
+   * (LEONIDA_OVERLAY_THEME), so the colours an older launcher's palette editor saved go, or they would stay in F1 and F3
+   * over the theme picked here.
+   */
+  setTheme(id: ThemeId): void {
+    this.#config.theme = { preset: THEME_PRESET[id], colors: {} }
+    void this.#saveConfig()
+  }
+
+  /** The first start's shortcuts question was answered (Yes or No): saved with config.json, it is not asked again. */
+  markShortcutsAsked(): void {
+    if (this.#config.shortcutsAsked) return
+    this.#config.shortcutsAsked = true
+    void this.#saveConfig()
+  }
+
+  /** The launcher's language; '' follows the system's. The window shows it at once. */
+  setLanguage(setting: '' | Lang): void {
+    this.#config.language = setting
+    i18n.setLang(pickLanguage(setting, navigator.languages))
+    void this.#saveConfig()
+  }
+
+  /** How many settings of a tab differ from their default: the rows the page marks as changed (`tabModifiedCount`). */
+  modifiedCount(tab: SettingsTabId): number {
+    return tabModifiedCount(tab, {
+      config: this.#config,
+      values: this.values,
+      definitions: this.definitions,
+      defaultLaunch: this.#defaultLaunch,
+      // The window's own rows are not counted (`tabModifiedCount`).
+      app: { language: this.#config.language, theme: this.theme, uiSize: 'auto' },
+    })
+  }
+
+  /** Puts a tab's settings and launch options back to their defaults. Paths, language and theme stay. */
+  async resetTab(tab: SettingsTabId): Promise<void> {
+    const values = this.values
+    const settingKeys: string[] = []
+    const launchKeys: (keyof LaunchOptions)[] = []
+    for (const { rows } of SETTINGS_LAYOUT[tab]) {
+      for (const { source } of rows) {
+        if (source.kind === 'setting') settingKeys.push(source.key)
+        else if (source.kind === 'launch') launchKeys.push(source.key)
+      }
+    }
+    if (tab === 'advanced') {
+      for (const definition of unplacedDefinitions(this.definitions)) {
+        if (!definition.launchOnly) settingKeys.push(definition.key)
+      }
+    }
+
+    let launchChanged = false
+    for (const key of launchKeys) {
+      if (this.#config.launch[key] === this.#defaultLaunch[key]) continue
+      Object.assign(this.#config.launch, { [key]: this.#defaultLaunch[key] })
+      launchChanged = true
+    }
+    if (launchChanged) void this.#saveConfig()
+
+    const changes: Values = {}
+    for (const key of settingKeys) {
+      if (key in values) changes[key] = 'default'
+    }
+    if (Object.keys(changes).length > 0) this.#pending = { ...this.#pending, ...changes }
+    await this.flush()
+  }
+
+  /**
+   * The MFG Unlocker switch (PLAY drawer and SETTINGS): the option, and when it goes on the DLSS frame generator and, from
+   * off or default, 2x frame generation; when it goes off, DLSS frame generation off (`mfgUnlockerWrites`; `hardware`
+   * tells whether a default generator is DLSS). An FSR setup stays. The two parts go together: the settings are written
+   * at once, and when settings.ini refuses them the option goes back to what it was (`error` says why).
+   */
+  setMfgUnlocker(on: boolean, hardware?: Pick<Hardware, 'gpu'> | null): void {
+    const before = this.#config.launch.useMfgUnlocker
+    const writes = mfgUnlockerWrites(on, this.values, hardware)
+    this.setLaunch('useMfgUnlocker', writes.useMfgUnlocker)
+    for (const { key, value } of writes.settings) this.setValue(key, value)
+    if (writes.settings.length === 0 || writes.useMfgUnlocker === before) return
+    // A switch made while an earlier one is still being written goes back, if refused, to where that one would.
+    if (this.#mfgWrites === 0) this.#mfgAgreed = before
+    this.#mfgWrites++
+    const attempt = ++this.#mfgSwitch
+    void this.#writeValues((written) => {
+      this.#mfgWrites--
+      if (written) this.#mfgAgreed = writes.useMfgUnlocker
+      else if (attempt === this.#mfgSwitch && this.#config.launch.useMfgUnlocker === writes.useMfgUnlocker) {
+        this.setLaunch('useMfgUnlocker', this.#mfgAgreed)
+      }
+    })
+  }
+
+  /** Once per PC: the MFG Unlocker on for an RTX 20/30, off for another card (the player's own choice then stays). */
+  applyMfgDefault(hardware: Pick<Hardware, 'gpu'> | null | undefined): void {
+    const want = applyMfgDefault(hardware, this.#config.launch.useMfgUnlocker)
+    if (want !== null) this.setLaunch('useMfgUnlocker', want)
+  }
+
+  /**
+   * Resolves when nothing is waiting to be written, no write is in flight and no path is being checked (the start of a
+   * run waits for it).
+   */
+  async flush(): Promise<void> {
+    for (;;) {
+      void this.#writeValues()
+      const config = this.#configQueue
+      const settings = this.#settingsQueue
+      await Promise.all([config, settings, ...this.#pathChanges])
+      if (
+        config === this.#configQueue &&
+        settings === this.#settingsQueue &&
+        this.#pathChanges.length === 0 &&
+        Object.keys(this.#pending).length === 0
+      )
+        return
+    }
+  }
+
+  /** Writes config.json after the writes before it; never rejects. */
+  #saveConfig(): Promise<void> {
+    const snapshot = $state.snapshot(this.#config) as Config
+    this.#busy++
+    const write = this.#configQueue.then(() => this.#commands.saveConfig(snapshot))
+    this.#configQueue = write.then(
+      () => {
+        this.#configError = null
+        this.#saves++
+        this.#busy--
+      },
+      (error: unknown) => {
+        this.#configError = messageOf(error)
+        this.#busy--
+      },
+    )
+    return this.#configQueue
+  }
+
+  /**
+   * Writes the changes waiting for settings.ini, after the writes before it; resolves when that write is done.
+   * `onAnswer` runs with true once this batch is written, with false when it is not (refused, or no data folder), before
+   * the queue moves on: what it changes is waited for by `flush`.
+   */
+  #writeValues(onAnswer?: (written: boolean) => void): Promise<void> {
+    clearTimeout(this.#timer)
+    this.#timer = undefined
+    const batch = this.#pending
+    if (Object.keys(batch).length === 0) return this.#settingsQueue
+    this.#pending = {}
+
+    const dataDir = this.#config.paths.dataDir
+    if (!dataDir) {
+      this.#valuesError = t('settings.error.no_data_dir')
+      onAnswer?.(false)
+      return this.#settingsQueue
+    }
+
+    // Shown as written from here on; the answer of the last write replaces the whole table.
+    const loaded: Values = { ...this.#loaded }
+    for (const [key, value] of Object.entries(batch)) {
+      if (value === 'default') delete loaded[key]
+      else loaded[key] = value
+    }
+    this.#loaded = loaded
+
+    this.#busy++
+    this.#valueWrites++
+    this.#loadRequest++
+    const write = this.#settingsQueue.then(() => this.#commands.saveSettings(dataDir, { ...batch }))
+    this.#settingsQueue = write.then(
+      (result) => {
+        this.#valueWrites--
+        this.#valuesError = null
+        this.#readError = null
+        this.#saves++
+        if (this.#valueWrites === 0) this.#loaded = result
+        this.#busy--
+        onAnswer?.(true)
+      },
+      async (error: unknown) => {
+        this.#valueWrites--
+        this.#valuesError = messageOf(error)
+        this.#busy--
+        onAnswer?.(false)
+        // The file is the truth: read it again unless another write is on its way.
+        if (this.#valueWrites === 0) await this.loadValues()
+      },
+    )
+    return this.#settingsQueue
+  }
+}
