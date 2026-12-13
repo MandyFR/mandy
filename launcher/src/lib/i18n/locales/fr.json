@@ -195,6 +195,8 @@
   "runtimes.notice.status_failed": "Impossible de lire l’état des runtimes.",
   "runtimes.progress.installing": "Installation de {id}…",
   "runtimes.progress.preparing": "Préparation…",
+  "saves.offer.open": "Voir les sauvegardes",
+  "saves.offer.title": "Des sauvegardes trouvées sur ce PC : les importer ?",
   "selfinstall.body": "Mandy s’installe dans {dir} pour que les mises à jour et les raccourcis ne dépendent pas de votre dossier Téléchargements.",
   "selfinstall.choose": "Choisir un autre dossier…",
   "selfinstall.done": "Mandy est installé dans {dir}",

@@ -702,31 +702,101 @@ pub struct SaveSource {
     pub newest: u64,
     /// When a `MandyCopy` was set aside, seconds since 1970; 0 otherwise.
     pub copied: u64,
+    /// The title the game shows for the newest story save ("(Auto) Prologue"), when its header reads.
+    pub title: Option<String>,
 }
 
-fn story_slots(saves: &Path) -> (usize, u64) {
+fn modified_secs(path: &Path) -> u64 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs())
+}
+
+/// A container's version folder: `v` and a number (`v1`, `v23`).
+fn is_version(name: &str) -> bool {
+    name.strip_prefix('v').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The newest of a container's (`<name>~<hash>`) versions, by its files' dates, with that date. The numbers do not
+/// follow the dates (a v1 can be newer than the v2 beside it), so the dates decide; at the same date, the higher
+/// number. `None` when the folder holds no version.
+fn newest_version(container: &Path) -> Option<(PathBuf, u64)> {
+    let mut best: Option<(PathBuf, u64, u64)> = None;
+    for entry in fs::read_dir(container).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_version(&name) || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let number: u64 = name[1..].parse().unwrap_or(0);
+        let time = fs::read_dir(entry.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|file| modified_secs(&file.path()))
+            .max()
+            .unwrap_or_else(|| modified_secs(&entry.path()));
+        if best.as_ref().is_none_or(|(_, t, n)| (time, number) > (*t, *n)) {
+            best = Some((entry.path(), time, number));
+        }
+    }
+    best.map(|(path, time, _)| (path, time))
+}
+
+/// The title the game shows for a story save, read from its header (blob `1` of the version, "Save Game Header" in
+/// the manifest): UTF-16LE from byte 36, ended by a NUL or the blob's end (measured on 296-byte headers of this
+/// PC's saves). `None` when it does not read as a short line of text.
+fn save_title(version: &Path) -> Option<String> {
+    const AT: usize = 36;
+    let bytes = fs::read(version.join("1")).ok()?;
+    if bytes.len() > 4096 || bytes.len() < AT + 2 {
+        return None;
+    }
+    let units: Vec<u16> = bytes[AT..]
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .take_while(|&unit| unit != 0)
+        .collect();
+    let title: String = char::decode_utf16(units).collect::<Result<_, _>>().ok()?;
+    let title = title.trim();
+    let readable = !title.is_empty() && title.chars().count() <= 100 && !title.chars().any(char::is_control);
+    readable.then(|| title.to_owned())
+}
+
+/// The story save slots (`SARC*` containers) of a saves folder: how many, the newest one's date (its newest
+/// version's) and its title when its header reads.
+fn story_slots(saves: &Path) -> (usize, u64, Option<String>) {
     let mut slots = 0;
     let mut newest = 0;
-    let Ok(profiles) = fs::read_dir(saves) else { return (0, 0) };
+    let mut title = None;
+    let Ok(profiles) = fs::read_dir(saves) else { return (0, 0, None) };
     for profile in profiles.flatten() {
         let Ok(titles) = fs::read_dir(profile.path()) else { continue };
-        for title in titles.flatten() {
-            let Ok(items) = fs::read_dir(title.path()) else { continue };
+        for game in titles.flatten() {
+            let Ok(items) = fs::read_dir(game.path()) else { continue };
             for item in items.flatten() {
-                if item.file_name().to_string_lossy().starts_with("SARC") {
-                    slots += 1;
-                    let time = item
-                        .metadata()
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-                        .map_or(0, |d| d.as_secs());
-                    newest = newest.max(time);
+                if !item.file_name().to_string_lossy().starts_with("SARC") {
+                    continue;
+                }
+                slots += 1;
+                let (time, read) = match newest_version(&item.path()) {
+                    Some((version, time)) => (time, Some(version)),
+                    None => (modified_secs(&item.path()), None),
+                };
+                if time >= newest {
+                    newest = time;
+                    title = read.as_deref().and_then(save_title);
                 }
             }
         }
     }
-    (slots, newest)
+    (slots, newest, title)
+}
+
+/// How many story save slots (`SARC*`) Mandy's own data folder holds: none, and the start offers to import some.
+pub fn own_story_slots(data_dir: &Path) -> usize {
+    story_slots(&data_dir.join(TITLE).join("saves")).0
 }
 
 /// The places [`find_saves`] looks in. [`SaveSearch::of_this_pc`] fills them from this PC; the tests point them at
@@ -993,22 +1063,29 @@ pub fn find_saves(current: &Path, extra: Option<&Path>, search: &SaveSearch) -> 
             continue;
         }
         seen.push(key);
-        let (slots, newest) = story_slots(&saves_dir);
+        let (slots, newest, title) = story_slots(&saves_dir);
         if slots > 0 {
-            found.push(SaveSource { saves_dir, kind, label, slots, newest, copied });
+            found.push(SaveSource { saves_dir, kind, label, slots, newest, copied, title });
         }
     }
     found.sort_by_key(|a| std::cmp::Reverse(a.newest));
     found
 }
 
+/// Copies `from` into `to`. In a container (a folder holding `v<N>` version folders) only the newest version (by
+/// its files' dates, [`newest_version`]) is copied: the game loads the highest number, which can be an older save.
+/// The other versions stay at the source.
 fn copy_tree(from: &Path, to: &Path) -> Result<u64> {
     fs::create_dir_all(to)?;
+    let keep = newest_version(from).map(|(path, _)| path);
     let mut copied = 0;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let target = to.join(entry.file_name());
         if entry.file_type()?.is_dir() {
+            if keep.is_some() && is_version(&entry.file_name().to_string_lossy()) && keep.as_deref() != Some(&entry.path()) {
+                continue;
+            }
             copied += copy_tree(&entry.path(), &target)?;
         } else {
             fs::copy(entry.path(), &target)?;
@@ -1153,22 +1230,31 @@ mod tests {
         assert_eq!(nvidia_version((32u64 << 48) | (16 << 16) | 2147), (621, 47));
     }
 
+    /// A hand-made slot header: a 296-byte blob with `title` in UTF-16LE from byte 36 (nothing of the game's).
+    fn header(title: &str) -> Vec<u8> {
+        let mut bytes = vec![0u8; 296];
+        bytes[0] = 6;
+        for (i, unit) in title.encode_utf16().enumerate() {
+            bytes[36 + 2 * i..38 + 2 * i].copy_from_slice(&unit.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// Writes version `v` of the story slot `SARC<name>` into `saves`, its files dated `secs`, its header titled
+    /// `title`.
+    fn version(saves: &Path, name: &str, v: u32, secs: u64, title: &[u8]) {
+        let dir = saves.join("0009000000000001").join("t").join(format!("SARC{name}~x")).join(format!("v{v}"));
+        fs::create_dir_all(&dir).unwrap();
+        let time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        for (file, bytes) in [("0", &b"save"[..]), ("1", title), ("manifest", &b"m"[..])] {
+            fs::write(dir.join(file), bytes).unwrap();
+            fs::File::options().write(true).open(dir.join(file)).and_then(|f| f.set_modified(time)).unwrap();
+        }
+    }
+
     /// Writes one story slot (`SARC*`) dated `secs` into `saves` (a `7952987A\saves` or a `saves-backup-*`).
     fn slot(saves: &Path, name: &str, secs: u64) {
-        let dir = saves.join("0009000000000001").join("t").join(format!("SARC{name}~x"));
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("0"), b"save").unwrap();
-        let time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
-        let mut options = fs::File::options();
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            // FILE_WRITE_ATTRIBUTES on a folder (FILE_FLAG_BACKUP_SEMANTICS).
-            options.access_mode(0x100).custom_flags(0x0200_0000);
-        }
-        #[cfg(not(windows))]
-        options.read(true);
-        options.open(&dir).and_then(|f| f.set_modified(time)).unwrap();
+        version(saves, name, 1, secs, &header("Test slot"));
     }
 
     fn saves_in(data: &Path) -> PathBuf {
@@ -1190,7 +1276,7 @@ mod tests {
         assert_eq!(found[0].kind, SaveKind::Chosen);
 
         let message = import_saves(&found[0].saves_dir, &mandy).unwrap();
-        assert!(message.contains("Imported 1"), "{message}");
+        assert!(message.contains("Imported 3"), "{message}");
         assert!(saves_in(&mandy).join("0009000000000001").is_dir());
         // Nothing deleted: the source is whole, Mandy's own saves are set aside.
         assert!(saves_in(&leonida).join("0009000000000001").is_dir());
@@ -1202,7 +1288,7 @@ mod tests {
         assert_eq!(backups.len(), 1);
         assert!(backups[0].path().join("old").is_dir());
         // A data folder is still accepted as the source.
-        assert!(import_saves(&leonida, &mandy).unwrap().contains("Imported 1"));
+        assert!(import_saves(&leonida, &mandy).unwrap().contains("Imported 3"));
     }
 
     /// Every place is found with its kind and name, the newest save first; Mandy's own folder is left out and a
@@ -1309,6 +1395,49 @@ mod tests {
         assert!(import_saves(&current, &current).is_err());
     }
 
+    /// The version numbers do not follow the dates: the newest version by date is shown and is the only one
+    /// imported; the source keeps both.
+    #[test]
+    fn only_the_newest_version_of_a_slot_is_imported() {
+        let temp = tempfile::tempdir().unwrap();
+        let other = temp.path().join("other");
+        version(&saves_in(&other), "0001", 1, 1_700_000_200, &header("(Auto) Newer"));
+        version(&saves_in(&other), "0001", 2, 1_700_000_100, &header("(Auto) Older"));
+        let found = find_saves(&temp.path().join("mandy"), Some(&other), &SaveSearch::default());
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].slots, found[0].newest), (1, 1_700_000_200));
+        assert_eq!(found[0].title.as_deref(), Some("(Auto) Newer"));
+
+        let mandy = temp.path().join("mandy");
+        import_saves(&found[0].saves_dir, &mandy).unwrap();
+        let container = |data: &Path| saves_in(data).join("0009000000000001").join("t").join("SARC0001~x");
+        let versions = |dir: PathBuf| {
+            let mut names: Vec<_> = fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(versions(container(&mandy)), ["v1"]);
+        assert_eq!(fs::read(container(&mandy).join("v1").join("1")).unwrap(), header("(Auto) Newer"));
+        assert_eq!(versions(container(&other)), ["v1", "v2"]);
+    }
+
+    /// A header that does not read as a short line of text gives no title; the source is still listed.
+    #[test]
+    fn an_unreadable_title_is_left_out() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut broken = header("");
+        broken[36..38].copy_from_slice(&0xD800u16.to_le_bytes()); // a lone surrogate
+        let mut control = header("x");
+        control[38] = 7;
+        for (i, (name, bytes)) in [("a", broken), ("b", control), ("c", vec![1, 2, 3]), ("d", header("Pêche ✓"))].into_iter().enumerate() {
+            let data = temp.path().join(name);
+            version(&saves_in(&data), "0001", 1, 1_700_000_000 + i as u64, &bytes);
+            let found = find_saves(&temp.path().join("mandy"), Some(&data), &SaveSearch::default());
+            assert_eq!(found.len(), 1, "{name}");
+            assert_eq!(found[0].title.as_deref(), (name == "d").then_some("Pêche ✓"), "{name}");
+        }
+    }
+
     /// What the search finds on the PC it runs on (read only): `cargo test -- --ignored --nocapture saves_on_this_pc`.
     #[test]
     #[ignore]
@@ -1339,7 +1468,7 @@ mod tests {
         let found = find_saves(&current, None, &search);
         println!("current: {} ({:.1} s)", current.display(), started.elapsed().as_secs_f64());
         for s in found {
-            println!("{:?} {:?} slots={} newest={} copied={} {}", s.kind, s.label, s.slots, s.newest, s.copied, s.saves_dir.display());
+            println!("{:?} {:?} {:?} slots={} newest={} copied={} {}", s.kind, s.label, s.title, s.slots, s.newest, s.copied, s.saves_dir.display());
         }
     }
 }

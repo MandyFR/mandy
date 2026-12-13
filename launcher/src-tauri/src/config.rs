@@ -128,6 +128,10 @@ pub struct Config {
     /// or not installed yet. A config saved before the field existed reads empty.
     #[serde(rename = "installDir")]
     pub install_dir: PathBuf,
+    /// The start's notice "Saves found on this PC: import them?" was closed or used: it is not shown again. A config
+    /// saved before the notice existed reads false.
+    #[serde(rename = "savesOffered")]
+    pub saves_offered: bool,
 }
 
 impl Config {
@@ -785,6 +789,21 @@ mod tests {
         let text = fs::read_to_string(dir.path().join("launcher-config.json")).unwrap();
         assert!(text.contains("\"shortcutsAsked\": true"), "{text}");
         assert!(Config::load(dir.path()).unwrap().shortcuts_asked);
+    }
+
+    /// The saves notice: not shown yet in a new config, nor in one saved before the field existed; once shown it is kept.
+    #[test]
+    fn saves_offered_is_false_by_default_and_in_an_older_config_and_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::initial(dir.path());
+        assert!(!config.saves_offered);
+        let older: Config = serde_json::from_str(r#"{"shortcutsAsked": true}"#).unwrap();
+        assert!(!older.saves_offered);
+        config.saves_offered = true;
+        config.save(dir.path()).unwrap();
+        let text = fs::read_to_string(dir.path().join("launcher-config.json")).unwrap();
+        assert!(text.contains("\"savesOffered\": true"), "{text}");
+        assert!(Config::load(dir.path()).unwrap().saves_offered);
     }
 
     /// The install folder: empty in a new config and in one saved before the field existed; a saved one is kept.

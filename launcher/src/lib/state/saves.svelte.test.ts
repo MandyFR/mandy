@@ -11,6 +11,7 @@ const SOURCE: SaveSource = {
   slots: 3,
   newest: 1000,
   copied: 0,
+  title: null,
 }
 
 function setup(

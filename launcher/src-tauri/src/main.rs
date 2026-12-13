@@ -494,6 +494,11 @@ async fn find_saves(
 }
 
 #[tauri::command]
+fn own_story_slots(data_dir: PathBuf) -> usize {
+    pcsetup::own_story_slots(&data_dir)
+}
+
+#[tauri::command]
 fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: PathBuf) -> Reply<String> {
     let _settings = state.settings_io.lock().unwrap();
     reply(pcsetup::import_saves(&source, &data_dir))
@@ -934,6 +939,7 @@ fn main() {
             fg_tools,
             recommend,
             find_saves,
+            own_story_slots,
             import_saves,
             window_is_foreground,
         ])
