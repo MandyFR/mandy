@@ -1,9 +1,10 @@
 //! One raw load of two to four dwords in place of as many one-dword raw loads of adjacent dwords
 //! (`shader::CBV_RAW_GROUPS`), where it reads the same bits:
 //!
-//! - The loads read one dword each (component mask 1, a 32-bit overload, alignment 4), lie in one
-//!   block with no store, atomic, barrier or other call with an effect between them, go through
-//!   the same handle value, and nothing reads their results but their first component.
+//! - The loads read one dword each (component mask 1, a 32-bit overload, alignment 4, no element
+//!   offset), lie in one block with no store, atomic, barrier or other call with an effect between
+//!   them, go through the same handle value, and nothing reads their results but their first
+//!   component.
 //! - Their byte offsets are sums of the same terms and of constants `c, c + 4, ...`, modulo 2^32
 //!   ([`Module::linear`]). At most four make a group; a longer run groups from its first dword.
 //! - The code bounds the first dword's offset so that no dword's wraps (`Module::u32_bound` of it
@@ -21,7 +22,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::opt::Effect;
-use super::{Bin, Inst, Module, Op, V, for_each_operand, pred};
+use super::{Bin, Const, Inst, Module, Op, V, for_each_operand, pred};
 
 /// A term of an offset's sum ([`Module::linear`]).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -114,12 +115,14 @@ impl Module {
         loads
     }
 
-    /// Whether `i` is a raw load of one 32-bit dword at alignment 4.
+    /// Whether `i` is a raw load of one 32-bit dword at alignment 4, at a byte offset alone (its
+    /// element offset undef, as a raw buffer's is; a structured buffer's names an element too).
     fn one_dword_load(&self, i: u32) -> bool {
         let Op::Call(f, a) = &self.insts[i as usize].op else { return false };
         let name = self.funcs[*f as usize].name.as_str();
         matches!(name, "dx.op.rawBufferLoad.f32" | "dx.op.rawBufferLoad.i32")
             && a.len() == 6
+            && matches!(a[3], V::Const(k) if self.consts[k as usize].1 == Const::Undef)
             && self.int_value(a[4]) == Some(1)
             && self.int_value(a[5]) == Some(4)
     }
@@ -148,6 +151,8 @@ impl Module {
             let mut parts = Vec::new();
             let c = self.linear(offset, 12, &mut parts);
             parts.sort();
+            // (The overload is in the key: an f32 and an i32 load would make two results of
+            // different types. The translator emits the f32 one only.)
             let key = Key { handle: a[1], func: *func, shift, parts };
             window.entry(key).or_default().push(Word { at, inst: i, c, offset });
         }
@@ -395,8 +400,8 @@ mod tests {
             m.call(self.b, self.store, vec![op, self.h[1], zero, iu, x, x, x, x, mask, align]);
         }
 
-        /// Ends the block (every value read stays used by the store it ends with) and merges:
-        /// the loads removed.
+        /// Ends the block with a store of the first value read and merges: the loads removed. (The
+        /// other values read are left unread: no clean-up runs in these tests to take them out.)
         fn merge(&mut self) -> u32 {
             self.store();
             self.m.terminate(self.b, Term::Ret);
@@ -529,6 +534,140 @@ mod tests {
             r.read(0, off);
         }
         assert_eq!(r.merge(), 0, "the base may lie within 16 bytes of 2^32");
+    }
+
+    /// Whether every operand an instruction of the block reads from the block is made before it.
+    fn made_before_read(r: &Reads) -> bool {
+        let body = &r.m.blocks[r.b].body;
+        let mut made = std::collections::HashSet::new();
+        body.iter().all(|&i| {
+            let mut ok = true;
+            super::super::for_each_operand(&r.m.insts[i as usize].op, |v| {
+                if let V::Inst(j) = v
+                    && body.contains(&j)
+                    && !made.contains(&j)
+                {
+                    ok = false;
+                }
+            });
+            made.insert(i);
+            ok
+        })
+    }
+
+    #[test]
+    fn a_group_s_load_never_reads_an_offset_made_after_its_place() {
+        // The dwords in reverse order, each offset made just before its load: the lowest dword's
+        // offset is made after the first load, where a group's load would go.
+        let mut r = Reads::new();
+        let (i32t, b) = (r.m.int(32), r.b);
+        let x = r.m.undef(i32t);
+        let mask = r.k(0xfff0);
+        let base = r.m.bin(b, Bin::And, x, mask);
+        for c in [12, 8, 4, 0] {
+            let c = r.k(c);
+            let off = r.m.bin(b, Bin::Add, base, c);
+            r.read(0, off);
+        }
+        r.merge();
+        assert!(made_before_read(&r), "a load reads an offset made after it");
+    }
+
+    #[test]
+    fn offsets_rounded_down_to_16_bytes_group_only_where_they_are_the_same_sum() {
+        // `(x + 16) & !15` is `(x & !15) + 16` for every `x`: one group with `(x & !15) + 20, 24, 28`.
+        let rounded = |r: &mut Reads| {
+            let (i32t, b) = (r.m.int(32), r.b);
+            let raw = r.m.undef(i32t);
+            let k = r.k(0xfff);
+            let x = r.m.bin(b, Bin::And, raw, k);
+            let down = r.k(!15);
+            let base = r.m.bin(b, Bin::And, x, down);
+            (x, base, down)
+        };
+        let mut r = Reads::new();
+        let (x, base, down) = rounded(&mut r);
+        let b = r.b;
+        let sixteen = r.k(16);
+        let up = r.m.bin(b, Bin::Add, x, sixteen);
+        let first = r.m.bin(b, Bin::And, up, down);
+        r.read(0, first);
+        for c in [20, 24, 28] {
+            let c = r.k(c);
+            let off = r.m.bin(b, Bin::Add, base, c);
+            r.read(0, off);
+        }
+        assert_eq!(r.merge(), 3);
+        // `(x + 8) & !15` is not `(x & !15) + 8` (it is `+ 16` where `x & 15` is 8 or more): it does
+        // not group with `(x & !15) + 12`.
+        let mut r = Reads::new();
+        let (x, base, down) = rounded(&mut r);
+        let b = r.b;
+        let eight = r.k(8);
+        let up = r.m.bin(b, Bin::Add, x, eight);
+        let first = r.m.bin(b, Bin::And, up, down);
+        r.read(0, first);
+        let twelve = r.k(12);
+        let off = r.m.bin(b, Bin::Add, base, twelve);
+        r.read(0, off);
+        assert_eq!(r.merge(), 0);
+    }
+
+    #[test]
+    fn an_or_is_a_sum_only_below_the_lowest_bit_its_base_can_have() {
+        // `x | 4` and `x | 8` with `x` on 16 bytes are `x + 4` and `x + 8`: one group with `x` and
+        // `x | 12`. With `x` on 4 bytes only they are not (`x = 4`: bytes 4 and 12).
+        for (step, merged) in [(4, 3), (2, 0)] {
+            let mut r = Reads::new();
+            let (i32t, b) = (r.m.int(32), r.b);
+            let y = r.m.undef(i32t);
+            let ff = r.k(0xff);
+            let low = r.m.bin(b, Bin::And, y, ff);
+            let step = r.k(step);
+            let x = r.m.bin(b, Bin::Shl, low, step);
+            r.read(0, x);
+            for c in [4, 8, 12] {
+                let c = r.k(c);
+                let off = r.m.bin(b, Bin::Or, x, c);
+                r.read(0, off);
+            }
+            assert_eq!(r.merge(), merged);
+        }
+    }
+
+    #[test]
+    fn a_select_is_read_through_only_as_a_shifted_view_s() {
+        // `select(z <u shift, off, off + shift)` with `z` another value than the sum: not the shape
+        // `lower.rs` `shifted` makes, and it may pick `off` for some dwords and the sum for others.
+        let mut r = Reads::new();
+        let (i32t, b) = (r.m.int(32), r.b);
+        let (raw, z) = (r.m.undef(i32t), r.m.undef(i32t));
+        let mask = r.k(0xfc);
+        let shift = r.m.bin(b, Bin::And, raw, mask);
+        for o in [0x20, 0x24, 0x28, 0x2c] {
+            let off = r.k(o);
+            let sum = r.m.bin(b, Bin::Add, off, shift);
+            let small = r.m.cmp(b, pred::IULT, z, shift);
+            let at = r.m.select(b, small, off, sum);
+            r.read(0, at);
+        }
+        assert_eq!(r.merge(), 0);
+    }
+
+    #[test]
+    fn a_structured_load_is_not_merged() {
+        // An element offset (a structured buffer's) in place of undef: the byte offsets alone do not
+        // say where the dwords are.
+        let mut r = Reads::new();
+        for k in 0..2 {
+            let m = &mut r.m;
+            let (op, element, mask, align) = (m.i32(139), m.i32(k), m.i8(1), m.i32(4));
+            let off = m.i32(4 * k);
+            let l = m.call(r.b, r.load, vec![op, r.h[0], off, element, mask, align]);
+            let x = m.extract(r.b, l, 0);
+            r.firsts.push(x);
+        }
+        assert_eq!(r.merge(), 0);
     }
 
     #[test]

@@ -2540,6 +2540,9 @@ impl<B> Shifts<B> {
 /// list's own slot, the title's writer of a slot of its heap.
 pub(super) fn write_shift<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32) {
     use std::sync::atomic::Ordering::Relaxed;
+    // Programs translated with `LEONIDA_CONSTANTS_CBV` bit 8 keep a shift's bits through
+    // `leonida_shader::emit::SHIFT_MASK`: a shift the mask changes would move their reads.
+    debug_assert_eq!(shift & leonida_shader::emit::SHIFT_MASK, shift, "a view shift outside SHIFT_MASK");
     let Some((shifts, held)) = shifts.and_then(|s| Some((s, s.held.get(index as usize)?))) else {
         return;
     };
