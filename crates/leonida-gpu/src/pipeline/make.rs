@@ -3412,11 +3412,9 @@ mod tests {
         let before = NOT_MADE_BAD.load(Ordering::Relaxed);
         p.make();
         assert!(matches!(p.made.get(), Some(None)), "no host pipeline for it");
-        assert_eq!(
-            NOT_MADE_BAD.load(Ordering::Relaxed),
-            before + 1,
-            "refused for warm-bad.txt"
-        );
+        // (At least: the count is the whole process's, and `draw`'s test of a listed dispatch refuses one too, in
+        // parallel.)
+        assert!(NOT_MADE_BAD.load(Ordering::Relaxed) > before, "refused for warm-bad.txt");
         // Leonida: and known as refused for the list, so that its draws and dispatches are counted apart.
         assert!(listed_out(&p));
         assert!(!listed_out(&Pending::new(Vec::new(), None)), "a pipeline not refused");
