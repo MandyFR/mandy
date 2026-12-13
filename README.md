@@ -46,14 +46,12 @@ Discord: https://discord.gg/GrandTheftPC · Telegram: https://t.me/mandyport
 
 ## Where it stands
 
-**Playable in the open world, below the goal of a steady 30 frames a second.** The figures below are this version's
-(2.0.0), measured by the project's testers on 2026-12-13, with ray tracing on and no frame generation.
+**Playable in the open world, below the goal of a steady 30 frames a second.** Version 2.0.0, as the project's
+testers found it on 2026-12-13.
 
 | | |
 |---|---|
-| RTX 4070 Laptop GPU (8 GB) | 3840x2160 output, DLSS Performance (model K): **18.7 to 18.9 frames a second** with this version's shader translation, against 16.4 to 16.8 without it (+13 %), in one A/B series measured on 2026-12-13 |
-| RTX 5090 | the same settings, driving: **51.6 to 52.4 frames a second**, measured on 2026-12-13 |
-| First start | the shader preparation with an empty cache, measured on 2026-12-13: about 6 minutes on an RTX 3090 PC, about 92 minutes on an RTX 4060 with a 6-core Ryzen 5 3600 ([details](docs/pipeline-recipes.md)). Later starts take seconds |
+| First start | the shader preparation with an empty cache, measured on 2026-12-13: about 22 minutes on an RTX 3090 with an i9-13900K, about 92 minutes on an RTX 4060 with a 6-core Ryzen 5 3600 ([details](docs/pipeline-recipes.md)). Later starts take seconds |
 | What works | loading a save into the open world; walking and driving; keyboard and mouse, Xbox and PlayStation pads, each with its own button prompts ([controls](docs/controls-and-input.md)) |
 | Goal | a steady 30 rendered frames a second. **Not reached yet**: the frame rate is what most of the work goes into |
 
@@ -120,8 +118,8 @@ On its first start the launcher:
   Paths*);
 - **prepares the shaders before the first game**. This step is required: `leonida.exe` translates the game's shaders
   and compiles every pipeline of the list shipped with it (`pipeline-recipes.bin`) before the game starts, with a
-  progress bar under PLAY. Measured on this version with an empty cache: about 6 minutes on an RTX 3090 PC, about
-  92 minutes on an RTX 4060 with a 6-core Ryzen 5 3600. The time depends mostly on the processor: let it finish, it
+  progress bar under PLAY. Measured on this version with an empty cache: about 22 minutes on an RTX 3090 with an
+  i9-13900K, about 92 minutes on an RTX 4060 with a 6-core Ryzen 5 3600. The time depends mostly on the processor: let it finish, it
   is not stuck. It is
   done once, and again after a graphics driver update (compiled pipelines are kept per driver) or a Mandy update
   that changes the shaders; later starts take seconds. What the game meets while playing that the list did not hold
