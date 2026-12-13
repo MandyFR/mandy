@@ -9,6 +9,9 @@
     leonida.exe          the game's runtime (-Leonida)
     pipeline-recipes.bin the shipped pipeline list (-Recipes)
     vcruntime140.dll, vcruntime140_1.dll, msvcp140.dll   Microsoft's Visual C++ runtime, only with -Runtime
+    shader-replace/...   the compiled replacement shaders (-ShaderReplace, target\shader-replace of the build), which
+                         the game loads from shader-replace beside leonida.exe
+    LICENSE              the project's licence (-License, the repository's LICENSE by default)
   Nothing else goes in: no game data, no config, no other file.
 
   The launcher is NOT stored as mandy.exe: the updater writes mandy.exe as a plain file beside leonida.exe (where
@@ -20,7 +23,7 @@
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File launcher\scripts\make-release.ps1 `
     -Launcher D:\leonida-targets\target-launcher\release\Mandy.exe -Leonida <bin>\leonida.exe `
-    -Recipes <bin>\pipeline-recipes.bin -Out D:\mandy-release-2.0.0
+    -Recipes <bin>\pipeline-recipes.bin -ShaderReplace <repo>\target\shader-replace -Out D:\mandy-release-2.0.0
 #>
 [CmdletBinding()]
 param(
@@ -28,12 +31,19 @@ param(
   [Parameter(Mandatory = $true)] [string] $Leonida,
   [Parameter(Mandatory = $true)] [string] $Recipes,
   [Parameter(Mandatory = $true)] [string] $Out,
+  # The compiled replacement shaders: the build's target\shader-replace (apps/leonida/build.rs). Required: without them
+  # the game runs without its replacement shaders.
+  [Parameter(Mandatory = $true)] [string] $ShaderReplace,
+  # The licence to ship; the repository's LICENSE when not given.
+  [string] $License,
   # A folder holding vcruntime140.dll, vcruntime140_1.dll and msvcp140.dll; without it the DLLs are left out.
   [string] $Runtime,
   [string] $Version = '2.0.0'
 )
 
 $ErrorActionPreference = 'Stop'
+# Set here, not as the parameter's default: Windows PowerShell 5.1 has no $PSScriptRoot in param defaults under -File.
+if (-not $License) { $License = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) '..\..\LICENSE' }
 Set-StrictMode -Version 3
 
 # The updater's own limits (updater.rs): a member over 128 MiB or an archive over 256 MiB is refused.
@@ -66,6 +76,18 @@ if ($Runtime) {
 }
 # release-entries-end
 
+# The compiled replacement shaders, under shader-replace/ as the game looks for them beside leonida.exe (the updater
+# takes any file under shader-replace/), then the licence.
+if (-not (Test-Path -LiteralPath $ShaderReplace -PathType Container)) { throw "-ShaderReplace folder not found: $ShaderReplace" }
+$shaderRoot = (Resolve-Path -LiteralPath $ShaderReplace).Path
+$shaderFiles = @(Get-ChildItem -LiteralPath $shaderRoot -Recurse -File)
+if ($shaderFiles.Count -eq 0) { throw "-ShaderReplace holds no file: $ShaderReplace" }
+foreach ($file in $shaderFiles) {
+  $relative = $file.FullName.Substring($shaderRoot.Length).TrimStart('\', '/') -replace '\\', '/'
+  $entries["shader-replace/$relative"] = Get-InputFile $file.FullName "-ShaderReplace $relative"
+}
+$entries['LICENSE'] = Get-InputFile $License '-License'
+
 # Two different inputs, never one file under two names (a launcher given as -Leonida, say).
 $sources = @($entries.Values | ForEach-Object { $_.ToLowerInvariant() })
 if (($sources | Select-Object -Unique).Count -ne $sources.Count) { throw 'The same file was given for two entries' }
@@ -83,7 +105,7 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zip = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
 try {
   foreach ($name in $entries.Keys) {
-    # Entries only, at the root, with their exact names (no folder entries, no paths).
+    # File entries only, with their exact names (no folder entries).
     [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
       $zip, $entries[$name], $name, [System.IO.Compression.CompressionLevel]::Optimal)
   }
@@ -113,7 +135,7 @@ $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvar
 
 $mib = [math]::Round($zipItem.Length / 1MB, 1)
 Write-Host ''
-Write-Host "Entries : $($names -join ', ')"
+Write-Host "Entries : $($names.Count) ($(@($names | Where-Object { $_ -notlike 'shader-replace/*' }) -join ', '), and $(@($names | Where-Object { $_ -like 'shader-replace/*' }).Count) under shader-replace/)"
 Write-Host "Zip     : $zipPath"
 Write-Host "Size    : $($zipItem.Length) bytes ($mib MiB)"
 Write-Host "SHA-256 : $hash"

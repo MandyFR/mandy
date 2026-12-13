@@ -3,7 +3,7 @@
 **Mandy** runs the Xbox Series build of Grand Theft Auto VI natively on Windows, on Direct3D 12, from a copy the
 player supplies. The console's processor is x86-64 like a PC's, so the game's own code is loaded and run as it is;
 the console's system software is reimplemented, and its graphics programs are translated for the PC's graphics card.
-`leonida.exe` is that compatibility layer; the **Mandy launcher** (`Mandy.exe`) installs, configures, updates and
+`leonida.exe` is that compatibility layer; the **Mandy launcher** (`mandy-launcher.exe` in the release archive) installs, configures, updates and
 starts it.
 
 This page describes **Mandy 2** (version 2.0.0 and later): the new launcher and the runtime it ships with.
@@ -66,9 +66,9 @@ source and let each player supply their own copy.
 1. Download **`mandy-win64.zip`** from the
    [releases page](https://clearfieldswimming.com/leonida/mandy/releases/latest). The release lists the SHA-256 of its
    files (`SHA256SUMS.txt`): in PowerShell, `Get-FileHash .\mandy-win64.zip -Algorithm SHA256`.
-2. **Extract the whole archive** into a folder of its own (not into the game's folder): `Mandy.exe`, `leonida.exe`,
+2. **Extract the whole archive** into a folder of its own (not into the game's folder): `mandy-launcher.exe`, `leonida.exe`,
    the `shader-replace` folder and the other files must stay together.
-3. Run **`Mandy.exe`**. If Windows SmartScreen stops it, choose **More info**, then **Run anyway**.
+3. Run **`mandy-launcher.exe`**. If Windows SmartScreen stops it, choose **More info**, then **Run anyway**.
 
 On its first start the launcher:
 
@@ -79,10 +79,9 @@ On its first start the launcher:
   Paths*);
 - **prepares the shaders before the first game**. This step is required: `leonida.exe` translates the game's shaders
   and compiles every pipeline of the list shipped with it (`pipeline-recipes.bin`) before the game starts, with a
-  progress bar under PLAY. On an RTX 4070 with an empty cache it took between about 20 and 33 minutes in our
-  measurements (89,786 pipelines in 20 minutes, 93,397 in 23 minutes through the launcher, about 33 minutes in
-  another run: [docs/mandy-restore.md](docs/mandy-restore.md)); on an RTX 4060 with a 6-core Ryzen 5 3600 it took
-  about 92 minutes. The time depends mostly on the processor: let it finish, it is not stuck. It is
+  progress bar under PLAY. Measured on this version with an empty cache: about 6 minutes on an RTX 3090 PC, about
+  92 minutes on an RTX 4060 with a 6-core Ryzen 5 3600. The time depends mostly on the processor: let it finish, it
+  is not stuck. It is
   done once, and again after a graphics driver update (compiled pipelines are kept per driver) or a Mandy update
   that changes the shaders; later starts take seconds. What the game meets while playing that the list did not hold
   is made at the next start. How the list works: [docs/pipeline-recipes.md](docs/pipeline-recipes.md);
@@ -171,8 +170,7 @@ place yourself ([docs/environment-variables.md](docs/environment-variables.md) n
    [releases page](https://clearfieldswimming.com/leonida/mandy/releases/latest) and extract it into a folder of its
    own. Besides the launcher it holds `leonida.exe`, `pipeline-recipes.bin` (the shipped pipeline list), the
    `shader-replace` folder and Microsoft's Visual C++ runtime DLLs (`vcruntime140.dll`, `vcruntime140_1.dll`,
-   `msvcp140.dll`), which must stay beside `leonida.exe`. Without the launcher you can ignore `Mandy.exe` (or
-   `mandy-launcher.exe`).
+   `msvcp140.dll`), which must stay beside `leonida.exe`. Without the launcher you can ignore `mandy-launcher.exe`.
 2. Prepare the shaders, once (this is the step the launcher runs before the first game; see above for its length):
 
    ```powershell
@@ -281,8 +279,9 @@ assets, generated shaders, or logs and screenshots that quote them to issues or 
   in `crates/leonida-gpu/d3d12ma/` with its licence and notices.
 - The files the launcher downloads when a setting needs them come from their publishers' own releases, under their
   own licences, and are not in this repository: Microsoft's Direct3D 12 Agility SDK, NVIDIA's DLSS, Streamline and
-  `nvngx_dlssnr.dll` (from NVIDIA's RTX Remix release), AMD's FidelityFX, Intel's XeSS, SDL3, and the third-party
-  tools MFG Unlocker and the DLSS INT8 accelerator (`sdli1995/dlssg_for_sm86`).
+  `nvngx_dlssnr.dll` (from NVIDIA's RTX Remix release), AMD's FidelityFX, Intel's XeSS and SDL3. Two community tools
+  come from their authors' own GitHub releases, not from NVIDIA: MFG Unlocker (`dashdogy/MFG-Unlocker`) and the DLSS
+  INT8 accelerator (`sdli1995/dlssg_for_sm86`).
 
 Grand Theft Auto and all related names are trademarks of their owners. This project is not affiliated with or
 endorsed by them.
