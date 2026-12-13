@@ -209,6 +209,67 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
     parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
 }
 
+/// `LEONIDA_SCALAR_REREAD=1`: the clean-up of compute programs also reads the
+/// data the console loads with scalar loads again in each block that uses it
+/// (`bitcode::opt::REREAD`, where `bitcode::opt::FIXED` runs), instead of
+/// keeping the first read's result in a register of every lane from the read
+/// to its last use. It assumes nothing outside a program writes the bytes it
+/// reads so while it runs (`docs/design.md`). Off when unset or anything but
+/// `1`. For an A/B of what the registers it frees are worth against the reads
+/// it adds: to become the default or go. Part of the translation: one of
+/// [`crate::SWITCHES`].
+pub fn scalar_reread() -> bool {
+    #[cfg(test)]
+    if let Some(on) = SCALAR_REREAD_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_scalar_reread(std::env::var("LEONIDA_SCALAR_REREAD").ok().as_deref()))
+}
+
+/// Whether compute programs are translated with `bitcode::opt::REREAD`: the
+/// switch on ([`scalar_reread`]) and `bitcode::opt::FIXED` among the
+/// clean-up's passes ([`shader_opt`]).
+pub fn scalar_reread_runs() -> bool {
+    shader_opt() & bitcode::opt::FIXED != 0 && scalar_reread()
+}
+
+/// Whether the program of hash `hash` (`by_hash::hash`) is translated with
+/// [`scalar_reread`]'s switch: when it is on, every program, or with
+/// `LEONIDA_SCALAR_REREAD_ONLY=<file>` (a text file of program hashes, 16 hex
+/// digits each, the first word of a line) only the programs it lists. For
+/// measurements only; each program's cache key takes it (`by_hash::rules_for`).
+pub fn scalar_reread_for(hash: u64) -> bool {
+    static ONLY: std::sync::OnceLock<Option<std::collections::HashSet<u64>>> = std::sync::OnceLock::new();
+    let only = ONLY.get_or_init(|| {
+        let path = std::env::var_os("LEONIDA_SCALAR_REREAD_ONLY").filter(|p| !p.is_empty())?;
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        Some(
+            text.lines()
+                .filter_map(|l| l.split_whitespace().next())
+                .filter_map(|w| u64::from_str_radix(w.trim_start_matches('#'), 16).ok())
+                .collect(),
+        )
+    });
+    reread_listed(scalar_reread(), only.as_ref(), hash)
+}
+
+/// [`scalar_reread_for`] with the switch `on` and the list `only`.
+fn reread_listed(on: bool, only: Option<&std::collections::HashSet<u64>>, hash: u64) -> bool {
+    on && only.is_none_or(|listed| listed.contains(&hash))
+}
+
+/// `LEONIDA_SCALAR_REREAD`'s value: on for `1` alone.
+fn parse_scalar_reread(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`scalar_reread`], whatever the environment says.
+    pub(crate) static SCALAR_REREAD_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// `LEONIDA_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
 /// unreadable or 0.
 fn parse_loop_limit(value: Option<&str>) -> u32 {

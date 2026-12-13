@@ -3368,6 +3368,13 @@ fn create() -> windows::core::Result<Host> {
         if let Some(line) = leonida_shader::emit::lmul::summary() {
             tracing::info!("{line}");
         }
+        if leonida_shader::emit::scalar_reread_runs() {
+            let only = std::env::var_os("LEONIDA_SCALAR_REREAD_ONLY").filter(|p| !p.is_empty());
+            tracing::info!(
+                only = only.is_some(),
+                "LEONIDA_SCALAR_REREAD=1: compute programs read scalar-load data again in each block that uses it"
+            );
+        }
         say_card(adapter.as_ref());
         // `LEONIDA_ANTILAG2=1`: AMD Anti-Lag 2.0, asked of the driver with the device made
         // (its DLLs are loaded with it), on an AMD card only.

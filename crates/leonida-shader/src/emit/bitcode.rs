@@ -310,6 +310,9 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
+    /// Per instruction: a buffer read the lowering of a console scalar load made
+    /// ([`Module::mark_scalar_reads`]), the only reads [`opt::REREAD`] makes again.
+    scalar: Vec<bool>,
 }
 
 impl Module {
@@ -755,6 +758,32 @@ impl Module {
             self.globals[n as usize].init = Some(i);
         }
         g
+    }
+
+    /// The instruction the next one made will be.
+    pub fn next_inst(&self) -> u32 {
+        self.insts.len() as u32
+    }
+
+    /// Marks the buffer reads (`rawBufferLoad`, `bufferLoad`) made from instruction `from` on
+    /// as the reads of a console scalar load (`s_load_*`, `s_buffer_load_*`): the data the
+    /// console holds in scalar registers, one value for the wave, read once.
+    pub fn mark_scalar_reads(&mut self, from: u32) {
+        let n = self.insts.len();
+        if self.scalar.len() < n {
+            self.scalar.resize(n, false);
+        }
+        for i in from as usize..n {
+            if let Op::Call(f, _) = &self.insts[i].op {
+                let name = &self.funcs[*f as usize].name;
+                self.scalar[i] = name.starts_with("dx.op.rawBufferLoad") || name.starts_with("dx.op.bufferLoad");
+            }
+        }
+    }
+
+    /// Whether instruction `i` is a read [`Self::mark_scalar_reads`] marked.
+    pub(crate) fn scalar_read(&self, i: u32) -> bool {
+        self.scalar.get(i as usize).copied().unwrap_or(false)
     }
 
     pub fn new_block(&mut self) -> usize {

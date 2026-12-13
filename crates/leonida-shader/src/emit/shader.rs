@@ -1003,7 +1003,13 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let mut passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        // `LEONIDA_SCALAR_REREAD`: compute programs only (the register-limited ones it is for),
+        // and where the pass it reverses runs.
+        let compute = self.threads.is_some() && self.mesh.is_none();
+        if compute && passes & super::bitcode::opt::FIXED != 0 && super::scalar_reread_for(super::by_hash::current_hash()) {
+            passes |= super::bitcode::opt::REREAD;
+        }
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();
@@ -1020,6 +1026,12 @@ impl Shader {
                 }
             }
         }
+        #[cfg(test)]
+        HEAP_READS.with(|r| {
+            if let Some(all) = r.borrow_mut().as_mut() {
+                all.push(self.m.heap_reads_spread());
+            }
+        });
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1672,6 +1684,14 @@ mod tests {
         assert_eq!(build(CBV_UNGUARDED), [load, bound, load, bound, load, load, bound]);
         assert_eq!(build(CBV_HEAP_UNGUARDED), [load, load, bound, load, load, bound]);
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// While set (a test asks): for each program finished on this thread, its reads through
+    /// view-heap handles after the clean-up and how many times a block used another block's
+    /// (`bitcode::Module::heap_reads_spread`).
+    pub(crate) static HEAP_READS: std::cell::RefCell<Option<Vec<(usize, usize)>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]

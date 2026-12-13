@@ -2658,4 +2658,380 @@ mod gpu {
         }
         assert!(ran > 0, "no SM 6.6 device");
     }
+
+    /// `LEONIDA_SCALAR_REREAD`: console scalar-load data re-read where it is used.
+    mod scalar_reread {
+        use super::*;
+
+        /// SMEM `s_load_dwordx{4,8} s[dst..], s[base:base+1], byte` (soffset null; `op` 2 or 3).
+        const fn s_load_at(op: u32, dst: u32, base: u32, byte: u32) -> [u32; 2] {
+            [0x3D << 26 | op << 18 | dst << 6 | base >> 1, 125 << 25 | byte]
+        }
+        /// VOP2 `op vdst, src0, v<vsrc1>` (`src0`: 0..105 an SGPR, 128.. inline constants, 256.. a VGPR).
+        const fn vop2(op: u32, vdst: u32, src0: u32, vsrc1: u32) -> u32 {
+            op << 25 | vdst << 17 | vsrc1 << 9 | src0
+        }
+        /// VOPC `v_cmp_gt_u32 vcc_lo, k, v0`: the lanes whose id is below `k` (an inline constant 0..=64).
+        const fn v_cmp_gt_v0(k: u32) -> u32 {
+            0x7C00_0000 | 0xC4 << 17 | (128 + k)
+        }
+        /// MIMG `image_store v[vdata:vdata+3], v[vaddr:vaddr+1], s[srsrc:srsrc+7] dmask:0xf dim:2D`.
+        const fn image_store_2d(vdata: u32, vaddr: u32, srsrc: u32) -> [u32; 2] {
+            [0x3C << 26 | 0x08 << 18 | 0xF << 8 | 1 << 3, (srsrc >> 2 & 0x1F) << 16 | vdata << 8 | vaddr]
+        }
+        const V_MOV_B32: u16 = 0x01;
+        const V_CVT_F32_U32: u16 = 0x06;
+        const V_ADD_F32: u32 = 0x03;
+        const V_MUL_F32: u32 = 0x08;
+        /// The byte of the constants the program reads its four from.
+        pub(super) const ROW: u32 = 0x10;
+
+        /// A console compute program of one wave of 32 lanes that reads four constants of its table's
+        /// constant view (table byte 0, descriptor in `s[8:11]`) at byte [`ROW`] in its first block,
+        /// with a scalar load into `s[24:27]` or (`vector`) a vector load into `v[10:13]`, then sets
+        /// `v1..v4` to its lane's id as a float. Lanes below 16 add a constant to each, in a
+        /// region the others skip (`s_and_saveexec`, `s_cbranch_execz`); after the join every lane
+        /// multiplies `v1` by the second constant. It stores `v1..v4` at `(lane, 0)` of the texture
+        /// whose descriptor is at table byte 32, or (`buffer`) `v1` to byte 0 of the raw buffer whose
+        /// descriptor is there: then it writes a buffer. Translated as `emit` does (constants read
+        /// raw, `LEONIDA_CONSTANTS_CBV` at its default) with `LEONIDA_SCALAR_REREAD` as `reread`
+        /// says (`None`: as the environment says), and validated by `dxil.dll`, which must be found.
+        pub(super) fn reread_cs(buffer: bool, vector: bool, reread: Option<bool>) -> HostShader {
+            // Where the constants are: `s24..s27`, or `v10..v13`.
+            let at = |k: u32| if vector { 256 + 10 + k } else { 24 + k };
+            let mut words = vec![s_mov_b32(5, 0x80)];
+            words.extend(s_load_dwordx4(8, 4));
+            words.extend(s_load_at(if buffer { 2 } else { 3 }, 16, 4, 0x20));
+            if vector {
+                // buffer_load_dwordx4 v[10:13], off, s[8:11], 0 offset:ROW
+                words.extend(mubuf(0x0E, 10, 0, 8, false, ROW as u16));
+            } else {
+                words.extend(s_buffer_load(10, 24, 8, ROW, 125));
+            }
+            words.push(vop1(V_CVT_F32_U32, 1, vgpr(0)));
+            for v in 2..5 {
+                words.push(vop1(V_MOV_B32, v, vgpr(1)));
+            }
+            words.extend([v_cmp_gt_v0(16), s_and_saveexec_vcc(30), s_cbranch_execz(4)]);
+            for k in 0..4 {
+                words.push(vop2(V_ADD_F32, 1 + k, at(k), 1 + k));
+            }
+            words.push(s_or_exec(30));
+            words.push(vop2(V_MUL_F32, 1, at(1), 1));
+            if buffer {
+                words.extend(buffer_store_dword(1, 16, 0));
+            } else {
+                words.push(vop1(V_MOV_B32, 5, vgpr(0)));
+                words.push(vop1(V_MOV_B32, 6, 128));
+                words.extend(image_store_2d(1, 5, 16));
+            }
+            words.push(S_ENDPGM);
+            let used = |kind, at: u32, dwords: u8| UsedResource {
+                kind,
+                root: RootType::Table,
+                table_offset_dwords: at,
+                lower_bound: at / 8,
+                stride: 0,
+                dwords,
+                user_data: 4,
+                slot: 1,
+            };
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: if vector { 16 } else { 8 },
+                layout: vec![
+                    RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                    RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+                ],
+                used: vec![used(ResourceType::Cbv, 0, 4), used(ResourceType::Uav, 8, if buffer { 4 } else { 8 })],
+                io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [32, 1, 1] }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+            let io = io::raise(&p, &native).expect("io::raise");
+            let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+            crate::emit::shader::CONSTANTS_CBV_TEST.set(Some(crate::emit::shader::CONSTANTS_CBV_DEFAULT));
+            let before = crate::emit::SCALAR_REREAD_TEST.replace(reread);
+            let shader = crate::emit::emit(&c, &native, &p, &st, &io, &res);
+            crate::emit::SCALAR_REREAD_TEST.set(before);
+            crate::emit::shader::CONSTANTS_CBV_TEST.set(None);
+            let shader = shader.expect("emit");
+            let mut v = validator::Validator::load(validator::Validator::default_path().as_deref())
+                .unwrap_or_else(|e| panic!("dxil.dll, which validates these translations, was not loaded: {e}"));
+            v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+            shader
+        }
+
+        /// The switch unset is the switch off: the same bytes, for each form of the program.
+        #[test]
+        fn with_the_switch_unset_the_translation_is_the_one_off() {
+            for (buffer, vector) in [(false, false), (true, false), (false, true)] {
+                let [off, unset] = [Some(false), None].map(|r| blake3::hash(&reread_cs(buffer, vector, r).dxil));
+                assert_eq!(unset, off, "buffer {buffer}, vector {vector}");
+            }
+        }
+
+        /// [`reread_cs`] translated, and the reads through view-heap handles its clean-up left and how
+        /// many times a block used another block's (`Module::heap_reads_spread`).
+        fn spread(buffer: bool, vector: bool, reread: Option<bool>) -> (HostShader, (usize, usize)) {
+            crate::emit::shader::HEAP_READS.with(|r| *r.borrow_mut() = Some(Vec::new()));
+            let shader = reread_cs(buffer, vector, reread);
+            let all = crate::emit::shader::HEAP_READS.with(|r| r.borrow_mut().take()).unwrap_or_default();
+            (shader, *all.last().expect("a translation"))
+        }
+
+        /// With the switch on, the constants the program loads once in its first block are read again
+        /// in the region the low lanes run and after the join, and no block uses another's read:
+        /// before, the region's four additions and the join's product used the first block's.
+        #[test]
+        fn the_constants_are_read_again_in_the_blocks_that_use_them() {
+            let (off, (reads_off, across_off)) = spread(false, false, Some(false));
+            let (on, (reads_on, across_on)) = spread(false, false, Some(true));
+            assert_eq!((reads_off, across_off), (1, 5), "one read; four additions and a product in other blocks");
+            assert_eq!((reads_on, across_on), (2, 0), "a read in the region and one after the join");
+            assert_ne!(blake3::hash(&on.dxil), blake3::hash(&off.dxil));
+        }
+
+        /// The program that stores to a buffer may change what it reads: with the switch on, its
+        /// translation is the same bytes as with it off, its addition in the region and product
+        /// after the join (what it stores) still using the first block's read.
+        #[test]
+        fn the_constants_of_a_program_that_writes_a_buffer_are_not_read_again() {
+            let (off, spread_off) = spread(true, false, Some(false));
+            assert_eq!(spread_off, (1, 2));
+            let (on, spread_on) = spread(true, false, Some(true));
+            assert_eq!(spread_on, spread_off);
+            assert_eq!(blake3::hash(&on.dxil), blake3::hash(&off.dxil));
+        }
+
+        /// The same program with a vector load of the constants (`buffer_load_dwordx4`, at a place
+        /// every lane shares): no scalar load, nothing read again; the same bytes with the switch
+        /// on, the loaded dwords still used in other blocks.
+        #[test]
+        fn a_vector_load_of_the_constants_is_not_read_again() {
+            let (off, spread_off) = spread(false, true, Some(false));
+            assert!(spread_off.0 >= 1 && spread_off.1 >= 5, "the loaded dwords used in other blocks: {spread_off:?}");
+            let (on, spread_on) = spread(false, true, Some(true));
+            assert_eq!(spread_on, spread_off);
+            assert_eq!(blake3::hash(&on.dxil), blake3::hash(&off.dxil));
+        }
+
+        /// `LEONIDA_SCALAR_REREAD_ONLY`: with the switch on, the programs the list names, or every
+        /// program without a list; with it off, none.
+        #[test]
+        fn the_only_list_gives_the_pass_to_the_programs_it_names() {
+            use crate::emit::reread_listed as listed;
+            let list: std::collections::HashSet<u64> = [0x2dc3_64df_5d32_78b8].into_iter().collect();
+            assert!(listed(true, Some(&list), 0x2dc3_64df_5d32_78b8));
+            assert!(!listed(true, Some(&list), 0xf0c9_1b4d_2578_f5bf));
+            assert!(listed(true, None, 0xf0c9_1b4d_2578_f5bf));
+            assert!(!listed(false, Some(&list), 0x2dc3_64df_5d32_78b8));
+            assert!(!listed(false, None, 0x2dc3_64df_5d32_78b8));
+        }
+
+        /// `LEONIDA_SCALAR_REREAD`: `1` is on; unset, empty or any other value is off.
+        #[test]
+        fn the_switch_is_on_for_1_only() {
+            use crate::emit::parse_scalar_reread as parse;
+            assert!(parse(Some("1")));
+            assert!(parse(Some(" 1 ")));
+            for v in [None, Some(""), Some("0"), Some("2"), Some("on"), Some("true")] {
+                assert!(!parse(v), "{v:?}");
+            }
+        }
+
+        /// The constants' memory: dword `i` is `1 + i / 4` as a float (exact sums and products
+        /// with the lanes' ids).
+        fn constant(i: u32) -> f32 {
+            1.0 + i as f32 / 4.0
+        }
+
+        /// What [`reread_cs`] (the texture form) stores: four floats a lane, for 32 lanes.
+        fn expected() -> Vec<u32> {
+            let c: [f32; 4] = std::array::from_fn(|k| constant(ROW / 4 + k as u32));
+            (0..32u32)
+                .flat_map(|l| {
+                    let x = l as f32;
+                    let v = if l < 16 { [(x + c[0]) * c[1], x + c[1], x + c[2], x + c[3]] } else { [x * c[1], x, x, x] };
+                    v.map(f32::to_bits)
+                })
+                .collect()
+        }
+
+        /// Runs `shader` ([`reread_cs`], the texture form) once: its table's list holds the
+        /// constants' place (byte 0 of the memory the heap shows raw at [`heap_view_slot`], dword
+        /// `i` [`constant`]`(i)`) and slot 0, a 2D texture of 32 x 1 texels of four floats, for the
+        /// texture. What the texture holds after, a texel after another.
+        fn run_texture(host: &Host, shader: &HostShader) -> Result<Vec<u32>, String> {
+            use crate::emit::heap_view_slot;
+            const BYTES: u32 = 4096;
+            const SLOTS: u32 = 64;
+            assert!(heap_view_slot() < SLOTS, "the heap view at slot {}", heap_view_slot());
+            let err = |e: windows::core::Error| e.message().to_string();
+            let (root, pso) = host.compute_pipeline(shader)?;
+            let device = &host.device;
+            // SAFETY: D3D12 calls on live objects with valid descriptions; what the list uses
+            // outlives its execution (waited for below).
+            unsafe {
+                let queue: ID3D12CommandQueue = device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                    .map_err(err)?;
+                let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err)?;
+                let list: ID3D12GraphicsCommandList =
+                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).map_err(err)?;
+                let texels = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: 32,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                };
+                let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let mut texture: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &texels, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut texture)
+                    .map_err(err)?;
+                let texture = texture.ok_or("no texture")?;
+                let zeros = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+                let back = buffer(device, 32 * 16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+                let constants = buffer(device, u64::from(BYTES), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let lists = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let mut p = std::ptr::null_mut();
+                constants.Map(0, None, Some(&mut p)).map_err(err)?;
+                (0..BYTES / 4).for_each(|i| p.cast::<u32>().add(i as usize).write(constant(i).to_bits()));
+                constants.Unmap(0, None);
+                lists.Map(0, None, Some(&mut p)).map_err(err)?;
+                std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
+                p.cast::<u32>().write(crate::emit::CONSTANTS_IN_HEAP);
+                lists.Unmap(0, None);
+                let heap: ID3D12DescriptorHeap = device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: SLOTS,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                    .map_err(err)?;
+                let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+                let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+                let at = |slot: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + slot as usize * step };
+                let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+                };
+                device.CreateUnorderedAccessView(&texture, None, Some(&uav), at(0));
+                let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: BYTES / 4, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+                    },
+                };
+                device.CreateShaderResourceView(&constants, Some(&raw), at(heap_view_slot()));
+                list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                list.SetComputeRootSignature(&root);
+                list.SetPipelineState(&pso);
+                let mut views: Vec<(u8, u8)> = shader
+                    .root_cbvs
+                    .iter()
+                    .map(|&r| (r, 0))
+                    .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
+                    .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
+                    .collect();
+                views.sort_unstable();
+                views.dedup();
+                for (k, &(slot, kind)) in views.iter().enumerate() {
+                    let param = 1 + k as u32;
+                    let va = if slot == crate::emit::SLOT_TABLES { lists.GetGPUVirtualAddress() } else { zeros.GetGPUVirtualAddress() };
+                    match kind {
+                        0 => list.SetComputeRootConstantBufferView(param, va),
+                        1 => list.SetComputeRootShaderResourceView(param, va),
+                        _ => return Err("a root UAV".to_owned()),
+                    }
+                }
+                let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+                list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+                list.Dispatch(1, 1, 1);
+                list.ResourceBarrier(&[transition(&texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&back),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                Width: 32,
+                                Height: 1,
+                                Depth: 1,
+                                RowPitch: 32 * 16,
+                            },
+                        },
+                    },
+                };
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                list.Close().map_err(err)?;
+                queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
+                queue.Signal(&fence, 1).map_err(err)?;
+                let since = std::time::Instant::now();
+                while fence.GetCompletedValue() < 1 {
+                    device.GetDeviceRemovedReason().map_err(err)?;
+                    if since.elapsed().as_secs() > 60 {
+                        return Err("the dispatch did not complete".to_owned());
+                    }
+                    std::thread::yield_now();
+                }
+                let mut p = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut p)).map_err(err)?;
+                let out = std::slice::from_raw_parts(p.cast::<u32>(), 32 * 4).to_vec();
+                back.Unmap(0, None);
+                Ok(out)
+            }
+        }
+
+        /// The constants read again give the program the same texture as read once, on the
+        /// hardware and on WARP: what the console stores (lanes below 16 add each constant to
+        /// their id, every lane multiplies the first by the second constant).
+        #[test]
+        fn constants_read_again_store_the_same_texture_on_the_device() {
+            let forms = [Some(false), Some(true)].map(|r| reread_cs(false, false, r));
+            assert_ne!(blake3::hash(&forms[0].dxil), blake3::hash(&forms[1].dxil), "the switch changes nothing");
+            let want = expected();
+            let mut ran = 0;
+            for (backend, warp) in [("hardware", false), ("WARP", true)] {
+                let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+                let Ok(host) = device(warp) else {
+                    eprintln!("{backend}: no device");
+                    continue;
+                };
+                if let Some(e) = forms.iter().find_map(|f| host.compute_pipeline(f).err()) {
+                    eprintln!("{backend}: no pipeline: {e}");
+                    continue;
+                }
+                for (form, what) in forms.iter().zip(["off", "on"]) {
+                    let got = run_texture(&host, form).unwrap_or_else(|e| panic!("{backend}, switch {what}: {e}"));
+                    assert_eq!(got, want, "{backend}, switch {what}");
+                }
+                eprintln!("{backend}: both forms ran");
+                ran += 1;
+            }
+            assert!(ran > 0, "no SM 6.6 device");
+        }
+    }
 }

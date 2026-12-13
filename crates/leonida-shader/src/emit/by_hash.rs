@@ -530,19 +530,29 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         #[cfg(test)]
         None,
     );
-    // And the bits of `LEONIDA_CONSTANTS_CBV` this program is translated with
-    // (`shader::constants_cbv_for`), where there are any: a program they leave
-    // out keeps its key.
-    match super::shader::constants_cbv_for(h) {
-        0 => digest,
-        bits => {
-            let mut f = blake3::Hasher::new();
-            f.update(&digest);
-            f.update(b"LEONIDA_CONSTANTS_CBV=");
-            f.update(&bits.to_le_bytes());
-            *f.finalize().as_bytes()
-        }
+    keyed_by_switches(digest, super::shader::constants_cbv_for(h), super::scalar_reread_for(h))
+}
+
+/// `digest` with the switches the program is translated with: the bits of
+/// `LEONIDA_CONSTANTS_CBV` (`shader::constants_cbv_for`), where there are any, and
+/// `LEONIDA_SCALAR_REREAD` where it takes the program (`scalar_reread_for`, its
+/// list included). A program they leave out keeps its key.
+fn keyed_by_switches(digest: [u8; 32], cbv: u32, reread: bool) -> [u8; 32] {
+    let mut digest = digest;
+    if cbv != 0 {
+        let mut f = blake3::Hasher::new();
+        f.update(&digest);
+        f.update(b"LEONIDA_CONSTANTS_CBV=");
+        f.update(&cbv.to_le_bytes());
+        digest = *f.finalize().as_bytes();
     }
+    if reread {
+        let mut f = blake3::Hasher::new();
+        f.update(&digest);
+        f.update(b"LEONIDA_SCALAR_REREAD");
+        digest = *f.finalize().as_bytes();
+    }
+    digest
 }
 
 fn rules_digest(
@@ -775,6 +785,31 @@ impl Feed {
     pub(super) fn bytes(&mut self, v: &[u8]) {
         self.usize(v.len());
         self.0.update(v);
+    }
+}
+
+#[cfg(test)]
+mod reread_key_tests {
+    use super::keyed_by_switches;
+
+    /// A program's key takes the switches it is translated with: unchanged with neither, the
+    /// constant buffer views' bits as before, and a mark of `LEONIDA_SCALAR_REREAD` (alone or
+    /// with the bits) that no other setting gives.
+    #[test]
+    fn a_program_s_key_takes_the_reread_switch() {
+        let d = [7u8; 32];
+        assert_eq!(keyed_by_switches(d, 0, false), d);
+        let mut f = blake3::Hasher::new();
+        f.update(&d);
+        f.update(b"LEONIDA_CONSTANTS_CBV=");
+        f.update(&6u32.to_le_bytes());
+        assert_eq!(keyed_by_switches(d, 6, false), *f.finalize().as_bytes());
+        let keys = [keyed_by_switches(d, 0, true), keyed_by_switches(d, 6, true), keyed_by_switches(d, 6, false), d];
+        for (i, a) in keys.iter().enumerate() {
+            for b in &keys[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
     }
 }
 

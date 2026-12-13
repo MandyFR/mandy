@@ -7806,7 +7806,13 @@ impl<'a> Lower<'a> {
                 Ok(())
             }
             Fields::Sopp { .. } => Ok(()),
-            Fields::Smem { .. } => self.smem(inst, (b, i)),
+            Fields::Smem { .. } => {
+                // What a scalar load reads, for the clean-up (`bitcode::opt::REREAD`).
+                let first = self.s.m.next_inst();
+                let r = self.smem(inst, (b, i));
+                self.s.m.mark_scalar_reads(first);
+                r
+            }
             Fields::Valu(_) if name.starts_with("v_interp_") => self.interp(inst, (b, i)),
             Fields::Valu(_) => self.valu(inst, b, i),
             Fields::Vintrp { .. } => self.interp(inst, (b, i)),

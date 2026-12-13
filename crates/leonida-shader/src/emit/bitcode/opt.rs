@@ -1,8 +1,9 @@
 //! Clean-up of a finished module before it is written: the lowering emits
 //! one instruction after another as the console code names them, and
-//! nothing stands between it and the driver's compiler. Every pass here is
-//! exact: the module computes the same values and has the same effects for
-//! every input.
+//! nothing stands between it and the driver's compiler. Every pass here but
+//! [`REREAD`] is exact: the module computes the same values and has the same
+//! effects for every input. [`REREAD`] is exact under an assumption about the
+//! title, stated with it.
 //!
 //! - [`DEAD`]: instructions without an effect whose result nothing reads
 //!   are left out (the lowering computes every dword of every register a
@@ -36,6 +37,31 @@
 //!   stays there. Not by the view's kind alone: a program can hold a
 //!   writable view of memory its read-only views lie in (one of the whole
 //!   graphics heap, where its constants are).
+//! - [`REREAD`], only with `LEONIDA_SCALAR_REREAD=1` (`emit::scalar_reread`),
+//!   in compute programs: the other way round, for the data the console
+//!   loads with scalar loads (its constants, one value for the wave, read
+//!   once). A buffer read the lowering of a scalar load made
+//!   (`Module::mark_scalar_reads`; merged with another read, only if that one
+//!   was too), in a program that stores to no buffer, through a view of the
+//!   heap (the title's memory), is made again in each other block that uses
+//!   its result: before the block's first use, or at its end for a join it
+//!   hands one to. The console keeps such data in scalar registers; a host
+//!   keeps the first read's result in a register of each lane from the read
+//!   to its last use. Read again, it lives in the block that uses it. The
+//!   read again has the first's operands (its whole mask), which no path from
+//!   the first read to the block computes again (they dominate it); a byte
+//!   made by arithmetic of a single value (a heap view's shift, a table's
+//!   start) is made again in the block from that value, so the block keeps
+//!   that value and the handle live, not a byte for each dword. The program
+//!   itself writes no buffer. That is not enough, as it is for [`FIXED`]: merging
+//!   reads only picks one of the orders a writer outside the program already
+//!   allowed, while reading one value several times can show a write that
+//!   falls between two reads as two values of one constant. The pass
+//!   assumes what a title that orders its work keeps: nothing outside the
+//!   program (another stage or dispatch, another queue, the copy queue that
+//!   feeds the heap, the CPU) writes those bytes while it runs. Only reads
+//!   whose operands every lane computes alike are taken: a cost filter (such
+//!   a read is one load for the wave), not a part of the proof.
 //!
 //! Which passes run is `emit::shader_opt()` (`LEONIDA_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -61,6 +87,11 @@ pub const LOADS: u32 = 16;
 /// One read for one place of a buffer the program cannot change, over the
 /// blocks above it.
 pub const FIXED: u32 = 64;
+/// Not one of [`MODULE`] (`LEONIDA_SCALAR_REREAD=1` adds it for compute programs,
+/// `emit::scalar_reread`): a console scalar load's read of title memory, in a program that
+/// stores to no buffer, made again in each other block that uses it. It assumes nothing outside
+/// the program writes those bytes while it runs, which [`FIXED`] does not need.
+pub const REREAD: u32 = 128;
 /// Not a pass over the module: the lowering of a first-lane read in a
 /// wave64 program run as two host waves skips the exchange that asks which
 /// half has a lane where every lane is in EXEC (`lower.rs`,
@@ -90,6 +121,22 @@ pub(crate) struct Usage {
 }
 
 const EMPTY_SLOT: u32 = u32::MAX;
+
+/// [`REREAD`]: a value that shows no read it takes.
+const NO_READ: u32 = u32::MAX;
+
+/// [`REREAD`]: the most instructions a block makes again for one read's byte, and how deep
+/// below the byte they may lie.
+const CHAIN: usize = 8;
+
+/// [`REREAD`]: whether `v` is the same in every lane, by `uniform` (`Module::uniform`) for an
+/// instruction; constants, globals and functions are.
+fn is_uniform(uniform: &[bool], v: V) -> bool {
+    match v {
+        V::Inst(i) => uniform.get(i as usize).copied().unwrap_or(false),
+        _ => true,
+    }
+}
 
 /// Result of looking up (and inserting on miss) an instruction in [`InstSet`].
 #[derive(Debug)]
@@ -455,7 +502,8 @@ pub(super) fn effect(f: &Func) -> Effect {
 }
 
 impl Module {
-    /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
+    /// Runs the clean-up passes named in `passes` ([`ALL`]: every one that runs unless a switch
+    /// says otherwise; [`REREAD`] after the merges, which would undo it, and before [`DEAD`]).
     pub(crate) fn optimise(&mut self, passes: u32) {
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
             // Values merged in one round can make two joins the same in
@@ -470,6 +518,9 @@ impl Module {
                     break;
                 }
             }
+        }
+        if passes & REREAD != 0 {
+            self.reread();
         }
         if passes & DEAD != 0 {
             self.drop_dead();
@@ -955,6 +1006,314 @@ impl Module {
         binding().unwrap_or(false)
     }
 
+    /// [`REREAD`]. A read is taken when the lowering of a console scalar load made it
+    /// ([`Self::scalar_read`]), the program stores to no buffer, it reads through a view of the
+    /// heap (the title's memory; the host's own lists are root views), and every operand is one
+    /// each lane computes alike ([`Self::uniform`], a cost filter). In each other block that uses
+    /// it (the read's result, a component of it, that component cast to another type of its
+    /// size), the read and the components the block uses are made again before the block's first
+    /// use, or at its end for a join it hands one to, and the block's uses take those.
+    fn reread(&mut self) {
+        if self.blocks.is_empty() || self.stores_to_buffers() {
+            return;
+        }
+        let order = self.dominator_tree().order;
+        let n = self.insts.len();
+        let mut home = vec![usize::MAX; n];
+        for &b in &order {
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                home[i as usize] = b;
+            }
+        }
+        let uniform = self.uniform(&order);
+        // The read each value shows as it is, if it is one taken: the read, a component of it,
+        // or that cast to another type of its size.
+        let mut of = vec![NO_READ; n];
+        for &b in &order {
+            for &i in &self.blocks[b].body {
+                of[i as usize] = match &self.insts[i as usize].op {
+                    Op::Call(_, args)
+                        if self.scalar_read(i)
+                            && args.get(1).is_some_and(|&h| self.from_heap(h))
+                            && args.iter().all(|&a| is_uniform(&uniform, a)) =>
+                    {
+                        i
+                    }
+                    Op::Extract(V::Inst(x), _) | Op::Cast(Cast::Bitcast, V::Inst(x)) => of[*x as usize],
+                    _ => NO_READ,
+                };
+            }
+        }
+        // What each value a read's byte is made of is made of ([`Self::base`]).
+        let mut bases: FxHashMap<u32, Option<V>> = FxHashMap::default();
+        let taken = |v: V, b: usize| match v {
+            V::Inst(x) if (x as usize) < n && of[x as usize] != NO_READ && home[x as usize] != b => Some(x),
+            _ => None,
+        };
+        for &b in &order {
+            // The values of other blocks' reads made again in this one.
+            let mut again: FxHashMap<u32, V> = FxHashMap::default();
+            let body = std::mem::take(&mut self.blocks[b].body);
+            let mut kept = Vec::with_capacity(body.len());
+            for i in body {
+                let mut wanted = Vec::new();
+                for_each_operand(&self.insts[i as usize].op, |v| wanted.extend(taken(v, b)));
+                if !wanted.is_empty() {
+                    for x in wanted {
+                        self.read_again(x, b, &home, &mut bases, &mut again, &mut kept);
+                    }
+                    map_operands(&mut self.insts[i as usize].op, |v| match v {
+                        V::Inst(x) if taken(v, b).is_some() => again[&x],
+                        _ => v,
+                    });
+                }
+                kept.push(i);
+            }
+            // What the block hands to its successors' joins: made again at its end.
+            let mut succs: Vec<usize> = successors(self.blocks[b].term).iter().copied().collect();
+            succs.dedup();
+            for s in succs {
+                for k in 0..self.blocks[s].phis.len() {
+                    let p = self.blocks[s].phis[k] as usize;
+                    let Op::Phi(incoming) = &self.insts[p].op else { continue };
+                    let wanted: Vec<(usize, u32)> = incoming
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (_, from))| *from == b)
+                        .filter_map(|(e, &(v, _))| taken(v, b).map(|x| (e, x)))
+                        .collect();
+                    for (e, x) in wanted {
+                        let v = self.read_again(x, b, &home, &mut bases, &mut again, &mut kept);
+                        if let Op::Phi(incoming) = &mut self.insts[p].op {
+                            incoming[e].0 = v;
+                        }
+                    }
+                }
+            }
+            self.blocks[b].body = kept;
+        }
+    }
+
+    /// [`REREAD`]: `i` given `first`'s result. A scalar load's read stands for a scalar load's
+    /// only (`Module::mark_scalar_reads`): merged with another read, it keeps the mark only if
+    /// that one had it too.
+    fn merged_read(&mut self, first: V, i: u32) {
+        if let V::Inst(f) = first
+            && self.scalar_read(f)
+            && !self.scalar_read(i)
+        {
+            self.scalar[f as usize] = false;
+        }
+    }
+
+    /// [`REREAD`]: value `x` of a read of another block than `b`, made again in `b` (at the end of
+    /// `kept`, its body so far) with what it is made of, once per block (`again`).
+    fn read_again(
+        &mut self,
+        x: u32,
+        b: usize,
+        home: &[usize],
+        bases: &mut FxHashMap<u32, Option<V>>,
+        again: &mut FxHashMap<u32, V>,
+        kept: &mut Vec<u32>,
+    ) -> V {
+        if let Some(&v) = again.get(&x) {
+            return v;
+        }
+        if home.get(x as usize) == Some(&b) {
+            return V::Inst(x);
+        }
+        let Inst { ty, op } = self.insts[x as usize].clone();
+        let op = match op {
+            Op::Extract(V::Inst(y), k) => Op::Extract(self.read_again(y, b, home, bases, again, kept), k),
+            Op::Cast(Cast::Bitcast, V::Inst(y)) => {
+                Op::Cast(Cast::Bitcast, self.read_again(y, b, home, bases, again, kept))
+            }
+            // The read: the same place again, its byte (and element) made again in `b` from the
+            // one value arithmetic makes it of.
+            Op::Call(f, mut args) => {
+                for k in 2..args.len() {
+                    if self.one_base(args[k], home, bases) {
+                        args[k] = self.remake(args[k], bases, again, kept);
+                    }
+                }
+                Op::Call(f, args)
+            }
+            other => other,
+        };
+        let i = self.insts.len() as u32;
+        self.insts.push(Inst { ty, op });
+        kept.push(i);
+        again.insert(x, V::Inst(i));
+        V::Inst(i)
+    }
+
+    /// [`REREAD`]: whether instruction `x` is arithmetic a block can do again for a read's byte,
+    /// with the same bits from the same operands wherever it runs: integer operations,
+    /// comparisons, selects, casts, and the integer forms of `dx.op` arithmetic (`UMin`, bit
+    /// fields, bit counts). Not float arithmetic: a driver may fuse or reorder a float operation
+    /// that is not precise differently in two places.
+    fn cheap(&self, x: u32) -> bool {
+        let inst = &self.insts[x as usize];
+        match &inst.op {
+            Op::Bin(..) => !matches!(self.types[inst.ty.0 as usize], TypeDef::Float | TypeDef::Double),
+            Op::Cmp(..) | Op::Select(..) | Op::Cast(..) => true,
+            Op::Call(f, _) => {
+                let func = &self.funcs[*f as usize];
+                effect(func) == Effect::Pure
+                    && ["dx.op.unary.i", "dx.op.unaryBits.", "dx.op.binary.i", "dx.op.tertiary.i", "dx.op.quaternary.i"]
+                        .iter()
+                        .any(|p| func.name.starts_with(p))
+            }
+            _ => false,
+        }
+    }
+
+    /// [`REREAD`]: the one value `v` is made of by arithmetic ([`Self::cheap`]): `None` for a
+    /// constant; `v` itself for anything else, and for arithmetic whose operands are made of more
+    /// than one value or that lies more than [`CHAIN`] below the read (a cut: the block keeps it
+    /// live as it is); else the one value its operands are made of. Every such value lies above
+    /// the first read, never in a block that reads again. Kept in `bases`.
+    fn base(&self, v: V, home: &[usize], bases: &mut FxHashMap<u32, Option<V>>, depth: usize) -> Option<V> {
+        let V::Inst(x) = v else { return None };
+        if let Some(&known) = bases.get(&x) {
+            return known;
+        }
+        let made = if depth < CHAIN && home.get(x as usize).is_some_and(|&h| h != usize::MAX) && self.cheap(x) {
+            let mut operands = Vec::new();
+            for_each_operand(&self.insts[x as usize].op, |o| operands.push(o));
+            let mut one = None;
+            let mut many = false;
+            for o in operands {
+                if let Some(w) = self.base(o, home, bases, depth + 1) {
+                    match one {
+                        None => one = Some(w),
+                        Some(u) if u == w => {}
+                        Some(_) => many = true,
+                    }
+                }
+            }
+            if many { Some(v) } else { one }
+        } else {
+            Some(v)
+        };
+        bases.insert(x, made);
+        made
+    }
+
+    /// [`REREAD`]: whether a block reading again can make `v` again ([`Self::remake`]) from the
+    /// one value it is made of ([`Self::base`]), with at most [`CHAIN`] instructions: then it
+    /// keeps that value live, which the reads of one view share, not `v`.
+    fn one_base(&self, v: V, home: &[usize], bases: &mut FxHashMap<u32, Option<V>>) -> bool {
+        let V::Inst(_) = v else { return false };
+        match self.base(v, home, bases, 0) {
+            Some(w) if w != v => {}
+            _ => return false,
+        }
+        let (mut work, mut made) = (vec![v], Vec::new());
+        while let Some(u) = work.pop() {
+            let V::Inst(x) = u else { continue };
+            if made.contains(&x) || bases.get(&x).copied().flatten() == Some(u) {
+                continue;
+            }
+            if made.len() == CHAIN {
+                return false;
+            }
+            made.push(x);
+            for_each_operand(&self.insts[x as usize].op, |o| work.push(o));
+        }
+        true
+    }
+
+    /// [`REREAD`]: `v` made again (at the end of `kept`) down to the values [`Self::base`] cut
+    /// at, once per block (`again`).
+    fn remake(
+        &mut self,
+        v: V,
+        bases: &mut FxHashMap<u32, Option<V>>,
+        again: &mut FxHashMap<u32, V>,
+        kept: &mut Vec<u32>,
+    ) -> V {
+        let V::Inst(x) = v else { return v };
+        if bases.get(&x).copied().flatten() == Some(v) || !bases.contains_key(&x) {
+            return v;
+        }
+        if let Some(&c) = again.get(&x) {
+            return c;
+        }
+        let Inst { ty, mut op } = self.insts[x as usize].clone();
+        let mut operands = Vec::new();
+        for_each_operand(&op, |o| operands.push(o));
+        let made: Vec<(V, V)> = operands.into_iter().map(|o| (o, self.remake(o, bases, again, kept))).collect();
+        map_operands(&mut op, |o| made.iter().find(|(from, _)| *from == o).map_or(o, |&(_, to)| to));
+        let i = self.insts.len() as u32;
+        self.insts.push(Inst { ty, op });
+        kept.push(i);
+        again.insert(x, V::Inst(i));
+        V::Inst(i)
+    }
+
+    /// [`REREAD`]: per instruction, whether every lane of a wave that runs it computes the same
+    /// value, as far as its instructions show it: what is made of constants by arithmetic,
+    /// comparisons, selects and casts, handles, buffer and constant buffer reads, and the first
+    /// lane's value (`waveReadLaneFirst`) or the group's id whatever they are made of. Not a
+    /// join (each lane may come by a way of its own), nor what a lane is (its id, its inputs),
+    /// nor anything else.
+    fn uniform(&self, order: &[usize]) -> Vec<bool> {
+        const MADE_OF: [&str; 13] = [
+            "unary",
+            "binary",
+            "tertiary",
+            "quaternary",
+            "isSpecialFloat",
+            "legacyF16ToF32",
+            "legacyF32ToF16",
+            "createHandleFromHeap",
+            "createHandleFromBinding",
+            "annotateHandle",
+            "cbufferLoadLegacy",
+            "rawBufferLoad",
+            "bufferLoad",
+        ];
+        // Per function: 2 the same in every lane, 1 when its operands are, 0 not known to be.
+        let kind: Vec<u8> = self
+            .funcs
+            .iter()
+            .map(|f| {
+                let Some(name) = f.name.strip_prefix("dx.op.") else { return 0 };
+                if name.starts_with("waveReadLaneFirst") || name.starts_with("groupId") {
+                    2
+                } else if MADE_OF.iter().any(|p| name.starts_with(p)) {
+                    1
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let mut uni = vec![false; self.insts.len()];
+        for &b in order {
+            for &i in &self.blocks[b].body {
+                let op = &self.insts[i as usize].op;
+                let operands = || {
+                    let mut all = true;
+                    for_each_operand(op, |v| all &= is_uniform(&uni, v));
+                    all
+                };
+                let u = match op {
+                    Op::Call(f, _) => match kind[*f as usize] {
+                        2 => true,
+                        1 => operands(),
+                        _ => false,
+                    },
+                    Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) | Op::Gep(..) => operands(),
+                    _ => false,
+                };
+                uni[i as usize] = u;
+            }
+        }
+        uni
+    }
+
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
     /// dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32) -> bool {
@@ -1122,6 +1481,7 @@ impl Module {
                 if unchanging {
                     match known.get_or_insert(&self.insts, &self.types, i) {
                         Lookup::Hit(first) => {
+                            self.merged_read(first, i);
                             repl[i as usize] = Some(first);
                             changed = true;
                             continue;
@@ -1136,6 +1496,7 @@ impl Module {
                     && matches!(class, Effect::Reads | Effect::Lanes)
                     && let Lookup::Hit(first) = read.get_or_insert(&self.insts, &self.types, i)
                 {
+                    self.merged_read(first, i);
                     repl[i as usize] = Some(first);
                     changed = true;
                     continue;
@@ -1216,6 +1577,56 @@ impl Module {
             }
         }
         true
+    }
+
+    /// For tests: the reads through view-heap handles in the blocks reached from the entry
+    /// (`rawBufferLoad`, `bufferLoad`), and how many times an instruction, or a join for the block
+    /// it comes from, takes one's result (or a component of it, as it is or cast to another type
+    /// of its size) in another block than the read's own.
+    #[cfg(test)]
+    pub(crate) fn heap_reads_spread(&self) -> (usize, usize) {
+        let reached = self.reached();
+        let ff = self.fixed_funcs();
+        let mut home = vec![usize::MAX; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                home[i as usize] = b;
+            }
+        }
+        let read_of = |mut v: V| -> Option<u32> {
+            loop {
+                let V::Inst(i) = v else { return None };
+                match &self.insts[i as usize].op {
+                    Op::Call(f, args) if ff.buf_load[*f as usize] && args.get(1).is_some_and(|&h| self.from_heap(h)) => {
+                        return Some(i);
+                    }
+                    Op::Extract(x, _) | Op::Cast(Cast::Bitcast, x) => v = *x,
+                    _ => return None,
+                }
+            }
+        };
+        let (mut reads, mut across) = (0, 0);
+        for (b, blk) in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
+            for &i in &blk.body {
+                if read_of(V::Inst(i)) == Some(i) {
+                    reads += 1;
+                }
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if read_of(v).is_some_and(|r| home[r as usize] != b) {
+                        across += 1;
+                    }
+                });
+            }
+            for &p in &blk.phis {
+                let Op::Phi(incoming) = &self.insts[p as usize].op else { continue };
+                for &(v, from) in incoming {
+                    if reached[from] && read_of(v).is_some_and(|r| home[r as usize] != from) {
+                        across += 1;
+                    }
+                }
+            }
+        }
+        (reads, across)
     }
 
     /// Whether instruction `i` must stay whatever reads it.
@@ -1870,5 +2281,407 @@ mod tests {
             "200 large shaders (Shader::op+opt+write+md5): {:.2}ms ({big_bytes} bytes)",
             elapsed_big.as_secs_f64() * 1e3
         );
+    }
+}
+
+#[cfg(test)]
+mod reread_tests {
+    use super::*;
+    use crate::emit::shader::Shader;
+
+    /// What the program of [`shader`] does besides reading its row and storing to a texture.
+    #[derive(Debug, Clone, Copy, Default)]
+    struct Shape {
+        /// It also stores to a buffer: it may change what it reads.
+        store: bool,
+        /// It also adds to a buffer with an atomic, and stores nothing: it may change what it reads.
+        atomic: bool,
+        /// The row lies at the lane's own byte (its id times 16).
+        lane: bool,
+        /// The row is read through the host's root view of the lists (`SLOT_TABLES`), not the view heap.
+        host_table: bool,
+        /// The read is not marked as a console scalar load's (`Module::mark_scalar_reads`): a vector load.
+        vector: bool,
+        /// The read is a `textureLoad` of the texture the program stores to, not a buffer read.
+        texture: bool,
+        /// A vector load of the same place too, in the first block: before the scalar load
+        /// (`Some(true)`) or after it (`Some(false)`).
+        twin: Option<bool>,
+        /// The lanes 16 and up take a block of their own too (an else arm), which hands the
+        /// fourth dword to the join: the join takes a dword from each arm.
+        else_arm: bool,
+        /// The row's byte is 32 moved by a shift every lane shares (the first lane's id,
+        /// `waveReadLaneFirst`), as a heap view's shift moves a table's reads (`Lower::shifted`).
+        shifted: bool,
+        /// With `shifted`, the shift is itself a choice of two such values (a `select`), as a
+        /// heap view's shift is of the host's listed shift and a default.
+        shift_of_two: bool,
+        /// With `shifted`, the shift goes through float arithmetic (`fptoui(fmul(f, f))` of the
+        /// value as a float).
+        float_shift: bool,
+    }
+
+    /// The kind of program [`shader`] makes.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Stage {
+        Compute,
+        Pixel,
+        Mesh,
+    }
+
+    /// A program of 32 lanes (`stage`) that reads a row of four dwords at byte 32 of a buffer
+    /// view it takes from the view heap, in its first block, marked as a console scalar load's,
+    /// and branches on its lane's id: the side the lanes below 16 take adds the first two dwords
+    /// and hands the third to the join; the join multiplies what it got by the fourth; a loop of
+    /// four rounds adds the second; then every lane stores the sum to a texture (and with
+    /// `store`, to a buffer). Blocks: the entry, the side, the join, the loop, its exit, and the
+    /// else arm (the entry when there is none).
+    fn shader(shape: Shape, stage: Stage) -> (Shader, [usize; 6]) {
+        let mut s = Shader::new(stage == Stage::Pixel);
+        s.threads = (stage != Stage::Pixel).then_some([32, 1, 1]);
+        if stage == Stage::Mesh {
+            s.mesh = Some(crate::emit::shader::Mesh { max_vertices: 3, max_primitives: 1, topology: 2 });
+        }
+        let entry = s.entry;
+        let [side, join, body, exit] = [(); 4].map(|_| s.m.new_block());
+        let other = if shape.else_arm { s.m.new_block() } else { entry };
+        let (i32t, f32t, void, res_ret) = (s.t.i32, s.t.f32, s.t.void, s.t.res_ret);
+        let zero = s.m.i32(0);
+        let tid = s.op(entry, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero]);
+        let slot = s.m.i32(3);
+        // (a 2D texture, writable, of four floats)
+        let out = s.heap_handle(entry, slot, false, false, (2 | 0x1000, 0x409));
+        let h = if shape.host_table {
+            s.root_srv_handle(SLOT_TABLES)
+        } else {
+            let slot = s.m.i32(7);
+            s.heap_handle(entry, slot, false, false, (11, 0))
+        };
+        let byte = if shape.lane {
+            let four = s.m.i32(4);
+            s.m.bin(entry, Bin::Shl, tid, four)
+        } else if shape.shifted {
+            s.flags |= crate::emit::shader::flags::WAVE_OPS;
+            let mut first = s.op(entry, "waveReadLaneFirst.i32", Attr::ReadOnly, i32t, 118, &[tid]);
+            if shape.shift_of_two {
+                let one = s.m.i32(1);
+                let next = s.m.bin(entry, Bin::Add, tid, one);
+                let other = s.op(entry, "waveReadLaneFirst.i32", Attr::ReadOnly, i32t, 118, &[next]);
+                let less = s.m.cmp(entry, pred::IULT, first, other);
+                first = s.m.select(entry, less, first, other);
+            }
+            if shape.float_shift {
+                let f = s.m.cast(entry, Cast::UiToFp, first, f32t);
+                let square = s.m.bin(entry, Bin::Mul, f, f);
+                first = s.m.cast(entry, Cast::FpToUi, square, i32t);
+            }
+            let off = s.m.i32(32);
+            let biased = s.m.bin(entry, Bin::Add, off, first);
+            let wrapped = s.m.cmp(entry, pred::IULT, biased, first);
+            s.m.select(entry, wrapped, off, biased)
+        } else {
+            s.m.i32(32)
+        };
+        let (undef, mask, align) = (s.m.undef(i32t), s.m.i8(15), s.m.i32(4));
+        let args = [h, byte, undef, mask, align];
+        if shape.twin == Some(true) {
+            s.op(entry, "rawBufferLoad.f32", Attr::ReadOnly, res_ret, 139, &args);
+        }
+        let first = s.m.next_inst();
+        let row = if shape.texture {
+            s.op(entry, "textureLoad.f32", Attr::ReadOnly, res_ret, 66, &[out, undef, zero, zero, undef, undef, undef, undef])
+        } else {
+            s.op(entry, "rawBufferLoad.f32", Attr::ReadOnly, res_ret, 139, &args)
+        };
+        if !shape.vector {
+            s.m.mark_scalar_reads(first);
+        }
+        if shape.twin == Some(false) {
+            s.op(entry, "rawBufferLoad.f32", Attr::ReadOnly, res_ret, 139, &args);
+        }
+        let x: [V; 4] = std::array::from_fn(|k| s.m.extract(entry, row, k as u32));
+        let sixteen = s.m.i32(16);
+        let low = s.m.cmp(entry, pred::IULT, tid, sixteen);
+        let tidf = s.m.cast(entry, Cast::UiToFp, tid, f32t);
+        s.m.terminate(entry, Term::CondBr(low, side, if shape.else_arm { other } else { join }));
+        let a = s.m.bin(side, Bin::Add, x[0], x[1]);
+        s.m.terminate(side, Term::Br(join));
+        if shape.else_arm {
+            s.m.terminate(other, Term::Br(join));
+        }
+        let p = s.m.phi(join, f32t);
+        s.m.set_phi(p, vec![(a, side), (tidf, other)]);
+        let r = s.m.phi(join, f32t);
+        s.m.set_phi(r, vec![(x[2], side), (if shape.else_arm { x[3] } else { tidf }, other)]);
+        let q = s.m.bin(join, Bin::Mul, p, x[3]);
+        let q = s.m.bin(join, Bin::Add, q, r);
+        s.m.terminate(join, Term::Br(body));
+        let i = s.m.phi(body, i32t);
+        let acc = s.m.phi(body, f32t);
+        let acc1 = s.m.bin(body, Bin::Add, acc, x[1]);
+        let one = s.m.i32(1);
+        let i1 = s.m.bin(body, Bin::Add, i, one);
+        let rounds = s.m.i32(4);
+        let more = s.m.cmp(body, pred::IULT, i1, rounds);
+        s.m.set_phi(i, vec![(zero, join), (i1, body)]);
+        s.m.set_phi(acc, vec![(q, join), (acc1, body)]);
+        s.m.terminate(body, Term::CondBr(more, body, exit));
+        let all = s.m.i8(15);
+        s.op(exit, "textureStore.f32", Attr::NoUnwind, void, 67, &[out, tid, zero, undef, acc1, acc1, acc1, acc1, all]);
+        if shape.store {
+            let uav = s.root_uav_handle(1);
+            s.op(exit, "rawBufferStore.f32", Attr::NoUnwind, void, 140, &[uav, zero, undef, acc1, acc1, acc1, acc1, all, align]);
+        }
+        if shape.atomic {
+            let uav = s.root_uav_handle(1);
+            s.op(exit, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[uav, zero, zero, undef, undef, one]);
+        }
+        s.m.terminate(exit, Term::Ret);
+        (s, [entry, side, join, body, exit, other])
+    }
+
+    /// [`shader`]'s compute program, as a module, and its blocks but the else arm.
+    fn program(shape: Shape) -> (Module, [usize; 5]) {
+        let (s, [entry, side, join, body, exit, _]) = shader(shape, Stage::Compute);
+        (s.m, [entry, side, join, body, exit])
+    }
+
+    /// [`shader`]'s program of `stage` finished as a container (`Shader::finish`, the
+    /// translator's other switches as the environment says) with `LEONIDA_SCALAR_REREAD` `on` or
+    /// off.
+    fn finished(shape: Shape, stage: Stage, on: bool) -> Vec<u8> {
+        let (s, _) = shader(shape, stage);
+        let before = crate::emit::SCALAR_REREAD_TEST.replace(Some(on));
+        let dxil = s.finish();
+        crate::emit::SCALAR_REREAD_TEST.set(before);
+        dxil
+    }
+
+    /// `dxil` validated by `dxil.dll`, which must be found.
+    fn validated(what: &str, mut dxil: Vec<u8>) {
+        use crate::emit::validator::Validator;
+        let mut v = Validator::load(Validator::default_path().as_deref())
+            .unwrap_or_else(|e| panic!("dxil.dll, which validates these translations, was not loaded: {e}"));
+        v.validate(&mut dxil).unwrap_or_else(|e| panic!("{what}: {e}"));
+    }
+
+    /// The operands of block `b`'s reads that come from other blocks, through what `b` computes
+    /// itself to make them.
+    fn kept_live_by_reads(m: &Module, b: usize) -> std::collections::BTreeSet<V> {
+        let mine: std::collections::HashSet<u32> = m.blocks[b].body.iter().copied().collect();
+        let mut out = std::collections::BTreeSet::new();
+        let mut work: Vec<V> = reads_in(m, b).into_iter().flat_map(|args| args.into_iter().skip(1)).collect();
+        while let Some(v) = work.pop() {
+            match v {
+                V::Inst(i) if mine.contains(&i) => for_each_operand(&m.insts[i as usize].op, |o| work.push(o)),
+                V::Inst(_) => {
+                    out.insert(v);
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// The operands of each call of a function whose name starts with `name` in block `b`.
+    fn calls_in(m: &Module, b: usize, name: &str) -> Vec<Vec<V>> {
+        m.blocks[b]
+            .body
+            .iter()
+            .filter_map(|&i| match &m.insts[i as usize].op {
+                Op::Call(f, args) if m.funcs[*f as usize].name.starts_with(name) => Some(args.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The operands of each buffer read in block `b`.
+    fn reads_in(m: &Module, b: usize) -> Vec<Vec<V>> {
+        calls_in(m, b, "dx.op.rawBufferLoad")
+    }
+
+    /// `shape`'s program after the clean-up of `passes`, and its bitcode.
+    fn cleaned(shape: Shape, passes: u32) -> (Module, Vec<u8>) {
+        let (mut m, _) = program(shape);
+        m.optimise(passes);
+        let mut written = program(shape).0;
+        written.optimise(passes);
+        written.single_latches();
+        (m, written.write())
+    }
+
+    /// The row the program reads at a fixed byte of a view-heap buffer with a console scalar
+    /// load, in a program that stores to no buffer, is read again in each block that uses it
+    /// (the side, the join, the loop: one read each, at the same place), and no block uses
+    /// another block's read: before, one read whose dwords four other blocks used (one through
+    /// the join's phi).
+    #[test]
+    fn a_fixed_row_is_read_again_in_each_block_that_uses_it() {
+        let (off, _) = cleaned(Shape::default(), ALL);
+        assert_eq!(off.heap_reads_spread(), (1, 5), "one read, its dwords used in other blocks five times");
+        let (on, bytes) = cleaned(Shape::default(), ALL | REREAD);
+        assert_eq!(on.heap_reads_spread(), (3, 0), "a read in each block that uses the row, none used across");
+        let [entry, side, join, body, exit] = program(Shape::default()).1;
+        let per_block = [entry, side, join, body, exit].map(|b| reads_in(&on, b));
+        assert_eq!(per_block.each_ref().map(Vec::len), [0, 1, 1, 1, 0], "{per_block:?}");
+        let first = reads_in(&off, entry);
+        assert_eq!(first.len(), 1);
+        assert!(per_block.iter().flatten().all(|args| *args == first[0]), "the same place read again: {per_block:?}");
+        assert!(bytes.starts_with(b"BC\xC0\xDE"));
+    }
+
+    /// `shape`'s program reads nothing again: the clean-up writes the same bitcode with the pass
+    /// as without it, and the reads are spread over the blocks as they were.
+    fn reads_nothing_again(what: &str, shape: Shape) {
+        let (off, off_bytes) = cleaned(shape, ALL);
+        let (on, on_bytes) = cleaned(shape, ALL | REREAD);
+        assert_eq!(on.heap_reads_spread(), off.heap_reads_spread(), "{what}");
+        assert_eq!(on_bytes, off_bytes, "{what}");
+    }
+
+    /// A program that stores to a buffer, or changes one with an atomic and stores nothing, may
+    /// change what it reads: its reads stay where they are.
+    #[test]
+    fn a_program_that_writes_a_buffer_reads_nothing_again() {
+        for (what, shape) in [
+            ("a store", Shape { store: true, ..Shape::default() }),
+            ("an atomic alone", Shape { atomic: true, ..Shape::default() }),
+        ] {
+            let (off, _) = cleaned(shape, ALL);
+            assert_eq!(off.heap_reads_spread(), (1, 5), "{what}: the row is used across blocks, and kept so");
+            reads_nothing_again(what, shape);
+        }
+    }
+
+    /// Reads that are not the console's scalar loads stay where they are: a read not marked as a
+    /// scalar load's (a vector load, even at a place every lane shares), a `textureLoad` of the
+    /// texture the program stores to, a row at the lane's own byte, and a row of the host's own
+    /// lists (read through a root view, not a view of the heap).
+    #[test]
+    fn reads_that_are_not_scalar_loads_of_title_memory_are_not_read_again() {
+        for (what, shape) in [
+            ("a vector load", Shape { vector: true, ..Shape::default() }),
+            ("a texture the program writes", Shape { texture: true, ..Shape::default() }),
+            ("a lane's own byte", Shape { lane: true, ..Shape::default() }),
+            ("the host's lists", Shape { host_table: true, ..Shape::default() }),
+        ] {
+            reads_nothing_again(what, shape);
+        }
+        let (vector, _) = cleaned(Shape { vector: true, ..Shape::default() }, ALL);
+        assert_eq!(vector.heap_reads_spread(), (1, 5), "the vector load is used across blocks, and kept so");
+        let (texture, _) = cleaned(Shape { texture: true, ..Shape::default() }, ALL | REREAD);
+        let [entry, side, join, body, exit] = program(Shape::default()).1;
+        let loads = [entry, side, join, body, exit].map(|b| calls_in(&texture, b, "dx.op.textureLoad").len());
+        assert_eq!(loads, [1, 0, 0, 0, 0], "the texture is loaded once, in the first block");
+    }
+
+    /// A scalar load merged with a vector load of the same place (by [`FIXED`] or [`LOADS`]),
+    /// before or after it, gives a value a vector load also stands for: not read again.
+    #[test]
+    fn a_scalar_load_merged_with_a_vector_load_is_not_read_again() {
+        for (what, before) in [("the vector load before", true), ("the vector load after", false)] {
+            let shape = Shape { twin: Some(before), ..Shape::default() };
+            let (off, _) = cleaned(shape, ALL);
+            assert_eq!(off.heap_reads_spread(), (1, 5), "{what}: merged into one read");
+            reads_nothing_again(what, shape);
+        }
+    }
+
+    /// The program translated with the switch on or off: only a compute program is read again
+    /// (`Shader::finish`); a pixel or mesh program of the same code is the same bytes either way.
+    #[test]
+    fn only_compute_programs_are_read_again() {
+        let digest = |stage, on| blake3::hash(&finished(Shape::default(), stage, on));
+        assert_ne!(digest(Stage::Compute, true), digest(Stage::Compute, false), "the compute program");
+        assert_eq!(digest(Stage::Pixel, true), digest(Stage::Pixel, false), "the pixel program");
+        assert_eq!(digest(Stage::Mesh, true), digest(Stage::Mesh, false), "the mesh program");
+    }
+
+    /// A join fed a dword of the row by each arm of a branch (neither the read's block): each
+    /// arm reads again at its end what it hands to the join, and only its own entry of the join
+    /// takes it. `dxil.dll` takes the program with the switch on and off.
+    #[test]
+    fn a_join_fed_by_two_arms_takes_each_arm_s_read() {
+        let shape = Shape { else_arm: true, ..Shape::default() };
+        let (off, _) = cleaned(shape, ALL);
+        assert_eq!(off.heap_reads_spread(), (1, 6), "one read, used in other blocks six times");
+        let (on, _) = cleaned(shape, ALL | REREAD);
+        assert_eq!(on.heap_reads_spread(), (4, 0), "a read in each arm, the join and the loop");
+        let [entry, side, join, body, exit, other] = shader(shape, Stage::Compute).1;
+        let per_block = [entry, side, join, body, exit, other].map(|b| reads_in(&on, b).len());
+        assert_eq!(per_block, [0, 1, 1, 1, 0, 1]);
+        for on in [false, true] {
+            validated(&format!("switch {on}"), finished(shape, Stage::Compute, on));
+        }
+    }
+
+    /// A row at a byte moved by a shift (`add`, `icmp`, `select` of a value every lane shares):
+    /// each block that reads it again computes the byte again from the shift, so what its read
+    /// keeps live from the first block is the handle and the shift, not the byte. Also where the
+    /// shift is itself a `select` of two values: the byte is made again from that `select`, the
+    /// one value it is made of, not from the two. Float arithmetic is not made again (a driver may
+    /// fuse or reorder it differently in two places): a shift made by an `fmul` is made again
+    /// from the `fmul`'s result.
+    #[test]
+    fn the_read_again_computes_its_byte_from_the_shift() {
+        for (two, float) in [(false, false), (true, false), (false, true)] {
+            reads_again_from_the_shift(Shape {
+                shifted: true,
+                shift_of_two: two,
+                float_shift: float,
+                ..Shape::default()
+            });
+        }
+    }
+
+    /// [`the_read_again_computes_its_byte_from_the_shift`] for `shape`.
+    fn reads_again_from_the_shift(shape: Shape) {
+        let (off, _) = cleaned(shape, ALL);
+        let [entry, side, join, body, _] = program(shape).1;
+        let first = reads_in(&off, entry);
+        assert_eq!(first.len(), 1, "one read before");
+        let handle = first[0][1];
+        let firsts: Vec<u32> = off.blocks[entry]
+            .body
+            .iter()
+            .copied()
+            .filter(|&i| matches!(&off.insts[i as usize].op, Op::Call(f, _) if off.funcs[*f as usize].name.starts_with("dx.op.waveReadLaneFirst")))
+            .collect();
+        let shift = if shape.float_shift {
+            let products: Vec<u32> = off.blocks[entry]
+                .body
+                .iter()
+                .copied()
+                .filter(|&i| matches!(off.insts[i as usize].op, Op::Bin(Bin::Mul, ..)))
+                .collect();
+            assert_eq!(products.len(), 1, "the fmul");
+            V::Inst(products[0])
+        } else if shape.shift_of_two {
+            off.blocks[entry]
+                .body
+                .iter()
+                .copied()
+                .find(|&i| matches!(off.insts[i as usize].op, Op::Select(_, V::Inst(t), V::Inst(f)) if firsts.contains(&t) && firsts.contains(&f)))
+                .map(V::Inst)
+                .expect("the shift of two")
+        } else {
+            V::Inst(firsts[0])
+        };
+        assert!(matches!(first[0][2], V::Inst(_)) && first[0][2] != shift, "a byte made from the shift");
+        let (on, _) = cleaned(shape, ALL | REREAD);
+        assert_eq!(on.heap_reads_spread(), (3, 0));
+        for b in [side, join, body] {
+            let kept = kept_live_by_reads(&on, b);
+            assert_eq!(kept, [handle, shift].into_iter().collect(), "block {b}, {shape:?}");
+        }
+        validated(&format!("{shape:?}"), finished(shape, Stage::Compute, true));
+    }
+
+    /// The pass is not one of those that run by default, and the switch of the passes
+    /// (`LEONIDA_SHADER_OPT`) cannot ask for it.
+    #[test]
+    fn the_pass_runs_only_when_asked() {
+        assert_eq!(ALL & REREAD, 0);
+        assert_eq!(MODULE & REREAD, 0);
     }
 }
