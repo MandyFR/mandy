@@ -1747,6 +1747,24 @@ mod tile_tests {
     }
 
     #[test]
+    fn a_copys_tiles_past_its_pages_are_found_in_one_pass_over_the_heap() {
+        // W, placed whole, over 100 pages; R over one page of its own, 40
+        // tiles on the host, sharing nothing with W. R's 39 tiles past its
+        // page are found by one cursor over the heap (W's 100 tiles, R's
+        // own, then new ones): 541 here, not a scan from the first tile for
+        // each (about 9,900).
+        let members = [
+            Member { tiles: 100, align: 1, whole: true, pages: (0..100).map(page).collect() },
+            reserved(40, &[200]),
+        ];
+        let shares = shares_of(&members);
+        let laid = lay_out(&members, &shares);
+        assert!(sound(&members, &shares, &laid));
+        assert_eq!(laid.maps[1].as_deref(), Some(&(100..140).collect::<Vec<u32>>()[..]));
+        assert!(laid.work < 1_000, "{}", laid.work);
+    }
+
+    #[test]
     fn tiles_in_use_follow_maps_and_ends_and_come_back_for_reuse() {
         let mut uses = Uses::new(6);
         assert_eq!(uses.tiles(), 6);
