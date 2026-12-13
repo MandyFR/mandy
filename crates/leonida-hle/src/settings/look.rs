@@ -118,6 +118,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.hud",
         &[
             ("look.section.indicators", &["+advisor"]),
+            ("look.section.menu", &["trainer"]),
         ],
     ),
     (

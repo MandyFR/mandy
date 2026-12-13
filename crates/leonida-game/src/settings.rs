@@ -76,6 +76,10 @@ pub enum Target {
     /// The title's first-person view (`leonida_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// The trainer menu (`leonida-menu`, F4): 0 off, 1 on. Off, F4 opens
+    /// nothing and the menu keeps no key from the title; the Lua mods run
+    /// either way.
+    Trainer,
     /// Display language for the layer's menu, overlay and advisor
     /// (`leonida_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -109,6 +113,7 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::Trainer => Some("off"),
         }
     }
 
@@ -132,6 +137,7 @@ impl Target {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::Trainer
             | Target::Language => false,
         }
     }
@@ -555,6 +561,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LEONIDA_FIRST_PERSON"),
+    },
+    Setting {
+        key: "trainer",
+        page: Page::Picture,
+        label: "Trainer menu (F4)",
+        about: "The trainer menu over the game (teleport, vehicles, the Lua mods' pages). Off by default: F4 opens nothing until it is on. Takes effect at once; the Lua mods run either way.",
+        target: Target::Trainer,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LEONIDA_MENU"),
     },
     Setting {
         key: "scaling_mode",

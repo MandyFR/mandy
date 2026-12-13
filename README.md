@@ -177,6 +177,7 @@ Five pages, in the order of the top bar:
 - **F3**: the frame rate, then the full panel (frame times, memory, the upscaler and frame generation in use), then
   nothing.
 - **F4** (or RB with the d-pad's Left): the trainer menu, single player only ([docs/mod-menu.md](docs/mod-menu.md)).
+  It is off by default: turn on *Trainer menu (F4)* in F1 (*HUD and stats*) or in the launcher (*Game & Paths*).
 - **Alt+Enter**: borderless window on or off.
 
 The title first shows its idle screen, which can look like a plain grey screen: press **Enter** (keyboard) or

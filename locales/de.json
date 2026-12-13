@@ -476,6 +476,8 @@
         "setting.texture_upgrades_a_frame.label": "Textur-Upgrades/Frame",
         "setting.timecycle_quality.about": "Qualität der Tageszeit-Effekte.",
         "setting.timecycle_quality.label": "Tageszeit-Qualität",
+        "setting.trainer.about": "Das Trainer-Menü über dem Spiel (Teleport, Fahrzeuge, die Seiten der Lua-Mods). Standardmäßig aus: F4 öffnet nichts, bis es eingeschaltet ist. Wirkt sofort; die Lua-Mods laufen in jedem Fall.",
+        "setting.trainer.label": "Trainer-Menü (F4)",
         "setting.transfer_queues_enabled.about": "Erlaubt dem Titel seine Transfer-Queues zu nutzen.",
         "setting.transfer_queues_enabled.label": "Transfer-Queues",
         "setting.tree_quality.about": "Qualität von Bäumen.",

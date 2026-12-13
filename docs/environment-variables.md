@@ -110,6 +110,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LEONIDA_*
 | `LEONIDA_FLIGHT_MOUSE` | `1` to enable | off | In an aircraft's pilot seat, with flight keys bound (`flight_*`), the mouse flies pitch / roll instead of turning the camera (`flight_mouse`). Needs build 1.0.2.1. |
 | `LEONIDA_MAP_MOUSE` | `0` to disable, `wheel` for the wheel only | on (mouse & keyboard) | Mouse on the world map: click = waypoint, drag = pan, wheel = zoom, right click = back. `wheel`: the mouse stays captured on the map (no cursor; moving it does nothing there), the map is moved with the keys, each wheel notch zooms as a trigger press does, and the buttons keep their usual pad buttons (LMB / RMB are the triggers, which zoom too). |
 | `LEONIDA_FIRST_PERSON` | `0`, `1` | `0` | The title's own first-person view (also the `F1` `first_person` row and `F7` in game). Game build 1.0.2.1 only. |
+| `LEONIDA_MENU` | `0`, `1` | unset | The F4 trainer menu, over the `trainer` option (`F1`, the launcher, `settings.ini`; off by default): `0` keeps it off, `1` turns it on. `LEONIDA_MENU_OPEN=1` also turns it on, open from the start. The Lua mods run either way. |
 | `LEONIDA_STRETCH` | `0`, `1` | `0` (off) | `1` stretches the picture to the window instead of keeping its aspect with black letter/pillar-box bars on non-16:9 windows. |
 
 ### Audio

@@ -473,6 +473,8 @@
         "setting.texture_upgrades_a_frame.label": "Kare başı doku yüks.",
         "setting.timecycle_quality.about": "Günün saati efektlerinin kalitesi.",
         "setting.timecycle_quality.label": "Günün saati kalitesi",
+        "setting.trainer.about": "Oyunun üzerindeki trainer menüsü (ışınlanma, araçlar, Lua modlarının sayfaları). Varsayılan olarak kapalı: açılana kadar F4 hiçbir şey açmaz. Hemen etkili olur; Lua modları her durumda çalışır.",
+        "setting.trainer.label": "Trainer menüsü (F4)",
         "setting.transfer_queues_enabled.about": "Oyunun aktarım kuyruklarını kullanmasına izin verir.",
         "setting.transfer_queues_enabled.label": "Aktarım kuyrukları",
         "setting.tree_quality.about": "Ağaç kalitesi.",

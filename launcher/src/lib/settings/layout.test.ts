@@ -51,7 +51,7 @@ describe('the tabs', () => {
     expect(titles).toEqual({
       graphics: ['display', 'image', 'post_processing'],
       upscaling: ['upscaling', 'frame_generation'],
-      paths: ['language', 'appearance', 'folders', 'driver'],
+      paths: ['language', 'in_game', 'appearance', 'folders', 'driver'],
       advanced: ['engine', 'editions', 'launch_options'],
     })
   })
@@ -104,6 +104,14 @@ describe('the rows', () => {
     expect(mode!.options!.map((o) => o.value)).toEqual(['default', 'borderless', 'windowed'])
     expect(hdr!.options!.map((o) => o.value)).toEqual(['default', 'on', 'off'])
     expect([mode!.hint, hdr!.hint]).toEqual(['settings.graphics.displayMode.hint', 'settings.graphics.hdr.hint'])
+  })
+  test('the trainer menu (F4) is the setting row of Game & Paths › In game, off by default in settings.rs', () => {
+    const inGame = SETTINGS_LAYOUT.paths.find((section) => section.id === 'in_game')!.rows
+    expect(inGame.map((r) => [r.id, r.source, r.control])).toEqual([
+      ['trainer', { kind: 'setting', key: 'trainer' }, 'segmented'],
+    ])
+    expect(definitionKeys).toContain('trainer')
+    expect(rust).toMatch(/Target::Trainer => Some\("off"\)/)
   })
   test('the two buttons of "Driver and cache" are action rows: no value, no options', () => {
     const driver = SETTINGS_LAYOUT.paths.find((section) => section.id === 'driver')!.rows

@@ -1,7 +1,11 @@
-//! Leonida's in-game trainer menu (`LEONIDA_MENU=0` turns it off; F4, or
-//! RB with d-pad Left, opens and closes it; `LEONIDA_MENU_OPEN=1` starts it
-//! open). It stands beside the renderer's own F1 settings menu and F3
-//! numbers panel (`leonida-gpu`, `host/menu.rs` and `host/panel.rs`).
+//! Leonida's in-game trainer menu: off until the settings' `trainer` option
+//! is on (F1, `settings.ini`, the launcher; [`set_trainer`]), then F4, or RB
+//! with d-pad Left, opens and closes it. `LEONIDA_MENU=0` keeps it off
+//! whatever the option says, `LEONIDA_MENU=1` turns it on and
+//! `LEONIDA_MENU_OPEN=1` starts it open. The Lua mods run with it off too;
+//! only their "Mods" page is out of reach. It stands beside the renderer's
+//! own F1 settings menu and F3 numbers panel (`leonida-gpu`, `host/menu.rs`
+//! and `host/panel.rs`).
 //!
 //! - [`model`]: pages, items, the cursor and its back stack.
 //! - [`tree`]: Leonida's pages and the backend behind them.
@@ -48,6 +52,6 @@ pub mod vehicles;
 
 pub use app::{
     App, Frame, VISIBLE, enabled, frame, is_open, pad_taken, preview, scale_for, set_height,
-    set_settings_pad, start, system_fonts, withheld_key, withheld_pad,
+    set_settings_pad, set_trainer, start, system_fonts, withheld_key, withheld_pad,
 };
 pub use knobs::{DRAW, LUA_DRAW, SHOT, work};

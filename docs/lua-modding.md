@@ -28,8 +28,10 @@ of its catalogue there. This page is about Lua mods only.
    a build in `target\...` finds the repository's `mods\`), else `mods` in the current folder. The log says which
    (`Lua mods` line, target `lua`).
 3. Set `"enabled": true` in `mods\example_lua\mod.json` (it ships disabled), start the title, and look at the lower
-   left corner: a frame-rate line. F4 opens the trainer menu; its last item, Mods, has the example's page. After
-   editing a script, F4, Mods, *Reload Lua mods* loads them all again (each in a fresh Lua state).
+   left corner: a frame-rate line. F4 opens the trainer menu once its option is on (*Trainer menu (F4)*, off by
+   default: F1 or the launcher, [mod-menu.md](mod-menu.md)); its last item, Mods, has the example's page. After
+   editing a script, F4, Mods, *Reload Lua mods* loads them all again (each in a fresh Lua state). With the trainer
+   off the mods still run, draw and react to keys; only their Mods page cannot be opened.
 
 `LEONIDA_LUA=0` turns it off completely: no thread, nothing per frame but one atomic load at present, no Mods page.
 
@@ -110,7 +112,8 @@ page:action("Do it", function() end, "help text")
 on:get(); on:set(false)          -- read or change what the menu shows
 ```
 
-The pages of all mods are under F4, Mods (the last item of the main menu), after *Reload Lua mods*. Callbacks run on
+The pages of all mods are under F4, Mods (the last item of the main menu), after *Reload Lua mods*, while the
+trainer menu is on (off by default, [mod-menu.md](mod-menu.md)). Callbacks run on
 the Lua thread when the player flips, moves or runs the item. At most 64 pages and 64 items a page (shared); labels
 are cut at 48 characters. After a reload, or when a mod fails and its pages go, the menu is on the Mods page again.
 

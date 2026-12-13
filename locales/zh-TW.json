@@ -475,6 +475,8 @@
         "setting.texture_upgrades_a_frame.label": "每幀紋理升級數",
         "setting.timecycle_quality.about": "晝夜時間循環效果品質。",
         "setting.timecycle_quality.label": "晝夜效果品質",
+        "setting.trainer.about": "遊戲上方的修改器選單（傳送、載具、Lua 模組頁面）。預設關閉：開啟前按 F4 不會開啟任何內容。立即生效；Lua 模組始終照常執行。",
+        "setting.trainer.label": "修改器選單 (F4)",
         "setting.transfer_queues_enabled.about": "允許遊戲使用傳輸佇列。",
         "setting.transfer_queues_enabled.label": "傳輸佇列",
         "setting.tree_quality.about": "樹木品質。",
