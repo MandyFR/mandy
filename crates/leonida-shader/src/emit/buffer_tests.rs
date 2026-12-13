@@ -2658,4 +2658,62 @@ mod gpu {
         }
         assert!(ran > 0, "no SM 6.6 device");
     }
+
+    /// SOP2 `op sdst, ssrc0, ssrc1` (`ssrc`: 0..105 an SGPR, 128 + n the inline integer n).
+    const fn sop2(op: u32, sdst: u8, ssrc0: u8, ssrc1: u8) -> u32 {
+        0x8000_0000 | op << 23 | (sdst as u32) << 16 | (ssrc1 as u32) << 8 | ssrc0 as u32
+    }
+
+    /// The byte of flags per sun shadow tile (`by_hash/sun_tile_pack.rs`), on a hand-made
+    /// program of the same two steps: s9 from s20 (case dword 0), s46 from s8 (dword 1) and
+    /// s9, stored by `buffer_store_format_xyzw` through an `R8_UINT` view and read back.
+    /// The title's two instructions (`s_lshl_b32 s9, s20, 4`, `s_or_b32 s46, s8, s9`) store
+    /// 255 on the host for a value past 255: its conversion to an 8-bit unsigned format clamps,
+    /// where the console keeps the low byte. The rule's two words store that low byte,
+    /// ((s20 << 4) | s8) & 255, for every s20 and every s8 below 16.
+    #[test]
+    fn sun_tile_flags_store_the_byte_the_console_stores() {
+        use super::super::VIEW_INTEGER;
+        use super::super::by_hash::SUN_TILE_PACK;
+        let title = [sop2(0x1E, 9, 20, 128 + 4), sop2(0x10, 46, 8, 9)];
+        let fixed = [sop2(0x0E, 9, 20, 128 + 15), sop2(0x31, 46, 9, 8)];
+        let words: Vec<u32> = SUN_TILE_PACK.iter().flat_map(|r| r.words.iter().copied()).collect();
+        assert_eq!(words, fixed, "the rule's words");
+        let program = |pair: [u32; 2]| {
+            // s20 = s0, s8 = s1 (the raw view's descriptor, loaded again below), the pair,
+            // v1 = s46; then the typed view's descriptor (byte s3 of the view heap, s7 its
+            // high half), element 0 (v5).
+            let mut body = vec![s_mov_b32(20, 0), s_mov_b32(8, 1)];
+            body.extend(pair);
+            body.push(vop1(0x001, 1, sgpr(46)));
+            body.extend(s_load_dwordx4(8, 4));
+            body.extend([s_mov_b32(7, 0x80), vop1(0x001, 5, 128)]);
+            body.extend(s_load_dwordx4_at(12, 6, 3));
+            // buffer_store_format_xyzw v[1:4], v5, s[12:15] idxen (the view's one channel
+            // takes v1); buffer_load_dword v0, off, s[8:11] offset:8 (the view's first
+            // element is byte 8)
+            body.extend(mubuf(0x07, 1, 5, 12, true, 0));
+            body.extend(mubuf(0x0C, 0, 0, 8, false, 8));
+            build_cs(&body, true)
+        };
+        let typed = Typed { slot: 1, format: DXGI_FORMAT_R8_UINT, stride: 1 | VIEW_INTEGER, read: None };
+        let tiles = [0u32, 1, 0xF, 0x10, 0x2D, 0x20, 0xFF, 0x1234_5678, u32::MAX];
+        let cases: Vec<[u32; 4]> =
+            tiles.iter().flat_map(|&s20| [0u32, 2, 15].map(|s8| [s20, s8, 0, 32])).collect();
+        let console = |c: [u32; 4]| ((c[0] << 4) | c[1]) & 0xFF;
+        let mut wrong = Vec::new();
+        run_cases_with(&program(fixed), &cases, Some(typed), |backend, c, got| {
+            if got & 0xFF != console(c) {
+                wrong.push(format!("{backend}: rule, s20 {:#x} s8 {}: {:#x}, want {:#x}", c[0], c[1], got & 0xFF, console(c)));
+            }
+        });
+        run_cases_with(&program(title), &cases, Some(typed), |backend, c, got| {
+            let wide = (c[0] << 4) | c[1];
+            let clamped = wide.min(0xFF);
+            if got & 0xFF != clamped {
+                wrong.push(format!("{backend}: title, s20 {:#x} s8 {}: {:#x}, want {clamped:#x}", c[0], c[1], got & 0xFF));
+            }
+        });
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 }

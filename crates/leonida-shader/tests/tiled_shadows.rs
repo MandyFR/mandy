@@ -19,6 +19,7 @@ enum Rule {
 
 const WHOLE: &[(u64, Rule)] = include!("../src/emit/by_hash/whole.rs");
 const STRIPPED_GONE: &[u64] = include!("../src/emit/by_hash/stripped_gone.rs");
+const SUN_PAIRS: &[u64] = include!("../src/emit/by_hash/sun_pairs.rs");
 
 /// The tiled shadow variants with no code that moves values between lanes: on a host of
 /// 32-lane waves, in lane pairs before any other form (`by_hash::rule_of` is `WHOLE`'s
@@ -49,5 +50,22 @@ fn tiled_shadows_without_cross_lane_code_are_lane_pairs() {
             STRIPPED_GONE.contains(&hash),
             "{name} ({hash:016x}): its stripped form would lose its marks"
         );
+    }
+}
+
+/// The sun's two cascade programs that take lane pairs with `LEONIDA_SUN_SHADOW_PAIRS=1`
+/// (`by_hash/sun_pairs.rs`): not in `WHOLE`, so without the switch nothing changes for them,
+/// and in `STRIPPED_GONE`, so that a stripped form keeps its marks if lane pairs refuse one.
+#[test]
+fn sun_cascades_take_lane_pairs_only_by_their_switch() {
+    let programs: [(u64, &str); 2] = [
+        (0x922e1d0ee1e19a85, "CS_ShadowRenderTiledCascadesAlphaCB"),
+        (0xbe6ce5d849d51127, "CS_ShadowRenderTiledCascadesCB"),
+    ];
+    assert_eq!(SUN_PAIRS.len(), programs.len());
+    for (hash, name) in programs {
+        assert!(SUN_PAIRS.contains(&hash), "{name} ({hash:016x})");
+        assert!(WHOLE.iter().all(|e| e.0 != hash), "{name} ({hash:016x}) has a rule without the switch");
+        assert!(STRIPPED_GONE.contains(&hash), "{name} ({hash:016x}): its stripped form would lose its marks");
     }
 }

@@ -58,11 +58,46 @@ const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
 const S_NOP: u32 = 0xBF80_0000;
 
-/// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
-/// order: a program may have several, each a stretch of its own.
+/// The byte of flags per sun shadow tile made exact (`by_hash/sun_tile_pack.rs`, whose
+/// entry says why): rules of [`CODE`]'s kind, taken unless `LEONIDA_SUN_TILE_PACK=0`.
+pub(crate) const SUN_TILE_PACK: &[Code] = include!("by_hash/sun_tile_pack.rs");
+
+/// Whether [`SUN_TILE_PACK`] is taken: unless `LEONIDA_SUN_TILE_PACK` is `0` or `off`. Not
+/// one of [`crate::SWITCHES`]: the rules a program takes are part of its own key
+/// ([`rules_for`]), so the setting changes the key of that program alone.
+pub(crate) fn sun_tile_pack() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switch_value(std::env::var("LEONIDA_SUN_TILE_PACK").ok().as_deref(), true))
+}
+
+/// Whether the programs of [`SUN_PAIRS`] take lane pairs: only with
+/// `LEONIDA_SUN_SHADOW_PAIRS` `1` or `on`. Not one of [`crate::SWITCHES`], as
+/// [`sun_tile_pack`].
+pub(crate) fn sun_shadow_pairs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switch_value(std::env::var("LEONIDA_SUN_SHADOW_PAIRS").ok().as_deref(), false))
+}
+
+/// A switch's value: `0`, `off` or `false` turn it off, `1`, `on` or `true` on (spaces around
+/// left out, any case); unset or anything else leaves `default`.
+fn switch_value(value: Option<&str>, default: bool) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false") => false,
+        Some("1" | "on" | "true") => true,
+        _ => default,
+    }
+}
+
+/// The rules of [`CODE`] (and of [`SUN_TILE_PACK`] when taken) for a program's GFX10 code as
+/// stored, on this host, in the table's order: a program may have several, each a stretch of
+/// its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    let (len, fnv) = (code.len(), code_key(code));
+    code_rules_with(code.len(), code_key(code), sun_tile_pack())
+}
+
+fn code_rules_with(len: usize, fnv: u64, tile_pack: bool) -> impl Iterator<Item = &'static Code> {
     CODE.iter()
+        .chain(SUN_TILE_PACK.iter().filter(move |_| tile_pack))
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -241,6 +276,11 @@ pub(super) enum Rule {
 }
 
 const WHOLE: &[(u64, Rule)] = include!("by_hash/whole.rs");
+
+/// Programs that take [`Rule::LanePairs`] with `LEONIDA_SUN_SHADOW_PAIRS=1`
+/// ([`sun_shadow_pairs`]) and no rule otherwise: the sun's two tiled cascade shadow programs
+/// without the PPPC paths (`by_hash/sun_pairs.rs`, whose entry says why).
+const SUN_PAIRS: &[u64] = include!("by_hash/sun_pairs.rs");
 
 /// Programs whose LDS reads stay inside the group's memory in the lanes outside EXEC
 /// (`lower::with_idle_lds_reads`). Each of them runs on a host of 32-lane waves in a form that
@@ -449,7 +489,15 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
 }
 
 fn rule_of(h: u64) -> Option<Rule> {
-    WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
+    rule_with(h, sun_shadow_pairs())
+}
+
+fn rule_with(h: u64, sun_pairs: bool) -> Option<Rule> {
+    WHOLE
+        .iter()
+        .find(|e| e.0 == h)
+        .map(|e| e.1)
+        .or_else(|| (sun_pairs && SUN_PAIRS.contains(&h)).then_some(Rule::LanePairs))
 }
 
 /// [`rules_for`] of a program no table names.
@@ -1170,6 +1218,86 @@ mod tiled_shadow_tests {
     fn every_shadow_program_is_stripped_gone() {
         for h in SHADOWS {
             assert!(stripped_gone_of(h), "{h:#018x}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod sun_shadow_tests {
+    use super::{Rule, SUN_PAIRS, SUN_TILE_PACK, WHOLE, code_rules_with, rule_with, switch_value};
+
+    /// The two sun cascade programs take lane pairs with their switch and no rule without it;
+    /// no other program's rule moves with the switch.
+    #[test]
+    fn sun_pairs_only_with_their_switch() {
+        assert_eq!(SUN_PAIRS, &[0x922e1d0ee1e19a85, 0xbe6ce5d849d51127]);
+        for &h in SUN_PAIRS {
+            assert_eq!(rule_with(h, false), None, "{h:016x}");
+            assert_eq!(rule_with(h, true), Some(Rule::LanePairs), "{h:016x}");
+            assert!(WHOLE.iter().all(|e| e.0 != h), "{h:016x} is in WHOLE too");
+        }
+        for &(h, rule) in WHOLE {
+            assert_eq!(rule_with(h, false), Some(rule));
+            assert_eq!(rule_with(h, true), Some(rule));
+        }
+    }
+
+    /// The tile byte's two words are taken for their program alone, and only with the switch.
+    #[test]
+    fn sun_tile_pack_follows_its_switch() {
+        let (len, fnv) = (7424, 0x7c6d_ae8c_1b0c_607b);
+        assert_eq!(code_rules_with(len, fnv, true).count(), 2);
+        assert_eq!(code_rules_with(len, fnv, false).count(), 0);
+        assert_eq!(code_rules_with(len + 4, fnv, true).count(), 0);
+        assert_eq!(code_rules_with(len, fnv ^ 1, true).count(), 0);
+        let stretches: Vec<(usize, usize, usize)> = SUN_TILE_PACK.iter().map(|r| (r.from, r.to, r.words.len())).collect();
+        assert_eq!(stretches, [(0x1330, 0x1334, 1), (0x1354, 0x1358, 1)]);
+    }
+
+    #[test]
+    fn switch_values() {
+        for (value, default, want) in [
+            (None, true, true),
+            (None, false, false),
+            (Some("0"), true, false),
+            (Some(" off "), true, false),
+            (Some("FALSE"), true, false),
+            (Some("1"), false, true),
+            (Some("On"), false, true),
+            (Some("true "), false, true),
+            (Some("2"), false, false),
+            (Some(""), true, true),
+        ] {
+            assert_eq!(switch_value(value, default), want, "{value:?}, default {default}");
+        }
+    }
+
+    /// The words are the instructions the entry names.
+    #[test]
+    fn sun_tile_pack_words_decode_as_said() {
+        let mut bytes: Vec<u8> = SUN_TILE_PACK.iter().flat_map(|r| r.words[0].to_le_bytes()).collect();
+        bytes.extend(0xBF81_0000u32.to_le_bytes());
+        let text: Vec<String> = crate::gfx10::decode(&bytes).unwrap().iter().map(|i| i.text(true)).collect();
+        assert_eq!(text, ["s_and_b32 s9, s20, 15", "s_lshl4_add_u32 s46, s9, s8", "s_endpgm"]);
+    }
+
+    /// What the two words compute (`s_and_b32`, `s_lshl4_add_u32`: 32-bit, wrapping) is the
+    /// low byte of the title's `(s20 << 4) | s8` for every s8 below 16 (all the program's
+    /// s8 can be) and every s20: each value of the low 12 bits, with the high bits set and not.
+    #[test]
+    fn sun_tile_pack_gives_the_low_byte() {
+        for low in 0..1u32 << 12 {
+            for high in [0, 0xFFFF_F000, 0x1234_5000, 0x8000_0000] {
+                let s20 = high | low;
+                for s8 in 0..16 {
+                    let s9 = s20 & 15;
+                    let s46 = (s9 << 4).wrapping_add(s8);
+                    assert_eq!(s46, ((s20 << 4) | s8) & 0xFF, "s20 {s20:#x}, s8 {s8}");
+                    assert!(s46 <= 0xFF);
+                    // bit 1 of the byte is s8's
+                    assert_eq!(s46 & 2, s8 & 2);
+                }
+            }
         }
     }
 }

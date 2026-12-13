@@ -45,6 +45,11 @@ The configuration, folders and switches are described under [`docs/`](docs/).
   wake (`Writing::drop`), `wait_for_writer` and most of these switches' tests. Written here: the switch gate of
   each, the three sets of shared heaps (one per kind of copy, with their bounds and residency priority) and the
   CPU-time line (`crates/leonida-gpu/src/stallcost.rs`).
+- **[nerofrizzy/Whiskey](https://github.com/nerofrizzy/Whiskey)** (GPL-3.0), by nerofrizzy, built on skuza's
+  VODKA `v0.7.0`: its `v0.1.1` is the source of two translator rules: lane pairs for the sun's two tiled cascade
+  shadow programs without the PPPC paths (`LEONIDA_SUN_SHADOW_PAIRS`, off by default; its RTX 5080 measurement),
+  and the exact byte of flags per sun shadow tile (`LEONIDA_SUN_TILE_PACK`, on by default; its two code words).
+  Written here: the switches, the entries' comments and the tests, the GPU test of the tile byte among them.
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a
