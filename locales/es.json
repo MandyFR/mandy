@@ -474,6 +474,8 @@
         "setting.texture_upgrades_a_frame.label": "Mejoras de textura por fotograma",
         "setting.timecycle_quality.about": "Calidad de los efectos de la hora del día.",
         "setting.timecycle_quality.label": "Calidad de la hora del día",
+        "setting.trainer.about": "El menú del trainer sobre el juego (teletransporte, vehículos, las páginas de los mods Lua). Desactivado por defecto: F4 no abre nada hasta activarlo. Se aplica al instante; los mods Lua funcionan igualmente.",
+        "setting.trainer.label": "Menú del trainer (F4)",
         "setting.transfer_queues_enabled.about": "Deja al juego usar sus colas de transferencia.",
         "setting.transfer_queues_enabled.label": "Colas de transferencia",
         "setting.tree_quality.about": "Calidad de los árboles.",

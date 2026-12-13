@@ -38,7 +38,9 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 }
 
 /// For each present of an output `height` lines high: starts the menu's
-/// thread the first time, and shows, moves or hides its picture.
+/// thread the first time the settings' `trainer` option is on (one load
+/// while it is off), and shows, moves or hides its picture. What the Lua
+/// mods draw is shown whether the trainer is on or not ([`mods`]).
 pub(crate) fn present(height: u32) {
     leonida_menu::start();
     mods();

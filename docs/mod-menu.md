@@ -1,7 +1,13 @@
 # The trainer menu (F4)
 
 An in-game menu drawn by the runtime over the presented picture, against its right side. Single player only:
-nothing in it touches other players, money or anything online. Mandy's menu: its pages, backend and input thread
+nothing in it touches other players, money or anything online.
+
+It is **off by default**: F4 opens nothing, and no key or pad button is kept from the game, until the *Trainer menu
+(F4)* option is on: in the F1 menu (*HUD and stats* tab, *Menu*), in the launcher (*Game & Paths*, *In game*) or as
+`trainer = on` in `settings.ini`. Turned on in F1 while the game runs, F4 works at once, without a restart; turned
+off, the menu closes and F4 opens nothing again. The Lua mods run whether it is on or off: only their *Mods* page
+(below) is out of reach while it is off. Mandy's menu: its pages, backend and input thread
 are `crates/leonida-menu`, the game's side `apps/leonida/src/game_actions.rs`; this document is a short form of
 Mandy's `docs/mod-menu.md` (on `main`, with the history of how the title's functions and natives were found).
 
@@ -30,8 +36,9 @@ one in the trainer.
 
 | Variable | Does |
 |---|---|
-| `LEONIDA_MENU=0` | no trainer menu: no thread, nothing read, nothing drawn (on by default) |
-| `LEONIDA_MENU_OPEN=1` | the menu open on its first page from the start, for a run that cannot press F4 |
+| `LEONIDA_MENU=0` | no trainer menu whatever the `trainer` option says: no thread, nothing read, nothing drawn |
+| `LEONIDA_MENU=1` | the trainer menu on whatever the `trainer` option says (off by default) |
+| `LEONIDA_MENU_OPEN=1` | the menu on, and open on its first page from the start, for a run that cannot press F4 |
 | `LEONIDA_GAME_ACTIONS=1` | the items that need the title's own code (below) work; without it they say why not |
 | `LEONIDA_VICE_CITY=x,y,z` | the place Teleport, To Vice City goes to, in metres |
 

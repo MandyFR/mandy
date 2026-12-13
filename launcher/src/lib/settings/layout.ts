@@ -278,6 +278,8 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
       ),
       own('skipIntro', launch('skipIntro'), 'switch', { label: 'settings.paths.skipIntro.label' }),
     ]),
+    // The trainer menu (F4), off by default: the game's F1 menu shows the same option, changed while the game runs.
+    section('in_game', 'settings.paths.section.in_game', [row('trainer', setting('trainer'), 'segmented')]),
     section('appearance', 'settings.paths.section.appearance', [
       own(
         'uiSize',

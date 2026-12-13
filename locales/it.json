@@ -473,6 +473,8 @@
         "setting.texture_streaming_quality.label": "Qualità dello streaming delle texture",
         "setting.timecycle_quality.about": "Qualità degli effetti dell'ora del giorno.",
         "setting.timecycle_quality.label": "Qualità dell'ora del giorno",
+        "setting.trainer.about": "Il menu trainer sopra il gioco (teletrasporto, veicoli, le pagine delle mod Lua). Disattivato di default: F4 non apre nulla finché non è attivo. Ha effetto subito; le mod Lua funzionano comunque.",
+        "setting.trainer.label": "Menu trainer (F4)",
         "setting.transfer_queues_enabled.about": "Permette al gioco di usare le sue code di trasferimento.",
         "setting.transfer_queues_enabled.label": "Code di trasferimento",
         "setting.tree_quality.about": "Qualità degli alberi.",

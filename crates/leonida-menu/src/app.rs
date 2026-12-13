@@ -6,7 +6,7 @@
 //! second. `LEONIDA_MENU_OPEN=1` starts it open, for a test with no
 //! keyboard.
 
-use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -21,10 +21,48 @@ use crate::tree::{Leonida, MODS, SEARCH, pages_with_mods};
 /// Rows shown at once.
 pub const VISIBLE: usize = 11;
 
-/// Whether the menu is on: unless `LEONIDA_MENU=0`.
+/// The settings' `trainer` option (`leonida_game::settings`, F1, the
+/// launcher): off until it is turned on.
+static TRAINER: AtomicBool = AtomicBool::new(false);
+
+/// The settings' `trainer` option changed (or was read at the start): the
+/// menu's thread follows it from its next sample, started the first time it
+/// is on ([`start`]), and closed, keeping nothing from the title, while off.
+pub fn set_trainer(on: bool) {
+    TRAINER.store(on, Ordering::Relaxed);
+}
+
+/// What the environment fixes, over the option: `LEONIDA_MENU=0` (or `off`)
+/// turns the menu off whatever the option says, `LEONIDA_MENU=1` (or `on`)
+/// and `LEONIDA_MENU_OPEN=1` (a test with no keyboard) turn it on.
+fn forced_by(menu: Option<&std::ffi::OsStr>, open: Option<&std::ffi::OsStr>) -> Option<bool> {
+    let menu = menu.and_then(|v| v.to_str()).map(str::trim);
+    if menu.is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off")) {
+        return Some(false);
+    }
+    if menu.is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on")) || opens_at_start(open) {
+        return Some(true);
+    }
+    None
+}
+
+/// Whether the menu is on now: as the environment fixes it, else as the
+/// settings' `trainer` option says (off by default). F4 opens nothing while
+/// it is off; the Lua mods run either way (`leonida-lua`).
 pub fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LEONIDA_MENU").is_none_or(|v| v != "0"))
+    static FORCED: OnceLock<Option<bool>> = OnceLock::new();
+    let forced = *FORCED.get_or_init(|| {
+        forced_by(
+            std::env::var_os("LEONIDA_MENU").as_deref(),
+            std::env::var_os("LEONIDA_MENU_OPEN").as_deref(),
+        )
+    });
+    on_with(forced, TRAINER.load(Ordering::Relaxed))
+}
+
+/// [`enabled`] from what the environment fixes and the option.
+fn on_with(forced: Option<bool>, option: bool) -> bool {
+    forced.unwrap_or(option)
 }
 
 /// Whether the menu starts open on its first page: `LEONIDA_MENU_OPEN=1`
@@ -136,8 +174,10 @@ pub fn scale_for(height: u32) -> f32 {
     (height.max(1) as f32 / 1080.0 * knobs::MENU_SCALE.get()).max(0.25)
 }
 
-/// Starts the menu's thread (once; nothing when disabled or off Windows).
-/// The presenter calls it when it is made.
+/// Starts the menu's thread the first time the menu is on ([`enabled`]);
+/// nothing while it is off, or off Windows. The presenter calls it at each
+/// present: one load while it is off, so the option turned on in F1 starts
+/// it without a restart.
 pub fn start() {
     static STARTED: Once = Once::new();
     if !enabled() {
@@ -261,6 +301,9 @@ fn run() {
     let mut settle = Settle::default();
     loop {
         let now = Instant::now();
+        // The settings' `trainer` option turned off in F1: the menu closes
+        // and no press is acted on ([`apply`]) until it is on again.
+        let on = enabled();
         // The keyboard is read with one of our windows in front. While
         // something else of ours has the input (the F1 settings menu), the
         // presses are still followed but none is acted on, nor any until
@@ -274,13 +317,8 @@ fn run() {
             Held::default()
         };
         let held = held.union(Held::of_pad(pad));
-        let mut changed = false;
-        let acts = settle.acts(away, held);
-        for input in keys.step(held, now) {
-            if acts {
-                changed |= app.handle(input);
-            }
-        }
+        let acts = settle.acts(away || !on, held);
+        let mut changed = apply(&mut app, on, acts, keys.step(held, now));
         // Letters, digits and space typed on the search page: each press once, while the window is ours.
         let typing = focused && acts && app.menu.typing();
         for vk in typed.step(typing, crate::poll::down) {
@@ -329,6 +367,22 @@ fn run() {
         }
         std::thread::sleep(Duration::from_millis(if open { 8 } else { 16 }));
     }
+}
+
+/// One sample's presses applied to the menu: none unless `acts`
+/// ([`Settle`]), and the menu closed while it is off (`on`: [`enabled`]);
+/// whether something changed.
+fn apply(app: &mut App, on: bool, acts: bool, inputs: impl IntoIterator<Item = Input>) -> bool {
+    let mut changed = false;
+    for input in inputs {
+        if acts && on {
+            changed |= app.handle(input);
+        }
+    }
+    if !on && app.menu.is_open() {
+        changed |= app.handle(Input::Toggle);
+    }
+    changed
 }
 
 /// Whether the trainer acts on what is pressed: not while the F1 settings
@@ -447,6 +501,102 @@ mod tests {
         app.handle(Input::Toggle);
         assert!(app.menu.is_open() && app.menu.depth() == 0);
         assert_eq!(app.repaint(1.0).map(|l| l.page), Some(0));
+    }
+
+    #[test]
+    fn the_trainer_is_off_unless_its_option_or_the_environment_turns_it_on() {
+        use std::ffi::OsStr;
+        let v = |t: &'static str| Some(OsStr::new(t));
+        // Nothing in the environment: the option decides, off by default.
+        assert_eq!(forced_by(None, None), None);
+        assert!(!on_with(None, false), "off by default");
+        assert!(on_with(None, true), "the option turned on");
+        // `LEONIDA_MENU=0` is a hard stop, over the option and the test's open menu.
+        assert_eq!(forced_by(v("0"), None), Some(false));
+        assert_eq!(forced_by(v("off"), v("1")), Some(false));
+        assert!(!on_with(forced_by(v("0"), None), true));
+        // `LEONIDA_MENU=1` and `LEONIDA_MENU_OPEN=1` turn it on with the option off.
+        assert_eq!(forced_by(v("1"), None), Some(true));
+        assert_eq!(forced_by(v("ON"), None), Some(true));
+        assert_eq!(forced_by(None, v("1")), Some(true));
+        assert!(on_with(forced_by(None, v("1")), false));
+        // Anything else fixes nothing.
+        assert_eq!(forced_by(v(""), v("0")), None);
+        // As the settings give it, when the environment fixes nothing.
+        let env_free = ["LEONIDA_MENU", "LEONIDA_MENU_OPEN"]
+            .iter()
+            .all(|k| std::env::var_os(k).is_none());
+        if env_free {
+            let _one = knobs::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!enabled(), "the option's default: off");
+            set_trainer(true);
+            assert!(enabled(), "turned on in F1: on at once");
+            set_trainer(false);
+            assert!(!enabled(), "turned off again");
+        }
+    }
+
+    /// The menu's thread, as `run` samples the keys and the pads.
+    struct Thread {
+        app: App,
+        keys: Keys,
+        settle: Settle,
+        t0: Instant,
+    }
+
+    impl Thread {
+        fn new() -> Thread {
+            Thread {
+                app: App::new(Box::new(crate::font::Dots)),
+                keys: Keys::default(),
+                settle: Settle::default(),
+                t0: Instant::now(),
+            }
+        }
+
+        /// One sample of `held` at `ms`, the trainer `on` or not.
+        fn sample(&mut self, on: bool, held: Held, ms: u64) {
+            let acts = self.settle.acts(!on, held);
+            let now = self.t0 + Duration::from_millis(ms);
+            apply(&mut self.app, on, acts, self.keys.step(held, now));
+        }
+    }
+
+    #[test]
+    fn f4_opens_nothing_while_the_trainer_is_off_and_opens_it_once_on() {
+        let f4 = Held::of_keys([crate::input::VK_F4]);
+        let rb_left = Held::of_pad(crate::input::PAD_RB | crate::input::PAD_LEFT);
+        let none = Held::default();
+        // Off: F4 pressed and let go, and RB with Left on a pad: nothing opens.
+        let mut t = Thread::new();
+        for (held, ms) in [(f4, 0), (none, 100), (rb_left, 200), (none, 300)] {
+            t.sample(false, held, ms);
+        }
+        assert!(!t.app.menu.is_open(), "off: F4 opens nothing");
+        // Turned on in F1 while the game runs: the next F4 opens it.
+        t.sample(true, none, 400);
+        t.sample(true, f4, 500);
+        assert!(t.app.menu.is_open(), "on: F4 opens the menu");
+        // F4 held while it is turned on is no press until let go.
+        let mut t = Thread::new();
+        t.sample(false, f4, 0);
+        t.sample(true, f4, 100);
+        assert!(!t.app.menu.is_open(), "held from before: not a press");
+        t.sample(true, none, 200);
+        t.sample(true, f4, 300);
+        assert!(t.app.menu.is_open(), "pressed again: open");
+    }
+
+    #[test]
+    fn the_trainer_turned_off_while_open_closes_it() {
+        let mut app = App::new(Box::new(crate::font::Dots));
+        app.handle(Input::Toggle);
+        assert!(app.menu.is_open());
+        assert!(apply(&mut app, false, false, []), "closing it is a change");
+        assert!(!app.menu.is_open(), "off: the menu closes");
+        let again = apply(&mut app, false, true, [Input::Toggle]);
+        assert!(!again, "and stays closed");
+        assert!(!app.menu.is_open());
     }
 
     #[test]
