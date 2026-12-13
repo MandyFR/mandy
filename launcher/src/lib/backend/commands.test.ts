@@ -165,6 +165,19 @@ const rows: Row[] = [
     args: undefined,
   },
   {
+    method: 'selfInstallTarget',
+    run: (c) => c.selfInstallTarget('D:\\Games'),
+    command: 'self_install_target',
+    args: { dir: 'D:\\Games' },
+  },
+  {
+    method: 'selfInstall',
+    run: (c) => c.selfInstall('D:\\Games'),
+    command: 'self_install',
+    args: { dir: 'D:\\Games' },
+  },
+  { method: 'finishSelfInstall', run: (c) => c.finishSelfInstall(), command: 'finish_self_install', args: undefined },
+  {
     method: 'prepareStatus',
     run: (c) => c.prepareStatus(config),
     command: 'prepare_status',
@@ -185,7 +198,7 @@ describe('commands', () => {
   test('the table covers every command exactly once', () => {
     expect(rows.map((r) => r.command).sort()).toEqual([...COMMAND_NAMES].sort())
     expect(new Set(rows.map((r) => r.method)).size).toBe(rows.length)
-    expect(COMMAND_NAMES).toHaveLength(35)
+    expect(COMMAND_NAMES).toHaveLength(38)
   })
 
   test.each(rows)('$method sends $command with the exact arguments', async (row) => {

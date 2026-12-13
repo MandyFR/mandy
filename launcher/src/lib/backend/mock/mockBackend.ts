@@ -258,6 +258,10 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
         'C:\\Users\\Example\\Desktop\\Mandy.lnk',
         'C:\\Users\\Example\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Mandy.lnk',
       ]),
+    selfInstallTarget: (dir) =>
+      Promise.resolve({ dir: /\\mandy$/i.test(dir) ? dir : `${dir.replace(/\\$/, '')}\\Mandy`, freeBytes: 2 ** 40 }),
+    selfInstall: () => Promise.resolve(),
+    finishSelfInstall: () => Promise.resolve(null),
     fgTools: () => Promise.resolve(scenario.fgTools),
     recommend: () => Promise.resolve(null),
     prepareStatus: () => Promise.resolve({ state: scenario.prepareState }),
@@ -273,6 +277,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
     onModProgress: (h) => Promise.resolve(modBus.on(h)),
     onUpdateProgress: (h) => Promise.resolve(updateBus.on(h)),
     onLauncherStats: (h) => Promise.resolve(statsBus.on(h)),
+    onSelfInstallProgress: () => Promise.resolve(() => {}),
   }
 
   const window: WindowControls = {

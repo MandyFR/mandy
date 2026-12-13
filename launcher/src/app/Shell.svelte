@@ -11,6 +11,7 @@
   import PagePanel from './PagePanel.svelte'
   import type { Page } from './routes'
   import Scene from './Scene.svelte'
+  import SelfInstallPrompt from './SelfInstallPrompt.svelte'
   import ShortcutsPrompt from './ShortcutsPrompt.svelte'
   import TopBar from './TopBar.svelte'
 
@@ -53,6 +54,10 @@
       if (takeFirstSetupVisit()) navigate('setup')
     })
   })
+
+  // The start after an install removes the old copy (or says what to delete by hand).
+  // svelte-ignore state_referenced_locally
+  void stores.selfInstall.finish()
 
   function endIntro(): void {
     introing = false
@@ -98,8 +103,11 @@
   <PagePanel {page} {settingsTab} {introing} {uiin} />
   <TopBar {page} onnavigate={navigate} {introing} {uiin} />
   <NoticeHost />
-  <!-- The first start asks once whether to make the shortcuts, after the intro (`shortcutsAsked` in config.json). -->
-  {#if !introing && !stores.settings.config.shortcutsAsked}
+  <!-- A launcher run from where the release was unpacked installs itself first, before anything else is asked. -->
+  {#if !introing && stores.selfInstall.shown}
+    <SelfInstallPrompt />
+  {:else if !introing && !stores.settings.config.shortcutsAsked}
+    <!-- The first start asks once whether to make the shortcuts, after the intro (`shortcutsAsked` in config.json). -->
     <ShortcutsPrompt />
   {/if}
   {#if introing}
