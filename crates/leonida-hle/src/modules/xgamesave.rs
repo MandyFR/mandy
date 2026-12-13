@@ -2393,3 +2393,89 @@ fn a_refused_call_is_said() {
         assert_eq!(said(submit_result(this, &mut block)), (status, vec![]));
     }
 }
+
+/// A container as an earlier build (1.5) left it, or as an import from one
+/// copies it: a committed version holding only `manifest` and the blob
+/// files, without `blobs` and `hash`, numbered as that build numbered it.
+/// The title sees it through the provider it opens, enumerates it and reads
+/// both blobs; opening the provider leaves its files as they were, and the
+/// title's next save writes a whole new version beside it.
+#[cfg(test)]
+#[test]
+fn a_container_from_before_the_count_and_the_hash_is_seen_and_read() {
+    extern "system" fn each(info: *const ContainerInfo, seen: *mut c_void) -> bool {
+        // SAFETY: `report` passes its info and our vector, both live here.
+        let (info, seen) = unsafe { (&*info, &mut *seen.cast::<Vec<(String, String, u32, u64)>>()) };
+        // SAFETY: `report` passes NUL-terminated names that outlive the call.
+        let text = |p: *const c_char| unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned();
+        seen.push((text(info.name), text(info.display_name), info.blob_count, info.total_size));
+        true
+    }
+    // Length-prefixed strings (u32 LE), written out by hand.
+    fn old_manifest(strings: &[&str]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for s in strings {
+            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+        out
+    }
+    let saves = test_root("old-format").join("saves");
+    let config = "00000000-0000-0000-0000-0000000000ab";
+    let root = saves.join(format!("{:016X}", xuser::XUID)).join(file_name(config));
+    let (data, header) = (vec![0x5a_u8; 4096], vec![0xa5_u8; 296]);
+    let mut made = Vec::new();
+    for (name, number) in [("Story0015", 1), ("Profile", 6)] {
+        let version = container_dir(&root, name).join(format!("v{number}"));
+        std::fs::create_dir_all(&version).unwrap();
+        std::fs::write(version.join("0"), &data).unwrap();
+        std::fs::write(version.join("1"), &header).unwrap();
+        let manifest = old_manifest(&[name, name, "Data", "Header"]);
+        std::fs::write(version.join(MANIFEST), &manifest).unwrap();
+        assert!(!version.join(BLOB_COUNT).exists() && !version.join(MANIFEST_HASH).exists());
+        made.push((version, manifest));
+    }
+
+    let provider = Provider::open(&saves, Some(config)).expect("the provider opens");
+    assert_eq!(provider.root, root);
+    for (version, manifest) in &made {
+        assert_eq!(&std::fs::read(version.join(MANIFEST)).unwrap(), manifest, "{}", version.display());
+        assert_eq!(std::fs::read(version.join("0")).unwrap(), data);
+    }
+
+    let mut seen: Vec<(String, String, u32, u64)> = Vec::new();
+    report(&provider.root, |_| true, (&raw mut seen).cast(), each);
+    let size = (data.len() + header.len()) as u64;
+    assert_eq!(
+        seen,
+        [
+            ("Profile".to_owned(), "Profile".to_owned(), 2, size),
+            ("Story0015".to_owned(), "Story0015".to_owned(), 2, size),
+        ]
+    );
+    let mut one: Vec<(String, String, u32, u64)> = Vec::new();
+    report(&provider.root, |n| n == "Story0015", (&raw mut one).cast(), each);
+    assert_eq!(one.len(), 1);
+
+    let story = provider.container("Story0015");
+    let blobs = read(&story, None).expect("both blobs are read");
+    assert_eq!(blobs, [("Data".to_owned(), data.clone()), ("Header".to_owned(), header.clone())]);
+    let header_only = read(&story, Some(vec!["Header".to_owned()])).unwrap();
+    assert_eq!(header_only, [("Header".to_owned(), header.clone())]);
+
+    // The next save: a whole version with the count and the hash, the old
+    // version pruned only once the new one is there.
+    let update = Update {
+        name: "Story0015".into(),
+        dir: story.dir.clone(),
+        display: None,
+        changes: vec![("Data".into(), Some(vec![7; 16]))],
+    };
+    assert_eq!(update.submit(), S_OK);
+    let now = story.dir.join("v2");
+    assert!(now.join(BLOB_COUNT).is_file() && now.join(MANIFEST_HASH).is_file());
+    let blobs = read(&story, None).unwrap();
+    assert_eq!(blobs, [("Data".to_owned(), vec![7; 16]), ("Header".to_owned(), header)]);
+    assert!(!story.dir.join("v1").exists());
+    let _ = std::fs::remove_dir_all(saves.parent().unwrap());
+}
