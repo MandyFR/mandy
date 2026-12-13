@@ -400,6 +400,8 @@ async fn install_update(
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("mandy-releases", "https://git.leonida.now/leonida/mandy/releases"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
+    // The licence Intel's XeSS DLLs (the `xess` runtime) are under.
+    ("xess-license", "https://github.com/intel/xess/blob/v3.0.2/LICENSE.txt"),
 ];
 
 /// The folder `leonida.exe` runs from (its runtimes, the MFG ini), or the

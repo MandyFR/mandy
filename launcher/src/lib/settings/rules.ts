@@ -164,7 +164,47 @@ export function runtimeNeeded(id: string, hardware: Pick<Hardware, 'gpu'> | null
  * uses (`runtimeNeeded`). A package on disk (Verified, or Installed with other files) is not touched.
  */
 export function autoInstallIds(packages: Package[], hardware: Pick<Hardware, 'gpu'> | null | undefined): string[] {
-  return packages.filter((p) => p.status === 'Missing' && runtimeNeeded(p.id, hardware)).map((p) => p.id)
+  return packages
+    .filter((p) => p.status === 'Missing' && !p.onRequest && runtimeNeeded(p.id, hardware))
+    .map((p) => p.id)
+}
+
+/**
+ * A package installed only on request (Intel's XeSS, fetched when the player picks XeFG) that is not on disk: nothing
+ * installs it by itself and PC SETUP does not count it as missing. Once on disk it is checked like the others.
+ */
+export function optionalAndMissing(pkg: Pick<Package, 'onRequest' | 'status'>): boolean {
+  return !!pkg.onRequest && pkg.status === 'Missing'
+}
+
+/** An Intel card by its name (Arc, Iris Xe...); no name yet is not Intel. */
+export function isIntelGpu(hardware: Pick<Hardware, 'gpu'> | null | undefined): boolean {
+  return !!hardware?.gpu && /\bintel\b|\barc\b/i.test(hardware.gpu)
+}
+
+/** XeFG (Intel XeSS frame generation) is the frame generator, on a card where Intel's SDK makes 2× only (not Intel). */
+export function xefgTwoTimesOnly(values: Values, hardware: Pick<Hardware, 'gpu'> | null | undefined): boolean {
+  return settingValue(values, 'frame_generator') === 'xefg' && !isIntelGpu(hardware)
+}
+
+/** A frame generation choice past 2× (3x, 4x...), which XeFG off Intel cards does not make. */
+export function pastTwoTimes(value: string): boolean {
+  const m = /^(\d+)x$/i.exec(value)
+  return !!m && Number(m[1]) > 2
+}
+
+/**
+ * What else a game setting's change writes for XeFG, as the game's own menu does: XeFG picked off an Intel card while
+ * frame generation is past 2× brings it to 2×. Empty when there is nothing to change.
+ */
+export function xefgWrites(
+  key: string,
+  value: string,
+  values: Values,
+  hardware: Pick<Hardware, 'gpu'> | null | undefined,
+): { key: string; value: string }[] {
+  if (key !== 'frame_generator' || value !== 'xefg' || isIntelGpu(hardware)) return []
+  return pastTwoTimes(settingValue(values, 'frame_generation')) ? [{ key: 'frame_generation', value: '2x' }] : []
 }
 
 /**

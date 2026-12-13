@@ -8,6 +8,7 @@
   "FSR upscaling and universal 2× frame generation for any Direct3D 12 GPU.": "Upscaling FSR y generación de fotogramas 2× universal para cualquier GPU Direct3D 12.",
   "Hardware INT8 Tensor Core acceleration for DLSS SR & Ray Reconstruction on GeForce RTX 20/30 (sdli1995/dlssg_for_sm86).": "Aceleración INT8 por hardware con los Tensor Cores para DLSS SR y Ray Reconstruction en GeForce RTX 20/30 (sdli1995/dlssg_for_sm86).",
   "High performance": "Alto rendimiento",
+  "Intel XeSS frame generation with XeLL (libxess_fg.dll, libxell.dll), from Intel's release: 2× on NVIDIA and AMD, up to 4× on Intel Arc. Downloaded only when XeFG is the frame generator; under Intel's licence (LICENSE.txt).": "Generación de fotogramas Intel XeSS con XeLL (libxess_fg.dll, libxell.dll), de la publicación de Intel: 2× en NVIDIA y AMD, hasta 4× en Intel Arc. Solo se descarga cuando XeFG es el generador de fotogramas; bajo la licencia de Intel (LICENSE.txt).",
   "Microsoft’s Direct3D 12 runtime.": "El runtime Direct3D 12 de Microsoft.",
   "NVIDIA": "NVIDIA",
   "Native DLSS frame generation and Reflex (RTX 40/50 native; RTX 20/30 with MFG-Unlocker).": "Generación de fotogramas DLSS nativa y Reflex (nativo en RTX 40/50; RTX 20/30 con MFG-Unlocker).",

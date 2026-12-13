@@ -326,7 +326,7 @@
         "setting.first_person.label": "第一人称视角",
         "setting.frame_generation.about": "在游戏帧之间生成 1 到 3 帧（2x 到 4x，FSR 固定生成 1 帧）。需开启 DLSS 或 FSR 超分。",
         "setting.frame_generation.label": "帧生成",
-        "setting.frame_generator.about": "选择生成中间帧的技术：NVIDIA DLSS 帧生成或 AMD FSR。两者可与任意超分搭配。",
+        "setting.frame_generator.about": "选择生成中间帧的技术：NVIDIA DLSS 帧生成或 AMD FSR。两者可与任意超分搭配。XeFG：Intel XeSS 帧生成（其 DLL 放在 leonida.exe 旁的 xess 文件夹中；启动时选择；NVIDIA 和 AMD 显卡为 2x，Intel Arc 最高 4x）。",
         "setting.frame_generator.label": "帧生成器",
         "setting.frame_rate.about": "游戏目标每秒帧数：决定请求的帧间隔与游戏时钟最小步长。",
         "setting.frame_rate.label": "帧率上限",
@@ -532,6 +532,7 @@
         "status.not_readied": "尚未就绪",
         "status.not_there": "不可用：{0}。",
         "status.reflex_next_frame": "将在游戏下一帧提交给驱动。",
+        "status.reflex_paused_xefg": "XeSS 帧生成使用 Intel XeLL 时暂停。",
         "status.reflex_refused": "驱动拒绝了此模式。",
         "status.sharpen_fsr": "使用 FSR 自带锐化（RCAS）。",
         "status.sharpen_mode_hdr": "线性 HDR",
@@ -543,6 +544,12 @@
         "status.taken_next_start": "将在下次启动时生效。",
         "status.texture_drop_inactive": "未生效：当前版本未接管游戏的纹理分级选择",
         "status.upscaler_missing": "{0} 不可用：{1}。",
-        "status.waits_frame_reset": "等待游戏帧重置。"
+        "status.waits_frame_reset": "等待游戏帧重置。",
+        "status.xefg_active": "Intel XeSS {0} 帧生成：{1}x（启动时选择）。",
+        "status.xefg_capped": "请求 {0}x；此显卡获得 {1}x（3x 和 4x 需要 Intel Arc 显卡）。",
+        "status.xefg_next_start": "XeSS 帧生成在启动时选择：重启游戏后生效。",
+        "status.xefg_not_there": "XeSS 帧生成未启动：{0}。不会生成帧。",
+        "status.xefg_optiscaler": "leonida.exe 旁有 OptiScaler：已跳过原生 XeSS 帧生成。",
+        "status.xefg_waiting": "Intel XeSS 帧生成已开启（启动时选择），正在等待图层超分的帧。"
     }
 }

@@ -341,6 +341,9 @@ fn note_fg_tools() {
                 ini = opti.ini.is_some(),
                 "OptiScaler found next to leonida.exe (not part of leonida; docs/frame-generation.md)"
             );
+            // Its own swap chain proxy and XeFG route stay as they are: the
+            // native XeSS frame generation steps aside (said when asked for).
+            leonida_gpu::xefg::optiscaler_found();
         }
         let streamline = leonida_hle::slfg::find_runtime();
         plan = crate::fgtools::plan(
