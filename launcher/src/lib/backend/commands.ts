@@ -52,6 +52,7 @@ export const COMMAND_NAMES: readonly string[] = [
   'runtime_status',
   'install_runtimes',
   'import_runtime',
+  'remove_runtime',
   'mods_status',
   'install_mod',
   'remove_mod',
@@ -90,6 +91,8 @@ export interface Commands {
   /** `id` null installs every package. */
   installRuntimes(leonidaExe: string, id: string | null): Promise<Package[]>
   importRuntime(leonidaExe: string, id: string, files: string[]): Promise<Package[]>
+  /** Removes a package installed only on request (NVIDIA's DLSS 5 DLL): its files, and its folder when left empty. */
+  removeRuntime(leonidaExe: string, id: string): Promise<Package[]>
   /** The catalogue's mods and their state in the mods folder of this leonida.exe. */
   modsStatus(leonidaExe: string): Promise<ModsReport>
   /** Installs, updates or repairs a mod: its files are downloaded now and checked against the catalogue. */
@@ -145,6 +148,7 @@ export function createCommands(invoke: InvokeFn): Commands {
     runtimeStatus: (leonidaExe) => call('runtime_status', { leonidaExe }),
     installRuntimes: (leonidaExe, id) => call('install_runtimes', { leonidaExe, id }),
     importRuntime: (leonidaExe, id, files) => call('import_runtime', { leonidaExe, id, files }),
+    removeRuntime: (leonidaExe, id) => call('remove_runtime', { leonidaExe, id }),
     modsStatus: (leonidaExe) => call('mods_status', { leonidaExe }),
     installMod: (leonidaExe, id) => call('install_mod', { leonidaExe, id }),
     removeMod: (leonidaExe, id) => call('remove_mod', { leonidaExe, id }),

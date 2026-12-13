@@ -8,7 +8,8 @@ import type { Notify } from './notify'
 import { messageOf } from '../util'
 
 export interface RuntimesDeps {
-  commands: Pick<Commands, 'runtimeStatus' | 'installRuntimes' | 'importRuntime'>
+  commands: Pick<Commands, 'runtimeStatus' | 'installRuntimes' | 'importRuntime'> &
+    Partial<Pick<Commands, 'removeRuntime'>>
   events: Pick<Events, 'onRuntimeProgress'>
   dialogs: Pick<Dialogs, 'pickFiles' | 'pickFolder'>
   config: () => Config
@@ -151,6 +152,18 @@ export class RuntimesStore {
     await this.installMany(autoInstallIds(this.#packages, hardware))
   }
 
+  /** Removes a package installed only on request (NVIDIA's DLSS 5 DLL): its files, and its folder when left empty. */
+  async remove(id: string): Promise<void> {
+    const removeRuntime = this.#deps.commands.removeRuntime
+    if (!removeRuntime) return
+    await this.#run(
+      async (leonidaExe) => {
+        this.#packages = await removeRuntime(leonidaExe, id)
+      },
+      { done: 'runtimes.notice.removed', failed: 'runtimes.notice.remove_failed' },
+    )
+  }
+
   /** Asks for the files of a package (a DLL, a zip or a nupkg), then has the backend verify and copy them. */
   async importFiles(id: string): Promise<void> {
     if (this.#busy || this.#picking || this.#deps.processActive() || !this.#deps.config().paths.leonidaExe) return
@@ -207,8 +220,12 @@ export class RuntimesStore {
   async #run(
     work: (leonidaExe: string) => Promise<void>,
     notices: {
-      done: 'runtimes.notice.installed' | 'runtimes.notice.all_installed' | 'runtimes.notice.imported'
-      failed: 'runtimes.notice.install_failed' | 'runtimes.notice.import_failed'
+      done:
+        | 'runtimes.notice.installed'
+        | 'runtimes.notice.all_installed'
+        | 'runtimes.notice.imported'
+        | 'runtimes.notice.removed'
+      failed: 'runtimes.notice.install_failed' | 'runtimes.notice.import_failed' | 'runtimes.notice.remove_failed'
     },
   ): Promise<void> {
     const leonidaExe = this.#deps.config().paths.leonidaExe

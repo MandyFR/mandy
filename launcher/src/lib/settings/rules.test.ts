@@ -20,6 +20,8 @@ import {
   xefgTwoTimesOnly,
   xefgWrites,
   type RuleState,
+  dlssNrWithFrameGeneration,
+  isRtx50,
 } from './rules'
 
 const defaultLaunch: LaunchOptions = {
@@ -40,6 +42,8 @@ const defaultLaunch: LaunchOptions = {
   dstorageCacheGb: null,
   useMfgUnlocker: false,
   mfgUnlocker: '',
+  dlssNr: false,
+  dlssNrStrength: 'default',
   displayMode: 'default',
   hdr: 'default',
   advanced: '',
@@ -528,5 +532,36 @@ describe('XeFG (Intel XeSS frame generation)', () => {
     expect(xefgWrites('frame_generator', 'dlss', { frame_generation: '4x' }, nvidia)).toEqual([])
     expect(xefgWrites('frame_generator', 'xefg', { frame_generation: '4x' }, card('Intel(R) Arc(TM) A770'))).toEqual([])
     expect(xefgWrites('frame_generation', '4x', { frame_generator: 'xefg' }, nvidia)).toEqual([])
+  })
+})
+
+describe('DLSS 5 (Neural Rendering)', () => {
+  const card = (name: string | null) => ({ gpu: name })
+  test.each([
+    ['NVIDIA GeForce RTX 5090', true],
+    ['NVIDIA GeForce RTX 5080', true],
+    ['NVIDIA GeForce RTX 5070 Ti', true],
+    ['NVIDIA GeForce RTX 5060 Laptop GPU', true],
+    ['NVIDIA GeForce RTX 5050', true],
+    ['NVIDIA GeForce RTX 4090', false],
+    ['NVIDIA GeForce RTX 3050', false],
+    ['NVIDIA GeForce RTX 2080 Ti', false],
+    ['AMD Radeon RX 9070 XT', false],
+    ['Intel(R) Arc(TM) B580 Graphics', false],
+    [null, false],
+  ])('%s is an RTX 50: %s', (name, want) => {
+    expect(isRtx50(card(name))).toBe(want)
+  })
+
+  test('off by default', () => {
+    expect(defaultLaunch.dlssNr).toBe(false)
+    expect(defaultLaunch.dlssNrStrength).toBe('default')
+  })
+
+  test('the frame generation warning holds only with both on', () => {
+    expect(dlssNrWithFrameGeneration({ dlssNr: true }, { frame_generation: '2x' })).toBe(true)
+    expect(dlssNrWithFrameGeneration({ dlssNr: true }, { frame_generation: 'off' })).toBe(false)
+    expect(dlssNrWithFrameGeneration({ dlssNr: true }, {})).toBe(false)
+    expect(dlssNrWithFrameGeneration({ dlssNr: false }, { frame_generation: '4x' })).toBe(false)
   })
 })

@@ -18,6 +18,7 @@
   import SettingsNav from './SettingsNav.svelte'
   import UntestedFold from './UntestedFold.svelte'
   import UpscalingCallout from './UpscalingCallout.svelte'
+  import DlssNrSection from './DlssNrSection.svelte'
   import { provideTouch } from './saveContext'
   import { SETTINGS_TABS, TAB_LABEL } from './tabs'
 
@@ -180,6 +181,10 @@
             {#each section.rows as row (row.id)}
               <SettingRow {row} {ctx} />
             {/each}
+            {#if tab === 'upscaling' && section.id === 'upscaling'}
+              <!-- DLSS 5 (Neural Rendering) works over DLSS upscaling: right after it, GeForce RTX 50 only. -->
+              <DlssNrSection />
+            {/if}
           </div>
         {/each}
         {#if tab === 'advanced'}

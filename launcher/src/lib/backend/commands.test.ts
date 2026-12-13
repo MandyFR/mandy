@@ -95,6 +95,12 @@ const rows: Row[] = [
     args: { leonidaExe: 'exe', id: 'dlss', files: ['a.zip'] },
   },
   {
+    method: 'removeRuntime',
+    run: (c) => c.removeRuntime('exe', 'dlss-nr'),
+    command: 'remove_runtime',
+    args: { leonidaExe: 'exe', id: 'dlss-nr' },
+  },
+  {
     method: 'modsStatus',
     run: (c) => c.modsStatus('exe'),
     command: 'mods_status',
@@ -173,7 +179,7 @@ describe('commands', () => {
   test('the table covers every command exactly once', () => {
     expect(rows.map((r) => r.command).sort()).toEqual([...COMMAND_NAMES].sort())
     expect(new Set(rows.map((r) => r.method)).size).toBe(rows.length)
-    expect(COMMAND_NAMES).toHaveLength(33)
+    expect(COMMAND_NAMES).toHaveLength(34)
   })
 
   test.each(rows)('$method sends $command with the exact arguments', async (row) => {

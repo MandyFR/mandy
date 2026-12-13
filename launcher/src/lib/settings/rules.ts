@@ -127,6 +127,19 @@ export function isRtx20or30(hardware: Pick<Hardware, 'gpu'> | null | undefined):
   return !!hardware?.gpu && /rtx\s*(20|30)\d0/i.test(hardware.gpu)
 }
 
+/**
+ * A GeForce RTX 50 card by its name (RTX 5050 to 5090, desktop or laptop): the only cards DLSS 5 (Neural Rendering) runs
+ * on. No name yet is not one.
+ */
+export function isRtx50(hardware: Pick<Hardware, 'gpu'> | null | undefined): boolean {
+  return !!hardware?.gpu && /\brtx\s*50[5-9]0\b/i.test(hardware.gpu)
+}
+
+/** DLSS 5 (Neural Rendering) is turned on while frame generation is too: a pairing not tested yet (a warning, nothing blocked). */
+export function dlssNrWithFrameGeneration(launch: Pick<LaunchOptions, 'dlssNr'>, values: Values): boolean {
+  return launch.dlssNr && !['default', 'off'].includes(settingValue(values, 'frame_generation'))
+}
+
 /** What turning the MFG Unlocker on or off writes: the option itself and the game settings that go with it. */
 export interface MfgUnlockerWrites {
   useMfgUnlocker: boolean

@@ -211,6 +211,14 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
       )
       return Promise.resolve(packages)
     },
+    removeRuntime: (_exe, id) => {
+      packages = packages.map((p) =>
+        p.id === id
+          ? { ...p, status: 'Missing', missing: p.missing.length > 0 ? p.missing : [p.id], mismatched: [] }
+          : p,
+      )
+      return Promise.resolve(packages)
+    },
     importRuntime: (_exe, id) => {
       packages = packages.map((p) => (p.id === id ? { ...p, status: 'Verified', missing: [], mismatched: [] } : p))
       return Promise.resolve(packages)

@@ -216,6 +216,29 @@ fn resolve_runtime_dir(root: &Path, game_dir: &Path, subdir: &str, marker: &str)
         .find(|dir| dir.join(marker).is_file())
 }
 
+/// What PLAY says to the game for DLSS 5 (Neural Rendering): nothing while it is off; on, LEONIDA_DLSS_NR=1 and the
+/// folder of `nvngx_dlssnr.dll` (the `dlss-nr` runtime's `dlssnr\`), and at "strong" the four strengths at 1.
+fn dlss_nr_env(root: &Path, game_dir: &Path, launch: &config::LaunchOptions) -> Vec<(&'static str, std::ffi::OsString)> {
+    if !launch.dlss_nr {
+        return Vec::new();
+    }
+    let dir = resolve_runtime_dir(root, game_dir, "dlssnr", "nvngx_dlssnr.dll").unwrap_or_else(|| root.join("dlssnr"));
+    // Always an absolute path: a relative one would depend on the game's working folder.
+    let dir = std::path::absolute(&dir).unwrap_or(dir);
+    let mut env = vec![("LEONIDA_DLSS_NR", "1".into()), ("LEONIDA_DLSS_NR_DIR", dir.into_os_string())];
+    if launch.dlss_nr_strength == "strong" {
+        for name in [
+            "LEONIDA_DLSS_NR_INTENSITY",
+            "LEONIDA_DLSS_NR_TONE",
+            "LEONIDA_DLSS_NR_STRUCTURE",
+            "LEONIDA_DLSS_NR_SKIN",
+        ] {
+            env.push((name, "1".into()));
+        }
+    }
+    env
+}
+
 fn resolve_mfg_unlocker(
     root: &Path,
     game_dir: &Path,
@@ -465,6 +488,11 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     }
     if launch.dlss_preset != DEFAULT {
         child.env("LEONIDA_DLSS_PRESET", &launch.dlss_preset);
+    }
+    // DLSS 5 (Neural Rendering): only when the player turned it on (the game's default is off); NVIDIA's DLL from the
+    // `dlss-nr` runtime (`dlssnr\`).
+    for (name, value) in dlss_nr_env(root, &paths.game_dir, launch) {
+        child.env(name, value);
     }
     if launch.dlss_int8 != "off" {
         let dir = resolve_runtime_dir(root, &paths.game_dir, "dlss-int8", "dlssg_sm86.dll")
@@ -3123,6 +3151,55 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
                 "--", "-skipToIIS",
             ]
         );
+    }
+
+    /// DLSS 5 (Neural Rendering) reaches the game only when it is on: its switch, the DLL's folder, and the four
+    /// strengths at 1 for "strong" only.
+    #[test]
+    fn dlss_nr_is_passed_only_when_on() {
+        const STRENGTHS: [&str; 4] =
+            ["LEONIDA_DLSS_NR_INTENSITY", "LEONIDA_DLSS_NR_TONE", "LEONIDA_DLSS_NR_STRUCTURE", "LEONIDA_DLSS_NR_SKIN"];
+        let temp = tempfile::tempdir().unwrap();
+        let (root, _, _, mut config) = fixture(temp.path());
+        // Off by default: nothing of it is passed.
+        assert!(!config.launch.dlss_nr);
+        assert_eq!(config.launch.dlss_nr_strength, "default");
+        config.launch.dlss_nr_strength = "strong".into();
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        for name in ["LEONIDA_DLSS_NR", "LEONIDA_DLSS_NR_DIR"].into_iter().chain(STRENGTHS) {
+            assert_eq!(env_value(&child, name), None, "{name}");
+        }
+
+        config.launch.dlss_nr = true;
+        config.launch.dlss_nr_strength = "default".into();
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert_eq!(env_value(&child, "LEONIDA_DLSS_NR").as_deref(), Some("1"));
+        assert_eq!(
+            env_value(&child, "LEONIDA_DLSS_NR_DIR"),
+            Some(root.join("dlssnr").to_string_lossy().into_owned())
+        );
+        // Absolute, even for a leonida.exe named by a relative path.
+        let relative = Path::new("relative-root");
+        let env = dlss_nr_env(relative, Path::new("game"), &config.launch);
+        let dir = PathBuf::from(&env[1].1);
+        assert_eq!(env[1].0, "LEONIDA_DLSS_NR_DIR");
+        assert!(dir.is_absolute(), "{}", dir.display());
+        assert!(dir.ends_with("relative-root/dlssnr"), "{}", dir.display());
+        for name in STRENGTHS {
+            assert_eq!(env_value(&child, name), None, "{name}");
+        }
+
+        config.launch.dlss_nr_strength = "strong".into();
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        for name in STRENGTHS {
+            assert_eq!(env_value(&child, name).as_deref(), Some("1"), "{name}");
+        }
+        // The shader step is not told.
+        let shaders = prepare_command(&config, &root, Kind::Shaders).unwrap();
+        assert_eq!(env_value(&shaders, "LEONIDA_DLSS_NR"), None);
+        // Another strength is refused.
+        config.launch.dlss_nr_strength = "max".into();
+        assert!(config.validate().is_err());
     }
 
     #[test]

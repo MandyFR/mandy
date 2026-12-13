@@ -291,6 +291,21 @@ async fn import_runtime(
     .map_err(|error| error.to_string())?
 }
 
+/// Removes a runtime package installed only on request (NVIDIA's DLSS 5 DLL, Intel's XeSS): `runtimes::remove`.
+#[tauri::command]
+async fn remove_runtime(
+    state: State<'_, Launcher>,
+    leonida_exe: PathBuf,
+    id: String,
+) -> Reply<Vec<runtimes::Status>> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply(runtime_operation(&state, &leonida_exe, |root| runtimes::remove(root, &id)))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// The mods folder of this leonida.exe (`mods::mods_dir`).
 fn mods_folder(exe: &Path) -> Result<PathBuf> {
     Ok(mods::mods_dir(&process::runtime_dir(exe)?))
@@ -402,6 +417,8 @@ const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
     // The licence Intel's XeSS DLLs (the `xess` runtime) are under.
     ("xess-license", "https://github.com/intel/xess/blob/v3.0.2/LICENSE.txt"),
+    // NVIDIA's RTX Remix 1.6.1 release, where the `dlss-nr` runtime takes nvngx_dlssnr.dll from.
+    ("dlssnr-source", "https://github.com/NVIDIAGameWorks/rtx-remix/releases/tag/remix-1.6.1"),
 ];
 
 /// The folder `leonida.exe` runs from (its runtimes, the MFG ini), or the
@@ -695,6 +712,7 @@ fn main() {
             runtime_status,
             install_runtimes,
             import_runtime,
+            remove_runtime,
             mods_status,
             install_mod,
             remove_mod,

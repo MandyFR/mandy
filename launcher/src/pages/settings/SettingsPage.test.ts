@@ -895,6 +895,98 @@ describe('XeFG (Intel XeSS frame generation)', () => {
   })
 })
 
+describe('DLSS 5 (Neural Rendering)', () => {
+  const nr = (status: 'Missing' | 'Installed' | 'Verified') => ({
+    id: 'dlss-nr',
+    title: 'NVIDIA DLSS 5 Neural Rendering',
+    detail: '',
+    folder: 'dlssnr',
+    status,
+    missing: status === 'Missing' ? ['nvngx_dlssnr.dll'] : [],
+    mismatched: status === 'Installed' ? ['nvngx_dlssnr.dll'] : [],
+    onRequest: true,
+    license: null,
+  })
+  const openNr = (gpu: string, status: 'Missing' | 'Installed' | 'Verified' = 'Missing', values = {}) =>
+    open({
+      tab: /^Upscaling/,
+      gpu,
+      values,
+      commands: {
+        runtimeStatus: async () => [nr(status)],
+        installRuntimes: async () => [nr('Verified')],
+        removeRuntime: async () => [nr('Missing')],
+      },
+    })
+
+  test.each(['NVIDIA GeForce RTX 4090', 'NVIDIA GeForce RTX 3090', 'AMD Radeon RX 7900 XTX'])(
+    'hidden on a card that is not a GeForce RTX 50 (%s)',
+    async (gpu) => {
+      await openNr(gpu)
+      await waitFor(() => expect(stores.runtimes.checked).toBe(true))
+      expect(screen.getByRole('heading', { name: 'Upscaling' })).toBeInTheDocument()
+      expect(screen.queryByTestId('dlss-nr-section')).not.toBeInTheDocument()
+      expect(screen.queryByRole('switch', { name: 'DLSS 5 (Neural Rendering)' })).not.toBeInTheDocument()
+    },
+  )
+
+  test('offered on an RTX 50, off by default, with its cost and no download until the click', async () => {
+    await openNr('NVIDIA GeForce RTX 5090')
+    const section = await screen.findByTestId('dlss-nr-section')
+    expect(stores.settings.config.launch.dlssNr).toBe(false)
+    expect(stores.settings.config.launch.dlssNrStrength).toBe('default')
+    expect(
+      within(section).getByText(/About 3\.4 ms per frame on an RTX 5090 in 4K, and about 1 GB/),
+    ).toBeInTheDocument()
+    expect(within(section).getByText(/Not tested with frame generation yet/)).toBeInTheDocument()
+    expect(within(section).getByText(/557 MB to download, 254 MB kept/)).toBeInTheDocument()
+    expect(
+      within(section).getByText(/taken from NVIDIA's RTX Remix 1\.6\.1 release; we do not redistribute it/),
+    ).toBeInTheDocument()
+    await waitFor(() => expect(stores.runtimes.checked).toBe(true))
+    expect(handle.calls.installRuntimes ?? []).toHaveLength(0)
+    // The strength waits for the switch.
+    expect(section.querySelector('[data-row="dlssNrStrength"]')).toHaveAttribute('data-dimmed', 'true')
+
+    const user = userEvent.setup()
+    await user.click(within(section).getByRole('switch', { name: 'DLSS 5 (Neural Rendering)' }))
+    expect(stores.settings.config.launch.dlssNr).toBe(true)
+    await user.click(within(section).getByRole('radio', { name: 'Strong' }))
+    expect(stores.settings.config.launch.dlssNrStrength).toBe('strong')
+
+    await user.click(within(section).getByRole('button', { name: 'Download (557 MB)' }))
+    await waitFor(() => expect(handle.calls.installRuntimes).toHaveLength(1))
+    expect(handle.calls.installRuntimes![0]![1]).toBe('dlss-nr')
+    await user.click(within(section).getByRole('button', { name: "NVIDIA's release" }))
+    await waitFor(() => expect(handle.calls.openLink).toEqual([['dlssnr-source']]))
+  })
+
+  test('once installed: verified, with a button that removes it', async () => {
+    await openNr('NVIDIA GeForce RTX 5070 Ti Laptop GPU', 'Verified')
+    const section = await screen.findByTestId('dlss-nr-section')
+    await waitFor(() =>
+      expect(within(section).getByText("NVIDIA's DLSS 5 DLL is installed and verified.")).toBeInTheDocument(),
+    )
+    expect(within(section).queryByRole('button', { name: 'Download (557 MB)' })).not.toBeInTheDocument()
+    const user = userEvent.setup()
+    await user.click(within(section).getByRole('button', { name: 'Remove' }))
+    await waitFor(() => expect(handle.calls.removeRuntime).toEqual([[expect.any(String), 'dlss-nr']]))
+    await waitFor(() => expect(within(section).getByRole('button', { name: 'Download (557 MB)' })).toBeInTheDocument())
+  })
+
+  test('a warning, nothing blocked, while frame generation is on too', async () => {
+    await openNr('NVIDIA GeForce RTX 5080', 'Verified', { frame_generation: '2x' })
+    const section = await screen.findByTestId('dlss-nr-section')
+    expect(within(section).queryByTestId('dlss-nr-fg-warning')).not.toBeInTheDocument()
+    const user = userEvent.setup()
+    await user.click(within(section).getByRole('switch', { name: 'DLSS 5 (Neural Rendering)' }))
+    expect(within(section).getByTestId('dlss-nr-fg-warning')).toHaveTextContent(
+      'DLSS 5 has not been tested with frame generation yet',
+    )
+    expect(stores.settings.config.launch.dlssNr).toBe(true)
+  })
+})
+
 describe('Driver and cache', () => {
   test('Clear shader cache: the first click arms it, and it disarms after 5 s', async () => {
     await open({ tab: /^Game/ })
