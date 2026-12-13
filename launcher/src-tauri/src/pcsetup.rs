@@ -326,7 +326,7 @@ fn check_gpu(facts: &Facts) -> Check {
             "gpu",
             title,
             Status::Warn,
-            format!("{vram}. Mandy is tuned and tested on NVIDIA only; AMD cards often crash in the shader compiler. Mandy has a separate AMD build."),
+            format!("{vram}. Mandy is tuned and tested on NVIDIA only; Mandy 2 does not support AMD Radeon cards yet (the game often stops when the world starts to draw)."),
         )
         .fix("Open Mandy releases", false, false),
         _ => Check::new("gpu", title, Status::Warn, format!("{vram}. Mandy is tuned and tested on NVIDIA only.")),
