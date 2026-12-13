@@ -55,6 +55,46 @@ export interface Config {
    * older config without it reads false (asked once).
    */
   shortcutsAsked: boolean
+  /**
+   * The folder Mandy installed itself in when the player chose one (`selfinstall.rs`); empty or absent: the default
+   * folder, or not installed yet.
+   */
+  installDir?: string
+}
+
+/**
+ * The first start's install decision: `offer` shows the install box (`copy` the release files beside the exe, or
+ * `download` this version's release for the standalone exe), `extractZip` says to extract the zip first.
+ */
+export interface SelfInstallStatus {
+  state: 'installed' | 'offer' | 'extractZip' | 'skip'
+  mode: 'copy' | 'download' | null
+  /** `Mandy` on the system drive (`C:\\Mandy`). */
+  defaultDir: string
+  currentDir: string
+  /** The fixed drives and their free space (the box's quick choices). */
+  drives?: SelfInstallDrive[]
+  /** Under this many free bytes on the program's drive the box warns (without blocking). */
+  lowSpaceBytes?: number
+}
+
+export interface SelfInstallDrive {
+  /** `C:\\`. */
+  root: string
+  freeBytes: number
+  totalBytes: number
+}
+
+/** Where an install in a chosen place goes (`<place>\\Mandy`) and the free space on its drive. */
+export interface SelfInstallTarget {
+  dir: string
+  freeBytes: number | null
+}
+
+/** The installed launcher's first start: where it is, and the old copy it could not remove (null: all removed). */
+export interface SelfInstallDone {
+  installedDir: string
+  leftover: string | null
 }
 
 export interface Definition {
@@ -74,6 +114,8 @@ export interface Bootstrap {
   defaultLaunch: LaunchOptions
   definitions: Definition[]
   notice: string | null
+  /** Absent (an older backend, the tests' fixtures): installed. */
+  selfInstall?: SelfInstallStatus
 }
 
 export interface UpdateInfo {

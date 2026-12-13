@@ -16,6 +16,7 @@ import { RecommendStore } from './recommend.svelte'
 import { RunStore } from './run.svelte'
 import { RuntimesStore } from './runtimes.svelte'
 import { SavesStore } from './saves.svelte'
+import { SelfInstallStore } from './selfInstall.svelte'
 import { SessionClock } from './session.svelte'
 import { SettingsStore } from './settings.svelte'
 import { SetupStore } from './setup.svelte'
@@ -31,6 +32,8 @@ export interface Stores {
   /** The Mods page: the catalogue and the mods folder. */
   mods: ModsStore
   saves: SavesStore
+  /** The first start's install in Mandy's own folder (the box before anything else). */
+  selfInstall: SelfInstallStore
   prepare: PrepareStore
   update: UpdateStore
   fgTools: FgToolsStore
@@ -148,6 +151,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     runtimes,
     mods,
     saves: new SavesStore({ commands, dataDir: () => settings.config.paths.dataDir }),
+    selfInstall: new SelfInstallStore({ commands, dialogs, events, notify }, boot.selfInstall),
     prepare,
     update,
     fgTools: new FgToolsStore({ commands, config }),

@@ -8,6 +8,7 @@ mod mods;
 mod pcsetup;
 mod process;
 mod runtimes;
+mod selfinstall;
 mod settings;
 mod shortcuts;
 mod stats;
@@ -56,6 +57,8 @@ struct Bootstrap {
     default_launch: LaunchOptions,
     definitions: Vec<settings::Definition>,
     notice: Option<String>,
+    /// Whether the first start offers to install Mandy in its own folder (`selfinstall.rs`).
+    self_install: selfinstall::Status,
 }
 
 #[tauri::command]
@@ -64,7 +67,9 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         Ok(config) => (config, None),
         Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
     };
+    let self_install = self_install_status(&config);
     Bootstrap {
+        self_install,
         app_version: updater::CURRENT_VERSION.to_owned(),
         config,
         config_path: state.base.join("launcher-config.json"),
@@ -487,6 +492,148 @@ async fn create_shortcuts() -> Reply<Vec<PathBuf>> {
         .and_then(reply)
 }
 
+/// The first start's install decision for this exe. A developer's build (debug) is never offered it.
+fn self_install_status(config: &Config) -> selfinstall::Status {
+    let skip = || selfinstall::Status {
+        state: selfinstall::State::Skip,
+        mode: None,
+        default_dir: PathBuf::new(),
+        current_dir: PathBuf::new(),
+        drives: Vec::new(),
+        low_space_bytes: selfinstall::LOW_SPACE_BYTES,
+    };
+    if cfg!(debug_assertions) {
+        return skip();
+    }
+    selfinstall::Places::of_this_process(&config.install_dir).map(|places| selfinstall::status(&places)).unwrap_or_else(|_| skip())
+}
+
+/// Where an install in a chosen place goes (`<place>\Mandy`) and the free space on its drive.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SelfInstallTarget {
+    dir: PathBuf,
+    free_bytes: Option<u64>,
+}
+
+/// The folder an install in `dir` (a drive, or a folder the player picked) really goes in, or why it cannot.
+#[tauri::command]
+fn self_install_target(state: State<'_, Launcher>, dir: PathBuf) -> Reply<SelfInstallTarget> {
+    reply((|| {
+        let config = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
+        let places = selfinstall::Places::of_this_process(&config.install_dir)?;
+        let mode = selfinstall::status(&places).mode.context("Mandy is already installed")?;
+        let dir = selfinstall::resolve_target(&dir, &places, mode, &selfinstall::forbidden_of_this_pc())?;
+        Ok(SelfInstallTarget { free_bytes: selfinstall::free_bytes(&dir), dir })
+    })())
+}
+
+/// "Install": copies (or downloads, for the standalone exe) the release into `dir`, checks it, starts the installed
+/// launcher with what to clean up, and quits. Progress as `selfinstall-progress` events.
+#[tauri::command]
+async fn self_install(app: AppHandle, state: State<'_, Launcher>, dir: PathBuf) -> Reply<()> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || reply(run_self_install(&app, &state, &dir)))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<()> {
+    use tauri::Emitter;
+    let _operation = state
+        .operations
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!("Another installation is in progress"))?;
+    let config = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
+    let places = selfinstall::Places::of_this_process(&config.install_dir)?;
+    let status = selfinstall::status(&places);
+    ensure!(status.state == selfinstall::State::Offer, "Mandy is already installed");
+    let mode = status.mode.context("Mandy is already installed")?;
+    let target = selfinstall::resolve_target(chosen, &places, mode, &selfinstall::forbidden_of_this_pc())?;
+    selfinstall::ensure_writable(&target)?;
+    let progress = |stage: &str, message: String, bytes: u64, total: Option<u64>| {
+        let _ = app.emit(
+            "selfinstall-progress",
+            updater::UpdateProgress { stage: stage.to_owned(), message, bytes, total },
+        );
+    };
+    let leftover = match mode {
+        // The zip was unpacked in the install folder itself (a folder called Mandy): installed where it is.
+        selfinstall::Mode::Copy if selfinstall::same_dir(&target, &status.current_dir) => None,
+        selfinstall::Mode::Copy => {
+            selfinstall::copy_release(&status.current_dir, &target, &progress)?;
+            Some(selfinstall::Leftover::Folder(status.current_dir.clone()))
+        }
+        selfinstall::Mode::Download => {
+            let (_, sha256) = selfinstall::file_digest(&places.exe)?;
+            let fetch = updater::HttpFetch(updater::http_client(std::time::Duration::from_secs(300))?);
+            selfinstall::download_release(&fetch, updater::CURRENT_VERSION, &target, &progress)?;
+            Some(selfinstall::Leftover::Standalone { exe: places.exe.clone(), sha256 })
+        }
+    };
+    let old_dir = (mode == selfinstall::Mode::Copy).then_some(status.current_dir.as_path());
+    remember_install(&state.base, &target, old_dir);
+    let launcher = target.join(selfinstall::LAUNCHER_EXE);
+    progress("restarting", "Starting the installed Mandy…".to_owned(), 0, None);
+    process::command(&launcher)
+        .args(leftover.map(|l| l.args()).unwrap_or_default())
+        .current_dir(&target)
+        .spawn()
+        .with_context(|| format!("Starting {}", launcher.display()))?;
+    app.exit(0);
+    Ok(())
+}
+
+/// Saves the install folder in launcher-config.json (so the installed launcher knows it is installed), and points a
+/// leonida.exe or shader folder the config had in the old folder (`old`, after a copy) at the installed copy. Nothing
+/// else changes: the saves, the cache, the launch options and the game's settings stay as they are. Best effort.
+fn remember_install(base: &Path, target: &Path, old: Option<&Path>) {
+    let Ok(mut config) = Config::load(base) else { return };
+    config.install_dir = target.to_owned();
+    let paths = &mut config.paths;
+    let installed_exe = target.join("leonida.exe");
+    let in_old = |path: &Path| old.is_some_and(|old| selfinstall::is_within(path, old));
+    if paths.leonida_exe.as_os_str().is_empty() || !paths.leonida_exe.is_file() || in_old(&paths.leonida_exe) {
+        paths.leonida_exe = installed_exe;
+    }
+    if in_old(&paths.shader_replace)
+        && let Some(rel) = old.and_then(|old| paths.shader_replace.strip_prefix(old).ok())
+    {
+        paths.shader_replace = target.join(rel);
+    }
+    let _ = config.save(base);
+}
+
+/// What the installed launcher's first start says: where it is installed, and the old copy it could not remove.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SelfInstallDone {
+    installed_dir: PathBuf,
+    leftover: Option<PathBuf>,
+}
+
+static SELF_INSTALL_FINISHED: AtomicBool = AtomicBool::new(false);
+
+/// After an install: removes what the launcher was installed from (the release files of the old folder, or the
+/// standalone exe), as best it can, once. Null when this start is not the one after an install.
+#[tauri::command]
+async fn finish_self_install() -> Reply<Option<SelfInstallDone>> {
+    if SELF_INSTALL_FINISHED.swap(true, Ordering::SeqCst) {
+        return Ok(None);
+    }
+    let Some(leftover) = selfinstall::Leftover::from_args(std::env::args_os()) else { return Ok(None) };
+    let installed_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_owned))
+        .ok_or("The launcher's folder could not be found")?;
+    async_runtime::spawn_blocking(move || {
+        let removed = selfinstall::clean_up(&leftover, &installed_dir, std::time::Duration::from_secs(15));
+        Some(SelfInstallDone { leftover: removed.err().map(|_| leftover.path().to_owned()), installed_dir })
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 fn open_link(name: String) -> Reply<()> {
     reply((|| {
@@ -734,6 +881,9 @@ fn main() {
             open_logs,
             open_link,
             create_shortcuts,
+            self_install_target,
+            self_install,
+            finish_self_install,
             pc_checks,
             pc_fix,
             fg_tools,

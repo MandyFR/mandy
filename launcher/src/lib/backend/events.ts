@@ -19,6 +19,7 @@ export const EVENT_NAMES = [
   'mod-progress',
   'update-progress',
   'launcher-stats',
+  'selfinstall-progress',
 ] as const
 
 export interface Events {
@@ -29,6 +30,8 @@ export interface Events {
   onModProgress(h: (p: ModProgress) => void): Promise<Unlisten>
   onUpdateProgress(h: (p: UpdateProgress) => void): Promise<Unlisten>
   onLauncherStats(h: (s: LauncherStats) => void): Promise<Unlisten>
+  /** The first start's install (copy or download), as the updater's progress. */
+  onSelfInstallProgress(h: (p: UpdateProgress) => void): Promise<Unlisten>
 }
 
 export function createEvents(listen: ListenFn): Events {
@@ -40,5 +43,6 @@ export function createEvents(listen: ListenFn): Events {
     onModProgress: (h) => listen<ModProgress>('mod-progress', h),
     onUpdateProgress: (h) => listen<UpdateProgress>('update-progress', h),
     onLauncherStats: (h) => listen<LauncherStats>('launcher-stats', h),
+    onSelfInstallProgress: (h) => listen<UpdateProgress>('selfinstall-progress', h),
   }
 }

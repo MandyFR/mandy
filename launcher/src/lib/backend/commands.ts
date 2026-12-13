@@ -12,6 +12,8 @@ import type {
   ProcessKind,
   RecommendReport,
   SaveSource,
+  SelfInstallDone,
+  SelfInstallTarget,
   SavedLogs,
   SetupCheck,
   UpdateInfo,
@@ -62,6 +64,9 @@ export const COMMAND_NAMES: readonly string[] = [
   'open_logs',
   'open_link',
   'create_shortcuts',
+  'self_install_target',
+  'self_install',
+  'finish_self_install',
   'pc_checks',
   'pc_fix',
   'fg_tools',
@@ -113,6 +118,12 @@ export interface Commands {
    * replaced); resolves with the two shortcut files.
    */
   createShortcuts(): Promise<string[]>
+  /** The folder an install in `dir` really goes in (`<dir>\\Mandy`) and its drive's free space, or why not there. */
+  selfInstallTarget(dir: string): Promise<SelfInstallTarget>
+  /** Installs Mandy in `dir`, starts the installed launcher and quits (progress: `selfinstall-progress`). */
+  selfInstall(dir: string): Promise<void>
+  /** The start after an install removes what it was installed from; null when this start is not that one. */
+  finishSelfInstall(): Promise<SelfInstallDone | null>
   fgTools(config: Config): Promise<FgTools | null>
   recommend(config: Config, action: 'read' | 'apply' | 'decline'): Promise<RecommendReport | null>
   prepareStatus(config: Config): Promise<PrepareStatus>
@@ -165,6 +176,9 @@ export function createCommands(invoke: InvokeFn): Commands {
     openLogs: () => call('open_logs'),
     openLink: (name) => call('open_link', { name }),
     createShortcuts: () => call('create_shortcuts'),
+    selfInstallTarget: (dir) => call('self_install_target', { dir }),
+    selfInstall: (dir) => call('self_install', { dir }),
+    finishSelfInstall: () => call('finish_self_install'),
     fgTools: (config) => call('fg_tools', { config }),
     recommend: (config, action) => call('recommend', { config, action }),
     prepareStatus: (config) => call('prepare_status', { config }),

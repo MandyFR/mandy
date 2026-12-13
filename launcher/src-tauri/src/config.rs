@@ -124,6 +124,10 @@ pub struct Config {
     /// asked again. A config saved before the question existed reads false, so it is asked once.
     #[serde(rename = "shortcutsAsked")]
     pub shortcuts_asked: bool,
+    /// The folder Mandy installed itself in when the player chose one (`selfinstall.rs`); empty: the default folder,
+    /// or not installed yet. A config saved before the field existed reads empty.
+    #[serde(rename = "installDir")]
+    pub install_dir: PathBuf,
 }
 
 impl Config {
@@ -682,6 +686,23 @@ mod tests {
         let text = fs::read_to_string(dir.path().join("launcher-config.json")).unwrap();
         assert!(text.contains("\"shortcutsAsked\": true"), "{text}");
         assert!(Config::load(dir.path()).unwrap().shortcuts_asked);
+    }
+
+    /// The install folder: empty in a new config and in one saved before the field existed; a saved one is kept.
+    #[test]
+    fn install_dir_is_empty_by_default_and_in_an_older_config_and_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::initial(dir.path());
+        assert!(config.install_dir.as_os_str().is_empty());
+        let older: Config =
+            serde_json::from_str(r#"{"launch": {"console": "series-x"}, "shortcutsAsked": true}"#).unwrap();
+        assert!(older.install_dir.as_os_str().is_empty());
+        assert!(older.shortcuts_asked);
+        config.install_dir = dir.path().join("Mandy Launcher");
+        config.save(dir.path()).unwrap();
+        let text = fs::read_to_string(dir.path().join("launcher-config.json")).unwrap();
+        assert!(text.contains("\"installDir\""), "{text}");
+        assert_eq!(Config::load(dir.path()).unwrap().install_dir, dir.path().join("Mandy Launcher"));
     }
 
     /// A config an editor saved as UTF-8 with a BOM (Notepad's "UTF-8 with BOM") loads with its values; the launcher

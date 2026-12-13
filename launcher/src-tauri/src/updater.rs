@@ -37,6 +37,13 @@ impl Source {
         }
     }
 
+    /// The release of one tag (`v2.0.0`), whatever the latest is: a standalone launcher installs its own version.
+    pub(crate) fn tag_api(self, version: &str) -> String {
+        match self {
+            Source::Mirror => format!("https://clearfieldswimming.com/api/v1/repos/leonida/mandy/releases/tags/v{version}"),
+        }
+    }
+
     fn latest_page(self) -> String {
         match self {
             Source::Mirror => "https://clearfieldswimming.com/leonida/mandy/releases/latest".to_owned(),
@@ -190,7 +197,7 @@ fn allowed_update_url(url: &str) -> bool {
     )
 }
 
-fn http_client(timeout: Duration) -> Result<Client> {
+pub(crate) fn http_client(timeout: Duration) -> Result<Client> {
     Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(timeout)
@@ -227,21 +234,16 @@ pub fn check() -> Result<UpdateInfo> {
 }
 
 fn check_source(source: Source) -> Result<UpdateInfo> {
-    let url = source.latest_api();
     let client = http_client(Duration::from_secs(20))?;
-    let request = client.get(&url).header("Accept", "application/json");
+    release_info(&HttpFetch(client), source, &source.latest_api())
+}
+
+/// What one release (the JSON of Forgejo's release API at `url`) offers, read through `fetch`.
+pub(crate) fn release_info(fetch: &dyn Fetch, source: Source, url: &str) -> Result<UpdateInfo> {
     let name = source.name();
-    let response = request
-        .send()
-        .with_context(|| format!("Checking {name} for Mandy updates"))?;
-    ensure!(
-        response.status().is_success(),
-        "{name} returned HTTP {}",
-        response.status()
-    );
-    let body = response
-        .text()
-        .with_context(|| format!("Reading the {name} release response"))?;
+    let body = fetch
+        .text(url, 4 * 1024 * 1024)
+        .with_context(|| format!("Checking {name} for Mandy releases"))?;
     let release: GitHubRelease = serde_json::from_str(&body)
         .with_context(|| format!("Parsing the {name} release metadata"))?;
     let latest_version = release
@@ -281,6 +283,40 @@ fn check_source(source: Source) -> Result<UpdateInfo> {
     })
 }
 
+/// Reads a URL: HTTP through reqwest in the launcher, a table of answers in the tests (no network).
+pub(crate) trait Fetch {
+    /// The body as a stream, and its length when the server says it. An answer that is not a success is an error.
+    fn open(&self, url: &str) -> Result<(Box<dyn Read>, Option<u64>)>;
+
+    /// The body as text, at most `limit` bytes.
+    fn text(&self, url: &str, limit: u64) -> Result<String> {
+        let (reader, _) = self.open(url)?;
+        let mut bytes = Vec::new();
+        reader.take(limit + 1).read_to_end(&mut bytes).with_context(|| format!("Reading {url}"))?;
+        ensure!(bytes.len() as u64 <= limit, "The answer of {url} is too large");
+        String::from_utf8(bytes).with_context(|| format!("Reading {url}"))
+    }
+}
+
+pub(crate) struct HttpFetch(pub(crate) Client);
+
+impl Fetch for HttpFetch {
+    fn open(&self, url: &str) -> Result<(Box<dyn Read>, Option<u64>)> {
+        let response = self
+            .0
+            .get(url)
+            .header("Accept", "application/json, application/octet-stream, */*")
+            .send()
+            .with_context(|| format!("Connecting to {url}"))?;
+        ensure!(response.status().is_success(), "{url} returned HTTP {}", response.status());
+        let length = response.content_length();
+        Ok((Box::new(response), length))
+    }
+}
+
+/// How a download goes: stage, message, bytes so far, total when known.
+pub(crate) type Progress<'a> = &'a dyn Fn(&str, String, u64, Option<u64>);
+
 fn emit_progress(app: &AppHandle, stage: &str, message: impl Into<String>, bytes: u64, total: Option<u64>) {
     let _ = app.emit(
         "update-progress",
@@ -298,6 +334,20 @@ fn download_verified_zip(
     client: &Client,
     info: &UpdateInfo,
     dir: &Path,
+) -> Result<NamedTempFile> {
+    download_verified_zip_with(&HttpFetch(client.clone()), info, Some(dir), &|stage, message, bytes, total| {
+        emit_progress(app, stage, message, bytes, total)
+    })
+}
+
+/// Downloads the release's mandy-win64.zip and SHA256SUMS.txt from Mandy's Forgejo only, within the size limits, and
+/// gives the zip only when its SHA-256 is the one SHA256SUMS.txt names; the temporary file goes otherwise. `dir` is
+/// where the temporary file is made (the system's temporary folder when absent or not writable).
+pub(crate) fn download_verified_zip_with(
+    fetch: &dyn Fetch,
+    info: &UpdateInfo,
+    dir: Option<&Path>,
+    progress: Progress<'_>,
 ) -> Result<NamedTempFile> {
     let asset_url = info
         .asset_url
@@ -317,48 +367,33 @@ fn download_verified_zip(
         "Refusing checksums from an unknown host"
     );
 
-    emit_progress(
-        app,
+    progress(
         "checking",
         format!("Fetching checksums for v{}…", info.latest_version),
         0,
         info.asset_size,
     );
-    let sums_resp = client
-        .get(checksums_url)
-        .send()
+    let sums_text = fetch
+        .text(checksums_url, 1024 * 1024)
         .context("Downloading SHA256SUMS.txt")?;
-    ensure!(
-        sums_resp.status().is_success(),
-        "SHA256SUMS.txt download returned HTTP {}",
-        sums_resp.status()
-    );
-    let sums_text = sums_resp.text().context("Reading SHA256SUMS.txt")?;
     let expected_hash = parse_checksum(&sums_text, ASSET_NAME)
         .with_context(|| format!("SHA256SUMS.txt did not contain a SHA-256 entry for {ASSET_NAME}"))?;
 
-    emit_progress(
-        app,
+    progress(
         "downloading",
         format!("Downloading Mandy v{}…", info.latest_version),
         0,
         info.asset_size,
     );
-    let mut response = client
-        .get(asset_url)
-        .send()
-        .context("Downloading mandy-win64.zip")?;
-    ensure!(
-        response.status().is_success(),
-        "Update download returned HTTP {}",
-        response.status()
-    );
-    let total = response.content_length().or(info.asset_size);
+    let (mut response, length) = fetch.open(asset_url).context("Downloading mandy-win64.zip")?;
+    let total = length.or(info.asset_size);
     if let Some(len) = total {
         ensure!(len <= MAX_RELEASE_ZIP, "Update archive exceeds size limit");
     }
 
-    let mut temp = NamedTempFile::new_in(dir)
+    let mut temp = dir
+        .map(NamedTempFile::new_in)
+        .unwrap_or_else(NamedTempFile::new)
         .or_else(|_| NamedTempFile::new())
         .context("Creating temporary download file")?;
     let mut hasher = Sha256::new();
@@ -381,8 +416,7 @@ fn download_verified_zip(
         temp.write_all(&buffer[..n])
             .context("Writing update archive")?;
         if last_emit.elapsed() >= Duration::from_millis(100) {
-            emit_progress(
-                app,
+            progress(
                 "downloading",
                 format!("Downloading Mandy v{}…", info.latest_version),
                 downloaded,
@@ -394,10 +428,9 @@ fn download_verified_zip(
     temp.flush().context("Flushing update archive")?;
     temp.as_file_mut().seek(SeekFrom::Start(0))?;
 
-    emit_progress(
-        app,
+    progress(
         "verifying",
-        "Verifying SHA-256 checksum…",
+        "Verifying SHA-256 checksum…".to_owned(),
         downloaded,
         total,
     );
@@ -412,7 +445,7 @@ fn download_verified_zip(
 
 /// Relative path allowed to be extracted from a Mandy release archive.
 /// Never touches `data/`, `cache/`, runtime DLL folders, `launcher-config.json`, or game files.
-fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
+pub(crate) fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let normalized = raw.replace('\\', "/");
     let trimmed = normalized.trim_start_matches("./");
     if trimmed.is_empty() || trimmed.ends_with('/') {
@@ -444,7 +477,7 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     }
 }
 
-fn write_atomic_file(dest: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic_file(dest: &Path, bytes: &[u8]) -> Result<()> {
     let parent = dest
         .parent()
         .context("Missing destination parent directory")?;
@@ -511,14 +544,18 @@ fn self_replace_executable(current_exe: &Path, new_bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Extract validated payload entries from `archive_file` into `install_dir`.
-/// Returns any new `mandy-launcher.exe` bytes separately so the caller can perform
-/// self-replacement only after every non-launcher file (including `mandy.exe`) succeeds.
-fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u8>>, bool)> {
+/// A release archive read whole and checked: every file whose name [`allowed_release_entry`] takes, within the size
+/// limits; `mandy-launcher.exe` apart.
+pub(crate) struct ReleaseFiles {
+    pub entries: Vec<(PathBuf, Vec<u8>)>,
+    pub launcher: Option<Vec<u8>>,
+}
+
+/// Reads every allowed entry of `archive_file` into memory (nothing is written: a bad entry fails before any file).
+pub(crate) fn read_release_archive(archive_file: File) -> Result<ReleaseFiles> {
     let mut archive = ZipArchive::new(archive_file).context("Opening downloaded ZIP archive")?;
     let mut entries: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-    let mut launcher_bytes: Option<Vec<u8>> = None;
-    let mut installed_mandy_exe = false;
+    let mut launcher: Option<Vec<u8>> = None;
 
     for i in 0..archive.len() {
         let mut member = archive.by_index(i).context("Reading ZIP entry")?;
@@ -545,19 +582,25 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
             rel.display()
         );
         if rel == Path::new("mandy-launcher.exe") {
-            launcher_bytes = Some(bytes);
+            launcher = Some(bytes);
         } else {
-            if rel == Path::new("mandy.exe") {
-                installed_mandy_exe = true;
-            }
             entries.push((rel, bytes));
         }
     }
 
     ensure!(
-        !entries.is_empty() || launcher_bytes.is_some(),
+        !entries.is_empty() || launcher.is_some(),
         "Downloaded release archive contained no Mandy files"
     );
+    Ok(ReleaseFiles { entries, launcher })
+}
+
+/// Extract validated payload entries from `archive_file` into `install_dir`.
+/// Returns any new `mandy-launcher.exe` bytes separately so the caller can perform
+/// self-replacement only after every non-launcher file (including `mandy.exe`) succeeds.
+pub(crate) fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u8>>, bool)> {
+    let ReleaseFiles { mut entries, launcher } = read_release_archive(archive_file)?;
+    let installed_mandy_exe = entries.iter().any(|(rel, _)| rel == Path::new("mandy.exe"));
 
     // Replace mandy.exe first so if an external game process holds a lock we abort cleanly
     // before touching shader-replace/ or the launcher executable.
@@ -568,7 +611,7 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
         write_atomic_file(&dest, &bytes)?;
     }
 
-    Ok((launcher_bytes, installed_mandy_exe))
+    Ok((launcher, installed_mandy_exe))
 }
 
 /// Download, SHA-256 verify, extract, self-replace, and relaunch Mandy from the latest release on Mandy's Forgejo.
@@ -670,6 +713,18 @@ mod tests {
         let star = format!("{} *dist/mandy-win64.zip\n", hash.to_uppercase());
         assert_eq!(parse_checksum(&star, ASSET_NAME).as_deref(), Some(hash));
         assert_eq!(parse_checksum("badhash  mandy-win64.zip", ASSET_NAME), None);
+    }
+
+    /// SHA256SUMS.txt may list the standalone Mandy.exe too: the zip's own line is still the one read, whatever the
+    /// order, and Mandy.exe's line is never taken for the zip's.
+    #[test]
+    fn a_sums_file_with_the_standalone_exe_still_gives_the_zips_line() {
+        let (exe, zip) = ("11".repeat(32), "22".repeat(32));
+        for text in [format!("{exe}  Mandy.exe\n{zip}  mandy-win64.zip\n"), format!("{zip}  mandy-win64.zip\n{exe}  Mandy.exe\n")] {
+            assert_eq!(parse_checksum(&text, ASSET_NAME), Some(zip.clone()));
+            assert_eq!(parse_checksum(&text, "Mandy.exe"), Some(exe.clone()));
+        }
+        assert_eq!(parse_checksum(&format!("{exe}  Mandy.exe\n"), ASSET_NAME), None);
     }
 
     #[test]

@@ -181,7 +181,8 @@ describe('mock backend', () => {
 
   test('installUpdate’s sample progress uses the stage names updater.rs sends', async () => {
     const rust = readFileSync(join(process.cwd(), 'src-tauri', 'src', 'updater.rs'), 'utf8')
-    const stages = [...rust.matchAll(/emit_progress\(\s*app,\s*"([a-z]+)"/g)].map((m) => m[1])
+    // emit_progress(app, "stage", …) and the download's own progress("stage", …), which emit_progress sends.
+    const stages = [...rust.matchAll(/(?:emit_progress\(\s*app,|\bprogress\()\s*"([a-z]+)"/g)].map((m) => m[1])
     expect(stages).toContain('downloading')
     const backend = createMockBackend('update-ready')
     const seen: string[] = []

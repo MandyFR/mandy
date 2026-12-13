@@ -118,9 +118,14 @@ export async function bootStores(stores: Stores): Promise<void> {
   if (gameRecommendation.shown) quiet(stores.recommend.refresh())
   const hardware = stores.hardware.refresh().then(() => stores.settings.applyMfgDefault(stores.hardware.current))
   quiet(hardware)
-  quiet(stores.update.check())
+  // While the first start's install box is up (`selfInstall.shown`), nothing is written beside this exe (the runtime
+  // packages) and no update is looked for: the launcher is about to move to its own folder, which installs them.
+  const installing = stores.selfInstall.shown
+  if (!installing) quiet(stores.update.check())
   const runtimes = stores.runtimes.refresh()
-  quiet(Promise.allSettled([runtimes, hardware]).then(() => stores.runtimes.autoInstall(stores.hardware.current)))
+  if (!installing) {
+    quiet(Promise.allSettled([runtimes, hardware]).then(() => stores.runtimes.autoInstall(stores.hardware.current)))
+  }
   await Promise.allSettled([stores.prepare.refresh(), values, stores.settings.checkSavedPaths()])
 }
 
@@ -144,7 +149,9 @@ export function watchPaths(stores: Stores): () => void {
         void key
         // The PC checks send the game's texture detail: they wait for the settings read.
         void stores.settings.loadValues().then(() => stores.setup.refresh())
-        void stores.runtimes.refresh().then(() => stores.runtimes.autoInstall(stores.hardware.current))
+        void stores.runtimes.refresh().then(() => {
+          if (!stores.selfInstall.shown) return stores.runtimes.autoInstall(stores.hardware.current)
+        })
         void stores.prepare.refresh()
       })
     })
