@@ -150,17 +150,23 @@ struct Held final : IUnknown {
         *out = nullptr;
         return E_NOINTERFACE;
     }
-    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
-    ULONG STDMETHODCALLTYPE Release() override {
+    ULONG STDMETHODCALLTYPE AddRef() noexcept override { return ++refs; }
+    // Called by the host from C: nothing is thrown out of it. Where the lock cannot be taken (a
+    // system error), the bytes stay counted: the heap is held fuller than it is, so it is never
+    // listed as sparse for them.
+    ULONG STDMETHODCALLTYPE Release() noexcept override {
         const ULONG left = --refs;
         if (left == 0) {
             if (counted) {
-                std::lock_guard<std::mutex> g(heaps->lock);
-                auto it = heaps->taken.find(heap);
-                if (it != heaps->taken.end()) {
-                    it->second.bytes -= (std::min)(it->second.bytes, bytes);
-                    // Erased while the heap is still the allocator's: its address is not another's yet.
-                    if (it->second.bytes == 0) heaps->taken.erase(it);
+                try {
+                    std::lock_guard<std::mutex> g(heaps->lock);
+                    auto it = heaps->taken.find(heap);
+                    if (it != heaps->taken.end()) {
+                        it->second.bytes -= (std::min)(it->second.bytes, bytes);
+                        // Erased while the heap is still the allocator's: its address is not another's yet.
+                        if (it->second.bytes == 0) heaps->taken.erase(it);
+                    }
+                } catch (...) {
                 }
             }
             allocation->Release();
@@ -497,8 +503,9 @@ extern "C" void leonida_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* byte
 // The pools' heaps, pool by pool ([0] no targets, [1] targets, [2] on 4 KiB): for each, its heaps,
 // their bytes and the bytes of their pieces taken (the allocator's counts), then the free bytes of
 // the heaps that hold at most `most` thousandths of their size, and how many such heaps there are
-// (the account's). Four numbers a pool, twelve in all.
-extern "C" void leonida_d3d12ma_pools(Heaps* heaps, UINT32 most, UINT64* out) {
+// (the account's). Four numbers a pool, twelve in all. Where the account cannot be read (its lock
+// refused), no heap is said to be thin.
+extern "C" void leonida_d3d12ma_pools(Heaps* heaps, UINT32 most, UINT64* out) noexcept {
     for (int i = 0; i < 3; ++i) {
         D3D12MA::Statistics s = {};
         heaps->pools[i]->GetStatistics(&s);
@@ -508,12 +515,19 @@ extern "C" void leonida_d3d12ma_pools(Heaps* heaps, UINT32 most, UINT64* out) {
         out[i * 4 + 3] = 0;
     }
     UINT64 thin[3] = {0, 0, 0};
-    std::lock_guard<std::mutex> g(heaps->lock);
-    for (const auto& [heap, t] : heaps->taken) {
-        if (t.pool < 0 || t.pool > 2) continue;
-        if (t.bytes * 1000 <= heaps->block * most) {
-            out[t.pool * 4 + 3] += heaps->block - (std::min)(t.bytes, heaps->block);
-            thin[t.pool] += 1;
+    try {
+        std::lock_guard<std::mutex> g(heaps->lock);
+        for (const auto& [heap, t] : heaps->taken) {
+            if (t.pool < 0 || t.pool > 2) continue;
+            if (t.bytes * 1000 <= heaps->block * most) {
+                out[t.pool * 4 + 3] += heaps->block - (std::min)(t.bytes, heaps->block);
+                thin[t.pool] += 1;
+            }
+        }
+    } catch (...) {
+        for (int i = 0; i < 3; ++i) {
+            out[i * 4 + 3] = 0;
+            thin[i] = 0;
         }
     }
     // The count of thin heaps goes in the high 16 bits of the free figure (a pool has far fewer).
@@ -524,7 +538,8 @@ extern "C" void leonida_d3d12ma_pools(Heaps* heaps, UINT32 most, UINT64* out) {
 // thousandths of their size, those that hold least first, at most `cap` of them into `sparse`;
 // `count` is how many. `room` is the free bytes of the other heaps of those pools: what moving
 // the textures out of the sparse ones can take. Where the list could not be made, none.
-extern "C" void leonida_d3d12ma_sparse(Heaps* heaps, UINT32 most, UINT64* sparse, UINT64 cap, UINT64* count, UINT64* room) {
+extern "C" void leonida_d3d12ma_sparse(Heaps* heaps, UINT32 most, UINT64* sparse, UINT64 cap, UINT64* count,
+                                       UINT64* room) noexcept {
     *count = 0;
     *room = 0;
     try {
@@ -554,7 +569,7 @@ extern "C" void leonida_d3d12ma_sparse(Heaps* heaps, UINT32 most, UINT64* sparse
 }
 
 // The heap `texture`'s piece lies in, as a number: 0 for a texture not placed in a pool's heap here.
-extern "C" UINT64 leonida_d3d12ma_heap_of(ID3D12Resource* texture) {
+extern "C" UINT64 leonida_d3d12ma_heap_of(ID3D12Resource* texture) noexcept {
     Held* held = held_by(texture);
     if (!held) return 0;
     const UINT64 heap = held->pool >= 0 ? reinterpret_cast<UINT64>(held->heap) : 0;
@@ -567,10 +582,8 @@ extern "C" UINT64 leonida_d3d12ma_heap_of(ID3D12Resource* texture) {
 // is left as it is; the caller copies it into the new texture and lets it go. `bytes` is the new
 // piece's size. Fails (E_FAIL) where there is no such place, or `old` is not in a pool's heap
 // (a target's pool is never asked: its textures are the title's to write).
-extern "C" HRESULT leonida_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
-                                            ID3D12Resource** texture, UINT64* bytes) {
-    *texture = nullptr;
-    *bytes = 0;
+static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old, ID3D12Resource** texture,
+                        UINT64* bytes) {
     Held* from = held_by(old);
     if (!from) return E_FAIL;
     const int pool = from->pool;
@@ -593,13 +606,17 @@ extern "C" HRESULT leonida_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, 
     HRESULT hr = heaps->allocator->AllocateMemory(&in, &info, &piece);
     if (FAILED(hr)) return hr;
     // Only into a heap that held more than the one it leaves (before this piece), or the move frees
-    // nothing.
+    // nothing; where the account cannot be read, no move.
     bool denser = false;
     if (piece->GetHeap() != old_heap) {
-        std::lock_guard<std::mutex> g(heaps->lock);
-        auto there = heaps->taken.find(piece->GetHeap());
-        auto here = heaps->taken.find(old_heap);
-        denser = there != heaps->taken.end() && here != heaps->taken.end() && there->second.bytes > here->second.bytes;
+        try {
+            std::lock_guard<std::mutex> g(heaps->lock);
+            auto there = heaps->taken.find(piece->GetHeap());
+            auto here = heaps->taken.find(old_heap);
+            denser = there != heaps->taken.end() && here != heaps->taken.end() && there->second.bytes > here->second.bytes;
+        } catch (...) {
+            denser = false;
+        }
     }
     if (!denser) {
         piece->Release();
@@ -607,4 +624,22 @@ extern "C" HRESULT leonida_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, 
     }
     *bytes = piece->GetSize();
     return made_in(heaps, device, piece, pool, &desc, D3D12_RESOURCE_STATE_COPY_DEST, texture);
+}
+
+// `relocate` for the layer, from C: what it might throw (the allocation info cache's lock) ends
+// here as E_FAIL, with nothing made.
+extern "C" HRESULT leonida_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
+                                            ID3D12Resource** texture, UINT64* bytes) noexcept {
+    *texture = nullptr;
+    *bytes = 0;
+    try {
+        return relocate(heaps, device, old, texture, bytes);
+    } catch (...) {
+        if (*texture) {
+            (*texture)->Release();
+            *texture = nullptr;
+        }
+        *bytes = 0;
+        return E_FAIL;
+    }
 }
