@@ -120,6 +120,7 @@ pub fn scoped_sources() -> &'static [&'static str] {
 /// files compiled by tests only (`ir/tests.rs`, `emit/bitcode/line.rs`).
 pub fn aux_sources() -> &'static [&'static str] {
     &[
+        include_str!("emit/bitcode/census.rs"),
         include_str!("emit/bitcode/line.rs"),
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/host.rs"),

@@ -88,6 +88,36 @@ struct Tally {
     /// With `--list`: one line per program and outcome.
     list: bool,
     lines: Vec<String>,
+    /// `LEONIDA_RAW_CENSUS`: the raw load census of the programs counted, summed.
+    census: emit::RawLoadCensus,
+}
+
+/// Measurement only (perf/raw-read-coalesce): `LEONIDA_RAW_CENSUS=all` counts the raw buffer
+/// loads of every program emitted (`emit::take_raw_load_census`, one `census` line each);
+/// `LEONIDA_RAW_CENSUS=<file>` translates only the containers whose hash (16 hex digits, the first
+/// word of a line) the file lists, each even where another container has the same code.
+enum CensusOf {
+    All,
+    Listed(HashSet<String>),
+}
+
+fn census_of() -> Option<&'static CensusOf> {
+    static OF: std::sync::OnceLock<Option<CensusOf>> = std::sync::OnceLock::new();
+    OF.get_or_init(|| {
+        let v = std::env::var("LEONIDA_RAW_CENSUS").ok().filter(|v| !v.trim().is_empty())?;
+        if v.trim().eq_ignore_ascii_case("all") {
+            return Some(CensusOf::All);
+        }
+        let text = std::fs::read_to_string(v.trim()).ok()?;
+        let listed = text
+            .lines()
+            .filter_map(|l| l.split_whitespace().next())
+            .filter(|w| w.len() == 16 && w.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_ascii_lowercase)
+            .collect();
+        Some(CensusOf::Listed(listed))
+    })
+    .as_ref()
 }
 
 impl Tally {
@@ -156,6 +186,7 @@ impl Tally {
             *self.exports.entry(k).or_default() += n;
         }
         self.lines.extend(other.lines);
+        self.census.add(&other.census);
         for (reason, (n, example)) in other.failed {
             self.failed.entry(reason).or_insert((0, example)).0 += n;
         }
@@ -306,6 +337,9 @@ pub fn run(
          LDS accesses: {} meetings made, {} left out where no LDS write lies since they met (listed with --list)",
         t.lds_split, t.lds_meetings[0], t.lds_meetings[1]
     );
+    if census_of().is_some() {
+        println!("raw census   {}", t.census.line());
+    }
     let [_, refused, untranslated] = shader_replace::counts();
     println!(
         "replaced     {} programs by our own code; {refused} replacements refused, {untranslated} for programs that do not translate",
@@ -440,6 +474,12 @@ fn translate(
     // The hash a run's log names the shader by (`hash=` in "first bind",
     // "shader does not translate", "host pipeline refused").
     let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+    let listed = matches!(census_of(), Some(CensusOf::Listed(_)));
+    if let Some(CensusOf::Listed(l)) = census_of()
+        && !l.contains(&hash)
+    {
+        return;
+    }
     let _zone = leonida_tracy::zone!("translate (offline)", "{hash}");
     let example = || format!("{}{} #{hash}", path.display(), source.label());
     t.containers += 1;
@@ -454,7 +494,7 @@ fn translate(
     let code = blake3::hash(dxil);
     let code8 = code.to_hex()[..8].to_owned();
     let example = || format!("{} ~{code8}", example());
-    if !lock(seen).insert(code) {
+    if !lock(seen).insert(code) && !listed {
         t.duplicates += 1;
         if t.list {
             t.lines.push(format!("{}  duplicate", example()));
@@ -583,10 +623,14 @@ fn translate_program(
             if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                 let label = || format!("{} {:?}", example(), p.stage);
                 *counter(t, p.stage, 0) += 1;
+                if census_of().is_some() {
+                    emit::raw_load_census_on(true);
+                }
                 match emit::emit(container, p, &program, &s, &i, &r) {
                     Ok(mut shader) => {
                         *counter(t, p.stage, 1) += 1;
                         emitted = true;
+                        let census = census_of().and_then(|_| emit::take_raw_load_census(&shader.dxil));
                         // Kills whose killed lanes go on with their quad.
                         let [by_quad, on] = emit::live_quads_lowered();
                         if by_quad + on > 0 {
@@ -613,6 +657,15 @@ fn translate_program(
                         // the translation's; the checks below are then of it.
                         let replaced = shader_replace::stage_name(shader.stage)
                             .and_then(|stage| shader_replace::apply(hash, stage, &mut shader));
+                        if census_of().is_some() {
+                            match &census {
+                                Some(c) => {
+                                    t.census.add(c);
+                                    println!("census {hash} {:?} replaced={} {}", p.stage, u8::from(replaced.is_some()), c.line());
+                                }
+                                None => println!("census {hash} {:?} not counted", p.stage),
+                            }
+                        }
                         if let Some(file) = replaced {
                             t.replaced += 1;
                             if t.list {
@@ -621,11 +674,18 @@ fn translate_program(
                         }
                         check(shader, t, checks, label);
                     }
-                    Err(ShaderError::Unsupported { offset, what }) => t
-                        .fail(format!("emit: {what}"), || {
-                            format!("{} at {offset:#x}", label())
-                        }),
-                    Err(e) => t.fail(format!("emit: {e}"), label),
+                    Err(ShaderError::Unsupported { offset, what }) => {
+                        if census_of().is_some() {
+                            println!("census {hash} {:?} failed {what}", p.stage);
+                        }
+                        t.fail(format!("emit: {what}"), || format!("{} at {offset:#x}", label()))
+                    }
+                    Err(e) => {
+                        if census_of().is_some() {
+                            println!("census {hash} {:?} failed {e}", p.stage);
+                        }
+                        t.fail(format!("emit: {e}"), label)
+                    }
                 }
             }
         }

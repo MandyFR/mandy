@@ -10,6 +10,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 #[cfg(test)]
 mod line;
+pub mod census;
 mod groups;
 pub mod opt;
 mod pairs;

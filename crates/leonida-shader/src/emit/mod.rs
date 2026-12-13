@@ -456,6 +456,20 @@ pub fn live_quads_fell_back() -> Option<ShaderError> {
     FELL_BACK.take()
 }
 
+pub use bitcode::census::{ORIGINS as RAW_LOAD_ORIGINS, RawLoadCensus};
+
+/// Measurement only (perf/raw-read-coalesce): counts the raw buffer loads of each module finished
+/// on this thread from now on ([`take_raw_load_census`]).
+pub fn raw_load_census_on(on: bool) {
+    bitcode::census::set_enabled(on);
+}
+
+/// The raw load census of the translation whose container is `dxil` (its `HostShader::dxil`),
+/// if it was counted ([`raw_load_census_on`]); every census kept on this thread is forgotten.
+pub fn take_raw_load_census(dxil: &[u8]) -> Option<RawLoadCensus> {
+    bitcode::census::take(dxil)
+}
+
 /// The kills of the last emission on this thread ([`emit`]) whose branch a lane takes by its
 /// quad ([`structure::live_quad_sources`]): those where a quad with no live lane leaves, and
 /// those where every lane goes on (the kill sits where a quad's lanes may be apart).

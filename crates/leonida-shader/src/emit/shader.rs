@@ -1364,6 +1364,8 @@ impl Shader {
                 all.push(self.m.raw_loads());
             }
         });
+        // (Measurement only, perf/raw-read-coalesce: read-only.)
+        let census = super::bitcode::census::enabled().then(|| self.m.raw_load_census());
         let bitcode = self.m.write();
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
@@ -1439,7 +1441,11 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        container::build(&parts)
+        let out = container::build(&parts);
+        if let Some(census) = census {
+            super::bitcode::census::record(&out, census);
+        }
+        out
     }
 
     /// The user-data buffer's annotation carries its size, known only now.
