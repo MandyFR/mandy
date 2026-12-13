@@ -33,7 +33,17 @@ use crate::pipeline::tags;
 /// Leonida: the recipes an earlier start could not put into the book (a container they name was not in the
 /// player's `shaders.rpf`), one key in hex a line. [`plan`] passes over them, so a start does not read and hash the
 /// whole archive again for recipes it cannot use; removing the file makes the next start look again.
+///
+/// Leonida (this base): the first line is [`SOURCE`] and the print of the shader files the start looked through
+/// ([`plan_from`]'s `source`). The keys hold only for those files: under another print, or in a file without that
+/// line (written before it), none is passed over, and the next start that leaves recipes out writes the file again.
+/// A start that looked in the wrong folder (no `shaders.rpf`) once made every shipped recipe "missing" for good.
 const MISSING: &str = "recipes-missing.txt";
+/// The start of [`MISSING`]'s first line, before the print of the shader files.
+const SOURCE: &str = "source ";
+/// Below this many containers wanted, [`Seeder::finish`] does not judge the share found (a few recipes whose
+/// containers are only in the title's executable or libraries are left out at every start, and noted).
+const FEW_WANTED: usize = 1000;
 
 /// The shipped file's name, beside the executable.
 pub const FILE: &str = "pipeline-recipes.bin";
@@ -307,30 +317,35 @@ pub struct Plan {
     pub learned_off: usize,
     /// The containers to find, by hash, with the stage number they are filed under.
     pub need: HashMap<[u8; 32], u8>,
-    /// Passed over: an earlier start found a container they name missing ([`MISSING`]).
+    /// Passed over: an earlier start found a container they name missing ([`MISSING`]), in the same shader files.
     pub missing_before: usize,
+    /// Leonida (this base): the print of the shader files the containers are looked for in ([`plan_from`]).
+    pub source: String,
 }
 
 /// Which of `recipes` the book in `dir` lacks under the settings `current` ([`tags::matches`]), and the containers
 /// they name that its `known-shaders.bin` lacks. `learn`: whether the learned ones are taken
 /// (`LEONIDA_PIPELINE_LEARN`).
 pub fn plan(dir: &Path, recipes: Vec<Recipe>, current: u16, learn: bool) -> Plan {
+    plan_from(dir, recipes, current, learn, "")
+}
+
+/// Leonida (this base): [`plan`] for containers looked for in the shader files whose print is `source` (the
+/// player's `shaders.rpf` or game folder: their paths and sizes). The recipes noted missing ([`MISSING`]) are passed
+/// over only when they were noted for the same `source`.
+pub fn plan_from(dir: &Path, recipes: Vec<Recipe>, current: u16, learn: bool, source: &str) -> Plan {
     let mut keys = HashSet::new();
     for file in [PIPELINES, LEARNED] {
         walk_entries_read(&dir.join(file), |_, e| {
             keys.extend(e.first_chunk::<16>().copied());
         });
     }
-    let missing: HashSet<[u8; 16]> = std::fs::read_to_string(dir.join(MISSING))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(key_from_hex)
-        .collect();
+    let missing = missing_noted(&std::fs::read_to_string(dir.join(MISSING)).unwrap_or_default(), source);
     let mut have = HashSet::new();
     walk_shaders(dir, |_, hash, _, _| {
         have.insert(hash);
     });
-    let mut plan = Plan::default();
+    let mut plan = Plan { source: source.to_owned(), ..Plan::default() };
     for recipe in recipes {
         if keys.contains(&recipe.key) {
             plan.known += 1;
@@ -362,6 +377,9 @@ pub struct Seeded {
     pub missing: usize,
     /// Containers added to `known-shaders.bin`.
     pub containers: usize,
+    /// Leonida (this base): why the recipes left out were not noted as missing ([`Seeder::no_archive`], or almost
+    /// none of the containers wanted found): the next start looks for them again.
+    pub not_noted: Option<&'static str>,
 }
 
 /// Puts a [`Plan`] into the book of `dir`: the containers the plan needs are handed in as they are found
@@ -372,6 +390,8 @@ pub struct Seeder {
     plan: Plan,
     found: HashSet<[u8; 32]>,
     shaders: std::io::BufWriter<std::fs::File>,
+    /// Leonida (this base): no shader archive among the files looked through ([`Seeder::no_archive`]).
+    no_archive: bool,
 }
 
 impl Seeder {
@@ -393,7 +413,19 @@ impl Seeder {
             }
         }
         let shaders =std::fs::OpenOptions::new().create(true).append(true).open(dir.join(SHADERS))?;
-        Ok(Seeder { dir: dir.to_path_buf(), plan, found: HashSet::new(), shaders: std::io::BufWriter::new(shaders) })
+        Ok(Seeder {
+            dir: dir.to_path_buf(),
+            plan,
+            found: HashSet::new(),
+            shaders: std::io::BufWriter::new(shaders),
+            no_archive: false,
+        })
+    }
+
+    /// Leonida (this base): the files looked through hold no shader archive (`shaders.rpf`): what is left out is not
+    /// noted as missing ([`MISSING`]), as the files were not the title's.
+    pub fn no_archive(&mut self) {
+        self.no_archive = true;
     }
 
     /// How many containers are still to be found.
@@ -443,14 +475,41 @@ impl Seeder {
                 std::fs::OpenOptions::new().create(true).append(true).open(self.dir.join(file))?.write_all(bytes)?;
             }
         }
-        if !missing.is_empty() {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(self.dir.join(MISSING))?
-                .write_all(missing.as_bytes())?;
+        seeded.not_noted = not_noted(self.no_archive, self.plan.need.len(), self.found.len());
+        if !missing.is_empty() && seeded.not_noted.is_none() {
+            let path = self.dir.join(MISSING);
+            let header = format!("{SOURCE}{}", self.plan.source);
+            let before = std::fs::read_to_string(&path).unwrap_or_default();
+            if before.lines().next() == Some(header.as_str()) {
+                std::fs::OpenOptions::new().append(true).open(&path)?.write_all(missing.as_bytes())?;
+            } else {
+                // Another print, or a file written before the print: its keys held for other files, written again.
+                std::fs::write(&path, format!("{header}\n{missing}"))?;
+            }
         }
         Ok(seeded)
+    }
+}
+
+/// Leonida (this base): the keys of a [`MISSING`] file's `text` that hold for the shader files whose print is
+/// `source`: none unless its first line is [`SOURCE`] and that print.
+fn missing_noted(text: &str, source: &str) -> HashSet<[u8; 16]> {
+    let mut lines = text.lines();
+    match lines.next() {
+        Some(first) if first.strip_prefix(SOURCE) == Some(source) => lines.filter_map(key_from_hex).collect(),
+        _ => HashSet::new(),
+    }
+}
+
+/// Leonida (this base): why the recipes left out by a start are not to be noted as missing ([`MISSING`]): no shader
+/// archive among its files, or, of many containers wanted (`need`), less than 1 % found.
+fn not_noted(no_archive: bool, need: usize, found: usize) -> Option<&'static str> {
+    if no_archive {
+        Some("no shaders.rpf in the files looked through")
+    } else if need >= FEW_WANTED && found * 100 < need {
+        Some("less than 1 % of the containers wanted were found")
+    } else {
+        None
     }
 }
 
@@ -751,7 +810,7 @@ mod tests {
         assert!(seeder.offer(PIXEL).unwrap());
         assert_eq!(seeder.wanted(), 1);
         let seeded = seeder.finish().unwrap();
-        assert_eq!(seeded, Seeded { imported: 2, missing: 1, containers: 2 });
+        assert_eq!(seeded, Seeded { imported: 2, missing: 1, containers: 2, not_noted: None });
         assert_eq!(super::super::learned_from(player.path()), 1);
         let wanted: HashSet<String> = [&t.graphics, &t.compute, &t.masked].iter().map(|p| p.key().to_owned()).collect();
         // Leonida (this base): a quad mask variant is made to its pipeline's `quad_key`, as the game asks for it.
@@ -780,6 +839,83 @@ mod tests {
         std::fs::remove_file(player.path().join(MISSING)).unwrap();
         let fresh = super::plan(player.path(), read(&bytes).unwrap(), 0, true);
         assert_eq!((fresh.recipes.len(), fresh.need.len(), fresh.missing_before), (1, 1, 0));
+    }
+
+    /// Leonida (this base): a seed from the shader files of print `source` that finds the vertex and pixel
+    /// containers, not the compute one (`no_archive`: none of the files was a shader archive). The player's folder.
+    fn seeded_from(bytes: &[u8], source: &str, no_archive: bool) -> (tempfile::TempDir, Seeded) {
+        let player = tempfile::tempdir().unwrap();
+        let plan = plan_from(player.path(), read(bytes).unwrap(), 0, true, source);
+        let mut seeder = Seeder::new(player.path(), plan).unwrap();
+        if no_archive {
+            seeder.no_archive();
+        }
+        seeder.offer(VERTEX).unwrap();
+        seeder.offer(PIXEL).unwrap();
+        let seeded = seeder.finish().unwrap();
+        (player, seeded)
+    }
+
+    fn shipped_three() -> Vec<u8> {
+        let t = three();
+        let ours = folder(
+            &[(&t.graphics, &t.g_shaders, Some(&t.g)), (&t.compute, &t.c_shaders, None)],
+            &[(&t.masked, &t.m_shaders, Some(&t.g))],
+            "",
+        );
+        export_bytes(&[ours.path()]).0
+    }
+
+    /// Leonida (this base): recipes noted missing while looking in the shader files of one print are planned again
+    /// when the files are others (a game folder found again, the archive there now), and the file is written again
+    /// for the new print; under the same print they stay passed over.
+    #[test]
+    fn missing_notes_hold_only_for_the_same_shader_files() {
+        let bytes = shipped_three();
+        let (player, seeded) = seeded_from(&bytes, "a", false);
+        assert_eq!((seeded.missing, seeded.not_noted), (1, None));
+        let text = std::fs::read_to_string(player.path().join(MISSING)).unwrap();
+        assert_eq!(text.lines().next(), Some("source a"));
+        let same = plan_from(player.path(), read(&bytes).unwrap(), 0, true, "a");
+        assert_eq!((same.recipes.len(), same.missing_before), (0, 1), "the same files: passed over");
+        let other = plan_from(player.path(), read(&bytes).unwrap(), 0, true, "b");
+        assert_eq!((other.recipes.len(), other.missing_before, other.need.len()), (1, 0, 1), "other files: again");
+        // Not found under "b" either: the notes are those of "b" now, once.
+        let seeder = Seeder::new(player.path(), other).unwrap();
+        assert_eq!(seeder.finish().unwrap().missing, 1);
+        let text = std::fs::read_to_string(player.path().join(MISSING)).unwrap();
+        assert_eq!(text.lines().count(), 2);
+        assert_eq!(text.lines().next(), Some("source b"));
+        assert_eq!(plan_from(player.path(), read(&bytes).unwrap(), 0, true, "a").missing_before, 0);
+        assert_eq!(plan_from(player.path(), read(&bytes).unwrap(), 0, true, "b").missing_before, 1);
+    }
+
+    /// Leonida (this base): a notes file written before the print (keys only, as v2.0.x wrote it) holds for no
+    /// files: every recipe it names is planned again.
+    #[test]
+    fn missing_notes_without_a_print_are_not_read() {
+        let bytes = shipped_three();
+        let player = tempfile::tempdir().unwrap();
+        let keys: String = read(&bytes).unwrap().iter().map(|r| format!("{}\n", key_hex(&r.key))).collect();
+        std::fs::write(player.path().join(MISSING), keys).unwrap();
+        let p = plan_from(player.path(), read(&bytes).unwrap(), 0, true, "a");
+        assert_eq!((p.recipes.len(), p.missing_before), (3, 0));
+        assert_eq!(plan(player.path(), read(&bytes).unwrap(), 0, true).missing_before, 0);
+    }
+
+    /// Leonida (this base): with no shader archive among the files, or almost none of many containers found, what is
+    /// left out is not noted: the next start looks again.
+    #[test]
+    fn a_start_without_the_archive_notes_nothing_missing() {
+        let bytes = shipped_three();
+        let (player, seeded) = seeded_from(&bytes, "a", true);
+        assert_eq!(seeded.missing, 1);
+        assert!(seeded.not_noted.is_some());
+        assert!(!player.path().join(MISSING).exists());
+        assert_eq!(plan_from(player.path(), read(&bytes).unwrap(), 0, true, "a").recipes.len(), 1);
+        assert_eq!(not_noted(false, FEW_WANTED, 9), Some("less than 1 % of the containers wanted were found"));
+        assert_eq!(not_noted(false, FEW_WANTED, 10), None);
+        assert_eq!(not_noted(false, 77, 0), None, "a few wanted: the share is not judged");
     }
 
     /// Recipes seen only under other settings, or learned ones with the learning off, are not taken.

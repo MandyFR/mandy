@@ -119,7 +119,9 @@ fn seed(dir: &Path, file: &Path, shaders: &[PathBuf], learn: bool, current: u16)
     let bytes = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
     let all = recipes::read(&bytes).map_err(anyhow::Error::msg)?;
     let total = all.len();
-    let plan = recipes::plan(dir, all, current, learn);
+    // Leonida (this base): the recipes an earlier start noted missing hold only for the same shader files.
+    let (source, archive) = source_print(shaders);
+    let plan = recipes::plan_from(dir, all, current, learn, &source);
     let (known, other, learned_off, to_take) = (plan.known, plan.other_settings, plan.learned_off, plan.recipes.len());
     let missing_before = plan.missing_before;
     if to_take == 0 {
@@ -133,7 +135,11 @@ fn seed(dir: &Path, file: &Path, shaders: &[PathBuf], learn: bool, current: u16)
         "no shader archive given (warm --shaders <shaders.rpf>) for {} containers",
         plan.need.len()
     );
-    let seeder = Mutex::new(recipes::Seeder::new(dir, plan)?);
+    let mut seeder = recipes::Seeder::new(dir, plan)?;
+    if !archive {
+        seeder.no_archive();
+    }
+    let seeder = Mutex::new(seeder);
     let failed = Mutex::new(None);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     if lock(&seeder).wanted() > 0 {
@@ -157,7 +163,45 @@ fn seed(dir: &Path, file: &Path, shaders: &[PathBuf], learn: bool, current: u16)
         seeded.missing,
         began.elapsed().as_secs_f64()
     );
+    if let Some(why) = seeded.not_noted
+        && seeded.missing > 0
+    {
+        say!(
+            "LEONIDA_PIPELINE_RECIPES: the {} left out are not noted as missing ({why}): the next start looks for them again",
+            seeded.missing
+        );
+    }
     Ok(())
+}
+
+/// Leonida (this base): the print of the shader files under `shaders` (each file's canonical path and size, in
+/// order), which the recipes noted missing are kept for (`recipes-missing.txt`), and whether one of them is a shader
+/// archive (`shaders.rpf`). A start that looked in another folder (no archive, or another copy) has another print.
+fn source_print(shaders: &[PathBuf]) -> (String, bool) {
+    let mut files: Vec<(PathBuf, u64)> = Vec::new();
+    for root in shaders {
+        for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
+            let len = entry.metadata().map_or(0, |m| m.len());
+            if entry.file_type().is_file() && len <= MAX_FILE {
+                let path = std::fs::canonicalize(entry.path()).unwrap_or_else(|_| entry.into_path());
+                files.push((path, len));
+            }
+        }
+    }
+    files.sort();
+    let archive = files.iter().any(|(p, _)| is_archive(p));
+    let mut hasher = blake3::Hasher::new();
+    for (path, len) in &files {
+        hasher.update(path.to_string_lossy().to_lowercase().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(&len.to_le_bytes());
+    }
+    (hasher.finalize().to_hex()[..32].to_owned(), archive)
+}
+
+/// Whether `path` is the title's shader archive (`shaders.rpf`, any case).
+fn is_archive(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("shaders.rpf"))
 }
 
 /// `leonida pipeline-recipes check`: how many of the file's recipes the player's files can describe, against an
@@ -220,5 +264,30 @@ mod tests {
         assert_eq!(container(&source).unwrap().len(), 32);
         let short = Source::Raw { offset: 0, data: &data[..20] };
         assert!(container(&short).is_none());
+    }
+
+    /// Leonida (this base): a folder without a shader archive (a lone executable in a downloads folder) is no
+    /// archive, and its print is not the game folder's: the recipes noted missing there are looked for again in the
+    /// game folder. The same files give the same print. (Hand-made files, no game data.)
+    #[test]
+    fn the_print_follows_the_files_and_sees_the_archive() {
+        let root = std::env::temp_dir().join(format!("leonida-recipes-print-{}", std::process::id()));
+        let (lone, game) = (root.join("downloads"), root.join("game"));
+        std::fs::create_dir_all(&lone).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(lone.join("game_scarlett_master.exe"), b"stand-in").unwrap();
+        std::fs::write(game.join("game_scarlett_master.exe"), b"stand-in").unwrap();
+        std::fs::write(game.join("Shaders.RPF"), b"stand-in archive").unwrap();
+        let (a, a_archive) = source_print(std::slice::from_ref(&lone));
+        let (b, b_archive) = source_print(std::slice::from_ref(&game));
+        let (c, c_archive) = source_print(&[game.join("Shaders.RPF")]);
+        assert!(!a_archive);
+        assert!(b_archive && c_archive);
+        assert_ne!(a, b);
+        assert_ne!(b, c);
+        assert_eq!(source_print(std::slice::from_ref(&game)).0, b, "the same files, the same print");
+        std::fs::write(game.join("Shaders.RPF"), b"stand-in archive, another size").unwrap();
+        assert_ne!(source_print(std::slice::from_ref(&game)).0, b, "another size, another print");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
