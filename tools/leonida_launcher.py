@@ -5569,6 +5569,46 @@ def open_folder(path: str) -> None:
         subprocess.Popen(["xdg-open", path])
 
 
+# ---------------------------------------------------------------- the new launcher
+
+# Where the new Mandy launcher (an app that updates itself) is downloaded. This launcher gets no more updates: a
+# banner across the top of the window and a dialog at every start send the player there.
+NEW_LAUNCHER_URL = "https://clearfieldswimming.com/leonida/mandy/releases/latest"
+
+
+def new_launcher_notice() -> dict:
+    """The texts of the new launcher's banner and start dialog, in the window's language."""
+    return {
+        "title": t("A new Mandy launcher is out"),
+        "text": t("This one will get no more updates: download and install the new one. It finds your game folder "
+                  "by itself."),
+        "button": t("Download the new launcher"),
+        "download": t("Download"),
+        "later": t("Later"),
+    }
+
+
+def open_url(url: str, windows: bool = WINDOWS) -> bool:
+    """`url` in the default browser: webbrowser, else the system's own opener (Mandy 1.5.0's frozen Python has no
+    webbrowser module). False when nothing could open it."""
+    try:
+        import webbrowser
+        if webbrowser.open(url):
+            return True
+    except Exception:  # noqa: BLE001 (ImportError in the installed app, or a broken browser setting)
+        pass
+    try:
+        if windows:
+            os.startfile(url)  # noqa: S606 (the fixed download page, on the player's click)
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", url])
+        else:
+            subprocess.Popen(["xdg-open", url])
+        return True
+    except (OSError, AttributeError):
+        return False
+
+
 # ---------------------------------------------------------------- the window
 
 # The mockup's palette (leonida-notes/launcher_mockup.html) taken toward neutral: a city at night, its surfaces a
@@ -6915,7 +6955,7 @@ def run_gui() -> int:
             root.report_callback_exception = self.callback_failed
             self.auto_shown = None   # the first start's Auto preset (auto_first_start), shown on the Play card
             root.columnconfigure(1, weight=1)
-            root.rowconfigure(0, weight=1)
+            root.rowconfigure(1, weight=1)   # row 0: the new launcher's banner
             self.build_all("Play")
             # The F1 menu saves while the game runs: what the Play card shows of it is read again when the window
             # comes back to the front (and when a run ends, in finished()).
@@ -6924,7 +6964,7 @@ def run_gui() -> int:
             self.deps_missing, self.deps_prompted = [], False
             self.check_deps()   # from source too: Launcher.bat players and old zip copies never ran Mandy Setup
             self.read_news()   # What's new: the copy's CHANGELOG.md, and whether an update brought new lines
-            self.root.after(1500, self.offer_shortcut)
+            self.root.after(400, self.offer_new_launcher)   # then the shortcut offer, as before
             self.pump()
             # At every start, whatever an older launcher saved: players with the old "Check for updates at start"
             # unticked never saw an update. The check runs off the window's thread; without git or network the
@@ -6967,9 +7007,10 @@ def run_gui() -> int:
             self.nav_buttons: dict = {}
             self.current = ""
             self.style()
+            self.build_new_launcher_banner()
             self.build_nav()
             self.content = tk.Frame(self.root, bg=BG)
-            self.content.grid(row=0, column=1, sticky="nsew")
+            self.content.grid(row=1, column=1, sticky="nsew")
             self.content.columnconfigure(0, weight=1)
             self.content.rowconfigure(0, weight=1)
             self.pages = {name: tk.Frame(self.content, bg=BG) for name in self.PAGES}
@@ -7027,10 +7068,55 @@ def run_gui() -> int:
                         lightcolor=PANEL, darkcolor=PANEL)
             s.map("Vertical.TScrollbar", background=[("active", LINE)])
 
+        def build_new_launcher_banner(self):
+            """Across the top of the window, above every page: the new launcher is out, and a button to its download
+            page (NEW_LAUNCHER_URL). Always there: this launcher gets no more updates."""
+            px = self.px
+            notice = new_launcher_notice()
+            box = tk.Frame(self.root, bg=VIOLET_DEEP)
+            box.grid(row=0, column=0, columnspan=2, sticky="ew")
+            bar = tk.Frame(box, bg=VIOLET_DEEP, padx=px(20), pady=px(12))
+            bar.pack(fill="x")
+            tk.Frame(box, bg=PINK, height=px(3)).pack(fill="x")
+            bar.columnconfigure(0, weight=1)
+            words = tk.Frame(bar, bg=VIOLET_DEEP)
+            words.grid(row=0, column=0, sticky="w")
+            tk.Label(words, text=notice["title"], bg=VIOLET_DEEP, fg=ON_ACCENT, font=("Segoe UI Semibold", 14),
+                     anchor="w", justify="left").pack(anchor="w")
+            detail = tk.Label(words, text=notice["text"], bg=VIOLET_DEEP, fg=ON_ACCENT, font=("Segoe UI", 10),
+                              anchor="w", justify="left", wraplength=px(640))
+            detail.pack(anchor="w", pady=(px(2), 0))
+            button = tk.Label(bar, text=notice["button"], bg=ON_ACCENT, fg=VIOLET_DEEP,
+                              font=("Segoe UI Semibold", 11), cursor="hand2", padx=px(18), pady=px(9))
+            button.grid(row=0, column=1, sticky="e", padx=(px(16), 0))
+            button.bind("<Button-1>", lambda _e: self.open_new_launcher())
+            button.bind("<Enter>", lambda _e: button.configure(bg=blend(ON_ACCENT, PINK, 0.12)))
+            button.bind("<Leave>", lambda _e: button.configure(bg=ON_ACCENT))
+            bar.bind("<Configure>", lambda e: detail.configure(
+                wraplength=max(px(240), e.width - button.winfo_reqwidth() - px(60))))
+
+        def open_new_launcher(self):
+            """The banner's button and the start dialog's Download: the new launcher's page in the browser."""
+            if not open_url(NEW_LAUNCHER_URL):
+                messagebox.showinfo("Mandy", t("Open this page in your browser: {url}", url=NEW_LAUNCHER_URL))
+
+        def offer_new_launcher(self):
+            """At every start: the new launcher's dialog (Download / Later). Nothing is saved, so it comes back at the
+            next start. Then the shortcut offer, as before."""
+            try:
+                notice = new_launcher_notice()
+                yes, _remember = self.ask_remember(notice["title"], notice["text"], notice["download"],
+                                                   notice["later"], offer_remember=False)
+                if yes:
+                    self.open_new_launcher()
+                self.root.after(1100, self.offer_shortcut)
+            except tk.TclError:   # the window was closed meanwhile
+                pass
+
         def build_nav(self):
             px = self.px
             nav = tk.Frame(self.root, bg=NAV, width=px(170))
-            nav.grid(row=0, column=0, sticky="ns")
+            nav.grid(row=1, column=0, sticky="ns")
             nav.grid_propagate(False)
             nav.pack_propagate(False)
             head = tk.Frame(nav, bg=NAV)

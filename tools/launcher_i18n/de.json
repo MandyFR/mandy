@@ -660,5 +660,10 @@
   "{pct} % - about {left} left": "{pct} % - noch etwa {left}",
   "{made} / {total} steps": "{made} / {total} Schritte",
   "{total} pipelines to make": "{total} Pipelines vorzubereiten",
-  "No beta available": "Keine Beta verfügbar"
+  "No beta available": "Keine Beta verfügbar",
+  "A new Mandy launcher is out": "Ein neuer Mandy-Launcher ist da",
+  "This one will get no more updates: download and install the new one. It finds your game folder by itself.": "Dieser bekommt keine Updates mehr: Lade den neuen herunter und installiere ihn. Er findet deinen Spielordner selbst.",
+  "Download the new launcher": "Neuen Launcher herunterladen",
+  "Download": "Herunterladen",
+  "Open this page in your browser: {url}": "Öffne diese Seite in deinem Browser: {url}"
 }
