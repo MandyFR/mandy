@@ -74,7 +74,7 @@ fn check(files: &[(String, Vec<u8>)], registered: &[&str]) -> Result<(), String>
 /// reach them, `emit::rules_for`) and the auxiliary ones (no key: not run by
 /// `emit::translate`). Since #3683/#3875 a file is in exactly one of them.
 fn registered() -> Vec<&'static str> {
-    let mut all = leonida_shader::sources().to_vec();
+    let mut all = leonida_shader::all_sources().to_vec();
     all.extend_from_slice(leonida_shader::scoped_sources());
     all.extend_from_slice(leonida_shader::aux_sources());
     all
