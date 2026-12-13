@@ -253,8 +253,7 @@ const SET_MODEL_AS_NO_LONGER_NEEDED: u64 = 0xD742_B065_B526_9106;
 const IS_MODEL_IN_CDIMAGE: u64 = 0x8E93_0071_290C_4928;
 const IS_MODEL_A_VEHICLE: u64 = 0xD218_24F5_CAB0_9D98;
 
-/// How many of the title's updates a spawn waits for its model before it spawns anyway (as it did before it waited:
-/// the title's spawn then waits for the model itself, on this thread).
+/// How many of the title's updates a spawn waits for its model before it is given up ([`SpawnStep::GiveUp`]).
 const SPAWN_MODEL_WAIT_UPDATES: u64 = 300;
 
 /// What a waiting spawn does at an update ([`SpawnWait::step`]).
@@ -264,6 +263,12 @@ enum SpawnStep {
     Wait,
     /// Spawn now; `loaded`: whether the title reported the model loaded.
     Spawn { loaded: bool },
+    /// The model was asked for and not reported loaded in [`SPAWN_MODEL_WAIT_UPDATES`] updates: the title's spawn is
+    /// not called. Called with a model not loaded, it waits for the model itself, on this thread, inside the title's
+    /// update; a model that had not come in 300 updates did not come then either, and the title's update stood until
+    /// its watchdog ended the game (two autopilot benches on a 4070 Laptop, 13/12/2026: no frame for 20 s, the
+    /// thread inside the title's spawn, then the watchdog's write to 0).
+    GiveUp,
 }
 
 /// A spawn the title's thread has taken and that waits for its model, from the update it was asked at.
@@ -296,9 +301,7 @@ impl SpawnWait {
         match loaded {
             Some(true) => SpawnStep::Spawn { loaded: true },
             None => SpawnStep::Spawn { loaded: false },
-            Some(false) if self.waited(frame) >= SPAWN_MODEL_WAIT_UPDATES => {
-                SpawnStep::Spawn { loaded: false }
-            }
+            Some(false) if self.waited(frame) >= SPAWN_MODEL_WAIT_UPDATES => SpawnStep::GiveUp,
             Some(false) => SpawnStep::Wait,
         }
     }
@@ -1312,8 +1315,40 @@ impl Game {
             } else {
                 None
             };
-            let SpawnStep::Spawn { loaded } = wait.step(loaded, frame) else {
-                return;
+            let loaded = match wait.step(loaded, frame) {
+                SpawnStep::Wait => return,
+                SpawnStep::Spawn { loaded } => loaded,
+                // Looked at again and made late by its first call: taken as made, the title's spawn not called.
+                SpawnStep::GiveUp
+                    if made_late(
+                        wait.retry,
+                        self.spawned_places_once().and_then(|at| read_u32(at.id)),
+                    ) =>
+                {
+                    false
+                }
+                SpawnStep::GiveUp => {
+                    SPAWN_WAITS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pop_front();
+                    // Taken, as a spawn is: the next vehicle read is the one there was.
+                    {
+                        let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+                        spawned.pending = spawned.pending.saturating_sub(1);
+                    }
+                    placed::made_nothing(wait.key);
+                    log(&format!(
+                        "update {frame}: vehicle {:#018x} not spawned: model not reported loaded after {} updates \
+                         (the title's spawn would wait for it inside the title's update)",
+                        wait.key,
+                        wait.waited(frame)
+                    ));
+                    // SAFETY: forwarded from this function's contract; only a model asked for waits this long, and
+                    // SET_MODEL_AS_NO_LONGER_NEEDED takes a model.
+                    let _ = unsafe { self.native(SET_MODEL_AS_NO_LONGER_NEEDED, &[wait.key]) };
+                    continue;
+                }
             };
             SPAWN_WAITS
                 .lock()
@@ -1324,7 +1359,7 @@ impl Game {
                 _ if wait.retry.is_some() => format!("looked at again after {waited} updates"),
                 (true, true) => format!("model reported loaded after {waited} updates"),
                 (true, false) => {
-                    format!("model not reported loaded after {waited} updates: spawned anyway")
+                    format!("no answer of HAS_MODEL_LOADED after {waited} updates: spawned anyway")
                 }
                 (false, _) => "model not waited for".to_owned(),
             };
@@ -2640,9 +2675,9 @@ mod tests {
         assert!(spawn_made_one(None, Some(0x42)) && spawn_made_one(Some(0x41), None));
     }
 
-    /// Steps a wait asked at update 10 through `answers` (one per update from 11 on): the update it spawned at and
-    /// whether the model was loaded then.
-    fn run_wait(requested: bool, answers: impl Fn(u64) -> Option<bool>) -> (u64, bool) {
+    /// Steps a wait asked at update 10 through `answers` (one per update from 11 on): the update its wait ended at
+    /// and how (spawned, with whether the model was loaded then, or given up).
+    fn run_wait(requested: bool, answers: impl Fn(u64) -> Option<bool>) -> (u64, SpawnStep) {
         let wait = SpawnWait {
             key: 0x10d3,
             asked_at: 10,
@@ -2650,8 +2685,9 @@ mod tests {
             retry: None,
         };
         for frame in 11..10 + SPAWN_MODEL_WAIT_UPDATES * 2 {
-            if let SpawnStep::Spawn { loaded } = wait.step(answers(frame), frame) {
-                return (frame, loaded);
+            let step = wait.step(answers(frame), frame);
+            if step != SpawnStep::Wait {
+                return (frame, step);
             }
         }
         panic!("the wait never ended");
@@ -2660,7 +2696,10 @@ mod tests {
     #[test]
     fn a_spawn_waits_for_its_model_then_spawns() {
         // Loaded at the fifth update after it was asked: spawned then, not before.
-        assert_eq!(run_wait(true, |frame| Some(frame >= 15)), (15, true));
+        assert_eq!(
+            run_wait(true, |frame| Some(frame >= 15)),
+            (15, SpawnStep::Spawn { loaded: true })
+        );
         let wait = SpawnWait {
             key: 1,
             asked_at: 10,
@@ -2679,14 +2718,18 @@ mod tests {
             retry: None,
         };
         assert_eq!(wait.step(Some(true), 10), SpawnStep::Spawn { loaded: true });
-        assert_eq!(run_wait(true, |_| Some(true)), (11, true));
+        assert_eq!(
+            run_wait(true, |_| Some(true)),
+            (11, SpawnStep::Spawn { loaded: true })
+        );
     }
 
     #[test]
-    fn a_model_never_loaded_spawns_anyway_at_the_timeout() {
+    fn a_model_never_loaded_is_given_up_at_the_timeout() {
+        // The title's spawn is not called with a model not loaded: it would wait for it inside the title's update.
         assert_eq!(
             run_wait(true, |_| Some(false)),
-            (10 + SPAWN_MODEL_WAIT_UPDATES, false)
+            (10 + SPAWN_MODEL_WAIT_UPDATES, SpawnStep::GiveUp)
         );
         let wait = SpawnWait {
             key: 1,
@@ -2697,6 +2740,22 @@ mod tests {
         assert_eq!(
             wait.step(Some(false), 10 + SPAWN_MODEL_WAIT_UPDATES - 1),
             SpawnStep::Wait
+        );
+        // Looked at again, the same: given up at the timeout, not spawned.
+        let again = SpawnWait {
+            retry: Some(Retry {
+                kept: Some(0x41),
+                was_in: false,
+            }),
+            ..wait
+        };
+        assert_eq!(
+            again.step(Some(false), 10 + SPAWN_RETRY_AFTER),
+            SpawnStep::Wait
+        );
+        assert_eq!(
+            again.step(Some(false), 10 + SPAWN_MODEL_WAIT_UPDATES),
+            SpawnStep::GiveUp
         );
     }
 
@@ -2710,7 +2769,10 @@ mod tests {
             retry: None,
         };
         assert_eq!(wait.step(None, 10), SpawnStep::Spawn { loaded: false });
-        assert_eq!(run_wait(false, |_| None), (11, false));
+        assert_eq!(
+            run_wait(false, |_| None),
+            (11, SpawnStep::Spawn { loaded: false })
+        );
     }
 
     #[test]
