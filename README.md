@@ -84,7 +84,11 @@ source and let each player supply their own copy.
   |---|---|
   | under 7 GB | Series S profile, textures two levels down |
   | 7 to 10 GB | Series S profile |
-  | 11 GB and more | no recommendation |
+  | 11 GB and more | Series X profile |
+
+  On its very first start the launcher picks the profile from this table (Series S when the video memory cannot be
+  read). After that the choice is yours: PC Setup offers the recommendation with an *Apply* button and never changes
+  a saved setting by itself.
 
 - **16 GB of RAM or more, and a Windows page file.** The game commits far more memory than most PCs have; with the
   page file turned off it crashes. The PC Setup page checks both.

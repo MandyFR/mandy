@@ -44,8 +44,8 @@ processors or fewer.
 
 Player reports per hardware class (each line's `source` in the JSON says how many and on which cards) and our own
 measurements of the stream and VRAM budgets. The launcher's older `recommended_preset` (Series S under 11 GB,
-textures two levels down under 7 GB) is a subset of this table, except that the table also proposes Series S on
-10-12 GB cards and one level down on 8 GB cards.
+textures two levels down under 7 GB, Series X from 11 GB; also the console profile of a first start) is a subset of
+this table, except that the table also proposes Series S on 10-12 GB cards and one level down on 8 GB cards.
 
 ## `leonida recommend`
 
