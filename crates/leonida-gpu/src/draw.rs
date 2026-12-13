@@ -1416,6 +1416,9 @@ impl Bits {
 
 /// Single dynamic slots a list takes at a time (`State::single`).
 const SINGLES_AT_ONCE: u32 = 16;
+// Even: where singles go in pairs (`State::single`), a batch holds whole pairs, so the
+// slot behind a single is the batch's own.
+const _: () = assert!(SINGLES_AT_ONCE % 2 == 0);
 
 /// The most entries a table's list has: a selected entry past it (an index
 /// from a root constant) is not written.
@@ -6620,7 +6623,24 @@ impl State {
     /// A single dynamic slot of the view heap `heap_key`
     /// for this list, taken [`SINGLES_AT_ONCE`] at a time and held with the
     /// list's other dynamic slots until its submission has run.
+    ///
+    /// Where singles go in pairs (constants read through constant buffer
+    /// views too), the slot behind it is made a null constant buffer view
+    /// first: the shader reads a table entry the layout names as constants
+    /// there, and only a constant view's own arm and [`Self::null_constants`]
+    /// write theirs. Any other single (a refused view, another view's record)
+    /// so reads zeros there, not what an earlier list left in the slot.
     fn single(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<u32> {
+        let index = self.take_single(heap_key, host)?;
+        if leonida_shader::emit::constants_cbv_views() {
+            host.null_constants_at(index + 1);
+        }
+        Some(index)
+    }
+
+    /// The slot [`Self::single`] hands out (it alone calls this): the next of
+    /// the list's batch, or the first of a new one.
+    fn take_single(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<u32> {
         if self.singles.0 != heap_key {
             self.singles = (heap_key, Vec::new());
         }
