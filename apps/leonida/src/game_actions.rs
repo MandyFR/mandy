@@ -456,6 +456,15 @@ fn take_first(
     took
 }
 
+/// How many updates apart a spawn waiting for its model has what HAS_MODEL_LOADED answers logged.
+const SPAWN_WAIT_LOG_EVERY: u64 = 60;
+
+/// Whether a spawn waiting for its model has its line in the log at update `frame` ([`SPAWN_WAIT_LOG_EVERY`]).
+fn wait_line_due(wait: &SpawnWait, frame: u64) -> bool {
+    let waited = wait.waited(frame);
+    wait.requested && waited > 0 && waited.is_multiple_of(SPAWN_WAIT_LOG_EVERY)
+}
+
 /// What the title's spawn did: made a vehicle (the log line), or nothing, what the first call keeps then.
 enum Spawn {
     Made(String),
@@ -1387,6 +1396,18 @@ impl Game {
                 None
             };
             let step = wait.step(loaded, frame, Instant::now());
+            if step == SpawnStep::Wait && wait_line_due(&wait, frame) {
+                log(&format!(
+                    "update {frame}: vehicle {:#018x}: HAS_MODEL_LOADED {} after {} updates",
+                    wait.key,
+                    match loaded {
+                        Some(true) => "yes",
+                        Some(false) => "no",
+                        None => "no answer",
+                    },
+                    wait.waited(frame)
+                ));
+            }
             let late = step == SpawnStep::GiveUp
                 && made_late(
                     wait.retry,
@@ -2970,6 +2991,30 @@ mod tests {
             }
         );
         assert_eq!((waits.len(), pending), (0, 0));
+    }
+
+    #[test]
+    fn a_spawn_waiting_for_its_model_is_logged_every_sixty_updates() {
+        let wait = SpawnWait {
+            key: 1,
+            asked_at: 10,
+            requested: true,
+            asked_when: t0(),
+            retry: None,
+        };
+        let due: Vec<u64> = (10..10 + SPAWN_MODEL_WAIT_UPDATES)
+            .filter(|frame| wait_line_due(&wait, *frame))
+            .map(|frame| frame - 10)
+            .collect();
+        assert_eq!(due, vec![60, 120, 180, 240]);
+        let not_asked = SpawnWait {
+            requested: false,
+            ..wait
+        };
+        assert!(
+            !wait_line_due(&not_asked, 70),
+            "a model not asked for is not waited for"
+        );
     }
 
     #[test]

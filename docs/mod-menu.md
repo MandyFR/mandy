@@ -61,8 +61,9 @@ The other `LEONIDA_MENU_*` variables belong to the F1 settings menu and its laun
   not replaced (a cheat typed in game is not seen). A spawn first asks the title for its model and waits for
   it; a model still not loaded once both 300 updates and 30 s have passed is given up and nothing is spawned
   (called with a model not loaded, the title's spawn waits for it inside the title's update: twice on 13/12 the
-  game made no frame for 20 s and the title's watchdog ended it). A model IS_MODEL_IN_CDIMAGE or
-  IS_MODEL_A_VEHICLE says no to is not spawned either.
+  game made no frame for 20 s and the title's watchdog ended it). The log has what HAS_MODEL_LOADED answers
+  every 60 updates of the wait. A model IS_MODEL_IN_CDIMAGE or IS_MODEL_A_VEHICLE says no to is not spawned
+  either.
 - Left out: what in-game tests showed does nothing (moon gravity, no traffic, no pedestrians, no random police,
   blackout, strong wind; tried again on 12/11 with the natives' "this frame" forms: the traffic and the city's
   lights stay; the toggles for random trains and boats went with them, not seen to work), and what nothing provides on this base
