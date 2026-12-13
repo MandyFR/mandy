@@ -1,4 +1,31 @@
-# Mandy (`leonida`)
+<h1 align="center">
+  <br>
+  <a>
+  <img src="launcher/src/assets/logo/mandy-logo-full.svg" alt="Mandy" width="200">
+</a>
+
+  <br>
+  <b>Mandy</b>
+  <br>
+</h1>
+
+<h4 align="center">Grand Theft Auto VI (Xbox Series) running on Windows, from your own copy.
+</h4>
+
+<p align="center">
+  <a href="#where-it-stands">Status</a> |
+  <a href="#playing-it">Playing it</a> |
+  <a href="#installing-with-the-mandy-launcher">Installing</a> |
+  <a href="#in-the-game">In the game</a> |
+  <a href="#without-the-launcher">Without the launcher</a> |
+  <a href="#known-problems">Known problems</a> |
+  <a href="#how-it-fits-together">How it fits together</a> |
+  <a href="#want-to-help">Want to help?</a> |
+  <a href="#credits">Credits</a> |
+  <a href="#license">License</a> |
+  <a href="https://discord.gg/GrandTheftPC">Discord</a> |
+  <a href="https://t.me/mandyport">Telegram</a>
+</p>
 
 **Mandy** runs the Xbox Series build of Grand Theft Auto VI natively on Windows, on Direct3D 12, from a copy the
 player supplies. The console's processor is x86-64 like a PC's, so the game's own code is loaded and run as it is;
@@ -8,18 +35,6 @@ starts it.
 
 This page describes **Mandy 2** (version 2.0.0 and later): the new launcher and the runtime it ships with.
 
-<p align="center">
-  <a href="#what-you-need">What you need</a> |
-  <a href="#installing-with-the-mandy-launcher">Installing</a> |
-  <a href="#the-launcher">The launcher</a> |
-  <a href="#in-the-game">In the game</a> |
-  <a href="#coming-from-the-earlier-launcher">Coming from the earlier launcher</a> |
-  <a href="#without-the-launcher">Without the launcher</a> |
-  <a href="#contributing">Contributing</a> |
-  <a href="#credits">Credits</a> |
-  <a href="#license">License</a>
-</p>
-
 > [!IMPORTANT]
 > **This repository contains no game files, code or assets**, no keys and no executable of the game, and it does not
 > explain how to get them. You need your own copy, with its files already readable on disk. Nothing here decrypts or
@@ -27,7 +42,24 @@ This page describes **Mandy 2** (version 2.0.0 and later): the new launcher and 
 > game (translated shaders, compiled pipelines, caches and your saves) comes from your copy and stays on your PC:
 > never share those files. Mandy is not affiliated with or endorsed by the game's publisher or by Microsoft.
 
-## Before you start
+Discord: https://discord.gg/GrandTheftPC · Telegram: https://t.me/mandyport
+
+## Where it stands
+
+**Playable in the open world, below the goal of a steady 30 frames a second.** The figures below are this version's
+(2.0.0), measured by the project's testers on 2026-12-13, with ray tracing on and no frame generation.
+
+| | |
+|---|---|
+| RTX 4070 Laptop GPU (8 GB) | 3840x2160 output, DLSS Performance (model K): **18.7 to 18.9 frames a second** with this version's shader translation, against 16.4 to 16.8 without it (+13 %), in one A/B series measured on 2026-12-13 |
+| RTX 5090 | the same settings, driving: **51.6 to 52.4 frames a second**, measured on 2026-12-13 |
+| First start | the shader preparation with an empty cache, measured on 2026-12-13: about 6 minutes on an RTX 3090 PC, about 92 minutes on an RTX 4060 with a 6-core Ryzen 5 3600 ([details](docs/pipeline-recipes.md)). Later starts take seconds |
+| What works | loading a save into the open world; walking and driving; keyboard and mouse, Xbox and PlayStation pads, each with its own button prompts ([controls](docs/controls-and-input.md)) |
+| Goal | a steady 30 rendered frames a second. **Not reached yet**: the frame rate is what most of the work goes into |
+
+## Playing it
+
+### Before you start
 
 By following these steps you agree to use only a copy of the game that you obtained lawfully, and you confirm that
 you own or are otherwise authorised to use the copy you point Mandy at. The project does not help you obtain it and
@@ -37,7 +69,7 @@ Do not ask for, link to or distribute repackaged builds that bundle proprietary 
 package is not this project, and problems it causes are out of scope. If you share a build, share this repository's
 source and let each player supply their own copy.
 
-## What you need
+### What you need
 
 - **Your own copy** of the Xbox Series package, **version 1.0.2.1**, with its files readable on disk: the folder that
   holds `game_scarlett_master.exe`. The launcher can check every file of it against the package's sizes and SHA-256
@@ -61,14 +93,23 @@ source and let each player supply their own copy.
   page file turned off it crashes. The PC Setup page checks both.
 - **Disk space** for the shader cache and the compiled pipelines, which the first start writes.
 
-## Installing with the Mandy launcher
+### Installing with the Mandy launcher
 
-1. Download **`mandy-win64.zip`** from the
-   [releases page](https://clearfieldswimming.com/leonida/mandy/releases/latest). The release lists the SHA-256 of its
-   files (`SHA256SUMS.txt`): in PowerShell, `Get-FileHash .\mandy-win64.zip -Algorithm SHA256`.
-2. **Extract the whole archive** into a folder of its own (not into the game's folder): `mandy-launcher.exe`, `leonida.exe`,
-   the `shader-replace` folder and the other files must stay together.
-3. Run **`mandy-launcher.exe`**. If Windows SmartScreen stops it, choose **More info**, then **Run anyway**.
+The [releases page](https://clearfieldswimming.com/leonida/mandy/releases/latest) offers two ways to the same
+install. The release lists the SHA-256 of its files (`SHA256SUMS.txt`): in PowerShell, for example,
+`Get-FileHash .\mandy-win64.zip -Algorithm SHA256`. The launcher is not signed: if Windows SmartScreen stops it,
+choose **More info**, then **Run anyway**.
+
+- **`Mandy.exe` alone.** Download it and run it. It is the launcher by itself: on its first start it offers to
+  install Mandy into `%LOCALAPPDATA%\Programs\Mandy Launcher` (or a folder you choose), then downloads the release's
+  `mandy-win64.zip`, checks it against the release's SHA-256, extracts it there and starts again from there.
+- **Or `mandy-win64.zip`.** Download it and **extract the whole archive** into a folder of its own (not into the
+  game's folder): `mandy-launcher.exe`, `leonida.exe`, the `shader-replace` folder and the other files must stay
+  together. Then run **`mandy-launcher.exe`**. On its first start it offers to install itself, with those files,
+  into `%LOCALAPPDATA%\Programs\Mandy Launcher` (or a folder you choose) and starts again from there. Started from
+  inside the zip without extracting it, it asks you to extract the whole archive first.
+
+Either way you end with the same install, and what follows is the same.
 
 On its first start the launcher:
 
@@ -91,7 +132,7 @@ click downloads `mandy-win64.zip`, checks it against the release's SHA-256 and i
 launcher together. Your saves, settings and caches are kept. Releases come from
 [clearfieldswimming.com/leonida/mandy](https://clearfieldswimming.com/leonida/mandy) only.
 
-## The launcher
+### The launcher
 
 Five pages, in the order of the top bar:
 
@@ -131,7 +172,7 @@ Five pages, in the order of the top bar:
 - **Console.** The output of the game and of the shader preparation as it comes, filtered by errors, game or
   shaders, and copied in one click for a bug report.
 
-## In the game
+### In the game
 
 - **F1** (or RB with the d-pad's Right on a pad): the settings menu, over the game. Its *Keys* tab lists every key,
   and a key is changed there.
@@ -147,7 +188,7 @@ When something goes wrong: [docs/troubleshooting-and-crashes.md](docs/troublesho
 and what to do), [docs/faq.md](docs/faq.md), and PC Setup's *Export logs* for a bug report. Check the zip before
 sharing it: it must not hold game files.
 
-## Coming from the earlier launcher
+### Coming from the earlier launcher
 
 Version 2 has a new launcher. **Install it once**, as above: the earlier launcher does not update to version 2, and
 it is not updated any more. Then:
@@ -157,14 +198,14 @@ it is not updated any more. Then:
 - expect the shader preparation on the first start of version 2, as on any new install;
 - remove the earlier launcher from Windows' installed apps when you no longer need it.
 
-## Without the launcher
+### Without the launcher
 
 `leonida.exe` runs without the launcher. Without it you choose the folders yourself, nothing updates itself, and the
 NVIDIA, AMD and Intel files the launcher downloads (DLSS, FidelityFX, XeSS...) are not there unless you put them in
 place yourself ([docs/environment-variables.md](docs/environment-variables.md) names the folders, for example
 `LEONIDA_DLSS_PATH`).
 
-### Already built: the release archive
+#### Already built: the release archive
 
 1. Download **`mandy-win64.zip`** from the
    [releases page](https://clearfieldswimming.com/leonida/mandy/releases/latest) and extract it into a folder of its
@@ -191,7 +232,7 @@ place yourself ([docs/environment-variables.md](docs/environment-variables.md) n
    `%LOCALAPPDATA%\leonida\data` unless `LEONIDA_CACHE_DIR` and `LEONIDA_DATA_DIR` say otherwise; `leonida.exe
    config` shows the folders in use. Every subcommand and switch: [docs/environment-variables.md](docs/environment-variables.md).
 
-### From source
+#### From source
 
 Take the **Source code** archive (zip or tar.gz) the releases page attaches to each release, or clone the repository.
 Those archives hold the repository's files only; the repository has no Git submodules, so nothing else needs
@@ -223,7 +264,42 @@ pnpm tauri build                                   # launcher\src-tauri\target\r
 in [docs/setup-and-quickstart.md](docs/setup-and-quickstart.md), how the pieces fit together in
 [docs/architecture.md](docs/architecture.md), and the index of the documentation is [docs/README.md](docs/README.md).
 
-## Contributing
+## Known problems
+
+- **The frame rate** is below the goal of a steady 30 frames a second ([above](#where-it-stands)).
+- **The first start is long**, and it comes back after a graphics driver update or a Mandy update that changes the
+  shaders. A pipeline the shipped list does not hold is made in the game the first time it is met, which can stutter
+  once; it is made before the game at the next start
+  ([troubleshooting](docs/troubleshooting-and-crashes.md), [pipeline list](docs/pipeline-recipes.md)).
+- **Button prompts are chosen once, at start**: a pad connected after that can leave keyboard prompts on screen.
+  `LEONIDA_PROMPTS` forces a style ([controls](docs/controls-and-input.md)).
+- **NVIDIA cards are reset (`0x887A0005`) when the driver's shader heap for `leonida.exe` is left at its default**
+  512 MiB: PC Setup raises it when you click its fix (an administrator prompt) ([troubleshooting](docs/troubleshooting-and-crashes.md)).
+- **Cards under 10 GB**: green or red fringes along water edges, or coloured blocks in Focus on the Series S profile,
+  can come from the memory shared between the title's render targets there; `LEONIDA_ALIAS_SHARE=0` turns that
+  sharing off, at the cost of video memory ([troubleshooting](docs/troubleshooting-and-crashes.md)).
+- **DLSS 5 (Neural Rendering)** has not been tested with frame generation. Turning it on in the middle of a game
+  freezes the picture once, for 0.15 to 1.9 s (measured on an RTX 5090).
+- **Cards other than NVIDIA GeForce RTX** are not what Mandy is tuned and tested on; the launcher's PC Setup page
+  warns on them.
+
+## How it fits together
+
+| Piece | What it does | Where |
+|---|---|---|
+| Mandy launcher | installs, sets up, updates and starts the game: the Play, PC Setup, Settings, Mods and Console pages (Tauri 2, Svelte front end, Rust back end) | [`launcher/`](launcher/) |
+| `leonida.exe` | the command-line front end: `first-start`, `run`, `warm`, `config`, `nv-profile`, `zip-logs` and the others | [`apps/leonida`](apps/leonida) |
+| Loader | maps the game's executable, runs its code natively and emulates the console processor's instructions a PC may lack | [`crates/leonida-loader`](crates/leonida-loader) |
+| Shader translator | turns the game's Xbox Series shader containers into DXIL for the PC's graphics card | [`crates/leonida-shader`](crates/leonida-shader) |
+| Direct3D 12 renderer | the console's graphics objects, command lists and GPU memory on Direct3D 12; pipelines and their cache, upscalers and frame generation, the overlays | [`crates/leonida-gpu`](crates/leonida-gpu) |
+| System layer | the console's system software reimplemented, the F1 settings menu and its files | [`crates/leonida-hle`](crates/leonida-hle) |
+
+[docs/architecture.md](docs/architecture.md) describes each piece and how they talk to each other.
+
+## Want to help?
+
+The biggest open piece is **the frame rate**: a steady 30 frames a second is the goal ([above](#where-it-stands)),
+then the [known problems](#known-problems).
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) first (the rules, the claim before a pull request, the tests to run), and
 [AGENTS.md](AGENTS.md) before letting a coding agent work on the repository. Never attach game files, extracted
