@@ -146,7 +146,7 @@ pub(super) fn neural(up: &Up) -> Neural {
 
 /// Its badge: `NR` while it runs, that it is off where it was asked for and
 /// does not run, none where it is not asked for.
-fn neural_badge(now: Neural, lang: Lang) -> Option<(String, Chip)> {
+pub(super) fn neural_badge(now: Neural, lang: Lang) -> Option<(String, Chip)> {
     match now {
         Neural::Off => None,
         Neural::Running => Some(("NR".to_owned(), Chip::Fg)),
