@@ -79,18 +79,22 @@ impl Check {
     }
 }
 
-/// Recommended console profile and texture detail for a card with
-/// `vram_gb` GB: Series S up to 10 GB, textures two levels down up to 6 GB
-/// (suggested, never forced: the Setup tab applies it on request).
-pub fn recommended_preset(vram_gb: f64) -> Option<(&'static str, &'static str)> {
+/// Recommended console profile, texture detail and upscaler mode (`upscaler_mode` in settings.ini) for a card with
+/// `vram_gb` GB: Series S up to 10 GB, textures two levels down up to 6 GB; from 12 GB Series X with the upscaler in
+/// Quality, so the picture is rendered at 2/3 of the output as on the console (Performance, the game's default,
+/// renders below the console's resolution). Between 11 and 12 GB nothing is recommended. "default" leaves a part as
+/// it is. Suggested, never forced: the Setup tab applies it on request.
+pub fn recommended_preset(vram_gb: f64) -> Option<(&'static str, &'static str, &'static str)> {
     if vram_gb <= 0.0 {
         None
     } else if vram_gb < 7.0 {
-        Some(("series-s", "2 levels down"))
+        Some(("series-s", "2 levels down", "default"))
     } else if vram_gb < 11.0 {
-        Some(("series-s", "default"))
-    } else {
+        Some(("series-s", "default", "default"))
+    } else if vram_gb < 12.0 {
         None
+    } else {
+        Some(("series-x", "default", "quality"))
     }
 }
 
@@ -354,17 +358,41 @@ fn check_driver(facts: &Facts) -> Option<Check> {
     Some(check.facts(Some(measured), expected))
 }
 
-fn check_preset(facts: &Facts, console: &str, texture: &str) -> Option<Check> {
-    let (want_console, want_texture) = recommended_preset(facts.vram_gb)?;
+/// The console and the upscaler mode as the preset check shows them, each mode with its own template so that the
+/// interface translates its name ("" is the game's default, Performance).
+fn upscaler_fact(console: String, mode: &str) -> Fact {
+    let c = [("console", console)];
+    match mode {
+        "quality" => fact("{console} · upscaler Quality", c),
+        "" | "default" | "performance" => fact("{console} · upscaler Performance", c),
+        "native" => fact("{console} · upscaler Native", c),
+        "ultra quality" => fact("{console} · upscaler Ultra quality", c),
+        "balanced" => fact("{console} · upscaler Balanced", c),
+        "ultra performance" => fact("{console} · upscaler Ultra performance", c),
+        other => {
+            let [(_, console)] = c;
+            fact("{console} · upscaler {mode}", [("console", console), ("mode", other.to_owned())])
+        }
+    }
+}
+
+fn check_preset(facts: &Facts, console: &str, texture: &str, upscaler: &str) -> Option<Check> {
+    let (want_console, want_texture, want_upscaler) = recommended_preset(facts.vram_gb)?;
     let title = "Settings for your VRAM";
-    let ok = console == want_console && (want_texture == "default" || texture == want_texture);
-    let wanted = if want_texture == "default" {
+    let ok = console == want_console
+        && (want_texture == "default" || texture == want_texture)
+        && (want_upscaler == "default" || upscaler == want_upscaler);
+    let console_label = |c: &str| if c == "series-s" { "Series S".to_owned() } else if c == "series-x" { "Series X".to_owned() } else { c.to_owned() };
+    let wanted = if want_upscaler != "default" {
+        format!("{} and upscaler Quality (renders at 2/3 of the output, as the console does)", console_label(want_console))
+    } else if want_texture == "default" {
         "Series S".to_owned()
     } else {
         "Series S and Texture Detail −2 levels (fixes textures staying black or blurry on 6 GB cards)".to_owned()
     };
-    let console_label = |c: &str| if c == "series-s" { "Series S".to_owned() } else if c == "series-x" { "Series X".to_owned() } else { c.to_owned() };
-    let (measured, expected) = if want_texture == "default" {
+    let (measured, expected) = if want_upscaler != "default" {
+        (upscaler_fact(console_label(console), upscaler), upscaler_fact(console_label(want_console), want_upscaler))
+    } else if want_texture == "default" {
         (fact("{console}", [("console", console_label(console))]), fact("{console}", [("console", console_label(want_console))]))
     } else {
         (
@@ -597,14 +625,14 @@ fn check_memory(facts: &Facts, cache_dir: &Path, free: impl FnOnce(&Path) -> Opt
         .facts(measured, fact("{ram} GB RAM · {free} GB free", [("ram", "16".into()), ("free", "20".into())]))
 }
 
-/// Every check, for the launcher's config and the settings it read.
-pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) -> Vec<Check> {
+/// Every check, for the launcher's config and the settings it read (`upscaler` is settings.ini's `upscaler_mode`).
+pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str, upscaler: &str) -> Vec<Check> {
     let facts = facts();
     let procs = processes();
     let exe = &config.paths.leonida_exe;
     let mut checks = vec![check_gpu(&facts)];
     checks.extend(check_driver(&facts));
-    checks.extend(check_preset(&facts, console, texture));
+    checks.extend(check_preset(&facts, console, texture, upscaler));
     checks.push(check_pagefile(&facts));
     checks.extend(check_nvprofile(&facts, exe, root));
     // As Mandy did: on a PC with more than one GPU the High performance one is set for leonida.exe at once (the
@@ -794,11 +822,42 @@ mod tests {
 
     #[test]
     fn presets_follow_vram() {
-        assert_eq!(recommended_preset(5.9), Some(("series-s", "2 levels down")));
-        assert_eq!(recommended_preset(8.0), Some(("series-s", "default")));
-        assert_eq!(recommended_preset(10.0), Some(("series-s", "default")));
-        assert_eq!(recommended_preset(12.0), None);
+        assert_eq!(recommended_preset(5.9), Some(("series-s", "2 levels down", "default")));
+        assert_eq!(recommended_preset(8.0), Some(("series-s", "default", "default")));
+        assert_eq!(recommended_preset(10.0), Some(("series-s", "default", "default")));
+        assert_eq!(recommended_preset(11.0), None);
+        assert_eq!(recommended_preset(11.9), None);
+        assert_eq!(recommended_preset(12.0), Some(("series-x", "default", "quality")));
+        assert_eq!(recommended_preset(16.0), Some(("series-x", "default", "quality")));
+        assert_eq!(recommended_preset(24.0), Some(("series-x", "default", "quality")));
         assert_eq!(recommended_preset(0.0), None);
+    }
+
+    /// From 12 GB the check asks for Series X with the upscaler in Quality; below, the upscaler is not looked at.
+    #[test]
+    fn the_preset_check_wants_quality_from_12_gb() {
+        let card = |gb: f64| Facts { vram_gb: gb, ..Facts::default() };
+        assert!(check_preset(&card(11.9), "series-x", "", "").is_none());
+        for gb in [12.0, 16.0, 24.0] {
+            // The game's default (Performance) and Series S: a warning with the Apply button.
+            let unset = check_preset(&card(gb), "series-x", "", "").unwrap();
+            assert!(matches!(unset.status, Status::Warn));
+            assert_eq!(unset.fix, Some("Apply recommended"));
+            assert_eq!(unset.measured, Some(fact("{console} · upscaler Performance", [("console", "Series X".into())])));
+            assert_eq!(unset.expected, Some(fact("{console} · upscaler Quality", [("console", "Series X".into())])));
+            assert!(matches!(check_preset(&card(gb), "series-s", "", "quality").unwrap().status, Status::Warn));
+            assert!(matches!(check_preset(&card(gb), "series-x", "", "balanced").unwrap().status, Status::Warn));
+            let done = check_preset(&card(gb), "series-x", "", "quality").unwrap();
+            assert!(matches!(done.status, Status::Ok));
+            assert_eq!(done.fix, None);
+            assert!(done.detail.starts_with("Matches the recommendation"), "{}", done.detail);
+        }
+        // Up to 10 GB only the console (and the textures) count.
+        assert!(matches!(check_preset(&card(8.0), "series-s", "", "").unwrap().status, Status::Ok));
+        assert!(matches!(check_preset(&card(8.0), "series-s", "", "quality").unwrap().status, Status::Ok));
+        // A mode the launcher does not know is shown as it is.
+        let odd = check_preset(&card(16.0), "series-x", "", "0.7").unwrap();
+        assert_eq!(odd.measured, Some(fact("{console} · upscaler {mode}", [("console", "Series X".into()), ("mode", "0.7".into())])));
     }
 
     #[test]

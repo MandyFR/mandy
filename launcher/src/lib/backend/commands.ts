@@ -73,7 +73,8 @@ export interface Commands {
   bootstrap(): Promise<Bootstrap>
   startProcess(config: Config, kind: ProcessKind, diagnostic: boolean): Promise<void>
   stopProcess(): Promise<void>
-  pcChecks(config: Config, consoleProfile: string, texture: string): Promise<SetupCheck[]>
+  /** `upscaler` is settings.ini's `upscaler_mode` (empty: the game's default, Performance). */
+  pcChecks(config: Config, consoleProfile: string, texture: string, upscaler: string): Promise<SetupCheck[]>
   pcFix(config: Config, id: string): Promise<string>
   loadSettings(dataDir: string): Promise<Values>
   saveSettings(dataDir: string, changes: Values): Promise<Values>
@@ -128,7 +129,8 @@ export function createCommands(invoke: InvokeFn): Commands {
     windowIsForeground: () => call('window_is_foreground'),
     startProcess: (config, kind, diagnostic) => call('start_process', { config, kind, changes: {}, diagnostic }),
     stopProcess: () => call('stop_process'),
-    pcChecks: (config, consoleProfile, texture) => call('pc_checks', { config, console: consoleProfile, texture }),
+    pcChecks: (config, consoleProfile, texture, upscaler) =>
+      call('pc_checks', { config, console: consoleProfile, texture, upscaler }),
     pcFix: (config, id) => call('pc_fix', { config, id }),
     loadSettings: (dataDir) => call('load_settings', { dataDir }),
     saveSettings: (dataDir, changes) => call('save_settings', { dataDir, changes }),

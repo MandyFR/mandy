@@ -100,7 +100,7 @@ describe('mock backend', () => {
     const c = boot.config
     await expect(backend.commands.checkUpdate()).resolves.toMatchObject({ updateAvailable: expect.any(Boolean) })
     await expect(backend.commands.prepareStatus(c)).resolves.toEqual({ state: scenarios[name].prepareState })
-    await expect(backend.commands.pcChecks(c, 'Console', 'High')).resolves.toBeInstanceOf(Array)
+    await expect(backend.commands.pcChecks(c, 'Console', 'High', '')).resolves.toBeInstanceOf(Array)
     await expect(backend.commands.hardwareInfo()).resolves.toMatchObject({ logicalCores: expect.any(Number) })
     await expect(backend.commands.launcherStats()).resolves.toBeTypeOf('object')
     await expect(backend.commands.runtimeStatus(c.paths.leonidaExe)).resolves.toBeInstanceOf(Array)

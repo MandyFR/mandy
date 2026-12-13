@@ -5,7 +5,7 @@ import type { Hardware, SetupCheck, Values } from '../backend/types'
 import { i18n, t } from '../i18n/index.svelte'
 import { testBoot, testConfig } from './fixtures/testConfig'
 import { NoticeStore } from './notices.svelte'
-import { SetupStore } from './setup.svelte'
+import { recommendedPreset, SetupStore } from './setup.svelte'
 import { SettingsStore } from './settings.svelte'
 
 function check(id: string, patch: Partial<SetupCheck> = {}): SetupCheck {
@@ -20,6 +20,8 @@ interface Options {
   pcChecks?: Commands['pcChecks']
   hardware?: Hardware | null
   texture?: string
+  /** settings.ini's `upscaler_mode`. */
+  upscalerMode?: string
   pathless?: boolean
 }
 
@@ -31,7 +33,12 @@ async function setup(options: Options = {}) {
   }
   const settingsCommands = {
     saveConfig: vi.fn(() => Promise.resolve()),
-    loadSettings: vi.fn(() => Promise.resolve<Values>(options.texture ? { texture_detail: options.texture } : {})),
+    loadSettings: vi.fn(() =>
+      Promise.resolve<Values>({
+        ...(options.texture ? { texture_detail: options.texture } : {}),
+        ...(options.upscalerMode ? { upscaler_mode: options.upscalerMode } : {}),
+      }),
+    ),
     saveSettings: vi.fn((_dir: string, changes: Record<string, string>) => Promise.resolve(changes)),
     checkPath: vi.fn(() => Promise.resolve()),
   }
@@ -71,13 +78,19 @@ describe('SetupStore.refresh', () => {
     const { store, pcChecks, settings } = await setup({ texture: '2 levels down' })
     settings.setLaunch('console', 'series-s')
     await store.refresh()
-    expect(pcChecks).toHaveBeenCalledWith(settings.config, 'series-s', '2 levels down')
+    expect(pcChecks).toHaveBeenCalledWith(settings.config, 'series-s', '2 levels down', '')
   })
 
   test('sends an empty texture when settings.ini has none', async () => {
     const { store, pcChecks, settings } = await setup()
     await store.refresh()
-    expect(pcChecks).toHaveBeenCalledWith(settings.config, 'series-x', '')
+    expect(pcChecks).toHaveBeenCalledWith(settings.config, 'series-x', '', '')
+  })
+
+  test('sends the upscaler mode from settings.ini', async () => {
+    const { store, pcChecks, settings } = await setup({ upscalerMode: 'balanced' })
+    await store.refresh()
+    expect(pcChecks).toHaveBeenCalledWith(settings.config, 'series-x', '', 'balanced')
   })
 
   test('keeps the checks and loading is true meanwhile', async () => {
@@ -284,6 +297,73 @@ describe('SetupStore.fixAll', () => {
     expect(settings.config.launch.console).toBe('series-s')
     expect(settings.values.texture_detail).toBe('2 levels down')
     expect(settingsCommands.saveSettings).toHaveBeenCalledWith('C:/data', { texture_detail: '2 levels down' })
+  })
+
+  test('from 12 GB the preset fix sets Series X and the upscaler in Quality', async () => {
+    const { store, settings, settingsCommands } = await setup({
+      checks: [check('preset', { status: 'warn', fix: 'Apply' })],
+      hardware: { ...HARDWARE, vramBytes: 16 * 2 ** 30 },
+    })
+    settings.setLaunch('console', 'series-s')
+    await store.refresh()
+    await store.fix('preset')
+    expect(settings.config.launch.console).toBe('series-x')
+    expect(settings.values.upscaler_mode).toBe('quality')
+    expect(settings.values.texture_detail).toBeUndefined()
+    expect(settingsCommands.saveSettings).toHaveBeenCalledWith('C:/data', { upscaler_mode: 'quality' })
+  })
+
+  test('a mode already in Quality is not written again', async () => {
+    const { store, settingsCommands } = await setup({
+      checks: [check('preset', { status: 'warn', fix: 'Apply' })],
+      hardware: { ...HARDWARE, vramBytes: 24 * 2 ** 30 },
+      upscalerMode: 'quality',
+    })
+    await store.refresh()
+    await store.fix('preset')
+    expect(settingsCommands.saveSettings).not.toHaveBeenCalled()
+  })
+
+  test('without Apply the upscaler mode is left as the player set it', async () => {
+    const { store, settings, settingsCommands } = await setup({
+      checks: [check('preset', { status: 'warn', fix: 'Apply' })],
+      hardware: { ...HARDWARE, vramBytes: 16 * 2 ** 30 },
+      upscalerMode: 'performance',
+    })
+    await store.refresh()
+    expect(settings.values.upscaler_mode).toBe('performance')
+    expect(settingsCommands.saveSettings).not.toHaveBeenCalled()
+  })
+
+  test('below 12 GB the preset fix leaves the upscaler mode alone', async () => {
+    const { store, settings } = await setup({
+      checks: [check('preset', { status: 'warn', fix: 'Apply' })],
+      hardware: { ...HARDWARE, vramBytes: 8 * 2 ** 30 },
+      upscalerMode: 'performance',
+    })
+    await store.refresh()
+    await store.fix('preset')
+    expect(settings.config.launch.console).toBe('series-s')
+    expect(settings.values.upscaler_mode).toBe('performance')
+  })
+})
+
+describe('recommendedPreset', () => {
+  const card = (gb: number): Hardware => ({ ...HARDWARE, vramBytes: gb * 2 ** 30 })
+
+  test('follows pcsetup::recommended_preset at each threshold', () => {
+    expect(recommendedPreset(null)).toBeNull()
+    expect(recommendedPreset(card(5.9))).toEqual({
+      console: 'series-s',
+      texture: '2 levels down',
+      upscalerMode: 'default',
+    })
+    expect(recommendedPreset(card(8))).toEqual({ console: 'series-s', texture: 'default', upscalerMode: 'default' })
+    expect(recommendedPreset(card(11))).toBeNull()
+    expect(recommendedPreset(card(11.9))).toBeNull()
+    for (const gb of [12, 16, 24]) {
+      expect(recommendedPreset(card(gb))).toEqual({ console: 'series-x', texture: 'default', upscalerMode: 'quality' })
+    }
   })
 })
 
