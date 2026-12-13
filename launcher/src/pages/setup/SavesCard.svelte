@@ -49,6 +49,18 @@
     }
   }
 
+  /** A found folder's name as a row shows it: its last part (`Leonida-beta\\data-dada` shows `data-dada`), which tells
+   * two sources of one parent apart; the whole name stays in the row's tooltip. */
+  function shortName(source: SaveSource): string {
+    const whole = name(source)
+    return source.kind === 'mandy15' ||
+      source.kind === 'mandy2' ||
+      source.kind === 'mandyCopy' ||
+      source.kind === 'vodka'
+      ? whole
+      : (whole.split(/[\\/]/).filter(Boolean).pop() ?? whole)
+  }
+
   /** The folder shown under a source: its data folder (the saves folder itself for a copy). */
   const shownFolder = (saves: string): string => saves.replace(/[\\/]7952987A[\\/]saves$/i, '')
 
@@ -93,7 +105,7 @@
             <span class="info">
               <b class="name">{source.title || name(source)}</b>
               <span class="from">
-                <span class="where">{source.title ? name(source) : shownFolder(source.savesDir)}</span><span
+                <span class="where">{source.title ? shortName(source) : shownFolder(source.savesDir)}</span><span
                   class="when"
                 >
                   &nbsp;· {format(source.newest, true)}
