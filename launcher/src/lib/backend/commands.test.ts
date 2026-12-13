@@ -121,9 +121,9 @@ const rows: Row[] = [
   { method: 'openModPage', run: (c) => c.openModPage('vicehook'), command: 'open_mod_page', args: { id: 'vicehook' } },
   {
     method: 'findSaves',
-    run: (c) => c.findSaves('data', 'extra'),
+    run: (c) => c.findSaves('data', 'game', 'extra'),
     command: 'find_saves',
-    args: { dataDir: 'data', extra: 'extra' },
+    args: { dataDir: 'data', gameDir: 'game', extra: 'extra' },
   },
   {
     method: 'importSaves',

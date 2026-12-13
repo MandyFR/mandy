@@ -4,15 +4,28 @@ import type { Commands } from '../backend/commands'
 import type { SaveSource } from '../backend/types'
 import { SavesStore } from './saves.svelte'
 
-const SOURCE: SaveSource = { dataDir: 'D:/other/data', label: 'Other install', slots: 3, newest: 1000 }
+const SOURCE: SaveSource = {
+  savesDir: 'D:/other/data/7952987A/saves',
+  kind: 'folder',
+  label: 'other',
+  slots: 3,
+  newest: 1000,
+  copied: 0,
+}
 
 function setup(
-  over: { findSaves?: Commands['findSaves']; importSaves?: Commands['importSaves']; dataDir?: string } = {},
+  over: {
+    findSaves?: Commands['findSaves']
+    importSaves?: Commands['importSaves']
+    dataDir?: string
+    gameDir?: string
+  } = {},
 ) {
   const findSaves = vi.fn(over.findSaves ?? (() => Promise.resolve([SOURCE])))
   const importSaves = vi.fn(over.importSaves ?? (() => Promise.resolve('Imported 3 slots.')))
   const dataDir = over.dataDir ?? 'C:/data'
-  const store = new SavesStore({ commands: { findSaves, importSaves }, dataDir: () => dataDir })
+  const gameDir = over.gameDir ?? ''
+  const store = new SavesStore({ commands: { findSaves, importSaves }, dataDir: () => dataDir, gameDir: () => gameDir })
   return { store, findSaves, importSaves }
 }
 
@@ -20,8 +33,14 @@ describe('SavesStore.find', () => {
   test('looks beside the data folder with no extra folder at first', async () => {
     const { store, findSaves } = setup()
     await store.find()
-    expect(findSaves).toHaveBeenCalledWith('C:/data', null)
+    expect(findSaves).toHaveBeenCalledWith('C:/data', null, null)
     expect(store.sources).toEqual([SOURCE])
+  })
+
+  test('the game folder is passed (VODKA keeps its saves in its data folder)', async () => {
+    const { store, findSaves } = setup({ gameDir: 'F:/Game' })
+    await store.find()
+    expect(findSaves).toHaveBeenCalledWith('C:/data', 'F:/Game', null)
   })
 
   test('an extra folder is passed and remembered for the next search', async () => {
@@ -29,8 +48,8 @@ describe('SavesStore.find', () => {
     await store.find('E:/Mandy')
     await store.find()
     expect(findSaves.mock.calls).toEqual([
-      ['C:/data', 'E:/Mandy'],
-      ['C:/data', 'E:/Mandy'],
+      ['C:/data', null, 'E:/Mandy'],
+      ['C:/data', null, 'E:/Mandy'],
     ])
   })
 

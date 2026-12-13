@@ -150,7 +150,11 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     gamefiles: new GameFilesStore({ commands, events, config }),
     runtimes,
     mods,
-    saves: new SavesStore({ commands, dataDir: () => settings.config.paths.dataDir }),
+    saves: new SavesStore({
+      commands,
+      dataDir: () => settings.config.paths.dataDir,
+      gameDir: () => settings.config.paths.gameDir,
+    }),
     selfInstall: new SelfInstallStore(
       {
         commands,

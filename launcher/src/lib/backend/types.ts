@@ -262,11 +262,20 @@ export interface SetupCheck {
   expected?: SetupFact | null
 }
 
+/** Where a source of saves was found (pcsetup.rs, SaveKind): the card names it from this. */
+export type SaveKind = 'mandy15' | 'mandy2' | 'mandyCopy' | 'vodka' | 'folder' | 'chosen'
+
 export interface SaveSource {
-  dataDir: string
+  /** The saves folder Import copies (a `7952987A\saves` or a `saves-backup-*`). */
+  savesDir: string
+  kind: SaveKind
+  /** The folder's name, for a `folder` or a `chosen` source; empty otherwise. */
   label: string
   slots: number
+  /** Newest save, seconds since 1970. */
   newest: number
+  /** When a `mandyCopy` was set aside, seconds since 1970; 0 otherwise. */
+  copied: number
 }
 
 /** A file of the game folder that does not match the package's manifest (diagnostics.rs). */
