@@ -85,15 +85,20 @@
           <label
             class="src"
             class:on={selected === source.savesDir}
-            title={source.title ? `${source.title}\n${source.savesDir}` : source.savesDir}
+            title={[source.title, name(source), tn('setup.saves.slots', source.slots), shownFolder(source.savesDir)]
+              .filter(Boolean)
+              .join('\n')}
           >
             <input type="radio" name="save-source" value={source.savesDir} bind:group={selected} />
             <span class="info">
-              <span class="name">
-                <b>{name(source)}</b>{source.title ? ` · ${source.title}` : ''}
+              <b class="name">{source.title || name(source)}</b>
+              <span class="from">
+                <span class="where">{source.title ? name(source) : shownFolder(source.savesDir)}</span><span
+                  class="when"
+                >
+                  &nbsp;· {format(source.newest, true)}
+                </span>
               </span>
-              <span>{tn('setup.saves.slots', source.slots)} · {format(source.newest, true)}</span>
-              <span class="path">{shownFolder(source.savesDir)}</span>
             </span>
           </label>
         {/each}
@@ -175,8 +180,19 @@
   .name {
     color: var(--fg);
   }
-  .path {
-    color: var(--sub);
+  /* The source's folder shortens before its date, which always shows. */
+  .from {
+    display: flex;
+    min-width: 0;
+  }
+  .where {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .when {
+    flex: none;
   }
   .actions {
     display: flex;

@@ -931,19 +931,28 @@ describe('Saves', () => {
   ]
   const card = () => screen.getByRole('heading', { name: 'Import saves?' }).closest('section') as HTMLElement
 
-  test('lists every source found, one row each with its name, count and date', async () => {
+  test('lists every source found, one row each: its title (or name), then its name and date', async () => {
     await openSetup({ commands: { findSaves: () => Promise.resolve(SOURCES) } })
     const list = await waitFor(() => within(card()).getByRole('radiogroup', { name: 'Saves found' }))
     const rows = within(list).getAllByRole('radio')
     expect(rows).toHaveLength(4)
     expect(within(list).getByRole('radio', { name: /^Leonida-old/ })).toBeInTheDocument()
-    expect(within(list).getByRole('radio', { name: /^Mandy 1\.5/ })).toBeInTheDocument()
+    expect(within(list).getByRole('radio', { name: /Mandy 1\.5/ })).toBeInTheDocument()
     expect(within(list).getByRole('radio', { name: /^VODKA/ })).toBeInTheDocument()
     expect(within(list).getByRole('radio', { name: /^Mandy 2, copy of / })).toBeInTheDocument()
-    expect(list).toHaveTextContent('3 saves · ')
-    expect(list).toHaveTextContent('2 saves · ')
-    // The newest story save's title, when its header reads: beside its source's name.
-    expect(within(list).getByRole('radio', { name: /^Mandy 1\.5 · Sample chapter one/ })).toBeInTheDocument()
+    // The newest story save's title, when its header reads, comes first; its source's name and date under it. The
+    // count and the folder are in the row's tooltip only, so the row stays short.
+    expect(within(list).getByRole('radio', { name: /^Sample chapter one/ })).toBeInTheDocument()
+    expect(
+      within(list)
+        .getByRole('radio', { name: /^Sample chapter one/ })
+        .closest('label'),
+    ).toHaveTextContent('Mandy 1.5 · ')
+    expect(
+      within(list)
+        .getByRole('radio', { name: /^Sample chapter one/ })
+        .closest('label')?.title,
+    ).toContain('2 saves')
     expect(
       within(list)
         .getByRole('radio', { name: /^Leonida-old/ })
@@ -957,7 +966,7 @@ describe('Saves', () => {
   test('the row chosen is the one Import copies', async () => {
     const { user, t } = await openSetup({ commands: { findSaves: () => Promise.resolve(SOURCES) } })
     const list = await waitFor(() => within(card()).getByRole('radiogroup', { name: 'Saves found' }))
-    await user.click(within(list).getByRole('radio', { name: /^Mandy 1\.5/ }))
+    await user.click(within(list).getByRole('radio', { name: /Mandy 1\.5/ }))
     const imp = vi.spyOn(stores.saves, 'import')
     await user.click(within(card()).getByRole('button', { name: 'Import' }))
     expect(imp).toHaveBeenCalledExactlyOnceWith('C:\\Local\\Leonida\\d3d12\\data\\7952987A\\saves')

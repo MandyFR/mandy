@@ -1209,7 +1209,7 @@
   "setup.saves.browse_failed": "Could not open the folder dialog.",
   "setup.saves.copy": "Mandy 2, copy of {when}",
   "setup.saves.import": "Import",
-  "setup.saves.intro": "Choose the saves to bring in, then Import. Your current saves are set aside first, never deleted.",
+  "setup.saves.intro": "Tick a save, then Import. Yours are kept aside first.",
   "setup.saves.list": "Saves found",
   "setup.saves.none": "No saves found on this PC. Pick the folder that holds them.",
   "setup.saves.searching": "Looking for saves on this PC…",

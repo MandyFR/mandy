@@ -1209,7 +1209,7 @@
   "setup.saves.browse_failed": "No se pudo abrir el selector de carpetas.",
   "setup.saves.copy": "Mandy 2, copia del {when}",
   "setup.saves.import": "Importar",
-  "setup.saves.intro": "Elige las partidas que quieres traer y pulsa Importar. Las actuales se guardan aparte antes, nunca se borran.",
+  "setup.saves.intro": "Marca una partida y pulsa Importar. Las tuyas se guardan aparte.",
   "setup.saves.list": "Partidas encontradas",
   "setup.saves.none": "No se encontraron partidas en este PC. Elige la carpeta que las contiene.",
   "setup.saves.searching": "Buscando partidas en este PC…",
