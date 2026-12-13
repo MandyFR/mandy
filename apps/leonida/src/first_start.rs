@@ -305,10 +305,10 @@ fn met_due(pipelines: &Path, note: &str, id: &str, fingerprint: &str) -> Option<
 }
 
 /// Leonida (this base): how many pipelines `warm-bad.txt` in `pipelines` lists as suspects (they ended a precompile's
-/// process once, `warm::strikes`: every line an earlier build wrote among them) that no precompile has made since for
-/// `fingerprint`: the game keeps them out, and the next precompile makes them again (their line taken out once made,
-/// marked out for good if one ends a process again). `None` when there is none; cheap without the file, the usual
-/// case.
+/// process once, `warm::strikes`: every line an earlier build wrote among them; under `fingerprint` with
+/// `LEONIDA_WARM_BAD_FP`): the game keeps them out, and the next precompile makes them again (their line taken out once
+/// made or found marked made, marked out for good if one ends a process again). `None` when there is none; cheap
+/// without the file, the usual case.
 fn suspects_due(pipelines: &Path, fingerprint: &str) -> Option<usize> {
     use leonida_hle::known_pipelines as known;
     let text = std::fs::read_to_string(pipelines.join(known::BAD_FILE)).ok()?;
@@ -317,10 +317,9 @@ fn suspects_due(pipelines: &Path, fingerprint: &str) -> Option<usize> {
     if suspects.is_empty() {
         return None;
     }
-    let done = std::fs::read_to_string(pipelines.join("warm-done.txt")).unwrap_or_default();
-    let done = crate::warm::marked(&done, &crate::warm::driver_mark(fingerprint));
-    let due = suspects.iter().filter(|key| !done.contains(*key)).count();
-    (due > 0).then_some(due)
+    // (Review I3: not left out once marked made. A precompile stopped after it made a suspect, before its tidy, left
+    // the line, which the game still reads: the next start's precompile plans nothing for it and takes the line out.)
+    Some(suspects.len())
 }
 
 /// Leonida (this base): the bytes of the book and of the learned list the last precompile of the list `id` went
@@ -891,13 +890,30 @@ mod tests {
         assert_eq!(suspects_due(&dir, fp), None, "an interrupt's line");
         std::fs::write(&bad, format!("{a} exit code: 0xffffffff\n{b} hung for 180 s\n")).unwrap();
         assert_eq!(suspects_due(&dir, fp), Some(2), "an earlier build's lines");
+        // Marked made by a precompile stopped before it took the line out (review I3): still due, as the game still
+        // keeps it out.
         std::fs::write(dir.join("warm-done.txt"), format!("{} {a}\n", crate::warm::driver_mark(fp))).unwrap();
-        assert_eq!(suspects_due(&dir, fp), Some(1), "one made for this fingerprint");
-        assert_eq!(suspects_due(&dir, "00000000000000bb"), Some(2), "made for another one only");
+        assert_eq!(suspects_due(&dir, fp), Some(2), "one marked made, its line still there");
         std::fs::write(&bad, format!("{a} exit code: 0xffffffff\n{b} hung for 180 s\n{b} exit code: 0xc0000005 (twice)\n"))
             .unwrap();
-        assert_eq!(suspects_due(&dir, fp), None, "the other out for good");
+        assert_eq!(suspects_due(&dir, fp), Some(1), "the other out for good");
+        std::fs::write(&bad, format!("{a} exit code: 0xffffffff (twice)\n{b} exit code: 0xc0000005 (twice)\n")).unwrap();
+        assert_eq!(suspects_due(&dir, fp), None, "both out for good");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Leonida (this base, review I2/I3/F2): a start with the list made and nothing met is due while `warm-bad.txt`
+    /// holds a suspect, even one marked made (a precompile stopped before its tidy), and says it as pipelines met not
+    /// made yet; once the suspect is marked out for good, nothing is due.
+    #[test]
+    fn a_start_with_a_suspect_left_makes_the_list_again() {
+        let root = sides_root("suspect");
+        let text = side_output(&root, "suspect", "suspect", &[]);
+        let _ = std::fs::remove_dir_all(&root);
+        let said = text.lines().find_map(|l| l.strip_prefix("suspect ")).unwrap_or_else(|| panic!("{text}"));
+        let made = "identity+locked+folder,make+locked+recipes";
+        assert_eq!(said.trim(), format!("{made}|identity+locked+folder,kept,make+locked+recipes|identity+locked+folder,kept"));
+        assert_eq!(text.lines().filter(|l| *l == format!("{MET_DUE}: 1")).count(), 1, "{text}");
     }
 
     /// Leonida (this base): a pipeline the title created while playing that the book did not hold (a record the book
@@ -1638,6 +1654,29 @@ mod tests {
             let note = std::fs::read_to_string(note_path(&game).unwrap()).unwrap();
             let note = note.replace(&list_id(&list).unwrap(), "L").lines().collect::<Vec<_>>().join(";");
             println!("{what} {}#{note}", runs.join("|"));
+            return;
+        }
+        if mode == "suspect" {
+            // `ensure` with noted steps, three times for one fingerprint: a first start; after a precompile that left a
+            // suspect in `warm-bad.txt` (marked made: it was stopped before its tidy); after a second end marked it out.
+            let (game, list) = (root.join("title").join("title.exe"), root.join("list.bin"));
+            let pipelines = note_path(&game).unwrap().parent().unwrap().to_path_buf();
+            let key = "ab".repeat(16);
+            let mut runs = Vec::new();
+            for start in 0..3 {
+                if start == 1 {
+                    std::fs::write(pipelines.join("warm-bad.txt"), format!("{key} exit code: 0xffffffff\n")).unwrap();
+                    let mark = crate::warm::driver_mark("B1");
+                    std::fs::write(pipelines.join("warm-done.txt"), format!("{mark} {key}\n")).unwrap();
+                }
+                if start == 2 {
+                    std::fs::write(pipelines.join("warm-bad.txt"), format!("{key} exit code: 0xffffffff (twice)\n")).unwrap();
+                }
+                let mut steps = Noted { identity: "B1", naming: "N1", blobs: true, asked: Vec::new() };
+                ensure_with(&game, &list, &mut steps);
+                runs.push(steps.asked.join(","));
+            }
+            println!("{what} {}", runs.join("|"));
             return;
         }
         if mode == "steps" || mode == "no-blobs" {
