@@ -732,6 +732,7 @@ describe('the diagnostic switch while a recommend answer runs', () => {
           action === 'read' ? Promise.resolve(report) : new Promise((resolve) => (finish = resolve)),
       },
     })
+    await stores.recommend.refresh()
     await waitFor(() => expect(stores.recommend.report).not.toBeNull())
     const toggle = screen.getByRole('switch', { name: 'Run in diagnostic mode' })
     expect(toggle).toBeEnabled()

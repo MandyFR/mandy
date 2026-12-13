@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, onTestFinished, test, vi } fro
 import App from '../../app/App.svelte'
 import type { Hardware, PrepareState, RecommendReport } from '../../lib/backend/types'
 import { i18n } from '../../lib/i18n/index.svelte'
+import { gameRecommendation } from '../../lib/state/gameRecommendation'
 import { processStatus, testBackend, type TestBackendOptions } from '../../lib/state/fixtures/testBackend'
 import { createMotionEnv, type MotionEnv } from '../../lib/state/motion.svelte'
 import type { Stores } from '../../lib/state/stores'
@@ -839,7 +840,52 @@ describe('the crash notice', () => {
   })
 })
 
+describe('the game recommendation on PLAY', () => {
+  test('is not shown and not asked for, even when leonida.exe has one for a new install', async () => {
+    const recommend = vi.fn(() =>
+      Promise.resolve({
+        new_install: true,
+        answer: null,
+        changes: 3,
+        hardware: { summary: 'NVIDIA GeForce RTX 4070 Laptop GPU, 8 GB' },
+        settings: [
+          {
+            key: 'console',
+            launcher_option: 'console',
+            current: 'series-x',
+            proposed: 'series-s',
+            change: true,
+            reason: '',
+          },
+          {
+            key: 'upscaler_mode',
+            launcher_option: null,
+            current: 'default',
+            proposed: 'balanced',
+            change: true,
+            reason: '',
+          },
+        ],
+      }),
+    )
+    await start({ commands: { recommend } as never })
+    await tick()
+    await tick()
+    expect(screen.queryByTestId('recommend-card')).not.toBeInTheDocument()
+    expect(screen.queryByText('Recommended settings for this PC')).not.toBeInTheDocument()
+    expect(recommend).not.toHaveBeenCalled()
+  })
+})
+
+// The card itself, kept for when the game's recommendation is shown again (gameRecommendation.ts).
 describe('the recommended settings card', () => {
+  beforeEach(() => {
+    gameRecommendation.shown = true
+  })
+  afterEach(() => {
+    gameRecommendation.shown = false
+  })
+
   const report: RecommendReport = {
     new_install: true,
     answer: null,
@@ -1572,6 +1618,10 @@ describe('one notice column', () => {
   })
 
   test('the recommended-settings card is in the slot too', async () => {
+    gameRecommendation.shown = true
+    onTestFinished(() => {
+      gameRecommendation.shown = false
+    })
     await start({
       commands: {
         recommend: () =>

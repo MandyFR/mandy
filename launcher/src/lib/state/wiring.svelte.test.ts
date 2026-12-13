@@ -286,17 +286,11 @@ describe('bootStores', () => {
     await bootStores(stores)
     // Boot waits for the pipelines status and the game's settings only; the rest is started and arrives on its own.
     await vi.waitFor(() => {
-      for (const name of [
-        'prepareStatus',
-        'pcChecks',
-        'launcherStats',
-        'fgTools',
-        'recommend',
-        'hardwareInfo',
-        'loadSettings',
-      ]) {
+      for (const name of ['prepareStatus', 'pcChecks', 'launcherStats', 'fgTools', 'hardwareInfo', 'loadSettings']) {
         expect(count(calls, name), name).toBe(1)
       }
+      // The game's recommendation is not shown (gameRecommendation.ts): leonida.exe is not asked for it.
+      expect(count(calls, 'recommend')).toBe(0)
       expect(stores.settings.config.launch.useMfgUnlocker).toBe(true)
     })
     expect(stores.hardware.current?.gpu).toBe('NVIDIA GeForce RTX 3090')
