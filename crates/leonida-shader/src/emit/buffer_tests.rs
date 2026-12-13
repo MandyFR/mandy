@@ -3353,8 +3353,8 @@ mod gpu {
     /// the raw view at slot [`PAIR`] begins `shift` bytes before byte `first` of the memory and
     /// shows `bytes` bytes from there, as the host makes a view that begins on 4 bytes
     /// (`leonida-gpu` `raw_window`), and the host's table of shifts says `shift` at that slot.
-    /// The memory (dword `i` [`constant_at`]`(i)`, twice [`GROUP_MEMORY`] bytes) is raw at
-    /// [`heap_view_slot`] too, its first [`GROUP_MEMORY`] bytes. The dwords it stores.
+    /// The memory ([`GROUP_MEMORY`] bytes, dword `i` [`constant_at`]`(i)`) is raw at
+    /// [`heap_view_slot`] too, whole. The dwords it stores.
     fn run_raw_groups(host: &Host, shader: &HostShader, entry: u32, (first, shift, bytes): (u32, u32, u32), s0: u32) -> Result<Vec<u32>, String> {
         use super::super::heap_view_slot;
         let err = |e: windows::core::Error| e.message().to_string();
@@ -3372,12 +3372,13 @@ mod gpu {
             let target = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
             let zeros = buffer(device, 1 << 18, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
             let back = buffer(device, 256, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
-            // (Past the heap view, bytes of the buffer still: WARP removes its device on a raw read
-            // past the buffer's own end, one dword or several.)
-            let memory = buffer(device, u64::from(2 * GROUP_MEMORY), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let memory = buffer(device, u64::from(GROUP_MEMORY), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
             let lists = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
-            let shifts = buffer(device, 1 << 16, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
-            for (b, len) in [(&memory, 2 * GROUP_MEMORY), (&lists, 256), (&shifts, 1 << 16)] {
+            // (As the host's, a dword for every slot the program may name: an in-heap entry names
+            // the last, and a root view has no bounds; WARP removes its device on a read past it.)
+            let shift_bytes = 4 * super::super::SLOT_STRIDES_COUNT;
+            let shifts = buffer(device, u64::from(shift_bytes), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            for (b, len) in [(&memory, GROUP_MEMORY), (&lists, 256), (&shifts, shift_bytes)] {
                 let mut p = std::ptr::null_mut();
                 b.Map(0, None, Some(&mut p)).map_err(err)?;
                 std::ptr::write_bytes(p.cast::<u8>(), 0, len as usize);
