@@ -2115,7 +2115,8 @@ pub(crate) fn submission() {
 // whose handles have no change open, that a drain has had, of no loaded
 // handle (a title object may hold that one), shown by every user the store
 // counts for it. A pass moves at most [`COMPACT_BYTES`] and
-// [`COMPACT_TEXTURES`], once a frame.
+// [`COMPACT_TEXTURES`], once a frame, and looks at [`COMPACT_SLOTS`] of the
+// handles' slots, going on from there at the next pass.
 
 /// The most a pass moves, in bytes and textures, and the refusals (no room
 /// in a fuller heap) after which it ends.
@@ -2124,6 +2125,23 @@ const COMPACT_TEXTURES: usize = 64;
 const COMPACT_REFUSED: u32 = 8;
 /// The most sparse heaps a pass looks at.
 const COMPACT_HEAPS: usize = 64;
+/// The most handles' slots a pass looks at, under the handles' lock: the
+/// next pass goes on from where it stopped ([`slot_window`]).
+const COMPACT_SLOTS: usize = 4096;
+/// Where the next pass's slots start (under the handles' lock).
+static COMPACT_CURSOR: AtomicUsize = AtomicUsize::new(0);
+
+/// The slots a pass looks at of `len`: where they start (`cursor` modulo
+/// `len`, so slots that went since are no harm), how many (`n` at most,
+/// around the end), and where the next pass starts.
+fn slot_window(len: usize, cursor: usize, n: usize) -> (usize, usize, usize) {
+    if len == 0 {
+        return (0, 0, 0);
+    }
+    let start = cursor % len;
+    let count = n.min(len);
+    (start, count, (start + count) % len)
+}
 
 /// When the compaction runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2305,7 +2323,13 @@ fn compact(m: &mut Mips, sparse: &[u64], room: u64) {
     let frame = crate::frame::current();
     let mut moving: HashMap<*const Hosted, Moving> = HashMap::new();
     let mut blocked: std::collections::HashSet<*const Hosted> = std::collections::HashSet::new();
-    for (index, slot) in m.slots.iter().enumerate() {
+    // A window of the slots, not all of them: the work under the lock is
+    // bounded, and the passes after go round. A texture whose other users
+    // are out of the window is not movable in this pass (`movable`).
+    let (start, count, next) = slot_window(m.slots.len(), COMPACT_CURSOR.load(Relaxed), COMPACT_SLOTS);
+    COMPACT_CURSOR.store(next, Relaxed);
+    for index in (0..count).map(|i| (start + i) % m.slots.len()) {
+        let slot = &m.slots[index];
         let Some(r) = slot.record.as_ref() else { continue };
         let Some((_, _, hosted)) = r.shown.as_ref() else { continue };
         let Some(at) = rank(hosted.heap()) else { continue };
@@ -2426,7 +2450,7 @@ pub(crate) fn compaction_line() -> String {
 mod compact_tests {
     use super::{
         COMPACT_BYTES, COMPACT_REFUSED, COMPACT_TEXTURES, Compact, PassBudget, compact_pressed, drops_kept_of,
-        parse_compact, single_plane_subresources,
+        parse_compact, single_plane_subresources, slot_window,
     };
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
@@ -2511,6 +2535,31 @@ mod compact_tests {
         assert!(drops_kept_of(&moved, 0x1000));
         assert!(!drops_kept_of(&moved, 0x2000), "a sparse heap nothing left");
         assert!(!drops_kept_of(&moved, 0), "a texture of no pool's heap");
+    }
+
+    /// A pass looks at a bounded window of the slots, and the passes after
+    /// go on from where it stopped: every slot is looked at once per round,
+    /// none twice in a pass, and a shorter table (slots gone) is no harm.
+    #[test]
+    fn the_passes_go_round_the_slots_a_window_at_a_time() {
+        assert_eq!(slot_window(0, 7, 4), (0, 0, 0));
+        assert_eq!(slot_window(3, 0, 4), (0, 3, 0), "fewer slots than a window: each once");
+        assert_eq!(slot_window(10, 12, 4), (2, 4, 6), "a cursor past a shorter table");
+        let (len, n) = (10_000usize, 4096usize);
+        let mut seen = vec![0u32; len];
+        let mut cursor = 0;
+        for _ in 0..3 {
+            let (start, count, next) = slot_window(len, cursor, n);
+            assert_eq!(count, n, "bounded");
+            for i in 0..count {
+                seen[(start + i) % len] += 1;
+            }
+            cursor = next;
+        }
+        // 3 x 4096 = 12 288: every slot once, the first 2 288 twice.
+        assert!(seen.iter().all(|&c| c >= 1));
+        assert_eq!(seen.iter().filter(|&&c| c == 2).count(), 3 * n - len);
+        assert_eq!(cursor, 3 * n - len, "the next pass goes on from there");
     }
 }
 
