@@ -83,6 +83,7 @@ pub fn all_sources() -> &'static [&'static str] {
         include_str!("emit/amd.rs"),
         // amd-only: end
         include_str!("emit/bitcode.rs"),
+        include_str!("emit/bitcode/groups.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),

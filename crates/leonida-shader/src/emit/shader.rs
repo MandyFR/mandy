@@ -132,7 +132,7 @@ pub fn heap_view_slot() -> u32 {
 }
 
 /// `LEONIDA_CONSTANTS_CBV` (a bitmask: [`CBV_VIEWS`], [`CBV_UNGUARDED`],
-/// [`CBV_HEAP_UNGUARDED`]); [`CONSTANTS_CBV_DEFAULT`] when unset, empty or not a
+/// [`CBV_HEAP_UNGUARDED`], [`CBV_RAW_GROUPS`]); [`CONSTANTS_CBV_DEFAULT`] when unset, empty or not a
 /// number, `0` for none. One of [`crate::SWITCHES`]; each program's cache key
 /// also takes the bits its own translation takes ([`constants_cbv_for`]).
 pub fn constants_cbv() -> u32 {
@@ -209,6 +209,27 @@ pub const CBV_UNGUARDED: u32 = 2;
 /// card writes the view's first dwords, WARP removes the device), and this
 /// rule leaves them bounded. `docs/design.md` has the rule and its proof.
 pub const CBV_HEAP_UNGUARDED: u32 = 4;
+
+/// [`constants_cbv`] bit: adjacent one-dword raw loads read as one load of two to four dwords
+/// (`bitcode::groups`), where the code proves the first dword's byte on four bytes and its last
+/// below 2^32; and the host's bounds on the bytes a view's offsets take ([`SHIFT_MASK`],
+/// [`IN_HEAP_UNITS`]) stated in the code, which such a proof needs. Off by default.
+pub const CBV_RAW_GROUPS: u32 = 8;
+
+/// With [`CBV_RAW_GROUPS`]: the bits of a dword of the host's table of view shifts
+/// ([`SLOT_SHIFTS`]) a program keeps. The host writes 0, 4, 8 or 12 there (`leonida-gpu`
+/// `descriptor/host.rs` `raw_window`: a raw view's start below the title's on 16 bytes, from a
+/// start on 4), [`SHIFT_STRUCTURE`] for a ray-tracing structure, and nothing else
+/// (`write_shift` is the table's one writer, over a table made of zeros): every one of them
+/// keeps its bits, and the program then knows a shift below 256 and on four bytes.
+pub const SHIFT_MASK: u32 = 0xfc;
+
+/// With [`CBV_RAW_GROUPS`]: the bits of a table list's dword a program keeps as the 16-byte units
+/// of its bytes' offset in the heap view ([`BYTES_IN_HEAP`], [`CONSTANTS_IN_HEAP`]). The host names
+/// only bytes inside that view (`leonida-gpu` `HostHeap::heap_view`), which shows at most 2^29
+/// bytes (`heap_view_bytes`: a raw view has at most 2^27 elements), so the units are at most 2^25:
+/// they keep their bits, and the program then knows an offset below 2^30.
+pub const IN_HEAP_UNITS: u32 = 0x03ff_ffff;
 
 /// Whether [`CBV_VIEWS`] is set: the host makes the views (whatever
 /// `LEONIDA_CONSTANTS_CBV_ONLY` names, [`constants_cbv_for`]).
@@ -1034,6 +1055,16 @@ impl Shader {
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
+        }
+        // One raw load for adjacent dwords (`CBV_RAW_GROUPS`), after the clean-up has made one
+        // value of each handle and offset term; the loads and terms it leaves unread go after.
+        if program_cbv() & CBV_RAW_GROUPS != 0
+            && self.m.group_raw_loads() > 0
+            && passes & super::bitcode::opt::DEAD != 0
+        {
+            self.m.optimise(super::bitcode::opt::DEAD);
+        }
+        if passes != 0 {
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
@@ -1361,6 +1392,12 @@ impl Shader {
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
+        #[cfg(test)]
+        FINISHED.with(|r| {
+            if let Some(all) = r.borrow_mut().as_mut() {
+                all.push(self.m.raw_loads());
+            }
+        });
         let bitcode = self.m.write();
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
@@ -1716,6 +1753,22 @@ fn record(what: impl FnOnce() -> String) {
             all.push(what());
         }
     });
+}
+
+#[cfg(test)]
+thread_local! {
+    /// While set ([`finishing`]): of each module finished on this thread, its raw loads as written
+    /// ([`super::bitcode::Module::raw_loads`]).
+    static FINISHED: std::cell::RefCell<Option<Vec<Vec<(u8, u32, i64)>>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f`, and gives the raw loads of each module it finished ([`FINISHED`]) with its result.
+#[cfg(test)]
+pub(crate) fn finishing<T>(f: impl FnOnce() -> T) -> (T, Vec<Vec<(u8, u32, i64)>>) {
+    FINISHED.with(|r| *r.borrow_mut() = Some(Vec::new()));
+    let out = f();
+    let all = FINISHED.with(|r| r.borrow_mut().take()).unwrap_or_default();
+    (out, all)
 }
 
 /// Runs `f`, and gives what it emitted ([`RECORDED`]) with its result.
