@@ -144,10 +144,16 @@ pub fn constants_cbv() -> u32 {
     *BITS.get_or_init(|| parse_constants_cbv(std::env::var("LEONIDA_CONSTANTS_CBV").ok().as_deref()))
 }
 
-/// The bits of [`constants_cbv`] when the switch does not say: [`CBV_UNGUARDED`]
-/// and [`CBV_HEAP_UNGUARDED`], the two that change no bit a program reads or
-/// writes (`docs/design.md`).
-pub const CONSTANTS_CBV_DEFAULT: u32 = CBV_UNGUARDED | CBV_HEAP_UNGUARDED;
+/// The bits of [`constants_cbv`] when the switch does not say: all three.
+/// [`CBV_UNGUARDED`] and [`CBV_HEAP_UNGUARDED`] change no bit a program reads
+/// or writes (`docs/design.md`). [`CBV_VIEWS`] reads the same bytes through
+/// another view (`docs/design.md`, the constant buffer views' row), and was
+/// measured on four cards with the picture identical to the bit's absence:
+/// +13 % fps on an RTX 4070 at 4K, a gain on an RTX 3090, an RTX 5070 Ti and
+/// an RTX 5090, a loss on none. `0` (or `6`, the earlier default) translates
+/// without it, the player's way back: the host then makes no constant buffer
+/// views either.
+pub const CONSTANTS_CBV_DEFAULT: u32 = CBV_VIEWS | CBV_UNGUARDED | CBV_HEAP_UNGUARDED;
 
 /// [`constants_cbv`] of the switch's value `v`.
 fn parse_constants_cbv(v: Option<&str>) -> u32 {
@@ -1533,13 +1539,18 @@ mod tests {
     }
 
     #[test]
-    fn constants_cbv_is_bits_2_and_4_unless_the_switch_says() {
-        assert_eq!(parse_constants_cbv(None), 6);
-        assert_eq!(parse_constants_cbv(Some("")), 6);
-        assert_eq!(parse_constants_cbv(Some("on")), 6);
-        assert_eq!(parse_constants_cbv(Some("0")), 0);
+    fn constants_cbv_is_bits_1_2_and_4_unless_the_switch_says() {
+        assert_eq!(CONSTANTS_CBV_DEFAULT, CBV_VIEWS | CBV_UNGUARDED | CBV_HEAP_UNGUARDED);
+        assert_eq!(parse_constants_cbv(None), 7);
+        assert_eq!(parse_constants_cbv(Some("")), 7);
+        assert_eq!(parse_constants_cbv(Some("on")), 7);
         assert_eq!(parse_constants_cbv(Some(" 7 ")), 7);
+        // The way back: none of the rules, or the earlier default (no
+        // constant buffer views, so the host makes none either).
+        assert_eq!(parse_constants_cbv(Some("0")), 0);
+        assert_eq!(parse_constants_cbv(Some("6")), 6);
         assert_eq!(parse_constants_cbv(Some("0x6")), 6);
+        assert_eq!(parse_constants_cbv(Some("6")) & CBV_VIEWS, 0);
     }
 
     /// Hand-written offsets of the forms the translation reads the host's

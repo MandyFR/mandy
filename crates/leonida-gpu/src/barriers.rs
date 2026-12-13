@@ -1714,12 +1714,14 @@ mod coalesce_tests {
     #[test]
     fn a_legacy_buffer_barrier_orders_constant_buffer_reads_with_bit_1() {
         use leonida_shader::emit::{CBV_HEAP_UNGUARDED, CBV_UNGUARDED, CBV_VIEWS};
-        let default = CBV_UNGUARDED | CBV_HEAP_UNGUARDED;
+        // (`unbound` is the earlier default, 6, the way back; the default is all three bits.)
+        let unbound = CBV_UNGUARDED | CBV_HEAP_UNGUARDED;
         assert_eq!(super::buffer_waits(true, CBV_VIEWS), (true, Some(FULL)));
-        assert_eq!(super::buffer_waits(true, CBV_VIEWS | default), (true, Some(FULL)));
+        assert_eq!(super::buffer_waits(true, leonida_shader::emit::CONSTANTS_CBV_DEFAULT), (true, Some(FULL)));
+        assert_eq!(super::buffer_waits(true, CBV_VIEWS | unbound), (true, Some(FULL)));
         assert_eq!(super::buffer_waits(true, 0), (true, None));
-        assert_eq!(super::buffer_waits(true, default), (true, None));
-        assert_eq!(super::buffer_waits(false, CBV_VIEWS | default), (false, None));
+        assert_eq!(super::buffer_waits(true, unbound), (true, None));
+        assert_eq!(super::buffer_waits(false, CBV_VIEWS | unbound), (false, None));
     }
 
     /// With bit 1, CONSTANT_BUFFER goes only beside SHADER_RESOURCE: an AccessAfter of any
