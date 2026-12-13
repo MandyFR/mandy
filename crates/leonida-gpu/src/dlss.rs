@@ -1551,8 +1551,12 @@ fn make_feature(
         perf_quality = quality,
         preset = preset_name(ngx.preset),
         flags = format_args!("{flags:#x}"),
+        "DLSS: feature made"
+    );
+    tracing::info!(
         card_mb = took.map(|t| t >> 20),
-        "DLSS: feature made (card_mb: the card's own memory in use by the system's count, after its making less before)"
+        "DLSS: the feature's cost on the card (card_mb: the card's own memory in use by the system's count, after \
+         its making less before)"
     );
     Some(Feature {
         handle: handle as usize,
