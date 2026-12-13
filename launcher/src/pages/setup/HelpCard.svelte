@@ -5,9 +5,17 @@
   import Switch from '../../lib/ui/Switch.svelte'
   import Card from './Card.svelte'
 
-  const { setup, recommend } = useStores()
+  const { setup, recommend, commands, notices } = useStores()
 
   let saving = $state(false)
+
+  async function openDiscord(): Promise<void> {
+    try {
+      await commands.openLink('discord')
+    } catch (error) {
+      notices.push({ tone: 'error', title: t('setup.help.discord_failed'), body: String(error) })
+    }
+  }
 
   async function exportLogs(): Promise<void> {
     saving = true
@@ -31,6 +39,10 @@
     <Button variant="ghost" disabled={saving} onclick={() => void exportLogs()}>
       {t('setup.help.export_logs')}
       <span aria-hidden="true">↓</span>
+    </Button>
+    <Button variant="ghost" onclick={() => void openDiscord()}>
+      {t('setup.help.discord')}
+      <span aria-hidden="true">↗</span>
     </Button>
     <label class="diag">
       {t('setup.help.diagnostic')}
