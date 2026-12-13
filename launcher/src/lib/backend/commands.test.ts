@@ -159,6 +159,12 @@ const rows: Row[] = [
     args: { config, action: 'read' },
   },
   {
+    method: 'createShortcuts',
+    run: (c) => c.createShortcuts(),
+    command: 'create_shortcuts',
+    args: undefined,
+  },
+  {
     method: 'prepareStatus',
     run: (c) => c.prepareStatus(config),
     command: 'prepare_status',
@@ -179,7 +185,7 @@ describe('commands', () => {
   test('the table covers every command exactly once', () => {
     expect(rows.map((r) => r.command).sort()).toEqual([...COMMAND_NAMES].sort())
     expect(new Set(rows.map((r) => r.method)).size).toBe(rows.length)
-    expect(COMMAND_NAMES).toHaveLength(34)
+    expect(COMMAND_NAMES).toHaveLength(35)
   })
 
   test.each(rows)('$method sends $command with the exact arguments', async (row) => {

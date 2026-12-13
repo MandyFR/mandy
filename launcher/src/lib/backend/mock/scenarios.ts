@@ -133,6 +133,7 @@ const sampleConfig: Config = {
   launch: defaultLaunch,
   theme: { preset: 'sunset', colors: {} },
   language: 'en',
+  shortcutsAsked: true,
 }
 
 const emptyConfig: Config = {

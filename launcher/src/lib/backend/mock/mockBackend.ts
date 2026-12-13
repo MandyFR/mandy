@@ -253,6 +253,11 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
     saveLogs: () => Promise.resolve({ path: 'C:\\Example\\Logs\\sample.zip', warning: null }),
     openLogs: () => Promise.resolve(),
     openLink: () => Promise.resolve(),
+    createShortcuts: () =>
+      Promise.resolve([
+        'C:\\Users\\Example\\Desktop\\Mandy.lnk',
+        'C:\\Users\\Example\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Mandy.lnk',
+      ]),
     fgTools: () => Promise.resolve(scenario.fgTools),
     recommend: () => Promise.resolve(null),
     prepareStatus: () => Promise.resolve({ state: scenario.prepareState }),

@@ -37,6 +37,7 @@ export function testConfig(): Config {
     launch: structuredClone(TEST_LAUNCH),
     theme: { preset: 'mandy', colors: {} },
     language: '',
+    shortcutsAsked: true,
   }
 }
 

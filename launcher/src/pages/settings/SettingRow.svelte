@@ -31,6 +31,7 @@
   import Switch from '../../lib/ui/Switch.svelte'
   import ClearCacheButton from './ClearCacheButton.svelte'
   import PathRow from './PathRow.svelte'
+  import ShortcutsButton from './ShortcutsButton.svelte'
   import { useTouch } from './saveContext'
   import ThemeSwatches from './ThemeSwatches.svelte'
   import { messageOf } from '../../lib/util'
@@ -256,6 +257,8 @@
     {:else if row.control === 'button'}
       {#if row.source.kind === 'action' && row.source.key === 'clearCache'}
         <ClearCacheButton />
+      {:else if row.source.kind === 'action' && row.source.key === 'shortcuts'}
+        <ShortcutsButton />
       {:else}
         <Button
           variant="ghost"

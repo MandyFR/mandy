@@ -61,6 +61,7 @@ export const COMMAND_NAMES: readonly string[] = [
   'install_update',
   'open_logs',
   'open_link',
+  'create_shortcuts',
   'pc_checks',
   'pc_fix',
   'fg_tools',
@@ -108,6 +109,11 @@ export interface Commands {
   saveLogs(config: Config, diagnostic: boolean): Promise<SavedLogs>
   openLogs(): Promise<void>
   openLink(name: string): Promise<void>
+  /**
+   * Makes Mandy.lnk on the Desktop and in the Start menu, to the launcher's exe where it is now (the same names are
+   * replaced); resolves with the two shortcut files.
+   */
+  createShortcuts(): Promise<string[]>
   fgTools(config: Config): Promise<FgTools | null>
   recommend(config: Config, action: 'read' | 'apply' | 'decline'): Promise<RecommendReport | null>
   prepareStatus(config: Config): Promise<PrepareStatus>
@@ -160,6 +166,7 @@ export function createCommands(invoke: InvokeFn): Commands {
     saveLogs: (config, diagnostic) => call('save_logs', { config, diagnostic }),
     openLogs: () => call('open_logs'),
     openLink: (name) => call('open_link', { name }),
+    createShortcuts: () => call('create_shortcuts'),
     fgTools: (config) => call('fg_tools', { config }),
     recommend: (config, action) => call('recommend', { config, action }),
     prepareStatus: (config) => call('prepare_status', { config }),

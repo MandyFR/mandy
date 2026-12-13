@@ -55,6 +55,11 @@ export interface Config {
   theme: Theme
   /** The launcher's language (en, fr, es, pt, de), "" to follow Windows'. */
   language: string
+  /**
+   * The first start asked whether to make the Desktop and Start menu shortcuts, whatever the answer: not asked again. An
+   * older config without it reads false (asked once).
+   */
+  shortcutsAsked: boolean
 }
 
 export interface Definition {

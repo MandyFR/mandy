@@ -9,6 +9,7 @@ mod pcsetup;
 mod process;
 mod runtimes;
 mod settings;
+mod shortcuts;
 mod stats;
 mod updater;
 
@@ -475,6 +476,17 @@ fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: PathBuf) 
     reply(pcsetup::import_saves(&source, &data_dir))
 }
 
+/// "Create shortcuts" (the first start's question, and SETTINGS › Game & Paths): `Mandy.lnk` on the Desktop and in the
+/// Start menu, to this exe where it is now (one moved since is followed); the same names are replaced. Returns the two
+/// shortcut files.
+#[tauri::command]
+async fn create_shortcuts() -> Reply<Vec<PathBuf>> {
+    async_runtime::spawn_blocking(shortcuts::create_for_this_launcher)
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(reply)
+}
+
 #[tauri::command]
 fn open_link(name: String) -> Reply<()> {
     reply((|| {
@@ -721,6 +733,7 @@ fn main() {
             install_update,
             open_logs,
             open_link,
+            create_shortcuts,
             pc_checks,
             pc_fix,
             fg_tools,

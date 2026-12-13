@@ -987,6 +987,15 @@ describe('DLSS 5 (Neural Rendering)', () => {
   })
 })
 
+describe('Shortcuts', () => {
+  test('Create shortcuts in Game & Paths › Folders calls the command and says it was done', async () => {
+    await open({ tab: /^Game/ })
+    await userEvent.setup().click(within(rowOf('Shortcuts')).getByRole('button', { name: 'Create shortcuts' }))
+    await waitFor(() => expect(handle.calls.createShortcuts).toHaveLength(1))
+    expect(await screen.findByText('Shortcuts created on the Desktop and in the Start menu')).toBeInTheDocument()
+  })
+})
+
 describe('Driver and cache', () => {
   test('Clear shader cache: the first click arms it, and it disarms after 5 s', async () => {
     await open({ tab: /^Game/ })
