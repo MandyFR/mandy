@@ -23,7 +23,7 @@
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File launcher\scripts\make-release.ps1 `
     -Launcher D:\leonida-targets\target-launcher\release\Mandy.exe -Leonida <bin>\leonida.exe `
-    -Recipes <bin>\pipeline-recipes.bin -ShaderReplace <repo>\target\shader-replace -Out D:\mandy-release-2.0.0
+    -Recipes <bin>\pipeline-recipes.bin -ShaderReplace <repo>\target\shader-replace -Out D:\mandy-release-2.0.1
 #>
 [CmdletBinding()]
 param(
@@ -38,7 +38,7 @@ param(
   [string] $License,
   # A folder holding vcruntime140.dll, vcruntime140_1.dll and msvcp140.dll; without it the DLLs are left out.
   [string] $Runtime,
-  [string] $Version = '2.0.0'
+  [string] $Version = '2.0.1'
 )
 
 $ErrorActionPreference = 'Stop'
