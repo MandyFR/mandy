@@ -65,6 +65,10 @@ pub(crate) struct Lowered {
     /// (constant row, the value added to it if any; see `bitcode::Module::cbuffer_rows`).
     #[cfg(test)]
     pub(super) user_rows: Vec<(i64, Option<V>)>,
+    /// For tests: the float instructions of the lowered IR, before clean-up, by kind
+    /// (`bitcode::Module::float_census`).
+    #[cfg(test)]
+    pub(super) float_census: [usize; 4],
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -594,9 +598,9 @@ struct Lower<'a> {
     /// View shifts read from the host's table by heap slot
     /// ([`super::shader::SLOT_SHIFTS`]), by block and descriptor load.
     shifts: HashMap<(usize, Site, u8), V>,
-    /// The handle and first byte of a table's constant view
+    /// Where a table's constant view's constants are read
     /// ([`Self::table_constants`]), by block and descriptor load.
-    constants: HashMap<(usize, Site, u8), (V, V)>,
+    constants: HashMap<(usize, Site, u8), TableConstants>,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -845,6 +849,88 @@ fn round16(p: &Program) -> Vec<Option<u8>> {
             return entry.into_iter().map(Option::flatten).collect();
         }
     }
+}
+
+/// Where the constants of a table's constant view are read
+/// ([`Lower::table_constants`]).
+#[derive(Debug, Clone, Copy)]
+struct TableConstants {
+    /// The handle of the raw view that holds them.
+    raw: V,
+    /// The byte in it at which they begin (a multiple of 16).
+    at: V,
+    /// With `CBV_VIEWS` (`super::shader::constants_cbv_views`), for an entry
+    /// all lanes share: the handle of a constant buffer view that holds them,
+    /// and the byte in it at which they begin (a multiple of 16, below
+    /// [`super::shader::CONSTANT_WINDOW`]).
+    cbv: Option<(V, V)>,
+}
+
+/// `x`, the bits of an f32, as an f16 in the low bits, rounded to nearest even or toward
+/// zero (`rtz`) as RDNA2 converts: f32 denormals read as zero (they round to a zero either
+/// way), an overflow is infinity to nearest and the largest half toward zero, a NaN keeps its
+/// sign and the top ten bits of its payload, quieted. Emitted in block `c` of `s`.
+///
+/// Not the host's own conversion: D3D has a conversion to a narrower float round toward zero
+/// (D3D11.3 3.2.2) and need not keep a NaN's payload (3.1.3.2). A normal half to nearest even
+/// is Fabian Giesen's `float_to_half_fast3_rtne` (public domain, from his `float_to_half`
+/// gist): the exponent rebased and the mantissa rounded by one integer add of `0xFFF` and the
+/// kept bit's parity; toward zero the bits below are dropped. Below 2^-14 a half counts units
+/// of 2^-24: |x| * 2^24, exact (a power of two times an f32 under 2^-14), rounded to an
+/// integer by `Round_ne` to nearest even (toward zero: kept as it is), then `fptoui`.
+///
+/// What the bits rest on: `Round_ne` breaking ties to even (D3D's `round_ne` "rounds towards
+/// nearest even"; the translator relies on it for `v_rndne_f32` already) and `fptoui`
+/// truncating (D3D11.3 3.2.2: `ftou` rounds toward zero). Not on how the host's f32 add and
+/// multiply round (the multiply is exact), nor on whether it flushes f32 denormals (an f32
+/// denormal gives a product under 1, which rounds to 0 either way). The float steps carry no
+/// fast-math flags, and they start from an integer AND and a bitcast, so no multiply or add
+/// before them can be contracted into them.
+pub(super) fn f16_bits_in(s: &mut Shader, c: usize, x: V, rtz: bool) -> V {
+    let (i32t, f32t) = (s.t.i32, s.t.f32);
+    let k = s.m.i32(16);
+    let t = s.m.bin(c, Bin::LShr, x, k);
+    let k = s.m.i32(0x8000);
+    let sign = s.m.bin(c, Bin::And, t, k);
+    let k = s.m.i32(0x7FFF_FFFF);
+    let a = s.m.bin(c, Bin::And, x, k);
+    let k13 = s.m.i32(13);
+    let h = s.m.bin(c, Bin::LShr, a, k13);
+    let (half_inf, f32_inf) = (s.m.i32(0x7C00), s.m.i32(0x7F80_0000));
+    // Normal halves: the exponent rebased (less 112 << 23), the mantissa rounded; an overflow
+    // clamped (to nearest, infinity too: its rebased exponent is past every half's).
+    let normal = if rtz {
+        let k = s.m.i32(0x1_C000);
+        let n = s.m.bin(c, Bin::Sub, h, k);
+        let most = s.m.i32(0x7BFF);
+        let n = s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[n, most]);
+        let is_inf = s.m.cmp(c, pred::EQ, a, f32_inf);
+        s.m.select(c, is_inf, half_inf, n)
+    } else {
+        let one = s.m.i32(1);
+        let odd = s.m.bin(c, Bin::And, h, one);
+        let k = s.m.i32(0xC800_0FFF);
+        let n = s.m.bin(c, Bin::Add, a, k);
+        let n = s.m.bin(c, Bin::Add, n, odd);
+        let n = s.m.bin(c, Bin::LShr, n, k13);
+        s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[n, half_inf])
+    };
+    // Denormal halves and zeros: |x| in units of 2^-24, to an integer.
+    let af = s.m.cast(c, Cast::Bitcast, a, f32t);
+    let k = s.m.f32(0x4B80_0000);
+    let units = s.m.bin(c, Bin::Mul, af, k);
+    let units = if rtz { units } else { s.op(c, "unary.f32", Attr::ReadNone, f32t, 26, &[units]) };
+    let den = s.m.cast(c, Cast::FpToUi, units, i32t);
+    let k = s.m.i32(0x3880_0000);
+    let small = s.m.cmp(c, pred::IULT, a, k);
+    let r = s.m.select(c, small, den, normal);
+    let is_nan = s.m.cmp(c, pred::IUGT, a, f32_inf);
+    let k = s.m.i32(0x3FF);
+    let payload = s.m.bin(c, Bin::And, h, k);
+    let k = s.m.i32(0x7E00);
+    let nan = s.m.bin(c, Bin::Or, payload, k);
+    let r = s.m.select(c, is_nan, nan, r);
+    s.m.bin(c, Bin::Or, r, sign)
 }
 
 /// What a thread knows behind a branch a stripped form left out ([`Lower::gone`]).
@@ -3961,6 +4047,8 @@ impl<'a> Lower<'a> {
             .collect();
         #[cfg(test)]
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
+        #[cfg(test)]
+        let float_census = self.s.m.float_census();
         let dxil = {
             let _zone = leonida_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -3970,6 +4058,8 @@ impl<'a> Lower<'a> {
             typed_buffer_accesses,
             #[cfg(test)]
             user_rows,
+            #[cfg(test)]
+            float_census,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -5320,81 +5410,11 @@ impl<'a> Lower<'a> {
         self.f16_bits(f, rtz)
     }
 
-    /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, on
-    /// the bits: the host's own conversion rounds as it likes (D3D lets `f32tof16` round
-    /// toward zero; NVIDIA's, AMD's and WARP's do). f32 denormals read as zero (they round
-    /// to a zero either way); an overflow is infinity to nearest, the largest half toward
-    /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
+    /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even
+    /// ([`f16_bits_in`]).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
-        let c = self.cur;
         let x = self.as_int(f);
-        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-        let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));
-        let t = self.s.m.bin(c, Bin::LShr, x, k16);
-        let m = k(self, 0x8000);
-        let sign = self.s.m.bin(c, Bin::And, t, m);
-        let m = k(self, 0x7FFF_FFFF);
-        let a = self.s.m.bin(c, Bin::And, x, m);
-        // Normal halves: the exponent rebased, the mantissa rounded.
-        let bias = k(self, 0x3800_0000);
-        let rebased = self.s.m.bin(c, Bin::Sub, a, bias);
-        let normal = if rtz {
-            self.s.m.bin(c, Bin::LShr, rebased, k13)
-        } else {
-            let one = k(self, 1);
-            let lsb = self.s.m.bin(c, Bin::LShr, rebased, k13);
-            let lsb = self.s.m.bin(c, Bin::And, lsb, one);
-            let half = k(self, 0xFFF);
-            let up = self.s.m.bin(c, Bin::Add, rebased, half);
-            let up = self.s.m.bin(c, Bin::Add, up, lsb);
-            self.s.m.bin(c, Bin::LShr, up, k13)
-        };
-        let (inf, big) = (k(self, 0x7C00), k(self, if rtz { 0x7BFF } else { 0x7C00 }));
-        let over = self.s.m.cmp(c, pred::IUGE, normal, inf);
-        let normal = self.s.m.select(c, over, big, normal);
-        let infinity = k(self, 0x7F80_0000);
-        let is_inf = self.s.m.cmp(c, pred::EQ, a, infinity);
-        let normal = self.s.m.select(c, is_inf, inf, normal);
-        // Denormal halves: the mantissa shifted into units of 2^-24.
-        let k23 = k(self, 23);
-        let e = self.s.m.bin(c, Bin::LShr, a, k23);
-        let k126 = k(self, 126);
-        let s = self.s.m.bin(c, Bin::Sub, k126, e);
-        let far = self.s.m.cmp(c, pred::IUGT, s, k31);
-        let s = self.s.m.select(c, far, k31, s);
-        let (frac, hidden, zero) = (k(self, 0x7F_FFFF), k(self, 0x80_0000), k(self, 0));
-        let mant = self.s.m.bin(c, Bin::And, a, frac);
-        let mant = self.s.m.bin(c, Bin::Or, mant, hidden);
-        let f32_denormal = self.s.m.cmp(c, pred::EQ, e, zero);
-        let mant = self.s.m.select(c, f32_denormal, zero, mant);
-        let q = self.s.m.bin(c, Bin::LShr, mant, s);
-        let den = if rtz {
-            q
-        } else {
-            let one = k(self, 1);
-            let s1 = self.s.m.bin(c, Bin::Sub, s, one);
-            let half = self.s.m.bin(c, Bin::LShr, mant, s1);
-            let half = self.s.m.bin(c, Bin::And, half, one);
-            let below = self.s.m.bin(c, Bin::Shl, one, s1);
-            let below = self.s.m.bin(c, Bin::Sub, below, one);
-            let rest = self.s.m.bin(c, Bin::And, mant, below);
-            let rest = self.s.m.cmp(c, pred::NE, rest, zero);
-            let rest = self.s.m.cast(c, Cast::ZExt, rest, self.s.t.i32);
-            let lsb = self.s.m.bin(c, Bin::And, q, one);
-            let tie = self.s.m.bin(c, Bin::Or, rest, lsb);
-            let up = self.s.m.bin(c, Bin::And, half, tie);
-            self.s.m.bin(c, Bin::Add, q, up)
-        };
-        let min_normal = k(self, 0x3880_0000);
-        let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
-        let r = self.s.m.select(c, small, den, normal);
-        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
-        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
-        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
-        let payload = self.s.m.bin(c, Bin::And, payload, low10);
-        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
-        let r = self.s.m.select(c, is_nan, nan, r);
-        self.s.m.bin(c, Bin::Or, r, sign)
+        f16_bits_in(&mut self.s, self.cur, x, rtz)
     }
 
     /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's
@@ -5548,6 +5568,9 @@ impl<'a> Lower<'a> {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
+        if self.legacy_mul_is_plain(a, b) {
+            return m;
+        }
         let zero = self.s.m.f32(0);
         // NVIDIA host float fast-path (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4):
         // check only the non-constant factor when one factor is a finite non-zero constant;
@@ -5571,6 +5594,37 @@ impl<'a> Lower<'a> {
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);
         self.s.m.select(c, z, zero, m)
+    }
+
+    /// [`super::lmul`] (unless `LEONIDA_LEGACY_MUL=0`): whether the plain product of `a` and
+    /// `b` gives the bits [`Self::legacy_mul`] gives with its zero test,
+    /// `select(a == 0 || b == 0, +0, a * b)`, whatever their values, as their instructions
+    /// prove (`bitcode::Module::float_sign`). The select keeps the product where neither
+    /// factor compares equal to 0, so the plain product is exact where every factor that
+    /// compares equal to 0 makes the product +0:
+    /// - `k` a positive normal constant (never equal to 0) and `x` never -0 nor a negative
+    ///   denormal: `x == 0` holds for +0, and for a positive denormal on a host that flushes,
+    ///   which then reads it as +0 in the product too; `k × +0 = +0`.
+    /// - two finite factors never below +0 and never denormal: one that is 0 is +0, and
+    ///   `+0 × y = +0` for a finite `y >= +0`.
+    ///
+    /// Infinities and NaNs never compare equal to 0: where the zero test does not hold the
+    /// legacy product is `a * b`, the same instruction. Checked on the CPU over every pair of
+    /// special values with denormals kept or flushed (`legacy_mul_tests`).
+    fn legacy_mul_is_plain(&self, a: V, b: V) -> bool {
+        if !super::lmul::on() {
+            return false;
+        }
+        let (sa, sb) = (self.s.m.float_sign(a), self.s.m.float_sign(b));
+        let plus_normal = |x: V| {
+            self.s
+                .m
+                .float_k(x)
+                .is_some_and(|k| k.is_normal() && k.is_sign_positive())
+        };
+        (plus_normal(a) && sb.no_minus_zero)
+            || (plus_normal(b) && sa.no_minus_zero)
+            || (sa.finite_plus && sb.finite_plus)
     }
 
     // ---- lane booleans ----
@@ -8669,28 +8723,28 @@ impl<'a> Lower<'a> {
         };
         // A table's constant view: its bytes where they lie
         // ([`Self::table_constants`]).
-        if let Some((h, at)) = self.table_constants(src)? {
+        if let Some(t) = self.table_constants(src)? {
             self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
-            let mut rows: HashMap<u32, V> = HashMap::new();
+            let mut rows: HashMap<u32, (V, bool)> = HashMap::new();
             for k in 0..count {
                 let x = match constant {
                     Some(base) => {
                         let byte = base + 4 * k;
-                        let row = match rows.get(&(byte >> 4)) {
+                        let (row, int) = match rows.get(&(byte >> 4)) {
                             Some(&r) => r,
                             None => {
-                                let r = self.constants_row(h, at, byte >> 4);
+                                let r = self.table_row(t, byte >> 4);
                                 rows.insert(byte >> 4, r);
                                 r
                             }
                         };
                         let x = self.s.m.extract(c, row, (byte >> 2) & 3);
-                        self.as_int(x)
+                        if int { x } else { self.as_int(x) }
                     }
                     None => {
                         let off = self.s.m.i32(4 * k);
                         let a = self.s.m.bin(c, Bin::Add, addr, off);
-                        self.constants_dword(h, at, a)
+                        self.constants_dword(t.raw, t.at, a)
                     }
                 };
                 self.write(inst, Reg::S(code + k as u8), x, None);
@@ -9839,7 +9893,7 @@ impl<'a> Lower<'a> {
     /// bytes, in the raw view of that memory at view-heap slot
     /// [`super::shader::heap_view_slot`]. Otherwise the dword is the heap
     /// slot of a raw view that begins at the constants.
-    fn table_constants(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
+    fn table_constants(&mut self, src: &Source) -> Result<Option<TableConstants>, Why> {
         if !self.through_tables(src, false) {
             return Ok(None);
         }
@@ -9875,10 +9929,41 @@ impl<'a> Lower<'a> {
         let (in_heap, slot, offset) = self.in_heap(entry);
         let at = self.s.m.select(c, in_heap, offset, zero);
         let h = self.s.heap_handle(c, slot, false, per_lane, (11, 0));
+        // With `CBV_VIEWS`, also a constant buffer view of them (for an entry
+        // all lanes share): the window their offset lies in, or the slot
+        // behind the one the entry names; the null one for an entry outside
+        // the single slots, which names no place for constants (the slot
+        // behind it may show anything).
+        let cbv = if super::shader::program_cbv() & super::shader::CBV_VIEWS != 0 && !per_lane {
+            use super::shader::{CONSTANT_WINDOW, SINGLE_SLOTS, constant_window_slot, heap_view_slot, null_constants_slot};
+            let [log, inside, first, one, singles, count, null] = [
+                CONSTANT_WINDOW.trailing_zeros(),
+                CONSTANT_WINDOW - 1,
+                constant_window_slot(),
+                1,
+                heap_view_slot(),
+                SINGLE_SLOTS,
+                null_constants_slot(),
+            ]
+            .map(|k| self.s.m.i32(k));
+            let window = self.s.m.bin(c, Bin::LShr, offset, log);
+            let window = self.s.m.bin(c, Bin::Add, window, first);
+            let behind = self.s.m.bin(c, Bin::Add, entry, one);
+            let place = self.s.m.bin(c, Bin::Sub, entry, singles);
+            let placed = self.s.m.cmp(c, pred::IULT, place, count);
+            let behind = self.s.m.select(c, placed, behind, null);
+            let slot = self.s.m.select(c, in_heap, window, behind);
+            let offset = self.s.m.bin(c, Bin::And, offset, inside);
+            let at = self.s.m.select(c, in_heap, offset, zero);
+            Some((self.s.heap_handle(c, slot, false, false, (13, 0x1_0000)), at))
+        } else {
+            None
+        };
+        let found = TableConstants { raw: h, at, cbv };
         if let Source::Loaded { load, first } = src {
-            self.constants.insert((c, *load, *first), (h, at));
+            self.constants.insert((c, *load, *first), found);
         }
-        Ok(Some((h, at)))
+        Ok(Some(found))
     }
 
     /// The 16 bytes of row `row` of the constants at byte `at` of raw
@@ -9899,6 +9984,26 @@ impl<'a> Lower<'a> {
             139,
             &[h, byte, iu, mask, align],
         )
+    }
+
+    /// Row `row` of a table's constants, as four integers: through their
+    /// constant buffer view (`CBV_VIEWS`, [`TableConstants::cbv`]) for a
+    /// row in their first [`super::shader::CONSTANT_WINDOW`] bytes, which
+    /// lies in that view whole and is the raw view's row there; else the
+    /// raw row ([`Self::constants_row`]). The result and whether it holds
+    /// integers (else floats to read as integers).
+    fn table_row(&mut self, t: TableConstants, row: u32) -> (V, bool) {
+        match t.cbv {
+            Some((h, at)) if row << 4 < super::shader::CONSTANT_WINDOW => {
+                let c = self.cur;
+                let four = self.s.m.i32(4);
+                let first = self.s.m.bin(c, Bin::LShr, at, four);
+                let row = self.s.m.i32(row);
+                let row = self.s.m.bin(c, Bin::Add, first, row);
+                (self.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[h, row]), true)
+            }
+            _ => (self.constants_row(t.raw, t.at, row), false),
+        }
     }
 
     /// The dword at the computed byte `a` (taken down to a dword's start,
@@ -14270,14 +14375,14 @@ impl<'a> Lower<'a> {
                 self.note_constants(src, None);
             }
             let h = match placed {
-                Some((h, _)) => h,
+                Some(t) => t.raw,
                 None => self.handle(site, src, false, (13, 0x1_0000))?,
             };
             for k in 0..count {
                 let four = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, byte, four);
                 let x = match placed {
-                    Some((_, at)) => self.constants_dword(h, at, a),
+                    Some(t) => self.constants_dword(h, t.at, a),
                     None => self.cbuffer_dword(h, a),
                 };
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
@@ -15848,6 +15953,457 @@ mod rcp_tests {
     }
 }
 
+/// The bits [`f16_bits_in`] gives for the f32 `x`: RDNA2's conversion, f32 denormals reading
+/// as zero, an overflow infinity to nearest and the largest half toward zero, a NaN its
+/// payload's top ten bits, quieted. The rounding the translator emitted before
+/// ([`f16_bits_old_in`]) gives the same bits (`f16_bits_tests`).
+#[cfg(test)]
+pub(super) fn f16_bits_reference(x: u32, rtz: bool) -> u32 {
+    let sign = x >> 16 & 0x8000;
+    let a = x & 0x7FFF_FFFF;
+    let r = if a > 0x7F80_0000 {
+        a >> 13 & 0x3FF | 0x7E00
+    } else if a == 0x7F80_0000 {
+        0x7C00
+    } else if a < 0x3880_0000 {
+        // An f16 denormal or zero: the mantissa in units of 2^-24.
+        let e = a >> 23;
+        if e == 0 {
+            0
+        } else {
+            let mant = a & 0x7F_FFFF | 0x80_0000;
+            let s = (126 - e).min(31);
+            let q = mant >> s;
+            if rtz {
+                q
+            } else {
+                let half = mant >> (s - 1) & 1;
+                let rest = u32::from(mant & ((1 << (s - 1)) - 1) != 0);
+                q + (half & (rest | q & 1))
+            }
+        }
+    } else {
+        let rebased = a - 0x3800_0000;
+        let n = if rtz { rebased >> 13 } else { (rebased + 0xFFF + (rebased >> 13 & 1)) >> 13 };
+        match n {
+            0x7C00.. if rtz => 0x7BFF,
+            0x7C00.. => 0x7C00,
+            n => n,
+        }
+    };
+    r | sign
+}
+
+/// The rounding [`f16_bits_in`] replaced, kept for tests that show the two give the same bits:
+/// `x`, the bits of an f32, as an f16 in the low bits, rounded toward zero (`rtz`) or to
+/// nearest even, in integer arithmetic only (42 instructions to nearest, 26 toward zero).
+#[cfg(test)]
+fn f16_bits_old_in(s: &mut Shader, c: usize, x: V, rtz: bool) -> V {
+    let m = &mut s.m;
+    let (k13, k16, k31) = (m.i32(13), m.i32(16), m.i32(31));
+    let t = m.bin(c, Bin::LShr, x, k16);
+    let k = m.i32(0x8000);
+    let sign = m.bin(c, Bin::And, t, k);
+    let k = m.i32(0x7FFF_FFFF);
+    let a = m.bin(c, Bin::And, x, k);
+    // Normal halves: the exponent rebased, the mantissa rounded.
+    let bias = m.i32(0x3800_0000);
+    let rebased = m.bin(c, Bin::Sub, a, bias);
+    let normal = if rtz {
+        m.bin(c, Bin::LShr, rebased, k13)
+    } else {
+        let one = m.i32(1);
+        let lsb = m.bin(c, Bin::LShr, rebased, k13);
+        let lsb = m.bin(c, Bin::And, lsb, one);
+        let half = m.i32(0xFFF);
+        let up = m.bin(c, Bin::Add, rebased, half);
+        let up = m.bin(c, Bin::Add, up, lsb);
+        m.bin(c, Bin::LShr, up, k13)
+    };
+    let (inf, big) = (m.i32(0x7C00), m.i32(if rtz { 0x7BFF } else { 0x7C00 }));
+    let over = m.cmp(c, pred::IUGE, normal, inf);
+    let normal = m.select(c, over, big, normal);
+    let infinity = m.i32(0x7F80_0000);
+    let is_inf = m.cmp(c, pred::EQ, a, infinity);
+    let normal = m.select(c, is_inf, inf, normal);
+    // Denormal halves: the mantissa shifted into units of 2^-24.
+    let k23 = m.i32(23);
+    let e = m.bin(c, Bin::LShr, a, k23);
+    let k126 = m.i32(126);
+    let sh = m.bin(c, Bin::Sub, k126, e);
+    let far = m.cmp(c, pred::IUGT, sh, k31);
+    let sh = m.select(c, far, k31, sh);
+    let (frac, hidden, zero) = (m.i32(0x7F_FFFF), m.i32(0x80_0000), m.i32(0));
+    let mant = m.bin(c, Bin::And, a, frac);
+    let mant = m.bin(c, Bin::Or, mant, hidden);
+    let f32_denormal = m.cmp(c, pred::EQ, e, zero);
+    let mant = m.select(c, f32_denormal, zero, mant);
+    let q = m.bin(c, Bin::LShr, mant, sh);
+    let den = if rtz {
+        q
+    } else {
+        let one = m.i32(1);
+        let s1 = m.bin(c, Bin::Sub, sh, one);
+        let half = m.bin(c, Bin::LShr, mant, s1);
+        let half = m.bin(c, Bin::And, half, one);
+        let below = m.bin(c, Bin::Shl, one, s1);
+        let below = m.bin(c, Bin::Sub, below, one);
+        let rest = m.bin(c, Bin::And, mant, below);
+        let rest = m.cmp(c, pred::NE, rest, zero);
+        let rest = m.cast(c, Cast::ZExt, rest, s.t.i32);
+        let lsb = m.bin(c, Bin::And, q, one);
+        let tie = m.bin(c, Bin::Or, rest, lsb);
+        let up = m.bin(c, Bin::And, half, tie);
+        m.bin(c, Bin::Add, q, up)
+    };
+    let min_normal = m.i32(0x3880_0000);
+    let small = m.cmp(c, pred::IULT, a, min_normal);
+    let r = m.select(c, small, den, normal);
+    let is_nan = m.cmp(c, pred::IUGT, a, infinity);
+    let payload = m.bin(c, Bin::LShr, a, k13);
+    let (low10, quiet) = (m.i32(0x3FF), m.i32(0x7E00));
+    let payload = m.bin(c, Bin::And, payload, low10);
+    let nan = m.bin(c, Bin::Or, payload, quiet);
+    let r = m.select(c, is_nan, nan, r);
+    m.bin(c, Bin::Or, r, sign)
+}
+
+/// f32 inputs where a rounding to 16 bits can go wrong, with both signs: zeros, f32
+/// denormals, the ends of the f16 denormal and normal ranges, ties (to even down and up) and
+/// their neighbours, overflow and its threshold, infinity, NaNs (quiet, signalling, payloads
+/// above and below the ten kept bits), every exponent, and a spread of others.
+#[cfg(test)]
+pub(super) fn f16_edge_inputs() -> Vec<u32> {
+    let mut v = vec![
+        0x0000_0000, 0x0000_0001, 0x007F_FFFF, 0x0080_0000, // zero, f32 denormals, smallest normal
+        0x3300_0000, 0x3300_0001, 0x337F_FFFF, // 2^-25: a tie down to zero, and around it
+        0x3380_0000, 0x33C0_0000, 0x3420_0000, 0x3410_0000, // 1, 1.5 (tie up), 2.5 (tie down), 2.25 units of 2^-24
+        0x387F_C000, 0x387F_DFFF, 0x387F_E000, 0x387F_FFFF, // the largest f16 denormal, the tie to the smallest normal
+        0x3880_0000, 0x3880_1000, 0x3880_3000, // the smallest normal half, ties after it
+        0x3F80_0000, 0x3F80_0FFF, 0x3F80_1000, 0x3F80_1001, 0x3F80_3000, 0x3EAA_AAAB, // 1.0, ties, 1/3
+        0x477F_E000, 0x477F_EFFF, 0x477F_F000, 0x477F_FFFF, 0x4780_0000, 0x7F7F_FFFF, // 65504, 65520, 65536, max
+        0x7F80_0000, 0x7F80_0001, 0x7F80_1FFF, 0x7F80_2000, 0x7FA0_0000, 0x7FC0_0000, 0x7FFF_FFFF, // inf, NaNs
+    ];
+    for e in 0..=255u32 {
+        for m in [0, 1, 0x1000, 0x2000, 0x3000, 0x40_0000, 0x7F_FFFF] {
+            v.push(e << 23 | m);
+        }
+    }
+    let mut x = 0x2545_F491u32;
+    for _ in 0..256 {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        v.push(x & 0x7FFF_FFFF);
+    }
+    let negative: Vec<u32> = v.iter().map(|x| x | 0x8000_0000).collect();
+    v.extend(negative);
+    v
+}
+
+/// The edge inputs ([`f16_edge_inputs`]), and every value of the top 16 bits with low halves
+/// that put the rounding position (bit 13 for a normal half, up to bit 23 below 2^-14) at a
+/// tie, one past it and one short of it.
+#[cfg(test)]
+pub(super) fn f16_sample_inputs() -> Vec<u32> {
+    let mut lows = vec![0u32, 1, 0xFFFF, 0x0FFF, 0x1000, 0x1001, 0x2FFF, 0x3000, 0x3001];
+    for k in 12..16 {
+        lows.extend([(1 << k) - 1, 1 << k, (1 << k) + 1]);
+    }
+    let mut v = f16_edge_inputs();
+    for high in 0..=0xFFFFu32 {
+        v.extend(lows.iter().map(|low| high << 16 | low));
+    }
+    v
+}
+
+#[cfg(test)]
+mod f16_bits_tests {
+    use super::super::bitcode::{Attr, Host, Line, Round, V};
+    use super::super::shader::Shader;
+    use super::{f16_bits_in, f16_bits_old_in, f16_bits_reference, f16_sample_inputs};
+
+    /// A rounding as `emit` emits it, of one input (a thread id stands for it), as a CPU
+    /// program.
+    fn emitted_by(emit: fn(&mut Shader, usize, V, bool) -> V, rtz: bool) -> Line {
+        let mut s = Shader::new(false);
+        let (c, i32t) = (s.entry, s.t.i32);
+        let k0 = s.m.i32(0);
+        let x = s.op(c, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+        let h = emit(&mut s, c, x, rtz);
+        s.m.straight_line(x, h)
+    }
+
+    fn emitted(rtz: bool) -> Line {
+        emitted_by(f16_bits_in, rtz)
+    }
+
+    /// The rounding the translator emitted before [`f16_bits_in`] ([`f16_bits_old_in`]).
+    fn emitted_before(rtz: bool) -> Line {
+        let line = emitted_by(f16_bits_old_in, rtz);
+        // integer only: its bits do not depend on the host
+        assert_eq!(line.floats(), 0);
+        line
+    }
+
+    /// The hosts the emitted rounding must give the same bits on: IEEE-754, f32 denormals
+    /// flushed (operands and results, or one of the two: DXIL's default denormal mode allows
+    /// any), and f32 adds and multiplies that round ties away from zero or toward zero.
+    const HOSTS: [(&str, Host); 6] = [
+        ("IEEE-754", Host::IEEE),
+        ("f32 denormals flushed", Host::FLUSHING),
+        ("f32 denormal operands flushed", Host { flush_operands: true, ..Host::IEEE }),
+        ("f32 denormal results flushed", Host { flush_results: true, ..Host::IEEE }),
+        ("adds and multiplies round ties away", Host { round: Round::TiesAway, ..Host::IEEE }),
+        ("adds and multiplies round toward zero", Host { round: Round::TowardZero, ..Host::IEEE }),
+    ];
+
+    /// The f16 an f32 rounds to, worked out in f64 (where every step here is exact): to
+    /// nearest even or toward zero, an overflow infinity or the largest half. Not for NaNs.
+    fn ieee(x: u32, rtz: bool) -> u32 {
+        let (sign, a) = (x >> 16 & 0x8000, x & 0x7FFF_FFFF);
+        let v = f64::from(f32::from_bits(a));
+        let round = |q: f64| if rtz { q.trunc() } else { q.round_ties_even() };
+        let r = if a == 0x7F80_0000 {
+            0x7C00
+        } else if v < 2f64.powi(-14) {
+            round(v * 2f64.powi(24)) as u32
+        } else {
+            let e = (a >> 23) as i32 - 127;
+            let k = round(v / 2f64.powi(e - 10)) as u32;
+            let bits = ((e + 15) as u32) << 10;
+            (bits + k - 1024).min(if rtz { 0x7BFF } else { 0x7C00 })
+        };
+        r | sign
+    }
+
+    /// The kinds of input the counts are kept by, as [`kind`] numbers them.
+    const KINDS: [&str; 7] = [
+        "zero",
+        "f32 denormal",
+        "f16 denormal (or rounds to zero)",
+        "f16 normal",
+        "finite overflow",
+        "infinity",
+        "NaN",
+    ];
+
+    fn kind(x: u32, rtz: bool) -> usize {
+        // the first f32 that rounds past the largest half
+        let over = if rtz { 0x4780_0000 } else { 0x477F_F000 };
+        match x & 0x7FFF_FFFF {
+            0 => 0,
+            1..0x0080_0000 => 1,
+            0x0080_0000..0x3880_0000 => 2,
+            a if a < over => 3,
+            a if a < 0x7F80_0000 => 4,
+            0x7F80_0000 => 5,
+            _ => 6,
+        }
+    }
+
+    /// Whether `x` lies exactly halfway between two halves.
+    fn tie(x: u32) -> bool {
+        let a = x & 0x7FFF_FFFF;
+        let e = a >> 23;
+        if !(1..0xFF).contains(&e) {
+            return false;
+        }
+        let mant = a & 0x7F_FFFF | 0x80_0000;
+        // the bits below the kept ones: 13 for a normal half, more below 2^-14 (from 25 on,
+        // half a unit is past the 24-bit mantissa)
+        let s = if a >= 0x3880_0000 { 13 } else { 126 - e };
+        s <= 24 && mant & ((1 << s) - 1) == 1 << (s - 1)
+    }
+
+    /// Inputs where a rounding and the reference differ, by kind: how many, how many of them
+    /// ties, and the first few (input, rounding's bits, reference's bits).
+    #[derive(Default)]
+    struct Misses {
+        count: [u64; KINDS.len()],
+        ties: [u64; KINDS.len()],
+        first: Vec<(u32, u32, u32)>,
+    }
+
+    impl Misses {
+        fn note(&mut self, x: u32, rtz: bool, got: u32, want: u32) {
+            if got != want {
+                let k = kind(x, rtz);
+                self.count[k] += 1;
+                self.ties[k] += u64::from(tie(x));
+                if self.first.len() < 8 {
+                    self.first.push((x, got, want));
+                }
+            }
+        }
+
+        fn add(&mut self, other: Misses) {
+            for k in 0..KINDS.len() {
+                self.count[k] += other.count[k];
+                self.ties[k] += other.ties[k];
+            }
+            self.first.extend(other.first);
+            self.first.sort_unstable();
+            self.first.truncate(8);
+        }
+
+        fn total(&self) -> u64 {
+            self.count.iter().sum()
+        }
+
+        fn table(&self) -> String {
+            let mut t = String::new();
+            for (k, name) in KINDS.iter().enumerate() {
+                if self.count[k] != 0 {
+                    t += &format!("\n  {name}: {} ({} ties)", self.count[k], self.ties[k]);
+                }
+            }
+            for (x, got, want) in &self.first {
+                t += &format!("\n  {x:#010x}: {got:#06x}, want {want:#06x}");
+            }
+            t
+        }
+    }
+
+    /// What a run over some inputs, one way of rounding, found: where the old rounding
+    /// ([`f16_bits_old_in`]) differs from the reference, and on each of [`HOSTS`] where the
+    /// new one differs from the reference and how often from the old one.
+    struct Tally {
+        old: Misses,
+        new: Vec<Misses>,
+        new_vs_old: Vec<u64>,
+    }
+
+    impl Tally {
+        fn of(new: &Line, old: &Line, rtz: bool, inputs: impl Iterator<Item = u32>) -> Tally {
+            let mut t = Tally {
+                old: Misses::default(),
+                new: HOSTS.iter().map(|_| Misses::default()).collect(),
+                new_vs_old: vec![0; HOSTS.len()],
+            };
+            let mut slots = Vec::with_capacity(old.len());
+            for x in inputs {
+                let want = f16_bits_reference(x, rtz);
+                let before = old.run(x, Host::IEEE, &mut slots);
+                t.old.note(x, rtz, before, want);
+                for (h, (_, host)) in HOSTS.iter().enumerate() {
+                    let got = new.run(x, *host, &mut slots);
+                    t.new[h].note(x, rtz, got, want);
+                    t.new_vs_old[h] += u64::from(got != before);
+                }
+            }
+            t
+        }
+
+        fn add(&mut self, other: Tally) {
+            self.old.add(other.old);
+            for (h, m) in other.new.into_iter().enumerate() {
+                self.new[h].add(m);
+                self.new_vs_old[h] += other.new_vs_old[h];
+            }
+        }
+
+        /// One line per finding, `of` inputs, and whether every count is 0.
+        fn report(&self, rtz: bool, new: &Line, old: &Line, of: &str) -> (String, bool) {
+            let mut text = format!(
+                "toward zero {rtz}: old rounding ({} instructions): {} of {of} differ from the reference{}",
+                old.len(),
+                self.old.total(),
+                self.old.table()
+            );
+            let mut clean = self.old.total() == 0;
+            for (h, (name, _)) in HOSTS.iter().enumerate() {
+                text += &format!(
+                    "\ntoward zero {rtz}, {name}: new rounding ({} instructions, {} bitcasts): {} of {of} differ from the reference, {} from the old rounding{}",
+                    new.len(),
+                    new.bitcasts(),
+                    self.new[h].total(),
+                    self.new_vs_old[h],
+                    self.new[h].table()
+                );
+                clean &= self.new[h].total() == 0 && self.new_vs_old[h] == 0;
+            }
+            (text, clean)
+        }
+    }
+
+    #[test]
+    fn the_reference_rounds_finite_values_as_ieee_754_does() {
+        for x in f16_sample_inputs() {
+            if x & 0x7FFF_FFFF > 0x7F80_0000 {
+                continue;
+            }
+            for rtz in [false, true] {
+                assert_eq!(f16_bits_reference(x, rtz), ieee(x, rtz), "{x:#010x}, toward zero {rtz}");
+            }
+        }
+        // a NaN keeps its sign and the top ten bits of its payload, quieted
+        assert_eq!(f16_bits_reference(0xFF80_0001, false), 0xFE00);
+        assert_eq!(f16_bits_reference(0x7FA0_2000, true), 0x7F01);
+    }
+
+    /// On the sample, both ways: the old rounding gives the reference's bits, and the new one
+    /// gives them too, the old rounding's, on every host of [`HOSTS`].
+    #[test]
+    fn f16_rounding_keeps_its_bits_on_a_sample_on_every_host() {
+        let inputs = f16_sample_inputs();
+        for rtz in [false, true] {
+            let (new, old) = (emitted(rtz), emitted_before(rtz));
+            let t = Tally::of(&new, &old, rtz, inputs.iter().copied());
+            let (text, clean) = t.report(rtz, &new, &old, "the sample");
+            assert!(clean, "{text}");
+        }
+    }
+
+    /// The same on all 2^32 inputs. In a release build: `cargo test --release -p
+    /// leonida-shader --lib f16_bits_tests -- --ignored`.
+    #[test]
+    #[ignore = "2^32 inputs, two roundings on six hosts, both ways: run in a release build"]
+    fn f16_rounding_keeps_its_bits_on_every_input_on_every_host() {
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 8)) as u64;
+        let chunk = (1u64 << 32).div_ceil(threads);
+        let mut failed = Vec::new();
+        for rtz in [false, true] {
+            let (new, old) = (emitted(rtz), emitted_before(rtz));
+            let start = std::time::Instant::now();
+            let all = std::thread::scope(|scope| {
+                let (new, old) = (&new, &old);
+                let runs: Vec<_> = (0..threads)
+                    .map(|t| {
+                        let (lo, hi) = (t * chunk, ((t + 1) * chunk).min(1 << 32));
+                        scope.spawn(move || Tally::of(new, old, rtz, (lo..hi).map(|x| x as u32)))
+                    })
+                    .collect();
+                let mut runs = runs.into_iter().map(|r| r.join().expect("a worker"));
+                let mut all = runs.next().expect("a run");
+                for r in runs {
+                    all.add(r);
+                }
+                all
+            });
+            let (text, clean) = all.report(rtz, &new, &old, "2^32");
+            eprintln!("{text}\n(toward zero {rtz}: {:.1} s)", start.elapsed().as_secs_f64());
+            if !clean {
+                failed.push(text);
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    #[test]
+    fn f16_rounding_takes_at_most_20_instructions_to_nearest_and_18_toward_zero() {
+        let (nearest, toward_zero) = (emitted(false), emitted(true));
+        assert!(
+            nearest.len() <= 20 && toward_zero.len() <= 18,
+            "to nearest {} ({} bitcasts), toward zero {} ({} bitcasts)",
+            nearest.len(),
+            nearest.bitcasts(),
+            toward_zero.len(),
+            toward_zero.bitcasts()
+        );
+    }
+}
+
 #[cfg(test)]
 mod color_output_tests {
     use super::*;
@@ -15941,7 +16497,7 @@ mod int_image_load_tests {
         ]
     }
 
-    const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
+    pub(super) const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
         0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
     }
 
@@ -15964,7 +16520,7 @@ mod int_image_load_tests {
         0xBF80_0000 | 0x04 << 16 | (rel_dwords as u16) as u32
     }
 
-    const fn image_load_2d(vdata: u8, vaddr: u8, srsrc: u8, dmask: u8) -> [u32; 2] {
+    pub(super) const fn image_load_2d(vdata: u8, vaddr: u8, srsrc: u8, dmask: u8) -> [u32; 2] {
         [
             0x3C << 26 | (dmask as u32 & 0xF) << 8 | 1 << 3,
             ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
@@ -15989,7 +16545,7 @@ mod int_image_load_tests {
         lower_image_load_cs_with(load, body).dxil
     }
 
-    fn lower_image_load_cs_with(load: [u32; 2], body: &[u32]) -> super::Lowered {
+    pub(super) fn lower_image_load_cs_with(load: [u32; 2], body: &[u32]) -> super::Lowered {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -16600,12 +17156,16 @@ mod int_image_load_tests {
     #[test]
     fn interp_p2_f16_clamp_and_omod_apply_before_the_rounding() {
         // clamp saturates the f32 sum before it is rounded to 16 bits (one
-        // `dx.op.unary.f32` saturate call); omod scales it first (one `fmul` more).
+        // `dx.op.unary.f32` Saturate call more; the rounding calls `dx.op.unary.f32`
+        // Round_ne in both forms, so the name alone tells nothing); omod scales it
+        // first (one `fmul` more).
         let plain = emit_interp_f16_ps(0, false, 0);
         let clamped = emit_interp_f16_ps(0, true, 0);
-        assert!(!dxil_names(&plain).iter().any(|n| n == "dx.op.unary.f32"));
-        assert!(dxil_names(&clamped).iter().any(|n| n == "dx.op.unary.f32"));
         assert_eq!(dxil_calls(&clamped), dxil_calls(&plain) + 1);
+        // The call added is Saturate: its opcode, 7, is a constant only the clamped form
+        // has (FAbs, 6, or any other unary would leave it out).
+        let saturate = |d: &[u8]| dxil_int_constants(d).contains(&7);
+        assert!(saturate(&clamped) && !saturate(&plain), "Saturate (opcode 7) is not the added call");
         // FMul is LLVM binop 2 on floats (the same code as `mul`).
         let doubled = emit_interp_f16_ps(0, false, 1);
         assert_eq!(dxil_binops(&doubled, 2), dxil_binops(&plain, 2) + 1);
@@ -16812,5 +17372,430 @@ mod walked_tests {
         // no condition: new once, then every walk from that join is old
         assert!(walked.first(Value(1), &[]));
         assert!(!walked.first(Value(1), &[(0, false)]));
+    }
+}
+
+/// The plain legacy product ([`super::lmul`], unless `LEONIDA_LEGACY_MUL=0`): proven on the CPU
+/// against the form with the zero test, bit for bit, over every pair of special and random
+/// values with denormals kept or flushed, the DXIL operations modelled one by one; and the
+/// forms the lowering makes for hand-written programs.
+#[cfg(test)]
+mod legacy_mul_tests {
+    use super::super::bitcode::{FloatSign, Module};
+    use super::super::lmul;
+    use super::int_image_load_tests::{image_load_2d, lower_image_load_cs_with, vop1};
+
+    /// How the host treats f32 denormals in a program: kept, or flushed to a zero of their
+    /// sign on the way in and out of every operation (fmul, fadd, fcmp), as DXIL's "any" lets
+    /// it.
+    #[derive(Clone, Copy, Debug)]
+    enum Mode {
+        Keep,
+        Flush,
+    }
+
+    fn flush(m: Mode, x: u32) -> u32 {
+        match m {
+            Mode::Flush if x & 0x7F80_0000 == 0 => x & 0x8000_0000,
+            _ => x,
+        }
+    }
+
+    fn f(x: u32) -> f32 {
+        f32::from_bits(x)
+    }
+
+    /// `fmul float` (IEEE, to nearest).
+    fn fmul(m: Mode, a: u32, b: u32) -> u32 {
+        flush(m, (f(flush(m, a)) * f(flush(m, b))).to_bits())
+    }
+
+    /// `fadd float`.
+    fn fadd(m: Mode, a: u32, b: u32) -> u32 {
+        flush(m, (f(flush(m, a)) + f(flush(m, b))).to_bits())
+    }
+
+    /// `fcmp oeq float x, 0.0`.
+    fn is_zero(m: Mode, x: u32) -> bool {
+        f(flush(m, x)) == 0.0
+    }
+
+    /// `FAbs`: the sign bit cleared.
+    fn fabs(x: u32) -> u32 {
+        x & 0x7FFF_FFFF
+    }
+
+    /// RDNA's `v_mul_legacy_f32`: +0 if either factor is zero (a denormal is one where the
+    /// host flushes), else the product.
+    fn console(m: Mode, a: u32, b: u32) -> u32 {
+        if is_zero(m, a) || is_zero(m, b) {
+            0
+        } else {
+            fmul(m, a, b)
+        }
+    }
+
+    fn select(z: bool, t: u32, e: u32) -> u32 {
+        if z { t } else { e }
+    }
+
+    /// The form with the zero test: `select(a == 0 || b == 0, +0, a * b)`.
+    fn tested(m: Mode, a: u32, b: u32) -> u32 {
+        select(is_zero(m, a) || is_zero(m, b), 0, fmul(m, a, b))
+    }
+
+    /// ±0, ±the least and greatest denormals, ±the least normal, ±1, ±2, ±0.5, ±the
+    /// greatest, ±infinity, quiet and signalling NaNs of both signs with payloads, and
+    /// random bit patterns (denormals among them).
+    fn values() -> Vec<u32> {
+        let mut v: Vec<u32> = vec![
+            0x0000_0000,
+            0x0000_0001,
+            0x007F_FFFF,
+            0x0040_0000,
+            0x0080_0000,
+            0x3F80_0000,
+            0x4000_0000,
+            0x3F00_0000,
+            0x7F7F_FFFF,
+            0x7F80_0000,
+            0x7FC0_0000,
+            0x7FC1_2345,
+            0x7FFF_FFFF,
+            0x7F80_0001,
+            0x7FA0_0000,
+            0x3380_0000,
+            0x0C00_0000,
+            0x1F80_0000,
+            0x5F80_0000,
+            0x4B80_0001,
+            0x1C80_0000,
+            0x7180_0000,
+        ];
+        let negatives: Vec<u32> = v.iter().map(|x| x | 0x8000_0000).collect();
+        v.extend(negatives);
+        let mut s = 0x2545_F491_4F6C_DD1Du64;
+        for _ in 0..96 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let x = (s >> 16) as u32;
+            v.push(x);
+            // and a denormal
+            v.push(x & 0x807F_FFFF);
+        }
+        v
+    }
+
+    /// What the translation knows of the constant `x` ([`Module::float_sign`]).
+    fn sign_of(x: u32) -> FloatSign {
+        let mut m = Module::default();
+        let k = m.f32(x);
+        m.float_sign(k)
+    }
+
+    /// The constants [`super::Lower::legacy_mul_is_plain`] takes as `k`.
+    fn plus_normal(x: u32) -> bool {
+        f(x).is_normal() && f(x).is_sign_positive()
+    }
+
+    const MODES: [Mode; 2] = [Mode::Keep, Mode::Flush];
+
+    #[test]
+    fn the_form_with_the_zero_test_is_the_consoles() {
+        let v = values();
+        for m in MODES {
+            for &a in &v {
+                for &b in &v {
+                    assert_eq!(
+                        tested(m, a, b),
+                        console(m, a, b),
+                        "{m:?} {a:#010x} {b:#010x}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_plus_normal_constant_times_a_factor_never_minus_zero_is_the_plain_product() {
+        let v = values();
+        let mut checked = 0;
+        for m in MODES {
+            for &k in v.iter().filter(|&&k| plus_normal(k)) {
+                for &x in v.iter().filter(|&&x| sign_of(x).no_minus_zero) {
+                    assert_eq!(
+                        fmul(m, k, x),
+                        tested(m, k, x),
+                        "{m:?} k {k:#010x} x {x:#010x}"
+                    );
+                    assert_eq!(
+                        fmul(m, x, k),
+                        tested(m, x, k),
+                        "{m:?} x {x:#010x} k {k:#010x}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 10_000, "{checked}");
+        // Where it does not hold: -0, a negative denormal (flushed: -0), a negative constant
+        // (`k × +0 = -0`), an infinite one (`∞ × 0 = NaN`). None of them takes the form.
+        let m = Mode::Flush;
+        assert_ne!(
+            fmul(m, 0x3F80_0000, 0x8000_0000),
+            tested(m, 0x3F80_0000, 0x8000_0000)
+        );
+        assert_ne!(
+            fmul(m, 0x3F80_0000, 0x8000_0001),
+            tested(m, 0x3F80_0000, 0x8000_0001)
+        );
+        assert_ne!(fmul(m, 0xBF80_0000, 0), tested(m, 0xBF80_0000, 0));
+        assert_ne!(fmul(m, 0x7F80_0000, 0), tested(m, 0x7F80_0000, 0));
+        for x in [0x8000_0000, 0x8000_0001, 0x807F_FFFF] {
+            assert!(!sign_of(x).no_minus_zero, "{x:#010x}");
+        }
+        for k in [0xBF80_0000, 0x7F80_0000, 0x7FC0_0000, 0x0000_0001, 0] {
+            assert!(!plus_normal(k), "{k:#010x}");
+        }
+    }
+
+    #[test]
+    fn two_finite_factors_at_least_plus_zero_give_the_plain_product() {
+        let v = values();
+        let plus: Vec<u32> = v
+            .iter()
+            .copied()
+            .filter(|&x| sign_of(x).finite_plus)
+            .collect();
+        assert!(plus.len() > 40 && plus.contains(&0), "{}", plus.len());
+        for m in MODES {
+            for &a in &plus {
+                for &b in &plus {
+                    assert_eq!(fmul(m, a, b), tested(m, a, b), "{m:?} {a:#010x} {b:#010x}");
+                }
+            }
+        }
+        // Not with an infinity (`+0 × ∞ = NaN`) nor a denormal (+0 to the test where the host
+        // flushes, a number to the product where the program keeps them: not the same mode,
+        // but neither is taken).
+        assert_ne!(
+            fmul(Mode::Keep, 0, 0x7F80_0000),
+            tested(Mode::Keep, 0, 0x7F80_0000)
+        );
+        for x in [0x7F80_0000, 0x0000_0001, 0x8000_0000, 0x7FC0_0000] {
+            assert!(!sign_of(x).finite_plus, "{x:#010x}");
+        }
+    }
+
+    #[test]
+    fn the_add_of_a_legacy_mad_is_the_same_on_the_same_product() {
+        // `v_mac_legacy_f32` / `v_mad_legacy_f32`: the plain form changes only the product;
+        // the add after it is the same `fadd`, not fused.
+        let v = values();
+        for m in MODES {
+            for &a in v.iter().filter(|&&a| plus_normal(a)) {
+                for &b in v.iter().filter(|&&b| sign_of(b).no_minus_zero).step_by(2) {
+                    for &c in v.iter().step_by(5) {
+                        // (The products are the same bits; which NaN a sum of two NaNs gives is
+                        // the order of its operands, which neither Rust nor the card fixes: an
+                        // optimized build swaps them. Any NaN is the same NaN here.)
+                        let (want, got) = (fadd(m, fmul(m, a, b), c), fadd(m, tested(m, a, b), c));
+                        let nan = |x: u32| f32::from_bits(x).is_nan();
+                        assert!(want == got || (nan(want) && nan(got)), "{want:#010x} {got:#010x}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_instructions_taken_as_facts_make_what_they_are_taken_for() {
+        // `uitofp`: finite, >= +0, never -0 nor denormal; `sitofp`: never -0 nor denormal.
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        let mut ints: Vec<u32> = vec![
+            0,
+            1,
+            2,
+            0x00FF_FFFF,
+            0x0100_0001,
+            0x7FFF_FFFF,
+            0x8000_0000,
+            0xFFFF_FFFF,
+        ];
+        for _ in 0..4096 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            ints.push(s as u32);
+        }
+        for &i in &ints {
+            let u = sign_of((i as f32).to_bits());
+            assert!(u.finite_plus && u.no_minus_zero, "uitofp {i}");
+            assert!(
+                sign_of((i as i32 as f32).to_bits()).no_minus_zero,
+                "sitofp {i}"
+            );
+        }
+        // `FAbs` and a square, in both modes (a square that flushes is +0).
+        for m in MODES {
+            for &x in &values() {
+                for y in [fabs(x), fmul(m, x, x)] {
+                    assert!(sign_of(y).no_minus_zero, "{m:?} {x:#010x} -> {y:#010x}");
+                }
+            }
+        }
+    }
+
+    /// The lowering of `body` (after `v1..v4` = root constants `s0..s3`, before the store of
+    /// `v0`) with the plain product `on` (`None`: as the environment says): its float
+    /// instructions (`Module::float_census`: fmul, fcmp, select, or) and DXIL.
+    fn lowered(on: Option<bool>, body: &[u32]) -> ([usize; 4], Vec<u8>) {
+        let before = lmul::set_test(on);
+        let l = lower_image_load_cs_with(image_load_2d(7, 1, 16, 1), body);
+        lmul::set_test(before);
+        (l.float_census, l.dxil)
+    }
+
+    const fn vop2(op: u8, vdst: u8, vsrc1: u8, src0: u16) -> u32 {
+        (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    /// VOP3 `v_mul_legacy_f32` with `abs` (bit k: source k).
+    const fn mul_legacy_vop3(vdst: u8, src0: u16, src1: u16, abs: u32) -> [u32; 2] {
+        [
+            0x35 << 26 | 0x107 << 16 | abs << 8 | vdst as u32,
+            (src1 as u32 & 0x1FF) << 9 | (src0 as u32 & 0x1FF),
+        ]
+    }
+
+    const V: u16 = 256;
+    const ADD_F32: u8 = 0x03;
+    const MAC_LEGACY: u8 = 0x06;
+    const MUL_LEGACY: u8 = 0x07;
+    const MUL_F32: u8 = 0x08;
+    const CVT_F32_U32: u16 = 0x06;
+    const CVT_F32_I32: u16 = 0x05;
+    /// Inline constants 2.0 and -2.0.
+    const TWO: u16 = 244;
+    const MINUS_TWO: u16 = 245;
+
+    const FMUL: usize = 0;
+    const FCMP: usize = 1;
+    const SELECT: usize = 2;
+    const OR: usize = 3;
+
+    #[test]
+    fn with_the_switch_off_every_legacy_product_keeps_its_zero_test() {
+        // two unknown factors: two compares, their or, the select
+        let body = [vop2(MUL_LEGACY, 0, 2, V + 1)];
+        let (off, off_dxil) = lowered(Some(false), &body);
+        assert_eq!(
+            (off[FMUL], off[FCMP], off[OR], off[SELECT]),
+            (1, 2, 1, 1),
+            "{off:?}"
+        );
+        // nothing proven of them: the same program with it on
+        assert_eq!(lowered(Some(true), &body).1, off_dxil);
+        // a proven product keeps its select with the switch off
+        let body = [vop1(CVT_F32_U32, 6, V + 1), vop2(MUL_LEGACY, 0, 6, TWO)];
+        assert_eq!(lowered(Some(false), &body).0[SELECT], 1);
+        assert_eq!(lowered(Some(true), &body).0[SELECT], 0);
+    }
+
+    #[test]
+    fn proven_factors_take_the_plain_product() {
+        let plain = |body: &[u32]| {
+            let (n, _) = lowered(Some(true), body);
+            (n[FMUL], n[FCMP], n[SELECT])
+        };
+        // 2.0 × float(u32), either order; float(u32) × float(u32); 2.0 × float(i32);
+        // 2.0 × |x|; 2.0 × x² (`v_mul_f32 x, x`).
+        assert_eq!(
+            plain(&[vop1(CVT_F32_U32, 6, V + 1), vop2(MUL_LEGACY, 0, 6, TWO)]),
+            (1, 0, 0)
+        );
+        let [w0, w1] = mul_legacy_vop3(0, V + 6, TWO, 0);
+        assert_eq!(plain(&[vop1(CVT_F32_U32, 6, V + 1), w0, w1]), (1, 0, 0));
+        assert_eq!(
+            plain(&[
+                vop1(CVT_F32_U32, 5, V + 1),
+                vop1(CVT_F32_U32, 6, V + 2),
+                vop2(MUL_LEGACY, 0, 6, V + 5)
+            ]),
+            (1, 0, 0)
+        );
+        assert_eq!(
+            plain(&[vop1(CVT_F32_I32, 6, V + 1), vop2(MUL_LEGACY, 0, 6, TWO)]),
+            (1, 0, 0)
+        );
+        let [w0, w1] = mul_legacy_vop3(0, TWO, V + 2, 0b10);
+        assert_eq!(plain(&[w0, w1]), (1, 0, 0));
+        assert_eq!(
+            plain(&[vop2(MUL_F32, 6, 2, V + 2), vop2(MUL_LEGACY, 0, 6, TWO)]),
+            (2, 0, 0)
+        );
+        // Not proven: -2.0 × float(u32) (+0 × -2 is -0), 2.0 × x, float(i32) × float(i32).
+        let kept = |body: &[u32]| {
+            let (with, dxil) = lowered(Some(true), body);
+            assert_eq!(dxil, lowered(Some(false), body).1);
+            with[SELECT]
+        };
+        assert_eq!(
+            kept(&[
+                vop1(CVT_F32_U32, 6, V + 1),
+                vop2(MUL_LEGACY, 0, 6, MINUS_TWO)
+            ]),
+            1
+        );
+        assert_eq!(kept(&[vop2(MUL_LEGACY, 0, 2, TWO)]), 1);
+        assert_eq!(
+            kept(&[
+                vop1(CVT_F32_I32, 5, V + 1),
+                vop1(CVT_F32_I32, 6, V + 2),
+                vop2(MUL_LEGACY, 0, 6, V + 5)
+            ]),
+            1
+        );
+    }
+
+    /// A hand-written program with two legacy products: `2.0 × float(u32 v1)`, proven, takes
+    /// the plain product; `2.0 × v2`, of a factor nothing is known of, keeps its zero test.
+    #[test]
+    fn one_product_proven_and_one_not_in_the_same_program() {
+        let body = [
+            vop1(CVT_F32_U32, 6, V + 1),
+            vop2(MUL_LEGACY, 5, 6, TWO),
+            vop2(MUL_LEGACY, 0, 2, TWO),
+            vop2(ADD_F32, 0, 5, V),
+        ];
+        let (off, off_dxil) = lowered(Some(false), &body);
+        let (on, on_dxil) = lowered(Some(true), &body);
+        assert_ne!(on_dxil, off_dxil);
+        assert_eq!(off[SELECT], 2, "{off:?}");
+        assert_eq!(on[SELECT], 1, "{on:?}");
+        assert_eq!(on[FMUL], off[FMUL]);
+        assert!(on[FCMP] < off[FCMP], "{on:?} {off:?}");
+    }
+
+    #[test]
+    fn a_legacy_mac_keeps_its_add_after_the_product() {
+        // v0 = s2 (an unknown accumulator), then v_mac_legacy_f32 v0, v6, 2.0 with v6 = float(u32)
+        let body = [
+            vop1(0x001, 0, V + 3),
+            vop1(CVT_F32_U32, 6, V + 1),
+            vop2(MAC_LEGACY, 0, 6, TWO),
+        ];
+        let (off, _) = lowered(Some(false), &body);
+        let (on, _) = lowered(Some(true), &body);
+        assert_eq!((off[FMUL], off[SELECT]), (1, 1), "{off:?}");
+        assert_eq!(
+            (on[FMUL], on[FCMP], on[OR], on[SELECT]),
+            (1, 0, 0, 0),
+            "{on:?}"
+        );
+        // with two unknown factors it keeps its test
+        let body = [vop1(0x001, 0, V + 3), vop2(MAC_LEGACY, 0, 2, V + 1)];
+        assert_eq!(lowered(Some(true), &body).0[SELECT], 1);
     }
 }

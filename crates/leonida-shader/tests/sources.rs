@@ -58,6 +58,7 @@ const SCOPED: &[&str] = &[
     "emit/sites/plan.rs",
 ];
 const AUX: &[&str] = &[
+    "emit/bitcode/line.rs",
     "emit/buffer_tests.rs",
     "emit/host.rs",
     "emit/rect.rs",
@@ -298,6 +299,7 @@ fn core_reaches_scoped_only_at_known_sites() {
 fn only_modules_declared_for_tests_are_left_out() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     assert!(test_only(&src, "emit/buffer_tests.rs"));
+    assert!(test_only(&src, "emit/bitcode/line.rs"));
     for name in ["emit/lower.rs", "emit/mod.rs", "lib.rs", "emit/bitcode/opt.rs"] {
         assert!(!test_only(&src, name), "{name}");
     }

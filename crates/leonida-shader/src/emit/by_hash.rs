@@ -522,14 +522,27 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let h = hash(&c);
     let program = super::translated_program(&c).ok();
     let r = rules(&c);
-    rules_digest(
+    let digest = rules_digest(
         h,
         program.as_ref(),
         r,
         super::host_uses_wave32(),
         #[cfg(test)]
         None,
-    )
+    );
+    // And the bits of `LEONIDA_CONSTANTS_CBV` this program is translated with
+    // (`shader::constants_cbv_for`), where there are any: a program they leave
+    // out keeps its key.
+    match super::shader::constants_cbv_for(h) {
+        0 => digest,
+        bits => {
+            let mut f = blake3::Hasher::new();
+            f.update(&digest);
+            f.update(b"LEONIDA_CONSTANTS_CBV=");
+            f.update(&bits.to_le_bytes());
+            *f.finalize().as_bytes()
+        }
+    }
 }
 
 fn rules_digest(
@@ -809,7 +822,7 @@ mod tests {
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
         assert_eq!(scoped.len(), 8);
-        assert_eq!(aux.len(), 5);
+        assert_eq!(aux.len(), 6);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");
@@ -818,6 +831,34 @@ mod tests {
             assert!(!core.contains(s), "aux source leaked into core sources");
         }
         assert_eq!(rules_for(b"not-a-dxbc"), NO_RULES);
+    }
+
+    /// Each program's key takes the bits of `LEONIDA_CONSTANTS_CBV` its translation
+    /// takes: the default (7, bit 1 on), the earlier default (6) and none (0) give three
+    /// keys, so a translation kept under one setting is never served under another.
+    /// (A header-only container, built here: it parses and translates to nothing.)
+    #[test]
+    fn each_constants_cbv_setting_keys_a_program_apart() {
+        use super::super::shader::{CONSTANTS_CBV_DEFAULT, CONSTANTS_CBV_TEST};
+        let mut container = Vec::new();
+        container.extend_from_slice(b"DXBC");
+        container.extend_from_slice(&[0x5a; 16]);
+        container.extend_from_slice(&1u32.to_le_bytes());
+        container.extend_from_slice(&32u32.to_le_bytes());
+        container.extend_from_slice(&0u32.to_le_bytes());
+        assert!(Container::parse(&container).is_ok());
+        let key = |bits: u32| {
+            CONSTANTS_CBV_TEST.set(Some(bits));
+            let key = rules_for(&container);
+            CONSTANTS_CBV_TEST.set(None);
+            key
+        };
+        let (default, earlier, none) = (key(CONSTANTS_CBV_DEFAULT), key(6), key(0));
+        assert_eq!(CONSTANTS_CBV_DEFAULT, 7);
+        assert_ne!(default, earlier, "bit 1 on and off share a key");
+        assert_ne!(default, none);
+        assert_ne!(earlier, none);
+        assert_eq!(default, key(7), "the key is the same for the same bits");
     }
 
     fn cs_program(wave64: bool, threads: [u32; 3]) -> crate::native::NativeProgram {

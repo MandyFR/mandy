@@ -1162,10 +1162,14 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .filter_map(|b| host_barrier(list, b))
             .collect();
         // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
+        // a barrier on one waits for every shader write before it (and, where
+        // shaders read constants through constant buffer views, every access
+        // waits for every access: `crate::barriers::buffer_waits`).
+        let buffers = barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
+        });
+        let (uav, global) = crate::barriers::buffer_waits(buffers, leonida_shader::emit::constants_cbv());
+        if uav {
             host.push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
@@ -1186,6 +1190,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             };
             // SAFETY: an open list and live resources.
             unsafe { list.list.ResourceBarrier(host) };
+        }
+        if let Some(global) = global {
+            crate::barriers::buffer_wait(list, global);
         }
     }
     0
@@ -3443,5 +3450,29 @@ mod legacy_barrier_tests {
         assert!(out_title.first.is_null());
         assert!(held_twins.is_empty());
         assert!(held_owned.is_empty());
+    }
+}
+
+/// The legacy barrier hook is an extern function on a host list: its wiring is read from its
+/// source, as `draw.rs` `binding_the_positions_pool_notes_an_rt_read` reads its own.
+#[cfg(test)]
+mod legacy_buffer_barrier_tests {
+    /// A title's legacy barrier that names a buffer: `crate::barriers::buffer_waits` decides, the
+    /// UAV barrier is pushed where it says, the legacy barriers are recorded, and
+    /// `crate::barriers::buffer_wait` records the global barrier behind them, where it says.
+    #[test]
+    fn a_legacy_barrier_on_a_buffer_is_followed_by_buffer_wait() {
+        let source = include_str!("list.rs");
+        let start = source.find("extern \"system\" fn barrier(this: This").expect("the hook");
+        let body = &source[start..];
+        let body = &body[..body.find("\n}").expect("its end")];
+        let decided = body.find("crate::barriers::buffer_waits(buffers,").expect("buffer_waits");
+        let uav = body.find("host.push(UAV_BARRIER);").expect("the UAV barrier");
+        let recorded = body.find("list.list.ResourceBarrier(host)").expect("the legacy barriers recorded");
+        assert_eq!(body.matches("buffer_wait(").count(), 1, "one buffer_wait");
+        let wait = body.find("crate::barriers::buffer_wait(list, global);").expect("buffer_wait");
+        assert!(decided < uav && uav < recorded && recorded < wait, "buffer_wait behind the recorded legacy barriers");
+        assert!(body[..uav].trim_end().ends_with("if uav {"), "the UAV barrier where buffer_waits says");
+        assert!(body[..wait].trim_end().ends_with("if let Some(global) = global {"), "buffer_wait where buffer_waits says");
     }
 }

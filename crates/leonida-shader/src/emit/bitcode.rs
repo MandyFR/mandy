@@ -8,8 +8,13 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+#[cfg(test)]
+mod line;
 pub mod opt;
 mod pairs;
+
+#[cfg(test)]
+pub(crate) use line::{Host, Line, Round};
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -229,6 +234,15 @@ enum Op {
     CmpXchg(V, V, V),
 }
 
+/// What a float value's instructions prove of it ([`Module::float_sign`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FloatSign {
+    /// Never -0 nor a negative denormal (which a host that flushes denormals makes -0).
+    pub no_minus_zero: bool,
+    /// Always a finite number >= +0 that is not -0 nor a denormal.
+    pub finite_plus: bool,
+}
+
 #[derive(Debug, Clone)]
 struct Inst {
     ty: Ty,
@@ -429,6 +443,63 @@ impl Module {
         }
     }
 
+    /// An upper bound on the unsigned value of the `i32` value `v`, from how it
+    /// is computed: constants, `and`, `lshr` and `shl` by constants, `add`,
+    /// `mul` and `or` of bounded values that cannot wrap, `select`, and the
+    /// unsigned minimum (`dx.op.binary.i32` 40); `u32::MAX` for anything else.
+    pub fn u32_bound(&self, v: V) -> u32 {
+        self.bound_at(v, 8)
+    }
+
+    /// Whether the handle `h` is a view of the descriptor heap: `annotateHandle`
+    /// of `createHandleFromHeap` (not a root view's `createHandleFromBinding`, nor
+    /// a handle chosen by `phi` or `select`).
+    pub fn from_heap(&self, h: V) -> bool {
+        let call = |v: V| match v {
+            V::Inst(i) => match &self.insts[i as usize].op {
+                Op::Call(f, args) => Some((self.funcs[*f as usize].name.as_str(), args)),
+                _ => None,
+            },
+            _ => None,
+        };
+        matches!(call(h), Some(("dx.op.annotateHandle", args))
+            if args.get(1).and_then(|&made| call(made)).is_some_and(|(name, _)| name == "dx.op.createHandleFromHeap"))
+    }
+
+    fn bound_at(&self, v: V, depth: u32) -> u32 {
+        const ANY: u32 = u32::MAX;
+        if let Some(x) = self.int_value(v) {
+            return x as u32;
+        }
+        let V::Inst(i) = v else { return ANY };
+        if depth == 0 {
+            return ANY;
+        }
+        let b = |x: V| self.bound_at(x, depth - 1);
+        let shift = |s: V| self.int_value(s).filter(|s| (0..32).contains(s));
+        let fit = |x: u64| u32::try_from(x).unwrap_or(ANY);
+        match &self.insts[i as usize].op {
+            Op::Bin(Bin::And, x, y) => b(*x).min(b(*y)),
+            Op::Bin(Bin::LShr, x, s) => shift(*s).map_or(ANY, |s| b(*x) >> s),
+            Op::Bin(Bin::Shl, x, s) => shift(*s).map_or(ANY, |s| fit(u64::from(b(*x)) << s)),
+            Op::Bin(Bin::Add, x, y) => fit(u64::from(b(*x)) + u64::from(b(*y))),
+            Op::Bin(Bin::Mul, x, y) => fit(u64::from(b(*x)) * u64::from(b(*y))),
+            Op::Bin(Bin::Or, x, y) => {
+                let m = b(*x) | b(*y);
+                if m == 0 { 0 } else { ANY >> m.leading_zeros() }
+            }
+            Op::Select(_, t, f) => b(*t).max(b(*f)),
+            Op::Call(f, args)
+                if self.funcs[*f as usize].name == "dx.op.binary.i32"
+                    && args.len() == 3
+                    && self.int_value(args[0]) == Some(40) =>
+            {
+                b(args[1]).min(b(args[2]))
+            }
+            _ => ANY,
+        }
+    }
+
     /// The value of an f32 constant (unwrapping `bitcast` from `i32`); `None` for anything else.
     pub fn float_k(&self, mut v: V) -> Option<f32> {
         loop {
@@ -451,6 +522,111 @@ impl Module {
                 _ => return None,
             }
         }
+    }
+
+    /// What the instructions that make the f32 `v` prove of its sign and class, whatever the
+    /// program's inputs (looked through bitcasts, and through selects whose two values both
+    /// have it, a few deep). For the legacy product's plain form (`Lower::legacy_mul`).
+    pub fn float_sign(&self, v: V) -> FloatSign {
+        self.float_sign_at(v, 4)
+    }
+
+    fn float_sign_at(&self, v: V, depth: u32) -> FloatSign {
+        const NONE: FloatSign = FloatSign {
+            no_minus_zero: false,
+            finite_plus: false,
+        };
+        if let Some(k) = self.float_k(v) {
+            let bits = k.to_bits();
+            let negative = bits >> 31 != 0;
+            let zero_or_denormal = bits & 0x7F80_0000 == 0;
+            return FloatSign {
+                // not -0, and not a negative denormal (a host that flushes makes it -0)
+                no_minus_zero: !(negative && zero_or_denormal),
+                finite_plus: bits == 0 || (!negative && k.is_normal()),
+            };
+        }
+        let V::Inst(i) = v else { return NONE };
+        let op = &self.insts[i as usize].op;
+        if let Op::Cast(Cast::Bitcast, inner) = op {
+            // (f32 to i32 and back: the same bits)
+            return self.float_sign_at(*inner, depth);
+        }
+        if self.types[self.type_of(v).0 as usize] != TypeDef::Float {
+            return NONE;
+        }
+        match op {
+            // Exact for 0 (+0), never a denormal, an infinity or a NaN.
+            Op::Cast(Cast::UiToFp, _) => FloatSign {
+                no_minus_zero: true,
+                finite_plus: true,
+            },
+            Op::Cast(Cast::SiToFp, _) => FloatSign {
+                no_minus_zero: true,
+                finite_plus: false,
+            },
+            // `x * x` (the same bits twice, whatever bitcasts read them): + but for a NaN; one
+            // that flushes rounds to +0.
+            Op::Bin(Bin::Mul, a, b) if self.bits_of(*a) == self.bits_of(*b) => FloatSign {
+                no_minus_zero: true,
+                finite_plus: false,
+            },
+            Op::Call(f, args)
+                if self.funcs[*f as usize].name == "dx.op.unary.f32"
+                    && args.first().and_then(|&k| self.int_value(k)) == Some(6) =>
+            {
+                // `FAbs`: the sign bit cleared.
+                FloatSign {
+                    no_minus_zero: true,
+                    finite_plus: false,
+                }
+            }
+            Op::Select(_, t, f) if depth > 0 => {
+                let (t, f) = (
+                    self.float_sign_at(*t, depth - 1),
+                    self.float_sign_at(*f, depth - 1),
+                );
+                FloatSign {
+                    no_minus_zero: t.no_minus_zero && f.no_minus_zero,
+                    finite_plus: t.finite_plus && f.finite_plus,
+                }
+            }
+            _ => NONE,
+        }
+    }
+
+    /// The value whose bits `v` has: `v` without the bitcasts that make it.
+    fn bits_of(&self, mut v: V) -> V {
+        while let V::Inst(i) = v {
+            match self.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast, inner) => v = inner,
+                _ => break,
+            }
+        }
+        v
+    }
+
+    /// For tests: the float instructions of the module, by kind: `fmul`, float compares,
+    /// float selects and `or` of booleans.
+    #[cfg(test)]
+    pub(super) fn float_census(&self) -> [usize; 4] {
+        let mut n = [0; 4];
+        let float = |s: &Self, v: V| s.types[s.type_of(v).0 as usize] == TypeDef::Float;
+        for inst in &self.insts {
+            let k = match inst.op {
+                Op::Bin(Bin::Mul, a, _) if float(self, a) => 0,
+                Op::Cmp(p, a, _) if p <= pred::TRUE && float(self, a) => 1,
+                Op::Select(_, t, _) if float(self, t) => 2,
+                Op::Bin(Bin::Or, a, _)
+                    if self.types[self.type_of(a).0 as usize] == TypeDef::Int(1) =>
+                {
+                    3
+                }
+                _ => continue,
+            };
+            n[k] += 1;
+        }
+        n
     }
 
     #[cfg(all(test, windows))]

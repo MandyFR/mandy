@@ -1416,6 +1416,9 @@ impl Bits {
 
 /// Single dynamic slots a list takes at a time (`State::single`).
 const SINGLES_AT_ONCE: u32 = 16;
+// Even: where singles go in pairs (`State::single`), a batch holds whole pairs, so the
+// slot behind a single is the batch's own.
+const _: () = assert!(SINGLES_AT_ONCE % 2 == 0);
 
 /// The most entries a table's list has: a selected entry past it (an index
 /// from a root constant) is not written.
@@ -1495,7 +1498,12 @@ fn table_constants(
         && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
         && shadow.fed()
     {
-        if let Some(units) = host.heap_view(address, size) {
+        // (Read through constant buffer views too, their window must show all
+        // its 64 KiB: `HostHeap::window_whole`.)
+        if let Some(units) = host
+            .heap_view(address, size)
+            .filter(|&units| !leonida_shader::emit::constants_cbv_views() || host.window_whole(units))
+        {
             shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
             crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -6478,6 +6486,9 @@ impl State {
                     // (With the room a constant buffer view of them had:
                     // each source holds them on 256 bytes.)
                     host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256));
+                    if leonida_shader::emit::constants_cbv_views() {
+                        host.constants_at(index + 1, &buffer, offset, size);
+                    }
                     count(constant_kind);
                     count(constant_made_kind);
                     constants(index)
@@ -6602,6 +6613,9 @@ impl State {
         }
         let index = self.single(heap_key, host)?;
         host.null_raw_at(index);
+        if leonida_shader::emit::constants_cbv_views() {
+            host.null_constants_at(index + 1);
+        }
         self.list_views.insert((heap_key, 0), index);
         Some(index)
     }
@@ -6609,21 +6623,41 @@ impl State {
     /// A single dynamic slot of the view heap `heap_key`
     /// for this list, taken [`SINGLES_AT_ONCE`] at a time and held with the
     /// list's other dynamic slots until its submission has run.
+    ///
+    /// Where singles go in pairs (constants read through constant buffer
+    /// views too), the slot behind it is made a null constant buffer view
+    /// first: the shader reads a table entry the layout names as constants
+    /// there, and only a constant view's own arm and [`Self::null_constants`]
+    /// write theirs. Any other single (a refused view, another view's record)
+    /// so reads zeros there, not what an earlier list left in the slot.
     fn single(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<u32> {
+        let index = self.take_single(heap_key, host)?;
+        if leonida_shader::emit::constants_cbv_views() {
+            host.null_constants_at(index + 1);
+        }
+        Some(index)
+    }
+
+    /// The slot [`Self::single`] hands out (it alone calls this): the next of
+    /// the list's batch, or the first of a new one.
+    fn take_single(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<u32> {
         if self.singles.0 != heap_key {
             self.singles = (heap_key, Vec::new());
         }
         if let Some(index) = self.singles.1.pop() {
             return Some(index);
         }
+        // (Two slots each where constants are read through constant buffer views
+        // too: the second is the constants' there.)
+        let each = if leonida_shader::emit::constants_cbv_views() { 2 } else { 1 };
         let (first, n) = match host.dynamic(SINGLES_AT_ONCE) {
             Some(first) => (first, SINGLES_AT_ONCE),
-            None => (host.dynamic(1)?, 1),
+            None => (host.dynamic(each)?, each),
         };
         self.dynamic.push((heap_key, first, n));
         #[cfg(feature = "diagnostics")]
         crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_SINGLES, u64::from(n));
-        self.singles.1.extend((first + 1..first + n).rev());
+        self.singles.1.extend((first..first + n).step_by(each as usize).skip(1).rev());
         Some(first)
     }
 
@@ -8873,5 +8907,38 @@ mod picks_tests {
         println!(
             "bench_published_spans_vs_rebuild (80k slots, 6.4k copies, {PASSES} passes): naive_spans={naive_spans_us:.2} us/pass, cached_spans={cached_spans_us:.2} us/pass, take_put_1k={take_put_us:.2} us/pass, update_noop_1k={update_noop_us:.2} us/pass"
         );
+    }
+}
+
+#[cfg(test)]
+mod single_pair_tests {
+    /// With constants read through constant buffer views (`LEONIDA_CONSTANTS_CBV` bit 1), the
+    /// shader reads a table entry the layout names as constants through the constant buffer
+    /// view in the slot behind its single (`leonida_shader::emit`, `table_constants`). Only a
+    /// constant view's own arm and `null_constants` write their own view there: a single
+    /// handed out for anything else (a refused view, another view's record) must not show
+    /// what an earlier list left in that slot. So `State::single` makes the slot behind every
+    /// single it hands out a null constant buffer view, and singles are taken nowhere else.
+    #[test]
+    fn every_single_handed_out_has_a_null_constant_view_behind_it() {
+        let whole = include_str!("draw.rs").replace("\r\n", "\n");
+        let source = &whole[..whole.find("mod single_pair_tests").expect("this module")];
+        let start = source.find("    fn single(&mut self, heap_key: usize").expect("State::single");
+        let body = &source[start..];
+        let body = &body[..body.find("\n    }\n").expect("its end")];
+        let taken = body.find("let index = self.take_single(heap_key, host)?;").expect("the single taken");
+        let null = body
+            .find("if leonida_shader::emit::constants_cbv_views() {\n            host.null_constants_at(index + 1);\n        }")
+            .expect("the slot behind it made a null constant view where singles go in pairs");
+        assert!(taken < null, "the null view written once the single is taken");
+        assert!(body.trim_end().ends_with("Some(index)"), "then the single handed out");
+        assert!(!body.contains("return"), "no other way out of State::single");
+        assert_eq!(source.matches("self.take_single(").count(), 1, "singles taken only through State::single");
+        assert_eq!(source.matches("take_single(").count(), 2, "take_single: its definition and that one call");
+        let take = source.find("    fn take_single(&mut self, heap_key: usize").expect("take_single");
+        let take_end = take + source[take..].find("\n    }\n").expect("its end");
+        assert_eq!(source.matches("self.singles.1.pop()").count(), 1, "one place pops a single");
+        let pop = source.find("self.singles.1.pop()").expect("the pop");
+        assert!(take < pop && pop < take_end, "the pop is take_single's");
     }
 }

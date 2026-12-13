@@ -778,6 +778,98 @@ mod gpu {
         }
     }
 
+    /// The plain legacy product ([`super::super::lmul`]) runs as the form with the zero test,
+    /// bit for bit, on the hardware adapter and WARP, whatever they do with denormals:
+    /// `v_mul_legacy_f32` of 2.0 and |x|, of 2^100 and x² (`v_mul_f32 x, x`: a denormal, or a
+    /// normal from the square of a denormal-small x), of 2^100 and float(i32 x), and of
+    /// float(u32 x) and float(u32 y), over ±0, denormals, infinities, NaNs and others.
+    #[test]
+    fn plain_legacy_products_run_as_the_zero_test() {
+        use super::super::lmul;
+        const MUL_LEGACY: u32 = 0x07;
+        const fn vop2(op: u32, vdst: u32, vsrc1: u32, src0: u32) -> u32 {
+            op << 25 | vdst << 17 | vsrc1 << 9 | src0
+        }
+        // 2^100, a literal after the instruction.
+        let big = 0x7180_0000;
+        let programs: [(&str, Vec<u32>); 4] = [
+            // VOP3 v_mul_legacy_f32 v0, 2.0, |v1|
+            (
+                "2.0 × |x|",
+                vec![0x35 << 26 | 0x107 << 16 | 0b10 << 8, 257 << 9 | 244],
+            ),
+            (
+                "2^100 × x²",
+                vec![vop2(0x08, 6, 1, 257), vop2(MUL_LEGACY, 0, 6, 0xFF), big],
+            ),
+            (
+                "2^100 × float(i32 x)",
+                vec![vop1(0x05, 6, vgpr(1)), vop2(MUL_LEGACY, 0, 6, 0xFF), big],
+            ),
+            (
+                "float(u32 x) × float(u32 y)",
+                vec![
+                    vop1(0x06, 5, vgpr(1)),
+                    vop1(0x06, 6, vgpr(2)),
+                    vop2(MUL_LEGACY, 0, 6, 256 + 5),
+                ],
+            ),
+        ];
+        let mut values = vec![
+            0x0000_0000,
+            0x0000_0001,
+            0x0000_0002,
+            0x007F_FFFF,
+            0x0040_0000,
+            0x0080_0000,
+            0x1C80_0000,
+            0x1F00_0000,
+            0x2000_0000,
+            0x3F80_0000,
+            0x4000_0000,
+            0x7F7F_FFFF,
+            0x7F80_0000,
+            0x7FC0_0000,
+            0x7F80_0001,
+            0x7FC1_2345,
+            0x0000_0007,
+            0x4B80_0001,
+        ];
+        let negatives: Vec<u32> = values.iter().map(|x| x | 0x8000_0000).collect();
+        values.extend(negatives);
+        let cases: Vec<[u32; 4]> = values
+            .iter()
+            .flat_map(|&x| values.iter().map(move |&y| [x, y, 0, 0]))
+            .collect();
+        for (name, body) in programs {
+            let build = |on| {
+                let before = lmul::set_test(Some(on));
+                let shader = build_valu_cs(&body);
+                lmul::set_test(before);
+                shader
+            };
+            let (plain, tested) = (build(true), build(false));
+            assert_ne!(
+                plain.dxil, tested.dxil,
+                "{name}: the plain product is not taken"
+            );
+            let mut want = Vec::new();
+            run_cases(&tested, &cases, |backend, case, got| {
+                want.push((backend.to_owned(), case, got))
+            });
+            let mut next = want.iter();
+            run_cases(&plain, &cases, |backend, case, got| {
+                let (b, c, w) = next.next().expect("as many results");
+                assert_eq!((b.as_str(), c), (backend, &case));
+                assert_eq!(
+                    got, *w,
+                    "{backend}: {name} of {:#010x}, {:#010x}: {got:#010x} plain, {w:#010x} with the zero test",
+                    case[0], case[1]
+                );
+            });
+        }
+    }
+
     /// d16 data through a typed view the program picks from the view heap,
     /// as the face network keeps its tensors (`R16G16B16A16_UINT`): stored
     /// (`buffer_store_format_d16_xyzw` at element 0 of the unordered view at
@@ -833,6 +925,252 @@ mod gpu {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// `inputs`, f32 rounded to 16 bits as `v_cvt_f16_f32` rounds them (to nearest even, the
+    /// MODE a program starts with) and as `v_cvt_pkrtz_f16_f32` does (toward zero, two
+    /// halves), on the host's adapter and on WARP: the bits of the translator's CPU model
+    /// (`lower::f16_bits_reference`), whatever the host does with f32 denormals.
+    fn f16_rounding_runs_as_its_cpu_model_on(inputs: &[u32]) {
+        // v_cvt_f16_f32 v0, v1; v_cvt_pkrtz_f16_f32 v0, v1, v2
+        let nearest = build_valu_cs(&[vop1(0x0A, 0, vgpr(1))]);
+        let toward_zero = build_valu_cs(&[0x2F << 25 | 2 << 9 | u32::from(vgpr(1))]);
+        let cases: Vec<[u32; 4]> = inputs.iter().zip(inputs.iter().rev()).map(|(&x, &y)| [x, y, 0, 0]).collect();
+        // how many results are wrong, and the first few
+        let (mut wrong, mut first) = (0u64, Vec::new());
+        let mut note = |what: String| {
+            wrong += 1;
+            if first.len() < 40 {
+                first.push(what);
+            }
+        };
+        for part in cases.chunks(1 << 16) {
+            run_cases(&nearest, part, |backend, [x, ..], got| {
+                let want = lower::f16_bits_reference(x, false);
+                if got & 0xFFFF != want {
+                    note(format!("{backend}: v_cvt_f16_f32 {x:#010x}: {:#06x}, want {want:#06x}", got & 0xFFFF));
+                }
+            });
+            run_cases(&toward_zero, part, |backend, [x, y, ..], got| {
+                let want = lower::f16_bits_reference(x, true) | lower::f16_bits_reference(y, true) << 16;
+                if got != want {
+                    note(format!("{backend}: v_cvt_pkrtz_f16_f32 {x:#010x}, {y:#010x}: {got:#010x}, want {want:#010x}"));
+                }
+            });
+        }
+        assert_eq!(wrong, 0, "{wrong} wrong, the first:\n{}", first.join("\n"));
+    }
+
+    /// [`f16_rounding_runs_as_its_cpu_model_on`] the edge inputs.
+    #[test]
+    fn f16_rounding_runs_as_its_cpu_model() {
+        f16_rounding_runs_as_its_cpu_model_on(&lower::f16_edge_inputs());
+    }
+
+    /// [`f16_rounding_runs_as_its_cpu_model_on`] the sample of `lower::f16_sample_inputs`
+    /// (every value of the top 16 bits, with ties and their neighbours below): a minute,
+    /// mostly WARP's. `cargo test -p leonida-shader --lib
+    /// f16_rounding_runs_as_its_cpu_model_on_the_sample -- --ignored`.
+    #[test]
+    #[ignore = "1.4 million inputs, a minute on WARP"]
+    fn f16_rounding_runs_as_its_cpu_model_on_the_sample() {
+        f16_rounding_runs_as_its_cpu_model_on(&lower::f16_sample_inputs());
+    }
+
+    /// Threads of a group of [`f16_rounding_shader`], and its groups in a dispatch: two
+    /// inputs a thread, 2^26 a dispatch.
+    const F16_GROUP: u32 = 1024;
+    const F16_GROUPS: u32 = 1 << 15;
+
+    /// A compute program of [`F16_GROUP`] threads that rounds two f32 to 16 bits each, as
+    /// the translator emits the rounding (`lower::f16_bits_in`, to nearest even or toward
+    /// zero): thread `t` takes `base + 2t` and the one after (`base` user data dword 0) and
+    /// stores both halves, the first in the low bits, to dword `t` of root UAV 0.
+    fn f16_rounding_shader(rtz: bool) -> HostShader {
+        use super::super::UserData;
+        use super::super::bitcode::{Attr, Bin, Term};
+        use super::super::shader::Shader;
+
+        let mut s = Shader::new(false);
+        s.threads = Some([F16_GROUP, 1, 1]);
+        s.user_data = 1;
+        let b = s.entry;
+        let (i32t, void) = (s.t.i32, s.t.void);
+        let (zero, one) = (s.m.i32(0), s.m.i32(1));
+        let user_data = s.user_data_handle();
+        let out = s.root_uav_handle(0);
+        let row = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[user_data, zero]);
+        let base = s.m.extract(b, row, 0);
+        let t = s.op(b, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero]);
+        let first = s.m.bin(b, Bin::Shl, t, one);
+        let first = s.m.bin(b, Bin::Add, base, first);
+        let second = s.m.bin(b, Bin::Or, first, one);
+        let low = lower::f16_bits_in(&mut s, b, first, rtz);
+        let high = lower::f16_bits_in(&mut s, b, second, rtz);
+        let k16 = s.m.i32(16);
+        let high = s.m.bin(b, Bin::Shl, high, k16);
+        let both = s.m.bin(b, Bin::Or, low, high);
+        let k2 = s.m.i32(2);
+        let at = s.m.bin(b, Bin::Shl, t, k2);
+        let (undef, mask, four) = (s.m.undef(i32t), s.m.i8(1), s.m.i32(4));
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[out, at, undef, both, undef, undef, undef, mask, four]);
+        s.m.terminate(b, Term::Ret);
+        let shader = HostShader {
+            stage: HwStage::Cs,
+            dxil: s.finish(),
+            user_data: vec![UserData { index: 0, slot: 0, root: RootType::Constants, dword: 0 }],
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: vec![0],
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        };
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        shader
+    }
+
+    /// [`f16_rounding_shader`] dispatched once per round in [`F16_GROUPS`] groups, user data
+    /// dword 0 the round's first input, and the dwords it stored read back into
+    /// `check(first input, dwords)`.
+    fn run_f16_rounds(host: &Host, shader: &HostShader, rounds: u32, mut check: impl FnMut(u32, &[u32])) -> Result<(), String> {
+        let (root, pso) = host.compute_pipeline(shader)?;
+        let device = &host.device;
+        let threads = u64::from(F16_GROUP) * u64::from(F16_GROUPS);
+        let bytes = 4 * threads;
+        // SAFETY: D3D12 calls on live objects with valid descriptions; the list's resources
+        // outlive each execution (waited for before the next).
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .map_err(|e| e.to_string())?;
+            let alloc: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(|e| e.to_string())?;
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .map_err(|e| e.to_string())?;
+            let out = buffer(device, bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let back = buffer(device, bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| e.to_string())?;
+            for round in 0..rounds {
+                if round > 0 {
+                    alloc.Reset().map_err(|e| e.to_string())?;
+                    list.Reset(&alloc, None).map_err(|e| e.to_string())?;
+                }
+                let first = round.wrapping_mul(2 * threads as u32);
+                let user_data = [first, 0, 0, 0];
+                list.SetComputeRootSignature(&root);
+                list.SetPipelineState(&pso);
+                list.SetComputeRoot32BitConstants(0, 4, user_data.as_ptr().cast(), 0);
+                list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+                list.Dispatch(F16_GROUPS, 1, 1);
+                list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.CopyBufferRegion(&back, 0, &out, 0, bytes);
+                list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                list.Close().map_err(|e| e.to_string())?;
+                queue.ExecuteCommandLists(&[Some(list.cast().map_err(|e| e.to_string())?)]);
+                queue.Signal(&fence, u64::from(round) + 1).map_err(|e| e.to_string())?;
+                let start = std::time::Instant::now();
+                while fence.GetCompletedValue() < u64::from(round) + 1 {
+                    if let Err(e) = device.GetDeviceRemovedReason() {
+                        return Err(format!("device removed: {e}"));
+                    }
+                    if start.elapsed().as_secs() > 600 {
+                        return Err(format!("round {round} did not complete"));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let mut p = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+                check(first, std::slice::from_raw_parts(p.cast::<u32>(), threads as usize));
+                back.Unmap(0, None);
+            }
+        }
+        Ok(())
+    }
+
+    /// The rounding of an f32 to 16 bits the translator emits (`lower::f16_bits_in`), run
+    /// on the host's adapter for every f32, to nearest even and toward zero: the bits of its
+    /// CPU model (`lower::f16_bits_reference`). The CPU run of the emitted arithmetic
+    /// (`lower::f16_bits_tests`) cannot show how the host's `Round_ne` breaks ties, nor that
+    /// its compiler keeps the float steps as written. (WARP takes the sample:
+    /// [`f16_rounding_runs_as_its_cpu_model_on_the_sample`].) In a release build: `cargo test
+    /// --release -p leonida-shader --lib on_every_input_on_the_gpu -- --ignored`.
+    #[test]
+    #[ignore = "every f32 twice on the host's adapter: run in a release build"]
+    fn f16_rounding_gives_the_references_bits_on_every_input_on_the_gpu() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).unwrap_or_else(|e| panic!("no SM 6.6 hardware device: {e}"));
+        // SAFETY: plain DXGI calls with valid out pointers.
+        let adapter = unsafe {
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid()))
+                .and_then(|a| a.GetDesc1())
+                .map(|d| String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_owned())
+                .unwrap_or_default()
+        };
+        let per_round = 2 * u64::from(F16_GROUP) * u64::from(F16_GROUPS);
+        let rounds = ((1u64 << 32) / per_round) as u32;
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 8));
+        let mut failed = Vec::new();
+        for rtz in [false, true] {
+            let shader = f16_rounding_shader(rtz);
+            let start = std::time::Instant::now();
+            let (mut differ, mut first) = (0u64, Vec::new());
+            run_f16_rounds(&host, &shader, rounds, |base, words| {
+                let part = words.len().div_ceil(workers);
+                let found: Vec<(u64, Vec<(u32, u32, u32)>)> = std::thread::scope(|scope| {
+                    let runs: Vec<_> = words
+                        .chunks(part)
+                        .enumerate()
+                        .map(|(n, chunk)| {
+                            scope.spawn(move || {
+                                let (mut count, mut some) = (0, Vec::new());
+                                for (i, &got) in chunk.iter().enumerate() {
+                                    let x = base.wrapping_add(2 * (n * part + i) as u32);
+                                    let want =
+                                        lower::f16_bits_reference(x, rtz) | lower::f16_bits_reference(x + 1, rtz) << 16;
+                                    if got != want {
+                                        count += 1;
+                                        if some.len() < 8 {
+                                            some.push((x, got, want));
+                                        }
+                                    }
+                                }
+                                (count, some)
+                            })
+                        })
+                        .collect();
+                    runs.into_iter().map(|r| r.join().expect("a worker")).collect()
+                });
+                for (count, some) in found {
+                    differ += count;
+                    first.extend(some);
+                }
+                first.truncate(8);
+            })
+            .unwrap_or_else(|e| panic!("{adapter}: {e}"));
+            let what = format!(
+                "{adapter}, toward zero {rtz}: {differ} of 2^32 inputs differ in {:.1} s",
+                start.elapsed().as_secs_f64()
+            );
+            eprintln!("{what}");
+            for (x, got, want) in &first {
+                eprintln!("  {x:#010x} and the next: {got:#010x}, want {want:#010x}");
+            }
+            if differ != 0 {
+                failed.push(what);
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 
     mod host_float_tests {
@@ -1911,5 +2249,413 @@ mod gpu {
             }
         }
         assert!(saw_own_positive, "expected at least one wave64>32 on wave32-host case to run own_bits::find");
+    }
+
+    /// SMEM `s_buffer_load_dword{,x2,x4} s[dst..], s[base:base+3], offset` (`op` 8, 9, 10), the
+    /// offset `imm` or scalar register `soffset` (125: null).
+    const fn s_buffer_load(op: u32, dst: u32, base: u32, imm: u32, soffset: u32) -> [u32; 2] {
+        [0x3D << 26 | op << 18 | dst << 6 | base >> 1, soffset << 25 | imm]
+    }
+
+    /// A one-group program that reads its table's constant view (table byte 0, descriptor in
+    /// `s[8:11]`): four dwords at byte `FIXED`, two at byte `s0` and one at byte `s1` (root
+    /// constants), stored in that order from byte 0 of the raw view at table byte 32.
+    /// `uniform`: translated as with `LEONIDA_CONSTANTS_CBV=1`.
+    fn build_constants_cs(uniform: bool) -> HostShader {
+        constants_cs(if uniform { super::super::CBV_VIEWS } else { 0 }, false)
+    }
+
+    /// [`build_constants_cs`] translated with `LEONIDA_CONSTANTS_CBV=bits`; with `far`, an eighth
+    /// dword read at byte [`FAR`] and stored at byte 28.
+    fn constants_cs(bits: u32, far: bool) -> HostShader {
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend(s_load_dwordx4(8, 4));
+        words.extend([s_load_dwordx4(16, 4)[0], 125 << 25 | 0x20]);
+        words.extend(s_buffer_load(10, 20, 8, FIXED, 125));
+        words.extend(s_buffer_load(9, 24, 8, 0, 0));
+        words.extend(s_buffer_load(8, 26, 8, 0, 1));
+        if far {
+            words.extend(s_buffer_load(8, 27, 8, FAR, 125));
+        }
+        for k in 0..7 + u8::from(far) {
+            words.push(vop1(0x001, k, 20 + u16::from(k)));
+            words.extend(buffer_store_dword(k, 16, 4 * u16::from(k)));
+        }
+        words.push(S_ENDPGM);
+        let used = |kind, at: u32| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: at,
+            lower_bound: at / 8,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            ],
+            used: vec![used(ResourceType::Cbv, 0), used(ResourceType::Uav, 8)],
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [32, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+        super::super::shader::CONSTANTS_CBV_TEST.set(Some(bits));
+        let shader = super::super::emit(&c, &native, &p, &st, &io, &res);
+        super::super::shader::CONSTANTS_CBV_TEST.set(None);
+        let shader = shader.expect("emit");
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        shader
+    }
+    const FIXED: u32 = 0x24;
+    /// A fixed offset past the first `CONSTANT_WINDOW` bytes of the constants.
+    const FAR: u32 = 0x8010;
+
+    /// Which loads `LEONIDA_CONSTANTS_CBV` changes, on hand-written GFX10 code (translated
+    /// only, no device): with `CBV_VIEWS` the two rows of the four dwords at byte `FIXED` are
+    /// read through the constant buffer view and nothing else is (the dwords at offsets the code
+    /// computes, the row at byte `FAR`); with `CBV_UNGUARDED` too, the same loads with fewer
+    /// `UMin` bounds (those of the list's dwords), and none without a bound that has one in
+    /// `CBV_VIEWS` alone except those.
+    #[test]
+    fn constants_cbv_changes_only_rows_at_fixed_offsets_and_bounded_offsets() {
+        use super::super::{CBV_UNGUARDED, CBV_VIEWS};
+        let count = |bits: u32| {
+            let (_, names) = super::super::shader::recording(|| constants_cs(bits, true));
+            let n = |what: &str| names.iter().filter(|x| *x == what).count();
+            (n("rawBufferLoad.f32"), n("cbufferLoadLegacy.i32"), n("binary.i32"))
+        };
+        let (raw, cb, bounds) = count(0);
+        assert!(raw >= 5, "the table's rows and dwords are raw loads: {raw}");
+        assert_eq!(count(CBV_VIEWS), (raw - 2, cb + 2, bounds - 2), "two rows through the view");
+        let (raw3, cb3, bounds3) = count(CBV_VIEWS | CBV_UNGUARDED);
+        assert_eq!((raw3, cb3), (raw - 2, cb + 2));
+        assert!(bounds3 < bounds - 2, "the list's dwords lose their bounds: {bounds3} of {bounds}");
+        let (raw2, cb2, bounds2) = count(CBV_UNGUARDED);
+        assert_eq!((raw2, cb2), (raw, cb));
+        assert_eq!(bounds - bounds2, bounds - 2 - bounds3, "the same bounds left out with or without the views");
+    }
+
+    /// Runs `shader` ([`build_constants_cs`]) with its table's list dword `entry` and its root
+    /// constants `s0` and `s1`: the seven dwords it stores. The constants' memory is 128 KiB
+    /// whose dword `i` is [`constant_at`]`(i)`, shown raw at [`heap_view_slot`] and by the windows
+    /// of [`constant_window_slot`]; its bytes from 512 on raw at slot [`PAIR`], as a constant
+    /// buffer view at the next.
+    fn run_constants(host: &Host, shader: &HostShader, entry: u32, offsets: [u32; 2]) -> Result<Vec<u32>, String> {
+        run_constants_n(host, shader, entry, offsets, 7)
+    }
+
+    /// [`run_constants`], the first `n` dwords it stores (at most 64).
+    fn run_constants_n(host: &Host, shader: &HostShader, entry: u32, offsets: [u32; 2], n: usize) -> Result<Vec<u32>, String> {
+        use super::super::{CONSTANT_WINDOW, constant_window_slot, heap_view_slot, null_constants_slot};
+        const BYTES: u32 = 4 * CONSTANT_WINDOW;
+        let err = |e: windows::core::Error| e.message().to_string();
+        let (root, pso) = host.compute_pipeline(shader)?;
+        let device = &host.device;
+        // SAFETY: D3D12 calls on live objects with valid descriptions; what the list uses
+        // outlives its execution (waited for below).
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .map_err(err)?;
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err)?;
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).map_err(err)?;
+            let target = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+            let zeros = buffer(device, 1 << 18, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+            let back = buffer(device, 256, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let constants = buffer(device, u64::from(BYTES), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let lists = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            for (b, f) in [(&constants, None), (&lists, Some(entry))] {
+                let mut p = std::ptr::null_mut();
+                b.Map(0, None, Some(&mut p)).map_err(err)?;
+                match f {
+                    None => (0..BYTES / 4).for_each(|i| p.cast::<u32>().add(i as usize).write(constant_at(i))),
+                    Some(entry) => {
+                        std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
+                        p.cast::<u32>().write(entry);
+                    }
+                }
+                b.Unmap(0, None);
+            }
+            let made = |kind, n| {
+                device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: n,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+            };
+            let heap = made(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, PAIR + 2).map_err(err)?;
+            let samplers = made(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 1).map_err(err)?;
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            let at = |slot: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + slot as usize * step };
+            let raw = |slot: u32, first: u32| {
+                let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: u64::from(first / 4),
+                            NumElements: (BYTES - first) / 4,
+                            StructureByteStride: 0,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        },
+                    },
+                };
+                device.CreateShaderResourceView(&constants, Some(&desc), at(slot));
+            };
+            let cbv = |slot: u32, first: Option<u32>| {
+                let desc = first.map_or_else(Default::default, |first| D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                    BufferLocation: constants.GetGPUVirtualAddress() + u64::from(first),
+                    SizeInBytes: (BYTES - first).min(1 << 16),
+                });
+                device.CreateConstantBufferView(Some(&desc), at(slot));
+            };
+            let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV { NumElements: 64, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() },
+                },
+            };
+            device.CreateUnorderedAccessView(&target, None, Some(&uav), at(0));
+            raw(heap_view_slot(), 0);
+            for k in 0..BYTES / CONSTANT_WINDOW {
+                cbv(constant_window_slot() + k, Some(k * CONSTANT_WINDOW));
+            }
+            cbv(null_constants_slot(), None);
+            raw(PAIR, 512);
+            cbv(PAIR + 1, Some(512));
+            list.SetDescriptorHeaps(&[Some(heap.clone()), Some(samplers.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            let mut views: Vec<(u8, u8)> = shader
+                .root_cbvs
+                .iter()
+                .map(|&r| (r, 0))
+                .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
+                .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
+                .collect();
+            views.sort_unstable();
+            views.dedup();
+            for (k, &(slot, kind)) in views.iter().enumerate() {
+                let param = 1 + k as u32;
+                let va = if slot == super::super::SLOT_TABLES { lists.GetGPUVirtualAddress() } else { zeros.GetGPUVirtualAddress() };
+                match kind {
+                    0 => list.SetComputeRootConstantBufferView(param, va),
+                    1 => list.SetComputeRootShaderResourceView(param, va),
+                    _ => return Err("a root UAV".to_owned()),
+                }
+            }
+            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                if let (RootType::Constants, 0, k @ 0..2) = (u.root, u.slot, u.dword as usize) {
+                    ud[u.index as usize] = offsets[k];
+                }
+            }
+            list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+            list.Dispatch(1, 1, 1);
+            list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyBufferRegion(&back, 0, &target, 0, 256);
+            list.Close().map_err(err)?;
+            queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
+            queue.Signal(&fence, 1).map_err(err)?;
+            let since = std::time::Instant::now();
+            while fence.GetCompletedValue() < 1 {
+                device.GetDeviceRemovedReason().map_err(err)?;
+                if since.elapsed().as_secs() > 60 {
+                    return Err("the dispatch did not complete".to_owned());
+                }
+                std::thread::yield_now();
+            }
+            let mut p = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut p)).map_err(err)?;
+            let out = std::slice::from_raw_parts(p.cast::<u32>(), n).to_vec();
+            back.Unmap(0, None);
+            Ok(out)
+        }
+    }
+    const PAIR: u32 = 9000;
+    const fn constant_at(i: u32) -> u32 {
+        i.wrapping_mul(0x9E37_79B1) ^ 0x5A5A_0000
+    }
+
+    /// The constants of a table's constant view are the same dwords read raw and read through
+    /// constant buffer views (`LEONIDA_CONSTANTS_CBV=1`), the memory's own: in the heap view at
+    /// offsets on either side of the windows' edges and where a fixed read, a read across a
+    /// row's end and a computed one fall in them; and in a single slot of their own. An entry
+    /// that names no place for constants reads zeros.
+    #[test]
+    fn constants_are_the_same_raw_and_through_constant_buffer_views() {
+        let heap = super::super::CONSTANTS_IN_HEAP;
+        // The list's dword, and the byte of the memory its constants begin at.
+        let entries: Vec<(u32, u32)> = [0u32, 16, 0x7FF0, 0x8000, 0x8010, 0xFFF0, 0x1_2340]
+            .iter()
+            .map(|&byte| (heap | byte >> 4, byte))
+            .chain([(PAIR, 512)])
+            .collect();
+        let offsets = [[0u32, 0u32], [12, 4], [0x7FF8, 0x7FFC], [100, 0x1234], [0x3C, 0x2000]];
+        let forms = [false, true].map(build_constants_cs);
+        let mut ran = 0;
+        for (backend, warp) in [("hardware", false), ("WARP", true)] {
+            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(host) = device(warp) else {
+                eprintln!("{backend}: no device");
+                continue;
+            };
+            if forms.iter().any(|f| host.compute_pipeline(f).is_err()) {
+                eprintln!("{backend}: no pipeline");
+                continue;
+            }
+            for &(entry, byte) in &entries {
+                for s in offsets {
+                    let at = |off: u32| constant_at((byte + off) / 4);
+                    let want = [
+                        at(FIXED), at(FIXED + 4), at(FIXED + 8), at(FIXED + 12), at(s[0]), at(s[0] + 4), at(s[1]),
+                    ];
+                    for (form, what) in forms.iter().zip(["raw", "constant buffer views"]) {
+                        let got = run_constants(&host, form, entry, s).unwrap_or_else(|e| panic!("{backend}, {what}: {e}"));
+                        assert_eq!(got, want, "{backend}, {what}: list dword {entry:#x}, offsets {s:x?}");
+                    }
+                }
+            }
+            let got = run_constants(&host, &forms[1], 0, [0, 0]).unwrap_or_else(|e| panic!("{backend}: {e}"));
+            assert_eq!(got, [0; 7], "{backend}: an entry of no constants");
+            ran += 1;
+        }
+        assert!(ran > 0, "no SM 6.6 device");
+    }
+
+    /// A one-group program that reads its table's constant view (as [`build_constants_cs`]) with
+    /// `s_buffer_load_dword{,x2,x4}` at each fixed byte of `reads` (dword count, byte), and stores
+    /// every dword it read, in order, from byte 0 of the raw view at table byte 32.
+    fn fixed_reads_cs(bits: u32, reads: &[(u32, u32)]) -> HostShader {
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend(s_load_dwordx4(8, 4));
+        words.extend([s_load_dwordx4(16, 4)[0], 125 << 25 | 0x20]);
+        let mut sgpr = 20u32;
+        let mut loaded = Vec::new();
+        for &(count, byte) in reads {
+            sgpr = sgpr.next_multiple_of(count);
+            let op = match count {
+                1 => 8,
+                2 => 9,
+                _ => 10,
+            };
+            words.extend(s_buffer_load(op, sgpr, 8, byte, 125));
+            loaded.extend(sgpr..sgpr + count);
+            sgpr += count;
+        }
+        for (k, &s) in loaded.iter().enumerate() {
+            words.push(vop1(0x001, 0, s as u16));
+            words.extend(buffer_store_dword(0, 16, 4 * k as u16));
+        }
+        words.push(S_ENDPGM);
+        let used = |kind, at: u32| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: at,
+            lower_bound: at / 8,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            ],
+            used: vec![used(ResourceType::Cbv, 0), used(ResourceType::Uav, 8)],
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [32, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+        super::super::shader::CONSTANTS_CBV_TEST.set(Some(bits));
+        let shader = super::super::emit(&c, &native, &p, &st, &io, &res);
+        super::super::shader::CONSTANTS_CBV_TEST.set(None);
+        let shader = shader.expect("emit");
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        shader
+    }
+
+    /// Fixed reads of a table's constants at every place in a row (bytes 4, 8 and 12 modulo 16),
+    /// x2 and x4 reads across two rows, reads across the end of the first `CONSTANT_WINDOW`
+    /// bytes (a row through the view, the next raw), and, from constants that begin 0x7ff0 bytes
+    /// into a window, reads that end just under 64 KiB into it: the same dwords raw and through
+    /// constant buffer views (`LEONIDA_CONSTANTS_CBV=1`), the memory's own, on the hardware and on
+    /// WARP. (The constants themselves begin on 16 bytes: a list's dword names them in units of
+    /// 16 bytes, `CONSTANTS_IN_HEAP`, or a view of their own that begins with them.)
+    #[test]
+    fn constants_read_across_rows_and_at_any_dword_of_a_row_are_the_same_through_views() {
+        let heap = super::super::CONSTANTS_IN_HEAP;
+        const READS: [(u32, u32); 9] = [
+            (4, 0x24),
+            (2, 0x2C),
+            (2, 0x48),
+            (4, 0x38),
+            (1, 0x54),
+            (1, 0x5C),
+            (4, 0x7FF8),
+            (4, 0x7FE8),
+            (2, 0x7FFC),
+        ];
+        let n: usize = READS.iter().map(|r| r.0 as usize).sum();
+        let entries: Vec<(u32, u32)> = [0u32, 16, 0x7FF0, 0x8000, 0xFFF0, 0x1_2340]
+            .iter()
+            .map(|&byte| (heap | byte >> 4, byte))
+            .chain([(PAIR, 512)])
+            .collect();
+        let forms = [0, super::super::CBV_VIEWS].map(|bits| fixed_reads_cs(bits, &READS));
+        let mut ran = 0;
+        for (backend, warp) in [("hardware", false), ("WARP", true)] {
+            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(host) = device(warp) else {
+                eprintln!("{backend}: no device");
+                continue;
+            };
+            if forms.iter().any(|f| host.compute_pipeline(f).is_err()) {
+                eprintln!("{backend}: no pipeline");
+                continue;
+            }
+            for &(entry, byte) in &entries {
+                let want: Vec<u32> = READS
+                    .iter()
+                    .flat_map(|&(count, at)| (0..count).map(move |k| constant_at((byte + at + 4 * k) / 4)))
+                    .collect();
+                for (form, what) in forms.iter().zip(["raw", "constant buffer views"]) {
+                    let got = run_constants_n(&host, form, entry, [0, 0], n).unwrap_or_else(|e| panic!("{backend}, {what}: {e}"));
+                    assert_eq!(got, want, "{backend}, {what}: list dword {entry:#x}");
+                }
+            }
+            ran += 1;
+        }
+        assert!(ran > 0, "no SM 6.6 device");
     }
 }

@@ -342,7 +342,30 @@ pub(crate) fn probe_view_limit() {
 /// UAVs' one-view tables and the runs of title memory's copies
 /// (`crate::memory`). A list holds the slots it took until its submissions
 /// have run, or it is reset or released.
-const SINGLES: u32 = 1 << 17;
+const SINGLES: u32 = leonida_shader::emit::SINGLE_SLOTS;
+
+/// The windows of the heap view's constant buffer views
+/// (`leonida_shader::emit::CONSTANT_WINDOW`) that show all their 64 KiB in a
+/// heap view of `len` bytes: window `k` shows bytes `[k, k + 2)` times the
+/// window, and at most `CONSTANT_WINDOWS` have slots.
+fn whole_windows(len: u64) -> u32 {
+    let step = u64::from(leonida_shader::emit::CONSTANT_WINDOW);
+    (len / step).saturating_sub(1).min(u64::from(leonida_shader::emit::CONSTANT_WINDOWS)) as u32
+}
+
+/// The most elements a buffer view may have (`D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP`):
+/// a raw view is at most 512 MiB. A raw view of more is refused ([`buffer_view_ok`]); ours
+/// stop there ([`HostHeap::raw_at`], [`heap_view_bytes`]). So every raw view of the heap is
+/// below the 0x7fff_ffc0 bytes the translation bounds raw offsets by, which
+/// `LEONIDA_CONSTANTS_CBV` bit 4 (`leonida_shader::emit::CBV_HEAP_UNGUARDED`) relies on.
+const RAW_VIEW_ELEMENTS: u32 = 1 << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP;
+
+/// The bytes the heap view shows of a fed heap of `len` bytes: at most what a list's dword
+/// can name (`leonida_shader::emit::CONSTANTS_REACH`) and what a raw view may hold
+/// ([`RAW_VIEW_ELEMENTS`]).
+fn heap_view_bytes(len: u64) -> u64 {
+    len.min(leonida_shader::emit::CONSTANTS_REACH).min(4 * u64::from(RAW_VIEW_ELEMENTS))
+}
 
 /// The slots of the view heap made first that hold the staged views
 /// (`super::stage`), past the single slots.
@@ -523,7 +546,14 @@ impl HostHeap {
         };
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
-        let fixed = if cfg!(feature = "diagnostics") && leonida_shader::emit::loop_report() { 2 } else { 1 };
+        let fixed = if leonida_shader::emit::constants_cbv_views() && !sampler {
+            // (the heap view, the loop report's, the constants' windows and the null constants)
+            leonida_shader::emit::null_constants_slot() - leonida_shader::emit::heap_view_slot() + 1
+        } else if cfg!(feature = "diagnostics") && leonida_shader::emit::loop_report() {
+            2
+        } else {
+            1
+        };
         let mode = std::env::var("LEONIDA_DESCRIPTOR_STRIPES")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -588,6 +618,10 @@ impl HostHeap {
             crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
             #[cfg(feature = "diagnostics")]
             crate::loopreport::show(&h, dynamic_base);
+            if leonida_shader::emit::constants_cbv_views() && dynamic_base == leonida_shader::emit::heap_view_slot() {
+                let first = leonida_shader::emit::constant_window_slot();
+                (first..=leonida_shader::emit::null_constants_slot()).for_each(|slot| h.null_constants_at(slot));
+            }
         }
         Some(h)
     }
@@ -1139,8 +1173,20 @@ impl HostHeap {
             return None;
         };
         *tried = true;
-        let len = len.min(leonida_shader::emit::CONSTANTS_REACH);
+        let len = heap_view_bytes(len);
         self.raw_at(self.dynamic_base, &buffer, 0, len);
+        // The same bytes as constant buffer views, 64 KiB each from every 32 KiB
+        // (`leonida_shader::emit::CONSTANT_WINDOW`), before any list names an offset:
+        // the windows that show all their 64 KiB (`Self::window_whole`).
+        if leonida_shader::emit::constants_cbv_views() {
+            use leonida_shader::emit::{CONSTANT_WINDOW, constant_window_slot};
+            let windows = whole_windows(len);
+            for k in 0..windows {
+                let at = u64::from(k) * u64::from(CONSTANT_WINDOW);
+                self.constants_at(constant_window_slot() + k, &buffer, at, 2 * CONSTANT_WINDOW);
+            }
+            tracing::info!(windows, "constants: read through constant buffer views (LEONIDA_CONSTANTS_CBV)");
+        }
         tracing::debug!(
             "heap view: a raw view of {from:#x}+{len:#x} of the title's graphics heap fed in the card's memory at \
              view heap slot {}; tables' constants there are read through it by offset",
@@ -1149,6 +1195,25 @@ impl HostHeap {
         range[0].store(from, Release);
         range[1].store(from + len, Release);
         within(from, from + len)
+    }
+
+    /// With `LEONIDA_CONSTANTS_CBV` (`leonida_shader::emit::CBV_VIEWS`):
+    /// whether the window of the heap view's constant buffer views that an
+    /// offset of `units` (16 bytes each, as [`Self::heap_view`] gives it)
+    /// lies in shows all its 64 KiB, so that every row a shader reads there
+    /// through it (in the constants' first
+    /// `leonida_shader::emit::CONSTANT_WINDOW` bytes) is the raw view's row.
+    /// False before the heap view is made.
+    pub(crate) fn window_whole(&self, units: u32) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        let (range, _) = &self.heap_view;
+        let end = range[1].load(Acquire);
+        let start = range[0].load(Acquire);
+        if end == 0 || start == u64::MAX {
+            return false;
+        }
+        let window = u64::from(units) * 16 / u64::from(leonida_shader::emit::CONSTANT_WINDOW);
+        window < u64::from(whole_windows(end - start))
     }
 
     /// The null slot that ends the title's slots in a view heap, what a
@@ -1537,7 +1602,7 @@ impl HostHeap {
     /// the host placed after the buffer.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         let Some(host) = host() else { return };
-        let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
+        let elements = (len / 4).clamp(1, u64::from(RAW_VIEW_ELEMENTS)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -1554,6 +1619,28 @@ impl HostHeap {
         crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
         self.set_shift(index, 0);
         self.keep_shown(index, buffer);
+    }
+
+    /// Makes slot `index` (a dynamic one) a constant buffer view of `len`
+    /// bytes of `buffer` from `offset` on, both on 256 bytes (`len` taken up
+    /// to it), 64 KiB at most. Whoever makes it keeps the buffer.
+    pub(crate) fn constants_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u32) {
+        let Some(host) = host() else { return };
+        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            // SAFETY: a live buffer.
+            BufferLocation: unsafe { buffer.GetGPUVirtualAddress() } + offset,
+            SizeInBytes: len.next_multiple_of(256).min(1 << 16),
+        };
+        // SAFETY: a slot of our heap; the range lies in the buffer.
+        unsafe { host.device.CreateConstantBufferView(Some(&desc), self.cpu(index)) };
+    }
+
+    /// Makes slot `index` a null constant buffer view (it reads zeros).
+    pub(crate) fn null_constants_at(&self, index: u32) {
+        let Some(host) = host() else { return };
+        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+        // SAFETY: a slot of our heap; a zero location makes a null view.
+        unsafe { host.device.CreateConstantBufferView(Some(&desc), self.cpu(index)) };
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -2486,7 +2573,8 @@ fn buffer_view_ok(
     let f = format.0 as u32;
     let element = if raw {
         // raw: R32 typeless, counted in dwords, starting on 16 bytes
-        if format != DXGI_FORMAT_R32_TYPELESS || stride != 0 || !first.is_multiple_of(4) {
+        // (and of no more elements than a buffer view may have, `RAW_VIEW_ELEMENTS`)
+        if format != DXGI_FORMAT_R32_TYPELESS || stride != 0 || !first.is_multiple_of(4) || count > RAW_VIEW_ELEMENTS {
             return false;
         }
         4
@@ -5440,6 +5528,31 @@ mod tests {
             crate::host::on_wine() || support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0;
         assert!(buffer_view_ok(format, 0, 16, 0, false, 4096, false));
         assert_eq!(buffer_view_ok(format, 0, 16, 0, false, 4096, true), expected_uav);
+    }
+
+    /// A raw view of more elements than D3D12 lets a buffer view have is refused, one of as
+    /// many is not (raw views ask no format support of the device: no host needed).
+    #[test]
+    fn raw_views_past_the_most_elements_are_refused() {
+        let most = RAW_VIEW_ELEMENTS;
+        assert_eq!(u64::from(most) * 4, 512 << 20);
+        assert!(u64::from(most) * 4 < 0x7fff_ffc0);
+        let width = 4 * u64::from(most) + 4096;
+        let raw = |first: u64, count: u32| buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, first, count, 0, true, width, false);
+        assert!(raw(0, most));
+        assert!(raw(4, most));
+        assert!(!raw(0, most + 1));
+        assert!(!raw(0, u32::MAX));
+    }
+
+    /// The heap view shows at most 512 MiB (what a raw view may hold), and a smaller heap whole.
+    #[test]
+    fn the_heap_view_stops_at_what_a_raw_view_may_hold() {
+        assert_eq!(heap_view_bytes(174 << 20), 174 << 20);
+        assert_eq!(heap_view_bytes(512 << 20), 512 << 20);
+        assert_eq!(heap_view_bytes(600 << 20), 512 << 20);
+        assert_eq!(heap_view_bytes(8 << 30), 512 << 20);
+        assert!(heap_view_bytes(u64::MAX) < 0x7fff_ffc0);
     }
 
     #[test]
