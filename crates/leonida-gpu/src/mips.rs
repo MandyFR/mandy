@@ -2133,14 +2133,34 @@ static COMPACT_CURSOR: AtomicUsize = AtomicUsize::new(0);
 
 /// The slots a pass looks at of `len`: where they start (`cursor` modulo
 /// `len`, so slots that went since are no harm), how many (`n` at most,
-/// around the end), and where the next pass starts.
+/// around the end), and where the next pass starts. A table no longer than
+/// a window is looked at whole. Otherwise the next window starts
+/// [`window_step`] further on: a step with no common divisor with `len`,
+/// so the windows' starts go through every slot over the rounds and two
+/// slots less than `n` apart are in one window now and then (with a step
+/// of `n`, a `len` that is a multiple of it fixes the windows' bounds, and
+/// two handles on either side of one are never looked at together).
 fn slot_window(len: usize, cursor: usize, n: usize) -> (usize, usize, usize) {
     if len == 0 {
         return (0, 0, 0);
     }
     let start = cursor % len;
-    let count = n.min(len);
-    (start, count, (start + count) % len)
+    if n >= len {
+        return (start, len, start);
+    }
+    (start, n, (start + window_step(len, n)) % len)
+}
+
+/// The largest step of at most `n` with no common divisor with `len` (1
+/// at worst): the windows overlap by `n` less it, a few slots as a rule.
+fn window_step(len: usize, n: usize) -> usize {
+    fn gcd(mut a: usize, mut b: usize) -> usize {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    }
+    (1..=n.max(1)).rev().find(|&s| gcd(s, len) == 1).unwrap_or(1)
 }
 
 /// When the compaction runs.
@@ -2450,7 +2470,7 @@ pub(crate) fn compaction_line() -> String {
 mod compact_tests {
     use super::{
         COMPACT_BYTES, COMPACT_REFUSED, COMPACT_TEXTURES, Compact, PassBudget, compact_pressed, drops_kept_of,
-        parse_compact, single_plane_subresources, slot_window,
+        parse_compact, single_plane_subresources, slot_window, window_step,
     };
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
@@ -2544,22 +2564,62 @@ mod compact_tests {
     fn the_passes_go_round_the_slots_a_window_at_a_time() {
         assert_eq!(slot_window(0, 7, 4), (0, 0, 0));
         assert_eq!(slot_window(3, 0, 4), (0, 3, 0), "fewer slots than a window: each once");
-        assert_eq!(slot_window(10, 12, 4), (2, 4, 6), "a cursor past a shorter table");
+        assert_eq!(slot_window(4, 1, 4), (1, 4, 1), "as many slots as a window: each once");
+        // 10 and 4 share 2: the step is 3.
+        assert_eq!(slot_window(10, 12, 4), (2, 4, 5), "a cursor past a shorter table");
         let (len, n) = (10_000usize, 4096usize);
+        let step = window_step(len, n);
+        assert!(step > n - 8 && step <= n, "a few slots of overlap: {step}");
         let mut seen = vec![0u32; len];
         let mut cursor = 0;
         for _ in 0..3 {
             let (start, count, next) = slot_window(len, cursor, n);
             assert_eq!(count, n, "bounded");
+            assert_eq!(next, (start + step) % len, "the next pass goes on from there");
             for i in 0..count {
                 seen[(start + i) % len] += 1;
             }
             cursor = next;
         }
-        // 3 x 4096 = 12 288: every slot once, the first 2 288 twice.
-        assert!(seen.iter().all(|&c| c >= 1));
-        assert_eq!(seen.iter().filter(|&&c| c == 2).count(), 3 * n - len);
-        assert_eq!(cursor, 3 * n - len, "the next pass goes on from there");
+        assert!(seen.iter().all(|&c| c >= 1), "every slot looked at in a round");
+    }
+
+    /// Two slots less than a window apart are in one window now and then,
+    /// whatever the table's length: with a step of a whole window, a length
+    /// that is a multiple of it (8192 slots, windows of 4096) fixes the
+    /// windows at 0..4096 and 4096..8192, and slots 4095 and 4096 are never
+    /// looked at together.
+    #[test]
+    fn no_two_near_slots_are_kept_apart_for_good() {
+        let n = 4096usize;
+        for len in [8192usize, 3 * 4096, 2 * 4095, 4096 * 4 + 2, 10_007] {
+            assert_eq!(
+                (1..len).filter(|&d| len % d == 0 && window_step(len, n) % d == 0).count(),
+                1,
+                "len {len}: the step shares no divisor with it"
+            );
+            // Pairs across where windows of a whole step would end, and a
+            // pair around the table's end.
+            let pairs: Vec<(usize, usize)> =
+                (1..len.div_ceil(n)).map(|k| (k * n - 1, k * n)).chain([(len - 2, 1)]).collect();
+            for (a, b) in pairs {
+                let together = |start: usize, count: usize| {
+                    let at = |slot: usize| (slot + len - start) % len < count;
+                    at(a) && at(b)
+                };
+                let mut cursor = 0;
+                let mut met = false;
+                for _ in 0..len {
+                    let (start, count, next) = slot_window(len, cursor, n);
+                    if together(start, count) {
+                        met = true;
+                        break;
+                    }
+                    cursor = next;
+                }
+                assert!(met, "len {len}: slots {a} and {b} never in one window");
+            }
+        }
     }
 }
 
