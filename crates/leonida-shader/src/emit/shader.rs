@@ -144,8 +144,10 @@ pub fn constants_cbv() -> u32 {
     *BITS.get_or_init(|| parse_constants_cbv(std::env::var("LEONIDA_CONSTANTS_CBV").ok().as_deref()))
 }
 
-/// The bits of [`constants_cbv`] when the switch does not say: [`CBV_HEAP_UNGUARDED`].
-pub const CONSTANTS_CBV_DEFAULT: u32 = CBV_HEAP_UNGUARDED;
+/// The bits of [`constants_cbv`] when the switch does not say: [`CBV_UNGUARDED`]
+/// and [`CBV_HEAP_UNGUARDED`], the two that change no bit a program reads or
+/// writes (`docs/design.md`).
+pub const CONSTANTS_CBV_DEFAULT: u32 = CBV_UNGUARDED | CBV_HEAP_UNGUARDED;
 
 /// [`constants_cbv`] of the switch's value `v`.
 fn parse_constants_cbv(v: Option<&str>) -> u32 {
@@ -1523,14 +1525,18 @@ mod tests {
 
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
-        assert_eq!(build_shader(true), build_shader(false));
+        // (With the bounds `Shader::op` makes every time, as the slow path does.)
+        CONSTANTS_CBV_TEST.set(Some(0));
+        let (fast, slow) = (build_shader(true), build_shader(false));
+        CONSTANTS_CBV_TEST.set(None);
+        assert_eq!(fast, slow);
     }
 
     #[test]
-    fn constants_cbv_is_the_heap_bit_unless_the_switch_says() {
-        assert_eq!(parse_constants_cbv(None), CBV_HEAP_UNGUARDED);
-        assert_eq!(parse_constants_cbv(Some("")), CBV_HEAP_UNGUARDED);
-        assert_eq!(parse_constants_cbv(Some("on")), CBV_HEAP_UNGUARDED);
+    fn constants_cbv_is_bits_2_and_4_unless_the_switch_says() {
+        assert_eq!(parse_constants_cbv(None), 6);
+        assert_eq!(parse_constants_cbv(Some("")), 6);
+        assert_eq!(parse_constants_cbv(Some("on")), 6);
         assert_eq!(parse_constants_cbv(Some("0")), 0);
         assert_eq!(parse_constants_cbv(Some(" 7 ")), 7);
         assert_eq!(parse_constants_cbv(Some("0x6")), 6);

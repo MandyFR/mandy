@@ -7,7 +7,8 @@ head and the hardware it ran on.
 | Rule | Switch (default) | Where | Why the result is the same | Confirmed by |
 |---|---|---|---|---|
 | No `UMin(offset, 0x7fffffc0)` on a raw load or store of 32-bit components through a descriptor heap view, when the access is one dword, or when the code bounds its offset by 2^32 less its width | `LEONIDA_CONSTANTS_CBV` bit `4` (on) | `crates/leonida-shader/src/emit/shader.rs` (`Shader::op`, `Shader::heap_access_bounded`), `bitcode.rs` (`Module::from_heap`, `Module::u32_bound`) | See below | Heap-bounds conformance test, 244 cases (`test/heap-view-bounds` at 3d0d51468), RTX 4070, RTX 4060, WARP; `heap_dwords_lose_their_bound_and_root_views_keep_it` |
-| No `UMin(offset, limit)` where the code computes the offset so that it is at most the limit already | `LEONIDA_CONSTANTS_CBV` bit `2` (off) | `shader.rs` (`Shader::op`), `bitcode.rs` (`Module::u32_bound`) | `UMin(x, limit)` is `x` for every `x` at most `limit`: the same value on every host, root views included | `offsets_the_code_bounds`, `bounds_left_out_only_where_the_code_bounds_the_offset` |
+| No `UMin(offset, limit)` where the code computes the offset so that it is at most the limit already | `LEONIDA_CONSTANTS_CBV` bit `2` (on) | `shader.rs` (`Shader::op`), `bitcode.rs` (`Module::u32_bound`) | `UMin(x, limit)` is `x` for every `x` at most `limit`: the same value on every host, root views included | `offsets_the_code_bounds`, `bounds_left_out_only_where_the_code_bounds_the_offset` |
+| The legacy product (`v_mul_legacy_f32`, `v_mac_legacy_f32`, `v_mad_legacy_f32`) as the plain product where the factors prove it exact | `LEONIDA_LEGACY_MUL` (on) | `crates/leonida-shader/src/emit/lmul.rs`, `lower.rs` (`Lower::legacy_mul`) | A positive normal constant times a factor never -0 nor a negative denormal, or two finite factors never below +0 and never denormal: the zero test cannot change the result | `legacy_mul_tests` in `lower.rs` (both forms on the CPU over ±0, denormals, infinities and NaNs) |
 | Table constants read at fixed offsets in their first 32 KiB through constant buffer views | `LEONIDA_CONSTANTS_CBV` bit `1` (off) | `lower.rs` (`Lower::table_constants`, `Lower::table_row`), `leonida-gpu` `descriptor/host.rs` (`HostHeap::window_whole`) | The row lies whole in a 64 KiB window the host makes only where all of it shows; the window shows the same bytes as the raw view | `constants_cbv_changes_only_rows_at_fixed_offsets_and_bounded_offsets`; GPU test `constants_are_the_same_raw_and_through_constant_buffer_views` |
 
 ## Bit 4: why a heap view needs no bound
@@ -36,5 +37,5 @@ head and the hardware it ran on.
    the code bounds its offset by 2^32 less the access's bytes (`Module::u32_bound`), which excludes exactly
    those stores.
 
-`LEONIDA_CONSTANTS_CBV=0` translates as before the rule. `LEONIDA_CONSTANTS_CBV_ONLY=<file>` limits the
+The switch defaults to `6`, bits `2` and `4`. `LEONIDA_CONSTANTS_CBV=0` translates as before both rules. `LEONIDA_CONSTANTS_CBV_ONLY=<file>` limits the
 switch to the listed programs, for measurements only.
