@@ -54,7 +54,8 @@ pub const ARG_STANDALONE_SHA: &str = "--self-installed-sha";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum State {
-    /// The exe runs from its install folder (the default `C:\Mandy`, or the one saved in the config).
+    /// The exe runs from its install folder (the default `C:\Mandy`, or the one saved in the config) with leonida.exe
+    /// beside it.
     Installed,
     /// The install is offered (the box before anything else).
     Offer,
@@ -98,6 +99,9 @@ pub struct Status {
     pub drives: Vec<Drive>,
     /// Under this many free bytes the box warns.
     pub low_space_bytes: u64,
+    /// The exe already runs from its install folder, but without the program beside it (the standalone Mandy.exe saved
+    /// straight into `C:\Mandy`): the download goes into this same folder, pre-chosen.
+    pub in_place: bool,
 }
 
 /// What the decision reads; [`Places::of_this_process`] for the running launcher, tests give their own.
@@ -160,11 +164,19 @@ pub fn status(places: &Places) -> Status {
         current_dir: current_dir.clone(),
         drives: places.drives.clone(),
         low_space_bytes: LOW_SPACE_BYTES,
+        in_place: false,
     };
     if default.as_os_str().is_empty() || current_dir.as_os_str().is_empty() || places.portable {
         return status(State::Skip, None);
     }
-    if same_dir(&current_dir, &default) || places.configured.as_deref().is_some_and(|dir| same_dir(&current_dir, dir)) {
+    let in_install_dir =
+        same_dir(&current_dir, &default) || places.configured.as_deref().is_some_and(|dir| same_dir(&current_dir, dir));
+    if in_install_dir {
+        // The install folder without leonida.exe (the standalone exe saved there): not installed yet; the program is
+        // downloaded into this same folder.
+        if !current_dir.join(GAME_RUNTIME).is_file() {
+            return Status { in_place: true, ..status(State::Offer, Some(Mode::Download)) };
+        }
         return status(State::Installed, None);
     }
     if current_dir.join(GAME_RUNTIME).is_file() {
@@ -605,14 +617,16 @@ fn collect_dirs(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// Removes the standalone exe that installed this launcher: that exact file, only while it is an `.exe` with the
-/// SHA-256 it had when it started the install, and never the installed launcher.
+/// SHA-256 it had when it started the install, and never the installed launcher (the same path: nothing to remove).
 pub fn remove_standalone(exe: &Path, sha256: &str, installed: &Path, wait: Duration) -> Result<()> {
     ensure!(
         exe.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("exe")),
         "{} is not an exe",
         exe.display()
     );
-    ensure!(!same_dir(exe, &installed.join(LAUNCHER_EXE)), "{} is the installed launcher", exe.display());
+    if same_dir(exe, &installed.join(LAUNCHER_EXE)) {
+        return Ok(());
+    }
     if !exe.exists() {
         return Ok(());
     }
@@ -700,6 +714,56 @@ mod tests {
         assert_eq!(status(&there).state, State::Offer, "not the saved folder yet");
         there.configured = Some(chosen.clone());
         assert_eq!(status(&there).state, State::Installed);
+    }
+
+    /// The standalone Mandy.exe saved straight into C:\Mandy (or the saved install folder): no leonida.exe beside it,
+    /// so it is not installed; the download goes into that same folder.
+    #[test]
+    fn the_install_folder_without_leonida_exe_downloads_into_itself() {
+        let root = tempfile::tempdir().unwrap();
+        let default = root.path().join("C").join("Mandy");
+        write(&default.join("Mandy.exe"), b"standalone");
+        let alone = status(&places(&default.join("Mandy.exe"), root.path()));
+        assert_eq!((alone.state, alone.mode, alone.in_place), (State::Offer, Some(Mode::Download), true));
+        assert_eq!(alone.current_dir, default);
+        // The download's target is that folder itself.
+        let here = places(&default.join("Mandy.exe"), root.path());
+        assert_eq!(resolve_target(&alone.current_dir, &here, Mode::Download, &[]).unwrap(), default);
+        // The configured folder too.
+        let chosen = root.path().join("D").join("Games").join("Mandy");
+        write(&chosen.join(LAUNCHER_EXE), b"launcher");
+        let mut there = places(&chosen.join(LAUNCHER_EXE), root.path());
+        there.configured = Some(chosen.clone());
+        let configured = status(&there);
+        assert_eq!((configured.state, configured.in_place), (State::Offer, true));
+        // Once the program is there, it is installed.
+        write(&default.join(GAME_RUNTIME), b"game");
+        let installed = status(&places(&default.join(LAUNCHER_EXE), root.path()));
+        assert_eq!((installed.state, installed.in_place), (State::Installed, false));
+        // Elsewhere, nothing is pre-chosen.
+        let downloads = root.path().join("Downloads");
+        write(&downloads.join("Mandy.exe"), b"standalone");
+        assert!(!status(&places(&downloads.join("Mandy.exe"), root.path())).in_place);
+    }
+
+    /// The download into the folder the standalone exe runs from, then the clean-up: Mandy.exe goes, the installed
+    /// mandy-launcher.exe stays even when it is the very path the clean-up was given.
+    #[test]
+    fn the_clean_up_never_removes_the_installed_launcher() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("C").join("Mandy");
+        write(&folder.join("Mandy.exe"), b"standalone");
+        let (_, sha) = file_digest(&folder.join("Mandy.exe")).unwrap();
+        download_release(&forge("2.0.0", "2.0.0", &release_zip()), "2.0.0", &folder, &no_progress()).unwrap();
+        assert_eq!(fs::read(folder.join(LAUNCHER_EXE)).unwrap(), b"launcher");
+        remove_standalone(&folder.join("Mandy.exe"), &sha, &folder, Duration::ZERO).unwrap();
+        assert!(!folder.join("Mandy.exe").exists());
+        let (_, installed_sha) = file_digest(&folder.join(LAUNCHER_EXE)).unwrap();
+        remove_standalone(&folder.join(LAUNCHER_EXE), &installed_sha, &folder, Duration::ZERO).unwrap();
+        let upper = PathBuf::from(folder.to_string_lossy().to_uppercase()).join("MANDY-LAUNCHER.EXE");
+        remove_standalone(&upper, &installed_sha, &folder, Duration::ZERO).unwrap();
+        assert!(folder.join(LAUNCHER_EXE).is_file(), "the installed launcher is never the standalone to remove");
+        assert!(folder.join(GAME_RUNTIME).is_file());
     }
 
     #[test]

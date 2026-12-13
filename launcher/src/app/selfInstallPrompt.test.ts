@@ -137,6 +137,32 @@ describe('the first start’s install in Mandy’s own folder', () => {
     expect(within(installBox()!).getByRole('button', { name: 'Install' })).toBeEnabled()
   })
 
+  test('Later closes the box for this session; the launcher goes on where it is', async () => {
+    const handle = await start(status('offer', 'copy'))
+    expect(handle.calls.checkUpdate).toBeUndefined()
+    await userEvent.setup().click(within(installBox()!).getByRole('button', { name: 'Later' }))
+    expect(installBox()).not.toBeInTheDocument()
+    expect(shortcutsBox()).toBeInTheDocument()
+    expect(handle.calls.selfInstall).toBeUndefined()
+    // What the start put off while the box was up runs now.
+    await waitFor(() => expect(handle.calls.checkUpdate).toHaveLength(1))
+  })
+
+  test('the standalone exe has Install only: no Later', async () => {
+    await start(status('offer', 'download'))
+    expect(within(installBox()!).getByRole('button', { name: 'Install' })).toBeInTheDocument()
+    expect(within(installBox()!).queryByRole('button', { name: 'Later' })).toBeNull()
+  })
+
+  test('the standalone exe saved in its install folder downloads into that folder, pre-chosen, without Later', async () => {
+    const handle = await start({ ...status('offer', 'download'), currentDir: 'D:\\Games\\Mandy', inPlace: true })
+    const box = installBox()!
+    expect(box).toHaveTextContent('Mandy installs itself in D:\\Games\\Mandy so')
+    expect(within(box).queryByRole('button', { name: 'Later' })).toBeNull()
+    await userEvent.setup().click(within(box).getByRole('button', { name: 'Install' }))
+    await waitFor(() => expect(handle.calls.selfInstall).toEqual([['D:\\Games\\Mandy']]))
+  })
+
   test('nothing appears when the exe is already installed: the shortcuts question comes', async () => {
     const handle = await start(status('installed'))
     expect(installBox()).not.toBeInTheDocument()

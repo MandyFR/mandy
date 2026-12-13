@@ -23,12 +23,15 @@ export class SelfInstallStore {
   #dialogs: Pick<Dialogs, 'pickFolder'>
   #events: Pick<Events, 'onSelfInstallProgress'>
   #notify: Notify
+  #resume: () => void
   readonly status: SelfInstallStatus
   /** Where Install puts Mandy: the default folder, or the one picked. */
   target = $state('')
   /** Free bytes on the target's drive (null: not known). */
   freeBytes = $state<number | null>(null)
   installing = $state(false)
+  /** "Later": the box is gone for this session; it comes back at the next start. */
+  dismissed = $state(false)
   error = $state<string | null>(null)
   progress = $state<UpdateProgress | null>(null)
 
@@ -38,6 +41,8 @@ export class SelfInstallStore {
       dialogs: Pick<Dialogs, 'pickFolder'>
       events: Pick<Events, 'onSelfInstallProgress'>
       notify: Notify
+      /** What the start put off while the box was up (the update check, the runtime packages): run after "Later". */
+      resume?: () => void
     },
     status: SelfInstallStatus | undefined,
   ) {
@@ -45,8 +50,9 @@ export class SelfInstallStore {
     this.#dialogs = deps.dialogs
     this.#events = deps.events
     this.#notify = deps.notify
+    this.#resume = deps.resume ?? (() => {})
     this.status = status ?? INSTALLED
-    this.target = this.status.defaultDir
+    this.target = this.status.inPlace ? this.status.currentDir : this.status.defaultDir
     this.freeBytes = driveOf(this.target, this.drives)?.freeBytes ?? null
   }
 
@@ -68,7 +74,22 @@ export class SelfInstallStore {
 
   /** The box is on screen (and the shortcuts question waits behind it). */
   get shown(): boolean {
-    return this.status.state === 'offer' || this.status.state === 'extractZip'
+    return !this.dismissed && (this.status.state === 'offer' || this.status.state === 'extractZip')
+  }
+
+  /**
+   * "Later" is offered beside an unpacked zip only (the copy): the launcher can go on from there. The standalone exe
+   * without leonida.exe has nothing to go on with, so it has Install only.
+   */
+  get canLater(): boolean {
+    return this.status.state === 'offer' && this.status.mode === 'copy'
+  }
+
+  /** "Later": the box goes for this session, the launcher goes on where it is (what the start put off runs now). */
+  later(): void {
+    if (!this.canLater || this.installing || this.dismissed) return
+    this.dismissed = true
+    this.#resume()
   }
 
   /** "Choose another folder…": the folder picker, then the folder the install would really use (or why not). */

@@ -151,7 +151,24 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     runtimes,
     mods,
     saves: new SavesStore({ commands, dataDir: () => settings.config.paths.dataDir }),
-    selfInstall: new SelfInstallStore({ commands, dialogs, events, notify }, boot.selfInstall),
+    selfInstall: new SelfInstallStore(
+      {
+        commands,
+        dialogs,
+        events,
+        notify,
+        // After "Later", the launcher goes on where it is: the update check and the runtime packages the start put
+        // off while the box was up (wiring.svelte.ts `bootStores`).
+        resume: () => {
+          void update.check().catch(() => {})
+          void runtimes
+            .refresh()
+            .then(() => runtimes.autoInstall(hardware.current))
+            .catch(() => {})
+        },
+      },
+      boot.selfInstall,
+    ),
     prepare,
     update,
     fgTools: new FgToolsStore({ commands, config }),
