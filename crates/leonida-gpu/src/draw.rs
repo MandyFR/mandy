@@ -1625,7 +1625,7 @@ pub(crate) fn take_dropped() -> u64 {
     DROPPED.swap(0, Ordering::Relaxed)
 }
 
-/// Leonida: draws and dispatches dropped because their pipeline is listed in `warm-bad.txt` or `warm-suspect.txt`
+/// Leonida: draws and dispatches dropped because their pipeline is listed in `warm-bad.txt`
 /// (the game never makes one, `crate::pipeline::is_listed_out`), since the last per-frame line ([`take_listed`]): a
 /// hole in the picture a list made, which the per-frame mean of the drops rounded to 0 for a rare dispatch, and an
 /// indirect one never reached.

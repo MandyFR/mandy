@@ -71,7 +71,7 @@ pub(crate) struct Pending {
     /// one-time draw unknown to [`Pending::lasting`] can only be lost once
     /// per pipeline, not forever (#335).
     dropped_once: AtomicBool,
-    /// Leonida: refused because `warm-bad.txt` or `warm-suspect.txt` lists it ([`Pending::make`]): its draws and
+    /// Leonida: refused because `warm-bad.txt` lists it ([`Pending::make`]): its draws and
     /// dispatches are dropped for that ([`listed_out`]).
     listed: AtomicBool,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
@@ -1919,7 +1919,7 @@ static FINISHED: AtomicU64 = AtomicU64::new(0);
 /// Pipelines not made because `warm-bad.txt` lists them ([`Pending::make`]).
 static NOT_MADE_BAD: AtomicU64 = AtomicU64::new(0);
 
-/// Leonida: whether `p` was refused because `warm-bad.txt` or `warm-suspect.txt` lists it ([`Pending::make`]): a
+/// Leonida: whether `p` was refused because `warm-bad.txt` lists it ([`Pending::make`]): a
 /// draw or dispatch with it is dropped for that, which `crate::draw` counts apart.
 pub(crate) fn listed_out(p: &Pending) -> bool {
     p.listed.load(Ordering::Relaxed)

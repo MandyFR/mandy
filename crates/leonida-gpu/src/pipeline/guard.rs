@@ -1,5 +1,4 @@
-//! The game keeps the pipelines `warm-bad.txt` and `warm-suspect.txt` list out: it never makes one (`super::make`,
-//! `Pending::make`).
+//! The game keeps the pipelines `warm-bad.txt` lists out: it never makes one (`super::make`, `Pending::make`).
 //!
 //! Leonida: the reading of `warm-bad.txt` from Mandy's `pipeline/guard.rs` (avant-fork-0912), as it was. Not
 //! ported: that file's guard against the driver's compiler crashing on a worker (its vectored exception handler,
@@ -13,12 +12,7 @@ use std::sync::Mutex;
 /// The pipelines the compiler crashed on, beside the pipeline library
 /// (`leonida warm` reads and writes it too: one key to a line, then
 /// anything; `#` begins a comment).
-const BAD_FILE: &str = super::known::BAD_FILE;
-
-/// Leonida: the pipelines that ended a precompile's process once, of the same form ([`super::known::SUSPECT_FILE`]):
-/// kept out as [`BAD_FILE`]'s until the next precompile makes them (then they leave it) or names them in
-/// [`BAD_FILE`]. The game never makes one in the meantime: a real crash of the driver's compiler there would end it.
-const SUSPECT_FILE: &str = super::known::SUSPECT_FILE;
+const BAD_FILE: &str = "warm-bad.txt";
 
 /// The keys of the pipelines `warm-bad.txt` beside the pipeline library
 /// lists (the compiler crashed on them, or they ended a precompile's
@@ -32,19 +26,13 @@ pub(super) fn bad_keys<R>(f: impl FnOnce(&mut HashMap<String, String>) -> R) -> 
     f(keys)
 }
 
-/// The keys `warm-bad.txt` and `warm-suspect.txt` in `dir` list, as [`bad_keys`] loads them. (Leonida: in a function
-/// of its own for its test.)
+/// The keys `warm-bad.txt` in `dir` lists, as [`bad_keys`] loads them. (Leonida: in a function of its own for its
+/// test.)
 fn read_bad(dir: Option<&std::path::Path>) -> HashMap<String, String> {
-    let Some(dir) = dir else { return HashMap::new() };
-    let fingerprint = current_fingerprint();
-    // The suspects first: a key in both keeps the reason `warm-bad.txt` gives.
-    let mut keys = HashMap::new();
-    for name in [SUSPECT_FILE, BAD_FILE] {
-        if let Ok(listed) = std::fs::read_to_string(dir.join(name)) {
-            keys.extend(parse_bad_for(&listed, fingerprint.as_deref()));
-        }
-    }
-    keys
+    dir.and_then(|dir| std::fs::read_to_string(dir.join(BAD_FILE)).ok())
+        .map_or_else(HashMap::new, |listed| {
+            parse_bad_for(&listed, current_fingerprint().as_deref())
+        })
 }
 
 /// The reason `warm-bad.txt` gives for `key` ("" for a line that gives
@@ -116,28 +104,10 @@ mod tests {
         )
         .unwrap();
         let bad = read_bad(Some(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(bad.len(), 1, "{bad:?}");
         assert!(bad["0123456789abcdef0123456789abcdef"].contains("0xc0000005"));
         assert!(read_bad(None).is_empty());
-        // Leonida: a pipeline that ended a precompile's process once (`warm-suspect.txt`) is kept out too, until the
-        // next precompile makes it; an interrupt's line there keeps nothing out either. The header of a list of two
-        // strikes is a comment.
-        std::fs::write(dir.join(BAD_FILE), format!("{}\n", super::super::known::TWO_STRIKES)).unwrap();
-        std::fs::write(
-            dir.join(SUSPECT_FILE),
-            "00112233445566778899aabbccddeeff hung for 180 s\nfedcba9876543210fedcba9876543210 exit code: 0xc000013a\n",
-        )
-        .unwrap();
-        let bad = read_bad(Some(&dir));
-        assert_eq!(bad.len(), 1, "{bad:?}");
-        assert_eq!(bad["00112233445566778899aabbccddeeff"], "hung for 180 s");
-        // In both: `warm-bad.txt`'s reason.
-        std::fs::write(dir.join(BAD_FILE), "00112233445566778899aabbccddeeff exit code: 0xc0000005\n").unwrap();
-        assert_eq!(read_bad(Some(&dir))["00112233445566778899aabbccddeeff"], "exit code: 0xc0000005");
-        // The suspects alone, `warm-bad.txt` gone.
-        std::fs::remove_file(dir.join(BAD_FILE)).unwrap();
-        assert_eq!(read_bad(Some(&dir)).len(), 1);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Leonida (this base): the game reads `warm-bad.txt` from its own pipelines folder (`super::library::folder`) the

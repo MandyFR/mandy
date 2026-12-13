@@ -559,13 +559,12 @@ fn is_log_text(path: &Path) -> bool {
 /// The text files the layer keeps beside its compiled pipelines, which a
 /// report on pipelines compiled again or drawn wrong needs and which are in
 /// no logs folder: Mandy's lists (the early list, the slow list), the
-/// precompile's bad and suspect lists, the first start's note, the recipes
-/// not found, the store's failures and the tags.
-const PIPELINE_NOTES: [&str; 8] = [
+/// precompile's bad list, the first start's note, the recipes not found,
+/// the store's failures and the tags.
+const PIPELINE_NOTES: [&str; 7] = [
     "early-pipelines.txt",
     "slow-pipelines.txt",
     "warm-bad.txt",
-    "warm-suspect.txt",
     "recipes-done.txt",
     "recipes-missing.txt",
     "library-failed.txt",
@@ -1141,7 +1140,6 @@ mod contents_tests {
                 "early-pipelines.txt",
                 "slow-pipelines.txt",
                 "warm-bad.txt",
-                "warm-suspect.txt",
                 "recipes-done.txt",
                 "recipes-missing.txt",
                 "library-failed.txt",
