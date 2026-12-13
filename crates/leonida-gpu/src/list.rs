@@ -1162,10 +1162,13 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .filter_map(|b| host_barrier(list, b))
             .collect();
         // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
+        // a barrier on one waits for every shader write before it (and, where
+        // shaders read constants through constant buffer views, every access
+        // waits for every access, `crate::barriers::buffer_wait`).
+        let buffers = barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
+        });
+        if buffers {
             host.push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
@@ -1186,6 +1189,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             };
             // SAFETY: an open list and live resources.
             unsafe { list.list.ResourceBarrier(host) };
+        }
+        if buffers {
+            crate::barriers::buffer_wait(list);
         }
     }
     0
