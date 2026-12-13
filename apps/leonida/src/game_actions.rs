@@ -281,7 +281,8 @@ struct SpawnWait {
     asked_at: u64,
     /// When it was asked (or asked again), for the least real time a model is waited for ([`SPAWN_MODEL_WAIT_MIN`]).
     asked_when: Instant,
-    /// Whether REQUEST_MODEL was called for it; if not, it spawns at once, as before it waited.
+    /// Whether REQUEST_MODEL was called for it; if not, it spawns at once, as before it waited (no such wait is
+    /// made now: a model that cannot be asked for or waited on is not spawned, [`model_asked`]).
     requested: bool,
     /// `Some` for the one time a spawn that made nothing at once is looked at again ([`SPAWN_RETRY_AFTER`] updates
     /// after `asked_at`).
@@ -411,6 +412,33 @@ fn drop_retries(waits: &mut VecDeque<SpawnWait>, pending: &mut u32) -> Vec<Spawn
     waits.extend(kept);
     *pending = pending.saturating_sub(dropped.len() as u32);
     dropped
+}
+
+/// What asking the title for a spawn's model comes to ([`Game::ask_for_model`]), from its answers: `said_no`, the
+/// first of IS_MODEL_IN_CDIMAGE and IS_MODEL_A_VEHICLE that said no to the key; `can_wait`, whether HAS_MODEL_LOADED
+/// is there to wait with; `request`, REQUEST_MODEL's call, made only for a model that is then waited for. `Ok`, a
+/// line for the log: the spawn waits for its model. Otherwise it is not spawned: the title's spawn, called with a
+/// model it does not load, waits for it on the title's thread ([`SpawnStep::GiveUp`]).
+fn model_asked(
+    said_no: Option<&str>,
+    can_wait: bool,
+    request: impl FnOnce() -> Result<(), String>,
+) -> Result<String, String> {
+    if let Some(name) = said_no {
+        return Err(format!(
+            "{name} says no: not spawned (the title's spawn would wait for a model it does not load)"
+        ));
+    }
+    if !can_wait {
+        return Err(
+            "HAS_MODEL_LOADED not found: not spawned (its model could not be waited for)".into(),
+        );
+    }
+    request().map_err(|why| format!("{why}: not spawned (its model was not asked for)"))?;
+    Ok(format!(
+        "model asked of the title; the spawn waits for it (given up after {SPAWN_MODEL_WAIT_UPDATES} updates and {} s)",
+        SPAWN_MODEL_WAIT_MIN.as_secs()
+    ))
 }
 
 /// What the first waiting spawn comes to at an update ([`take_first`]).
@@ -1233,7 +1261,7 @@ impl Game {
                     return Err(why);
                 }
                 // SAFETY: forwarded from this function's contract.
-                let (requested, asked) = match unsafe { self.ask_for_model(key) } {
+                let asked = match unsafe { self.ask_for_model(key) } {
                     Ok(asked) => asked,
                     Err(why) => {
                         // Taken, not done: the next vehicle read is the one there was, the placing ends now.
@@ -1251,7 +1279,7 @@ impl Game {
                         key,
                         asked_at: frame,
                         asked_when: Instant::now(),
-                        requested,
+                        requested: true,
                         retry: None,
                     });
                 // SAFETY: forwarded from this function's contract; it may spawn at once, the model there already.
@@ -1325,49 +1353,28 @@ impl Game {
         }
     }
 
-    /// Asks the title to stream the model of `key` (REQUEST_MODEL); whether it was asked, and a line for the log.
-    /// IS_MODEL_IN_CDIMAGE and IS_MODEL_A_VEHICLE, when found, are looked at first: a key either says no to is not
-    /// spawned (the error), as the title's spawn, called with a model it does not load, waits for it on this thread
-    /// ([`SpawnStep::GiveUp`]). They take the same model argument as REQUEST_MODEL and HAS_MODEL_LOADED, which
-    /// answered for the spawn's key in every run; neither ever said no to a key the menu or a script asked for (the
-    /// three models spawned through the wait by 13/12/2026).
+    /// Asks the title to stream the model of `key` (REQUEST_MODEL): a line for the log, or why it is not spawned
+    /// ([`model_asked`]). IS_MODEL_IN_CDIMAGE and IS_MODEL_A_VEHICLE, when found, are looked at first. They take the
+    /// same model argument as REQUEST_MODEL and HAS_MODEL_LOADED, which answered for the spawn's key in every run;
+    /// neither ever said no to a key the menu or a script asked for (the three models spawned through the wait by
+    /// 13/12/2026).
     ///
     /// # Safety
     /// On the title's thread, from the deferred call.
-    unsafe fn ask_for_model(&self, key: u64) -> Result<(bool, String), String> {
-        for (hash, name) in [
+    unsafe fn ask_for_model(&self, key: u64) -> Result<String, String> {
+        let said_no = [
             (IS_MODEL_IN_CDIMAGE, "IS_MODEL_IN_CDIMAGE"),
             (IS_MODEL_A_VEHICLE, "IS_MODEL_A_VEHICLE"),
-        ] {
-            if self.natives.find(hash).is_none() {
-                continue;
-            }
-            // SAFETY: forwarded from this function's contract; the native takes a model.
-            if let Ok(out) = unsafe { self.native(hash, &[key]) }
-                && out[0] as u32 == 0
-            {
-                return Err(format!(
-                    "{name} says no: not spawned (the title's spawn would wait for a model it does not load)"
-                ));
-            }
-        }
-        // SAFETY: as above; REQUEST_MODEL takes a model and a flag.
-        Ok(match unsafe { self.native(REQUEST_MODEL, &[key, 0]) } {
-            Ok(_) if self.natives.find(HAS_MODEL_LOADED).is_some() => (
-                true,
-                format!(
-                    "model asked of the title; the spawn waits for it (given up after {SPAWN_MODEL_WAIT_UPDATES} updates and {} s)",
-                    SPAWN_MODEL_WAIT_MIN.as_secs()
-                ),
-            ),
-            Ok(_) => (
-                true,
-                "model asked of the title; HAS_MODEL_LOADED not found: spawned at once".into(),
-            ),
-            Err(why) => (
-                false,
-                format!("{why}: spawned at once, without waiting for the model"),
-            ),
+        ]
+        .into_iter()
+        .filter(|(hash, _)| self.natives.find(*hash).is_some())
+        // SAFETY: forwarded from this function's contract; the native takes a model.
+        .find(|(hash, _)| unsafe { self.native(*hash, &[key]) }.is_ok_and(|out| out[0] as u32 == 0))
+        .map(|(_, name)| name);
+        let can_wait = self.natives.find(HAS_MODEL_LOADED).is_some();
+        model_asked(said_no, can_wait, || {
+            // SAFETY: as above; REQUEST_MODEL takes a model and a flag.
+            unsafe { self.native(REQUEST_MODEL, &[key, 0]) }.map(|_| ())
         })
     }
 
@@ -2867,6 +2874,42 @@ mod tests {
         assert_eq!(
             again.step(Some(false), 10 + SPAWN_MODEL_WAIT_UPDATES, long_after()),
             SpawnStep::GiveUp
+        );
+    }
+
+    #[test]
+    fn a_model_that_cannot_be_asked_for_or_waited_on_is_not_spawned() {
+        let calls = std::cell::Cell::new(0);
+        let request = |answer: Result<(), String>| {
+            let calls = &calls;
+            move || {
+                calls.set(calls.get() + 1);
+                answer
+            }
+        };
+        let refused = |out: Result<String, String>, why: &str| {
+            out.is_err_and(|line| line.contains(why) && line.contains("not spawned"))
+        };
+        assert!(model_asked(None, true, request(Ok(()))).is_ok());
+        assert_eq!(calls.get(), 1, "asked for, then waited for");
+        let not_found = "native 0x9db903cf05d701c5: not found in this executable";
+        assert!(refused(
+            model_asked(None, true, request(Err(not_found.into()))),
+            not_found
+        ));
+        assert_eq!(calls.get(), 2);
+        assert!(refused(
+            model_asked(None, false, request(Ok(()))),
+            "HAS_MODEL_LOADED not found"
+        ));
+        assert!(refused(
+            model_asked(Some("IS_MODEL_A_VEHICLE"), true, request(Ok(()))),
+            "IS_MODEL_A_VEHICLE says no"
+        ));
+        assert_eq!(
+            calls.get(),
+            2,
+            "a model refused, or not waited for, is not asked for"
         );
     }
 
