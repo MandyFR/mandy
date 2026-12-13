@@ -40,7 +40,9 @@
 //! - What waits for the writer is bounded ([`QUEUED_MOST`] bytes): past it a
 //!   blob is not kept this run (counted), and the creating thread does not
 //!   wait. A temporary file of another process (one that ended while
-//!   writing) is removed when the store opens.
+//!   writing) is removed when the store opens, once it is old enough
+//!   ([`ABANDONED`]): the precompile's processes write in the same folder at
+//!   once, and one starting up removed the others' files as they wrote them.
 //! - Each blob written adds a line to [`INDEX`] in its folder: its name, a
 //!   hash of its kind and shaders ([`super::library::shape`]) and the
 //!   process. The end of a run tells from it how many of the run's misses
@@ -252,18 +254,32 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Removes under `dir` the temporary files ([`write`]) of other processes:
-/// left by a run that ended while writing.
+/// How long a temporary file ([`write`]) of another process goes unchanged before it is taken as left by a run that
+/// ended while writing: a blob is written in milliseconds. (Leonida: up to 16 processes of a precompile write in the
+/// folder at once, and each new one, every 40 pipelines, removed every other's temporary file as it opened its store;
+/// the renames of those then failed with "access denied" (a file being deleted) or "not found", about 0.5 % of the
+/// blobs of a precompile, made again by the game.)
+const ABANDONED: Duration = Duration::from_secs(600);
+
+/// Removes under `dir` the temporary files ([`write`]) of other processes
+/// left by a run that ended while writing: unchanged for [`ABANDONED`].
 fn remove_temporaries(dir: &Path) {
     let mine = format!(".tmp-{}", std::process::id());
     let Ok(fans) = std::fs::read_dir(dir) else { return };
     let mut removed = 0u32;
+    let abandoned = |file: &std::fs::DirEntry| {
+        file.metadata().and_then(|m| m.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= ABANDONED))
+    };
     for fan in fans.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
         let Ok(files) = std::fs::read_dir(fan.path()) else { continue };
         for file in files.flatten() {
             let name = file.file_name();
             let name = name.to_string_lossy();
-            if name.contains(".pso.tmp-") && !name.ends_with(&mine) && std::fs::remove_file(file.path()).is_ok() {
+            if name.contains(".pso.tmp-")
+                && !name.ends_with(&mine)
+                && abandoned(&file)
+                && std::fs::remove_file(file.path()).is_ok()
+            {
                 removed += 1;
             }
         }
@@ -437,7 +453,7 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) -> bool {
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
         .and_then(|()| std::fs::write(&tmp, &bytes))
-        .and_then(|()| std::fs::rename(&tmp, &path));
+        .and_then(|()| retried(|| std::fs::rename(&tmp, &path), std::thread::sleep));
     STATS.write.add(began.elapsed());
     match written {
         Ok(()) => {
@@ -453,6 +469,23 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) -> bool {
             false
         }
     }
+}
+
+/// Leonida: `op` (a rename), tried again after 25, 50 then 100 ms while it fails with "access denied" or a sharing
+/// violation (`wait` for the pause): another process (an antivirus scanning the new file, a reader of the file it
+/// replaces) holds one of the two files for a moment. Any other error at once.
+fn retried(mut op: impl FnMut() -> std::io::Result<()>, mut wait: impl FnMut(Duration)) -> std::io::Result<()> {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let mut pause = Duration::from_millis(25);
+    for _ in 0..3 {
+        match op() {
+            Err(e) if matches!(e.raw_os_error(), Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)) => wait(pause),
+            done => return done,
+        }
+        pause *= 2;
+    }
+    op()
 }
 
 /// Adds the line of the blob `name` of `shape` to [`INDEX`] under `dir` (on
@@ -929,11 +962,58 @@ mod tests {
         let fan = file_of(dir.path(), NAME).parent().unwrap().to_owned();
         let theirs = fan.join(format!("{NAME}.pso.tmp-1"));
         let mine = fan.join(format!("{NAME}.pso.tmp-{}", std::process::id()));
+        // Leonida: another process's file being written now (a precompile's processes write at once) stays.
+        let writing = fan.join(format!("{NAME}.pso.tmp-2"));
         std::fs::write(&theirs, b"cut").unwrap();
         std::fs::write(&mine, b"mine").unwrap();
+        std::fs::write(&writing, b"being written").unwrap();
+        let old = std::time::SystemTime::now() - ABANDONED - Duration::from_secs(1);
+        for file in [&theirs, &mine] {
+            std::fs::File::options().write(true).open(file).unwrap().set_modified(old).unwrap();
+        }
         remove_temporaries(dir.path());
         assert!(!theirs.exists());
         assert!(mine.exists());
+        assert!(writing.exists(), "another process's file being written was removed");
         assert!(file_of(dir.path(), NAME).is_file());
+    }
+
+    /// Leonida: a rename that fails with "access denied" or a sharing violation is tried again, three times after
+    /// pauses of 25, 50 and 100 ms; any other error, or success, ends it at once.
+    #[test]
+    fn a_rename_held_for_a_moment_is_tried_again() {
+        use std::io::{Error, ErrorKind};
+        for code in [5, 32] {
+            let (mut tries, mut waits) = (0, Vec::new());
+            let done = retried(
+                || {
+                    tries += 1;
+                    if tries < 3 { Err(Error::from_raw_os_error(code)) } else { Ok(()) }
+                },
+                |d| waits.push(d.as_millis()),
+            );
+            assert!(done.is_ok(), "{code}");
+            assert_eq!((tries, waits), (3, vec![25, 50]), "{code}");
+        }
+        let (mut tries, mut waits) = (0, Vec::new());
+        let done = retried(
+            || {
+                tries += 1;
+                Err(Error::from_raw_os_error(5))
+            },
+            |d| waits.push(d.as_millis()),
+        );
+        assert_eq!(done.unwrap_err().raw_os_error(), Some(5));
+        assert_eq!((tries, waits), (4, vec![25, 50, 100]));
+        let mut tries = 0;
+        let done = retried(
+            || {
+                tries += 1;
+                Err(Error::new(ErrorKind::NotFound, "gone"))
+            },
+            |_| panic!("no pause"),
+        );
+        assert_eq!(done.unwrap_err().kind(), ErrorKind::NotFound);
+        assert_eq!(tries, 1);
     }
 }

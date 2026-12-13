@@ -1563,3 +1563,60 @@ mod env_tests {
         assert_eq!(named_folder(OsStr::new("  ")), None);
     }
 }
+
+#[cfg(test)]
+mod composite_tests {
+    /// The code lines of a replacement's source: comments and blank lines left out, spaces
+    /// trimmed.
+    fn code(name: &str) -> Vec<String> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let path = dir.join(name);
+        let text =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        text.lines()
+            .map(|l| l.split("//").next().unwrap_or_default().trim().to_owned())
+            .filter(|l| !l.is_empty())
+            .collect()
+    }
+
+    /// The default program's replacement, and the other's.
+    const DRAWN: &str = "6318f669e4f17d65.pixel.hlsl";
+    const OTHER: &str = "7c649c422f6208e4.pixel.hlsl";
+
+    /// The final picture's full-screen pass has two pixel programs: 6318f669e4f17d65, drawn with
+    /// the title's motion blur on (its default), and 7c649c422f6208e4, drawn with it off. They
+    /// compute the same but for one stretch: the first also samples the texture at table B +0x140
+    /// and puts it over the colour of B +0x4c0 before anything reads that colour. The two
+    /// replacements are one code but for that stretch, so that a change to one is made to the
+    /// other (each file's comments cite its own program's addresses). This keeps the two files
+    /// consistent with each other only: a change made to both passes, by design, and neither is
+    /// checked here against its console program or its translation.
+    #[test]
+    fn the_two_final_composites_differ_only_where_their_programs_do() {
+        let drawn = code(DRAWN);
+        let other = code(OTHER);
+        let colour = ["float _761 = _760.x;", "float _762 = _760.y;", "float _763 = _760.z;"];
+        let over = [
+            "uint t140 = min(_9.Load(((_499 + 320u) >> 5u) << 2u), NULL_SLOT);",
+            "float4 c140 = heap_tex2d(t140).SampleLevel(_14, float2(TEXCOORD.x, TEXCOORD.y), 0.0f);",
+            "precise float rest140 = 1.0f - c140.w;",
+            "float _761 = mad(rest140, _760.x, c140.x);",
+            "float _762 = mad(rest140, _760.y, c140.y);",
+            "float _763 = mad(rest140, _760.z, c140.z);",
+        ];
+        let at = other
+            .windows(colour.len())
+            .position(|w| w.iter().map(String::as_str).eq(colour))
+            .unwrap_or_else(|| panic!("{OTHER} reads the colour of B +0x4c0 in three lines"));
+        let expected: Vec<String> = other[..at]
+            .iter()
+            .cloned()
+            .chain(over.iter().map(|l| (*l).to_owned()))
+            .chain(other[at + colour.len()..].iter().cloned())
+            .collect();
+        for (i, (line, want)) in drawn.iter().zip(&expected).enumerate() {
+            assert_eq!(line, want, "code line {i} of {DRAWN} (comments and blank lines left out)");
+        }
+        assert_eq!(drawn.len(), expected.len(), "code lines of {DRAWN}");
+    }
+}

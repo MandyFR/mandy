@@ -91,18 +91,64 @@ fn bad_line(key: &str, why: &str, fingerprint: Option<&str>) -> String {
     }
 }
 
-/// The keys `warm-bad.txt` (`text`) keeps out of this precompile: under `fingerprint` with
+/// The keys `warm-bad.txt` (`text`) keeps out of the game: under `fingerprint` with
 /// [`known::bad_fp_on`] ([`known::bad_keys`]), the first word of every line without. A line of a
 /// process that was interrupted ([`known::interrupted`]) keeps none out either way.
 pub(crate) fn bad_listed<'a>(text: &'a str, fingerprint: Option<&str>) -> HashSet<&'a str> {
+    text.lines().filter_map(|line| listed_entry(line, fingerprint)).map(|(key, _)| key).collect()
+}
+
+/// One line of `warm-bad.txt` as [`bad_listed`] reads it under `fingerprint`: the key it keeps out and the reason it
+/// gives ([`known::bad_why`]). (Leonida, this base: comments are no key, [`bad_listed`] read `#` as one.)
+fn listed_entry<'a>(line: &'a str, fingerprint: Option<&str>) -> Option<(&'a str, &'a str)> {
     match fingerprint {
-        Some(fingerprint) => known::bad_keys(text, fingerprint),
-        None => text
-            .lines()
-            .filter(|l| !known::interrupted(known::bad_why(l)))
-            .filter_map(|l| l.split(' ').next())
-            .collect(),
+        Some(fingerprint) => known::bad_entry(line, fingerprint),
+        None => {
+            let why = known::bad_why(line);
+            // (A blank line, or one that begins with a space, names no pipeline.)
+            let key = line.split(' ').next().filter(|key| !key.is_empty())?;
+            (!line.trim_start().starts_with('#') && !known::interrupted(why)).then_some((key, why))
+        }
     }
+}
+
+/// Leonida (this base): of the keys `warm-bad.txt` (`text`) lists under `fingerprint` ([`bad_listed`]), those out for
+/// good (a line of theirs is of a second end of a process, [`known::TWICE`]) and the suspects (every line of theirs is
+/// of a first end: made again by the next precompile, [`planned`]).
+pub(crate) fn strikes<'a>(text: &'a str, fingerprint: Option<&str>) -> (HashSet<&'a str>, HashSet<&'a str>) {
+    let entries: Vec<_> = text.lines().filter_map(|line| listed_entry(line, fingerprint)).collect();
+    let out: HashSet<&str> = entries.iter().filter(|(_, why)| known::twice(why)).map(|&(key, _)| key).collect();
+    let suspect = entries.iter().map(|&(key, _)| key).filter(|key| !out.contains(key)).collect();
+    (out, suspect)
+}
+
+/// Leonida (this base): writes `text` to `path` whole: to a file beside it, then renamed over it.
+fn replace_whole(path: &Path, text: &str) -> io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// Leonida (this base): what `warm-bad.txt` (`text`) keeps after a precompile: every line but those of a first end of a
+/// process ([`known::TWICE`] not in it) whose pipeline, as [`listed_entry`] reads the line under `fingerprint`, `still`
+/// says is no longer suspect (made by this precompile, or no longer known). A line of a second end, and the lines it
+/// does not read as a pipeline's (comments, another fingerprint's, an interrupt's), stay as they are.
+fn bad_left(text: &str, fingerprint: Option<&str>, still: impl Fn(&str) -> bool) -> String {
+    text.lines()
+        .filter(|line| listed_entry(line, fingerprint).is_none_or(|(key, why)| known::twice(why) || still(key)))
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
+/// Leonida (this base): the pipelines a precompile takes out of `warm-bad.txt` ([`tidy_bad`]): those it answered
+/// (`answered`: made, or refused by the driver) and those marked made for this translation and driver (`made`, which
+/// holds earlier precompiles' marks too: a suspect made by a precompile stopped before its tidy), never one that ended
+/// a process in it (`struck`), whatever its mark says.
+fn cleared<'a>(answered: impl IntoIterator<Item = &'a str>, made: &HashSet<&'a str>, struck: &HashSet<&str>) -> HashSet<&'a str> {
+    answered.into_iter().chain(made.iter().copied()).filter(|key| !struck.contains(key)).collect()
 }
 
 /// The fewest pipelines an earlier run's list (`early-pipelines.txt`) must hold for
@@ -414,7 +460,7 @@ pub fn run(
     // `leonida_sm.exe` beside `leonida.exe`), so what was made is noted for the name it was made under.
     let mark = driver_mark(&fingerprint);
     let done_file = dir.join("warm-done.txt");
-    let bad_file = dir.join("warm-bad.txt");
+    let bad_file = dir.join(known::BAD_FILE);
     let keys = known::keys(&dir);
     // `LEONIDA_PIPELINE_LEARN`: the pipelines the game learned (made, never created by the title) are numbered
     // after the book's ([`known::learned_from`]).
@@ -431,11 +477,14 @@ pub fn run(
     let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
     // What is written in `warm-bad.txt` below and what is read from it here, under one choice.
     let bad_fp = known::bad_fp_on().then_some(fingerprint.as_str());
-    let bad = bad_listed(&bad, bad_fp);
+    // Leonida (this base): two strikes ([`known::TWICE`]). Out of this precompile only the pipelines that ended a
+    // process twice; those that ended one once (every line an earlier build wrote among them) are made again
+    // ([`planned`]), and one that ends a process again gets a line of a second end ([`blamer`]).
+    let (bad, suspect) = strikes(&bad, bad_fp);
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let used = used || auto_used(&early, std::env::var("LEONIDA_WARM_AUTO_USED").ok().as_deref());
     let early: HashSet<&str> = early.lines().collect();
-    let mut all = planned(&keys, &done, &bad, &early, again, used);
+    let mut all = planned(&keys, &done, &bad, &suspect, &early, again, used);
     // Leonida (this base): the plan went over the book and the learned list as they are ([`was_planned`]).
     note_planned(true);
     if leonida_hle::pipeline_tags::on() {
@@ -524,6 +573,12 @@ pub fn run(
         bad.len(),
         all.len()
     );
+    if !suspect.is_empty() {
+        say!(
+            "{} pipelines in warm-bad.txt ended a process of an earlier precompile once: made again, out for good only if one ends a process again",
+            suspect.len()
+        );
+    }
     if known::learn_on() {
         let (held, to_make) = learned_counts(keys.len(), learned_from, &all);
         say!("LEONIDA_PIPELINE_LEARN: {held} pipelines learned in the game are in the list, {to_make} of them to make");
@@ -536,12 +591,13 @@ pub fn run(
     // (Read back by the runs: these are made beside the others, not before.)
     let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
     let bad_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&bad_file)?);
+    let struck = Mutex::new(HashSet::<usize>::new());
     let done_all = done_all();
     // Rounds (`LEONIDA_WARM_ROUNDS`): the pipelines a pass left unanswered go round again.
     let rounds = rounds_from(std::env::var("LEONIDA_WARM_ROUNDS").ok().as_deref());
     let answered = Mutex::new(HashSet::<usize>::new());
     let interrupted = AtomicBool::new(false);
-    let blame = blamer(&keys, &bad_out, bad_fp, &answered, &state);
+    let blame = blamer(&keys, Strikes { out: &bad_out, suspects: &suspect, struck: &struck }, bad_fp, &answered, &state);
     let mut todo = all.clone();
     for round in 1..=rounds {
         let chunks: Vec<&[usize]> = todo.chunks(AT_ONCE).collect();
@@ -642,6 +698,25 @@ pub fn run(
     if known::learn_on() {
         say!("LEONIDA_PIPELINE_LEARN: {} made from the list of pipelines learned in the game", made_learned.into_inner());
     }
+    let struck = struck.into_inner().unwrap_or_else(|e| e.into_inner());
+    let (twice, once) = struck.iter().fold((0, 0), |(twice, once), &n| {
+        if suspect.contains(keys[n].as_str()) { (twice + 1, once) } else { (twice, once + 1) }
+    });
+    if twice + once > 0 {
+        say!("of those that ended their process, {once} did for the first time (made again by the next precompile) and {twice} for the second (out for good)");
+    }
+    drop(bad_out);
+    let made_now = std::fs::read_to_string(&done_file).unwrap_or_default();
+    let made_now: HashSet<&str> = made_now
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .filter(|(of, _)| *of == mark)
+        .map(|(_, key)| key)
+        .collect();
+    // Leonida (this base): interrupted or not, what was made was ([`settle_strikes`]). With the learned list left out
+    // (`LEONIDA_PIPELINE_LEARN=0`) its keys still count as known: their lines stay, as nothing here makes them.
+    let learned_out = if known::learn_on() { Vec::new() } else { known::learned_keys(&dir) };
+    let struck = settle_strikes(&bad_file, bad_fp, &keys, &learned_out, &answered, &struck, &made_now);
     // An interrupted precompile is being stopped: its store would start a process too ([`drive`]).
     if interrupted.into_inner() {
         note_interrupted(true);
@@ -650,17 +725,10 @@ pub fn run(
     }
     // Leonida: then the pipeline blobs, where the game looks first. Those made for this translation go through
     // a process of their own that keeps their blobs (one whose blob is kept is passed over); by key.
-    let made_now = std::fs::read_to_string(&done_file).unwrap_or_default();
-    let made_now: HashSet<&str> = made_now
-        .lines()
-        .filter_map(|l| l.split_once(' '))
-        .filter(|(of, _)| *of == mark)
-        .map(|(_, key)| key)
-        .collect();
     let mut todo: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            into_blobs(made_now.contains(key), bad.contains(key))
+            into_blobs(made_now.contains(key), bad.contains(key) || struck.contains(key))
         })
         .collect();
     todo.sort_by_key(|&n| &keys[n]);
@@ -671,13 +739,15 @@ pub fn run(
 }
 
 /// The pipelines of `keys` this precompile makes: those not marked made (`done`, unless `again`), not in
-/// `warm-bad.txt` (`bad`), and with `used` only those earlier runs drew with (`early`); those earlier runs drew
-/// with first, the others in no order (by key).
+/// `warm-bad.txt` (`bad`), and with `used` only those earlier runs drew with (`early`) and those that ended a process
+/// once (`suspect`, unmarked lines of `warm-bad.txt`: their second try is what lets them out of it); those earlier runs drew with
+/// first, the others in no order (by key).
 /// (Leonida, this base: the selection of `run`, as it was, in a function of its own for its test.)
 fn planned(
     keys: &[String],
     done: &HashSet<&str>,
     bad: &HashSet<&str>,
+    suspect: &HashSet<&str>,
     early: &HashSet<&str>,
     again: bool,
     used: bool,
@@ -685,7 +755,9 @@ fn planned(
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            (again || !done.contains(key)) && !bad.contains(key) && (!used || early.contains(key))
+            (again || !done.contains(key))
+                && !bad.contains(key)
+                && (!used || early.contains(key) || suspect.contains(key))
         })
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
@@ -755,26 +827,79 @@ fn progress_said(count: usize, all: usize, secs: f64, for_launcher: bool, clock:
     }
 }
 
+/// Leonida (this base): where [`blamer`] writes a pipeline that ended its process: `warm-bad.txt` (`out`), with the
+/// mark of a second end ([`known::TWICE`]) when it is in `suspects` (it ended a process of an earlier precompile);
+/// `struck` gets its number either way.
+struct Strikes<'a, W> {
+    out: &'a Mutex<W>,
+    suspects: &'a HashSet<&'a str>,
+    struck: &'a Mutex<HashSet<usize>>,
+}
+
 /// What [`run`]'s workers do with the pipeline that ended its process ([`drive`]'s `bad`): said, its line in
-/// `warm-bad.txt` (`out`), answered, counted. (Leonida, this base: in a function of its own for its test.)
+/// `warm-bad.txt` ([`Strikes`]), answered, counted. (Leonida, this base: in a function of its own for its test.) Its
+/// exit code cannot tell a crash of the driver's compiler from a process ended from outside (`taskkill /F`,
+/// `Stop-Process`, Task Manager): its first line keeps it out of the game until the next precompile makes it again,
+/// and only a second end, in another precompile, keeps it out for good.
 fn blamer<'a, W: Write + Send>(
     keys: &'a [String],
-    out: &'a Mutex<W>,
+    strikes: Strikes<'a, W>,
     bad_fp: Option<&'a str>,
     answered: &'a Mutex<HashSet<usize>>,
     state: &'a Mutex<(Vec<f64>, usize, usize)>,
-) -> impl Fn(usize, &str) + Sync + 'a {
+) -> impl Fn(usize, &str) + Sync + 'a
+where
+    Strikes<'a, W>: Sync,
+{
     move |n, why| {
-        say!("pipeline {n} {}: {why}", keys[n]);
-        let _ = write_bad(&mut *lock(out), &keys[n], why, bad_fp);
+        let key = keys[n].as_str();
+        say!("pipeline {n} {key}: {why}");
+        let line = if strikes.suspects.contains(key) { format!("{why} {}", known::TWICE) } else { why.to_owned() };
+        let _ = write_bad(&mut *lock(strikes.out), key, &line, bad_fp);
+        lock(strikes.struck).insert(n);
         lock(answered).insert(n);
         lock(state).2 += 1;
     }
 }
 
-/// Leonida (this base): the line `warm-bad.txt` gets for `key` that ended a process (`why`), written to `out`.
+/// Leonida (this base): the line `warm-bad.txt` gets for `key` that ended a process (`why`), written to `out` in one
+/// write: a precompile ended while it writes leaves no half line for the next one to run into.
 fn write_bad(out: &mut impl Write, key: &str, why: &str, fingerprint: Option<&str>) -> io::Result<()> {
-    writeln!(out, "{}", bad_line(key, why, fingerprint))
+    out.write_all(format!("{}\n", bad_line(key, why, fingerprint)).as_bytes())
+}
+
+/// Leonida (this base): what a precompile does with `warm-bad.txt` (`bad`) at its end: a suspect it made (`answered`,
+/// numbers in `keys`, or marked made by it or an earlier one, `made`) loses its line of a first end, and so does one no
+/// longer known (neither in `keys` nor in `learned_out`, the learned list when it is left out of `keys`); a pipeline
+/// that ended a process in it (`struck`) never does ([`cleared`]). The keys of those, for the store step.
+fn settle_strikes<'a>(
+    bad: &Path,
+    fingerprint: Option<&str>,
+    keys: &'a [String],
+    learned_out: &[String],
+    answered: &HashSet<usize>,
+    struck: &HashSet<usize>,
+    made: &HashSet<&'a str>,
+) -> HashSet<&'a str> {
+    let struck: HashSet<&str> = struck.iter().map(|&n| keys[n].as_str()).collect();
+    let cleared = cleared(answered.iter().map(|&n| keys[n].as_str()), made, &struck);
+    let known: HashSet<&str> = keys.iter().chain(learned_out).map(String::as_str).collect();
+    tidy_bad(bad, fingerprint, &known, &cleared);
+    struck
+}
+
+/// Leonida (this base): `warm-bad.txt` (`bad`) after a precompile ([`bad_left`]): without the lines of a first end of
+/// the pipelines it made (`cleared`, [`cleared`]) and of those no longer known (`known`), so that a start after it is
+/// not due for them again (`first_start`). Written whole, then renamed; left as it is when nothing goes.
+fn tidy_bad(bad: &Path, fingerprint: Option<&str>, known: &HashSet<&str>, cleared: &HashSet<&str>) {
+    let Ok(text) = std::fs::read_to_string(bad) else { return };
+    let left = bad_left(&text, fingerprint, |key| known.contains(key) && !cleared.contains(key));
+    if left.lines().count() == text.lines().count() {
+        return;
+    }
+    if let Err(e) = replace_whole(bad, &left) {
+        say!("warm-bad.txt was not written again ({e}): the pipelines made in this precompile stay in it until the next");
+    }
 }
 
 /// How many of the `keys` pipelines known were learned in the game (those numbered from `learned_from` on), and
@@ -2281,12 +2406,18 @@ d x
         let keys: Vec<String> = ["k0", "k1", "k2"].map(str::to_owned).to_vec();
         let done: HashSet<&str> = HashSet::from(["k0", "k1", "k2"]);
         let none = HashSet::new();
-        assert!(planned(&keys, &done, &none, &none, false, false).is_empty());
+        assert!(planned(&keys, &done, &none, &none, &none, false, false).is_empty());
         let learned: Vec<String> = keys.iter().cloned().chain(["k3", "k4", "k5"].map(str::to_owned)).collect();
-        assert_eq!(planned(&learned, &done, &none, &none, false, false), [3, 4, 5]);
+        assert_eq!(planned(&learned, &done, &none, &none, &none, false, false), [3, 4, 5]);
         // `--again`: every one; a pipeline in `warm-bad.txt`: never.
-        assert_eq!(planned(&learned, &done, &none, &none, true, false), [0, 1, 2, 3, 4, 5]);
-        assert_eq!(planned(&learned, &done, &HashSet::from(["k4"]), &none, false, false), [3, 5]);
+        assert_eq!(planned(&learned, &done, &none, &none, &none, true, false), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(planned(&learned, &done, &HashSet::from(["k4"]), &none, &none, false, false), [3, 5]);
+        // Leonida (this base): a pipeline that ended a process once (unmarked in `warm-bad.txt`) is made again, with `--used`
+        // too where earlier runs never drew with it; marked made, it is not.
+        let suspect = HashSet::from(["k4", "k1"]);
+        assert_eq!(planned(&learned, &done, &none, &suspect, &none, false, false), [3, 4, 5]);
+        assert_eq!(planned(&learned, &done, &none, &suspect, &HashSet::from(["k5"]), false, true), [5, 4]);
+        assert_eq!(planned(&learned, &done, &none, &none, &HashSet::from(["k5"]), false, true), [5]);
     }
 
     /// Leonida (this base): the marks are not trusted without blobs in this device's blobs folder (deleted): every
@@ -2304,6 +2435,7 @@ d x
             planned(
                 &keys,
                 &done,
+                &none,
                 &none,
                 &none,
                 again_now(false, Some(true)),
@@ -2371,7 +2503,7 @@ d x
         let done: HashSet<&str> = ["a", "b"].into();
         let none = HashSet::new();
         assert_eq!(
-            planned(&keys, &done, &none, &none, again_now(false, None), false),
+            planned(&keys, &done, &none, &none, &none, again_now(false, None), false),
             vec![2]
         );
     }
@@ -2394,7 +2526,8 @@ d x
                 .unwrap(),
         );
         let (answered, state) = (Mutex::new(HashSet::new()), Mutex::new((Vec::new(), 0, 0)));
-        let blame = blamer(&keys, &out, None, &answered, &state);
+        let (none, struck) = (HashSet::new(), Mutex::new(HashSet::new()));
+        let blame = blamer(&keys, Strikes { out: &out, suspects: &none, struck: &struck }, None, &answered, &state);
         for retry in [false, true] {
             let (mut tries, mut waits) = (0, 0);
             let ended = drive(
@@ -2419,21 +2552,133 @@ d x
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Leonida (this base): a pipeline that ended its process is said, written to `warm-bad.txt`, answered and
-    /// counted, as [`run`]'s workers do ([`blamer`]).
+    /// Leonida (this base): a pipeline that ended its process is said, written to `warm-bad.txt` (with the mark of a
+    /// second end when an earlier precompile had it end a process already), answered and counted, as [`run`]'s
+    /// workers do ([`blamer`]).
     #[test]
-    fn a_pipeline_that_ended_its_process_goes_into_warm_bad() {
-        let keys: Vec<String> = ["k0", "k1"].map(str::to_owned).into();
+    fn a_pipeline_that_ended_its_process_is_marked_the_second_time() {
+        let keys: Vec<String> = ["k0", "k1", "k2"].map(str::to_owned).into();
         let out = Mutex::new(Vec::<u8>::new());
+        let suspects = HashSet::from(["k2"]);
+        let struck = Mutex::new(HashSet::new());
         let (answered, state) = (Mutex::new(HashSet::new()), Mutex::new((Vec::new(), 0, 0)));
-        blamer(&keys, &out, None, &answered, &state)(1, "exit code: 0xc0000005");
+        let blame = blamer(&keys, Strikes { out: &out, suspects: &suspects, struck: &struck }, None, &answered, &state);
+        blame(1, "exit code: 0xffffffff");
+        blame(2, "exit code: 0xc0000005");
+        drop(blame);
         let written = String::from_utf8(out.into_inner().unwrap()).unwrap();
-        assert!(
-            written.starts_with("k1 ") && written.contains("0xc0000005"),
-            "{written}"
+        assert_eq!(written, "k1 exit code: 0xffffffff\nk2 exit code: 0xc0000005 (twice)\n");
+        assert_eq!(answered.into_inner().unwrap(), HashSet::from([1, 2]));
+        assert_eq!(struck.into_inner().unwrap(), HashSet::from([1, 2]));
+        assert_eq!(state.into_inner().unwrap().2, 2);
+        // Read back: the second out for good, the first a suspect; the game keeps both out.
+        let (out, suspect) = strikes(&written, None);
+        assert_eq!((out, suspect), (HashSet::from(["k2"]), HashSet::from(["k1"])));
+        assert_eq!(bad_listed(&written, None), HashSet::from(["k1", "k2"]));
+    }
+
+    /// Leonida (this base): every line an earlier build wrote (no mark) is of a first end: a suspect, made again; a
+    /// key with a marked line is out for good, whatever its other lines. Comments and an interrupt's lines are no
+    /// key; under a fingerprint, another's lines are not this precompile's.
+    #[test]
+    fn an_earlier_builds_lines_are_suspects_and_a_marked_one_is_out() {
+        let (a, b, c, d) = (
+            "0123456789abcdef0123456789abcdef",
+            "fedcba9876543210fedcba9876543210",
+            "00112233445566778899aabbccddeeff",
+            "ffeeddccbbaa99887766554433221100",
         );
-        assert!(answered.into_inner().unwrap().contains(&1));
-        assert_eq!(state.into_inner().unwrap().2, 1);
+        let text = format!(
+            "# {d}\n{a} exit code: 0xffffffff\n{b} exit code: 0xc000013a\n{c} hung for 180 s\n{c} exit code: 0xc0000005 (twice)\n"
+        );
+        let (out, suspect) = strikes(&text, None);
+        assert_eq!(out, HashSet::from([c]));
+        assert_eq!(suspect, HashSet::from([a]));
+        let (now, then) = ("00000000000000aa", "00000000000000bb");
+        let text = format!("{a} fp={then} exit code: 1 (twice)\n{a} fp={now} exit code: 1\n{b} fp={now} exit code: 1 (twice)\n");
+        let (out, suspect) = strikes(&text, Some(now));
+        assert_eq!((out, suspect), (HashSet::from([b]), HashSet::from([a])));
+    }
+
+    /// Leonida (this base): after a precompile `warm-bad.txt` loses the lines of a first end of the pipelines it made
+    /// or no longer knows; a line of a second end stays whatever, and so do comments and another fingerprint's lines.
+    #[test]
+    fn a_suspect_made_again_leaves_warm_bad() {
+        let text = "aa exit code: 0xffffffff\n# kept\nbb hung for 180 s\ncc exit code: 1 (twice)\ndd exit code: 1\n";
+        let left = bad_left(text, None, |key| key != "aa" && key != "cc");
+        assert_eq!(left, "# kept\nbb hung for 180 s\ncc exit code: 1 (twice)\ndd exit code: 1\n");
+        let (now, then) = ("00000000000000aa", "00000000000000bb");
+        let k = "0123456789abcdef0123456789abcdef";
+        let text = format!("{k} fp={then} exit code: 1\n{k} fp={now} exit code: 1\n");
+        assert_eq!(bad_left(&text, Some(now), |_| false), format!("{k} fp={then} exit code: 1\n"));
+        // On disk ([`tidy_bad`]): the made one goes, an unknown one too, the marked one stays.
+        let dir = strikes_dir("tidy");
+        let bad = dir.join(known::BAD_FILE);
+        let keys: Vec<String> = ["k0", "k1", "k2"].map(str::to_owned).into();
+        std::fs::write(&bad, "k0 exit code: 1\nk1 exit code: 1 (twice)\nk2 exit code: 1\nk9 exit code: 1\n").unwrap();
+        let known: HashSet<&str> = keys.iter().map(String::as_str).collect();
+        tidy_bad(&bad, None, &known, &HashSet::from(["k0", "k1"]));
+        assert_eq!(std::fs::read_to_string(&bad).unwrap(), "k1 exit code: 1 (twice)\nk2 exit code: 1\n");
+        // Nothing to clear: left as it is.
+        tidy_bad(&bad, None, &known, &HashSet::new());
+        assert_eq!(std::fs::read_to_string(&bad).unwrap(), "k1 exit code: 1 (twice)\nk2 exit code: 1\n");
+        assert!(!dir.join("warm-bad.txt.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Leonida (this base, review M1/M2): a precompile clears what it answered and what is marked made (earlier
+    /// precompiles' marks among them: a suspect made by one stopped before its tidy), never a pipeline that ended a
+    /// process in it, even one marked made before (`--again`, or the blobs folder gone). Were its own strikes cleared,
+    /// none would ever reach a second end, and the game would make a real crash of the compiler.
+    #[test]
+    fn a_precompile_never_clears_what_it_struck() {
+        let made = HashSet::from(["m", "x"]);
+        let struck = HashSet::from(["s", "x"]);
+        let cleared = cleared(["a", "s"], &made, &struck);
+        assert_eq!(cleared, HashSet::from(["a", "m"]));
+    }
+
+    /// Leonida (this base, review minors): at its end a precompile takes out of `warm-bad.txt` the first-end lines of
+    /// what it answered (k0) and of what is marked made (k2), never of what ended a process in it (k1: answered too,
+    /// and marked made by an earlier precompile), nor of what it did not answer (k3), nor of a learned pipeline while
+    /// the learned list is left out (k9: nothing made it); an unknown one (k8) goes. It gives what ended a process.
+    #[test]
+    fn a_precompile_settles_its_strikes_in_warm_bad() {
+        let dir = strikes_dir("settle");
+        let bad = dir.join(known::BAD_FILE);
+        let keys: Vec<String> = ["k0", "k1", "k2", "k3"].map(str::to_owned).into();
+        let learned_out = vec!["k9".to_owned()];
+        std::fs::write(
+            &bad,
+            "k0 exit code: 1\nk1 exit code: 1\nk2 exit code: 1\nk3 exit code: 1\nk8 exit code: 1\nk9 exit code: 1\nk1 exit code: 0xc0000005 (twice)\n",
+        )
+        .unwrap();
+        let (answered, struck) = (HashSet::from([0, 1]), HashSet::from([1]));
+        let made = HashSet::from(["k1", "k2"]);
+        let struck = settle_strikes(&bad, None, &keys, &learned_out, &answered, &struck, &made);
+        assert_eq!(struck, HashSet::from(["k1"]));
+        assert_eq!(
+            std::fs::read_to_string(&bad).unwrap(),
+            "k1 exit code: 1\nk3 exit code: 1\nk9 exit code: 1\nk1 exit code: 0xc0000005 (twice)\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Leonida (this base, review minor): a blank line of `warm-bad.txt`, or one that begins with a space, names no
+    /// pipeline: no suspect, nothing kept out.
+    #[test]
+    fn a_blank_line_names_no_pipeline() {
+        let text = "\n \n k1 exit code: 1\nk2 exit code: 1\n";
+        assert_eq!(strikes(text, None), (HashSet::new(), HashSet::from(["k2"])));
+        assert_eq!(bad_listed(text, None), HashSet::from(["k2"]));
+    }
+
+    /// An empty folder of its own for a test of two strikes.
+    fn strikes_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("leonida-warm-strikes-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     /// Leonida (this base): after the store, the pipelines it kept are marked once (a second store adds no line);

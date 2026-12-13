@@ -1967,6 +1967,30 @@ impl Store {
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
+        self.drop_named(frame, name)
+    }
+
+    /// The kept textures `which` picks leave the store (counted as
+    /// [`Store::drop_oldest`]'s): how many.
+    fn drop_kept_where(&mut self, frame: u64, which: impl Fn(&Stored) -> bool) -> u64 {
+        let picked: Vec<u64> = self
+            .kept
+            .iter()
+            .filter(|(_, name)| self.by_name.get(name).is_some_and(|s| s.users == 0 && which(s)))
+            .map(|(&since, _)| since)
+            .collect();
+        let mut dropped = 0;
+        for since in picked {
+            if let Some(name) = self.kept.remove(&since) {
+                dropped += u64::from(self.drop_named(frame, name).is_some());
+            }
+        }
+        dropped
+    }
+
+    /// Kept texture `name`, out of [`Store::kept`] already, leaves the store
+    /// (counted): its bytes.
+    fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
@@ -2055,6 +2079,695 @@ static SUBMISSION_TRIMMED: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn submission() {
     if SUBMISSION_TRIMMED.load(Relaxed) <= crate::frame::current() {
         trim_store_for_submission(&MIPS, &SUBMISSION_TRIMMED, crate::frame::current, Store::trim);
+    }
+    compaction();
+}
+
+// Compaction (`LEONIDA_TEX_COMPACT`).
+//
+// A heap of `crate::texheap`'s goes back to the system only when it is
+// empty, and the title's streamed textures come and go a few at a time: a
+// drive at 4K output with DLSS on a card of 8 GB held 21 heaps of 64 MB
+// with 440 to 500 MB of textures in them, 700 to 900 MB of the card's
+// memory free in those heaps while the card was 600 to 700 MB past its
+// target (`run-logs/rtA/20261212-051816`, the budget's line). Dropping kept
+// textures (`Store::trim`) makes more free space in the heaps, not less
+// use.
+//
+// So, while the card's use with the heaps' reserve is past the target (as
+// the trim's ask), the textures shown by mip handles in the heaps that hold
+// at most half their size (`crate::texheap::sparse`, the emptiest first)
+// are moved into the free space of fuller heaps: a texture like it is
+// placed there (`crate::texheap::relocate`, never a new heap), every
+// subresource copied on the card into it, and the handles that show it
+// exchanged to it as a change's completion exchanges them ([`exchange`]:
+// the copy goes ahead of the submission whose drain has it, and the slots
+// showing the handles are made again after it). A pass moves only within
+// the free space the fuller heaps have (the listing's `room`): none, no
+// pass. The kept textures of a heap a texture was moved out of in the pass
+// are dropped then (nothing shows them); those of a heap nothing could
+// leave stay kept. A heap left empty goes back to the system (D3D12 Memory
+// Allocator frees an empty heap while the process is past its budget, or
+// when another is empty).
+//
+// The copy is of the same texture, byte for byte, and what a slot shows
+// changes only after it: the picture is the same. What moves: a texture
+// whose handles have no change open, that a drain has had, of no loaded
+// handle (a title object may hold that one), shown by every user the store
+// counts for it. A pass moves at most [`COMPACT_BYTES`] and
+// [`COMPACT_TEXTURES`], once a frame, and looks at [`COMPACT_SLOTS`] of the
+// handles' slots, going on from there at the next pass.
+
+/// The most a pass moves, in bytes and textures, and the refusals (no room
+/// in a fuller heap) after which it ends.
+const COMPACT_BYTES: u64 = 32 << 20;
+const COMPACT_TEXTURES: usize = 64;
+const COMPACT_REFUSED: u32 = 8;
+/// The most sparse heaps a pass looks at.
+const COMPACT_HEAPS: usize = 64;
+/// The most handles' slots a pass looks at, under the handles' lock: the
+/// next pass goes on from where it stopped ([`slot_window`]).
+const COMPACT_SLOTS: usize = 4096;
+/// Where the next pass's slots start (under the handles' lock).
+static COMPACT_CURSOR: AtomicUsize = AtomicUsize::new(0);
+
+/// The slots a pass looks at of `len`: where they start (`cursor` modulo
+/// `len`, so slots that went since are no harm), how many (`n` at most,
+/// around the end), and where the next pass starts. A table no longer than
+/// a window is looked at whole. Otherwise the next window starts
+/// [`window_step`] further on: a step with no common divisor with `len`,
+/// so the windows' starts go through every slot over the rounds and two
+/// slots less than `n` apart are in one window now and then (with a step
+/// of `n`, a `len` that is a multiple of it fixes the windows' bounds, and
+/// two handles on either side of one are never looked at together).
+fn slot_window(len: usize, cursor: usize, n: usize) -> (usize, usize, usize) {
+    if len == 0 {
+        return (0, 0, 0);
+    }
+    let start = cursor % len;
+    if n >= len {
+        return (start, len, start);
+    }
+    (start, n, (start + window_step(len, n)) % len)
+}
+
+/// The largest step of at most `n` with no common divisor with `len` (1
+/// at worst): the windows overlap by `n` less it, a few slots as a rule.
+fn window_step(len: usize, n: usize) -> usize {
+    fn gcd(mut a: usize, mut b: usize) -> usize {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    }
+    (1..=n.max(1)).rev().find(|&s| gcd(s, len) == 1).unwrap_or(1)
+}
+
+/// When the compaction runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Compact {
+    /// Never (the default).
+    Off,
+    /// While the card's use with the heaps' reserve is past the target.
+    Near,
+    /// At every frame (to test it on a card with room).
+    Always,
+}
+
+/// `LEONIDA_TEX_COMPACT`: `1`/`on` (while near the target), `always`, or
+/// off (unset, `0`, `off`); read once.
+fn compact_mode() -> Compact {
+    static MODE: std::sync::OnceLock<Compact> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_compact(leonida_core::switch::word(
+            "LEONIDA_TEX_COMPACT",
+            &["0", "off", "false", "no", "1", "on", "true", "yes", "always"],
+        ));
+        if mode != Compact::Off {
+            tracing::info!(
+                ?mode,
+                "streamed textures: the mip handles' textures are moved out of heaps at most half full, so that \
+                 those heaps empty and go back (LEONIDA_TEX_COMPACT)"
+            );
+        }
+        mode
+    })
+}
+
+/// Whether `LEONIDA_TEX_COMPACT` asks for the compaction: with it off,
+/// nothing of it runs nor is counted (the heaps' account included,
+/// `crate::texheap`).
+pub(crate) fn compaction_on() -> bool {
+    compact_mode() != Compact::Off
+}
+
+fn parse_compact(word: Option<&str>) -> Compact {
+    match word.map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "on" | "true" | "yes") => Compact::Near,
+        Some("always") => Compact::Always,
+        _ => Compact::Off,
+    }
+}
+
+/// Whether a pass runs with the card's figures `(used, reserve, target)`
+/// (none: the system reports none).
+fn compact_pressed(mode: Compact, figures: Option<(u64, u64, u64)>) -> bool {
+    match (mode, figures) {
+        (Compact::Off, _) => false,
+        (Compact::Always, _) => true,
+        (Compact::Near, Some((used, reserve, target))) => used.saturating_add(reserve) > target,
+        (Compact::Near, None) => false,
+    }
+}
+
+/// The frame of the last pass, plus one.
+static COMPACT_FRAME: AtomicU64 = AtomicU64::new(0);
+/// Since the start: passes, textures moved, their bytes, kept textures
+/// dropped from sparse heaps, moves refused for room, passes not made for
+/// no free space in fuller heaps.
+static COMPACTED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// A pass of the compaction, at most once a frame, where its switch and the
+/// card's figures ask for one. Never waits for the handles' lock.
+fn compaction() {
+    let mode = compact_mode();
+    if mode == Compact::Off {
+        return;
+    }
+    let next = crate::frame::current() + 1;
+    if COMPACT_FRAME.swap(next, Relaxed) == next {
+        return;
+    }
+    let figures = crate::cardmem::figures().map(|f| (f.used, f.reserve(), f.target()));
+    if !compact_pressed(mode, figures) {
+        return;
+    }
+    let (sparse, room) = match read_listing(crate::texheap::sparse(COMPACT_HEAPS)) {
+        Listing::NoSparse => return,
+        Listing::NoRoom => {
+            COMPACTED[5].fetch_add(1, Relaxed);
+            return;
+        }
+        Listing::Pass(sparse, room) => (sparse, room),
+    };
+    let Ok(mut guard) = MIPS.try_lock() else { return };
+    let Some(m) = guard.as_mut() else { return };
+    COMPACTED[0].fetch_add(1, Relaxed);
+    compact(m, &sparse, room);
+}
+
+/// What the heaps' listing (`crate::texheap::sparse`: the sparse heaps, the
+/// free bytes of the fuller ones) leaves a pass to do.
+#[derive(Debug, PartialEq, Eq)]
+enum Listing {
+    /// No sparse heap (or no listing): nothing to empty.
+    NoSparse,
+    /// Sparse heaps, but no free space in a fuller heap to move into: no
+    /// pass (and nothing dropped).
+    NoRoom,
+    /// A pass over those heaps, with that room.
+    Pass(Vec<u64>, u64),
+}
+
+fn read_listing(listing: Option<(Vec<u64>, u64)>) -> Listing {
+    match listing {
+        None => Listing::NoSparse,
+        Some((sparse, _)) if sparse.is_empty() => Listing::NoSparse,
+        Some((_, 0)) => Listing::NoRoom,
+        Some((sparse, room)) => Listing::Pass(sparse, room),
+    }
+}
+
+/// The slots this pass looks at of `len` ([`slot_window`] from `cursor`):
+/// where they start and how many; `cursor` is left where the next pass
+/// starts.
+fn take_window(cursor: &AtomicUsize, len: usize, n: usize) -> (usize, usize) {
+    let (start, count, next) = slot_window(len, cursor.load(Relaxed), n);
+    cursor.store(next, Relaxed);
+    (start, count)
+}
+
+/// How a move of a texture went ([`run_moves`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Move {
+    /// Not tried (its handles changed, a format of several planes).
+    Skipped,
+    /// No place for it in a fuller heap.
+    Refused,
+    /// Moved, into a piece of these bytes.
+    Moved(u64),
+}
+
+/// The moves of a pass, in `order`, within `room` and the caps
+/// ([`PassBudget`]): a candidate of no known bytes or larger than the room
+/// left is passed over (not tried); `try_move` moves one. Gives the budget
+/// at the end and the heaps a texture was moved out of (`heap_of`, taken
+/// before the move).
+fn run_moves<C>(
+    order: Vec<C>,
+    room: u64,
+    bytes_of: impl Fn(&C) -> Option<u64>,
+    heap_of: impl Fn(&C) -> u64,
+    mut try_move: impl FnMut(C) -> Move,
+) -> (PassBudget, std::collections::HashSet<u64>) {
+    let mut budget = PassBudget::new(room);
+    let mut moved_from = std::collections::HashSet::new();
+    for c in order {
+        if budget.done() {
+            break;
+        }
+        if !bytes_of(&c).is_some_and(|b| budget.fits(b)) {
+            continue;
+        }
+        let from = heap_of(&c);
+        match try_move(c) {
+            Move::Skipped => {}
+            Move::Refused => budget.refused(),
+            Move::Moved(size) => {
+                budget.moved(size);
+                moved_from.insert(from);
+            }
+        }
+    }
+    (budget, moved_from)
+}
+
+/// What a pass may still move: the free bytes of the fuller heaps (the
+/// listing's `room`), and the pass's caps ([`COMPACT_BYTES`],
+/// [`COMPACT_TEXTURES`], [`COMPACT_REFUSED`]).
+#[derive(Debug)]
+struct PassBudget {
+    room: u64,
+    bytes: u64,
+    moved: usize,
+    refused: u32,
+}
+
+impl PassBudget {
+    fn new(room: u64) -> PassBudget {
+        PassBudget { room, bytes: 0, moved: 0, refused: 0 }
+    }
+
+    /// Nothing more to move: no room left, or a cap reached.
+    fn done(&self) -> bool {
+        self.room == 0 || self.moved >= COMPACT_TEXTURES || self.bytes >= COMPACT_BYTES || self.refused >= COMPACT_REFUSED
+    }
+
+    /// Whether a texture of `bytes` fits in the room left (a smaller one
+    /// after it may still).
+    fn fits(&self, bytes: u64) -> bool {
+        bytes <= self.room
+    }
+
+    /// A texture of `bytes` moved into a fuller heap.
+    fn moved(&mut self, bytes: u64) {
+        self.room = self.room.saturating_sub(bytes);
+        self.bytes += bytes;
+        self.moved += 1;
+    }
+
+    /// A move the allocator refused (no place for it in a fuller heap).
+    fn refused(&mut self) {
+        self.refused += 1;
+    }
+}
+
+/// Whether a pass drops the kept textures of `heap`: only where a texture
+/// was moved out of it in the pass (`moved_from`), so a heap nothing could
+/// leave keeps them.
+fn drops_kept_of(moved_from: &std::collections::HashSet<u64>, heap: u64) -> bool {
+    heap != 0 && moved_from.contains(&heap)
+}
+
+/// The subresources of a texture of `desc` with one plane; none for a
+/// format of several (depth with stencil, video).
+fn single_plane_subresources(desc: &D3D12_RESOURCE_DESC) -> Option<u32> {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    const PLANES: [DXGI_FORMAT; 13] = [
+        DXGI_FORMAT_R32G8X24_TYPELESS,
+        DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+        DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+        DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
+        DXGI_FORMAT_R24G8_TYPELESS,
+        DXGI_FORMAT_D24_UNORM_S8_UINT,
+        DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+        DXGI_FORMAT_X24_TYPELESS_G8_UINT,
+        DXGI_FORMAT_NV12,
+        DXGI_FORMAT_P010,
+        DXGI_FORMAT_P016,
+        DXGI_FORMAT_420_OPAQUE,
+        DXGI_FORMAT_NV11,
+    ];
+    if PLANES.contains(&desc.Format) || desc.SampleDesc.Count != 1 {
+        return None;
+    }
+    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize) };
+    Some(u32::from(desc.MipLevels.max(1)) * slices)
+}
+
+/// A shown texture in a sparse heap and the handles that show it.
+struct Moving {
+    rank: usize,
+    hosted: Arc<Hosted>,
+    name: Option<Name>,
+    handles: Vec<u64>,
+}
+
+/// One pass: the kept textures in the `sparse` heaps (the emptiest first)
+/// leave the store, and the textures shown there move, the emptiest heap's
+/// first (comment above).
+fn compact(m: &mut Mips, sparse: &[u64], room: u64) {
+    let Some(host) = crate::host::host() else { return };
+    let rank = |heap: u64| if heap == 0 { None } else { sparse.iter().position(|&h| h == heap) };
+    let frame = crate::frame::current();
+    let mut moving: HashMap<*const Hosted, Moving> = HashMap::new();
+    let mut blocked: std::collections::HashSet<*const Hosted> = std::collections::HashSet::new();
+    // A window of the slots, not all of them: the work under the lock is
+    // bounded, and the passes after go round. A texture whose other users
+    // are out of the window is not movable in this pass (`movable`).
+    let (start, count) = take_window(&COMPACT_CURSOR, m.slots.len(), COMPACT_SLOTS);
+    for index in (0..count).map(|i| (start + i) % m.slots.len()) {
+        let slot = &m.slots[index];
+        let Some(r) = slot.record.as_ref() else { continue };
+        let Some((_, _, hosted)) = r.shown.as_ref() else { continue };
+        let Some(at) = rank(hosted.heap()) else { continue };
+        let key = Arc::as_ptr(hosted);
+        if !r.changes.is_empty() || r.loaded.is_some() || !hosted.ready() {
+            blocked.insert(key);
+            continue;
+        }
+        moving
+            .entry(key)
+            .or_insert_with(|| Moving { rank: at, hosted: hosted.clone(), name: r.shown_name, handles: Vec::new() })
+            .handles
+            .push(handle_of(index as u32, slot.generation));
+    }
+    let mut order: Vec<Moving> = moving
+        .into_iter()
+        .filter(|(key, g)| !blocked.contains(key) && movable(&m.store, g))
+        .map(|(_, g)| g)
+        .collect();
+    order.sort_by_key(|g| g.rank);
+    let (budget, moved_from) = run_moves(order, room, |g| g.hosted.bytes(), |g| g.hosted.heap(), |g| {
+        let Some(old) = g.hosted.made() else { return Move::Skipped };
+        let Some(count) = single_plane_subresources(g.hosted.desc()) else { return Move::Skipped };
+        // Every handle's shown levels, before anything is placed.
+        let shown: Vec<(u64, u32, Arc<Shape>)> = g
+            .handles
+            .iter()
+            .filter_map(|&h| {
+                let r = record_in(&mut m.slots, h).ok()?;
+                let (first, shape, hosted) = r.shown.as_ref()?;
+                Arc::ptr_eq(hosted, &g.hosted).then(|| (h, *first, shape.clone()))
+            })
+            .collect();
+        if shown.len() != g.handles.len() {
+            return Move::Skipped;
+        }
+        let Some((texture, size)) = crate::texheap::relocate(host, old) else {
+            COMPACTED[4].fetch_add(1, Relaxed);
+            return Move::Refused;
+        };
+        let new = g.hosted.moved(texture, size);
+        let mut ops = vec![Op::Copy { from: g.hosted.clone(), into: new.clone(), subresources: (0..count).map(|i| (i, i)).collect() }];
+        for (handle, first, shape) in shown {
+            let Ok(r) = record_in(&mut m.slots, handle) else { continue };
+            // The copy goes with the first exchange; the others follow it in
+            // the same queue.
+            exchange(handle, r, first, shape.clone(), new.clone(), std::mem::take(&mut ops));
+            r.shown = Some((first, shape, new.clone()));
+        }
+        if let Some(s) = g.name.and_then(|name| m.store.by_name.get_mut(&name))
+            && Arc::ptr_eq(&s.hosted, &g.hosted)
+        {
+            s.hosted = new;
+        }
+        Move::Moved(size)
+    });
+    COMPACTED[1].fetch_add(budget.moved as u64, Relaxed);
+    COMPACTED[2].fetch_add(budget.bytes, Relaxed);
+    if !moved_from.is_empty() {
+        let dropped = m.store.drop_kept_where(frame, |s| drops_kept_of(&moved_from, s.hosted.heap()));
+        COMPACTED[3].fetch_add(dropped, Relaxed);
+    }
+}
+
+/// Whether `g`'s texture may move: every user the store counts for it shows
+/// it (no open change took it); one the store does not have is shown by one
+/// handle.
+fn movable(store: &Store, g: &Moving) -> bool {
+    match g.name {
+        Some(name) => store
+            .by_name
+            .get(&name)
+            .is_some_and(|s| Arc::ptr_eq(&s.hosted, &g.hosted) && s.users as usize == g.handles.len()),
+        None => g.handles.len() == 1,
+    }
+}
+
+/// The budget's line's part on the registry's textures (how much of them
+/// a compaction can move) and on the compaction since the start; empty
+/// with it off (the line as before it).
+pub(crate) fn compaction_line() -> String {
+    let mode = compact_mode();
+    if mode == Compact::Off {
+        return String::new();
+    }
+    let mb = |b: u64| b >> 20;
+    let [all, all_bytes, handles, handle_bytes] = crate::texevents::alive();
+    let c: [u64; 6] = std::array::from_fn(|i| COMPACTED[i].load(Relaxed));
+    let compaction = format!(
+        "the compaction ({mode:?}) since the start: {} passes, {} textures moved ({} MB), {} kept textures \
+         dropped from sparse heaps, {} moves refused for room, {} passes not made for no room in fuller heaps",
+        c[0],
+        c[1],
+        mb(c[2]),
+        c[3],
+        c[4],
+        c[5]
+    );
+    format!(
+        "; the registry's textures alive {all} ({} MB), of them the mip handles' {handles} ({} MB); {compaction}",
+        mb(all_bytes),
+        mb(handle_bytes)
+    )
+}
+
+#[cfg(test)]
+mod compact_tests {
+    use super::{
+        COMPACT_BYTES, COMPACT_REFUSED, COMPACT_TEXTURES, Compact, PassBudget, compact_pressed, drops_kept_of,
+        Listing, Move, parse_compact, read_listing, run_moves, single_plane_subresources, slot_window, take_window,
+        window_step,
+    };
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    #[test]
+    fn the_compaction_is_off_unless_asked() {
+        assert_eq!(parse_compact(None), Compact::Off);
+        assert_eq!(parse_compact(Some("0")), Compact::Off);
+        assert_eq!(parse_compact(Some("off")), Compact::Off);
+        assert_eq!(parse_compact(Some("1")), Compact::Near);
+        assert_eq!(parse_compact(Some("ON")), Compact::Near);
+        assert_eq!(parse_compact(Some("always")), Compact::Always);
+    }
+
+    #[test]
+    fn a_pass_runs_only_past_the_target_with_the_reserve() {
+        let mb = |n: u64| n << 20;
+        // The 4070 Laptop's line: use 7420, reserve 445, target 6684.
+        assert!(compact_pressed(Compact::Near, Some((mb(7420), mb(445), mb(6684)))));
+        // Room: use 5000.
+        assert!(!compact_pressed(Compact::Near, Some((mb(5000), mb(445), mb(6684)))));
+        assert!(!compact_pressed(Compact::Near, None));
+        assert!(!compact_pressed(Compact::Off, Some((mb(7420), mb(445), mb(6684)))));
+        assert!(compact_pressed(Compact::Always, None));
+    }
+
+    #[test]
+    fn every_subresource_of_a_one_plane_texture_is_copied() {
+        let mut d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1024,
+            Height: 1024,
+            DepthOrArraySize: 6,
+            MipLevels: 11,
+            Format: DXGI_FORMAT_BC7_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        assert_eq!(single_plane_subresources(&d), Some(66));
+        d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        d.DepthOrArraySize = 32;
+        assert_eq!(single_plane_subresources(&d), Some(11));
+        d.Format = DXGI_FORMAT_R24G8_TYPELESS;
+        assert_eq!(single_plane_subresources(&d), None);
+    }
+
+    /// With no free space in the fuller heaps a pass moves nothing; a
+    /// texture larger than the room left is passed over for a smaller one,
+    /// and each move takes its bytes from the room.
+    #[test]
+    fn a_pass_moves_only_within_the_room_of_the_fuller_heaps() {
+        assert!(PassBudget::new(0).done(), "no room: no pass");
+        let mut b = PassBudget::new(3 << 20);
+        assert!(!b.done());
+        assert!(!b.fits(4 << 20), "larger than the room");
+        assert!(b.fits(2 << 20));
+        b.moved(2 << 20);
+        assert!(!b.fits(2 << 20), "the room left is 1 MB");
+        assert!(b.fits(1 << 20));
+        b.moved(1 << 20);
+        assert!(b.done(), "the room is used up");
+        // The caps.
+        let mut b = PassBudget::new(u64::MAX);
+        b.moved(COMPACT_BYTES);
+        assert!(b.done());
+        let mut b = PassBudget::new(u64::MAX);
+        (0..COMPACT_TEXTURES).for_each(|_| b.moved(1));
+        assert!(b.done());
+        let mut b = PassBudget::new(u64::MAX);
+        (0..COMPACT_REFUSED).for_each(|_| b.refused());
+        assert!(b.done());
+    }
+
+    /// The kept textures of a sparse heap are dropped only where a texture
+    /// was moved out of it in the pass: with no move (no room, or every move
+    /// refused), none is.
+    #[test]
+    fn kept_textures_go_only_from_a_heap_a_texture_left() {
+        let none = std::collections::HashSet::new();
+        assert!(!drops_kept_of(&none, 0x1000));
+        let moved: std::collections::HashSet<u64> = [0x1000].into();
+        assert!(drops_kept_of(&moved, 0x1000));
+        assert!(!drops_kept_of(&moved, 0x2000), "a sparse heap nothing left");
+        assert!(!drops_kept_of(&moved, 0), "a texture of no pool's heap");
+    }
+
+    /// A pass looks at a bounded window of the slots, and the passes after
+    /// go on from where it stopped: every slot is looked at once per round,
+    /// none twice in a pass, and a shorter table (slots gone) is no harm.
+    #[test]
+    fn the_passes_go_round_the_slots_a_window_at_a_time() {
+        assert_eq!(slot_window(0, 7, 4), (0, 0, 0));
+        assert_eq!(slot_window(3, 0, 4), (0, 3, 0), "fewer slots than a window: each once");
+        assert_eq!(slot_window(4, 1, 4), (1, 4, 1), "as many slots as a window: each once");
+        // 10 and 4 share 2: the step is 3.
+        assert_eq!(slot_window(10, 12, 4), (2, 4, 5), "a cursor past a shorter table");
+        let (len, n) = (10_000usize, 4096usize);
+        let step = window_step(len, n);
+        assert!(step > n - 8 && step <= n, "a few slots of overlap: {step}");
+        let mut seen = vec![0u32; len];
+        let mut cursor = 0;
+        for _ in 0..3 {
+            let (start, count, next) = slot_window(len, cursor, n);
+            assert_eq!(count, n, "bounded");
+            assert_eq!(next, (start + step) % len, "the next pass goes on from there");
+            for i in 0..count {
+                seen[(start + i) % len] += 1;
+            }
+            cursor = next;
+        }
+        assert!(seen.iter().all(|&c| c >= 1), "every slot looked at in a round");
+    }
+
+    /// Two slots less than a window apart are in one window now and then,
+    /// whatever the table's length: with a step of a whole window, a length
+    /// that is a multiple of it (8192 slots, windows of 4096) fixes the
+    /// windows at 0..4096 and 4096..8192, and slots 4095 and 4096 are never
+    /// looked at together.
+    #[test]
+    fn no_two_near_slots_are_kept_apart_for_good() {
+        let n = 4096usize;
+        for len in [8192usize, 3 * 4096, 2 * 4095, 4096 * 4 + 2, 10_007] {
+            assert_eq!(
+                (1..len).filter(|&d| len % d == 0 && window_step(len, n) % d == 0).count(),
+                1,
+                "len {len}: the step shares no divisor with it"
+            );
+            // Pairs across where windows of a whole step would end, and a
+            // pair around the table's end.
+            let pairs: Vec<(usize, usize)> =
+                (1..len.div_ceil(n)).map(|k| (k * n - 1, k * n)).chain([(len - 2, 1)]).collect();
+            for (a, b) in pairs {
+                let together = |start: usize, count: usize| {
+                    let at = |slot: usize| (slot + len - start) % len < count;
+                    at(a) && at(b)
+                };
+                let mut cursor = 0;
+                let mut met = false;
+                for _ in 0..len {
+                    let (start, count, next) = slot_window(len, cursor, n);
+                    if together(start, count) {
+                        met = true;
+                        break;
+                    }
+                    cursor = next;
+                }
+                assert!(met, "len {len}: slots {a} and {b} never in one window");
+            }
+        }
+    }
+
+    /// The heaps' listing: no sparse heap, no pass; sparse heaps with no
+    /// room in a fuller one, no pass either (counted apart); otherwise a
+    /// pass with that room.
+    #[test]
+    fn a_pass_is_made_only_with_sparse_heaps_and_room() {
+        assert_eq!(read_listing(None), Listing::NoSparse);
+        assert_eq!(read_listing(Some((vec![], 1 << 20))), Listing::NoSparse);
+        assert_eq!(read_listing(Some((vec![0x1000], 0))), Listing::NoRoom);
+        assert_eq!(read_listing(Some((vec![0x1000, 0x2000], 5 << 20))), Listing::Pass(vec![0x1000, 0x2000], 5 << 20));
+    }
+
+    /// Each pass takes its window from the cursor and leaves the cursor
+    /// where the next one starts: two passes look at two windows.
+    #[test]
+    fn each_pass_leaves_the_cursor_for_the_next() {
+        let cursor = std::sync::atomic::AtomicUsize::new(0);
+        let (len, n) = (10_000usize, 4096usize);
+        let step = window_step(len, n);
+        assert_eq!(take_window(&cursor, len, n), (0, n));
+        assert_eq!(take_window(&cursor, len, n), (step, n), "the second pass goes on from the first");
+        assert_eq!(cursor.load(std::sync::atomic::Ordering::Relaxed), 2 * step % len);
+    }
+
+    /// A candidate of a pass ([`run_moves`]): its bytes (none: not made),
+    /// its heap, and how its move goes.
+    struct Candidate {
+        name: &'static str,
+        bytes: Option<u64>,
+        heap: u64,
+        outcome: fn(u64) -> Move,
+    }
+
+    fn pass(order: Vec<Candidate>, room: u64) -> (Vec<&'static str>, super::PassBudget, Vec<u64>) {
+        let mut tried = Vec::new();
+        let (budget, moved_from) = run_moves(order, room, |c| c.bytes, |c| c.heap, |c| {
+            tried.push(c.name);
+            (c.outcome)(c.bytes.unwrap_or(0))
+        });
+        let mut from: Vec<u64> = moved_from.into_iter().collect();
+        from.sort_unstable();
+        (tried, budget, from)
+    }
+
+    /// The moves of a pass: a texture larger than the room left is not
+    /// tried and a smaller one after it is; a texture not made is not
+    /// tried; the heaps a texture moved out of are the ones whose kept
+    /// textures go (a refused or skipped move counts none); the room and the
+    /// refusals end the pass.
+    #[test]
+    fn a_pass_tries_what_fits_and_names_the_heaps_left() {
+        let mb = |n: u64| n << 20;
+        let order = vec![
+            Candidate { name: "too large", bytes: Some(mb(4)), heap: 0x1000, outcome: Move::Moved },
+            Candidate { name: "not made", bytes: None, heap: 0x1000, outcome: Move::Moved },
+            Candidate { name: "moved", bytes: Some(mb(2)), heap: 0x2000, outcome: Move::Moved },
+            Candidate { name: "refused", bytes: Some(mb(1)), heap: 0x3000, outcome: |_| Move::Refused },
+            Candidate { name: "skipped", bytes: Some(mb(1)), heap: 0x4000, outcome: |_| Move::Skipped },
+            Candidate { name: "last", bytes: Some(mb(1)), heap: 0x5000, outcome: Move::Moved },
+        ];
+        let (tried, budget, from) = pass(order, mb(3));
+        assert_eq!(tried, ["moved", "refused", "skipped", "last"]);
+        assert_eq!(from, [0x2000, 0x5000], "the heaps a texture left");
+        assert_eq!((budget.moved, budget.bytes, budget.refused), (2, mb(3), 1));
+        // The room used up: nothing after is tried.
+        let order = vec![
+            Candidate { name: "first", bytes: Some(mb(3)), heap: 0x1000, outcome: Move::Moved },
+            Candidate { name: "after", bytes: Some(mb(1)), heap: 0x2000, outcome: Move::Moved },
+        ];
+        assert_eq!(pass(order, mb(3)).0, ["first"]);
+        // No room: nothing tried, no heap left.
+        let order = vec![Candidate { name: "any", bytes: Some(1), heap: 0x1000, outcome: Move::Moved }];
+        let (tried, _, from) = pass(order, 0);
+        assert!(tried.is_empty() && from.is_empty());
+        // Refusals end the pass.
+        let order = (0..2 * super::COMPACT_REFUSED)
+            .map(|_| Candidate { name: "refused", bytes: Some(1), heap: 0x1000, outcome: |_| Move::Refused })
+            .collect();
+        assert_eq!(pass(order, mb(64)).0.len(), super::COMPACT_REFUSED as usize);
     }
 }
 
