@@ -10,7 +10,8 @@
 //! NVIDIA signed and no other. The DLL is NVIDIA's and is not distributed
 //! here: NGX looks for it in `LEONIDA_DLSS_NR_DIR`, else where it looks for
 //! `nvngx_dlss.dll`. Its network runs on GeForce RTX 50 cards only: on
-//! another card the feature is not asked for ([`start`]).
+//! another card, or without the DLL, the feature is not asked for
+//! ([`lacks`]).
 //!
 //! # The passes ([`record`])
 //!
@@ -174,9 +175,59 @@ pub(crate) enum Now {
     Failed,
 }
 
+/// What this run lacks for neural rendering, whatever is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lacks {
+    /// A GeForce RTX 50 card.
+    Card,
+    /// NVIDIA's DLL, in none of the folders NGX was given.
+    Dll,
+}
+
+const DLL: &str = "nvngx_dlssnr.dll";
+
+/// Looked up once there is a host: NGX's folders do not change in a run.
+fn lacks() -> Option<Lacks> {
+    static LACKS: OnceLock<Option<Lacks>> = OnceLock::new();
+    if let Some(known) = LACKS.get() {
+        return *known;
+    }
+    let host = crate::host::host()?;
+    *LACKS.get_or_init(|| {
+        let own = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf));
+        let folders = [folder(), crate::dlss::model_folder()].into_iter().flatten().map(Into::into);
+        let lacks = lacks_of(host.is_nvidia_blackwell(), own.into_iter().chain(folders));
+        if lacks == Some(Lacks::Dll) && folder().is_some() {
+            tracing::warn!("DLSS NR: no {DLL} in LEONIDA_DLSS_NR_DIR or where nvngx_dlss.dll is looked for");
+        }
+        lacks
+    })
+}
+
+fn lacks_of(card: bool, mut folders: impl Iterator<Item = std::path::PathBuf>) -> Option<Lacks> {
+    if !card {
+        Some(Lacks::Card)
+    } else if folders.any(|f| f.join(DLL).is_file()) {
+        None
+    } else {
+        Some(Lacks::Dll)
+    }
+}
+
+/// For the settings menu: why neural rendering cannot be turned on in this
+/// run; none where it can (or before the card is known).
+pub fn missing() -> Option<&'static str> {
+    lacks().map(|l| {
+        leonida_core::i18n::text(match l {
+            Lacks::Card => "status.neural_needs_card",
+            Lacks::Dll => "status.neural_no_dll",
+        })
+    })
+}
+
 /// DLSS is the upscaler that answers ([`now`] asks nothing else of it).
 pub(crate) fn now(dlss_answers: bool) -> Now {
-    now_of(asked(), GIVEN_UP.get().is_some(), dlss_answers && LIVE.load(Relaxed) != 0)
+    now_of(asked(), GIVEN_UP.get().is_some() || lacks().is_some(), dlss_answers && LIVE.load(Relaxed) != 0)
 }
 
 fn now_of(asked: bool, given_up: bool, live: bool) -> Now {
@@ -194,6 +245,10 @@ static LIVE: AtomicU32 = AtomicU32::new(0);
 /// For the settings menu: whether it runs, or why not.
 pub fn status() -> String {
     use leonida_core::i18n::{format, text};
+    // Said while it is off too: on is not offered then.
+    if let Some(why) = missing() {
+        return why.to_owned();
+    }
     match now(crate::dlss::upscaler() == crate::dlss::DLSS) {
         Now::Off => text("status.neural_off").to_owned(),
         Now::Running => text("status.neural_active").to_owned(),
@@ -414,16 +469,11 @@ fn give_up(why: std::fmt::Arguments<'_>) {
     }
 }
 
-/// The passes, made at the first call; none once given up, or on a card the
-/// network does not run on.
+/// The passes, made at the first call; none once given up.
 fn start(host: &crate::host::Host) -> Option<&'static Passes> {
     static PASSES_MADE: OnceLock<Option<Passes>> = OnceLock::new();
     PASSES_MADE
         .get_or_init(|| {
-            if !host.is_nvidia_blackwell() {
-                give_up(format_args!("it needs a GeForce RTX 50 card"));
-                return None;
-            }
             Passes::new(&host.device).map_err(|e| give_up(format_args!("its passes ({e})"))).ok()
         })
         .as_ref()
@@ -585,7 +635,7 @@ fn let_go() {
 /// DLSS's evaluation was recorded into `list`: neural rendering behind it,
 /// over the same output, where it is asked for.
 pub(crate) fn record(ngx: &Ngx, list: &HostList, state: &mut crate::draw::State, inputs: &Inputs) {
-    if !asked() || GIVEN_UP.get().is_some() {
+    if !asked() || GIVEN_UP.get().is_some() || lacks().is_some() {
         let_go();
         return;
     }
@@ -698,7 +748,7 @@ fn set_inputs(map: &Map, feature: &Feature, inputs: &Inputs) {
 
 #[cfg(test)]
 mod tests {
-    use super::{INTENSITY, Look, Now, PASSES, SKIN, TONE, now_of};
+    use super::{INTENSITY, Lacks, Look, Now, PASSES, SKIN, TONE, lacks_of, now_of};
 
     #[test]
     fn strengths_are_given_where_nothing_is_set_and_kept_in_range() {
@@ -735,6 +785,21 @@ mod tests {
         assert_eq!(now_of(true, true, true), Now::Failed);
         assert_eq!(now_of(true, false, false), Now::Waiting);
         assert_eq!(now_of(true, false, true), Now::Running);
+    }
+
+    #[test]
+    fn it_needs_the_card_and_then_the_dll_in_one_of_the_folders() {
+        let empty = std::env::temp_dir().join(format!("leonida-nr-empty-{}", std::process::id()));
+        let there = std::env::temp_dir().join(format!("leonida-nr-there-{}", std::process::id()));
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(&there).unwrap();
+        std::fs::write(there.join(super::DLL), b"x").unwrap();
+        let both = [empty.clone(), there.clone()];
+        assert_eq!(lacks_of(false, both.clone().into_iter()), Some(Lacks::Card));
+        assert_eq!(lacks_of(true, [empty.clone()].into_iter()), Some(Lacks::Dll));
+        assert_eq!(lacks_of(true, both.into_iter()), None);
+        let _ = std::fs::remove_dir_all(empty);
+        let _ = std::fs::remove_dir_all(there);
     }
 
     /// With the system's compiler, as at the first dispatch.
