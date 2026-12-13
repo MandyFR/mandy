@@ -1625,6 +1625,35 @@ pub(crate) fn take_dropped() -> u64 {
     DROPPED.swap(0, Ordering::Relaxed)
 }
 
+/// Leonida: draws and dispatches dropped because their pipeline is listed in `warm-bad.txt` or `warm-suspect.txt`
+/// (the game never makes one, `crate::pipeline::is_listed_out`), since the last per-frame line ([`take_listed`]): a
+/// hole in the picture a list made, which the per-frame mean of the drops rounded to 0 for a rare dispatch, and an
+/// indirect one never reached.
+static LISTED: AtomicU64 = AtomicU64::new(0);
+
+/// Counts in [`LISTED`] a draw or dispatch of `this` that did not run, if its pipeline is kept out by a list.
+fn count_listed(this: This) {
+    count_listed_in(&LISTED, crate::pipeline::is_listed_out(this));
+}
+
+/// [`count_listed`] on `counter`, for a pipeline `listed` or not.
+fn count_listed_in(counter: &AtomicU64, listed: bool) {
+    if listed {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The drops [`LISTED`] counted since the last call.
+pub(crate) fn take_listed() -> u64 {
+    LISTED.swap(0, Ordering::Relaxed)
+}
+
+/// What the per-frame line adds after its drops without a host pipeline for the `n` drops of pipelines a list keeps
+/// out since its last line: nothing when there are none.
+pub(crate) fn listed_text(n: u64) -> String {
+    if n == 0 { String::new() } else { format!(", {n} since the last line for a pipeline listed bad or suspect") }
+}
+
 /// Draws and dispatches dropped since the last [`take_dropped`].
 pub(crate) fn dropped_now() -> u64 {
     DROPPED.load(Ordering::Relaxed)
@@ -4463,6 +4492,7 @@ impl State {
                 "dispatch: dropped, no host pipeline"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_listed(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -5349,6 +5379,7 @@ impl State {
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_listed(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6751,6 +6782,7 @@ impl State {
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_listed(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -7057,6 +7089,7 @@ impl State {
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_listed(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -7099,6 +7132,7 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            count_listed(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
@@ -8200,6 +8234,22 @@ mod fixed_state_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Leonida: a draw or dispatch dropped because a list keeps its pipeline out is counted apart, and only then;
+    /// the per-frame line says the count when there is one, and nothing more when there is none.
+    #[test]
+    fn a_drop_for_a_listed_pipeline_is_counted_and_said() {
+        let counter = AtomicU64::new(0);
+        count_listed_in(&counter, false);
+        assert_eq!(counter.load(Ordering::Relaxed), 0, "a drop for another reason");
+        count_listed_in(&counter, true);
+        count_listed_in(&counter, true);
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
+        assert_eq!(listed_text(0), "");
+        assert_eq!(listed_text(2), ", 2 since the last line for a pipeline listed bad or suspect");
+        // A pipeline that is not one (no pipeline set) is never counted.
+        assert!(!crate::pipeline::is_listed_out(std::ptr::null()));
+    }
 
     /// Valid draws keep the exact products the unchecked code computed:
     /// `rects * 3 * stride` (vertices) and `rects * 6 * stride` (scratch).

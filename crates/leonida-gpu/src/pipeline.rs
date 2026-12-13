@@ -677,6 +677,12 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         .map(|shader| shader.hash.as_str())
 }
 
+/// Leonida: whether the title pipeline `this` has no host pipeline because `warm-bad.txt` or `warm-suspect.txt`
+/// lists it (`make::listed_out`): its draws and dispatches are dropped for that.
+pub(crate) fn is_listed_out(this: This) -> bool {
+    !this.is_null() && make::listed_out(&pipeline(this).host)
+}
+
 pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
 }
