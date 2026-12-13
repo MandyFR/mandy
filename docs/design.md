@@ -71,7 +71,8 @@ head and the hardware it ran on.
    window that is not whole, no `BYTES_IN_HEAP`.
 
 The switch defaults to `7`, bits `1`, `2` and `4`. Bit `1` became a default once measured with the picture identical
-on four cards: +13 % fps on an RTX 4070 at 4K, and a gain on an RTX 3090, an RTX 5070 Ti and an RTX 5090, a loss
-on none. `LEONIDA_CONSTANTS_CBV=6` translates as the earlier default did (no constant buffer views, and the host
+on four cards: bit `1` alone +4.2 % fps on an RTX 4070 Laptop at 4K, +4.4 % on an RTX 5070 Ti, -0.45 ms on an RTX
+5090, neutral on an RTX 3090, a loss on none; the whole batch with bit `1` is +13 % on the RTX 4070 Laptop and +6.9 %
+on the RTX 3090 against the previous default. `LEONIDA_CONSTANTS_CBV=6` translates as the earlier default did (no constant buffer views, and the host
 makes none), `LEONIDA_CONSTANTS_CBV=0` as before all three rules. `LEONIDA_CONSTANTS_CBV_ONLY=<file>` limits the
 switch to the listed programs, for measurements only.
