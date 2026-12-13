@@ -306,9 +306,11 @@ impl SpawnWait {
         }
         match loaded {
             Some(true) => SpawnStep::Spawn { loaded: true },
-            None => SpawnStep::Spawn { loaded: false },
-            Some(false) if self.timed_out(frame, now) => SpawnStep::GiveUp,
-            Some(false) => SpawnStep::Wait,
+            // A model not asked for spawns at once, as before the wait (no such wait is made now: [`model_asked`]).
+            None if !self.requested => SpawnStep::Spawn { loaded: false },
+            // Asked for and not loaded, or HAS_MODEL_LOADED gave no answer: waited for, then given up.
+            _ if self.timed_out(frame, now) => SpawnStep::GiveUp,
+            _ => SpawnStep::Wait,
         }
     }
 
@@ -1456,9 +1458,7 @@ impl Game {
         let how = match (wait.requested, loaded) {
             _ if wait.retry.is_some() => format!("looked at again after {waited} updates"),
             (true, true) => format!("model reported loaded after {waited} updates"),
-            (true, false) => {
-                format!("no answer of HAS_MODEL_LOADED after {waited} updates: spawned anyway")
-            }
+            (true, false) => format!("model not reported loaded after {waited} updates"),
             (false, _) => "model not waited for".to_owned(),
         };
         let mut asked_again = false;
@@ -3110,8 +3110,8 @@ mod tests {
     }
 
     #[test]
-    fn a_model_that_cannot_be_asked_about_spawns_at_once() {
-        // HAS_MODEL_LOADED not callable, or REQUEST_MODEL not called: as before the wait.
+    fn a_model_with_no_answer_is_given_up_and_one_not_asked_for_spawns_at_once() {
+        // HAS_MODEL_LOADED gives no answer for a model asked for: waited for as one not loaded, never spawned.
         let wait = SpawnWait {
             key: 1,
             asked_at: 10,
@@ -3119,10 +3119,15 @@ mod tests {
             asked_when: t0(),
             retry: None,
         };
+        assert_eq!(wait.step(None, 10, long_after()), SpawnStep::Wait);
+        let timeout = 10 + SPAWN_MODEL_WAIT_UPDATES;
         assert_eq!(
-            wait.step(None, 10, long_after()),
-            SpawnStep::Spawn { loaded: false }
+            wait.step(None, timeout, t0() + Duration::from_secs(29)),
+            SpawnStep::Wait
         );
+        assert_eq!(wait.step(None, timeout, long_after()), SpawnStep::GiveUp);
+        assert_eq!(run_wait(true, |_| None), (timeout, SpawnStep::GiveUp));
+        // Not asked for: spawned at once, as before the wait.
         assert_eq!(
             run_wait(false, |_| None),
             (11, SpawnStep::Spawn { loaded: false })

@@ -59,9 +59,9 @@ The other `LEONIDA_MENU_*` variables belong to the F1 settings menu and its laun
   is placed as any; if not, the title's spawn is asked again, once, and if that makes nothing either, nothing is
   moved or entered. A vehicle cheat run from the menu or a script in that wait gives it up: the cheat's vehicle stays, it is
   not replaced (a cheat typed in game is not seen). A spawn first asks the title for its model and waits for
-  it; a model still not loaded once both 300 updates and 30 s have passed is given up and nothing is spawned
-  (called with a model not loaded, the title's spawn waits for it inside the title's update: twice on 13/12 the
-  game made no frame for 20 s and the title's watchdog ended it). The log has what HAS_MODEL_LOADED answers
+  it; a model still not loaded (or with no answer) once both 300 updates and 30 s have passed is given up and
+  nothing is spawned (called with a model not loaded, the title's spawn waits for it inside the title's update:
+  twice on 13/12 the game made no frame for 20 s and the title's watchdog ended it). The log has what HAS_MODEL_LOADED answers
   every 60 updates of the wait. Nor is a model spawned that IS_MODEL_IN_CDIMAGE or IS_MODEL_A_VEHICLE says no
   to, or that cannot be asked for or waited on (REQUEST_MODEL or HAS_MODEL_LOADED not found or failing).
 - Left out: what in-game tests showed does nothing (moon gravity, no traffic, no pedestrians, no random police,
