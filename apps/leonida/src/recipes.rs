@@ -24,10 +24,27 @@ pub fn file_from(value: Option<&str>, exe_dir: Option<&Path>) -> Option<PathBuf>
     }
 }
 
-/// `leonida pipeline-recipes export`.
-pub fn export(out: &Path, dirs: &[PathBuf]) -> Result<()> {
-    let dirs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
-    let n = recipes::export(&dirs, out).with_context(|| format!("writing {}", out.display()))?;
+/// `leonida pipeline-recipes export`: each input a pipeline cache folder, or a recipes file an earlier export wrote
+/// (the shipped `pipeline-recipes.bin`); a path that is neither is an error, not passed over.
+pub fn export(out: &Path, inputs: &[PathBuf]) -> Result<()> {
+    let mut files = Vec::new();
+    for path in inputs {
+        if path.is_file() {
+            files.push(Some(std::fs::read(path).with_context(|| format!("reading {}", path.display()))?));
+        } else {
+            anyhow::ensure!(path.is_dir(), "{}: neither a pipeline cache folder nor a recipes file", path.display());
+            files.push(None);
+        }
+    }
+    let inputs: Vec<recipes::Input> = inputs
+        .iter()
+        .zip(&files)
+        .map(|(path, file)| match file {
+            Some(bytes) => recipes::Input::Recipes(bytes),
+            None => recipes::Input::Folder(path),
+        })
+        .collect();
+    let n = recipes::export_inputs(&inputs, out).with_context(|| format!("writing {}", out.display()))?;
     say!(
         "{} pipeline recipes written to {} ({} duplicates merged, {} records refused): keys, stages, container hashes, masked rows and graphics states only",
         n.written,

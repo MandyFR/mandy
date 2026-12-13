@@ -89,13 +89,15 @@ struct Cli {
 #[cfg(windows)]
 #[derive(Subcommand)]
 enum RecipesCommand {
-    /// Write the recipes of the pipeline cache folders' books and learned lists, merged, one per key, with the
-    /// tags of their `pipeline-tags.txt`: keys, stages, container hashes, masked rows and graphics states only.
+    /// Write the recipes of the pipeline cache folders' books and learned lists and of earlier recipes files,
+    /// merged, one per key (the first met, inputs in order), with the tags of their `pipeline-tags.txt` and the
+    /// files' own: keys, stages, container hashes, masked rows and graphics states only.
     Export {
         /// The file to write (`pipeline-recipes.bin`).
         #[arg(short, long)]
         out: PathBuf,
-        /// Pipeline cache folders (`cache-2/pipelines`), one per PC or run.
+        /// Pipeline cache folders (`cache-2/pipelines`), one per PC or run, or recipes files an earlier export
+        /// wrote (the shipped `pipeline-recipes.bin`): a file is read as recipes, a folder as a book.
         #[arg(required = true)]
         dirs: Vec<PathBuf>,
     },

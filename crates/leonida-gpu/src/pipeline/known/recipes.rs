@@ -20,7 +20,8 @@
 //! found is counted and left out.
 //!
 //! File: [`MAGIC`], then per recipe `u32` length (of what follows), `u8` origin (0 the book, 1 learned in the game),
-//! `u16` tags ([`super::super::tags`], 0 for none) and the record; sorted by key, one record per key.
+//! `u16` tags ([`super::super::tags`], 0 for none) and the record; sorted by key, one record per key. An export
+//! can take such files back as inputs beside folders ([`merge_bytes`]), so a shipped list grows with new books.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
@@ -111,58 +112,103 @@ pub fn check_record(record: &[u8]) -> Option<Vec<(u8, [u8; 32])>> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Exported {
     pub written: usize,
-    /// Records of a key already taken (from an earlier folder or the book before the learned list).
+    /// Records of a key already taken (from an earlier input or the book before the learned list).
     pub duplicates: usize,
-    /// Records refused by [`check_record`].
+    /// Records refused by [`check_record`], and a recipes file's recipes of an unknown origin.
     pub refused: usize,
 }
 
-/// The file's bytes from the pipeline cache folders `dirs` (each a `cache-2/pipelines`): the records of their
-/// `known-pipelines.bin` and `learned-pipelines.bin`, each checked ([`check_record`]), one per key (the first
-/// met: the folders in order, the book before the learned list), with the tags their `pipeline-tags.txt` give the
-/// key, merged over the folders. Reads nothing else: not `known-shaders.bin`.
+/// What an export merges ([`merge_bytes`]).
+#[derive(Clone, Copy, Debug)]
+pub enum Input<'a> {
+    /// A pipeline cache folder (`cache-2/pipelines`): its book and learned list, with its `pipeline-tags.txt`.
+    Folder(&'a Path),
+    /// A recipes file written by an earlier export (`pipeline-recipes.bin`), the shipped one included.
+    Recipes(&'a [u8]),
+}
+
+/// The file's bytes from the pipeline cache folders `dirs` (each a `cache-2/pipelines`): [`merge_bytes`] of
+/// folders alone.
 pub fn export_bytes(dirs: &[&Path]) -> (Vec<u8>, Exported) {
+    let inputs: Vec<Input> = dirs.iter().map(|d| Input::Folder(d)).collect();
+    merge_bytes(&inputs).expect("a folder never fails to read")
+}
+
+/// The file's bytes from `inputs`, in order: the records of each folder's `known-pipelines.bin` and
+/// `learned-pipelines.bin` (the book before the learned list) and the recipes of each recipes file, each checked
+/// ([`check_record`]; a file's recipe of an unknown origin is refused too), one per key (the first met), keyed as
+/// [`read`] keys them (a masked twin under the key the game gives its variant, so the same pipeline from a book
+/// and from a file is one recipe), with the tags merged over every input: a folder's `pipeline-tags.txt`, a file's
+/// own tags. Reads nothing else: not `known-shaders.bin`. A recipes file that does not cut into recipes (its first
+/// bytes, a length cut short) is an error.
+pub fn merge_bytes(inputs: &[Input]) -> Result<(Vec<u8>, Exported), String> {
     let mut tags_of: HashMap<[u8; 16], u16> = HashMap::new();
-    for dir in dirs {
-        for (key, entry) in tags::parse(&std::fs::read_to_string(dir.join(tags::FILE)).unwrap_or_default()) {
-            *tags_of.entry(super::id_of(&key)).or_default() |= entry.tags;
+    for input in inputs {
+        if let Input::Folder(dir) = input {
+            for (key, entry) in tags::parse(&std::fs::read_to_string(dir.join(tags::FILE)).unwrap_or_default()) {
+                *tags_of.entry(super::id_of(&key)).or_default() |= entry.tags;
+            }
         }
     }
-    let mut all: BTreeMap<[u8; 16], (bool, Vec<u8>)> = BTreeMap::new();
+    let mut all: BTreeMap<[u8; 16], (bool, u16, Vec<u8>)> = BTreeMap::new();
     let mut counts = Exported::default();
-    for dir in dirs {
-        for (file, learned) in [(PIPELINES, false), (LEARNED, true)] {
-            walk_entries_read(&dir.join(file), |_, record| {
-                if check_record(record).is_none() {
-                    counts.refused += 1;
-                    return;
+    // `origin`: 0 the book, 1 learned in the game; a file's other origins are refused.
+    let mut take = |origin: u8, tags: u16, record: &[u8]| {
+        if origin > 1 || check_record(record).is_none() {
+            counts.refused += 1;
+            return;
+        }
+        let record = keyed_as_read(record);
+        let key = *record.first_chunk::<16>().expect("checked");
+        match all.entry(key) {
+            std::collections::btree_map::Entry::Occupied(mut o) => {
+                counts.duplicates += 1;
+                o.get_mut().1 |= tags;
+            }
+            std::collections::btree_map::Entry::Vacant(v) => {
+                v.insert((origin == 1, tags, record));
+            }
+        }
+    };
+    for input in inputs {
+        match input {
+            Input::Folder(dir) => {
+                for (file, origin) in [(PIPELINES, 0), (LEARNED, 1)] {
+                    walk_entries_read(&dir.join(file), |_, record| {
+                        let tags = record.first_chunk::<16>().and_then(|k| tags_of.get(k)).copied().unwrap_or(0);
+                        take(origin, tags, record);
+                    });
                 }
-                let key = *record.first_chunk::<16>().expect("checked");
-                match all.entry(key) {
-                    std::collections::btree_map::Entry::Occupied(_) => counts.duplicates += 1,
-                    std::collections::btree_map::Entry::Vacant(v) => {
-                        v.insert((learned, record.to_vec()));
-                    }
+            }
+            Input::Recipes(bytes) => {
+                for (origin, tags, record) in entries(bytes)? {
+                    take(origin, tags, record);
                 }
-            });
+            }
         }
     }
     let mut out = MAGIC.to_vec();
-    for (key, (learned, record)) in &all {
+    for (key, (learned, tags, record)) in &all {
         out.extend((3 + record.len() as u32).to_le_bytes());
         out.push(u8::from(*learned));
-        out.extend(tags_of.get(key).copied().unwrap_or(0).to_le_bytes());
+        out.extend((tags | tags_of.get(key).copied().unwrap_or(0)).to_le_bytes());
         out.extend(record);
     }
     counts.written = all.len();
-    (out, counts)
+    Ok((out, counts))
 }
 
-/// Writes [`export_bytes`] of `dirs` to `out`, after reading what is to be written back as a player's start would
-/// ([`read`]) and looking for the start of a shader container anywhere in it: either refuses the whole file.
+/// Writes [`export_bytes`] of `dirs` to `out`: [`export_inputs`] of folders alone.
 pub fn export(dirs: &[&Path], out: &Path) -> std::io::Result<Exported> {
-    let (bytes, counts) = export_bytes(dirs);
+    let inputs: Vec<Input> = dirs.iter().map(|d| Input::Folder(d)).collect();
+    export_inputs(&inputs, out)
+}
+
+/// Writes [`merge_bytes`] of `inputs` to `out`, after reading what is to be written back as a player's start would
+/// ([`read`]) and looking for the start of a shader container anywhere in it: either refuses the whole file.
+pub fn export_inputs(inputs: &[Input], out: &Path) -> std::io::Result<Exported> {
     let invalid = |why: String| std::io::Error::new(std::io::ErrorKind::InvalidData, why);
+    let (bytes, counts) = merge_bytes(inputs).map_err(invalid)?;
     let back = read(&bytes).map_err(invalid)?;
     if back.len() != counts.written {
         return Err(invalid("the file does not read back whole".into()));
@@ -179,6 +225,21 @@ pub fn export(dirs: &[&Path], out: &Path) -> std::io::Result<Exported> {
 
 /// The recipes of a file's bytes; the whole file is refused if any part of it is not a recipe.
 pub fn read(bytes: &[u8]) -> Result<Vec<Recipe>, String> {
+    let mut all = Vec::new();
+    for (origin, tags, record) in entries(bytes)? {
+        if origin > 1 {
+            return Err(format!("recipe {}: origin {origin}", all.len()));
+        }
+        let shaders = check_record(record).ok_or_else(|| format!("recipe {}: not a pipeline record", all.len()))?;
+        let record = keyed_as_read(record);
+        all.push(Recipe { key: *record.first_chunk::<16>().expect("checked"), learned: origin == 1, tags, record, shaders });
+    }
+    Ok(all)
+}
+
+/// A file's entries (origin, tags, record), cut by their lengths and nothing more checked; an error if the bytes
+/// do not cut into entries (its first bytes, a length or an entry cut short, an entry without its tags).
+fn entries(bytes: &[u8]) -> Result<Vec<(u8, u16, &[u8])>, String> {
     let mut rest = bytes.strip_prefix(MAGIC).ok_or("not a pipeline recipes file (its first bytes)")?;
     let mut all = Vec::new();
     while !rest.is_empty() {
@@ -188,27 +249,21 @@ pub fn read(bytes: &[u8]) -> Result<Vec<Recipe>, String> {
         rest = after;
         let (&origin, entry) = entry.split_first().ok_or("an empty recipe")?;
         let (tags, record) = entry.split_first_chunk::<2>().ok_or("a recipe without tags")?;
-        if origin > 1 {
-            return Err(format!("recipe {}: origin {origin}", all.len()));
-        }
-        let shaders = check_record(record).ok_or_else(|| format!("recipe {}: not a pipeline record", all.len()))?;
-        // Leonida (this base, A2): a masked twin (Mandy's record of a pipeline's masked variant, under her own key) is
-        // made as the quad mask variant of its pipeline, and keyed as the game keys that variant
-        // ([`quad_variant_key`]): the game finds it in the learned list instead of learning it again, and the
-        // precompile's mark is under the key a draw asks for (review A m1).
-        let mut record = record.to_vec();
-        if let Some(key) = quad_variant_key(&record) {
-            record[..16].copy_from_slice(&key);
-        }
-        all.push(Recipe {
-            key: *record.first_chunk::<16>().expect("checked"),
-            learned: origin == 1,
-            tags: u16::from_le_bytes(*tags),
-            record,
-            shaders,
-        });
+        all.push((origin, u16::from_le_bytes(*tags), record));
     }
     Ok(all)
+}
+
+/// A checked record under the key [`read`] gives it. Leonida (this base, A2): a masked twin (Mandy's record of a
+/// pipeline's masked variant, under her own key) is made as the quad mask variant of its pipeline, and keyed as the
+/// game keys that variant ([`quad_variant_key`]): the game finds it in the learned list instead of learning it
+/// again, and the precompile's mark is under the key a draw asks for (review A m1).
+fn keyed_as_read(record: &[u8]) -> Vec<u8> {
+    let mut record = record.to_vec();
+    if let Some(key) = quad_variant_key(&record) {
+        record[..16].copy_from_slice(&key);
+    }
+    record
 }
 
 /// Leonida (this base, A2): the key the game gives the quad mask variant a masked twin `record` is made as:
@@ -581,6 +636,77 @@ mod tests {
         let (bytes, counts) = export_bytes(&[dir.path()]);
         assert_eq!(counts, Exported { written: 1, duplicates: 0, refused: 1 });
         assert_eq!(read(&bytes).unwrap().len(), 1);
+    }
+
+    /// A recipes file and a folder give their union: the file's recipes and the folder's records, one per key (the
+    /// file's first, as given first), the tags of both merged; the masked twin in both is one recipe.
+    #[test]
+    fn a_recipes_file_and_a_folder_merge_into_their_union() {
+        let t = three();
+        let tag_line = |p: &Pending, tags: u16| format!("{} {tags:04x} 1 0 0\n", p.key());
+        let shipped = folder(
+            &[(&t.graphics, &t.g_shaders, Some(&t.g))],
+            &[(&t.masked, &t.m_shaders, Some(&t.g))],
+            &format!("{}\n{}", tags::HEADER, tag_line(&t.graphics, tags::RT_OFF)),
+        );
+        let (file, _) = export_bytes(&[shipped.path()]);
+        let books = folder(
+            &[(&t.graphics, &t.g_shaders, Some(&t.g)), (&t.compute, &t.c_shaders, None)],
+            &[(&t.masked, &t.m_shaders, Some(&t.g))],
+            &format!("{}\n{}", tags::HEADER, tag_line(&t.graphics, tags::RT_ON)),
+        );
+        let out = books.path().join(FILE);
+        let counts = export_inputs(&[Input::Recipes(&file), Input::Folder(books.path())], &out).unwrap();
+        assert_eq!(counts, Exported { written: 3, duplicates: 2, refused: 0 });
+        let back = read(&std::fs::read(&out).unwrap()).unwrap();
+        let mut keys: Vec<[u8; 16]> = [&t.graphics, &t.compute, &t.masked].iter().map(|p| hex(p.key())).collect();
+        keys.sort();
+        assert_eq!(back.iter().map(|r| r.key).collect::<Vec<_>>(), keys, "the union, once each");
+        let of = |p: &Pending| back.iter().find(|r| r.key == hex(p.key())).unwrap();
+        assert_eq!(of(&t.graphics).tags, tags::RT_OFF | tags::RT_ON);
+        assert!(of(&t.masked).learned);
+        assert!(!of(&t.compute).learned);
+    }
+
+    /// In a recipes file given to the export, a recipe whose record the check refuses, or of an unknown origin, is
+    /// left out and counted; a file that does not cut into recipes is an error.
+    #[test]
+    fn a_refused_recipe_of_a_file_is_counted() {
+        let t = three();
+        let (mut known, mut new) = (HashSet::new(), [Vec::new(), Vec::new()]);
+        encode(id_of(t.graphics.key()), &t.g_shaders, Some(&t.g), &mut known, &mut new, false);
+        let record = new[1][4..].to_vec();
+        let mut longer = record.clone();
+        longer.push(0);
+        let mut file = MAGIC.to_vec();
+        for (origin, record) in [(0u8, &longer), (2, &record), (0, &record)] {
+            file.extend((3 + record.len() as u32).to_le_bytes());
+            file.push(origin);
+            file.extend(0u16.to_le_bytes());
+            file.extend(record.as_slice());
+        }
+        assert!(read(&file).is_err(), "read refuses the whole file");
+        let (bytes, counts) = merge_bytes(&[Input::Recipes(&file)]).unwrap();
+        assert_eq!(counts, Exported { written: 1, duplicates: 0, refused: 2 });
+        assert_eq!(read(&bytes).unwrap()[0].key, hex(t.graphics.key()));
+        assert!(merge_bytes(&[Input::Recipes(&file[..file.len() - 1])]).is_err(), "cut short");
+        assert!(merge_bytes(&[Input::Recipes(&file[1..])]).is_err(), "its first bytes");
+    }
+
+    /// An exported file given back to the export alone gives the same bytes, and the same recipes.
+    #[test]
+    fn an_exported_file_reads_back_the_same() {
+        let t = three();
+        let ours = folder(
+            &[(&t.graphics, &t.g_shaders, Some(&t.g)), (&t.compute, &t.c_shaders, None)],
+            &[(&t.masked, &t.m_shaders, Some(&t.g))],
+            &format!("{}\n{} {:04x} 1 0 0\n", tags::HEADER, t.graphics.key(), tags::RT_ON),
+        );
+        let (first, _) = export_bytes(&[ours.path()]);
+        let (again, counts) = merge_bytes(&[Input::Recipes(&first)]).unwrap();
+        assert_eq!(counts, Exported { written: 3, duplicates: 0, refused: 0 });
+        assert_eq!(again, first);
+        assert_eq!(read(&again).unwrap(), read(&first).unwrap());
     }
 
     /// A file that is not wholly recipes is refused whole.
