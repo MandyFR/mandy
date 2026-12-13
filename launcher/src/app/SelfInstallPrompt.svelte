@@ -81,6 +81,11 @@
         <p class="error" role="alert">{selfInstall.error}</p>
       {/if}
       <div class="acts">
+        {#if selfInstall.canLater}
+          <Button variant="ghost" small disabled={selfInstall.installing} onclick={() => selfInstall.later()}>
+            {t('selfinstall.later')}
+          </Button>
+        {/if}
         <Button variant="ghost" small disabled={selfInstall.installing} onclick={() => void selfInstall.choose()}>
           {t('selfinstall.choose')}
         </Button>

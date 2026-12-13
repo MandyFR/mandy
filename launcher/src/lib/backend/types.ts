@@ -76,6 +76,11 @@ export interface SelfInstallStatus {
   drives?: SelfInstallDrive[]
   /** Under this many free bytes on the program's drive the box warns (without blocking). */
   lowSpaceBytes?: number
+  /**
+   * The exe already runs from its install folder without the program beside it (the standalone Mandy.exe saved straight
+   * into `C:\\Mandy`): the download goes into that folder (`currentDir`), pre-chosen.
+   */
+  inPlace?: boolean
 }
 
 export interface SelfInstallDrive {

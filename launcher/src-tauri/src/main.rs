@@ -501,6 +501,7 @@ fn self_install_status(config: &Config) -> selfinstall::Status {
         current_dir: PathBuf::new(),
         drives: Vec::new(),
         low_space_bytes: selfinstall::LOW_SPACE_BYTES,
+        in_place: false,
     };
     if cfg!(debug_assertions) {
         return skip();
@@ -567,8 +568,23 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
         selfinstall::Mode::Download => {
             let (_, sha256) = selfinstall::file_digest(&places.exe)?;
             let fetch = updater::HttpFetch(updater::http_client(std::time::Duration::from_secs(300))?);
-            selfinstall::download_release(&fetch, updater::CURRENT_VERSION, &target, &progress)?;
-            Some(selfinstall::Leftover::Standalone { exe: places.exe.clone(), sha256 })
+            // The running exe is the very mandy-launcher.exe the release puts there (a standalone saved under that
+            // name in its install folder): it moves aside first (Windows lets a running exe be renamed; the next
+            // start removes the .old), and comes back if the download fails. Nothing is then left to clean up.
+            let installed_exe = target.join(selfinstall::LAUNCHER_EXE);
+            let is_installed_exe = selfinstall::same_dir(&places.exe, &installed_exe);
+            let aside = places.exe.with_extension("exe.old");
+            if is_installed_exe {
+                let _ = fs::remove_file(&aside);
+                fs::rename(&places.exe, &aside).with_context(|| format!("Moving {} aside", places.exe.display()))?;
+            }
+            if let Err(error) = selfinstall::download_release(&fetch, updater::CURRENT_VERSION, &target, &progress) {
+                if is_installed_exe && !installed_exe.exists() {
+                    let _ = fs::rename(&aside, &places.exe);
+                }
+                return Err(error);
+            }
+            (!is_installed_exe).then(|| selfinstall::Leftover::Standalone { exe: places.exe.clone(), sha256 })
         }
     };
     let old_dir = (mode == selfinstall::Mode::Copy).then_some(status.current_dir.as_path());

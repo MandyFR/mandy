@@ -203,6 +203,7 @@
   "selfinstall.free": "{size} frei",
   "selfinstall.install": "Installieren",
   "selfinstall.installing": "Mandy wird installiert…",
+  "selfinstall.later": "Später",
   "selfinstall.leftover.body": "Mandy läuft jetzt aus seinem Installationsordner. Die alte Kopie in {path} kann von Hand gelöscht werden.",
   "selfinstall.leftover.title": "Die alte Kopie konnte nicht entfernt werden",
   "selfinstall.low_space": "Nur {size} frei auf diesem Laufwerk: Mandy braucht einige hundert MB. Installieren geht trotzdem.",
