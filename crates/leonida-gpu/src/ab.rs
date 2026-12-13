@@ -8,8 +8,8 @@
 //! `tools/measure/ab_phases.py` reads the phase lines. Left out of Mandy's: the counters line
 //! (this base has no running totals for those counters) and the hooks of other crates (none
 //! here). Ported from Mandy's tree, tag `avant-fork-0912`: `d3d12/crates/leonida-gpu/src/ab.rs`
-//! and `scripts/ab_cpu.py`. Only `LEONIDA_GUARD_HOT` (`watch::hot`) and `LEONIDA_ANTILAG2`
-//! (`antilag`) read their switch here; any other name labels phases while nothing switches.
+//! and `scripts/ab_cpu.py`. Only `LEONIDA_GUARD_HOT` (`watch::hot`), `LEONIDA_ANTILAG2`
+//! (`antilag`) and `LEONIDA_DLSS_NR` (`dlssnr`) read their switch here; any other name labels phases while nothing switches.
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
