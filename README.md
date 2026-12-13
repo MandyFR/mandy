@@ -14,7 +14,7 @@ This page describes **Mandy 2** (version 2.0.0 and later): the new launcher and 
   <a href="#the-launcher">The launcher</a> |
   <a href="#in-the-game">In the game</a> |
   <a href="#coming-from-the-earlier-launcher">Coming from the earlier launcher</a> |
-  <a href="#building-from-source">Building from source</a> |
+  <a href="#without-the-launcher">Without the launcher</a> |
   <a href="#contributing">Contributing</a> |
   <a href="#credits">Credits</a> |
   <a href="#license">License</a>
@@ -156,11 +156,47 @@ it is not updated any more. Then:
 - expect the shader preparation on the first start of version 2, as on any new install;
 - remove the earlier launcher from Windows' installed apps when you no longer need it.
 
-## Building from source
+## Without the launcher
 
-The runtime is a Cargo workspace (`crates/`, `apps/leonida`). From the repository root, with the toolchain of
-[`rust-toolchain.toml`](rust-toolchain.toml) (rustup installs it by itself) and Visual Studio 2022 Build Tools with
-*Desktop development with C++*:
+`leonida.exe` runs without the launcher. Without it you choose the folders yourself, nothing updates itself, and the
+NVIDIA, AMD and Intel files the launcher downloads (DLSS, FidelityFX, XeSS...) are not there unless you put them in
+place yourself ([docs/environment-variables.md](docs/environment-variables.md) names the folders, for example
+`LEONIDA_DLSS_PATH`).
+
+### Already built: the release archive
+
+1. Download **`mandy-win64.zip`** from the
+   [releases page](https://clearfieldswimming.com/leonida/mandy/releases/latest) and extract it into a folder of its
+   own. Besides the launcher it holds `leonida.exe`, `pipeline-recipes.bin` (the shipped pipeline list), the
+   `shader-replace` folder and Microsoft's Visual C++ runtime DLLs (`vcruntime140.dll`, `vcruntime140_1.dll`,
+   `msvcp140.dll`), which must stay beside `leonida.exe`. Without the launcher you can ignore `Mandy.exe` (or
+   `mandy-launcher.exe`).
+2. Prepare the shaders, once (this is the step the launcher runs before the first game; see above for its length):
+
+   ```powershell
+   .\leonida.exe first-start "D:\path\to\your\game\game_scarlett_master.exe"
+   ```
+
+   It translates the game's shaders and compiles every pipeline of `pipeline-recipes.bin`. If you skip it, `run`
+   does it by itself before the title whenever it is due.
+3. Start the game:
+
+   ```powershell
+   .\leonida.exe run "D:\path\to\your\game\game_scarlett_master.exe" --execute --console series-x
+   ```
+
+   `--console series-s` picks the lighter profile (the table under [What you need](#what-you-need)); `--` ends
+   `leonida.exe`'s options and passes what follows to the game, for example `-- -skipToIIS` to skip the intro
+   movies as the launcher's option does. Caches and saves go to `%LOCALAPPDATA%\leonida\cache` and
+   `%LOCALAPPDATA%\leonida\data` unless `LEONIDA_CACHE_DIR` and `LEONIDA_DATA_DIR` say otherwise; `leonida.exe
+   config` shows the folders in use. Every subcommand and switch: [docs/environment-variables.md](docs/environment-variables.md).
+
+### From source
+
+Take the **Source code** archive (zip or tar.gz) the releases page attaches to each release, or clone the repository.
+Those archives hold the repository's files only; the repository has no Git submodules, so nothing else needs
+fetching. With the toolchain of [`rust-toolchain.toml`](rust-toolchain.toml) (rustup installs it by itself) and
+Visual Studio 2022 Build Tools with *Desktop development with C++*, from the repository root:
 
 ```powershell
 git clone https://clearfieldswimming.com/leonida/mandy.git
@@ -168,9 +204,14 @@ cd mandy
 cargo build --release --locked -p leonida          # target\release\leonida.exe
 ```
 
-`cargo build --profile diag -p leonida --features diagnostics` builds the diagnostics variant (debug-level logs,
-frame capture). The launcher is a Tauri 2 app in [`launcher/`](launcher/) (Svelte front end, Rust back end in
-`launcher/src-tauri`, its own Cargo project), built with Node.js and pnpm:
+The build also compiles the replacement shaders of [`shaders/replace`](shaders/replace) into
+`target\shader-replace`, where `leonida.exe` finds them when it is run from the repository root, and the first start
+finds `pipeline-recipes.bin` at the root of the source tree it was built from. Then run `first-start` and `run` as
+above with `target\release\leonida.exe`. `cargo build --profile diag -p leonida --features diagnostics` builds the
+diagnostics variant (debug-level logs, frame capture).
+
+The launcher is a Tauri 2 app in [`launcher/`](launcher/) (Svelte front end, Rust back end in `launcher/src-tauri`,
+its own Cargo project), built with Node.js and pnpm:
 
 ```powershell
 cd launcher
@@ -178,12 +219,9 @@ pnpm install --frozen-lockfile
 pnpm tauri build                                   # launcher\src-tauri\target\release\Mandy.exe
 ```
 
-`pnpm dev:mock` runs the front end in a browser with a mock back end. `leonida.exe` needs `shader-replace\` (the
-replacement shaders, [`shaders/replace`](shaders/replace)) and `pipeline-recipes.bin` beside it, as in the release
-archive. Its subcommands and switches are listed in [docs/environment-variables.md](docs/environment-variables.md),
-the folders and the first start in [docs/setup-and-quickstart.md](docs/setup-and-quickstart.md), and how the pieces
-fit together in [docs/architecture.md](docs/architecture.md). The index of the documentation is
-[docs/README.md](docs/README.md).
+`pnpm dev:mock` runs its front end in a browser with a mock back end. The folders and the first start are described
+in [docs/setup-and-quickstart.md](docs/setup-and-quickstart.md), how the pieces fit together in
+[docs/architecture.md](docs/architecture.md), and the index of the documentation is [docs/README.md](docs/README.md).
 
 ## Contributing
 
