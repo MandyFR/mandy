@@ -1731,6 +1731,63 @@ describe('"(Not)" leaves before the game plays', () => {
   })
 })
 
+describe('the recommended settings line', () => {
+  const hint = () => screen.getByTestId('recommended-hint')
+  const nvidia8 = (): Partial<TestBackendOptions['commands']> => ({
+    hardwareInfo: () =>
+      Promise.resolve<Hardware>({
+        gpu: 'NVIDIA GeForce RTX 4070 Laptop GPU',
+        vramBytes: 8 * 2 ** 30,
+        logicalCores: 8,
+        os: 'Windows',
+        driver: '1',
+      }),
+  })
+
+  test('under the summary: a link that applies the whole advice, then "Recommended settings ✓"', async () => {
+    await start({ commands: nvidia8() as never })
+    expect(under()).toHaveTextContent(/^Series X · 1080p/)
+    const link = within(hint()).getByRole('button', { name: 'Apply the recommended settings' })
+    await userEvent.setup().click(link)
+    expect(await within(hint()).findByText('Recommended settings ✓')).toBeInTheDocument()
+    expect(stores.settings.config.launch.console).toBe('series-s')
+    expect(stores.settings.values).toMatchObject({
+      upscaler: 'dlss',
+      upscaler_mode: 'quality',
+      frame_generation: '2x',
+      frame_generator: 'dlss',
+      reflex: 'on',
+    })
+    expect(stores.settings.config.launch.useMfgUnlocker).not.toBe(true)
+    expect(under()).toHaveTextContent(/^Series S · 1080p · DLSS Quality · FG 2×/)
+  })
+
+  test('already as advised: only the discreet ✓ line, no link', async () => {
+    await start({
+      commands: {
+        ...nvidia8(),
+        loadSettings: async () => ({
+          upscaler: 'dlss',
+          upscaler_mode: 'quality',
+          frame_generation: '2x',
+          frame_generator: 'dlss',
+          reflex: 'on',
+        }),
+      } as never,
+    })
+    stores.settings.setLaunch('console', 'series-s')
+    expect(await within(hint()).findByText('Recommended settings ✓')).toBeInTheDocument()
+    expect(within(hint()).queryByRole('button')).not.toBeInTheDocument()
+  })
+
+  test('not while the game plays', async () => {
+    const t = await start({ commands: nvidia8() as never })
+    expect(hint()).toBeInTheDocument()
+    await toPlaying(t)
+    expect(screen.queryByTestId('recommended-hint')).not.toBeInTheDocument()
+  })
+})
+
 describe('the session time', () => {
   const fake = () => vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] })
   /**

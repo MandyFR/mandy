@@ -1,7 +1,7 @@
 <script lang="ts">
   import { formatCount, formatLeft } from '../../lib/i18n/format'
   import { t, type MessageId } from '../../lib/i18n/index.svelte'
-  import { compileFraction, mmss, quickSummary } from '../../lib/state/playView'
+  import { compileFraction, isSummaryScreen, mmss, quickSummary } from '../../lib/state/playView'
   import type { PlayScreen } from '../../lib/state/playScreen'
   import type { RunState } from '../../lib/state/run'
   import type { Config, Values } from '../../lib/backend/types'
@@ -35,14 +35,7 @@
     oncancel: () => void
   } = $props()
 
-  const summarised = $derived(
-    screen === 'ready' ||
-      screen === 'update-ready' ||
-      screen === 'failed' ||
-      screen === 'first-start' ||
-      screen === 'new-driver' ||
-      screen === 'may-compile',
-  )
+  const summarised = $derived(isSummaryScreen(screen))
   const compiling = $derived(screen === 'compiling-shaders' || screen === 'compiling-pipelines')
 
   /** A text with one number made bold: the id's text is cut where the number goes. */

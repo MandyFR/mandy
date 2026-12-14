@@ -1,18 +1,12 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import { t } from '../../lib/i18n/index.svelte'
-  import { getFieldDimState, isNvidiaOrUnknown, settingValue } from '../../lib/settings/rules'
+  import { getFieldDimState, settingValue } from '../../lib/settings/rules'
   import { messageOf } from '../../lib/util'
   import { useStores } from '../../lib/state/context'
   import Button from '../../lib/ui/Button.svelte'
-  import { useTouch } from './saveContext'
 
-  const { hardware, runtimes, settings, commands, notices } = useStores()
-  const touch = useTouch()
-
-  const gpu = $derived(hardware.current?.gpu ?? null)
-  // As the legacy `isNvidiaGpu`: an NVIDIA card by its name. A card whose name is not known yet gets the FSR setup.
-  const nvidia = $derived(gpu !== null && gpu !== '' && isNvidiaOrUnknown(hardware.current))
+  const { runtimes, settings, commands, notices } = useStores()
 
   // The legacy "runtime callout": a setting that needs a package which is not installed says so, with the way to get it.
   onMount(() => {
@@ -43,38 +37,7 @@
       notices.push({ tone: 'error', title: t('settings.upscaling.runtime.licence_failed'), body: messageOf(error) })
     }
   }
-
-  /**
-   * The legacy `applyBestPreset`, on a click only: DLSS Quality, DLSS frame generation 2× and Reflex on NVIDIA; FSR
-   * Quality and FSR frame generation 2× elsewhere. The MFG Unlocker stays as the player set it (its own row in Settings):
-   * it serves RTX 20 and 30 cards only, and turning it off later must not take the frame generation with it.
-   */
-  function apply(): void {
-    if (nvidia) {
-      settings.setValue('upscaler', 'dlss')
-      settings.setValue('upscaler_mode', 'quality')
-      settings.setValue('frame_generation', '2x')
-      settings.setValue('frame_generator', 'dlss')
-      settings.setValue('reflex', 'on')
-    } else {
-      settings.setValue('upscaler', 'fsr')
-      settings.setValue('upscaler_mode', 'quality')
-      settings.setValue('frame_generation', '2x')
-      settings.setValue('frame_generator', 'fsr')
-    }
-    touch()
-  }
 </script>
-
-<div class="callout" role="note">
-  <span>
-    <b>{t('settings.upscaling.callout.lead', { gpu: gpu ?? t('settings.upscaling.callout.this_pc') })}</b>
-    <span>{nvidia ? t('settings.upscaling.callout.body') : t('settings.upscaling.callout.body_fsr')}</span>
-  </span>
-  <span class="acts">
-    <Button variant="primary" small onclick={apply}>{t('settings.apply')}</Button>
-  </span>
-</div>
 
 {#if int8Missing}
   {@const name = t('settings.upscaling.runtime.int8')}
@@ -129,10 +92,6 @@
     box-shadow: inset 0 0 0 1px var(--line);
     font-size: var(--fs-control);
     color: var(--mute);
-  }
-  b {
-    color: var(--fg);
-    font-weight: var(--fw-label);
   }
   .acts {
     display: flex;

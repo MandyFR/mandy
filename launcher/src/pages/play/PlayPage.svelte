@@ -4,7 +4,14 @@
   import { useNavigate, useStores } from '../../lib/state/context'
   import { gameRecommendation } from '../../lib/state/gameRecommendation'
   import type { PlayScreen } from '../../lib/state/playScreen'
-  import { compileFraction, compileSteps, headlineId, notOpacity, shownRun } from '../../lib/state/playView'
+  import {
+    compileFraction,
+    compileSteps,
+    headlineId,
+    isSummaryScreen,
+    notOpacity,
+    shownRun,
+  } from '../../lib/state/playView'
   import { takeFirstSetupVisit } from '../../lib/state/setupSeen'
   import { setupIssues } from '../../lib/state/setupView'
   import PlayButton from '../../lib/ui/PlayButton.svelte'
@@ -16,6 +23,7 @@
   import { portal } from './portal'
   import QuickSettings from './QuickSettings.svelte'
   import RecommendCard from './RecommendCard.svelte'
+  import RecommendedHint from './RecommendedHint.svelte'
   import StatusLine from './StatusLine.svelte'
   import UnderLine from './UnderLine.svelte'
 
@@ -189,6 +197,9 @@
         onchange={() => (drawerOpen = true)}
         oncancel={() => void run.stop()}
       />
+      {#if isSummaryScreen(screen) && !installing}
+        <RecommendedHint waits={run.active || stores.profileActive.current || recommend.busy} />
+      {/if}
     </div>
   {/if}
 
