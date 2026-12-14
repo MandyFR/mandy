@@ -179,7 +179,8 @@ Five pages, in the order of the top bar:
 
 - **F1** (or on a pad View + Menu, or LB + RB + View; on a PlayStation pad Create + Options, or L1 + R1 + Create, Create
   being Share on a DualShock 4): the settings menu, over the game. Its *Keys* tab lists every key, and a key is changed
-  there.
+  there. View pressed alone reaches the game about 0.1 s late, the time for Menu (or LB + RB) to join it, then
+  stays down for as long as it is held; pressed first, it no longer opens the map behind the menu.
 - **F3**: the frame rate, then the full panel (frame times, memory, the upscaler and frame generation in use), then
   nothing.
 - **F4** (or on a pad LB + RB held, then Menu held about 0.4 s; L1 + R1, then Options held on a PlayStation pad):
