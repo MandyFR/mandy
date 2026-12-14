@@ -316,6 +316,26 @@ fn game_language(config: &Config, data_dir: &Path) -> Option<&'static str> {
     (!chosen_in_game).then_some(language)
 }
 
+/// What PLAY says to the game for the output size: LEONIDA_RESOLUTION, or nothing. settings.ini's `resolution` is the one
+/// place the size is kept: the launcher's row writes it there (`SettingsStore.setLaunch`), the game's F1 menu too, and
+/// the row follows the file after a run. The variable is not passed while the file has the line, as it would win over
+/// the file and lock the F1 row: the F1 choice would be lost at the next start. A file without it (written before the
+/// launcher kept the size there) gets the launcher's choice once; the variable carries it only when that cannot be
+/// written (`writes` false, or the write failed).
+fn launch_resolution<'a>(config: &'a Config, data_dir: &Path, writes: bool) -> Option<&'a str> {
+    let wanted = config.launch.resolution.as_str();
+    if wanted == DEFAULT
+        || settings::load(data_dir).is_ok_and(|values| values.contains_key("resolution"))
+    {
+        return None;
+    }
+    let kept = writes
+        && settings::save(data_dir, &Values::from([("resolution".into(), wanted.into())]))
+            .inspect_err(|error| eprintln!("could not keep the resolution in settings.ini: {error:#}"))
+            .is_ok();
+    (!kept).then_some(wanted)
+}
+
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
     let mut child = prepare_env(config, root, kind)?;
     if kind != Kind::Play {
@@ -473,9 +493,9 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
         // for an RTX 20/30 otherwise. (Left unset when it is on but not found: the game reports that.)
         child.env("LEONIDA_MFG_UNLOCKER", "0");
     }
-    if launch.resolution != DEFAULT {
+    if let Some(size) = launch_resolution(config, &data, writes) {
         let resolution = SETTINGS.iter().find(|def| def.key == "resolution").unwrap();
-        child.env(resolution.env.unwrap(), &launch.resolution);
+        child.env(resolution.env.unwrap(), size);
     }
     if launch.dlss_preset != DEFAULT {
         child.env("LEONIDA_DLSS_PRESET", &launch.dlss_preset);
@@ -3071,6 +3091,48 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             .get_envs()
             .find(|(key, _)| key.to_str() == Some(name))
             .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+    }
+
+    /// The output size chosen in the game's F1 menu survives the next PLAY: F1 writes settings.ini's `resolution` (as
+    /// `leonida_hle::settings::file::File::set` does), the launcher's row reads it back from there, and PLAY no longer
+    /// passes LEONIDA_RESOLUTION, which would win over the file and lock the F1 row. An older file without the line gets
+    /// the launcher's choice once, so the game still starts at it.
+    #[test]
+    fn an_f1_resolution_survives_the_next_play_and_shows_in_the_launcher() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut config, root) = play_config(temp.path());
+        let data = config.paths.data_dir.clone();
+        let ini = settings::path(&data);
+
+        // Nothing chosen anywhere: nothing passed, nothing written.
+        assert_eq!(passed(&config, &root, "LEONIDA_RESOLUTION"), None);
+        assert!(!ini.exists());
+
+        // A launcher config from before the size was kept in settings.ini: PLAY writes it there and passes no variable.
+        config.launch.resolution = "2560x1440".into();
+        assert_eq!(passed(&config, &root, "LEONIDA_RESOLUTION"), None);
+        assert_eq!(settings::load(&data).unwrap()["resolution"], "2560x1440");
+        // The question run (recommend, fg-tools) writes nothing: the variable carries it there.
+        fs::remove_file(&ini).unwrap();
+        let question = question_env(&config, &root).unwrap();
+        assert_eq!(env_value(&question, "LEONIDA_RESOLUTION").as_deref(), Some("2560x1440"));
+        assert!(!ini.exists());
+        assert_eq!(passed(&config, &root, "LEONIDA_RESOLUTION"), None);
+
+        // In the game, F1 picks 1920x1080 and writes it at once (the game's own line, its section kept).
+        let text = fs::read_to_string(&ini).unwrap().replace("2560x1440", "1920x1080");
+        fs::write(&ini, text).unwrap();
+        // The run ends: the launcher reads settings.ini again (`SettingsStore.loadValues`), its row follows the file.
+        assert_eq!(settings::load(&data).unwrap()["resolution"], "1920x1080");
+        // Next PLAY, even before the row caught up: the F1 choice is not overridden, the game reads it from the file.
+        assert_eq!(passed(&config, &root, "LEONIDA_RESOLUTION"), None);
+        assert_eq!(settings::load(&data).unwrap()["resolution"], "1920x1080");
+
+        // F1 back to the title's own size: `default` stays written, and the launcher's older choice does not come back.
+        let text = fs::read_to_string(&ini).unwrap().replace("1920x1080", "default");
+        fs::write(&ini, text).unwrap();
+        assert_eq!(passed(&config, &root, "LEONIDA_RESOLUTION"), None);
+        assert_eq!(settings::load(&data).unwrap()["resolution"], DEFAULT);
     }
 
     #[test]

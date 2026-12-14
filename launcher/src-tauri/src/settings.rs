@@ -38,7 +38,9 @@ struct Key {
     page: Page,
     label: &'static str,
     choices: &'static [title::Choice],
-    /// Given at the launch by its variable, never written into `settings.ini` (`Setting::at_launch`).
+    /// Its launcher row is a launch option of the launcher's config (`launch.resolution`, `Setting::at_launch`), and
+    /// `settings.ini` keeps it too, the one place the game's F1 menu and the launcher both read and write: an explicit
+    /// `default` stays written (read back as `default`), so a file without the line is one no side wrote it in yet.
     at_launch: bool,
 }
 
@@ -104,6 +106,15 @@ fn parse_value(def: &Key, value: &str) -> Option<&'static str> {
     if value.eq_ignore_ascii_case(DEFAULT) {
         return Some(DEFAULT);
     }
+    // The output size's shorthands, as the game reads them (`leonida_hle::settings::output_size_alias`).
+    let value = match value.to_ascii_lowercase().as_str() {
+        "4k" | "2160p" if def.at_launch => "3840x2160",
+        "1440p" if def.at_launch => "2560x1440",
+        "1080p" if def.at_launch => "1920x1080",
+        "936p" if def.at_launch => "1664x936",
+        "720p" if def.at_launch => "1280x720",
+        _ => value,
+    };
     def.choices
         .iter()
         .find(|choice| choice.text.eq_ignore_ascii_case(value))
@@ -123,10 +134,10 @@ fn parse(text: &str) -> Values {
         .lines()
         .filter_map(entry)
     {
-        if let Some(def) = keys().find(|def| !def.at_launch && def.key == key)
+        if let Some(def) = keys().find(|def| def.key == key)
             && let Some(value) = parse_value(&def, value)
         {
-            if value == DEFAULT {
+            if value == DEFAULT && !def.at_launch {
                 values.remove(key);
             } else {
                 values.insert(key.into(), value.into());
@@ -185,7 +196,6 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
         let def = defs
             .get(key.as_str())
             .with_context(|| format!("Unknown setting {key}"))?;
-        ensure!(!def.at_launch, "{key} is a launch setting");
         ensure!(
             value == DEFAULT || def.choices.iter().any(|choice| choice.text == value),
             "Invalid value for {}",
@@ -232,7 +242,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
         };
 
         if let Some(new) = changes.get(key) {
-            if new != DEFAULT && last.get(key) == Some(&i) {
+            if (new != DEFAULT || def.at_launch) && last.get(key) == Some(&i) {
                 let (prefix, value) = line.split_once('=').unwrap();
                 let after_indent = value.trim_start();
                 let whitespace = &value[..value.len() - after_indent.len()];
@@ -250,10 +260,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
             } else if let Some(comment) = comment_only(line) {
                 out.push(comment);
             }
-        } else if def.at_launch
-            || explicit_defaults.contains(key)
-            || value.eq_ignore_ascii_case(DEFAULT)
-        {
+        } else if !def.at_launch && (explicit_defaults.contains(key) || value.eq_ignore_ascii_case(DEFAULT)) {
             if let Some(comment) = comment_only(line) {
                 out.push(comment);
             }
@@ -266,7 +273,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
         let additions: Vec<_> = keys()
             .filter_map(|def| {
                 let value = changes.get(def.key)?;
-                (def.page == page && value != DEFAULT && !written.contains(def.key))
+                (def.page == page && (value != DEFAULT || def.at_launch) && !written.contains(def.key))
                     .then(|| format!("{} = {value}", def.key))
             })
             .collect();
@@ -347,7 +354,9 @@ mod tests {
         assert_eq!(loaded["water_quality"], "high");
         assert_eq!(loaded["frame_rate"], "30");
         assert_eq!(loaded, load(temp.path()).unwrap());
-        assert!(!updated.contains("resolution ="));
+        // The output size the game's F1 menu wrote stays, with its comment, and is read.
+        assert!(updated.contains("resolution = 1280x720 ; launch only"), "{updated:?}");
+        assert_eq!(loaded["resolution"], "1280x720");
         assert!(!updated.contains(" = default"));
         assert_eq!(rewrite(&updated, &edits).unwrap(), updated);
     }
@@ -403,9 +412,38 @@ mod tests {
         assert!(choices.contains(&"off") && choices.contains(&"on"), "{choices:?}");
     }
 
+    /// The output size is one line of settings.ini that the game's F1 menu and the launcher both write: F1's choice is
+    /// read back (the launcher's row then shows it), another setting written by the launcher leaves it, the launcher's
+    /// own choice replaces it, and `default` stays written so it is told from a file no side wrote it in yet.
     #[test]
-    fn the_output_size_is_never_written_into_settings_ini() {
-        // The output size goes at the launch, by its variable (at_launch): a rewrite asked for it is refused.
-        assert!(rewrite("", &Values::from([("resolution".into(), "1920x1080".into())])).is_err());
+    fn the_output_size_is_shared_with_f1_in_settings_ini() {
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(load(temp.path()).unwrap().get("resolution"), None);
+
+        // As the game's F1 menu writes it (`settings::file::File::set`): under [picture], at once.
+        atomic_write(&path(temp.path()), b"[picture]\nframe_rate = 60\nresolution = 2560x1440\n").unwrap();
+        assert_eq!(load(temp.path()).unwrap()["resolution"], "2560x1440");
+        let other = save(temp.path(), &Values::from([("frame_rate".into(), "30".into())])).unwrap();
+        assert_eq!(other["resolution"], "2560x1440");
+        let text = fs::read_to_string(path(temp.path())).unwrap();
+        assert!(text.contains("resolution = 2560x1440"), "{text:?}");
+
+        let mine = save(temp.path(), &Values::from([("resolution".into(), "1920x1080".into())])).unwrap();
+        assert_eq!(mine["resolution"], "1920x1080");
+        let text = fs::read_to_string(path(temp.path())).unwrap();
+        assert_eq!(text.matches("resolution").count(), 1, "{text:?}");
+
+        let default = save(temp.path(), &Values::from([("resolution".into(), DEFAULT.into())])).unwrap();
+        assert_eq!(default["resolution"], DEFAULT);
+        let text = fs::read_to_string(path(temp.path())).unwrap();
+        assert!(text.contains("resolution = default"), "{text:?}");
+        assert_eq!(rewrite(&text, &Values::new()).unwrap(), text);
+
+        // F1's own `default`; a size written by hand as the game also reads it.
+        assert_eq!(parse("[picture]\nresolution = default\n")["resolution"], DEFAULT);
+        assert_eq!(parse("resolution = 1440p\n")["resolution"], "2560x1440");
+        assert_eq!(parse("resolution = 4K\n")["resolution"], "3840x2160");
+        assert_eq!(parse("resolution = 1920x1080\nresolution = 1280x720\n")["resolution"], "1280x720");
+        assert!(rewrite("", &Values::from([("resolution".into(), "800x600".into())])).is_err());
     }
 }
