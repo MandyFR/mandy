@@ -374,6 +374,10 @@ players who tested it and sent us their reports, and to the projects listed belo
   (`keeps_shown`, `LEONIDA_MIPS_KEEP_COMPLETE`, `crates/leonida-gpu/src/mips.rs`).
   The submission passing its turn to trim the kept mip textures while their lock is held, after its #947
   (`trim_store_for_submission`, `LEONIDA_MIPS_TRIM_TRY`, `crates/leonida-gpu/src/mips.rs`).
+  Its `60e4ffd` (v0.7.2, GPL-3.0-or-later) is the source of the lists' constant buffers on the card shared in one
+  reserve of at most 32 MiB, taken back once the list's submissions have run (`CardConstPool`, here `Reserve` and
+  `ListConstants`, `LEONIDA_CONST_POOL`, off by default, `crates/leonida-gpu/src/constpool.rs`). Written here: the
+  one buffer size kept as before, the switch and the counts' log line.
   while the card is past its target, the switch and the log line. Its `f66e98a` (v0.6.0), `ad61e45` (v0.7.0) and
   `0585b40` (v0.7.1), GPL-3.0-or-later, are the source of the alias pool's formats kept apart (on by default since
   2.0.5, `crates/leonida-gpu/src/poolheap.rs`): the shoreline's RGBA32F and R11G11B10 pair kept apart where it

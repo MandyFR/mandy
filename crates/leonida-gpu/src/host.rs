@@ -3739,8 +3739,10 @@ pub(crate) struct HostList {
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
     /// A device-local buffer constant buffer views of the list read, filled by copies on the card ([`HostList::card_constants`]):
     /// the buffer, the bytes used, and whether it is in the constant buffer
-    /// state (it decays to the common state when a submission has run).
-    card_constants: Mutex<Option<(ID3D12Resource, u64, bool)>>,
+    /// state (it decays to the common state when a submission has run). Its
+    /// own for the list's life, or from a reserve every list shares
+    /// (`crate::constpool`, `LEONIDA_CONST_POOL`).
+    card_constants: Mutex<crate::constpool::ListConstants>,
     /// What those copies read: the host copy (its pointer) and the title
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
@@ -12651,11 +12653,9 @@ impl HostList {
         self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
-        if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            // Every submission of the list has run: the buffer is free, and
-            // in the common state again.
-            (c.1, c.2) = (0, false);
-        }
+        // Every submission of the list has run: the buffer is free, and in
+        // the common state again (back to the shared reserve with it on).
+        self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).ran();
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pix_depth.store(0, Ordering::Relaxed);
         {
@@ -13286,21 +13286,23 @@ impl HostList {
         address: u64,
         len: u64,
     ) -> Option<(ID3D12Resource, u64)> {
-        const SIZE: u64 = 1 << 20;
+        const SIZE: u64 = crate::constpool::BLOCK;
         let host = host()?;
         let offset = shadow.offset_in(address)?;
         if len == 0 || shadow.left(address) < len {
             return None;
         }
         let room = len.next_multiple_of(256);
-        let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
-        if c.is_none() {
-            let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
-            name(&buffer, || "list constants on the card".into());
-            *c = Some((buffer, 0, false));
-        }
-        let (buffer, used, readable) = c.as_mut()?;
-        let buffer: &ID3D12Resource = buffer;
+        let mut guard = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
+        let c = &mut *guard;
+        let buffer = c
+            .buffer(|| {
+                let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
+                name(&buffer, || "list constants on the card".into());
+                Some(buffer)
+            })?
+            .clone();
+        let (used, readable) = (&mut c.used, &mut c.readable);
         if *used + room > SIZE {
             return None;
         }
@@ -13315,22 +13317,22 @@ impl HostList {
         // them (checked above).
         unsafe {
             if *readable {
-                self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                self.list.ResourceBarrier(&[transition(&buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
             // What shaders of this list wrote to the copy before, first.
             self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                 ..Default::default()
             }]);
-            self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
-            self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
+            self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
+            self.list.ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             *readable = true;
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
                 std::ptr::from_ref(shadow) as usize,
                 address as usize,
                 (address + len) as usize,
             ));
-            Some((buffer.clone(), at))
+            Some((buffer, at))
         }
     }
 

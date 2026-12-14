@@ -34,6 +34,7 @@ mod made;
 mod heaps;
 mod sparse;
 pub mod cardmem;
+mod constpool;
 mod hostmem;
 mod poolheap;
 mod ownedslab;

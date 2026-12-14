@@ -213,6 +213,15 @@ pub fn mips_read_pool() -> bool {
     env_asked(&ON, "LEONIDA_MIPS_READ_POOL", "mip read buffers kept and reused")
 }
 
+/// Whether the lists' constant buffers on the card come from one reserve
+/// shared by every list and go back to it when the list's submissions have
+/// run, instead of staying with the list for its whole life
+/// (`LEONIDA_CONST_POOL`, `crate::constpool`; off by default until measured).
+pub(crate) fn const_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_CONST_POOL", "list constant buffers on the card shared in one reserve")
+}
+
 /// Whether the logs of ended views and of host copy changes keep 262,144
 /// entries each instead of 16,384 and 4,096, read by direct index
 /// (`LEONIDA_STREAM_HISTORY`, `crate::descriptor::history_window`; on by
