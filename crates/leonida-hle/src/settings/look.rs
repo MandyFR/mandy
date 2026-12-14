@@ -985,9 +985,11 @@ fn value_of(opt: &super::Opt) -> Option<f64> {
     }
 }
 
-/// The output size chosen (at the next start), else the console's default.
+/// The output size chosen (at the next start), else the automatic one for
+/// the monitor, else the console's default.
 fn output_size(s: &State) -> (u32, u32) {
-    match opt_of(s, "resolution").and_then(value_of) {
+    let opt = opt_of(s, "resolution");
+    match opt.and_then(value_of).or_else(|| opt.and_then(|o| o.auto)) {
         Some(v) => leonida_game::settings::size_of(v),
         None if crate::console::current() == crate::console::Console::SeriesS => (1920, 1080),
         None => (3840, 2160),

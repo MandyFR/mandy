@@ -61,6 +61,10 @@ struct Opt {
     /// The environment's value, when a variable fixes the option: its text
     /// and the number.
     env: Option<(String, f64)>,
+    /// The output size's automatic value, what `default` gives it
+    /// ([`auto_output`]); `None` for the other options and where the
+    /// monitor is not known.
+    auto: Option<f64>,
 }
 
 impl Opt {
@@ -70,6 +74,7 @@ impl Opt {
             .as_ref()
             .map(|e| e.1)
             .or_else(|| self.running.map(|i| self.def.choices[i].value))
+            .or(self.auto)
     }
 
     /// When a change takes effect in this run. One of the layer's own
@@ -98,6 +103,7 @@ impl Opt {
     fn text(&self, pick: Pick) -> String {
         match pick {
             Some(i) => self.def.choices[i].text.to_owned(),
+            None if let Some(v) = self.auto => format!("default (auto {})", self.number(v)),
             None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
             None => match self.title {
                 Some(v) => format!("title ({})", self.number(v)),
@@ -110,6 +116,9 @@ impl Opt {
     fn display_text(&self, pick: Pick) -> String {
         match pick {
             Some(i) => display_choice(self.def.target, self.def.choices[i].text),
+            None if let Some(v) = self.auto => {
+                format!("{} ({})", display_choice(self.def.target, "auto"), self.number(v))
+            }
             None if let Some(ours) = self.def.target.layer_default() => {
                 let default_word = leonida_core::i18n::text("menu.value.default");
                 let ours_label = match self.def.target {
@@ -604,29 +613,36 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::rename(&new, path)
 }
 
-/// Reads the settings file at `path`, writing it with its defaults first
-/// if there is none, and says in the log what it changes. Call before the
-/// title runs.
-/// Returns the explicitly requested output resolution `(width, height)` from
-/// `LEONIDA_RESOLUTION` or `settings.ini`, or `None` when left at default.
+/// The output resolution `(width, height)` this run puts into the title:
+/// `LEONIDA_RESOLUTION`'s, `settings.ini`'s, or at `default` the automatic
+/// one for the monitor ([`auto_output`]); `None` when it is left to the
+/// title (`default` with no monitor known, or one below every listed size).
 pub fn requested_resolution() -> Option<(u32, u32)> {
     let guard = state();
     let s = guard.as_ref()?;
-    for o in &s.opts {
-        if matches!(o.def.target, Target::OutputSize { .. }) {
-            let val = o
-                .env
-                .as_ref()
-                .map(|(_, v)| *v)
-                .or_else(|| o.running.map(|i| o.def.choices[i].value));
-            if let Some(v) = val {
-                return Some(size_of(v));
-            }
-        }
-    }
-    None
+    s.opts
+        .iter()
+        .find(|o| matches!(o.def.target, Target::OutputSize { .. }))
+        .and_then(Opt::written)
+        .map(size_of)
 }
 
+/// The output size `resolution` at `default` takes this run, as a choice's
+/// number, and the monitor it is for: the primary display (where the
+/// layer's window opens), by `leonida_game::settings::auto_output_size`,
+/// at most 1440p's pixels on the Series S console. `None` where the
+/// monitor is not known or no listed size fits it.
+fn auto_output() -> Option<(f64, (u32, u32))> {
+    let monitor = leonida_gpu::hwinfo::primary_display_size()?;
+    let max = (crate::console::current() == crate::console::Console::SeriesS)
+        .then_some(leonida_game::settings::SERIES_S_AUTO_PIXELS);
+    let (w, h) = leonida_game::settings::auto_output_size(monitor, max)?;
+    Some((size(w, h), monitor))
+}
+
+/// Reads the settings file at `path`, writing it with its defaults first
+/// if there is none, and says in the log what it changes. Call before the
+/// title runs.
 pub fn load(path: PathBuf) {
     let text = match read_text(&path) {
         Ok(text) => text,
@@ -675,8 +691,16 @@ pub fn load(path: PathBuf) {
             queued: None,
             title: None,
             env: env(def),
+            auto: None,
         })
         .collect();
+    // What `default` gives the output size: worked out whatever the file
+    // says, so the menu's `default` row names it, and used only while
+    // neither the environment nor the file gives a size.
+    let auto = auto_output();
+    if let Some(o) = opts.iter_mut().find(|o| matches!(o.def.target, Target::OutputSize { .. })) {
+        o.auto = auto.map(|(v, _)| v);
+    }
     for line in file.strays() {
         tracing::warn!(
             "settings: {} line {line}: not a `key = value` line, ignored",
@@ -752,10 +776,14 @@ pub fn load(path: PathBuf) {
             let (width, height) = size_of(value);
             leonida_gpu::set_present_size(width, height);
         }
-        let given = match (&o.env, o.running) {
-            (Some((_, v)), _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
-            (None, Some(i)) => format!("{} from {}", o.def.choices[i].text, path.display()),
-            (None, None) => "the title's own, its saved setting".to_owned(),
+        let given = match (&o.env, o.running, auto) {
+            (Some((_, v)), _, _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
+            (None, Some(i), _) => format!("{} from {}", o.def.choices[i].text, path.display()),
+            (None, None, Some((v, (mw, mh)))) => {
+                tracing::info!("resolution auto: {} for a {mw}x{mh} monitor", o.number(v));
+                format!("{}, auto for a {mw}x{mh} monitor (resolution = default)", o.number(v))
+            }
+            (None, None, None) => "the title's own, its saved setting (no monitor size for auto)".to_owned(),
         };
         println!("resolution     the title's output size this run: {given}");
     }
@@ -1367,6 +1395,7 @@ mod tests {
                     queued: None,
                     title: None,
                     env: None,
+                    auto: None,
                 }],
                 menu: menu::Menu::default(),
                 manager: None,
