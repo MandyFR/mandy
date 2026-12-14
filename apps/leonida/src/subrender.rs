@@ -620,9 +620,31 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 }
 
 /// The recording threads to run, if more than the build's: what
-/// `LEONIDA_SUBRENDER_WORKERS` asks for, else `most`.
+/// `LEONIDA_SUBRENDER_WORKERS` asks for, else `most`; with
+/// `LEONIDA_SUBRENDER_BY_CORES` on, no more than [`by_cores`] gives for the
+/// processors the title's threads run on. Says the choice in one line.
 fn asked(most: usize) -> Option<usize> {
-    let Ok(text) = std::env::var("LEONIDA_SUBRENDER_WORKERS") else {
+    let text = std::env::var("LEONIDA_SUBRENDER_WORKERS").ok();
+    let wanted = wanted(text.as_deref(), most);
+    let on = leonida_core::switch::on("LEONIDA_SUBRENDER_BY_CORES");
+    let logical = leonida_hle::modules::placement::effective_frame_threads();
+    let chosen = capped(wanted, on.then_some(logical), most);
+    tracing::info!(
+        threads = chosen.unwrap_or(BUILT),
+        asked = text.as_deref().map_or("unset", str::trim),
+        by_cores = on,
+        frame_processors = logical,
+        "recording threads: chosen ({}; LEONIDA_SUBRENDER_BY_CORES={})",
+        if on { "at most half the title's processors, 6 to 8" } else { "as asked" },
+        u8::from(on),
+    );
+    chosen
+}
+
+/// What `LEONIDA_SUBRENDER_WORKERS` (`text`) asks for: `None` for the
+/// title's own [`BUILT`], `most` when unset.
+fn wanted(text: Option<&str>, most: usize) -> Option<usize> {
+    let Some(text) = text else {
         return (most > BUILT).then_some(most);
     };
     match text.trim().parse::<usize>() {
@@ -632,6 +654,67 @@ fn asked(most: usize) -> Option<usize> {
             tracing::warn!("recording threads: LEONIDA_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
             None
         }
+    }
+}
+
+/// The recording threads for `logical` processors of the title's: half of
+/// them, at least one more than the title's [`BUILT`] (6 at 12 or fewer,
+/// 7 at 14, 8 from 16), at most `most`; `None` where the build adds none.
+/// Eight recording threads beside the title's job threads oversubscribe a
+/// six-core processor.
+///
+/// Adapted from skuza-oss/vodka v0.7.3, GPL-3.0-or-later.
+fn by_cores(most: usize, logical: usize) -> Option<usize> {
+    (most > BUILT).then(|| (logical / 2).clamp(BUILT + 1, most))
+}
+
+/// `wanted` held to [`by_cores`] for `logical` processors when given: a
+/// count asked below it stays, and the title's own five stay five.
+fn capped(wanted: Option<usize>, logical: Option<usize>, most: usize) -> Option<usize> {
+    match (wanted, logical.and_then(|l| by_cores(most, l))) {
+        (Some(n), Some(cap)) => Some(n.min(cap)),
+        (wanted, _) => wanted,
+    }
+}
+
+#[cfg(test)]
+mod by_cores_tests {
+    use super::{BUILT, by_cores, capped, wanted};
+
+    #[test]
+    fn by_cores_scales_with_the_title_processors() {
+        assert_eq!(by_cores(8, 4), Some(6));
+        assert_eq!(by_cores(8, 8), Some(6));
+        assert_eq!(by_cores(8, 12), Some(6));
+        assert_eq!(by_cores(8, 14), Some(7));
+        assert_eq!(by_cores(8, 16), Some(8));
+        assert_eq!(by_cores(8, 32), Some(8));
+        assert_eq!(by_cores(7, 32), Some(7));
+        assert_eq!(by_cores(BUILT, 16), None);
+    }
+
+    #[test]
+    fn the_cap_only_lowers_and_is_off_without_the_switch() {
+        // Off: as asked.
+        assert_eq!(capped(Some(8), None, 8), Some(8));
+        assert_eq!(capped(None, None, 8), None);
+        // On: the launcher's 8 held to the processors.
+        assert_eq!(capped(Some(8), Some(12), 8), Some(6));
+        assert_eq!(capped(Some(8), Some(14), 8), Some(7));
+        assert_eq!(capped(Some(8), Some(16), 8), Some(8));
+        // A lower count asked stays; the title's five stay five.
+        assert_eq!(capped(Some(6), Some(32), 8), Some(6));
+        assert_eq!(capped(None, Some(32), 8), None);
+    }
+
+    #[test]
+    fn wanted_reads_the_variable_as_before() {
+        assert_eq!(wanted(None, 8), Some(8));
+        assert_eq!(wanted(None, BUILT), None);
+        assert_eq!(wanted(Some("5"), 8), None);
+        assert_eq!(wanted(Some(" 7 "), 8), Some(7));
+        assert_eq!(wanted(Some("9"), 8), None);
+        assert_eq!(wanted(Some("bad"), 8), None);
     }
 }
 
