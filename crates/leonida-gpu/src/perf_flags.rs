@@ -283,6 +283,16 @@ pub(crate) fn heap_retry() -> bool {
     env_default_on(&ON, "LEONIDA_HEAP_RETRY", "heaps of placed buffers tried again after a refusal for want of memory")
 }
 
+/// Whether a change of a texture's mip levels that would not hold every piece
+/// of its levels is dropped when the texture shown holds every piece of its
+/// own, which stays shown (`crate::mips` `keeps_shown`; on by default, `0`
+/// shows the incomplete one, as before 2.0.5). Adapted from skuza-oss/vodka
+/// 0585b40 (GPL-3.0-or-later).
+pub(crate) fn mips_keep_complete() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_MIPS_KEEP_COMPLETE", "an incomplete change of mip levels never replaces a complete texture")
+}
+
 /// Whether the `n`th time (from 1) a stability fix acts is worth a line in the
 /// log: the first eight, then each power of two, so that a fix acting every
 /// frame says so without filling the log.

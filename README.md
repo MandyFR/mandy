@@ -370,6 +370,8 @@ players who tested it and sent us their reports, and to the projects listed belo
   (`build_write_size`, `LEONIDA_RT_WRITE_RECHECK`, `crates/leonida-gpu/src/rt.rs`).
   The heap of placed buffers tried again a second after a refusal for want of memory, and the heaps' names with a
   number of their own for DRED (`Growth`, `heap_name`, `LEONIDA_HEAP_RETRY`, `crates/leonida-gpu/src/heaps.rs`).
+  An incomplete change of mip levels never replacing a complete texture, only that rule of its change of `complete`
+  (`keeps_shown`, `LEONIDA_MIPS_KEEP_COMPLETE`, `crates/leonida-gpu/src/mips.rs`).
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a

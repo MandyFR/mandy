@@ -1744,6 +1744,25 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
             }
         }
     }
+    // (a texture the host had no memory for holds nothing)
+    whole &= !hosted.unmade();
+    if keeps_shown(r.shown.is_some() && r.shown_whole, whole) && crate::perf_flags::mips_keep_complete() {
+        // The complete texture stays shown, and the source of the levels the next change keeps;
+        // this one's texture goes with the change.
+        let n = KEPT_COMPLETE.fetch_add(1, Relaxed) + 1;
+        if crate::perf_flags::worth_saying(n) {
+            tracing::info!(
+                handle = format_args!("{handle:#x}"),
+                first = c.first,
+                missing,
+                unmade = hosted.unmade(),
+                kept_complete = n,
+                "mip handles: an incomplete change of levels did not replace a complete texture; it stays shown \
+                 (LEONIDA_MIPS_KEEP_COMPLETE)"
+            );
+        }
+        return;
+    }
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
@@ -1755,6 +1774,29 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     }
     r.shown = Some((c.first, shape, hosted));
     (r.shown_name, r.shown_whole, r.shown_hashes) = (indexed, whole, hashes);
+}
+
+/// Whether a completed change of levels is dropped and the texture shown
+/// before stays: the one shown holds every piece of its levels
+/// (`shown_whole`) and the change's would not (`whole`: a slice not read, a
+/// kept level not in the texture before, a texture the host had no memory
+/// for). The levels it brought are shown when a later change brings them
+/// whole. Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later).
+fn keeps_shown(shown_whole: bool, whole: bool) -> bool {
+    shown_whole && !whole
+}
+
+/// Changes of levels dropped by [`keeps_shown`]: since the start.
+static KEPT_COMPLETE: AtomicU64 = AtomicU64::new(0);
+
+#[test]
+fn an_incomplete_change_never_replaces_a_complete_texture() {
+    // A complete texture shown: only a complete change replaces it.
+    assert!(keeps_shown(true, false));
+    assert!(!keeps_shown(true, true));
+    // An incomplete one shown (or none yet): the change is shown, whole or not, as before.
+    assert!(!keeps_shown(false, false));
+    assert!(!keeps_shown(false, true));
 }
 
 /// `hosted` (of `shape`, from title level `first`) is `handle`'s texture
