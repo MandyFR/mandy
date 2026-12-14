@@ -151,6 +151,9 @@ const MENU_CAP_IDLE: u8 = 0;
 const MENU_CAP_F1_PENDING: u8 = 1;
 const MENU_CAP_OPEN: u8 = 2;
 static MENU_CAPTURE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(MENU_CAP_IDLE);
+/// The player let the mouse go with F6: the cursor shows over the window
+/// until the capture is taken again.
+static MOUSE_LET_GO: AtomicBool = AtomicBool::new(false);
 /// True while the player holds `right_stick_mouse` (default Alt) under
 /// `LEONIDA_MOUSE_CAMERA=direct` to steer the 360-degree Right Stick with the mouse.
 static RIGHT_STICK_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -2131,6 +2134,7 @@ enum MockOsOp {
     ShowCursor,
     Unclip,
     PostCursorSync(usize),
+    SetCursor(ClientCursor),
 }
 
 #[cfg(all(windows, test))]
@@ -2143,6 +2147,7 @@ struct MockOsState {
     raw_mouse_delta: Option<(i32, i32)>,
     ops: Vec<MockOsOp>,
     thread_cursor_counts: HashMap<std::thread::ThreadId, (usize, usize)>,
+    foreground: usize,
 }
 
 #[cfg(all(windows, test))]
@@ -2233,6 +2238,34 @@ fn os_unclip() {
     use windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor;
     unsafe {
         ClipCursor(std::ptr::null());
+    }
+}
+
+#[cfg(windows)]
+fn os_is_foreground(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    #[cfg(test)]
+    if let Some(foreground) = with_mock_os(|mock| mock.foreground) {
+        return foreground != 0 && foreground == hwnd as usize;
+    }
+    // SAFETY: a plain query.
+    !hwnd.is_null()
+        && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == hwnd }
+}
+
+#[cfg(windows)]
+fn os_set_cursor(cursor: ClientCursor) {
+    #[cfg(test)]
+    if with_mock_os(|mock| mock.ops.push(MockOsOp::SetCursor(cursor))).is_some() {
+        return;
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IDC_ARROW, LoadCursorW, SetCursor};
+    // SAFETY: the system's shared arrow (never freed), or none.
+    unsafe {
+        let shape = match cursor {
+            ClientCursor::Hidden => std::ptr::null_mut(),
+            ClientCursor::Arrow => LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+        };
+        SetCursor(shape);
     }
 }
 
@@ -2411,6 +2444,7 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) ->
             return false;
         }
         let hidden_here = thread_hidden_by_hwnd();
+        MOUSE_LET_GO.store(false, Ordering::Relaxed);
         let prev_hwnd = CAPTURE_HWND.swap(target, Ordering::AcqRel);
         let prev = CAPTURED.swap(true, Ordering::AcqRel);
         if !prev {
@@ -2555,10 +2589,59 @@ fn client_fraction(
     Some((p.x as f32 / w as f32, p.y as f32 / h as f32))
 }
 
+/// The cursor over the game window's client area.
 #[cfg(windows)]
-fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClientCursor {
+    Hidden,
+    Arrow,
+}
+
+/// The cursor `WM_SETCURSOR` puts over the client area: none while the
+/// window is in front and the mouse is not wanted there (the camera holds
+/// it, or the player is on a pad), else the arrow. `None` for anything
+/// else (other messages, the borders and title bar), left to the title.
+///
+/// The title's window is answered here every time and never left to the
+/// title, made for a console that shows no cursor: left to it, the shape
+/// over the window stayed whatever Windows showed last (the busy arrow of
+/// the start, or the wait cursor of a window that did not answer during
+/// the load) for the whole game, with mouse and keyboard on (the default)
+/// and the mouse never captured: a pad player, or before the first click.
+#[cfg(windows)]
+fn client_cursor(
+    message: u32,
+    lparam: isize,
+    foreground: bool,
+    mouse_shown: bool,
+) -> Option<ClientCursor> {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
-    message == wm::WM_SETCURSOR && foreground && (lparam as u16) == wm::HTCLIENT as u16
+    if message != wm::WM_SETCURSOR || (lparam as u16) != wm::HTCLIENT as u16 {
+        return None;
+    }
+    Some(if foreground && !mouse_shown {
+        ClientCursor::Hidden
+    } else {
+        ClientCursor::Arrow
+    })
+}
+
+/// Answers `WM_SETCURSOR` over the client area ([`client_cursor`]); true if
+/// it was answered.
+#[cfg(windows)]
+fn answer_set_cursor(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    message: u32,
+    lparam: isize,
+    mouse_shown: bool,
+) -> bool {
+    match client_cursor(message, lparam, os_is_foreground(hwnd), mouse_shown) {
+        Some(cursor) => {
+            os_set_cursor(cursor);
+            true
+        }
+        None => false,
+    }
 }
 
 #[cfg(windows)]
@@ -2603,12 +2686,8 @@ pub fn handle_window_message(
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             set_capture(hwnd, false);
         }
-        let foreground = !hwnd.is_null() && unsafe { wm::GetForegroundWindow() == hwnd };
-        if should_hide_pad_cursor(message, lparam, foreground) {
-            unsafe { wm::SetCursor(std::ptr::null_mut()) };
-            return true;
-        }
-        return false;
+        // (The settings menu takes the mouse here too.)
+        return answer_set_cursor(hwnd, message, lparam, crate::settings::is_open());
     }
     if target != 0
         && !matches!(message, wm::WM_INPUT | wm::WM_DESTROY | wm::WM_NCDESTROY)
@@ -2666,6 +2745,12 @@ pub fn handle_window_message(
     }
 
     match message {
+        wm::WM_SETCURSOR => {
+            let mouse_used = menu_open
+                || (on_map && !crate::mapmouse::wheel_only())
+                || MOUSE_LET_GO.load(Ordering::Relaxed);
+            answer_set_cursor(hwnd, message, lparam, !owns_capture(target) && mouse_used)
+        }
         wm::WM_SIZE | wm::WM_MOVE => {
             if owns_capture(target) {
                 os_clip_center(hwnd);
@@ -2839,6 +2924,7 @@ pub fn handle_window_message(
                         if owns_capture(target) {
                             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                             set_capture(hwnd, false);
+                            MOUSE_LET_GO.store(true, Ordering::Relaxed);
                             return true;
                         }
                     } else if set_capture(hwnd, true) {
@@ -3475,13 +3561,20 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
-    fn gamepad_cursor_hides_only_over_foreground_client_area() {
+    fn cursor_hides_only_over_foreground_client_area_and_is_never_left_to_the_title() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
-        assert!(should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCLIENT as isize, true));
-        assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCAPTION as isize, true));
-        assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTLEFT as isize, true));
-        assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCLIENT as isize, false));
-        assert!(!should_hide_pad_cursor(wm::WM_MOUSEMOVE, wm::HTCLIENT as isize, true));
+        let client = wm::HTCLIENT as isize;
+        // (The hit test is the low word; the high word is the mouse message.)
+        let client_move = client | ((wm::WM_MOUSEMOVE as isize) << 16);
+        let set =
+            |lparam, foreground, shown| client_cursor(wm::WM_SETCURSOR, lparam, foreground, shown);
+        assert_eq!(set(client, true, false), Some(ClientCursor::Hidden));
+        assert_eq!(set(client_move, true, false), Some(ClientCursor::Hidden));
+        assert_eq!(set(client, true, true), Some(ClientCursor::Arrow));
+        assert_eq!(set(client, false, false), Some(ClientCursor::Arrow));
+        assert_eq!(set(wm::HTCAPTION as isize, true, false), None);
+        assert_eq!(set(wm::HTLEFT as isize, true, false), None);
+        assert_eq!(client_cursor(wm::WM_MOUSEMOVE, client, true, false), None);
     }
 
     fn ks(vk: u8) -> KeyState {
@@ -4426,6 +4519,7 @@ mod tests {
                 raw_mouse_delta: None,
                 ops: Vec::new(),
                 thread_cursor_counts: HashMap::new(),
+                foreground: 0,
             });
             Self
         }
@@ -4441,6 +4535,13 @@ mod tests {
             let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(mock) = guard.as_mut() {
                 mock.register_hook = hook;
+            }
+        }
+
+        fn set_foreground(hwnd: usize) {
+            let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mock) = guard.as_mut() {
+                mock.foreground = hwnd;
             }
         }
 
@@ -4489,6 +4590,7 @@ mod tests {
         map_released: bool,
         menu_open: bool,
         menu_capture: u8,
+        mouse_let_go: bool,
         mouse_buttons: u32,
         right_stick_mouse_active: bool,
         raw_dx: i32,
@@ -4517,6 +4619,7 @@ mod tests {
                 map_released: MAP_RELEASED.load(Ordering::Relaxed),
                 menu_open: crate::settings::is_open(),
                 menu_capture: MENU_CAPTURE.load(Ordering::Relaxed),
+                mouse_let_go: MOUSE_LET_GO.load(Ordering::Relaxed),
                 mouse_buttons: MOUSE_BUTTONS.load(Ordering::Relaxed),
                 right_stick_mouse_active: RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed),
                 raw_dx: RAW_DX.load(Ordering::Relaxed),
@@ -4528,6 +4631,7 @@ mod tests {
             MAP_RELEASED.store(false, Ordering::Relaxed);
             crate::settings::set_menu_open_for_test(false);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+            MOUSE_LET_GO.store(false, Ordering::Relaxed);
             CAPTURED.store(false, Ordering::Relaxed);
             *RAW_INPUT_HWND.lock().unwrap_or_else(|e| e.into_inner()) = 0;
             CAPTURE_HWND.store(0, Ordering::Relaxed);
@@ -4556,6 +4660,7 @@ mod tests {
             MAP_RELEASED.store(self.map_released, Ordering::Relaxed);
             crate::settings::set_menu_open_for_test(self.menu_open);
             MENU_CAPTURE.store(self.menu_capture, Ordering::Relaxed);
+            MOUSE_LET_GO.store(self.mouse_let_go, Ordering::Relaxed);
             MOUSE_BUTTONS.store(self.mouse_buttons, Ordering::Relaxed);
             RIGHT_STICK_MOUSE_ACTIVE.store(self.right_stick_mouse_active, Ordering::Relaxed);
             RAW_DX.store(self.raw_dx, Ordering::Relaxed);
@@ -4647,6 +4752,79 @@ mod tests {
             std::path::Path::new("settings.ini"),
         );
         assert_eq!(got, vec![PathBuf::from("controls.ini")]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_game_window_always_sets_its_cursor_with_mouse_and_keyboard_on() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const TEST_RAW: usize = 0x1003;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        let client = wm::HTCLIENT as isize;
+        use ClientCursor::{Arrow, Hidden};
+        // The shapes set, each answered (consumed) here.
+        let set_cursor = |lparam: isize| -> Vec<ClientCursor> {
+            let answered = handle_window_message(hwnd, wm::WM_SETCURSOR, TEST_RAW, lparam);
+            let shapes: Vec<_> = MockOsGuard::take_ops()
+                .into_iter()
+                .filter_map(|op| match op {
+                    MockOsOp::SetCursor(shape) => Some(shape),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(answered, !shapes.is_empty());
+            shapes
+        };
+        MockOsGuard::set_foreground(TEST_RAW);
+        assert!(mnk_enabled());
+
+        // Never captured (a pad player, or before the first click): no cursor,
+        // never the shape the title's class leaves (the busy one of the start).
+        assert!(!mouse_captured());
+        assert_eq!(set_cursor(client), [Hidden]);
+        // The borders and title bar stay the title's.
+        assert!(set_cursor(wm::HTCAPTION as isize).is_empty());
+
+        // Captured for the camera: none either.
+        assert!(set_capture(hwnd, true));
+        let _ = MockOsGuard::take_ops();
+        assert_eq!(set_cursor(client), [Hidden]);
+
+        // F6 lets the mouse go: the arrow, until the capture is taken again.
+        assert!(handle_window_message(hwnd, wm::WM_KEYDOWN, 0x75, 0));
+        assert!(!mouse_captured());
+        assert_eq!(set_cursor(client), [Arrow]);
+        assert!(handle_window_message(hwnd, wm::WM_KEYDOWN, 0x75, 0));
+        assert!(mouse_captured());
+        assert_eq!(set_cursor(client), [Hidden]);
+        // Let go otherwise (focus lost, map closed...): none again.
+        assert!(!set_capture(hwnd, false));
+        let _ = MockOsGuard::take_ops();
+        assert_eq!(set_cursor(client), [Hidden]);
+
+        // The settings menu takes the mouse: the arrow.
+        crate::settings::set_menu_open_for_test(true);
+        assert_eq!(set_cursor(client), [Arrow]);
+        crate::settings::set_menu_open_for_test(false);
+
+        // Another window in front: the arrow over ours.
+        MockOsGuard::set_foreground(0x2222);
+        assert_eq!(set_cursor(client), [Arrow]);
+
+        // Pad only (mouse and keyboard off): none in front, the arrow for the menu.
+        MNK_LIVE_ENABLED.store(false, Ordering::Relaxed);
+        MockOsGuard::set_foreground(TEST_RAW);
+        assert_eq!(set_cursor(client), [Hidden]);
+        crate::settings::set_menu_open_for_test(true);
+        assert_eq!(set_cursor(client), [Arrow]);
+        crate::settings::set_menu_open_for_test(false);
     }
 
     #[cfg(windows)]
