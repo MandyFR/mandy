@@ -69,6 +69,10 @@ pub(crate) struct Lowered {
     /// (`bitcode::Module::float_census`).
     #[cfg(test)]
     pub(super) float_census: [usize; 4],
+    /// For tests: the unsigned maxima (`dx.op.binary.i32` 39) of the lowered IR, before
+    /// clean-up.
+    #[cfg(test)]
+    pub(super) umax_calls: usize,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -931,6 +935,193 @@ pub(super) fn f16_bits_in(s: &mut Shader, c: usize, x: V, rtz: bool) -> V {
     let nan = s.m.bin(c, Bin::Or, payload, k);
     let r = s.m.select(c, is_nan, nan, r);
     s.m.bin(c, Bin::Or, r, sign)
+}
+
+/// The byte offset `off` through a raw view that begins `shift` bytes early ([`Lower::shifted`]),
+/// emitted in block `c` of `s`: `off + shift`, or `off` itself where the sum passes 2^32.
+///
+/// In two instructions, `UMax(off + shift, off)`: where the sum passes 2^32 it wraps to
+/// `off + shift - 2^32`, which is below `off` (`shift` is below 2^32), and the maximum is `off`;
+/// otherwise the sum is at least `off` and is the maximum. So it is the offset the compare and
+/// select it replaced ([`shifted_old_in`]) gave, for every `off` and every `shift`, whatever the
+/// access does with it after (`Shader::op`'s bound, the bytes and dwords derived from it).
+///
+/// An offset that is the constant 0 gives the shift itself, which never passes 2^32, as the
+/// compare and select folded there; one that only folds to 0 in the clean-up is left to its
+/// `UMax(x, 0) = x` (`bitcode::opt`, `FOLD`).
+pub(super) fn shifted_in(s: &mut Shader, c: usize, off: V, shift: V) -> V {
+    if s.m.int_value(off) == Some(0) {
+        return shift;
+    }
+    let biased = s.m.bin(c, Bin::Add, off, shift);
+    let i32t = s.t.i32;
+    // (`dx.op.binary` UMax)
+    s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[biased, off])
+}
+
+/// The wrap [`shifted_in`] replaced, kept for tests that show the two give the same offsets:
+/// `off + shift` unless the sum passes 2^32 (`select(off + shift < shift, off, off + shift)`).
+#[cfg(test)]
+fn shifted_old_in(s: &mut Shader, c: usize, off: V, shift: V) -> V {
+    let biased = s.m.bin(c, Bin::Add, off, shift);
+    let wrapped = s.m.cmp(c, pred::IULT, biased, shift);
+    s.m.select(c, wrapped, off, biased)
+}
+
+/// The hardware's maximum (`max`) or minimum of the floats `a` and `b`, emitted in block `c` of
+/// `s`: as DXIL's FMax/FMin, but -0 orders below +0 (RDNA2 ISA, `v_max_f32`), where the compare
+/// and select DXIL specifies gives either zero.
+pub(super) fn max_min_in(s: &mut Shader, c: usize, max: bool, a: V, b: V) -> V {
+    let f32t = s.t.f32;
+    let r = s.op(
+        c,
+        "binary.f32",
+        Attr::ReadNone,
+        f32t,
+        if max { 35 } else { 36 },
+        &[a, b],
+    );
+    // NVIDIA native FMax/FMin (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4).
+    if host_float_bits() & 1 != 0 {
+        return r;
+    }
+    // Two zeros to order only where both operands' magnitude bits are 0: never with an
+    // operand that is never ±0. The select below would give `r` for every input, the DXIL
+    // op's result. (It tests the operands' bits, not the result: the same whatever the host's
+    // FMax and FMin give for a NaN.)
+    if never_zero_bits(&s.m, a) || never_zero_bits(&s.m, b) {
+        return r;
+    }
+    zero_order_in(s, c, max, a, b, r)
+}
+
+/// `r`, the FMax (`max`) or FMin of `a` and `b`, with -0 ordered below +0 where both are zeros
+/// ([`max_min_in`]), emitted in block `c` of `s`.
+fn zero_order_in(s: &mut Shader, c: usize, max: bool, a: V, b: V, r: V) -> V {
+    let (i32t, f32t) = (s.t.i32, s.t.f32);
+    let (ia, ib) = (
+        s.m.cast(c, Cast::Bitcast, a, i32t),
+        s.m.cast(c, Cast::Bitcast, b, i32t),
+    );
+    let either = s.m.bin(c, Bin::Or, ia, ib);
+    let magnitude = s.m.i32(0x7FFF_FFFF);
+    let either = s.m.bin(c, Bin::And, either, magnitude);
+    let zero = s.m.i32(0);
+    let zeros = s.m.cmp(c, pred::EQ, either, zero);
+    // Of two zeros, +0 unless both are -0 (max), -0 unless neither (min).
+    let op = if max { Bin::And } else { Bin::Or };
+    let sign = s.m.bin(c, op, ia, ib);
+    let signed = s.m.cast(c, Cast::Bitcast, sign, f32t);
+    s.m.select(c, zeros, signed, r)
+}
+
+/// The maximum or minimum as [`max_min_in`] emitted it before an operand never ±0 left out the
+/// order of zeros, kept for tests that show the two give the same bits.
+#[cfg(test)]
+fn max_min_old_in(s: &mut Shader, c: usize, max: bool, a: V, b: V) -> V {
+    let f32t = s.t.f32;
+    let r = s.op(
+        c,
+        "binary.f32",
+        Attr::ReadNone,
+        f32t,
+        if max { 35 } else { 36 },
+        &[a, b],
+    );
+    zero_order_in(s, c, max, a, b, r)
+}
+
+/// Whether the f32 `x` is never ±0, its magnitude bits never all 0: a constant other than ±0 (a
+/// denormal, an infinity or a NaN too), or, unless `LEONIDA_LEGACY_MUL=0` ([`super::lmul`]), a
+/// value whose instructions prove it never ±0 nor a denormal (`bitcode::FloatSign::away`).
+fn never_zero_bits(m: &super::bitcode::Module, x: V) -> bool {
+    match m.float_k(x) {
+        Some(k) => k.to_bits() & 0x7FFF_FFFF != 0,
+        None => super::lmul::on() && m.float_sign(x).away,
+    }
+}
+
+/// The legacy product of `a` and `b` ([`Lower::legacy_mul`]: `0 × anything = +0`), emitted in
+/// block `c` of `s`: `select(a == 0 || b == 0, +0, a * b)`, or less where the factors prove
+/// the rest needless ([`plain_product`], and a factor that never compares equal to 0).
+pub(super) fn legacy_product_in(s: &mut Shader, c: usize, a: V, b: V) -> V {
+    let m = s.m.bin(c, Bin::Mul, a, b);
+    if plain_product(&s.m, a, b) {
+        return m;
+    }
+    let zero = s.m.f32(0);
+    // [`super::lmul`] (unless `LEONIDA_LEGACY_MUL=0`): a factor that never compares equal to 0
+    // (never ±0 nor a denormal, whether the host flushes or not: `bitcode::FloatSign::away`)
+    // needs no compare of its own, `select(b == 0, +0, a * b)` being
+    // `select(a == 0 || b == 0, +0, a * b)` where `a == 0` never holds.
+    if super::lmul::on() {
+        let away = |x: V| s.m.float_sign(x).away;
+        let asked = if away(a) {
+            Some(b)
+        } else if away(b) {
+            Some(a)
+        } else {
+            None
+        };
+        if let Some(asked) = asked {
+            let z = s.m.cmp(c, pred::OEQ, asked, zero);
+            return s.m.select(c, z, zero, m);
+        }
+    }
+    // NVIDIA host float fast-path (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4):
+    // check only the non-constant factor when one factor is a finite non-zero constant;
+    // for two dynamic operands fall through to the 2-compare baseline instead of emitting
+    // FAbs + FAbs + FMin + OEQ (which bloats DXIL without helping).
+    if host_float_bits() & 2 != 0 {
+        let nonzero_normal = |x: V| s.m.float_k(x).is_some_and(|k| k.is_normal());
+        let asked = if nonzero_normal(a) {
+            Some(b)
+        } else if nonzero_normal(b) {
+            Some(a)
+        } else {
+            None
+        };
+        if let Some(asked) = asked {
+            let z = s.m.cmp(c, pred::OEQ, asked, zero);
+            return s.m.select(c, z, zero, m);
+        }
+    }
+    let az = s.m.cmp(c, pred::OEQ, a, zero);
+    let bz = s.m.cmp(c, pred::OEQ, b, zero);
+    let z = s.m.bin(c, Bin::Or, az, bz);
+    s.m.select(c, z, zero, m)
+}
+
+/// [`super::lmul`] (unless `LEONIDA_LEGACY_MUL=0`): whether the plain product of `a` and `b`
+/// gives the bits [`legacy_product_in`] gives with its zero test,
+/// `select(a == 0 || b == 0, +0, a * b)`, whatever their values, as their instructions prove
+/// (`bitcode::Module::float_sign`). The select keeps the product where neither factor compares
+/// equal to 0, so the plain product is exact where every factor that compares equal to 0 makes
+/// the product +0:
+/// - `k` a positive normal constant (never equal to 0) and `x` never -0 nor a negative
+///   denormal: `x == 0` holds for +0, and for a positive denormal on a host that flushes,
+///   which then reads it as +0 in the product too; `k × +0 = +0`.
+/// - two finite factors never below +0 and never denormal: one that is 0 is +0, and
+///   `+0 × y = +0` for a finite `y >= +0`.
+/// - two factors never ±0 nor a denormal (`bitcode::FloatSign::away`): neither ever
+///   compares equal to 0, flushed or not.
+///
+/// Infinities and NaNs never compare equal to 0: where the zero test does not hold the
+/// legacy product is `a * b`, the same instruction. Checked on the CPU over every pair of
+/// special values with denormals kept or flushed (`legacy_mul_tests`).
+fn plain_product(m: &super::bitcode::Module, a: V, b: V) -> bool {
+    if !super::lmul::on() {
+        return false;
+    }
+    let (sa, sb) = (m.float_sign(a), m.float_sign(b));
+    let plus_normal = |x: V| {
+        m.float_k(x)
+            .is_some_and(|k| k.is_normal() && k.is_sign_positive())
+    };
+    (plus_normal(a) && sb.no_minus_zero)
+        || (plus_normal(b) && sa.no_minus_zero)
+        || (sa.finite_plus && sb.finite_plus)
+        || (sa.away && sb.away)
 }
 
 /// What a thread knows behind a branch a stripped form left out ([`Lower::gone`]).
@@ -4147,6 +4338,8 @@ impl<'a> Lower<'a> {
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
         #[cfg(test)]
         let float_census = self.s.m.float_census();
+        #[cfg(test)]
+        let umax_calls = self.s.m.dx_calls("binary.i32", 39);
         let dxil = {
             let _zone = leonida_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -4158,6 +4351,8 @@ impl<'a> Lower<'a> {
             user_rows,
             #[cfg(test)]
             float_census,
+            #[cfg(test)]
+            umax_calls,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -5347,27 +5542,9 @@ impl<'a> Lower<'a> {
         )
     }
 
-    /// The hardware's maximum (`max`) or minimum of two floats: as DXIL's
-    /// FMax/FMin, but -0 orders below +0 (RDNA2 ISA, `v_max_f32`), where
-    /// the compare and select DXIL specifies gives either zero.
+    /// The hardware's maximum (`max`) or minimum of two floats ([`max_min_in`]).
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
-        let c = self.cur;
-        let r = self.binary(if max { 35 } else { 36 }, a, b);
-        // NVIDIA native FMax/FMin (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4).
-        if host_float_bits() & 1 != 0 {
-            return r;
-        }
-        let (ia, ib) = (self.as_int(a), self.as_int(b));
-        let either = self.s.m.bin(c, Bin::Or, ia, ib);
-        let magnitude = self.s.m.i32(0x7FFF_FFFF);
-        let either = self.s.m.bin(c, Bin::And, either, magnitude);
-        let zero = self.s.m.i32(0);
-        let zeros = self.s.m.cmp(c, pred::EQ, either, zero);
-        // Of two zeros, +0 unless both are -0 (max), -0 unless neither (min).
-        let op = if max { Bin::And } else { Bin::Or };
-        let sign = self.s.m.bin(c, op, ia, ib);
-        let signed = self.as_float(sign);
-        self.s.m.select(c, zeros, signed, r)
+        max_min_in(&mut self.s, self.cur, max, a, b)
     }
 
     fn fmad(&mut self, a: V, b: V, c: V) -> V {
@@ -5665,64 +5842,7 @@ impl<'a> Lower<'a> {
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
-        let m = self.s.m.bin(c, Bin::Mul, a, b);
-        if self.legacy_mul_is_plain(a, b) {
-            return m;
-        }
-        let zero = self.s.m.f32(0);
-        // NVIDIA host float fast-path (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4):
-        // check only the non-constant factor when one factor is a finite non-zero constant;
-        // for two dynamic operands fall through to the 2-compare baseline instead of emitting
-        // FAbs + FAbs + FMin + OEQ (which bloats DXIL without helping).
-        if host_float_bits() & 2 != 0 {
-            let nonzero_normal = |x: V| self.s.m.float_k(x).is_some_and(|k| k.is_normal());
-            let asked = if nonzero_normal(a) {
-                Some(b)
-            } else if nonzero_normal(b) {
-                Some(a)
-            } else {
-                None
-            };
-            if let Some(asked) = asked {
-                let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
-                return self.s.m.select(c, z, zero, m);
-            }
-        }
-        let az = self.s.m.cmp(c, pred::OEQ, a, zero);
-        let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
-        let z = self.s.m.bin(c, Bin::Or, az, bz);
-        self.s.m.select(c, z, zero, m)
-    }
-
-    /// [`super::lmul`] (unless `LEONIDA_LEGACY_MUL=0`): whether the plain product of `a` and
-    /// `b` gives the bits [`Self::legacy_mul`] gives with its zero test,
-    /// `select(a == 0 || b == 0, +0, a * b)`, whatever their values, as their instructions
-    /// prove (`bitcode::Module::float_sign`). The select keeps the product where neither
-    /// factor compares equal to 0, so the plain product is exact where every factor that
-    /// compares equal to 0 makes the product +0:
-    /// - `k` a positive normal constant (never equal to 0) and `x` never -0 nor a negative
-    ///   denormal: `x == 0` holds for +0, and for a positive denormal on a host that flushes,
-    ///   which then reads it as +0 in the product too; `k × +0 = +0`.
-    /// - two finite factors never below +0 and never denormal: one that is 0 is +0, and
-    ///   `+0 × y = +0` for a finite `y >= +0`.
-    ///
-    /// Infinities and NaNs never compare equal to 0: where the zero test does not hold the
-    /// legacy product is `a * b`, the same instruction. Checked on the CPU over every pair of
-    /// special values with denormals kept or flushed (`legacy_mul_tests`).
-    fn legacy_mul_is_plain(&self, a: V, b: V) -> bool {
-        if !super::lmul::on() {
-            return false;
-        }
-        let (sa, sb) = (self.s.m.float_sign(a), self.s.m.float_sign(b));
-        let plus_normal = |x: V| {
-            self.s
-                .m
-                .float_k(x)
-                .is_some_and(|k| k.is_normal() && k.is_sign_positive())
-        };
-        (plus_normal(a) && sb.no_minus_zero)
-            || (plus_normal(b) && sa.no_minus_zero)
-            || (sa.finite_plus && sb.finite_plus)
+        legacy_product_in(&mut self.s, c, a, b)
     }
 
     // ---- lane booleans ----
@@ -10419,10 +10539,7 @@ impl<'a> Lower<'a> {
     /// 0), lies outside the console's view and outside the host's, and must
     /// not wrap onto the bytes the host's view has before the console's.
     fn shifted(&mut self, off: V, shift: V) -> V {
-        let c = self.cur;
-        let biased = self.s.m.bin(c, Bin::Add, off, shift);
-        let wrapped = self.s.m.cmp(c, pred::IULT, biased, shift);
-        self.s.m.select(c, wrapped, off, biased)
+        shifted_in(&mut self.s, self.cur, off, shift)
     }
 
     /// The heap index of a descriptor that may differ between lanes,
@@ -16520,6 +16637,221 @@ mod f16_bits_tests {
 }
 
 #[cfg(test)]
+mod shifted_tests {
+    use super::super::bitcode::{Attr, Bin, Host, Line, V};
+    use super::super::shader::{CONSTANTS_REACH, SHIFT_STRUCTURE, Shader};
+    use super::int_image_load_tests::{
+        buffer_store_dword, image_load_2d, lower_image_load_cs_with,
+    };
+    use super::{shifted_in, shifted_old_in};
+
+    /// What every form of the wrap must give: `off + shift`, or `off` where the sum passes 2^32.
+    fn reference(off: u32, shift: u32) -> u32 {
+        off.checked_add(shift).unwrap_or(off)
+    }
+
+    /// The wrap as `emit` emits it, of an offset (a thread id stands for it) and the constant
+    /// `shift`, as a CPU program.
+    fn emitted_by(emit: fn(&mut Shader, usize, V, V) -> V, shift: u32) -> Line {
+        let mut s = Shader::new(false);
+        let (c, i32t) = (s.entry, s.t.i32);
+        let k0 = s.m.i32(0);
+        let off = s.op(c, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+        let k = s.m.i32(shift);
+        let r = emit(&mut s, c, off, k);
+        s.m.straight_line(off, r)
+    }
+
+    /// Every shift the host's tables hold (`SLOT_SHIFTS`: 0, 4, 8, 12, and the structure
+    /// mark), offsets in the heap view (multiples of 16 below its 512 MiB), and beyond what
+    /// they can be, up to 2^32 - 1: the forms must agree whatever the shift.
+    fn shifts() -> Vec<u32> {
+        let mut v = vec![0, 4, 8, 12, SHIFT_STRUCTURE, 1, 3, 16, 0x1000];
+        v.extend([
+            0x1FFF_FFF0,
+            0x2000_0000,
+            CONSTANTS_REACH as u32,
+            0x7FFF_FFC0,
+            0x7FFF_FFFF,
+        ]);
+        v.extend([
+            0x8000_0000,
+            0x8000_003F,
+            0x8000_0040,
+            0xFFFF_FFF0,
+            0xFFFF_FFFC,
+            0xFFFF_FFFF,
+        ]);
+        let mut s = 0x2545_F491_4F6C_DD1Du64;
+        for _ in 0..64 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            v.push((s >> 16) as u32);
+        }
+        v
+    }
+
+    /// The edges for `shift`: the first and last offsets, the bound `Shader::op` puts on raw
+    /// offsets (0x7fff_ffc0), 2^31, and the offsets around the one where the sum passes 2^32.
+    fn offsets(shift: u32) -> Vec<u32> {
+        let mut v = Vec::new();
+        for at in [
+            0u32,
+            0x2000_0000,
+            0x7FFF_0000,
+            0x7FFF_FFC0,
+            0x8000_0000,
+            0u32.wrapping_sub(shift),
+        ] {
+            v.extend((0..=32).map(|d| at.wrapping_add(d).wrapping_sub(16)));
+        }
+        let mut s = 0x9E37_79B9_7F4A_7C15u64 ^ u64::from(shift);
+        for _ in 0..256 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            v.push(s as u32);
+        }
+        v
+    }
+
+    #[test]
+    fn the_wrap_gives_the_old_offsets_at_every_edge_and_every_shift() {
+        let mut slots = Vec::new();
+        let mut checked = 0;
+        for shift in shifts() {
+            let (new, old) = (
+                emitted_by(shifted_in, shift),
+                emitted_by(shifted_old_in, shift),
+            );
+            for off in offsets(shift) {
+                let want = reference(off, shift);
+                assert_eq!(
+                    old.run(off, Host::IEEE, &mut slots),
+                    want,
+                    "old: {off:#010x} + {shift:#x}"
+                );
+                assert_eq!(
+                    new.run(off, Host::IEEE, &mut slots),
+                    want,
+                    "{off:#010x} + {shift:#x}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 20_000, "{checked}");
+    }
+
+    #[test]
+    fn the_wrap_takes_two_instructions() {
+        let (new, old) = (emitted_by(shifted_in, 4), emitted_by(shifted_old_in, 4));
+        assert_eq!(old.len(), 3);
+        assert_eq!(new.len(), 2);
+    }
+
+    /// The bound `Module::u32_bound` takes for the wrap, which decides whether `Shader::op`
+    /// bounds the access after it: the same for both forms, of bounded and unbounded offsets and
+    /// shifts (the host's shifts are loaded, unbounded, today).
+    #[test]
+    fn the_wrap_has_the_bound_of_the_old_form() {
+        for (off_most, shift) in [
+            (Some(0xFFFF), Some(4)),
+            (Some(0xFFFF), None),
+            (None, Some(4)),
+            (None, None),
+        ] {
+            let bounds: Vec<u32> = [shifted_in, shifted_old_in]
+                .iter()
+                .map(|emit| {
+                    let mut s = Shader::new(false);
+                    let (c, i32t) = (s.entry, s.t.i32);
+                    let (k0, k1) = (s.m.i32(0), s.m.i32(1));
+                    let x = s.op(c, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+                    let y = s.op(c, "threadId.i32", Attr::ReadNone, i32t, 93, &[k1]);
+                    let off = match off_most {
+                        Some(m) => {
+                            let m = s.m.i32(m);
+                            s.m.bin(c, Bin::And, x, m)
+                        }
+                        None => x,
+                    };
+                    let shift = match shift {
+                        Some(k) => s.m.i32(k),
+                        None => y,
+                    };
+                    let r = emit(&mut s, c, off, shift);
+                    s.m.u32_bound(r)
+                })
+                .collect();
+            assert_eq!(
+                bounds[0], bounds[1],
+                "offset at most {off_most:?}, shift {shift:?}"
+            );
+        }
+    }
+
+    /// `Module::u32_bound` of an unsigned maximum: the greater of its operands' bounds, whichever
+    /// operand has it (`Shader::op` leaves out a bound by it).
+    #[test]
+    fn a_maximum_has_the_greater_bound_of_its_operands() {
+        let mut s = Shader::new(false);
+        let (c, i32t) = (s.entry, s.t.i32);
+        let (k0, k1) = (s.m.i32(0), s.m.i32(1));
+        let x = s.op(c, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+        let y = s.op(c, "threadId.i32", Attr::ReadNone, i32t, 93, &[k1]);
+        let (small, big) = (s.m.i32(0xF), s.m.i32(0xFFFF));
+        let a = s.m.bin(c, Bin::And, x, small);
+        let b = s.m.bin(c, Bin::And, y, big);
+        for (p, q) in [(a, b), (b, a)] {
+            let m = s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[p, q]);
+            assert_eq!(s.m.u32_bound(m), 0xFFFF);
+        }
+    }
+
+    /// A raw access through a table's view (`buffer_store_dword` through the test program's UAV
+    /// table) takes its offset through the wrap, one unsigned maximum, where the offset is not
+    /// 0; the program's last store, at offset 0, takes none.
+    #[test]
+    fn a_raw_access_through_a_table_view_takes_the_wrap() {
+        let load = image_load_2d(7, 1, 16, 1);
+        assert_eq!(lower_image_load_cs_with(load, &[]).umax_calls, 0);
+        let at_16 = buffer_store_dword(0, 8, 16);
+        assert_eq!(lower_image_load_cs_with(load, &at_16).umax_calls, 1);
+    }
+
+    /// An offset of 0 never passes 2^32 with a shift: the wrap is the shift itself, with the
+    /// bound of the old form (whose compare and select folded away there, where a maximum with
+    /// 0 would stay).
+    #[test]
+    fn an_offset_of_zero_takes_the_shift_alone() {
+        for loaded in [false, true] {
+            let mut bounds = Vec::new();
+            let forms: [(bool, fn(&mut Shader, usize, V, V) -> V); 2] =
+                [(true, shifted_in), (false, shifted_old_in)];
+            for (new, emit) in forms {
+                let mut s = Shader::new(false);
+                let (c, i32t) = (s.entry, s.t.i32);
+                let k0 = s.m.i32(0);
+                let shift = if loaded {
+                    s.op(c, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0])
+                } else {
+                    s.m.i32(4)
+                };
+                let off = s.m.i32(0);
+                let r = emit(&mut s, c, off, shift);
+                if new {
+                    assert_eq!(r, shift, "loaded {loaded}");
+                    assert_eq!(s.m.dx_calls("binary.i32", 39), 0, "loaded {loaded}");
+                }
+                bounds.push(s.m.u32_bound(r));
+            }
+            assert_eq!(bounds[0], bounds[1], "loaded {loaded}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod color_output_tests {
     use super::*;
 
@@ -16649,7 +16981,7 @@ mod int_image_load_tests {
         ]
     }
 
-    const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
+    pub(super) const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
         [
             0x38 << 26 | 0x1C << 18 | (byte_off as u32 & 0xFFF),
             0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
@@ -17519,8 +17851,11 @@ mod walked_tests {
 /// forms the lowering makes for hand-written programs.
 #[cfg(test)]
 mod legacy_mul_tests {
-    use super::super::bitcode::{FloatSign, Module};
+    use super::super::bitcode::{
+        Attr, Bin, Cast, FloatSign, Host, Line, MinMaxNan, Module, Round, Step, V, pred,
+    };
     use super::super::lmul;
+    use super::super::shader::Shader;
     use super::int_image_load_tests::{image_load_2d, lower_image_load_cs_with, vop1};
 
     /// How the host treats f32 denormals in a program: kept, or flushed to a zero of their
@@ -17632,7 +17967,7 @@ mod legacy_mul_tests {
         m.float_sign(k)
     }
 
-    /// The constants [`super::Lower::legacy_mul_is_plain`] takes as `k`.
+    /// The constants [`super::plain_product`] takes as `k`.
     fn plus_normal(x: u32) -> bool {
         f(x).is_normal() && f(x).is_sign_positive()
     }
@@ -17935,5 +18270,787 @@ mod legacy_mul_tests {
         // with two unknown factors it keeps its test
         let body = [vop1(0x001, 0, V + 3), vop2(MAC_LEGACY, 0, 2, V + 1)];
         assert_eq!(lowered(Some(true), &body).0[SELECT], 1);
+    }
+
+    /// Never ±0 nor a denormal: it never compares equal to 0, flushed or not.
+    fn away(x: u32) -> bool {
+        x & 0x7F80_0000 != 0
+    }
+
+    #[test]
+    fn a_factor_that_never_compares_equal_to_0_needs_no_compare_of_its_own() {
+        // `select(a == 0 || b == 0, +0, a * b)` is `select(b == 0, +0, a * b)` where `a == 0`
+        // never holds, and `a * b` where neither does.
+        let v = values();
+        let mut checked = 0;
+        for m in MODES {
+            for &a in v.iter().filter(|&&a| sign_of(a).away) {
+                assert!(away(a) && !is_zero(m, a), "{a:#010x}");
+                for &b in &v {
+                    let one = |x: u32, y: u32| select(is_zero(m, b), 0, fmul(m, x, y));
+                    assert_eq!(one(a, b), tested(m, a, b), "{m:?} {a:#010x} {b:#010x}");
+                    assert_eq!(one(b, a), tested(m, b, a), "{m:?} {b:#010x} {a:#010x}");
+                    if sign_of(b).away {
+                        assert_eq!(fmul(m, a, b), tested(m, a, b), "{m:?} {a:#010x} {b:#010x}");
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 20_000, "{checked}");
+        // Every constant that is not ±0 nor a denormal is taken (NaNs and infinities too), and
+        // none of those: they compare equal to 0, a denormal where the host flushes.
+        for &x in &v {
+            assert_eq!(sign_of(x).away, away(x), "{x:#010x}");
+        }
+        for x in [0, 0x8000_0000, 0x0000_0001, 0x807F_FFFF] {
+            assert!(!sign_of(x).away && is_zero(Mode::Flush, x), "{x:#010x}");
+        }
+    }
+
+    /// A constant is `pos` where it is at least the least normal (+∞ too; a denormal or a NaN
+    /// never), and `no_nan` where it is no NaN.
+    #[test]
+    fn a_constant_is_pos_and_no_nan_by_its_value() {
+        for &x in &values() {
+            let sign = sign_of(x);
+            assert_eq!(sign.pos, f(x) >= f32::MIN_POSITIVE, "{x:#010x}");
+            assert_eq!(sign.no_nan, !f(x).is_nan(), "{x:#010x}");
+        }
+    }
+
+    /// The hosts the facts below must hold on: how they round adds, whether they flush
+    /// denormal operands, results or both, and what their FMax and FMin give for a NaN.
+    fn hosts() -> Vec<Host> {
+        let mut h = Vec::new();
+        for round in [Round::Even, Round::TiesAway, Round::TowardZero] {
+            for (flush_operands, flush_results) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                for min_max_nan in [MinMaxNan::Other, MinMaxNan::Nan, MinMaxNan::Zero] {
+                    h.push(Host {
+                        round,
+                        flush_operands,
+                        flush_results,
+                        min_max_nan,
+                    });
+                }
+            }
+        }
+        h
+    }
+
+    /// The inputs the facts below are run on: the special values and every exponent.
+    fn inputs() -> Vec<u32> {
+        let mut v = values();
+        v.extend((0..=255u32).map(|e| e << 23 | 0x40_0001));
+        v
+    }
+
+    /// A form of an input `x` (a thread id's bits as an f32), what [`Module::float_sign`] is
+    /// to take it for: never ±0 nor a denormal (`away`), at least the least normal (`pos`).
+    struct Form {
+        what: String,
+        build: Box<dyn Fn(&mut Shader, usize, V) -> V>,
+        away: bool,
+        pos: bool,
+    }
+
+    fn form(
+        what: &str,
+        away: bool,
+        pos: bool,
+        build: impl Fn(&mut Shader, usize, V) -> V + 'static,
+    ) -> Form {
+        Form {
+            what: what.into(),
+            build: Box::new(build),
+            away,
+            pos,
+        }
+    }
+
+    /// A shader with an input: a thread id, and its bits as an f32.
+    fn with_input() -> (Shader, usize, V, V) {
+        let mut s = Shader::new(false);
+        let (c, i32t, f32t) = (s.entry, s.t.i32, s.t.f32);
+        let k0 = s.m.i32(0);
+        let x = s.op(c, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+        let xf = s.m.cast(c, Cast::Bitcast, x, f32t);
+        (s, c, x, xf)
+    }
+
+    impl Form {
+        /// What the translation knows of the form's value, and the form as a CPU program.
+        fn emit(&self) -> (FloatSign, Line) {
+            let (mut s, c, x, xf) = with_input();
+            let r = (self.build)(&mut s, c, xf);
+            (s.m.float_sign(r), s.m.straight_line(x, r))
+        }
+    }
+
+    fn fmax(s: &mut Shader, c: usize, a: V, b: V) -> V {
+        let f32t = s.t.f32;
+        s.op(c, "binary.f32", Attr::ReadNone, f32t, 35, &[a, b])
+    }
+
+    fn fmin(s: &mut Shader, c: usize, a: V, b: V) -> V {
+        let f32t = s.t.f32;
+        s.op(c, "binary.f32", Attr::ReadNone, f32t, 36, &[a, b])
+    }
+
+    fn k(s: &mut Shader, x: f32) -> V {
+        s.m.f32(x.to_bits())
+    }
+
+    /// `float(u32 x)`.
+    fn unsigned(s: &mut Shader, c: usize, x: V) -> V {
+        let (i32t, f32t) = (s.t.i32, s.t.f32);
+        let bits = s.m.cast(c, Cast::Bitcast, x, i32t);
+        s.m.cast(c, Cast::UiToFp, bits, f32t)
+    }
+
+    /// `float(i32 x)`.
+    fn signed(s: &mut Shader, c: usize, x: V) -> V {
+        let (i32t, f32t) = (s.t.i32, s.t.f32);
+        let bits = s.m.cast(c, Cast::Bitcast, x, i32t);
+        s.m.cast(c, Cast::SiToFp, bits, f32t)
+    }
+
+    /// `0.5 + float(u32 x)`: at least 0.5, never a NaN.
+    fn half_up(s: &mut Shader, c: usize, x: V) -> V {
+        let (h, u) = (k(s, 0.5), unsigned(s, c, x));
+        s.m.bin(c, Bin::Add, h, u)
+    }
+
+    /// `x < 0 ? -2 : NaN`: never ±0 nor a denormal, maybe a NaN.
+    fn minus_two_or_nan(s: &mut Shader, c: usize, x: V) -> V {
+        let (z, t, n) = (k(s, 0.0), k(s, -2.0), s.m.f32(0x7FC0_0000));
+        let l = s.m.cmp(c, pred::OLT, x, z);
+        s.m.select(c, l, t, n)
+    }
+
+    fn forms() -> Vec<Form> {
+        let mut v = Vec::new();
+        for p in [f32::MIN_POSITIVE, 0.5, 1.0, 2.0, f32::MAX, f32::INFINITY] {
+            v.push(form(
+                &format!("max({p:e}, float(u32 x))"),
+                true,
+                true,
+                move |s, c, x| {
+                    let (p, u) = (k(s, p), unsigned(s, c, x));
+                    fmax(s, c, p, u)
+                },
+            ));
+            v.push(form(
+                &format!("max(float(i32 x), {p:e})"),
+                true,
+                true,
+                move |s, c, x| {
+                    let (p, i) = (k(s, p), signed(s, c, x));
+                    fmax(s, c, i, p)
+                },
+            ));
+            v.push(form(
+                &format!("{p:e} + float(u32 x)"),
+                true,
+                true,
+                move |s, c, x| {
+                    let (p, u) = (k(s, p), unsigned(s, c, x));
+                    s.m.bin(c, Bin::Add, p, u)
+                },
+            ));
+            v.push(form(
+                &format!("float(u32 x) + {p:e}"),
+                true,
+                true,
+                move |s, c, x| {
+                    let (p, u) = (k(s, p), unsigned(s, c, x));
+                    s.m.bin(c, Bin::Add, u, p)
+                },
+            ));
+            // x may be a NaN: hosts differ on what a maximum of a NaN gives, nothing is taken
+            v.push(form(
+                &format!("max(x, {p:e})"),
+                false,
+                false,
+                move |s, c, x| {
+                    let p = k(s, p);
+                    fmax(s, c, x, p)
+                },
+            ));
+            v.push(form(
+                &format!("max({p:e}, x)"),
+                false,
+                false,
+                move |s, c, x| {
+                    let p = k(s, p);
+                    fmax(s, c, p, x)
+                },
+            ));
+        }
+        let at_least_half = |s: &mut Shader, c: usize, x: V| {
+            let (h, u) = (k(s, 0.5), unsigned(s, c, x));
+            fmax(s, c, u, h)
+        };
+        v.push(form(
+            "min(max(float(u32 x), 0.5), 2)",
+            true,
+            true,
+            move |s, c, x| {
+                let (m, t) = (at_least_half(s, c, x), k(s, 2.0));
+                fmin(s, c, m, t)
+            },
+        ));
+        v.push(form(
+            "min(max(float(u32 x), 0.5), -2)",
+            true,
+            false,
+            move |s, c, x| {
+                let (m, t) = (at_least_half(s, c, x), k(s, -2.0));
+                fmin(s, c, m, t)
+            },
+        ));
+        v.push(form(
+            "max(max(float(u32 x), 0.5), float(i32 x))",
+            true,
+            true,
+            move |s, c, x| {
+                let (m, i) = (at_least_half(s, c, x), signed(s, c, x));
+                fmax(s, c, m, i)
+            },
+        ));
+        v.push(form(
+            "(0.5 + float(u32 x)) + max(float(u32 x), 1)",
+            true,
+            true,
+            move |s, c, x| {
+                let (a, o, u) = (half_up(s, c, x), k(s, 1.0), unsigned(s, c, x));
+                let b = fmax(s, c, u, o);
+                s.m.bin(c, Bin::Add, a, b)
+            },
+        ));
+        v.push(form(
+            "float(u32 x) + max(float(u32 x), 0.5)",
+            true,
+            true,
+            move |s, c, x| {
+                let (a, u) = (at_least_half(s, c, x), unsigned(s, c, x));
+                s.m.bin(c, Bin::Add, u, a)
+            },
+        ));
+        v.push(form("x < 0 ? 0.5 : 2", true, true, |s, c, x| {
+            let (z, h, t) = (k(s, 0.0), k(s, 0.5), k(s, 2.0));
+            let l = s.m.cmp(c, pred::OLT, x, z);
+            s.m.select(c, l, h, t)
+        }));
+        v.push(form("x < 0 ? -2 : NaN", true, false, minus_two_or_nan));
+        v.push(form("min(x < 0 ? -2 : -1, 3)", true, false, |s, c, x| {
+            let (z, t, o, three) = (k(s, 0.0), k(s, -2.0), k(s, -1.0), k(s, 3.0));
+            let l = s.m.cmp(c, pred::OLT, x, z);
+            let m = s.m.select(c, l, t, o);
+            fmin(s, c, m, three)
+        }));
+        // Not taken: what can be ±0, a denormal, or (through a maximum or minimum) a NaN.
+        v.push(form("max(x, -2)", false, false, |s, c, x| {
+            let t = k(s, -2.0);
+            fmax(s, c, x, t)
+        }));
+        v.push(form("max(x, NaN)", false, false, |s, c, x| {
+            let n = s.m.f32(0x7FC0_0000);
+            fmax(s, c, x, n)
+        }));
+        v.push(form("max(float(u32 x), NaN)", false, false, |s, c, x| {
+            let (u, n) = (unsigned(s, c, x), s.m.f32(0x7FC0_0000));
+            fmax(s, c, u, n)
+        }));
+        v.push(form(
+            "min(max(float(u32 x), 0.5), NaN)",
+            false,
+            false,
+            move |s, c, x| {
+                let (m, t) = (at_least_half(s, c, x), s.m.f32(0x7FC0_0001));
+                fmin(s, c, m, t)
+            },
+        ));
+        v.push(form("max(x < 0 ? -2 : NaN, 1)", false, false, |s, c, x| {
+            let (m, o) = (minus_two_or_nan(s, c, x), k(s, 1.0));
+            fmax(s, c, m, o)
+        }));
+        v.push(form("min(x, 2)", false, false, |s, c, x| {
+            let t = k(s, 2.0);
+            fmin(s, c, x, t)
+        }));
+        v.push(form("max(x, 0)", false, false, |s, c, x| {
+            let z = k(s, 0.0);
+            fmax(s, c, x, z)
+        }));
+        v.push(form("max(0, x)", false, false, |s, c, x| {
+            let z = k(s, 0.0);
+            fmax(s, c, z, x)
+        }));
+        v.push(form("max(float(u32 x), 0)", false, false, |s, c, x| {
+            let (u, z) = (unsigned(s, c, x), k(s, 0.0));
+            fmax(s, c, u, z)
+        }));
+        v.push(form("max(0, float(u32 x))", false, false, |s, c, x| {
+            let (u, z) = (unsigned(s, c, x), k(s, 0.0));
+            fmax(s, c, z, u)
+        }));
+        v.push(form(
+            "float(u32 x) + float(u32 x)",
+            false,
+            false,
+            |s, c, x| {
+                let u = unsigned(s, c, x);
+                s.m.bin(c, Bin::Add, u, u)
+            },
+        ));
+        v.push(form("0 + float(u32 x)", false, false, |s, c, x| {
+            let (z, u) = (k(s, 0.0), unsigned(s, c, x));
+            s.m.bin(c, Bin::Add, z, u)
+        }));
+        v.push(form(
+            "max(float(u32 x), 0.5) + -0.5",
+            false,
+            false,
+            move |s, c, x| {
+                let (m, h) = (at_least_half(s, c, x), k(s, -0.5));
+                s.m.bin(c, Bin::Add, m, h)
+            },
+        ));
+        v.push(form(
+            "max(float(u32 x), 0.5) - 0.5",
+            false,
+            false,
+            move |s, c, x| {
+                let (m, h) = (at_least_half(s, c, x), k(s, 0.5));
+                s.m.bin(c, Bin::Sub, m, h)
+            },
+        ));
+        v.push(form("max(x, 0.5) + -0.5", false, false, |s, c, x| {
+            let (h, n) = (k(s, 0.5), k(s, -0.5));
+            let m = fmax(s, c, x, h);
+            s.m.bin(c, Bin::Add, m, n)
+        }));
+        v.push(form("-1 + float(u32 x)", false, false, |s, c, x| {
+            let (t, u) = (k(s, -1.0), unsigned(s, c, x));
+            s.m.bin(c, Bin::Add, t, u)
+        }));
+        v.push(form("1 + x", false, false, |s, c, x| {
+            let t = k(s, 1.0);
+            s.m.bin(c, Bin::Add, t, x)
+        }));
+        v.push(form("x < 0 ? 0.5 : 0", false, false, |s, c, x| {
+            let (z, h) = (k(s, 0.0), k(s, 0.5));
+            let l = s.m.cmp(c, pred::OLT, x, z);
+            s.m.select(c, l, h, z)
+        }));
+        // A minimum or maximum of an operand never ±0 and one that is +0 at x = 0.
+        v.push(form("min(float(u32 x), 2)", false, false, |s, c, x| {
+            let (u, t) = (unsigned(s, c, x), k(s, 2.0));
+            fmin(s, c, u, t)
+        }));
+        v.push(form("max(-2, float(u32 x))", false, false, |s, c, x| {
+            let (t, u) = (k(s, -2.0), unsigned(s, c, x));
+            fmax(s, c, t, u)
+        }));
+        // Two operands that are no NaNs, +∞ and -∞ for x < 0: their sum is a NaN.
+        v.push(form("inf + (x < 0 ? -inf : 1)", false, false, |s, c, x| {
+            let (z, i, n, o) = (
+                k(s, 0.0),
+                k(s, f32::INFINITY),
+                k(s, f32::NEG_INFINITY),
+                k(s, 1.0),
+            );
+            let l = s.m.cmp(c, pred::OLT, x, z);
+            let m = s.m.select(c, l, n, o);
+            s.m.bin(c, Bin::Add, i, m)
+        }));
+        v
+    }
+
+    #[test]
+    fn the_instructions_taken_as_away_from_zero_never_give_zero_nor_a_denormal() {
+        let (inputs, hosts) = (inputs(), hosts());
+        let mut slots = Vec::new();
+        let mut checked = 0;
+        for form in forms() {
+            let (sign, line) = form.emit();
+            assert_eq!(
+                (sign.away, sign.pos),
+                (form.away, form.pos),
+                "{}",
+                form.what
+            );
+            for host in &hosts {
+                for &x in &inputs {
+                    let r = line.run(x, *host, &mut slots);
+                    let what = || format!("{}: x {x:#010x} gives {r:#010x} on {host:?}", form.what);
+                    assert!(!sign.away || away(r), "{}", what());
+                    assert!(!sign.pos || f(r) >= f32::MIN_POSITIVE, "{}", what());
+                    assert!(!sign.no_nan || !f(r).is_nan(), "{}", what());
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 500_000, "{checked}");
+    }
+
+    /// Why a maximum of a value that may be a NaN is taken for nothing: hosts differ on what
+    /// it gives for a NaN, the other operand (D3D), the NaN, or anything (Vulkan's FMax).
+    #[test]
+    fn a_maximum_of_a_value_that_may_be_a_nan_is_taken_for_nothing() {
+        let half = form("max(x, 0.5)", false, false, |s, c, x| {
+            let h = k(s, 0.5);
+            fmax(s, c, x, h)
+        });
+        let (sign, line) = half.emit();
+        assert!(!sign.away && !sign.pos && !sign.no_nan, "{sign:?}");
+        let mut slots = Vec::new();
+        let on = |min_max_nan| Host {
+            min_max_nan,
+            ..Host::IEEE
+        };
+        assert_eq!(
+            line.run(0x7FA0_0000, on(MinMaxNan::Other), &mut slots),
+            0x3F00_0000
+        );
+        assert!(f(line.run(0x7FA0_0000, on(MinMaxNan::Nan), &mut slots)).is_nan());
+        assert_eq!(line.run(0x7FA0_0000, on(MinMaxNan::Zero), &mut slots), 0);
+    }
+
+    /// The float compares with 0 (`fcmp oeq`) of a CPU program.
+    fn zero_tests(line: &Line) -> usize {
+        line.steps
+            .iter()
+            .filter(|s| matches!(s, Step::Cmp(p, ..) if *p == pred::OEQ))
+            .count()
+    }
+
+    /// The legacy product of the forms `a` and `b` of one input as the translation emits it
+    /// ([`super::legacy_product_in`], the plain products on), and with its whole zero test,
+    /// `select(a == 0 || b == 0, +0, a * b)`, as CPU programs.
+    fn products(a: &Form, b: &Form) -> (Line, Line) {
+        let (mut s, c, x, xf) = with_input();
+        let (va, vb) = ((a.build)(&mut s, c, xf), (b.build)(&mut s, c, xf));
+        let before = lmul::set_test(Some(true));
+        let emitted = super::legacy_product_in(&mut s, c, va, vb);
+        lmul::set_test(before);
+        let zero = s.m.f32(0);
+        let m = s.m.bin(c, Bin::Mul, va, vb);
+        let az = s.m.cmp(c, pred::OEQ, va, zero);
+        let bz = s.m.cmp(c, pred::OEQ, vb, zero);
+        let z = s.m.bin(c, Bin::Or, az, bz);
+        let whole = s.m.select(c, z, zero, m);
+        (s.m.straight_line(x, emitted), s.m.straight_line(x, whole))
+    }
+
+    #[test]
+    fn the_emitted_product_tests_the_factors_that_can_be_zero_and_gives_the_whole_tests_bits() {
+        let x = || form("x", false, false, |_, _, x| x);
+        let up = || form("0.5 + float(u32 x)", true, true, half_up);
+        let nan = || form("x < 0 ? -2 : NaN", true, false, minus_two_or_nan);
+        // (a, b, the compares with 0 the emitted product keeps)
+        let pairs = [
+            (up(), x(), 1),
+            (x(), up(), 1),
+            (nan(), x(), 1),
+            (x(), nan(), 1),
+            (up(), nan(), 0),
+            (x(), x(), 2),
+        ];
+        let (inputs, hosts) = (inputs(), hosts());
+        let mut slots = Vec::new();
+        for (a, b, kept) in &pairs {
+            let (emitted, whole) = products(a, b);
+            assert_eq!(zero_tests(&whole), 2);
+            assert_eq!(zero_tests(&emitted), *kept, "{} × {}", a.what, b.what);
+            for host in &hosts {
+                for &i in &inputs {
+                    let (got, want) = (
+                        emitted.run(i, *host, &mut slots),
+                        whole.run(i, *host, &mut slots),
+                    );
+                    assert_eq!(
+                        got, want,
+                        "{} × {}, x {i:#010x} on {host:?}",
+                        a.what, b.what
+                    );
+                }
+            }
+        }
+    }
+
+    const MAX_F32: u8 = 0x10;
+    /// Inline constant 0.5.
+    const HALF: u16 = 240;
+
+    #[test]
+    fn a_factor_away_from_zero_loses_its_compare_and_two_take_the_plain_product() {
+        let census = |on: bool, body: &[u32]| {
+            let (n, _) = lowered(Some(on), body);
+            (n[FMUL], n[FCMP], n[OR], n[SELECT])
+        };
+        // v6 = 0.5 + float(u32 v1), never 0 nor a denormal; v0 = v6 × v2: v2's compare alone
+        let body = [
+            vop1(CVT_F32_U32, 6, V + 1),
+            vop2(ADD_F32, 6, 6, HALF),
+            vop2(MUL_LEGACY, 0, 2, V + 6),
+        ];
+        assert_eq!(census(true, &body), (1, 1, 0, 1));
+        assert_eq!(census(false, &body), (1, 2, 1, 1));
+        // -2.0 × v6: neither factor compares equal to 0, the plain product
+        let body = [
+            vop1(CVT_F32_U32, 6, V + 1),
+            vop2(ADD_F32, 6, 6, HALF),
+            vop2(MUL_LEGACY, 0, 6, MINUS_TWO),
+        ];
+        assert_eq!(census(true, &body), (1, 0, 0, 0));
+        assert_eq!(census(false, &body), (1, 2, 1, 1));
+        // v6 = max(0.5, float(u32 v1)): its compare goes; v0 = v6 × v2
+        let body = [
+            vop1(CVT_F32_U32, 5, V + 1),
+            vop2(MAX_F32, 6, 5, HALF),
+            vop2(MUL_LEGACY, 0, 2, V + 6),
+        ];
+        assert_eq!(census(true, &body), (1, 1, 0, 1));
+        // v6 = max(0.5, v1), v1 maybe a NaN: no fact, both compares stay
+        let body = [vop2(MAX_F32, 6, 1, HALF), vop2(MUL_LEGACY, 0, 2, V + 6)];
+        assert_eq!(census(true, &body), (1, 2, 1, 1));
+    }
+}
+
+#[cfg(test)]
+mod max_min_tests {
+    use super::super::bitcode::{Attr, Cast, FloatSign, Host, Line, MinMaxNan, Step, V};
+    use super::super::lmul;
+    use super::super::shader::Shader;
+    use super::int_image_load_tests::{image_load_2d, lower_image_load_cs_with, vop1};
+    use super::{max_min_in, max_min_old_in};
+
+    const fn vop2(op: u8, vdst: u8, vsrc1: u8, src0: u16) -> u32 {
+        (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    const fn vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+        [
+            0x35 << 26 | (op as u32 & 0x3FF) << 16 | vdst as u32,
+            (src2 as u32 & 0x1FF) << 18 | (src1 as u32 & 0x1FF) << 9 | (src0 as u32 & 0x1FF),
+        ]
+    }
+
+    /// A packed operation of two sources, each half from its own half (`op_sel_hi` set).
+    const fn vop3p(op: u8, vdst: u8, src0: u16, src1: u16) -> [u32; 2] {
+        [
+            0x33 << 26 | (op as u32 & 0x7F) << 16 | 1 << 14 | vdst as u32,
+            3 << 27 | (src1 as u32 & 0x1FF) << 9 | (src0 as u32 & 0x1FF),
+        ]
+    }
+
+    const V: u16 = 256;
+    const MUL_F32: u8 = 0x08;
+    const MIN_F32: u8 = 0x0F;
+    const MAX_F32: u8 = 0x10;
+    const MAX_F16: u8 = 0x39;
+    const MAX3_F16: u16 = 0x354;
+    const PK_MAX_F16: u8 = 0x12;
+    const CVT_F32_U32: u16 = 0x06;
+    /// The literal that follows the instruction.
+    const LITERAL: u16 = 255;
+    /// Inline constants 0.5, 2.0 and -2.0.
+    const HALF: u16 = 240;
+    const TWO: u16 = 244;
+    const MINUS_TWO: u16 = 245;
+
+    /// The float selects of the lowering of `body` (`Module::float_census`): each `v_max_f32`
+    /// or `v_min_f32` that keeps its order of ±0 has one.
+    fn selects(body: &[u32]) -> usize {
+        lower_image_load_cs_with(image_load_2d(7, 1, 16, 1), body).float_census[2]
+    }
+
+    /// The maximum (`max`) or minimum of the constant `k` and an input (a thread id's bits as an
+    /// f32), `k` first or not, as `emit` emits it, as a CPU program.
+    fn emitted_by(
+        emit: fn(&mut Shader, usize, bool, V, V) -> V,
+        max: bool,
+        k: u32,
+        first: bool,
+    ) -> Line {
+        let mut s = Shader::new(false);
+        let (c, i32t, f32t) = (s.entry, s.t.i32, s.t.f32);
+        let k0 = s.m.i32(0);
+        let x = s.op(c, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+        let xf = s.m.cast(c, Cast::Bitcast, x, f32t);
+        let k = s.m.f32(k);
+        let (a, b) = if first { (k, xf) } else { (xf, k) };
+        let r = emit(&mut s, c, max, a, b);
+        s.m.straight_line(x, r)
+    }
+
+    /// Hosts that keep or flush denormals and give the other operand, the NaN or +0 for a NaN
+    /// in a maximum or minimum.
+    fn hosts() -> Vec<Host> {
+        let mut hosts = Vec::new();
+        for min_max_nan in [MinMaxNan::Other, MinMaxNan::Nan, MinMaxNan::Zero] {
+            for host in [Host::IEEE, Host::FLUSHING] {
+                hosts.push(Host {
+                    min_max_nan,
+                    ..host
+                });
+            }
+        }
+        hosts
+    }
+
+    /// RDNA's `v_max_f32` and `v_min_f32` of two zeros: -0 orders below +0, so the maximum of
+    /// +0 and -0 is +0 and their minimum -0, in either order.
+    fn rdna_of_zeros(max: bool, a: u32, b: u32) -> u32 {
+        let minus = |x: u32| x == 0x8000_0000;
+        let negative = if max {
+            minus(a) && minus(b)
+        } else {
+            minus(a) || minus(b)
+        };
+        if negative { 0x8000_0000 } else { 0 }
+    }
+
+    /// The four pairs of ±0, maximum and minimum, as [`max_min_in`] emits them, against RDNA's
+    /// rule, on every host (whose FMax and FMin may give either zero there).
+    #[test]
+    fn two_zeros_order_minus_zero_below_plus_zero_as_rdna_does() {
+        let hosts = hosts();
+        let mut slots = Vec::new();
+        for max in [true, false] {
+            for k in [0, 0x8000_0000] {
+                for first in [true, false] {
+                    let line = emitted_by(max_min_in, max, k, first);
+                    for host in &hosts {
+                        for x in [0, 0x8000_0000] {
+                            let (a, b) = if first { (k, x) } else { (x, k) };
+                            assert_eq!(
+                                line.run(x, *host, &mut slots),
+                                rdna_of_zeros(max, a, b),
+                                "max {max} of {a:#010x} and {b:#010x} on {host:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The f16 and packed forms read their operands through `legacyF16ToF32`, which can give
+    /// ±0 and of which nothing is known: each maximum keeps its order of zeros.
+    #[test]
+    fn the_f16_and_packed_forms_keep_the_order_of_zeros() {
+        assert_eq!(selects(&[vop2(MAX_F16, 0, 2, V + 1)]), 1);
+        assert_eq!(selects(&vop3(MAX3_F16, 0, V + 1, V + 2, V + 3)), 2);
+        assert_eq!(selects(&vop3p(PK_MAX_F16, 0, V + 1, V + 2)), 2);
+        let mut s = Shader::new(false);
+        let (c, i32t, f32t) = (s.entry, s.t.i32, s.t.f32);
+        let k0 = s.m.i32(0);
+        let x = s.op(c, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+        let h = s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+        let nothing = FloatSign {
+            no_minus_zero: false,
+            finite_plus: false,
+            away: false,
+            pos: false,
+            no_nan: false,
+        };
+        assert_eq!(s.m.float_sign(h), nothing);
+    }
+
+    #[test]
+    fn the_order_of_zeros_is_left_out_only_beside_a_constant_that_is_no_zero_with_the_same_bits() {
+        // The order tests the operands' bits, not the op's result: the same bits whatever the
+        // host's FMax and FMin give for a NaN, and however it rounds and flushes.
+        let mut values: Vec<u32> = vec![0, 1, 0x7F_FFFF, 0x80_0000, 0x3F80_0000, 0x7F80_0000];
+        values.extend([0x7FC0_0000, 0x7FA0_0000, 0x7F80_0001]);
+        let negatives: Vec<u32> = values.iter().map(|x| x | 0x8000_0000).collect();
+        values.extend(negatives);
+        let hosts = hosts();
+        let kept = |l: &Line| {
+            l.steps
+                .iter()
+                .filter(|s| matches!(s, Step::Select(..)))
+                .count()
+        };
+        let mut slots = Vec::new();
+        for &k in &values {
+            for max in [true, false] {
+                for first in [true, false] {
+                    let new = emitted_by(max_min_in, max, k, first);
+                    let old = emitted_by(max_min_old_in, max, k, first);
+                    let ordered = k & 0x7FFF_FFFF == 0;
+                    assert_eq!(
+                        (kept(&new), kept(&old)),
+                        (usize::from(ordered), 1),
+                        "{k:#010x}"
+                    );
+                    for host in &hosts {
+                        for &x in &values {
+                            let (got, want) =
+                                (new.run(x, *host, &mut slots), old.run(x, *host, &mut slots));
+                            assert_eq!(got, want, "k {k:#010x} x {x:#010x} max {max} on {host:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_constant_other_than_a_zero_leaves_no_zeros_to_order() {
+        assert_eq!(selects(&[vop2(MAX_F32, 0, 2, TWO)]), 0);
+        assert_eq!(selects(&[vop2(MIN_F32, 0, 2, MINUS_TWO)]), 0);
+        // a NaN (quiet or signalling) and a denormal are no zeros either
+        assert_eq!(selects(&[vop2(MAX_F32, 0, 2, LITERAL), 0x7FC0_0000]), 0);
+        assert_eq!(selects(&[vop2(MAX_F32, 0, 2, LITERAL), 0x7FA0_0000]), 0);
+        assert_eq!(selects(&[vop2(MIN_F32, 0, 2, LITERAL), 0x0000_0001]), 0);
+        // +0, -0 and two registers keep the order
+        assert_eq!(selects(&[vop2(MAX_F32, 0, 2, LITERAL), 0]), 1);
+        assert_eq!(selects(&[vop2(MIN_F32, 0, 2, LITERAL), 0x8000_0000]), 1);
+        assert_eq!(selects(&[vop2(MAX_F32, 0, 2, V + 1)]), 1);
+    }
+
+    #[test]
+    fn an_operand_never_zero_leaves_no_zeros_to_order() {
+        // v5 = float(u32 v1), v6 = max(0.5, v5): at least 0.5, never a NaN; v0 = min(v6, v2)
+        let body = [
+            vop1(CVT_F32_U32, 5, V + 1),
+            vop2(MAX_F32, 6, 5, HALF),
+            vop2(MIN_F32, 0, 2, V + 6),
+        ];
+        assert_eq!(selects(&body), 0);
+        // with LEONIDA_LEGACY_MUL=0 the facts are not taken: v0 keeps its order (v6 not)
+        let before = lmul::set_test(Some(false));
+        let off = selects(&body);
+        lmul::set_test(before);
+        assert_eq!(off, 1);
+        // v6 = max(0.5, v1), v1 maybe a NaN: nothing is taken of v6, v0 keeps its order
+        assert_eq!(
+            selects(&[vop2(MAX_F32, 6, 1, HALF), vop2(MIN_F32, 0, 2, V + 6)]),
+            1
+        );
+        // v6 = max(v1, v2) may be a zero: v0 = max(v6, v3) keeps the order, as v6 does
+        assert_eq!(
+            selects(&[vop2(MAX_F32, 6, 1, V + 2), vop2(MAX_F32, 0, 3, V + 6)]),
+            2
+        );
+    }
+
+    #[test]
+    fn an_operand_that_can_be_plus_zero_keeps_the_order() {
+        // v6 = float(u32 v1) (+0 for 0), or v6 = v1 × v1 (+0 for 0): v0 = max(v6, v2)
+        assert_eq!(
+            selects(&[vop1(CVT_F32_U32, 6, V + 1), vop2(MAX_F32, 0, 2, V + 6)]),
+            1
+        );
+        assert_eq!(
+            selects(&[vop2(MUL_F32, 6, 1, V + 1), vop2(MAX_F32, 0, 2, V + 6)]),
+            1
+        );
     }
 }

@@ -14,7 +14,7 @@ pub mod opt;
 mod pairs;
 
 #[cfg(test)]
-pub(crate) use line::{Host, Line, Round};
+pub(crate) use line::{Host, Line, MinMaxNan, Round, Step};
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -241,6 +241,13 @@ pub(crate) struct FloatSign {
     pub no_minus_zero: bool,
     /// Always a finite number >= +0 that is not -0 nor a denormal.
     pub finite_plus: bool,
+    /// Never ±0 nor a denormal (an infinity or a NaN may be): it never compares equal to 0,
+    /// whether the host flushes denormals or not, and its magnitude bits are never all 0.
+    pub away: bool,
+    /// Never a NaN, and at least the least normal f32 (+∞ included): `away` too.
+    pub pos: bool,
+    /// Never a NaN, whatever the inputs.
+    pub no_nan: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -446,7 +453,8 @@ impl Module {
     /// An upper bound on the unsigned value of the `i32` value `v`, from how it
     /// is computed: constants, `and`, `lshr` and `shl` by constants, `add`,
     /// `mul` and `or` of bounded values that cannot wrap, `select`, and the
-    /// unsigned minimum (`dx.op.binary.i32` 40); `u32::MAX` for anything else.
+    /// unsigned minimum and maximum (`dx.op.binary.i32` 40, 39); `u32::MAX` for
+    /// anything else.
     pub fn u32_bound(&self, v: V) -> u32 {
         self.bound_at(v, 8)
     }
@@ -496,6 +504,14 @@ impl Module {
             {
                 b(args[1]).min(b(args[2]))
             }
+            // UMax: one of its operands, as a select of them.
+            Op::Call(f, args)
+                if self.funcs[*f as usize].name == "dx.op.binary.i32"
+                    && args.len() == 3
+                    && self.int_value(args[0]) == Some(39) =>
+            {
+                b(args[1]).max(b(args[2]))
+            }
             _ => ANY,
         }
     }
@@ -526,7 +542,8 @@ impl Module {
 
     /// What the instructions that make the f32 `v` prove of its sign and class, whatever the
     /// program's inputs (looked through bitcasts, and through selects whose two values both
-    /// have it, a few deep). For the legacy product's plain form (`Lower::legacy_mul`).
+    /// have it, a few deep). For the legacy product's plain form (`Lower::legacy_mul`) and
+    /// the order of zeros of a maximum or minimum (`Lower::max_min`).
     pub fn float_sign(&self, v: V) -> FloatSign {
         self.float_sign_at(v, 4)
     }
@@ -535,6 +552,9 @@ impl Module {
         const NONE: FloatSign = FloatSign {
             no_minus_zero: false,
             finite_plus: false,
+            away: false,
+            pos: false,
+            no_nan: false,
         };
         if let Some(k) = self.float_k(v) {
             let bits = k.to_bits();
@@ -544,6 +564,9 @@ impl Module {
                 // not -0, and not a negative denormal (a host that flushes makes it -0)
                 no_minus_zero: !(negative && zero_or_denormal),
                 finite_plus: bits == 0 || (!negative && k.is_normal()),
+                away: !zero_or_denormal,
+                pos: k >= f32::MIN_POSITIVE,
+                no_nan: !k.is_nan(),
             };
         }
         let V::Inst(i) = v else { return NONE };
@@ -560,16 +583,19 @@ impl Module {
             Op::Cast(Cast::UiToFp, _) => FloatSign {
                 no_minus_zero: true,
                 finite_plus: true,
+                no_nan: true,
+                ..NONE
             },
             Op::Cast(Cast::SiToFp, _) => FloatSign {
                 no_minus_zero: true,
-                finite_plus: false,
+                no_nan: true,
+                ..NONE
             },
             // `x * x` (the same bits twice, whatever bitcasts read them): + but for a NaN; one
             // that flushes rounds to +0.
             Op::Bin(Bin::Mul, a, b) if self.bits_of(*a) == self.bits_of(*b) => FloatSign {
                 no_minus_zero: true,
-                finite_plus: false,
+                ..NONE
             },
             Op::Call(f, args)
                 if self.funcs[*f as usize].name == "dx.op.unary.f32"
@@ -578,7 +604,7 @@ impl Module {
                 // `FAbs`: the sign bit cleared.
                 FloatSign {
                     no_minus_zero: true,
-                    finite_plus: false,
+                    ..NONE
                 }
             }
             Op::Select(_, t, f) if depth > 0 => {
@@ -589,6 +615,54 @@ impl Module {
                 FloatSign {
                     no_minus_zero: t.no_minus_zero && f.no_minus_zero,
                     finite_plus: t.finite_plus && f.finite_plus,
+                    away: t.away && f.away,
+                    pos: t.pos && f.pos,
+                    no_nan: t.no_nan && f.no_nan,
+                }
+            }
+            // `a + b` of one at least the least normal (`pos`) and one that is no NaN and at
+            // least +0 (`pos`, `finite_plus`): at least the least normal, which every rounding
+            // keeps (it is a float) and no flush touches, or +∞; no NaN (no -∞ to add).
+            Op::Bin(Bin::Add, a, b) if depth > 0 => {
+                let (a, b) = (
+                    self.float_sign_at(*a, depth - 1),
+                    self.float_sign_at(*b, depth - 1),
+                );
+                let pos = (a.pos && (b.pos || b.finite_plus)) || (b.pos && a.finite_plus);
+                FloatSign {
+                    away: pos,
+                    pos,
+                    no_nan: pos,
+                    ..NONE
+                }
+            }
+            // `FMax` and `FMin` of two operands that are never NaNs: the greater or the lesser
+            // of them, compared as the host reads denormals; an operand that is no denormal
+            // comes back as it is. Not where an operand may be a NaN: hosts differ there (D3D
+            // gives the other operand, IEEE-754 2008 maxNum a NaN for a signalling one,
+            // Vulkan's GLSL.std.450 FMax and FMin are undefined), so nothing is taken then.
+            // The maximum is at least either operand; the minimum of two at least the least
+            // normal is too; either of two operands never ±0 nor a denormal is one of them.
+            Op::Call(f, args)
+                if depth > 0
+                    && self.funcs[*f as usize].name == "dx.op.binary.f32"
+                    && args.len() == 3
+                    && matches!(self.int_value(args[0]), Some(35 | 36)) =>
+            {
+                let max = self.int_value(args[0]) == Some(35);
+                let (a, b) = (
+                    self.float_sign_at(args[1], depth - 1),
+                    self.float_sign_at(args[2], depth - 1),
+                );
+                if !(a.no_nan && b.no_nan) {
+                    return NONE;
+                }
+                let pos = if max { a.pos || b.pos } else { a.pos && b.pos };
+                FloatSign {
+                    away: pos || (a.away && b.away),
+                    pos,
+                    no_nan: true,
+                    ..NONE
                 }
             }
             _ => NONE,
@@ -604,6 +678,20 @@ impl Module {
             }
         }
         v
+    }
+
+    /// For tests: the calls of `dx.op.<name>` with `opcode`.
+    #[cfg(test)]
+    pub(super) fn dx_calls(&self, name: &str, opcode: i64) -> usize {
+        let name = format!("dx.op.{name}");
+        self.insts
+            .iter()
+            .filter(|inst| {
+                matches!(&inst.op, Op::Call(f, args)
+                    if self.funcs[*f as usize].name == name
+                        && args.first().and_then(|&k| self.int_value(k)) == Some(opcode))
+            })
+            .count()
     }
 
     /// For tests: the float instructions of the module, by kind: `fmul`, float compares,
