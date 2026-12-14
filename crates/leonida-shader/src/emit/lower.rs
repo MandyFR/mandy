@@ -672,6 +672,12 @@ struct Lower<'a> {
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
     pair: Option<V>,
+    /// With `exchange` and [`pingpong_exchange`]: how far the second bank of exchange dwords
+    /// lies past the first; the `pair + 0` of each exchange and the barrier after its loads,
+    /// which `bitcode::Module::ping_pong_exchanges` alternates and leaves out at the end.
+    exchange_bank_stride: Option<u32>,
+    exchange_bank_adds: HashSet<u32>,
+    exchange_trailing_syncs: HashSet<u32>,
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
@@ -2746,6 +2752,32 @@ fn hands_over_views<'a>(insts: impl Iterator<Item = &'a Inst> + Clone) -> bool {
 }
 
 // amd-only: end
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`pingpong_exchange`] as if `LEONIDA_PINGPONG_EXCHANGE` said so.
+    pub(super) static TEST_PINGPONG: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: the barriers the last lowering's two banks left out.
+    pub(super) static TEST_PINGPONG_DROPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `LEONIDA_PINGPONG_EXCHANGE` (off unless `1`, `on` or `true`): a console wave64 program run as
+/// two host waves of 32 in groups of more than 32 threads exchanges between its halves through
+/// two banks of exchange dwords taken in turn, with one group barrier an exchange instead of two
+/// ([`super::bitcode::Module::ping_pong_exchanges`]). Part of every translation's key
+/// (`crate::SWITCHES`). Adapted from skuza-oss/vodka v0.7.2, GPL-3.0-or-later.
+pub(crate) fn pingpong_exchange() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PINGPONG.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LEONIDA_PINGPONG_EXCHANGE").ok().as_deref().map(str::trim).is_some_and(|v| {
+            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+        })
+    })
+}
+
 /// Whether lowering uses the forms for an adapter limited to 32 lanes.
 pub fn host_uses_wave32() -> bool {
     // (lane pairs: lowered for waves of 64, which the pairing then makes of the host's)
@@ -3054,6 +3086,10 @@ impl<'a> Lower<'a> {
         let mut lds_left = LdsLeft::default();
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
+        // with `exchange` and `pingpong_exchange`: the second bank's distance from the first
+        let mut exchange_bank_stride: Option<u32> = None;
+        // (where the first bank starts and how many dwords it takes)
+        let mut second_bank: Option<(u32, u32)> = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         // by hash: the blocks every lane runs are those the whole console wave reaches together
@@ -3196,7 +3232,12 @@ impl<'a> Lower<'a> {
                                 // (none for host waves on their own, which exchange nothing)
                                 exchange = Some((s.lds_dwords, group <= 32, all));
                                 if !own_barriers {
-                                    s.lds_dwords += 2 * group.div_ceil(64);
+                                    let pairs = 2 * group.div_ceil(64);
+                                    // (a second bank of pairs, placed past the other dwords below)
+                                    if pingpong_exchange() && group > 32 && !LOCAL_WAVES.get() {
+                                        second_bank = Some((s.lds_dwords, pairs));
+                                    }
+                                    s.lds_dwords += pairs;
                                 }
                                 // by hash: a dword for each lane read of the block that has
                                 // the most, per console wave
@@ -3227,6 +3268,14 @@ impl<'a> Lower<'a> {
             if group > 32 && !fixed.left.is_empty() {
                 gone_slot = Some(s.lds_dwords);
                 s.lds_dwords += group.div_ceil(32);
+            }
+            // `pingpong_exchange`: the exchange dwords' second bank, last, where the group memory
+            // still fits the host's 32 KiB; else the one bank and both barriers
+            if let Some((first, pairs)) = second_bank
+                && s.lds_dwords + pairs <= 8192
+            {
+                exchange_bank_stride = Some(s.lds_dwords - first);
+                s.lds_dwords += pairs;
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
@@ -3362,6 +3411,9 @@ impl<'a> Lower<'a> {
             exchange,
             clane: None,
             pair: None,
+            exchange_bank_stride,
+            exchange_bank_adds: HashSet::new(),
+            exchange_trailing_syncs: HashSet::new(),
             halves,
             wave_base: None,
             flat: None,
@@ -4128,6 +4180,14 @@ impl<'a> Lower<'a> {
             && self.free_phis.is_empty())
         {
             return Err(unsupported(0, "a join made after the joins were filled"));
+        }
+        if let Some(stride) = self.exchange_bank_stride {
+            let _dropped = self
+                .s
+                .m
+                .ping_pong_exchanges(stride, &self.exchange_bank_adds, &self.exchange_trailing_syncs);
+            #[cfg(test)]
+            TEST_PINGPONG_DROPPED.set(_dropped);
         }
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
@@ -5901,11 +5961,11 @@ impl<'a> Lower<'a> {
     }
 
     /// A group barrier with an LDS fence in `block`.
-    fn group_sync(&mut self, block: usize) {
+    fn group_sync(&mut self, block: usize) -> V {
         self.meets.push(self.ir_block(block));
         let mode = self.s.m.i32(MEETING_MODE);
         let void = self.s.t.void;
-        self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode])
     }
 
     /// The IR block whose lowering made DXIL block `block`: the block being lowered, or an
@@ -5940,7 +6000,7 @@ impl<'a> Lower<'a> {
             return (lo, hi);
         }
         // the pair of dwords of this thread's console wave: its half's, then both
-        let pair = self.exchange_pair(slot);
+        let pair = self.exchange_bank(at, slot);
         let cl = self.console_lane();
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
@@ -5955,9 +6015,38 @@ impl<'a> Lower<'a> {
         let p1 = self.s.m.element(at, lds, k1);
         let lo = self.s.m.load(at, p0);
         let hi = self.s.m.load(at, p1);
-        // the slots are written again only after every thread read them
-        self.group_sync(at);
+        // the slots are written again only after every thread read them (with two banks, the
+        // next exchange's barrier orders that: [`Self::exchange_bank`])
+        let trailing = self.group_sync(at);
+        self.trailing_exchange_sync(pair, trailing);
         (lo, hi)
+    }
+
+    /// The first exchange dword of this thread's console wave for one exchange: with
+    /// `exchange_bank_stride`, a `pair + 0` that `bitcode::Module::ping_pong_exchanges` turns
+    /// into the bank this exchange takes, else the pair itself.
+    fn exchange_bank(&mut self, at: usize, slot: u32) -> V {
+        let pair = self.exchange_pair(slot);
+        if self.exchange_bank_stride.is_none() {
+            return pair;
+        }
+        let zero = self.s.m.i32(0);
+        let base = self.s.m.bin(at, Bin::Add, pair, zero);
+        if let V::Inst(id) = base {
+            self.exchange_bank_adds.insert(id);
+        }
+        base
+    }
+
+    /// The barrier after an exchange's loads, left out with two banks: only where the exchange
+    /// took its dwords from [`Self::exchange_bank`]'s alternating base.
+    fn trailing_exchange_sync(&mut self, base: V, trailing: V) {
+        if self.exchange_bank_stride.is_some()
+            && let (V::Inst(add), V::Inst(sync)) = (base, trailing)
+            && self.exchange_bank_adds.contains(&add)
+        {
+            self.exchange_trailing_syncs.insert(sync);
+        }
     }
 
     /// The first of the two exchange dwords of this thread's console wave (made in the entry
@@ -11602,7 +11691,7 @@ impl<'a> Lower<'a> {
                     }
                     let cl = self.console_lane();
                     let is = self.s.m.cmp(self.cur, pred::EQ, cl, lane);
-                    let k = self.exchange_pair(slot);
+                    let k = self.exchange_bank(self.cur, slot);
                     let at = self.begin_guarded(Some(is));
                     let lds = self.s.lds();
                     let ptr = self.s.m.element(self.cur, lds, k);
@@ -11612,7 +11701,8 @@ impl<'a> Lower<'a> {
                     self.group_sync(c2);
                     let ptr = self.s.m.element(c2, lds, k);
                     let r = self.s.m.load(c2, ptr);
-                    self.group_sync(c2);
+                    let trailing = self.group_sync(c2);
+                    self.trailing_exchange_sync(k, trailing);
                     return int(self, r);
                 }
                 let r = self.read_lane(a, lane);

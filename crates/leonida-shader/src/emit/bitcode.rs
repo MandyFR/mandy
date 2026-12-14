@@ -1109,6 +1109,95 @@ impl Module {
         (rpo, preds, idom)
     }
 
+    /// Double-buffered exchange dwords (`LEONIDA_PINGPONG_EXCHANGE`, `lower.rs`): each
+    /// instruction of `bank_adds` is `pair + 0`, the first exchange dword of a console wave in
+    /// one exchange of its two host waves. It becomes `pair + bank`, where `bank` alternates
+    /// between 0 and `stride` at every such instruction along every path (a join at a block
+    /// with several predecessors, loop headers included), and the barriers of `trailing_syncs`
+    /// (the one after each exchange's loads) are left out.
+    ///
+    /// Exact: two exchanges that write the same bank have an exchange of the other bank
+    /// between them on every path, and the group barrier between that one's stores and its
+    /// loads is passed by every thread only after each has read the earlier exchange. That
+    /// barrier orders the earlier reads before the later stores, as the barrier left out did.
+    /// Every writer of the exchange dwords must be in `bank_adds`, and every exchange's
+    /// trailing barrier in `trailing_syncs` only if its base is.
+    ///
+    /// How many barriers it left out (none where it changed nothing).
+    ///
+    /// Adapted from skuza-oss/vodka v0.7.2, GPL-3.0-or-later.
+    pub(crate) fn ping_pong_exchanges(
+        &mut self,
+        stride: u32,
+        bank_adds: &std::collections::HashSet<u32>,
+        trailing_syncs: &std::collections::HashSet<u32>,
+    ) -> usize {
+        if stride == 0 || bank_adds.is_empty() || self.blocks.is_empty() {
+            return 0;
+        }
+        let (rpo, preds, _) = self.analyze();
+        // (an entry block that is also a loop's has no bank to start from)
+        if rpo.is_empty() || !preds[0].is_empty() {
+            return 0;
+        }
+        let mut dropped = 0;
+        let n = self.blocks.len();
+        let i32t = self.int(32);
+        let zero = self.i32(0);
+        let k_stride = self.i32(stride);
+        // The bank at a block's start: 0 at the entry, a join where several edges meet (or a
+        // block that is its own predecessor), else its one predecessor's at its end.
+        let mut bank_in: Vec<Option<V>> = vec![None; n];
+        let mut bank_out: Vec<Option<V>> = vec![None; n];
+        let mut joins = Vec::new();
+        for &b in &rpo {
+            if b == 0 {
+                bank_in[b] = Some(zero);
+            } else if preds[b].len() > 1 || preds[b] == [b] {
+                bank_in[b] = Some(self.phi(b, i32t));
+                joins.push(b);
+            }
+        }
+        for &b in &rpo {
+            let mut bank = match bank_in[b] {
+                Some(v) => v,
+                None => bank_out[preds[b][0]].expect("a single predecessor comes first in reverse postorder"),
+            };
+            let body = std::mem::take(&mut self.blocks[b].body);
+            let mut kept = Vec::with_capacity(body.len() + 2);
+            for id in body {
+                if trailing_syncs.contains(&id) {
+                    dropped += 1;
+                    continue;
+                }
+                kept.push(id);
+                if bank_adds.contains(&id)
+                    && let Op::Bin(Bin::Add, pair, _) = self.insts[id as usize].op
+                {
+                    self.insts[id as usize].op = Op::Bin(Bin::Add, pair, bank);
+                    let next = self.insts.len() as u32;
+                    self.insts.push(Inst {
+                        ty: i32t,
+                        op: Op::Bin(Bin::Xor, bank, k_stride),
+                    });
+                    kept.push(next);
+                    bank = V::Inst(next);
+                }
+            }
+            self.blocks[b].body = kept;
+            bank_out[b] = Some(bank);
+        }
+        for b in joins {
+            let phi = bank_in[b].expect("a join");
+            let incoming = preds[b]
+                .iter()
+                .map(|&p| (bank_out[p].expect("a reachable predecessor"), p))
+                .collect();
+            self.set_phi(phi, incoming);
+        }
+        dropped
+    }
+
     pub fn write(&self) -> Vec<u8> {
         let est_words = self
             .insts
@@ -1739,5 +1828,111 @@ mod tests {
         m.single_latches();
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
+    }
+    /// `ping_pong_exchanges` (`LEONIDA_PINGPONG_EXCHANGE`), on a hand-made module: an exchange
+    /// in the entry block, two in a loop's body and one after the loop, each `pair + 0`, a
+    /// store, a barrier, a load and a trailing barrier. Every trailing barrier goes, the others
+    /// stay, and along every path tried two exchanges in a row take different banks, so two of
+    /// the same bank always have the other bank's first barrier between them.
+    #[test]
+    fn ping_pong_exchanges_alternate_banks_on_every_path_and_drop_trailing_barriers() {
+        use std::collections::{HashMap, HashSet};
+        const PAIR: u32 = 8;
+        const STRIDE: u32 = 4;
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let fty = m.func_ty(void, vec![]);
+        m.ptr(fty);
+        let _main = m.function("main", fty, None, true);
+        let touch_ty = m.func_ty(void, vec![i32t]);
+        m.ptr(touch_ty);
+        let touch = m.function("touch", touch_ty, Some(Attr::NoUnwind), false);
+        let barrier = m.function("barrier", fty, Some(Attr::NoDuplicate), false);
+        let (entry, header, body, exit) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        let pair = m.i32(PAIR);
+        let zero = m.i32(0);
+        let (mut adds, mut trailing, mut kept) = (HashSet::new(), HashSet::new(), HashSet::new());
+        let mut exchange = |m: &mut Module, b: usize| {
+            let V::Inst(base) = m.bin(b, Bin::Add, pair, zero) else { unreachable!() };
+            adds.insert(base);
+            m.call(b, touch, vec![V::Inst(base)]);
+            let V::Inst(raw) = m.call(b, barrier, vec![]) else { unreachable!() };
+            kept.insert(raw);
+            m.call(b, touch, vec![V::Inst(base)]);
+            let V::Inst(war) = m.call(b, barrier, vec![]) else { unreachable!() };
+            trailing.insert(war);
+            base
+        };
+        let e0 = exchange(&mut m, entry);
+        let e1 = exchange(&mut m, body);
+        let e2 = exchange(&mut m, body);
+        let e3 = exchange(&mut m, exit);
+        let c = m.cmp(header, pred::EQ, pair, zero);
+        m.terminate(entry, Term::Br(header));
+        m.terminate(header, Term::CondBr(c, body, exit));
+        m.terminate(body, Term::Br(header));
+        m.terminate(exit, Term::Ret);
+
+        assert_eq!(m.ping_pong_exchanges(STRIDE, &adds, &trailing), 4);
+        let left: HashSet<u32> = m.blocks.iter().flat_map(|b| b.body.iter().copied()).collect();
+        assert!(trailing.iter().all(|t| !left.contains(t)), "a trailing barrier stayed");
+        assert!(kept.iter().all(|k| left.contains(k)), "a barrier before the loads went");
+
+        // The bank each exchange takes, block by block along `path` (phis by the edge taken).
+        let run = |m: &Module, path: &[usize]| -> Vec<(u32, u32)> {
+            let mut vals: HashMap<u32, u32> = HashMap::new();
+            let value = |vals: &HashMap<u32, u32>, v: V| match v {
+                V::Const(i) => match m.consts[i as usize].1 {
+                    Const::Int(x) => x as u32,
+                    ref c => panic!("{c:?}"),
+                },
+                V::Inst(i) => vals[&i],
+                v => panic!("{v:?}"),
+            };
+            let mut taken = Vec::new();
+            let mut prev = None;
+            for &b in path {
+                let phis: Vec<(u32, u32)> = m.blocks[b]
+                    .phis
+                    .iter()
+                    .map(|&i| {
+                        let Op::Phi(ref inc) = m.insts[i as usize].op else { unreachable!() };
+                        let &(v, _) = inc.iter().find(|e| Some(e.1) == prev).expect("an edge taken");
+                        (i, value(&vals, v))
+                    })
+                    .collect();
+                vals.extend(phis);
+                for &i in &m.blocks[b].body {
+                    if let Op::Bin(op, x, y) = m.insts[i as usize].op {
+                        let (x, y) = (value(&vals, x), value(&vals, y));
+                        let r = match op {
+                            Bin::Add => x.wrapping_add(y),
+                            Bin::Xor => x ^ y,
+                            op => panic!("{op:?}"),
+                        };
+                        vals.insert(i, r);
+                        if adds.contains(&i) {
+                            taken.push((i, r - PAIR));
+                        }
+                    }
+                }
+                prev = Some(b);
+            }
+            taken
+        };
+        for (path, order) in [
+            (vec![entry, header, exit], vec![e0, e3]),
+            (vec![entry, header, body, header, exit], vec![e0, e1, e2, e3]),
+            (vec![entry, header, body, header, body, header, body, header, exit], vec![e0, e1, e2, e1, e2, e1, e2, e3]),
+        ] {
+            let taken = run(&m, &path);
+            assert_eq!(taken.iter().map(|t| t.0).collect::<Vec<_>>(), order);
+            assert_eq!(taken[0].1, 0, "{taken:?}");
+            for w in taken.windows(2) {
+                assert!(w[0].1 == 0 || w[0].1 == STRIDE, "{taken:?}");
+                assert_ne!(w[0].1, w[1].1, "two exchanges in a row share a bank: {taken:?}");
+            }
+        }
     }
 }

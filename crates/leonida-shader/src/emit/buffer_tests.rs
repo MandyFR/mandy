@@ -2658,4 +2658,54 @@ mod gpu {
         }
         assert!(ran > 0, "no SM 6.6 device");
     }
+
+    /// A wave64 body for groups of several console waves: `v0` the console lane
+    /// (`v_mbcnt_lo_u32_b32` / `v_mbcnt_hi_u32_b32`), then `v_readlane_b32` of lanes 40, 3 and
+    /// 63 (the first and last in the other host wave of a lane below 32), summed into `v0`.
+    fn three_lane_reads() -> Vec<u32> {
+        /// `v_readlane_b32 s<x>, v<n>, <lane>`.
+        const fn readlane(x: u32, n: u32, lane: u32) -> [u32; 2] {
+            [0xD760_0000 | x, (128 + lane) << 9 | (256 + n)]
+        }
+        /// SOP2 `s_add_u32 s<d>, s<a>, s<b>`.
+        const fn s_add_u32(d: u32, a: u32, b: u32) -> u32 {
+            0x8000_0000 | d << 16 | b << 8 | a
+        }
+        let mut body = vec![0xD765_0000, 193 | 128 << 9, 0xD766_0000, 193 | 256 << 9];
+        for (x, lane) in [(20, 40), (21, 3), (22, 63)] {
+            body.extend(readlane(x, 0, lane));
+        }
+        body.extend([s_add_u32(20, 20, 21), s_add_u32(20, 20, 22), vop1(0x001, 0, sgpr(20))]);
+        body
+    }
+
+    /// `LEONIDA_PINGPONG_EXCHANGE` on hand-written GFX10 code: [`three_lane_reads`] in groups of
+    /// 128 threads (two console waves, four host waves of 32) on a 32-lane host, where each lane
+    /// read goes through the exchange dwords. Off, no barrier is left out; on, the barrier after
+    /// the loads of each of the three exchanges is. Both forms validate (where `dxil.dll` is)
+    /// and store 40 + 3 + 63 on the hardware adapter, where there is one.
+    #[test]
+    fn pingpong_exchange_leaves_out_one_barrier_an_exchange_and_reads_the_same_lanes() {
+        let body = three_lane_reads();
+        for on in [false, true] {
+            let wave32 = lower::TEST_HOST_WAVE32.replace(Some(true));
+            let pingpong = lower::TEST_PINGPONG.replace(Some(on));
+            lower::TEST_PINGPONG_DROPPED.set(usize::MAX);
+            let shader = build_cs_with(&body, false, [128, 1, 1], true, false);
+            let dropped = lower::TEST_PINGPONG_DROPPED.get();
+            lower::TEST_HOST_WAVE32.set(wave32);
+            lower::TEST_PINGPONG.set(pingpong);
+            assert_eq!(dropped, if on { 3 } else { usize::MAX }, "on: {on}");
+            // (on the hardware adapter only: WARP refuses this form's pipeline with
+            // E_INVALIDARG, the switch off as on)
+            let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            match device(false) {
+                Ok(host) => {
+                    let got = run(&host, &shader, &[[0; 4]], None).unwrap_or_else(|e| panic!("on: {on}: {e}"));
+                    assert_eq!(got, [40 + 3 + 63], "on: {on}");
+                }
+                Err(e) => eprintln!("no SM 6.6 hardware device ({e}); the run skipped, the translation checked"),
+            }
+        }
+    }
 }
