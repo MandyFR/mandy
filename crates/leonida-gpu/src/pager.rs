@@ -60,7 +60,10 @@
 //! the counter below zero (`LEONIDA_PAGER_CHARGED`, on; `0`: the release's
 //! own size rounded to 64 KiB, wrapping, as the title's pager). Where the
 //! sizes agree, which is every release the title makes, both give the same
-//! counts. A map whose
+//! counts. Where they differ, the switch moves more than the counts: the
+//! range said unmapped to the textures' events (`crate::texevents::unmapped`)
+//! is then the block's committed pages too, not the release's size (the
+//! pages that really go back). A map whose
 //! estimate does not fit under `g_mem_stream_pool_budget` is refused and
 //! sets `g_mem_stream_starved`; a new small page is refused when the
 //! counter stands at the budget. The peak is kept. This module keeps its
@@ -534,11 +537,17 @@ fn charged_release() -> bool {
             &["0", "off", "false", "no", "1", "on", "true", "yes"],
         );
         let on = !matches!(word, Some("0" | "off" | "false" | "no"));
-        tracing::info!(
-            on,
-            "streamed memory: a block given back leaves the counts by the pages it was charged, and the title's \
-             count never goes below zero (LEONIDA_PAGER_CHARGED)"
-        );
+        if on {
+            tracing::info!(
+                "streamed memory: a block given back leaves the counts by the pages it was charged, and the title's \
+                 count never goes below zero (LEONIDA_PAGER_CHARGED on)"
+            );
+        } else {
+            tracing::info!(
+                "streamed memory: a block given back leaves the counts by the release's own size, wrapping \
+                 (LEONIDA_PAGER_CHARGED off: as before)"
+            );
+        }
         on
     })
 }
@@ -719,6 +728,11 @@ impl State {
 
     /// A block that holds `bytes`, handed out as `kind`: it commits and
     /// counts the whole 64 KiB pages of `bytes` ([`charge_of`]).
+    ///
+    /// Not under `LEONIDA_PAGER_CHARGED`, and not quite the base with it off:
+    /// a size above `u64::MAX - 0xFFFF` (no chunk the title makes) is now
+    /// refused for room (`REFUSED_ROOM`, its order past the buddy's), where
+    /// the title's rounding wrapped it to 0 and gave an empty block of order 0.
     fn block(&mut self, bytes: u64, kind: Kind) -> Option<usize> {
         let order = order_for(bytes);
         let charge = charge_of(bytes);

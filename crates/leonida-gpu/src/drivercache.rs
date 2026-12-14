@@ -378,6 +378,12 @@ fn any_locked(at: usize, n: usize, entries: &mut Vec<[usize; 2]>) -> bool {
 /// locked in the working set: `VirtualUnlock` on a locked page would unlock
 /// it, undoing a lock of the driver's; such a piece is left in. The pieces
 /// skipped (must be 0) and those left in as locked.
+///
+/// The checks and the `VirtualUnlock` are not one step: the driver may unmap
+/// the view between them and something else be mapped or allocated there.
+/// The worst then is that pages of that other memory leave the working set
+/// (and come back on their next touch, read again from the standby list or
+/// their file): no content is changed, nothing is freed or written.
 fn take_out(view: &View) -> (u64, u64) {
     use windows_sys::Win32::System::Memory::{MEM_MAPPED, VirtualUnlock};
     let Some(end) = view.base.checked_add(view.len) else { return (view.len.div_ceil(PIECE) as u64, 0) };
