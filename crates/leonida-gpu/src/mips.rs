@@ -228,7 +228,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -662,11 +662,75 @@ struct Mips {
     store: Store,
 }
 
-static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
+static MIPS: RwLock<Option<Mips>> = RwLock::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Mips::default))
+    let mut g = MIPS.write().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(Mips::default);
+    let r = f(m);
+    sync_kept_bytes(m);
+    r
+}
+
+// Shared reads of the handles (`LEONIDA_MIPS_SHARED_READ`, off by default).
+//
+// The handles' table is one lock that the storage workers (a read's
+// destination, a landed buffer's detile), the list translators (a view of a
+// handle, at every descriptor write naming one) and the title's own
+// questions (`wants_reads`, `reads_pending`, `is_loaded`) all take. With the
+// switch on, the questions that only look ([`with_mips_read`]) take it shared,
+// so several look at once and none waits behind another look, and the kept
+// textures' bytes (`crate::hostmem`'s line, read every frame) are read from
+// an atomic copy with no lock at all. Off, they take it whole, as before.
+// What is looked at and decided is the same either way.
+// Adapted from skuza-oss/vodka v0.7.3, GPL-3.0-or-later.
+
+/// `LEONIDA_MIPS_SHARED_READ`: shared looks at the handles (comment above);
+/// off by default, read once.
+fn shared_read() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leonida_core::switch::on("LEONIDA_MIPS_SHARED_READ");
+        if on {
+            tracing::info!(
+                "mip handles: the questions that only look at the handles share their lock (LEONIDA_MIPS_SHARED_READ)"
+            );
+        }
+        on
+    })
+}
+
+/// A copy of `Store::kept_bytes`, written under the handles' lock after
+/// every change of it.
+static KEPT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn sync_kept_bytes(m: &Mips) {
+    KEPT_BYTES.store(m.store.kept_bytes, Relaxed);
+}
+
+/// Looks taken shared by [`with_mips_read`] since the start: diagnostics
+/// builds only, so that the shared looks of other builds do not all write
+/// one cache line.
+#[cfg(feature = "diagnostics")]
+static SHARED_LOOKS: AtomicU64 = AtomicU64::new(0);
+
+/// `f` with the handles (none made yet: `None`), the lock taken shared with
+/// `LEONIDA_MIPS_SHARED_READ` and whole otherwise. `f` only looks.
+fn with_mips_read<R>(f: impl FnOnce(Option<&Mips>) -> R) -> R {
+    if shared_read() {
+        #[cfg(feature = "diagnostics")]
+        {
+            let n = SHARED_LOOKS.fetch_add(1, Relaxed) + 1;
+            if n.is_power_of_two() && n >= 1 << 16 {
+                tracing::info!(looks = n, "mip handles: looks that shared the handles' lock so far (LEONIDA_MIPS_SHARED_READ)");
+            }
+        }
+        let g = MIPS.read().unwrap_or_else(|e| e.into_inner());
+        f(g.as_ref())
+    } else {
+        let mut g = MIPS.write().unwrap_or_else(|e| e.into_inner());
+        f(Some(g.get_or_insert_with(Mips::default)))
+    }
 }
 
 /// Buffers registered and not landed: with none, a request's destination
@@ -705,6 +769,24 @@ pub(crate) fn take() -> Vec<Op> {
 /// handle's shape or never handed out ([`UNKNOWN`]), released ([`STALE`]).
 fn record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
     record_in(&mut m.slots, handle)
+}
+
+/// [`record`], to look at.
+fn record_ref(m: &Mips, handle: u64) -> Result<&Record, usize> {
+    let (index, generation) = parts(handle).ok_or(UNKNOWN)?;
+    let slot = m.slots.get(index as usize).ok_or(UNKNOWN)?;
+    if generation == 0 {
+        return Err(UNKNOWN);
+    }
+    if slot.generation != generation {
+        return Err(STALE);
+    }
+    slot.record.as_ref().ok_or(STALE)
+}
+
+/// [`mip_record`], to look at.
+fn mip_record_ref(m: &Mips, handle: u64) -> Result<&Record, usize> {
+    record_ref(m, handle).and_then(|r| if r.loaded.is_some() { Err(OTHER_KIND) } else { Ok(r) })
 }
 
 /// [`record`], in the handles' slots alone (beside the store).
@@ -860,7 +942,7 @@ pub fn set_levels(handle: u64, first: u32) {
 /// [`kept_check`], which reads it to compare). A handle not known reads, as
 /// before ([`read_into`] counts it).
 pub fn wants_reads(handle: u64) -> bool {
-    with_mips(|m| match mip_record(m, handle) {
+    with_mips_read(|m| match m.map_or(Err(UNKNOWN), |m| mip_record_ref(m, handle)) {
         Ok(r) => kept_check() || !r.changes.back().is_some_and(|c| !c.issued && c.found),
         Err(_) => true,
     })
@@ -985,7 +1067,7 @@ pub fn issued(handle: u64) {
 /// before it releases or drops: `tex_mip_release_ready_q`,
 /// `tex_mip_drop_ready_q` are true when this is false).
 pub fn reads_pending(handle: u64) -> bool {
-    with_mips(|m| match mip_record(m, handle) {
+    with_mips_read(|m| match m.map_or(Err(UNKNOWN), |m| mip_record_ref(m, handle)) {
         Ok(r) => r.changes.iter().any(|c| c.open > 0),
         Err(kind) => {
             premise(kind, || format!("reads_pending({handle:#x})"));
@@ -1053,7 +1135,7 @@ pub(crate) fn view_of(resource: &[u32; 14], desc: &[u32; 16], slot: u64, via_dev
     let handle = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     add(if via_device { VIEWS_DEVICE } else { VIEWS }, 1);
     let first = crate::resource::first_mip(desc);
-    with_mips(|m| match record(m, handle) {
+    with_mips_read(|m| match m.map_or(Err(UNKNOWN), |m| record_ref(m, handle)) {
         Err(kind) => premise(kind, || format!("a view of {handle:#x} at slot {slot:#x}")),
         Ok(r) => {
             if crate::resource::placed_desc_key(resource) != r.key {
@@ -1858,7 +1940,7 @@ pub struct CpuImage {
 /// The plain image of level 0 kept for a handle handed out with
 /// [`Range::cpu_read`]; none while level 0 has not been detiled for it.
 pub fn cpu_image(handle: u64) -> Option<CpuImage> {
-    with_mips(|m| match mip_record(m, handle) {
+    with_mips_read(|m| match m.map_or(Err(UNKNOWN), |m| mip_record_ref(m, handle)) {
         Ok(r) => r.cpu_image.clone(),
         Err(kind) => {
             premise(kind, || format!("cpu_image({handle:#x})"));
@@ -2131,8 +2213,12 @@ mod kept_cap_tests {
     }
 }
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
-/// handles' lock.
+/// handles' lock; from its copy, with no lock, with
+/// `LEONIDA_MIPS_SHARED_READ`.
 pub(crate) fn kept_bytes() -> u64 {
+    if shared_read() {
+        return KEPT_BYTES.load(Relaxed);
+    }
     with_mips(|m| m.store.kept_bytes)
 }
 
@@ -2327,10 +2413,11 @@ fn compaction() {
         }
         Listing::Pass(sparse, room) => (sparse, room),
     };
-    let Ok(mut guard) = MIPS.try_lock() else { return };
+    let Ok(mut guard) = MIPS.try_write() else { return };
     let Some(m) = guard.as_mut() else { return };
     COMPACTED[0].fetch_add(1, Relaxed);
     compact(m, &sparse, room);
+    sync_kept_bytes(m);
 }
 
 /// What the heaps' listing (`crate::texheap::sparse`: the sparse heaps, the
@@ -2954,16 +3041,16 @@ static TRIM_PASSED: AtomicU64 = AtomicU64::new(0);
 /// lock. Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later), after its
 /// #947.
 fn trim_store_for_submission(
-    mips: &Mutex<Option<Mips>>,
+    lock: &RwLock<Option<Mips>>,
     trimmed: &AtomicU64,
     wait: bool,
     frame: impl FnOnce() -> u64,
     trim: impl FnOnce(&mut Store),
 ) -> bool {
     let mut mips = if wait {
-        mips.lock().unwrap_or_else(|e| e.into_inner())
+        lock.write().unwrap_or_else(|e| e.into_inner())
     } else {
-        match mips.try_lock() {
+        match lock.try_write() {
             Ok(guard) => guard,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return false,
@@ -2972,7 +3059,11 @@ fn trim_store_for_submission(
     // The frame may have advanced while we waited for the store.
     let checked = frame() + 1;
     if trimmed.load(Relaxed) < checked {
-        trim(&mut mips.get_or_insert_with(Mips::default).store);
+        let m = mips.get_or_insert_with(Mips::default);
+        trim(&mut m.store);
+        if std::ptr::eq(lock, &MIPS) {
+            sync_kept_bytes(m);
+        }
         trimmed.store(checked, Relaxed);
     }
     true
@@ -2980,7 +3071,7 @@ fn trim_store_for_submission(
 
 #[test]
 fn mip_submissions_in_the_same_title_frame_skip_rechecking_the_store() {
-    let mips = Mutex::new(None);
+    let mips = RwLock::new(None);
     let trimmed = AtomicU64::new(0);
     let mut checks = 0;
     for frame in [0, 0, 0, 1, 1, 3, 2, 3] {
@@ -2991,7 +3082,7 @@ fn mip_submissions_in_the_same_title_frame_skip_rechecking_the_store() {
 
 #[test]
 fn concurrent_mip_submissions_recheck_under_the_store_lock() {
-    let mips = Mutex::new(None);
+    let mips = RwLock::new(None);
     let trimmed = AtomicU64::new(0);
     let frame = AtomicU64::new(0);
     let checks = AtomicU64::new(0);
@@ -3022,11 +3113,11 @@ fn concurrent_mip_submissions_recheck_under_the_store_lock() {
 // Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later).
 #[test]
 fn a_submission_passes_its_turn_to_trim_while_the_store_is_held() {
-    let mips = Mutex::new(None);
+    let mips = RwLock::new(None);
     let trimmed = AtomicU64::new(0);
     let mut checks = 0;
     {
-        let _worker = mips.lock().unwrap();
+        let _worker = mips.write().unwrap();
         // Held by a storage worker: no wait, no trim, and the frame stays unchecked.
         assert!(!trim_store_for_submission(&mips, &trimmed, false, || 11, |_| checks += 1));
         assert_eq!(trimmed.load(Relaxed), 0);
@@ -3138,8 +3229,11 @@ struct Unsent {
     copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
 }
 // SAFETY: the mapping of a live upload buffer the card only reads; it is
-// read under the handles' lock.
+// read under the handles' lock. Its bytes do not change once detiled, and
+// it goes only under the lock taken whole, so a shared look
+// (`LEONIDA_MIPS_SHARED_READ`) never sees it go.
 unsafe impl Send for Unsent {}
+unsafe impl Sync for Unsent {}
 
 thread_local! {
     /// The loaded textures handed out on this thread since its last place
@@ -3254,7 +3348,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
 
 /// Whether `handle` is a loaded handle that lives.
 pub fn is_loaded(handle: u64) -> bool {
-    with_mips(|m| record(m, handle).is_ok_and(|r| r.loaded.is_some()))
+    with_mips_read(|m| m.is_some_and(|m| record_ref(m, handle).is_ok_and(|r| r.loaded.is_some())))
 }
 
 /// Whether the texture's memory field names loaded handle `handle`: true
@@ -3734,7 +3828,9 @@ pub(crate) fn placed_pages(chunks: &[(usize, usize)]) -> Vec<(usize, usize)> {
     if notes.is_empty() {
         return Vec::new();
     }
-    let live: Vec<bool> = with_mips(|m| notes.iter().map(|&(h, ..)| record(m, h).is_ok_and(|r| r.loaded.is_some())).collect());
+    let live: Vec<bool> = with_mips_read(|m| {
+        notes.iter().map(|&(h, ..)| m.is_some_and(|m| record_ref(m, h).is_ok_and(|r| r.loaded.is_some()))).collect()
+    });
     let mut ranges = Vec::with_capacity(notes.len());
     for (&(_, at, len), live) in notes.iter().zip(live) {
         if !crate::pager::in_arena(at, len.max(1)) {
@@ -3932,7 +4028,9 @@ pub(crate) fn line(frames: f64) {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
         let mb = |i: usize| c[i] / 1e6;
         if c.iter().any(|&n| n > 0.0) {
-            let (live, buffers) = with_mips(|m| (m.slots.iter().filter(|s| s.record.is_some()).count(), m.buffers.len()));
+            let (live, buffers) = with_mips_read(|m| {
+                m.map_or((0, 0), |m| (m.slots.iter().filter(|s| s.record.is_some()).count(), m.buffers.len()))
+            });
             tracing::debug!(
                 "mip handles per frame: handed out {:.2} whole, {:.2} in place; level sets grown {:.2}, shrunk {:.2}; \
                  released {:.2}; reads into transient buffers {:.2}, {:.2} MB; detiled {:.2} MB (reads with no upload \
@@ -3977,7 +4075,9 @@ pub(crate) fn line(frames: f64) {
                 c[NOTES_UNUSED],
             );
         }
-        let (kept, kept_bytes, stored) = with_mips(|m| (m.store.kept.len(), m.store.kept_bytes, m.store.by_name.len()));
+        let (kept, kept_bytes, stored) = with_mips_read(|m| {
+            m.map_or((0, 0, 0), |m| (m.store.kept.len(), m.store.kept_bytes, m.store.by_name.len()))
+        });
         let found = [FROM_SHOWN, FROM_KEPT, NOT_FOUND, KEPT_ENTERED, DROPPED, CHECK_COMPARED, CHECK_UNCOMPARED];
         if kept > 0 || found.iter().any(|&i| c[i] > 0.0) {
             let card = crate::cardmem::figures().map_or("not reported".to_owned(), |f| {

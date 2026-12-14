@@ -429,7 +429,8 @@ fn release(kind: usize, released: Option<Heap>) {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
         crate::hostmem::heap_of_pieces_gone(place, HEAP);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
-        drop(h);
+        // Here, or on a thread of its own (`LEONIDA_HEAP_DEFER_RELEASE`).
+        crate::heapreap::release(h.heap, HEAP);
     }
 }
 
@@ -512,6 +513,15 @@ fn ram_left() -> Option<(u64, u64)> {
     m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
     (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some((m.ullAvailPageFile, m.ullAvailPhys))
+}
+
+/// Whether the RAM is short now, for a heap emptied with
+/// `LEONIDA_HEAP_DEFER_RELEASE` (`crate::heapreap`): asked of Windows at
+/// the call (a heap empties a few times a second at most), with the line
+/// [`second`] last kept (`LEONIDA_HEAP_SPARE_TRIM`; [`RAM_SHORT`] when it
+/// keeps none).
+pub(crate) fn ram_short_now() -> bool {
+    ram_short(RAM_SHORT_NOW.load(Ordering::Relaxed), ram_left())
 }
 
 /// The RAM's last answer ([`ram_short`]).
