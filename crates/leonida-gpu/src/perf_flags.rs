@@ -232,6 +232,15 @@ pub(crate) fn shadow_slabs() -> bool {
     env_default_on(&ON, "LEONIDA_SHADOW_SLABS", "small host copies placed in shared heaps")
 }
 
+/// Whether the range of a small host copy in the PC's memory let go is
+/// placed again, zeroed, once the card is done with it, instead of never
+/// (`LEONIDA_SHADOW_SLAB_REUSE`, `crate::ownedslab`; on by default, `0`
+/// turns it off). Only with [`shadow_slabs`].
+pub(crate) fn shadow_slab_reuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_SHADOW_SLAB_REUSE", "ranges of small host copies placed again")
+}
+
 /// Whether descriptor record readers use 4,096 hashed stripes and sleep on
 /// the stripe's word (`WaitOnAddress`) after 32 spins, instead of 64 stripes
 /// and 2,048 spins then 1 ms sleeps (`LEONIDA_DESCRIPTOR_READ_PARK`,
@@ -286,12 +295,13 @@ mod tests {
     /// process left them unset or set to `0`).
     #[test]
     fn the_measured_switches_follow_their_variable() {
-        let flags: [(&str, fn() -> bool); 6] = [
+        let flags: [(&str, fn() -> bool); 7] = [
             ("LEONIDA_TEXHEAP_NARROW_SEARCH", super::texheap_narrow_search),
             ("LEONIDA_TEXHEAP_INFO_CACHE", super::texheap_info_cache),
             ("LEONIDA_ASYNC_RESIDENT", super::async_resident),
             ("LEONIDA_STREAM_HISTORY", super::stream_history),
             ("LEONIDA_SHADOW_SLABS", super::shadow_slabs),
+            ("LEONIDA_SHADOW_SLAB_REUSE", super::shadow_slab_reuse),
             ("LEONIDA_DESCRIPTOR_READ_PARK", super::descriptor_read_park),
         ];
         for (var, flag) in flags {
