@@ -301,6 +301,30 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
     Some([count, pooled, all])
 }
 
+/// The pools' heaps for the guarded compaction (`crate::mips`,
+/// `LEONIDA_TEX_COMPACT_GUARDED`): their count, their bytes and the bytes
+/// taken in them, the heaps of one texture counted as taken whole (the
+/// allocator's counts are of all its heaps); `None` before the first
+/// texture. Two passes over the pools' statistics, no lock of the account.
+/// Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later), its `block_usage`.
+pub(crate) fn pools_held() -> Option<[u64; 3]> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
+    // SAFETY: the allocator is live for the run; the out pointers are ours.
+    unsafe {
+        leonida_d3d12ma_blocks(allocator.0, &mut count, &mut pooled);
+        leonida_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
+    }
+    Some([count, pooled, pooled_taken(pooled, all, taken)])
+}
+
+/// The bytes taken in the pools' heaps of the allocator's counts: all its
+/// pieces less the heaps of one texture (`all` less `pooled`), at most the
+/// pools' bytes.
+fn pooled_taken(pooled: u64, all: u64, taken: u64) -> u64 {
+    taken.saturating_sub(all.saturating_sub(pooled)).min(pooled)
+}
+
 /// How full a heap is to count as thin, in thousandths of its size: the
 /// pools' line ([`pools_line`]) and the heaps the compaction empties
 /// (`crate::mips`, [`sparse`]).
@@ -708,6 +732,19 @@ mod tests {
                 // go here either (the shim has no call for it).
             }
         }
+    }
+
+    /// The pools' taken bytes: the allocator's pieces less its heaps of one
+    /// texture, never past the pools' bytes nor under 0.
+    #[test]
+    fn the_pools_taken_bytes_leave_out_the_heaps_of_one_texture() {
+        let mb = |n: u64| n << 20;
+        // 21 heaps of 64 MB (1344 MB) and 300 MB of heaps of one texture;
+        // 776 MB of pieces in all: 476 MB in the pools.
+        assert_eq!(pooled_taken(mb(1344), mb(1644), mb(776)), mb(476));
+        assert_eq!(pooled_taken(mb(1344), mb(1344), mb(476)), mb(476), "no heap of one texture");
+        assert_eq!(pooled_taken(mb(1344), mb(1644), mb(100)), 0, "never under 0");
+        assert_eq!(pooled_taken(mb(64), mb(64), mb(128)), mb(64), "never past the pools");
     }
 
     #[test]
