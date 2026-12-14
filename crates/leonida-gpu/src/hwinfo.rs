@@ -175,6 +175,19 @@ fn display_mode() -> Option<(u32, u32, u32)> {
     ))
 }
 
+/// The primary display's mode, width and height in its own pixels (a mode
+/// is not scaled by the desktop's DPI): the monitor the layer's window opens
+/// on (`CW_USEDEFAULT`). `None` where it cannot be read.
+#[cfg(windows)]
+pub fn primary_display_size() -> Option<(u32, u32)> {
+    display_mode().map(|(w, h, _)| (w, h))
+}
+
+#[cfg(not(windows))]
+pub fn primary_display_size() -> Option<(u32, u32)> {
+    None
+}
+
 /// The card the layer would take (the high-performance one first, as the
 /// host device picks it, so a laptop's own card and not its processor's),
 /// and the desktop's display.

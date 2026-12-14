@@ -156,6 +156,37 @@ pub fn size_of(v: f64) -> (u32, u32) {
     ((n >> 16) as u32, (n & 0xFFFF) as u32)
 }
 
+/// The most pixels the automatic output size gives the Series S console:
+/// 2560x1440's. The Series S profile is the one for small cards, where a 4K
+/// output gives 2 to 12 frames a second (`recommend.rs`, four player
+/// reports); an explicit `resolution` is not held to it.
+pub const SERIES_S_AUTO_PIXELS: u64 = 2560 * 1440;
+
+/// The output size `resolution` left at `default` takes on a `monitor` of
+/// that many pixels: the monitor's own size when the title lists it (the
+/// `resolution` option's choices, the title's fixed list), else the largest
+/// listed size (by its pixels, then its width) that fits inside the monitor
+/// along both axes and has at most `max_pixels`, shown with bars around it.
+/// `None` when no listed size fits (a monitor below 1280x720): the title's
+/// own size, as before.
+///
+/// Only listed sizes are taken: the title makes its display mode from its
+/// own list (`frame_settings_fill_device_cfg`, the comment of the
+/// `resolution` option), and a size not in it was never measured to render
+/// at that size.
+pub fn auto_output_size(monitor: (u32, u32), max_pixels: Option<u64>) -> Option<(u32, u32)> {
+    let (mw, mh) = monitor;
+    let resolution = SETTINGS.iter().find(|s| matches!(s.target, Target::OutputSize { .. }))?;
+    let pixels = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
+    resolution
+        .choices
+        .iter()
+        .map(|c| size_of(c.value))
+        .filter(|&(w, h)| w <= mw && h <= mh)
+        .filter(|&s| max_pixels.is_none_or(|m| pixels(s) <= m))
+        .max_by_key(|&s| (pixels(s), s.0))
+}
+
 /// When a changed value reaches the game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum When {
@@ -751,6 +782,45 @@ pub const SETTINGS: &[Setting] = &[
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("texture_level_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];
+
+#[cfg(test)]
+mod auto_output_tests {
+    use super::{SERIES_S_AUTO_PIXELS, auto_output_size};
+
+    #[test]
+    fn a_listed_monitor_size_is_taken_else_the_largest_listed_one_inside_it() {
+        for (monitor, auto) in [
+            ((2560, 1600), (2560, 1440)),
+            ((1920, 1080), (1920, 1080)),
+            ((3840, 2160), (3840, 2160)),
+            ((3440, 1440), (3440, 1440)),
+            ((1366, 768), (1280, 720)),
+            ((2560, 1080), (1920, 1080)),
+            ((5120, 1440), (5120, 1440)),
+            ((1920, 1200), (1920, 1080)),
+            ((7680, 4320), (3840, 2160)),
+        ] {
+            assert_eq!(auto_output_size(monitor, None), Some(auto), "{monitor:?}");
+        }
+    }
+
+    #[test]
+    fn a_monitor_below_every_listed_size_keeps_the_title_s_own() {
+        assert_eq!(auto_output_size((1024, 768), None), None);
+        assert_eq!(auto_output_size((1080, 1920), None), None);
+        assert_eq!(auto_output_size((0, 0), None), None);
+    }
+
+    #[test]
+    fn series_s_takes_at_most_1440p_s_pixels() {
+        let s = Some(SERIES_S_AUTO_PIXELS);
+        assert_eq!(auto_output_size((3840, 2160), s), Some((2560, 1440)));
+        assert_eq!(auto_output_size((2560, 1600), s), Some((2560, 1440)));
+        assert_eq!(auto_output_size((3440, 1440), s), Some((2560, 1440)));
+        assert_eq!(auto_output_size((1920, 1080), s), Some((1920, 1080)));
+        assert_eq!(auto_output_size((1366, 768), s), Some((1280, 720)));
+    }
+}
 
 #[cfg(test)]
 mod renamed_tests {
