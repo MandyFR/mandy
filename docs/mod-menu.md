@@ -21,7 +21,7 @@ Mandy's `docs/mod-menu.md` (on `main`, with the history of how the title's funct
 
 | Key | Pad | Does |
 |---|---|---|
-| F4 | RB + d-pad Left | open / close |
+| F4 | LB + RB + Menu | open / close (kept from the game until let go; RB with the d-pad stays the game's character switch) |
 | Up, Down or numpad 8, 2 | d-pad Up, Down | move (repeats while held, wraps round) |
 | Left, Right or numpad 4, 6 | d-pad Left, Right | change a number or an option |
 | Enter or numpad 5 | A | select: open a page, flip a toggle, run an action |

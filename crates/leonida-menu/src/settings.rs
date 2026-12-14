@@ -617,9 +617,12 @@ fn hints(
             vec![Hint::Pad("LB"), Hint::Pad("RB"), Hint::Label(f.tr("Page"))],
             vec![Hint::Pad("A"), Hint::Label(f.tr("Confirm"))],
             vec![Hint::Pad("B"), Hint::Label(f.tr("Close"))],
+            // View + Menu: the combination that opens and closes it (LB + RB + View does too). Not RB with the
+            // d-pad: the game switches the character with it.
             vec![
-                Hint::Dim("RB +"),
-                Hint::Dpad(true),
+                Hint::Pad("View"),
+                Hint::Dim("+"),
+                Hint::Pad("Menu"),
                 Hint::Dim(f.tr("opens")),
             ],
             match keys {

@@ -1,6 +1,6 @@
 //! Leonida's in-game trainer menu: off until the settings' `trainer` option
-//! is on (F1, `settings.ini`, the launcher; [`set_trainer`]), then F4, or RB
-//! with d-pad Left, opens and closes it. `LEONIDA_MENU=0` keeps it off
+//! is on (F1, `settings.ini`, the launcher; [`set_trainer`]), then F4, or
+//! the pad's LB + RB + Menu, opens and closes it. `LEONIDA_MENU=0` keeps it off
 //! whatever the option says, `LEONIDA_MENU=1` turns it on and
 //! `LEONIDA_MENU_OPEN=1` starts it open. The Lua mods run with it off too;
 //! only their "Mods" page is out of reach. It stands beside the renderer's

@@ -387,7 +387,7 @@ fn apply(app: &mut App, on: bool, acts: bool, inputs: impl IntoIterator<Item = I
 
 /// Whether the trainer acts on what is pressed: not while the F1 settings
 /// menu has the input, and after it closed not until every key and button
-/// is let go of. The press that closed F1 (B, Backspace, RB with Right) is
+/// is let go of. The press that closed F1 (B, Backspace, View + Menu) is
 /// read on its own thread and may reach this one's next sample with F1
 /// already gone; held on, it would also repeat here.
 #[derive(Default)]
@@ -565,11 +565,11 @@ mod tests {
     #[test]
     fn f4_opens_nothing_while_the_trainer_is_off_and_opens_it_once_on() {
         let f4 = Held::of_keys([crate::input::VK_F4]);
-        let rb_left = Held::of_pad(crate::input::PAD_RB | crate::input::PAD_LEFT);
+        let chord = Held::of_pad(crate::input::PAD_TOGGLE);
         let none = Held::default();
-        // Off: F4 pressed and let go, and RB with Left on a pad: nothing opens.
+        // Off: F4 pressed and let go, and LB + RB + Menu on a pad: nothing opens.
         let mut t = Thread::new();
-        for (held, ms) in [(f4, 0), (none, 100), (rb_left, 200), (none, 300)] {
+        for (held, ms) in [(f4, 0), (none, 100), (chord, 200), (none, 300)] {
             t.sample(false, held, ms);
         }
         assert!(!t.app.menu.is_open(), "off: F4 opens nothing");
@@ -577,6 +577,20 @@ mod tests {
         t.sample(true, none, 400);
         t.sample(true, f4, 500);
         assert!(t.app.menu.is_open(), "on: F4 opens the menu");
+        // The pad's combination closes it and opens it again; RB with the
+        // d-pad (the game's character switch) does neither.
+        t.sample(true, none, 600);
+        t.sample(true, chord, 900);
+        assert!(!t.app.menu.is_open(), "LB + RB + Menu closes it");
+        t.sample(true, none, 1000);
+        let rb_left = Held::of_pad(crate::input::PAD_RB | crate::input::PAD_LEFT);
+        let rb_right = Held::of_pad(crate::input::PAD_RB | crate::input::PAD_RIGHT);
+        for (held, ms) in [(rb_left, 1300), (none, 1400), (rb_right, 1700), (none, 1800)] {
+            t.sample(true, held, ms);
+        }
+        assert!(!t.app.menu.is_open(), "RB with the d-pad opens nothing");
+        t.sample(true, chord, 2100);
+        assert!(t.app.menu.is_open(), "LB + RB + Menu opens it");
         // F4 held while it is turned on is no press until let go.
         let mut t = Thread::new();
         t.sample(false, f4, 0);

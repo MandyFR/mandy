@@ -45,6 +45,9 @@ pub const PAD_UP: u16 = 0x0001;
 pub const PAD_DOWN: u16 = 0x0002;
 pub const PAD_LEFT: u16 = 0x0004;
 pub const PAD_RIGHT: u16 = 0x0008;
+/// Menu (Start, Options) and View (Back, Create).
+pub const PAD_START: u16 = 0x0010;
+pub const PAD_BACK: u16 = 0x0020;
 pub const PAD_LB: u16 = 0x0100;
 pub const PAD_RB: u16 = 0x0200;
 pub const PAD_A: u16 = 0x1000;
@@ -55,6 +58,12 @@ pub const PAD_Y: u16 = 0x8000;
 
 /// The pad buttons the menu reads while open (and keeps from the title).
 pub const PAD_MENU: u16 = PAD_UP | PAD_DOWN | PAD_LEFT | PAD_RIGHT | PAD_A | PAD_B;
+
+/// The pad's combination that opens and closes the menu: LB + RB + Menu. No
+/// d-pad in it: the game reads RB with the d-pad (the character switch), and
+/// the F1 settings menu has View + Menu and LB + RB + View. The runtime keeps
+/// it from the title until let go (`leonida-hle`, `gameinput`).
+pub const PAD_TOGGLE: u16 = PAD_LB | PAD_RB | PAD_START;
 
 /// Held this long, a key starts repeating, then at this rate, and faster
 /// still once held a while.
@@ -101,11 +110,11 @@ impl Held {
         })
     }
 
-    /// The inputs of pad `buttons`: RB with Left opens and closes; the
-    /// d-pad moves, A selects and B goes back.
+    /// The inputs of pad `buttons`: LB + RB + Menu ([`PAD_TOGGLE`]) opens
+    /// and closes, alone; the d-pad moves, A selects and B goes back.
     pub fn of_pad(buttons: u16) -> Held {
         let mut held = Held::default();
-        if buttons & PAD_RB != 0 && buttons & PAD_LEFT != 0 {
+        if buttons & PAD_TOGGLE == PAD_TOGGLE {
             return held.with(Input::Toggle);
         }
         for (bit, input) in [
@@ -230,14 +239,19 @@ pub fn withheld(mask: u16, vk: u8) -> bool {
 }
 
 /// Leonida: what the F1 settings menu (`leonida-gpu`, `host/menu.rs`)
-/// takes from a pad, as the keys it stands for: RB with d-pad Right opens
-/// and closes it (F1; the trainer menu has RB with Left), the d-pad moves
-/// and changes (the arrows), A confirms (Enter), B closes (Esc), LB and RB
-/// turn the page (Shift+Tab, Tab).
+/// takes from a pad, as the keys it stands for: View + Menu or LB + RB +
+/// View open and close it (F1; the trainer menu has LB + RB + Menu), the
+/// d-pad moves and changes (the arrows), A confirms (Enter), B closes
+/// (Esc), LB and RB turn the page (Shift+Tab, Tab). RB with the d-pad is
+/// the game's (the character switch): no combination of ours uses it.
 pub mod settings_pad {
     use super::{
-        PAD_A, PAD_B, PAD_DOWN, PAD_LB, PAD_LEFT, PAD_RB, PAD_RIGHT, PAD_UP, PAD_X, PAD_Y,
+        PAD_A, PAD_B, PAD_BACK, PAD_DOWN, PAD_LB, PAD_LEFT, PAD_RB, PAD_RIGHT, PAD_START, PAD_UP,
+        PAD_X, PAD_Y,
     };
+
+    /// The combinations that open and close the menu: View + Menu, LB + RB + View.
+    pub const TOGGLES: [u16; 2] = [PAD_BACK | PAD_START, PAD_LB | PAD_RB | PAD_BACK];
 
     pub const VK_TAB: u16 = 0x09;
     pub const VK_RETURN: u16 = 0x0D;
@@ -254,9 +268,9 @@ pub mod settings_pad {
     /// Leonida: the row picked set back to its default: D on the keyboard, Y on the pad.
     pub const DEFAULT_VALUE: u16 = 0x44;
 
-    /// The keys held for pad `buttons`: RB with Right is F1 alone.
+    /// The keys held for pad `buttons`: one of [`TOGGLES`] is F1 alone.
     pub fn held(buttons: u16) -> Vec<u16> {
-        if buttons & PAD_RB != 0 && buttons & PAD_RIGHT != 0 {
+        if TOGGLES.iter().any(|&chord| buttons & chord == chord) {
             return vec![VK_F1];
         }
         [
@@ -276,8 +290,9 @@ pub mod settings_pad {
         .collect()
     }
 
-    /// RB turns the page when it is let go without Right pressed while it
-    /// was held, so the combination that closes the menu turns no page.
+    /// RB turns the page when it is let go without View or Menu pressed
+    /// while it was held, so LB + RB + View (the combination that closes
+    /// the menu) turns no page. Right or Left with it is the d-pad's own.
     #[derive(Clone, Copy, Debug, Default)]
     pub struct Bumper {
         down: bool,
@@ -290,9 +305,9 @@ pub mod settings_pad {
             let down = buttons & PAD_RB != 0;
             let was = std::mem::replace(&mut self.down, down);
             if down {
-                self.chord |= buttons & (PAD_RIGHT | PAD_LEFT) != 0;
+                self.chord |= buttons & (PAD_BACK | PAD_START) != 0;
                 if !was {
-                    self.chord = buttons & (PAD_RIGHT | PAD_LEFT) != 0;
+                    self.chord = buttons & (PAD_BACK | PAD_START) != 0;
                 }
                 return None;
             }
@@ -422,8 +437,17 @@ mod tests {
         assert!(h.has(Input::Up) && h.has(Input::Select) && !h.has(Input::Down));
         assert!(Held::of_keys([VK_F4]).has(Input::Toggle));
         assert!(Held::of_keys([VK_NUMPAD0]).has(Input::Back));
-        let p = Held::of_pad(PAD_RB | PAD_LEFT);
+        let p = Held::of_pad(PAD_LB | PAD_RB | PAD_START);
         assert!(p.has(Input::Toggle) && !p.has(Input::Left));
+        assert_eq!(Held::of_pad(PAD_TOGGLE | PAD_LEFT), Held::default().with(Input::Toggle), "alone");
+        // RB with the d-pad is the game's character switch: no toggle, the d-pad moves.
+        let p = Held::of_pad(PAD_RB | PAD_LEFT);
+        assert!(!p.has(Input::Toggle) && p.has(Input::Left));
+        assert!(!Held::of_pad(PAD_RB | PAD_RIGHT).has(Input::Toggle));
+        // Nor the F1 menu's combinations, nor part of its own.
+        for buttons in [PAD_BACK | PAD_START, PAD_LB | PAD_RB | PAD_BACK, PAD_LB | PAD_RB, PAD_RB | PAD_START] {
+            assert!(!Held::of_pad(buttons).has(Input::Toggle), "{buttons:#x}");
+        }
         let p = Held::of_pad(PAD_LEFT | PAD_A);
         assert!(p.has(Input::Left) && p.has(Input::Select));
     }
@@ -447,11 +471,15 @@ mod tests {
     #[test]
     fn the_settings_menu_reads_the_pad_as_its_keys() {
         use super::settings_pad::*;
+        assert_eq!(held(PAD_BACK | PAD_START), [VK_F1], "View + Menu opens and closes, alone");
+        assert_eq!(held(PAD_LB | PAD_RB | PAD_BACK | PAD_UP), [VK_F1], "LB + RB + View too");
         assert_eq!(
             held(PAD_RB | PAD_RIGHT),
-            [VK_F1],
-            "RB + Right opens and closes, alone"
+            [VK_RIGHT],
+            "RB with Right is the game's: Right alone in the menu"
         );
+        assert_eq!(held(PAD_RB | PAD_LEFT), [VK_LEFT]);
+        assert!(held(PAD_LB | PAD_RB | PAD_START).iter().all(|&vk| vk != VK_F1), "the trainer's");
         assert_eq!(held(PAD_UP | PAD_A), [VK_UP, VK_RETURN]);
         assert_eq!(held(PAD_B), [VK_ESCAPE]);
         assert_eq!(held(PAD_LB), [PREVIOUS_PAGE]);
@@ -471,11 +499,14 @@ mod tests {
         assert_eq!(b.step(PAD_RB), None);
         assert_eq!(b.step(0), Some(VK_TAB));
         assert_eq!(b.step(0), None, "once");
-        // With Right (the combination that closes the menu): no page.
+        // With View (LB + RB + View closes the menu): no page.
         assert_eq!(b.step(PAD_RB), None);
-        assert_eq!(b.step(PAD_RB | PAD_RIGHT), None);
+        assert_eq!(b.step(PAD_LB | PAD_RB | PAD_BACK), None);
         assert_eq!(b.step(PAD_RB), None);
         assert_eq!(b.step(0), None);
+        // With the d-pad's Right: the page turns all the same.
+        assert_eq!(b.step(PAD_RB | PAD_RIGHT), None);
+        assert_eq!(b.step(0), Some(VK_TAB));
         // And the next press alone turns it again.
         b.step(PAD_RB);
         assert_eq!(b.step(0), Some(VK_TAB));

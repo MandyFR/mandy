@@ -35,7 +35,8 @@ Stock `leonida` only supported keyboard-as-gamepad buttons with no mouse input. 
 | **Phone / D-Pad** | `T` for phone, arrow keys for D-pad | D-Pad Up / Down / Left / Right |
 | **Map** | `M` or `V` | View |
 | **Pause** | `Esc` or `P` | Menu |
-| **Leonida Settings Menu** | **`F1`** | `RB` + D-Pad Right (or View + Menu) |
+| **Leonida Settings Menu** | **`F1`** | View + Menu (or `LB` + `RB` + View) |
+| **Leonida Trainer Menu** (when turned on) | **`F4`** | `LB` + `RB` + Menu |
 | **Leonida Performance Overlay** | **`F3`** | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
 
