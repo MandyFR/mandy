@@ -33,17 +33,20 @@
 //! the world's entry, and from then on most copies were committed again,
 //! about 1.7 ms each on the render thread instead of 0.04. With it, the
 //! range of a copy of the PC's memory ([`shared_copy`]) or of a buffer
-//! object's copy in the card's memory ([`card_copy`]) is given back to its
-//! heap once every submission running when the copy was let go has finished
-//! (`crate::host::retire`), merged with the free ranges beside it, and a
-//! copy that does not fit the last heap takes a free range of a heap kept
-//! before a new heap is made. The CPU maps those heaps, so a range placed
-//! again is zeroed through the mapping before the copy is handed out. The
-//! copies of buffer objects in the card's memory ([`card_copy`]) are placed
-//! again the same way: their first upload, queued before any list can find
-//! the copy, sends the whole range with its tail past the object zeroed
-//! (`crate::shadow`), so the card never reads another copy's bytes. The
-//! copies of memory the GPU owns ([`place`]) are not placed again.
+//! object's copy in the card's memory ([`card_copy`]) is kept as private
+//! data of the copy's buffer ([`Return`]): when the host destroys the
+//! buffer (every holder retires it first, as for a committed buffer), the
+//! range goes to `crate::host::retire`, then back to its heap, merged with
+//! the free ranges beside it. A copy that does not fit the last heap takes
+//! a free range of a heap kept before a new heap is made. The CPU maps the
+//! shared heaps, so a range placed again there is zeroed through the
+//! mapping before the copy is handed out. A buffer object's copy placed
+//! again is not zeroed here: its first upload, queued before any list can
+//! find the copy, sends the whole range with its tail past the object
+//! zeroed, and a copy whose first upload finds no upload memory is made
+//! again in a fresh range (`crate::shadow`), so the card never reads
+//! another copy's bytes. The copies of memory the GPU owns ([`place`]) are
+//! not placed again.
 //!
 //! **Other copies** (`LEONIDA_SHADOW_SLABS`, on by default; `0` turns it off). The copies of
 //! buffer objects in the card's memory and the copies the CPU maps (title
@@ -59,6 +62,8 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Weak};
+
+use windows::core::Interface as _;
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
@@ -115,6 +120,11 @@ impl<H: 'static> Book<H> {
     /// ranges just before and after it.
     fn give_back(&self, mut at: u64, mut bytes: u64) {
         let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        debug_assert!(
+            free.range(..=at).next_back().is_none_or(|(&b, &l)| b + l <= at)
+                && free.range(at..).next().is_none_or(|(&n, _)| n >= at + bytes),
+            "a range given back twice, or over a free one: {at:#x}+{bytes:#x}"
+        );
         if let Some((&before, &len)) = free.range(..at).next_back()
             && before + len == at
         {
@@ -143,13 +153,17 @@ impl<H: 'static> Book<H> {
 
 /// A copy's place: kept with the copy, it counts the copy's bytes as alive
 /// and its heap as kept until the copy is let go; then, where ranges are
-/// placed again, its range waits for the card ([`Freed`]).
+/// placed again, its range waits for the card ([`Freed`]). Once handed to
+/// the copy's buffer ([`Placed::hand_over`], [`attach`]) the range goes back
+/// with the buffer, not with this.
 pub(crate) struct Placed<H: 'static = ID3D12Heap> {
     book: Arc<Book<H>>,
     at: u64,
     bytes: u64,
     /// The range was placed before: its bytes are not zeroed.
     again: bool,
+    /// The range was handed over ([`Placed::hand_over`]): nothing to do here.
+    handed: bool,
 }
 
 impl<H: 'static> Placed<H> {
@@ -160,10 +174,28 @@ impl<H: 'static> Placed<H> {
     pub(crate) fn again(&self) -> bool {
         self.again
     }
+
+    /// The range, to go back when what takes it is dropped (the copy's
+    /// buffer, [`attach`]) instead of with this place; `None` for a set
+    /// whose ranges are never placed again, or once handed over.
+    fn hand_over(&mut self) -> Option<Freed<H>> {
+        if self.handed || self.book.defer.is_none() {
+            return None;
+        }
+        self.handed = true;
+        Some(Freed {
+            book: self.book.clone(),
+            at: self.at,
+            bytes: self.bytes,
+        })
+    }
 }
 
 impl<H: 'static> Drop for Placed<H> {
     fn drop(&mut self) {
+        if self.handed {
+            return;
+        }
         match self.book.defer {
             Some(defer) => defer(Freed {
                 book: self.book.clone(),
@@ -279,7 +311,7 @@ impl<H: Clone + 'static> Slabs<H> {
             counts.live.fetch_add(bytes, Relaxed);
             let book = n.book.clone();
             let heap = book.heap.clone();
-            let placed = Placed { book, at, bytes, again: false };
+            let placed = Placed { book, at, bytes, again: false, handed: false };
             return Ok(Spot { heap, at, placed, again: false });
         }
         let again = again && self.defer.is_some();
@@ -289,7 +321,7 @@ impl<H: Clone + 'static> Slabs<H> {
                 if let Some(at) = book.take(bytes) {
                     counts.live.fetch_add(bytes, Relaxed);
                     let heap = book.heap.clone();
-                    let placed = Placed { book, at, bytes, again: true };
+                    let placed = Placed { book, at, bytes, again: true, handed: false };
                     return Ok(Spot { heap, at, placed, again: true });
                 }
             }
@@ -317,6 +349,7 @@ impl<H: Clone + 'static> Slabs<H> {
             at,
             bytes,
             again: false,
+            handed: false,
         };
         self.now = Some(Now { next: end, book });
         Ok(Spot { heap, at, placed, again: false })
@@ -325,8 +358,109 @@ impl<H: Clone + 'static> Slabs<H> {
 
 /// A range let go of a heap whose ranges are placed again: back to its
 /// heap once every submission running now has finished.
-fn retire_freed(freed: Freed<ID3D12Heap>) {
+fn retire_freed<H: 'static>(freed: Freed<H>) {
     crate::host::retire(freed);
+}
+
+/// The range of a placed copy, kept as private data of the copy's buffer
+/// ([`attach`]): the host releases it when it destroys the buffer, and the
+/// range then goes to [`retire_freed`]. Every holder of the buffer (the
+/// copy, lists, the title's view slots that keep the resource) retires it
+/// before letting it go, so a range is placed again only after the card is
+/// done with the buffer, as a committed buffer's memory is given back. A
+/// minimal COM object, as `crate::host`'s `Gone`: its first field is the
+/// table of `IUnknown`'s three methods.
+#[repr(C)]
+struct Return {
+    methods: &'static ReturnMethods,
+    refs: std::sync::atomic::AtomicU32,
+    freed: Option<Freed<ID3D12Heap>>,
+}
+
+#[repr(C)]
+struct ReturnMethods {
+    query: unsafe extern "system" fn(*mut std::ffi::c_void, *const windows::core::GUID, *mut *mut std::ffi::c_void) -> windows::core::HRESULT,
+    add_ref: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+    release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+}
+
+/// The key of [`Return`] in a buffer's private data.
+const RETURN_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x3f6a_2c91_d4b7_4e58_a1c3_7b0e_95d2_4a61);
+
+static RETURN_METHODS: ReturnMethods = ReturnMethods {
+    query: Return::query,
+    add_ref: Return::add_ref,
+    release: Return::release,
+};
+
+impl Return {
+    unsafe extern "system" fn query(
+        this: *mut std::ffi::c_void,
+        iid: *const windows::core::GUID,
+        out: *mut *mut std::ffi::c_void,
+    ) -> windows::core::HRESULT {
+        if out.is_null() {
+            return windows::Win32::Foundation::E_POINTER;
+        }
+        // SAFETY: the caller passes an interface id and a place for the answer.
+        unsafe {
+            if !iid.is_null() && *iid == windows::core::IUnknown::IID {
+                Return::add_ref(this);
+                *out = this;
+                return windows::Win32::Foundation::S_OK;
+            }
+            *out = std::ptr::null_mut();
+        }
+        windows::Win32::Foundation::E_NOINTERFACE
+    }
+
+    unsafe extern "system" fn add_ref(this: *mut std::ffi::c_void) -> u32 {
+        // SAFETY: a live `Return`.
+        let r = unsafe { &*this.cast::<Return>() };
+        r.refs.fetch_add(1, Relaxed) + 1
+    }
+
+    unsafe extern "system" fn release(this: *mut std::ffi::c_void) -> u32 {
+        // SAFETY: a live `Return`.
+        let left = unsafe { &*this.cast::<Return>() }.refs.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) - 1;
+        if left == 0 {
+            // SAFETY: the last reference: made by `Box::into_raw` in `attach`.
+            let r = unsafe { Box::from_raw(this.cast::<Return>()) };
+            if let Some(freed) = r.freed {
+                retire_freed(freed);
+            }
+        }
+        left
+    }
+}
+
+/// Hands the range of `placed` to `buffer`, the copy's buffer placed there
+/// ([`Return`]); `true` for a set whose ranges are never placed again
+/// (nothing to hand). `false` where the buffer takes no private data: the
+/// caller lets the buffer go and commits the copy; the range goes back
+/// then, the card never having had the buffer.
+fn attach(buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, placed: &mut Placed) -> bool {
+    let Some(freed) = placed.hand_over() else {
+        return true;
+    };
+    let r = Box::into_raw(Box::new(Return {
+        methods: &RETURN_METHODS,
+        refs: std::sync::atomic::AtomicU32::new(1),
+        freed: Some(freed),
+    }));
+    // SAFETY: a COM object of ours, its first field its method table; the
+    // `IUnknown` made here owns the reference it was made with.
+    let unknown = unsafe { windows::core::IUnknown::from_raw(r.cast()) };
+    // SAFETY: a plain call on a live object; the host takes a reference of
+    // its own and releases it when it destroys the buffer.
+    match unsafe { buffer.SetPrivateDataInterface(&RETURN_KEY, &unknown) } {
+        Ok(()) => true,
+        Err(e) => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!(error = %e, "host copies: a placed buffer takes no private data: made on its own (said once)"));
+            false
+        }
+    }
 }
 
 static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&COUNTS, None));
@@ -417,16 +551,20 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
 /// upload then sends the whole range, its tail zeroed: `crate::shadow`).
 /// `None` without the switch, past [`LARGEST`] or on a refusal: the caller
 /// commits it as before.
-pub(crate) fn card_copy(size: u64) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Placed)> {
-    if !crate::perf_flags::shadow_slabs() {
+pub(crate) fn card_copy(size: u64, reuse: bool) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Placed)> {
+    if size == 0 || !crate::perf_flags::shadow_slabs() {
         return None;
     }
-    let again = crate::perf_flags::shadow_slab_reuse();
+    if size > LARGEST {
+        tally(Set::Card, Err(Refusal::Size));
+        return None;
+    }
+    let again = reuse && crate::perf_flags::shadow_slab_reuse();
     let spot = CARD
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .place(size, again, || make(Set::Card));
-    let Spot { heap, at, placed, again } = match spot {
+    let Spot { heap, at, mut placed, again } = match spot {
         Ok(spot) => spot,
         Err(r) => {
             tally(Set::Card, Err(r));
@@ -435,8 +573,9 @@ pub(crate) fn card_copy(size: u64) -> Option<(windows::Win32::Graphics::Direct3D
     };
     let buffer = crate::host::host()
         .and_then(|host| host.uav_buffer_from(&heap, at, size))
-        // The buffer holds its heap: the heap goes after the last buffer in it.
-        .filter(|buffer| crate::poolheap::hold(buffer, &heap));
+        // The buffer holds its heap: the heap goes after the last buffer in
+        // it; and its range, given back when the buffer is destroyed.
+        .filter(|buffer| crate::poolheap::hold(buffer, &heap) && attach(buffer, &mut placed));
     let Some(buffer) = buffer else {
         tally(Set::Card, Err(Refusal::Host));
         return None;
@@ -453,7 +592,11 @@ pub(crate) fn card_copy(size: u64) -> Option<(windows::Win32::Graphics::Direct3D
 /// zeroed, or with `LEONIDA_SHADOW_SLAB_REUSE` a range placed before,
 /// zeroed here through the mapping. `None` as [`card_copy`]'s.
 pub(crate) fn shared_copy(size: u64) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, *mut u8, Placed)> {
-    if !crate::perf_flags::shadow_slabs() {
+    if size == 0 || !crate::perf_flags::shadow_slabs() {
+        return None;
+    }
+    if size > LARGEST {
+        tally(Set::Shared, Err(Refusal::Size));
         return None;
     }
     let again = crate::perf_flags::shadow_slab_reuse();
@@ -461,7 +604,7 @@ pub(crate) fn shared_copy(size: u64) -> Option<(windows::Win32::Graphics::Direct
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .place(size, again, || make(Set::Shared));
-    let Spot { heap, at, placed, again } = match spot {
+    let Spot { heap, at, mut placed, again } = match spot {
         Ok(spot) => spot,
         Err(r) => {
             tally(Set::Shared, Err(r));
@@ -470,7 +613,7 @@ pub(crate) fn shared_copy(size: u64) -> Option<(windows::Win32::Graphics::Direct
     };
     let mapped = crate::host::host()
         .and_then(|host| host.uav_buffer_from(&heap, at, size))
-        .filter(|buffer| crate::poolheap::hold(buffer, &heap))
+        .filter(|buffer| crate::poolheap::hold(buffer, &heap) && attach(buffer, &mut placed))
         .and_then(|buffer| {
             let mut data = std::ptr::null_mut();
             // SAFETY: a live buffer in a heap the CPU maps, mapped whole. On a
@@ -483,21 +626,22 @@ pub(crate) fn shared_copy(size: u64) -> Option<(windows::Win32::Graphics::Direct
         return None;
     };
     // SAFETY: the buffer is mapped whole and `size` bytes long; nothing else
-    // reaches its range: the copy placed there before was let go, and the
-    // card done with it, before the range came back.
-    unsafe { zero_again(data, size, again) };
+    // reaches its range: the buffer placed there before was destroyed, and
+    // the card done with it, before the range came back.
+    unsafe { zero_again(&placed, data, size) };
     tally(Set::Shared, Ok(again));
     crate::host::note_buffer("shared", &buffer, size);
     Some((buffer, data, placed))
 }
 
-/// Zeroes the `size` bytes at `data` of a range placed `again` (a fresh
-/// range is zeroed already, by the host).
+/// Zeroes the `size` bytes at `data`, the mapping of the buffer at
+/// `placed`, if its range was placed before (a fresh range is zeroed
+/// already, by the host).
 ///
 /// # Safety
 /// `data` is valid for writes of `size` bytes that nothing else reaches.
-unsafe fn zero_again(data: *mut u8, size: u64, again: bool) {
-    if again {
+unsafe fn zero_again<H: 'static>(placed: &Placed<H>, data: *mut u8, size: u64) {
+    if placed.again() {
         // SAFETY: as the caller promised.
         unsafe { std::ptr::write_bytes(data, 0, size as usize) };
     }
@@ -621,10 +765,10 @@ mod tests {
         assert!(!std::ptr::eq(&COUNTS, &CARD_COUNTS));
         assert!(!std::ptr::eq(&COUNTS, &SHARED_COUNTS));
         assert!(!std::ptr::eq(&CARD_COUNTS, &SHARED_COUNTS));
-        assert!(card_copy(0).is_none());
+        assert!(card_copy(0, true).is_none());
         assert!(shared_copy(LARGEST + 1).is_none());
         if !crate::perf_flags::shadow_slabs() {
-            assert!(card_copy(ALIGN).is_none());
+            assert!(card_copy(ALIGN, true).is_none());
             assert!(shared_copy(ALIGN).is_none());
         }
     }
@@ -759,13 +903,171 @@ mod tests {
     /// host made it.
     #[test]
     fn a_range_placed_again_is_zeroed() {
+        let c = counts();
+        let mut slabs = slabs(c, Some(defer));
+        let mut spots = fill(&mut slabs);
+        drop(spots.remove(2));
+        finish();
+        let again = slabs.place(ALIGN, true, || unreachable!()).unwrap();
         let mut bytes = vec![0xAAu8; ALIGN as usize];
         // SAFETY: a buffer of ours of that size.
-        unsafe { zero_again(bytes.as_mut_ptr(), ALIGN, false) };
-        assert!(bytes.iter().all(|&b| b == 0xAA));
+        unsafe { zero_again(&spots[0].placed, bytes.as_mut_ptr(), ALIGN) };
+        assert!(bytes.iter().all(|&b| b == 0xAA), "a fresh range is left as made");
         // SAFETY: as above.
-        unsafe { zero_again(bytes.as_mut_ptr(), ALIGN, true) };
-        assert!(bytes.iter().all(|&b| b == 0));
+        unsafe { zero_again(&again.placed, bytes.as_mut_ptr(), ALIGN) };
+        assert!(bytes.iter().all(|&b| b == 0), "a range placed again is zeroed");
+    }
+
+    /// The free ranges of the first heap made by `slabs`.
+    fn free_of(slabs: &Slabs<u32>) -> Vec<(u64, u64)> {
+        let book = slabs.books[0].upgrade().unwrap();
+        let free = book.free.lock().unwrap();
+        free.iter().map(|(&a, &l)| (a, l)).collect()
+    }
+
+    /// Ranges given back in either order merge with the one before and the
+    /// one after.
+    #[test]
+    fn ranges_merge_whichever_comes_back_first() {
+        for order in [[4usize, 5, 6], [6, 5, 4], [5, 4, 6], [4, 6, 5]] {
+            let c = counts();
+            let mut slabs = slabs(c, Some(defer));
+            let mut spots: Vec<Option<Spot<u32>>> = fill(&mut slabs).into_iter().map(Some).collect();
+            for i in order {
+                drop(spots[i].take());
+                finish();
+            }
+            assert_eq!(free_of(&slabs), vec![(4 * ALIGN, 3 * ALIGN)], "{order:?}");
+        }
+    }
+
+    /// A free range larger than the copy is cut: the copy at its start, the
+    /// rest left free and placed next.
+    #[test]
+    fn a_larger_free_range_is_cut_and_the_rest_kept() {
+        let c = counts();
+        let mut slabs = slabs(c, Some(defer));
+        let mut spots: Vec<Option<Spot<u32>>> = fill(&mut slabs).into_iter().map(Some).collect();
+        for i in [8, 9, 10] {
+            drop(spots[i].take());
+        }
+        finish();
+        let a = slabs.place(ALIGN, true, || unreachable!()).unwrap();
+        assert_eq!((a.at, a.again), (8 * ALIGN, true));
+        assert_eq!(free_of(&slabs), vec![(9 * ALIGN, 2 * ALIGN)]);
+        let b = slabs.place(2 * ALIGN, true, || unreachable!()).unwrap();
+        assert_eq!(b.at, 9 * ALIGN);
+        assert!(free_of(&slabs).is_empty());
+    }
+
+    /// A range handed over (to the copy's buffer, `attach`) goes back when
+    /// what took it is dropped, not with the copy's place.
+    #[test]
+    fn a_range_handed_over_goes_back_with_its_taker() {
+        let c = counts();
+        let mut slabs = slabs(c, Some(defer));
+        let mut spots = fill(&mut slabs);
+        let mut three = spots.remove(3);
+        let freed = three.placed.hand_over().expect("a set placed again");
+        assert!(three.placed.hand_over().is_none(), "handed once");
+        drop(three);
+        finish();
+        assert!(free_of(&slabs).is_empty(), "the place's drop gives nothing back");
+        assert_eq!(c.live.load(Relaxed), HEAP);
+        drop(freed);
+        assert_eq!(free_of(&slabs), vec![(3 * ALIGN, ALIGN)]);
+        assert_eq!(c.live.load(Relaxed), HEAP - ALIGN);
+        // A set never placed again hands nothing over.
+        let c = counts();
+        let mut never = slabs_of(c, None);
+        let mut spot = never.place(ALIGN, true, || Some(1)).unwrap();
+        assert!(spot.placed.hand_over().is_none());
+    }
+
+    fn slabs_of(c: &'static Counts, defer: Option<Defer<u32>>) -> Slabs<u32> {
+        Slabs::new(c, defer)
+    }
+
+    /// The game's ranges go to `crate::host::retire`, which drops them once
+    /// the submissions running have finished.
+    #[test]
+    fn ranges_let_go_go_through_retire() {
+        let c = counts();
+        let mut slabs = slabs(c, Some(retire_freed::<u32>));
+        let spot = slabs.place(ALIGN, true, || Some(1)).unwrap();
+        let entered = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = entered.clone();
+        crate::host::on_next_retire(Box::new(move || seen.set(true)));
+        drop(spot);
+        assert!(entered.get(), "the range went through host::retire");
+    }
+
+    /// Copies of mixed sizes (64 KiB to 1 MiB) come and go, some kept for
+    /// good, the card done with them every 64 copies: no two copies alive
+    /// (or waiting for the card) ever share a byte of a heap, every copy is
+    /// inside its heap, and with ranges placed again none is committed.
+    #[test]
+    fn mixed_sizes_never_overlap() {
+        for again in [false, true] {
+            let c = counts();
+            let mut slabs = slabs(c, Some(defer));
+            // Per heap: offset -> end, of the copies alive or waiting.
+            let taken: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<u32, BTreeMap<u64, u64>>>> = Default::default();
+            let mut alive: BTreeMap<u32, Vec<Placed<u32>>> = Default::default();
+            let mut forever = Vec::new();
+            let mut committed = 0;
+            let mut seed = 0x2545_f491_4f6c_dd1du64;
+            let mut next = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            };
+            let release = |taken: &std::rc::Rc<std::cell::RefCell<std::collections::HashMap<u32, BTreeMap<u64, u64>>>>| {
+                let done = RUNNING.with(|r| std::mem::take(&mut *r.borrow_mut()));
+                for f in &done {
+                    let gone = taken.borrow_mut().get_mut(&f.book.heap).and_then(|m| m.remove(&f.at));
+                    assert_eq!(gone, Some(f.at + f.bytes));
+                }
+                drop(done);
+            };
+            for n in 0..40_000u32 {
+                if let Some(gone) = alive.remove(&n) {
+                    for p in &gone {
+                        // Placed with the switch off: gone at once.
+                        if p.book.defer.is_none() {
+                            taken.borrow_mut().get_mut(&p.book.heap).unwrap().remove(&p.at);
+                        }
+                    }
+                    drop(gone);
+                }
+                if n % 64 == 0 {
+                    release(&taken);
+                }
+                let size = ALIGN * (1 + next() % 16);
+                match slabs.place(size, again, || Some(n)) {
+                    Ok(spot) => {
+                        let (heap, at, end) = (spot.heap, spot.at, spot.at + size);
+                        assert!(end <= HEAP && at % ALIGN == 0, "{at:#x}+{size:#x}");
+                        let mut t = taken.borrow_mut();
+                        let m = t.entry(heap).or_default();
+                        let before = m.range(..end).next_back();
+                        assert!(before.is_none_or(|(_, &e)| e <= at), "heap {heap}: {at:#x}..{end:#x} over {before:?}");
+                        m.insert(at, end);
+                        match next() % 10 {
+                            0 => forever.push(spot.placed),
+                            r => alive.entry(n + 1 + (r as u32) * 40).or_default().push(spot.placed),
+                        }
+                    }
+                    Err(_) => committed += 1,
+                }
+            }
+            if again {
+                assert_eq!(committed, 0);
+            }
+            drop(alive);
+            release(&taken);
+        }
     }
 
     /// Places 200,000 copies of 64 KiB, the `n`th let go `life(n)` copies
