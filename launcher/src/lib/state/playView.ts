@@ -96,6 +96,18 @@ function choiceLabel(key: string, value: string, fallback?: string): string {
   return tId(choiceId(key, value), fallback ?? value.charAt(0).toUpperCase() + value.slice(1))
 }
 
+/** The screens whose under line shows the settings summary (with its "Change" link). */
+export function isSummaryScreen(screen: PlayScreen): boolean {
+  return (
+    screen === 'ready' ||
+    screen === 'update-ready' ||
+    screen === 'failed' ||
+    screen === 'first-start' ||
+    screen === 'new-driver' ||
+    screen === 'may-compile'
+  )
+}
+
 /** "Series X · 1440p · DLSS Quality · FG 2×": what the next start will use. */
 export function quickSummary(config: Config, values: Values): string {
   const preset =

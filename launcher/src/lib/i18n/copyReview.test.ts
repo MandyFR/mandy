@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from 'vitest'
 import { i18n, t, tn } from './index.svelte'
 
 // The decisions taken when the owner read the copy sheet (2026-12-11): one word for the start state, plural families
-// where a count can be 1, a callout that reads right with a card name and with "this PC", clearer labels.
+// where a count can be 1, a recommended mark that reads right, clearer labels.
 
 afterEach(() => i18n.setLang('en'))
 
@@ -62,15 +62,11 @@ describe('counts that can be 1 are plural families', () => {
 })
 
 describe('labels', () => {
-  test('the callout reads right with a card and with "this PC"', () => {
-    expect(t('settings.upscaling.callout.lead', { gpu: 'RTX 3090' })).toBe('Best setup for RTX 3090:')
-    expect(t('settings.upscaling.callout.lead', { gpu: t('settings.upscaling.callout.this_pc') })).toBe(
-      'Best setup for this PC:',
-    )
+  test('the recommended block and marks read right', () => {
+    expect(t('settings.reco.mark', { value: 'Quality' })).toBe('recommended: Quality')
     i18n.setLang('fr')
-    expect(t('settings.upscaling.callout.lead', { gpu: t('settings.upscaling.callout.this_pc') })).toBe(
-      'Meilleur réglage pour ce PC :',
-    )
+    expect(t('settings.reco.mark', { value: 'Qualité' })).toBe('conseillé\u00a0: Qualité')
+    expect(t('settings.reco.title')).toBe('Conseillé pour votre PC')
   })
 
   test('American spelling', () => {

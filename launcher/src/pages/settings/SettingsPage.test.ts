@@ -89,6 +89,7 @@ afterEach(() => {
 interface Options extends TestBackendOptions {
   values?: Record<string, string>
   gpu?: string
+  vramGb?: number
   dialogs?: Partial<Backend['dialogs']>
   tab?: RegExp
 }
@@ -101,7 +102,7 @@ async function open(options: Options = {}) {
       loadSettings: async () => ({ ...options.values }),
       hardwareInfo: async () => ({
         gpu: options.gpu ?? 'NVIDIA GeForce RTX 3090',
-        vramBytes: 24 * 2 ** 30,
+        vramBytes: (options.vramGb ?? 24) * 2 ** 30,
         logicalCores: 16,
         os: 'Windows 11',
       }),
@@ -735,14 +736,25 @@ describe('the frame generation stack', () => {
   })
 })
 
-describe('the Upscaling callout', () => {
-  test('names the card, and Apply sets the DLSS setup (the legacy best preset) with the MFG Unlocker', async () => {
-    await open({ tab: /^Upscaling/, gpu: 'NVIDIA GeForce RTX 3090' })
-    expect(await screen.findByText('Best setup for NVIDIA GeForce RTX 3090:')).toBeInTheDocument()
-    expect(screen.getByText('DLSS Quality with DLSS frame generation 2×.')).toBeInTheDocument()
+describe('the recommended block', () => {
+  const block = () => screen.getByTestId('recommended-block')
+  const ALL_DLSS = {
+    upscaler: 'dlss',
+    upscaler_mode: 'quality',
+    frame_generation: '2x',
+    frame_generator: 'dlss',
+    reflex: 'on',
+  }
+
+  test('8 GB NVIDIA: the card, then Series S with the DLSS setup; Apply sets it all at once, never the MFG Unlocker', async () => {
+    await open({ gpu: 'NVIDIA GeForce RTX 4070 Laptop GPU', vramGb: 8 })
+    expect(within(block()).getByText('Recommended for your PC')).toBeInTheDocument()
+    expect(within(block()).getByText('NVIDIA GeForce RTX 4070 Laptop GPU · 8 GB')).toBeInTheDocument()
+    expect(within(block()).getByText('Series S · DLSS Quality · FG DLSS 2× · Reflex')).toBeInTheDocument()
     const setValue = vi.spyOn(stores.settings, 'setValue')
     const setLaunch = vi.spyOn(stores.settings, 'setLaunch')
-    await userEvent.setup().click(screen.getByRole('button', { name: 'Apply' }))
+    await userEvent.setup().click(within(block()).getByRole('button', { name: 'Apply' }))
+    expect(setLaunch.mock.calls).toEqual([['console', 'series-s']])
     expect(setValue.mock.calls).toEqual([
       ['upscaler', 'dlss'],
       ['upscaler_mode', 'quality'],
@@ -750,59 +762,99 @@ describe('the Upscaling callout', () => {
       ['frame_generator', 'dlss'],
       ['reflex', 'on'],
     ])
-    expect(setLaunch).not.toHaveBeenCalledWith('useMfgUnlocker', true)
-    expect(within(rowOf('Upscaler')).getByRole('radio', { name: 'DLSS' })).toBeChecked()
+    expect(await within(block()).findByText('Applied')).toBeInTheDocument()
+    expect(within(block()).queryByRole('button', { name: 'Apply' })).not.toBeInTheDocument()
+    expect(within(rowOf('Graphics preset')).getByRole('radio', { name: 'Series S' })).toBeChecked()
   })
 
-  test('on a card that is not NVIDIA it offers FSR and leaves the MFG Unlocker alone', async () => {
-    await open({ tab: /^Upscaling/, gpu: 'AMD Radeon RX 7900 XTX' })
-    expect(await screen.findByText('FSR Quality with FSR frame generation 2×.')).toBeInTheDocument()
-    const setValue = vi.spyOn(stores.settings, 'setValue')
+  test('16 GB NVIDIA: Series X, and nothing to change on the profile', async () => {
+    await open({ gpu: 'NVIDIA GeForce RTX 4080', vramGb: 16 })
+    expect(within(block()).getByText('NVIDIA GeForce RTX 4080 · 16 GB')).toBeInTheDocument()
+    expect(within(block()).getByText('Series X · DLSS Quality · FG DLSS 2× · Reflex')).toBeInTheDocument()
     const setLaunch = vi.spyOn(stores.settings, 'setLaunch')
-    await userEvent.setup().click(screen.getByRole('button', { name: 'Apply' }))
-    expect(setValue.mock.calls).toEqual([
-      ['upscaler', 'fsr'],
-      ['upscaler_mode', 'quality'],
-      ['frame_generation', '2x'],
-      ['frame_generator', 'fsr'],
-    ])
+    await userEvent.setup().click(within(block()).getByRole('button', { name: 'Apply' }))
     expect(setLaunch).not.toHaveBeenCalled()
+    expect(stores.settings.values).toMatchObject(ALL_DLSS)
   })
 
-  test('on an RTX 4070 Laptop 8 GB it is the same DLSS setup, set on the click only, and the MFG Unlocker stays off', async () => {
-    const setLaunch = vi.fn()
-    await open({ tab: /^Upscaling/, gpu: 'NVIDIA GeForce RTX 4070 Laptop GPU' })
-    expect(await screen.findByText('Best setup for NVIDIA GeForce RTX 4070 Laptop GPU:')).toBeInTheDocument()
-    const setValue = vi.spyOn(stores.settings, 'setValue')
-    vi.spyOn(stores.settings, 'setLaunch').mockImplementation(setLaunch)
-    expect(setValue).not.toHaveBeenCalled()
-    expect(setLaunch).not.toHaveBeenCalled()
-    await userEvent.setup().click(screen.getByRole('button', { name: 'Apply' }))
-    expect(setLaunch).not.toHaveBeenCalled()
-    expect(setValue.mock.calls).toEqual([
-      ['upscaler', 'dlss'],
-      ['upscaler_mode', 'quality'],
-      ['frame_generation', '2x'],
-      ['frame_generator', 'dlss'],
-      ['reflex', 'on'],
-    ])
+  test('under 7 GB the textures go two levels down, and Apply sets them too', async () => {
+    await open({ gpu: 'NVIDIA GeForce RTX 3050', vramGb: 6 })
+    expect(
+      within(block()).getByText('Series S · Textures −2 levels · DLSS Quality · FG DLSS 2× · Reflex'),
+    ).toBeInTheDocument()
+    await userEvent.setup().click(within(block()).getByRole('button', { name: 'Apply' }))
+    expect(stores.settings.values.texture_detail).toBe('2 levels down')
   })
 
-  test('a card whose name is not known offers the FSR setup', async () => {
-    await open({
-      tab: /^Upscaling/,
-      commands: { hardwareInfo: async () => ({ gpu: null, vramBytes: null, logicalCores: 16, os: 'Windows 11' }) },
-    })
-    expect(await screen.findByText('FSR Quality with FSR frame generation 2×.')).toBeInTheDocument()
+  test('a card that is not NVIDIA gets the FSR setup and no Reflex', async () => {
+    await open({ gpu: 'AMD Radeon RX 7900 XTX', vramGb: 24 })
+    expect(within(block()).getByText('Series X · FSR Quality · FG FSR 2×')).toBeInTheDocument()
     const setLaunch = vi.spyOn(stores.settings, 'setLaunch')
-    await userEvent.setup().click(screen.getByRole('button', { name: 'Apply' }))
+    await userEvent.setup().click(within(block()).getByRole('button', { name: 'Apply' }))
     expect(setLaunch).not.toHaveBeenCalled()
     expect(stores.settings.values.frame_generator).toBe('fsr')
+    expect(stores.settings.values.reflex).toBeUndefined()
   })
 
-  test('other tabs have no callout', async () => {
-    await open({ tab: /^Graphics/ })
-    expect(screen.queryByRole('button', { name: 'Apply' })).not.toBeInTheDocument()
+  test('a card whose name is not known: FSR, no profile, no card line', async () => {
+    await open({
+      commands: { hardwareInfo: async () => ({ gpu: null, vramBytes: null, logicalCores: 16, os: 'Windows 11' }) },
+    })
+    expect(within(block()).getByText('FSR Quality · FG FSR 2×')).toBeInTheDocument()
+  })
+
+  test('everything already as advised: "Applied", in the ok colour, and no Apply', async () => {
+    await open({ gpu: 'NVIDIA GeForce RTX 4080', vramGb: 16, values: ALL_DLSS })
+    expect(within(block()).getByText('Applied')).toBeInTheDocument()
+    expect(within(block()).queryByRole('button', { name: 'Apply' })).not.toBeInTheDocument()
+  })
+
+  test('on Graphics and Upscaling, not on the other tabs', async () => {
+    await open()
+    expect(block()).toBeInTheDocument()
+    await goTab(/^Upscaling/)
+    expect(block()).toBeInTheDocument()
+    await goTab(/^Game/)
+    expect(screen.queryByTestId('recommended-block')).not.toBeInTheDocument()
+    await goTab(/^Advanced/)
+    expect(screen.queryByTestId('recommended-block')).not.toBeInTheDocument()
+  })
+})
+
+describe('the "recommended" marks', () => {
+  const mark = (id: string) => screen.queryByTestId(`advised-${id}`)?.textContent?.trim() ?? null
+
+  test('only on the rows that differ from the advice, with the advised value', async () => {
+    await open({
+      gpu: 'NVIDIA GeForce RTX 4070 Laptop GPU',
+      vramGb: 8,
+      values: { upscaler: 'dlss', upscaler_mode: 'performance', frame_generation: '2x', frame_generator: 'dlss' },
+    })
+    expect(mark('console')).toBe('recommended: Series S')
+    expect(mark('texture_detail')).toBeNull()
+    expect(mark('frame_rate')).toBeNull()
+    await goTab(/^Upscaling/)
+    expect(mark('upscaler')).toBeNull()
+    expect(mark('upscaler_mode')).toBe('recommended: Quality')
+    expect(mark('frame_generation')).toBeNull()
+    expect(mark('frame_generator')).toBeNull()
+    expect(mark('reflex')).toBe('recommended: On')
+  })
+
+  test('the textures row is marked when the advice lowers them; none left after Apply', async () => {
+    await open({ gpu: 'NVIDIA GeForce RTX 3050', vramGb: 6 })
+    expect(mark('texture_detail')).toBe('recommended: −2 levels')
+    await userEvent
+      .setup()
+      .click(within(screen.getByTestId('recommended-block')).getByRole('button', { name: 'Apply' }))
+    await waitFor(() => expect(screen.queryAllByTestId(/^advised-/)).toHaveLength(0))
+  })
+
+  test('no Reflex mark off NVIDIA, and no mark on a row the advice does not cover', async () => {
+    await open({ gpu: 'AMD Radeon RX 7900 XTX', vramGb: 24, tab: /^Upscaling/ })
+    expect(mark('reflex')).toBeNull()
+    expect(mark('upscaler')).toBe('recommended: FSR')
+    expect(mark('upscaler_sharpening')).toBeNull()
   })
 })
 

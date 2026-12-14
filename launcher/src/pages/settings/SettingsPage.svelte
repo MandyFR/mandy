@@ -17,6 +17,7 @@
   import SettingRow from './SettingRow.svelte'
   import SettingsNav from './SettingsNav.svelte'
   import UntestedFold from './UntestedFold.svelte'
+  import RecommendedBlock from './RecommendedBlock.svelte'
   import UpscalingCallout from './UpscalingCallout.svelte'
   import DlssNrSection from './DlssNrSection.svelte'
   import { provideTouch } from './saveContext'
@@ -172,6 +173,12 @@
       {/if}
     {:else}
       {#key tab}
+        <!-- The launcher's advice for this PC, first: on the two tabs whose rows it sets. -->
+        {#if tab === 'graphics' || tab === 'upscaling'}
+          <div class="sec reco-sec">
+            <RecommendedBlock />
+          </div>
+        {/if}
         {#each SETTINGS_LAYOUT[tab] as section, i (section.id)}
           <div class="sec" class:stagger={motion.animate} style:--i={i}>
             {#if tab === 'upscaling' && i === 0}
