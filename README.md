@@ -363,7 +363,11 @@ players who tested it and sent us their reports, and to the projects listed belo
   2.0.3, `crates/leonida-gpu/src/pager.rs`): the 32 MB step a frame while loads are refused and the card has room,
   the 300 calm frames before a step down, the floor at the pool's use, the textures' heaps' room and the check again
   under the title's lock. Written here: the bounds (the automatic third up to the title's own budget), the step down
-  while the card is past its target, the switch and the log line.
+  while the card is past its target, the switch and the log line. Its `0585b40` (v0.7.1, GPL-3.0-or-later, itself
+  following LarpCity's #5692) is also the source of ray tracing's tiles in card heaps of 4 MiB of their own
+  (`LEONIDA_RT_TILE_HEAPS`) and of the card's empty spare heap given back once it has stood empty while the card is at
+  its target on a tight budget (`LEONIDA_CARD_SPARE_IDLE_S`), both off by default (`crates/leonida-gpu/src/heaps.rs`).
+  Written here: the two switches, the heaps' log line and its tests.
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a

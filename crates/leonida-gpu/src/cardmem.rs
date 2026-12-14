@@ -525,6 +525,18 @@ fn parse_alias_share_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
     }
 }
 
+/// Whether the card's budget is tight: the system's budget at the first
+/// figures there are under [`SHARE_UNDER`], kept for the run (`false`
+/// until there are figures). For `crate::heaps::trim_idle_spare`.
+/// Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later), `tight_budget`.
+pub(crate) fn tight_budget() -> bool {
+    static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match TIGHT.get() {
+        Some(&tight) => tight,
+        None => figures().is_some_and(|f| *TIGHT.get_or_init(|| f.budget < SHARE_UNDER)),
+    }
+}
+
 /// Whether a card of `budget` bytes (the system's budget for the process)
 /// shares the alias pool's host copies: under [`SHARE_UNDER`].
 fn shares_under(budget: u64) -> bool {

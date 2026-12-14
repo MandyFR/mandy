@@ -1443,6 +1443,9 @@ fn sweep() {
     // (The lists beside the pipeline blobs are saved by the pipeline workers, after a making: not on this thread,
     // which submits the title's work.)
     crate::shadow::let_go_idle();
+    // The card's empty spare heap of placed buffers, with LEONIDA_CARD_SPARE_IDLE_S only, and the heaps' line.
+    crate::heaps::trim_idle_spare();
+    crate::heaps::second();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);

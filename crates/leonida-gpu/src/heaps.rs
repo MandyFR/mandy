@@ -27,7 +27,11 @@
 //! A piece may also be taken with no buffer in it ([`Tiles`]): the memory
 //! that tiles of a reserved buffer are mapped to, ray tracing's structure
 //! memory and positions' pool (`crate::sparse`), whose takers write every
-//! byte before it is read too.
+//! byte before it is read too. With `LEONIDA_RT_TILE_HEAPS` on (off by
+//! default), ray tracing's pieces of the card lie in small heaps of their own
+//! ([`Kind::CardTiles`], [`TILE_HEAP`]): they live long and are let go in no
+//! order, and among the frame's buffers they kept the card's heaps from ever
+//! emptying.
 //!
 //! **Heaps go back.** A piece is taken from the fullest heap that has room
 //! for it, so that pieces gather in few heaps and the others empty. A heap
@@ -40,7 +44,10 @@
 //! one's number is taken by the next heap made. Releasing is safe once every
 //! piece is free: a buffer's piece is given back when the host destroys the
 //! buffer, and a [`Tiles`] only once no tile is mapped to it and no
-//! submission may use it.
+//! submission may use it. With `LEONIDA_CARD_SPARE_IDLE_S` set (off by
+//! default), the card's spare goes back too once it has stood empty that
+//! many seconds while the card's use is at the layer's target on a card of a
+//! tight budget ([`trim_idle_spare`]).
 //!
 //! **The lock.** `POOLS` protects the table of heaps and their free pieces.
 //! The driver call that makes a heap is made with no lock held; the heap is
@@ -61,6 +68,49 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
 
+/// A heap's size for [`Kind::CardTiles`]. Its pieces are ray tracing's
+/// structures' tiles (64 KiB) and the positions' pool's chunks (1 MiB,
+/// `crate::sparse`), let go in no order and never moved, so a heap goes back
+/// only once its last piece does: small heaps empty sooner.
+/// Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later), `FIXED_TILE_HEAP`.
+const TILE_HEAP: u64 = 4 << 20;
+
+/// How many [`Kind`]s there are.
+const KINDS: usize = 5;
+
+/// `LEONIDA_RT_TILE_HEAPS`: ray tracing's pieces of the card in heaps of
+/// their own ([`tile_kind`]). Off by default; read once for the run.
+fn rt_tile_heaps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leonida_core::switch::on("LEONIDA_RT_TILE_HEAPS");
+        if on {
+            tracing::info!(
+                "placed buffers: ray tracing's pieces of the card lie in heaps of {} MiB of their own (LEONIDA_RT_TILE_HEAPS)",
+                TILE_HEAP >> 20
+            );
+        }
+        on
+    })
+}
+
+/// The kind a piece of `len` bytes for `pool`, asked of `kind`, is taken
+/// from: with `on` (`LEONIDA_RT_TILE_HEAPS`), ray tracing's pieces of the
+/// card that fit one go to [`Kind::CardTiles`]; anything else, and
+/// everything with the switch off, as asked.
+/// Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later), `fixed_kind`.
+fn tile_kind(on: bool, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Kind {
+    match kind {
+        Kind::Card if on && matches!(pool, crate::hostmem::Pool::RayTracing) && len <= TILE_HEAP => Kind::CardTiles,
+        kind => kind,
+    }
+}
+
+/// A new heap's size for `kind`.
+fn heap_size(kind: Kind) -> u64 {
+    if kind == Kind::CardTiles { TILE_HEAP } else { HEAP }
+}
+
 /// The piece a buffer of `size` bytes takes (whole 64 KiB steps); `None`
 /// where it is larger than [`MOST`] (the caller commits it).
 fn piece_len(size: u64) -> Option<u64> {
@@ -71,7 +121,7 @@ fn piece_len(size: u64) -> Option<u64> {
 const STEP: u64 = 64 << 10;
 
 /// Where a buffer's memory is and how it is reached.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(usize)]
 pub(crate) enum Kind {
     /// The card's memory; shaders may write it.
@@ -83,23 +133,49 @@ pub(crate) enum Kind {
     /// System memory the CPU maps (write-back) and shaders read and write
     /// (`Host::shared_buffer`'s).
     Shared = 3,
+    /// The card's memory for ray tracing's pieces ([`Tiles`] of
+    /// `crate::sparse`), in heaps of [`TILE_HEAP`] apart from the buffers a
+    /// frame makes. Chosen by [`tiles`] only, with `LEONIDA_RT_TILE_HEAPS`
+    /// ([`tile_kind`]); callers ask for [`Kind::Card`].
+    CardTiles = 4,
 }
 
 impl Kind {
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
-        if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
+        if self.on_card() { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
+    }
+
+    /// Whether its heaps are in the card's own memory.
+    fn on_card(self) -> bool {
+        matches!(self, Kind::Card | Kind::CardTiles)
+    }
+
+    /// The kind of `POOLS`' entry `k`.
+    fn of(k: usize) -> Kind {
+        match k {
+            0 => Kind::Card,
+            1 => Kind::Upload,
+            2 => Kind::ReadBack,
+            3 => Kind::Shared,
+            _ => Kind::CardTiles,
+        }
     }
 }
 
 struct Heap {
     heap: ID3D12Heap,
     free: Free,
+    /// Its bytes, as made ([`heap_size`]).
+    size: u64,
+    /// When its last piece came back (`crate::host::now_ms`), while it stays
+    /// empty; `None` while a piece is taken.
+    empty_since: Option<u64>,
 }
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free.empty(HEAP)
+        self.free.empty(self.size)
     }
 }
 
@@ -174,18 +250,14 @@ struct Pool {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-]);
+static POOLS: Mutex<[Pool; KINDS]> = Mutex::new([const { Pool { heaps: Vec::new(), refused: false } }; KINDS]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
-/// private data), heaps released.
-static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// private data), heaps released, of them the card's spares given back for
+/// standing empty ([`trim_idle_spare`]).
+static COUNT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
+fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -221,16 +293,18 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             && let Some(h) = pool.heaps[i].as_mut()
         {
             h.free.take(at, n, len);
+            h.empty_since = None;
             return Some((h.heap.clone(), i, at));
         }
         if pool.refused {
             return None;
         }
     }
+    let size = heap_size(kind);
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: size,
         Properties: match kind {
-            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Kind::Card | Kind::CardTiles => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
             Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
             Kind::Shared => D3D12_HEAP_PROPERTIES {
@@ -255,17 +329,19 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::made::at("heap of placed buffers", size);
+    crate::hostmem::heap_of_pieces(kind.place(), size);
     crate::residency::set_heap(
         device,
         &heap,
-        if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
+        if kind.on_card() { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let made = Heap {
         heap: heap.clone(),
-        free: Free::first_taken(HEAP, len),
+        free: Free::first_taken(size, len),
+        size,
+        empty_since: None,
     };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
@@ -297,20 +373,96 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         let pool = &mut pools[kind];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
-            pool.heaps[heap].take()
-        } else {
-            None
+        if !h.empty() {
+            return;
         }
+        h.empty_since = Some(crate::host::now_ms());
+        let other_empty = pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
+        if other_empty { pool.heaps[heap].take() } else { None }
     };
-    // Dropped outside the lock: the host's release of the heap.
+    release(Kind::of(kind), released);
+}
+
+/// A heap taken out of `POOLS`, released after the lock is let go: the
+/// host's release of the heap.
+fn release(kind: Kind, released: Option<Heap>) {
     if let Some(h) = released {
-        let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        crate::hostmem::heap_of_pieces_gone(kind.place(), h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
+}
+
+/// `LEONIDA_CARD_SPARE_IDLE_S`'s `value` in milliseconds: a whole number of
+/// seconds, at least 1 (5 gives the source's behaviour). `None` (unset, 0,
+/// or not a number): the card's spare is kept, as before.
+fn spare_idle_ms(value: Option<&str>) -> Option<u64> {
+    let s: u64 = value?.trim().parse().ok()?;
+    (s > 0).then(|| s.saturating_mul(1000))
+}
+
+/// Whether the card's empty spare goes back ([`trim_idle_spare`]): only with
+/// an idle time asked for (`idle`, ms), on a card of a tight budget whose
+/// use is at the layer's target (`pressed`), for a heap empty since
+/// `empty_since` (ms) that long by `now`.
+/// Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later), `spare_idle`.
+fn spare_goes_back(idle: Option<u64>, pressed: bool, empty_since: Option<u64>, now: u64) -> bool {
+    let (Some(idle), Some(since)) = (idle, empty_since) else { return false };
+    pressed && now.saturating_sub(since) >= idle
+}
+
+/// Once a second (`crate::host`'s sweep): with `LEONIDA_CARD_SPARE_IDLE_S`
+/// set, gives the card's empty spare heap back once it has stood empty that
+/// long while the card's budget is tight and its use at the layer's target
+/// (`crate::cardmem`). Nothing is read without the switch.
+///
+/// An empty heap holds no piece, and a piece comes back only once no
+/// submission may still use it (module comment), the rule `put_back`
+/// releases a second empty heap by. The look and the taking out are under
+/// `POOLS`: a take at the same time either cut from it first (no longer
+/// empty, its time cleared) or finds it gone and makes a heap.
+/// Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later), `trim_idle_card_spare`.
+pub(crate) fn trim_idle_spare() {
+    let Some(idle) = spare_idle() else { return };
+    let pressed =
+        crate::cardmem::tight_budget() && crate::cardmem::figures().is_some_and(|f| f.used >= f.target());
+    if !pressed {
+        return;
+    }
+    let now = crate::host::now_ms();
+    let released = {
+        let mut pools = pools();
+        pools[Kind::Card as usize]
+            .heaps
+            .iter_mut()
+            .find(|h| h.as_ref().is_some_and(|h| h.empty() && spare_goes_back(Some(idle), pressed, h.empty_since, now)))
+            .and_then(Option::take)
+    };
+    if released.is_some() {
+        COUNT[4].fetch_add(1, Ordering::Relaxed);
+    }
+    release(Kind::Card, released);
+}
+
+/// `LEONIDA_CARD_SPARE_IDLE_S` read once for the run ([`spare_idle_ms`]).
+fn spare_idle() -> Option<u64> {
+    static IDLE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *IDLE.get_or_init(|| {
+        let value = std::env::var("LEONIDA_CARD_SPARE_IDLE_S").ok();
+        let idle = spare_idle_ms(value.as_deref());
+        match (&value, idle) {
+            (Some(_), Some(ms)) => tracing::info!(
+                "placed buffers: the card's empty spare heap goes back after {} s empty while the card's use is at the \
+                 target on a tight budget (LEONIDA_CARD_SPARE_IDLE_S)",
+                ms / 1000
+            ),
+            (Some(v), None) if !v.trim().is_empty() && v.trim() != "0" => tracing::warn!(
+                "LEONIDA_CARD_SPARE_IDLE_S={v:?} is not a number of seconds above 0: the card's spare heap is kept"
+            ),
+            _ => {}
+        }
+        idle
+    })
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the
@@ -492,9 +644,113 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
         return None;
     }
+    let kind = tile_kind(rt_tile_heaps(), kind, pool, len);
     let (heap, number, at) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })
+}
+
+/// One kind's heaps as they stand, for [`second`]'s line.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct KindFigures {
+    /// Heaps alive and their bytes.
+    heaps: u64,
+    bytes: u64,
+    /// Their free bytes (pieces not taken), the empty heaps' among them.
+    free: u64,
+    /// Of them, heaps with every piece free (the spares kept).
+    empty: u64,
+}
+
+/// The heaps of each kind, as they stand.
+fn kind_figures() -> [KindFigures; KINDS] {
+    let pools = pools();
+    std::array::from_fn(|k| {
+        let mut f = KindFigures::default();
+        for h in pools[k].heaps.iter().flatten() {
+            f.heaps += 1;
+            f.bytes += h.size;
+            f.free += h.free.bytes;
+            f.empty += u64::from(h.empty());
+        }
+        f
+    })
+}
+
+/// The line [`second`] writes: the card's heaps of placed buffers in all,
+/// the part of ray tracing's tile heaps, the empty heaps kept and the
+/// spares given back, with the two switches' states.
+fn line_text(f: &[KindFigures; KINDS], given_back: u64, tile_heaps: bool, idle: Option<u64>) -> String {
+    let mb = |b: u64| b >> 20;
+    let (card, tiles) = (f[Kind::Card as usize], f[Kind::CardTiles as usize]);
+    let pc_empty: u64 = [Kind::Upload, Kind::ReadBack, Kind::Shared].iter().map(|&k| f[k as usize].empty).sum();
+    format!(
+        "placed-buffer heaps on the card: {} MiB in {} heaps (placed {}, free inside {}); of them ray tracing's tile \
+         heaps {} MiB in {} (placed {}); empty heaps kept: card {}, ray tracing tiles {}, PC memory {}; card spares \
+         given back after standing empty: {} (LEONIDA_RT_TILE_HEAPS={}, LEONIDA_CARD_SPARE_IDLE_S={})",
+        mb(card.bytes + tiles.bytes),
+        card.heaps + tiles.heaps,
+        mb(card.bytes + tiles.bytes - card.free - tiles.free),
+        mb(card.free + tiles.free),
+        mb(tiles.bytes),
+        tiles.heaps,
+        mb(tiles.bytes - tiles.free),
+        card.empty,
+        tiles.empty,
+        pc_empty,
+        given_back,
+        if tile_heaps { "on" } else { "off" },
+        match idle {
+            Some(ms) => format!("{} s", ms / 1000),
+            None => "off".to_owned(),
+        }
+    )
+}
+
+/// What [`second`] compares to say whether the heaps changed: heaps and
+/// bytes of the card's two kinds, the empty heaps kept and the spares given
+/// back (what is placed inside moves every frame and is left out).
+fn line_key(f: &[KindFigures; KINDS], given_back: u64) -> [u64; 6] {
+    let (card, tiles) = (f[Kind::Card as usize], f[Kind::CardTiles as usize]);
+    let empty: u64 = f.iter().map(|k| k.empty).sum();
+    [card.bytes, card.heaps, tiles.bytes, tiles.heaps, empty, given_back]
+}
+
+/// Between two lines of [`second`] at least; with no change, a line still
+/// every [`LINE_STILL_MS`].
+const LINE_MS: u64 = 5_000;
+const LINE_STILL_MS: u64 = 60_000;
+
+/// Whether [`second`] writes its line at `now` (ms), the last written at
+/// `last` (`None`: none yet), its figures `changed` since.
+fn line_due(now: u64, last: Option<u64>, changed: bool) -> bool {
+    match last {
+        None => true,
+        Some(last) => {
+            let since = now.saturating_sub(last);
+            since >= LINE_STILL_MS || (changed && since >= LINE_MS)
+        }
+    }
+}
+
+/// Once a second (`crate::host`'s sweep): an info line, in every build, on
+/// the card's heaps of placed buffers (`line_text`), when they changed, at
+/// most every [`LINE_MS`], and every [`LINE_STILL_MS`] while they stay.
+pub(crate) fn second() {
+    static LAST: Mutex<Option<(u64, [u64; 6])>> = Mutex::new(None);
+    let now = crate::host::now_ms();
+    let figures = kind_figures();
+    let given_back = COUNT[4].load(Ordering::Relaxed);
+    let key = line_key(&figures, given_back);
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = last.is_none_or(|(_, k)| k != key);
+        if !line_due(now, last.map(|(at, _)| at), changed) {
+            return;
+        }
+        *last = Some((now, key));
+    }
+    tracing::info!("{}", line_text(&figures, given_back, rt_tile_heaps(), spare_idle()));
 }
 
 /// For the line of `crate::made`: buffers placed and given back since the
@@ -535,6 +791,144 @@ mod tests {
         free.give_back(0, MOST);
         assert!(free.empty(MOST));
         assert_eq!(free.pieces.iter().collect::<Vec<_>>(), [(&0, &MOST)]);
+    }
+
+    use crate::hostmem::{POOLS as ACCOUNT_POOLS, Pool as AccountPool};
+
+    const ALL_KINDS: [Kind; KINDS] = [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::CardTiles];
+
+    #[test]
+    fn the_kinds_are_numbered_as_the_pools_and_the_tile_heaps_lie_on_the_card() {
+        for (k, kind) in ALL_KINDS.iter().enumerate() {
+            assert_eq!(*kind as usize, k);
+            assert_eq!(Kind::of(k), *kind);
+        }
+        assert!(Kind::CardTiles.on_card() && Kind::Card.on_card());
+        assert!(!Kind::Upload.on_card() && !Kind::ReadBack.on_card() && !Kind::Shared.on_card());
+        assert!(matches!(Kind::CardTiles.place(), crate::hostmem::Place::Card));
+        // A tile heap holds whole steps, the positions' pool's 1 MiB chunks
+        // several to a heap; the other kinds keep today's size.
+        assert_eq!(heap_size(Kind::CardTiles), TILE_HEAP);
+        assert!(TILE_HEAP.is_multiple_of(STEP) && TILE_HEAP >= 4 * (1 << 20) && TILE_HEAP < HEAP);
+    }
+
+    #[test]
+    fn with_the_switch_ray_tracing_tiles_go_to_their_own_heaps() {
+        // The structures' single tiles and the positions' pool's chunks.
+        for len in [STEP, 1 << 20, TILE_HEAP] {
+            assert_eq!(tile_kind(true, Kind::Card, AccountPool::RayTracing, len), Kind::CardTiles, "{len}");
+        }
+        // Larger than a tile heap: the card's heaps, as before.
+        assert_eq!(tile_kind(true, Kind::Card, AccountPool::RayTracing, TILE_HEAP + STEP), Kind::Card);
+        assert_eq!(tile_kind(true, Kind::Card, AccountPool::RayTracing, MOST), Kind::Card);
+        // Streamed geometry's chunks and every other pool keep the card's heaps.
+        for pool in ACCOUNT_POOLS {
+            if !matches!(pool, AccountPool::RayTracing) {
+                assert_eq!(tile_kind(true, Kind::Card, pool, 1 << 20), Kind::Card);
+            }
+        }
+        // Not the card: as asked.
+        for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
+            assert_eq!(tile_kind(true, kind, AccountPool::RayTracing, STEP), kind);
+        }
+    }
+
+    /// Both switches off: every piece is taken from the kind asked, every
+    /// heap made is today's size, and no spare goes back for standing empty.
+    #[test]
+    fn with_the_switches_off_nothing_changes() {
+        for kind in [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared] {
+            assert_eq!(heap_size(kind), HEAP);
+            for pool in ACCOUNT_POOLS {
+                for len in [STEP, 1 << 20, TILE_HEAP, MOST] {
+                    assert_eq!(tile_kind(false, kind, pool, len), kind);
+                }
+            }
+        }
+        for v in [None, Some(""), Some("0"), Some(" 0 ")] {
+            assert_eq!(spare_idle_ms(v), None);
+        }
+        assert!(!spare_goes_back(None, true, Some(0), u64::MAX));
+    }
+
+    #[test]
+    fn the_spare_idle_time_is_whole_seconds_or_never() {
+        assert_eq!(spare_idle_ms(Some("five")), None);
+        assert_eq!(spare_idle_ms(Some("-5")), None);
+        assert_eq!(spare_idle_ms(Some("5")), Some(5_000));
+        assert_eq!(spare_idle_ms(Some(" 30 ")), Some(30_000));
+    }
+
+    #[test]
+    fn the_spare_goes_back_after_the_delay_only_under_pressure() {
+        let idle = spare_idle_ms(Some("5"));
+        // Asked, at the target on a tight budget, empty 5 s: back.
+        assert!(spare_goes_back(idle, true, Some(1_000), 6_000));
+        assert!(spare_goes_back(idle, true, Some(1_000), 60_000));
+        // Not long enough yet.
+        assert!(!spare_goes_back(idle, true, Some(1_000), 5_999));
+        assert!(!spare_goes_back(idle, true, Some(6_000), 6_000));
+        // Not under pressure: kept, however long.
+        assert!(!spare_goes_back(idle, false, Some(1_000), 60_000));
+        // Not empty (a piece taken clears the time).
+        assert!(!spare_goes_back(idle, true, None, 60_000));
+        // A clock read before the time was set does not wrap.
+        assert!(!spare_goes_back(idle, true, Some(6_000), 1_000));
+    }
+
+    /// A tile heap fills with 1 MiB chunks and 64 KiB tiles let go in any
+    /// order, and is empty (its whole size free) once the last is back.
+    #[test]
+    fn a_tile_heap_empties_once_its_last_chunk_is_back() {
+        let mut free = Free::first_taken(TILE_HEAP, 1 << 20);
+        let mut taken = vec![(0, 1 << 20)];
+        for len in [STEP, 1 << 20, STEP, 1 << 20] {
+            let (at, n) = free.fit(len).expect("room");
+            assert!(at.is_multiple_of(STEP));
+            free.take(at, n, len);
+            taken.push((at, len));
+        }
+        for &(at, len) in taken.iter().rev().skip(1) {
+            free.give_back(at, len);
+            assert!(!free.empty(TILE_HEAP));
+        }
+        free.give_back(taken[taken.len() - 1].0, taken[taken.len() - 1].1);
+        assert!(free.empty(TILE_HEAP));
+        assert_eq!(free.pieces.iter().collect::<Vec<_>>(), [(&0, &TILE_HEAP)]);
+    }
+
+    #[test]
+    fn the_line_says_the_card_heaps_the_tile_part_and_the_spares() {
+        let mut f = [KindFigures::default(); KINDS];
+        f[Kind::Card as usize] = KindFigures { heaps: 12, bytes: 12 * HEAP, free: 300 << 20, empty: 1 };
+        f[Kind::CardTiles as usize] = KindFigures { heaps: 39, bytes: 39 * TILE_HEAP, free: 20 << 20, empty: 1 };
+        f[Kind::Upload as usize] = KindFigures { heaps: 2, bytes: 2 * HEAP, free: HEAP, empty: 1 };
+        assert_eq!(
+            line_text(&f, 3, true, Some(5_000)),
+            "placed-buffer heaps on the card: 1692 MiB in 51 heaps (placed 1372, free inside 320); of them ray tracing's \
+             tile heaps 156 MiB in 39 (placed 136); empty heaps kept: card 1, ray tracing tiles 1, PC memory 1; card \
+             spares given back after standing empty: 3 (LEONIDA_RT_TILE_HEAPS=on, LEONIDA_CARD_SPARE_IDLE_S=5 s)"
+        );
+        let off = line_text(&[KindFigures::default(); KINDS], 0, false, None);
+        assert!(off.ends_with("(LEONIDA_RT_TILE_HEAPS=off, LEONIDA_CARD_SPARE_IDLE_S=off)"), "{off}");
+        // What is placed inside moves every frame: not a change.
+        let mut moved = f;
+        moved[Kind::Card as usize].free -= STEP;
+        assert_eq!(line_key(&f, 3), line_key(&moved, 3));
+        let mut grown = f;
+        grown[Kind::Card as usize].heaps += 1;
+        grown[Kind::Card as usize].bytes += HEAP;
+        assert_ne!(line_key(&f, 3), line_key(&grown, 3));
+        assert_ne!(line_key(&f, 3), line_key(&f, 4));
+    }
+
+    #[test]
+    fn the_line_is_written_on_a_change_at_most_every_five_seconds() {
+        assert!(line_due(0, None, false));
+        assert!(!line_due(4_999, Some(0), true));
+        assert!(line_due(5_000, Some(0), true));
+        assert!(!line_due(59_999, Some(0), false));
+        assert!(line_due(60_000, Some(0), false));
     }
 
     #[test]
