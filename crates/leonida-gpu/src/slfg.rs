@@ -853,6 +853,8 @@ struct State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// [`State::on`], readable without [`STATE`]'s lock ([`generating`]).
+static GENERATING: AtomicBool = AtomicBool::new(false);
 static FG_PER: AtomicU32 = AtomicU32::new(1);
 static FG_STATUS: AtomicU32 = AtomicU32::new(0);
 static TAGGED: AtomicU64 = AtomicU64::new(0);
@@ -1083,6 +1085,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         }
         state.on = on;
         state.generated = generated;
+        GENERATING.store(on, Relaxed);
         if on && !crate::mfg::gate_patched() {
             crate::mfg::try_unlock_loaded_providers();
             let unlocked = crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
@@ -1119,6 +1122,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
             if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
                 state.on = true;
                 state.generated = fallback;
+                GENERATING.store(true, Relaxed);
                 state.most = state.most.min(fallback);
                 state.stepped_down = true;
                 return;
@@ -1186,9 +1190,17 @@ pub(crate) fn resizing() {
         s.on = false;
         s.generated = 0;
         s.previous_sizes = None;
+        GENERATING.store(false, Relaxed);
         FG_PER.store(1, Relaxed);
         QUIET.store(0, Relaxed);
     }
+}
+
+/// DLSS-G through Streamline is switched on now (at the last present it was
+/// asked for), so its own targets and copies are on the card
+/// (`crate::cardmem`'s room for frame generation).
+pub(crate) fn generating() -> bool {
+    live() && GENERATING.load(Relaxed)
 }
 
 /// Frames shown for each of the title's, as DLSS-G last said (1: none

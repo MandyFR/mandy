@@ -381,6 +381,10 @@ players who tested it and sent us their reports, and to the projects listed belo
   (adwen-007, its #729), and the R11G11B10 targets on their own with the layout made again without them where
   that leaves no heap (its `AliasPolicy`, after clancy-larp `adae0edb`). Written here: the rules over our page
   spans and `shares`, the log line with the heap they cost, and the tests.
+  while the card is past its target, the switch and the log line. Its `0585b40` is also the source of the room kept
+  for frame generation on cards under a 10 GiB budget (`LEONIDA_FG_CARD_ROOM_MB`, 512 MB by default,
+  `crates/leonida-gpu/src/cardmem.rs`): while it runs, copies are placed in the card's memory up to four fifths of the
+  budget less that room. Written here: which generators count (and DLSS NR), the switch and the log lines.
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a

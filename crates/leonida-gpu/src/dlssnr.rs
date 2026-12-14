@@ -242,6 +242,13 @@ fn now_of(asked: bool, given_up: bool, live: bool) -> Now {
 /// 1 while the feature lives and its last evaluation was recorded.
 static LIVE: AtomicU32 = AtomicU32::new(0);
 
+/// The feature lives and evaluates, so its network and pictures are on the
+/// card (`crate::cardmem`'s room for frame generation and the like); 0 again
+/// once it is let go.
+pub(crate) fn running() -> bool {
+    LIVE.load(Relaxed) != 0
+}
+
 /// For the settings menu: whether it runs, or why not.
 pub fn status() -> String {
     use leonida_core::i18n::{format, text};

@@ -48,7 +48,8 @@
 //! - a cache is dropped (the kept mip textures, `crate::mips` `Store::trim`;
 //!   free space of the layer's heaps);
 //! - what can be placed in the PC's memory instead is placed there
-//!   ([`may_place`], asked when a copy is made);
+//!   ([`may_place`], asked when a copy is made; on a card under a 10 GiB
+//!   budget, sooner while frame generation or DLSS NR runs, [`fg_room`]);
 //! - the title's own demand is left to the title, which bounds it by its
 //!   stream budget: that budget stepped down while the world ran had the
 //!   title retry refused loads tens of thousands of times a frame and shed
@@ -247,14 +248,21 @@ fn margin_bytes(given: Option<&str>) -> u64 {
 /// a number. Not `leonida_core::switch`'s reading, where an empty value is
 /// off and `1` on: this variable is a number with a default.
 fn margin_mb(given: Option<&str>) -> u64 {
+    mb_or_default(given, 512)
+}
+
+/// A number of MiB in a variable's text `given`, trimmed: 0 for `0`, `off`,
+/// `false` or `no` (any case); a number, at most 2048; `default` when unset,
+/// empty or not a number.
+fn mb_or_default(given: Option<&str>, default: u64) -> u64 {
     let Some(v) = given.map(str::trim) else {
-        return 512;
+        return default;
     };
     let off = ["off", "false", "no"];
     if off.iter().any(|w| v.eq_ignore_ascii_case(w)) {
         return 0;
     }
-    v.parse::<u64>().unwrap_or(512).min(2048)
+    v.parse::<u64>().unwrap_or(default).min(2048)
 }
 
 /// Whether a card with `physical` bytes of dedicated memory is small: under
@@ -402,6 +410,9 @@ fn look() -> (Option<Figures>, u64) {
         )
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    if let Some(f) = &l.figures {
+        fg_room_now(f);
+    }
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
@@ -472,17 +483,116 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget. Copies are made as the world loads,
-/// before its textures and targets are on the card: the fifth is theirs.
-/// With no figures, it may. What was allowed since the frame's look is
-/// counted with the use: a load makes many copies between two looks.
+/// under [`placement_cap`], four fifths of the budget less the room kept
+/// for frame generation ([`fg_room_now`]). Copies are made as the world
+/// loads, before its textures and targets are on the card: the fifth is
+/// theirs. With no figures, it may. What was allowed since the frame's look
+/// is counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    let may = fits_placed(&f, PLACED_SINCE.load(Relaxed), bytes, FG_ROOM_NOW.load(Relaxed));
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
     may
+}
+
+/// Whether `bytes` more of copies fit in the card's memory by `f`, with
+/// `placed` allowed since the look and `room` kept ([`placement_cap`]).
+fn fits_placed(f: &Figures, placed: u64, bytes: u64, room: u64) -> bool {
+    f.used.saturating_add(placed).saturating_add(bytes) <= placement_cap(f.budget, room)
+}
+
+/// The use the copies placed in the card's memory may bring the card's to:
+/// four fifths of `budget`, less `room` ([`fg_room_now`]). Past it a copy is
+/// placed in the PC's memory, which costs reads over the bus.
+fn placement_cap(budget: u64, room: u64) -> u64 {
+    (budget / 10 * 8).saturating_sub(room)
+}
+
+/// The room in bytes kept out of [`placement_cap`] while frame generation or
+/// DLSS NR runs on a card whose budget before a small card's margin
+/// ([`Figures::unplanned`]) is under [`SHARE_UNDER`]: `LEONIDA_FG_CARD_ROOM_MB`
+/// in MiB ([`fg_room_mb`]), 512 when unset. Cards with more budget keep the
+/// cap as it was, whatever the variable says.
+///
+/// What frame generation takes on the card (its own targets and input
+/// copies, and what NGX, Streamline, AMD's or Intel's runtime make for
+/// themselves) is in the system's count of the use, which no pool of ours
+/// names: past the copies' cap they would push the card over its budget.
+/// The copies made while it runs then go to the PC's memory sooner, and the
+/// card keeps that room for it. An estimate, not a measurement: the 2.0.3
+/// log of an RTX 3070 8 GB at 1440p with DLSS-G (Streamline) held the card
+/// some 650 MB over its target.
+///
+/// The cap's room for the upscaler and frame generation is adapted from
+/// skuza-oss/vodka 0585b40 (GPL-3.0-or-later), `UPSCALER_ROOM` and
+/// `placement_cap` in `crates/larp-gpu/src/cardmem.rs`: the 512 MB and the
+/// line at the alias pool's 10 GiB are theirs. Written here: the generators
+/// asked (DLSS, FSR, MVFG, DittoSR, Streamline's DLSS-G, XeFG) and DLSS NR in
+/// place of their Ray Reconstruction, which this layer has not, the switch,
+/// the room taken once a look and the log lines.
+fn fg_room() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| fg_room_mb(std::env::var("LEONIDA_FG_CARD_ROOM_MB").ok().as_deref()) << 20)
+}
+
+/// [`fg_room`]'s value in MiB for the variable's text `given`, read as
+/// [`margin_mb`] reads its own: 0 for `0`, `off`, `false` or `no`; a number
+/// of MiB, at most 2048; 512 when unset, empty or not a number.
+fn fg_room_mb(given: Option<&str>) -> u64 {
+    mb_or_default(given, 512)
+}
+
+/// Whether frame generation (any generator) or DLSS NR runs now: their own
+/// targets are then on the card.
+fn fg_running() -> bool {
+    crate::dlssfg::generated_each() > 0
+        || crate::slfg::generating()
+        || crate::xefg::generating()
+        || crate::dlssnr::running()
+}
+
+/// The room [`placement_cap`] keeps by `f`, with frame generation or DLSS NR
+/// `running` and a room of `room` bytes asked: `room` on a card with a
+/// budget before a small card's margin under [`SHARE_UNDER`], else none.
+fn fg_room_for(f: &Figures, running: bool, room: u64) -> u64 {
+    if running && f.unplanned < SHARE_UNDER { room } else { 0 }
+}
+
+/// The room [`may_place`] keeps out of the cap until the next look, in bytes
+/// ([`fg_room_now`]).
+static FG_ROOM_NOW: AtomicU64 = AtomicU64::new(0);
+
+/// At each look with figures `f`: the room the copies' cap keeps for frame
+/// generation now ([`fg_room_for`]), held for [`may_place`] until the next
+/// look, and an INFO line when it comes or goes.
+fn fg_room_now(f: &Figures) {
+    let room = fg_room_for(f, fg_running(), fg_room());
+    let before = FG_ROOM_NOW.swap(room, Relaxed);
+    if before != room {
+        tracing::info!("{}", fg_room_said(f.budget, before, room));
+    }
+}
+
+/// The log's line when the room kept out of the copies' cap on a budget of
+/// `budget` bytes goes from `before` to `after` bytes.
+fn fg_room_said(budget: u64, before: u64, after: u64) -> String {
+    let mb = |b: u64| b >> 20;
+    let (from, to) = (mb(placement_cap(budget, before)), mb(placement_cap(budget, after)));
+    if after > 0 {
+        format!(
+            "card memory: frame generation or DLSS NR runs, {} MB kept for it: copies placed in the card's memory up \
+             to {to} MB of use instead of {from} MB (LEONIDA_FG_CARD_ROOM_MB, 512 by default under a 10 GiB budget, 0 \
+             turns it off)",
+            mb(after)
+        )
+    } else {
+        format!(
+            "card memory: frame generation and DLSS NR stopped, no room kept for them: copies placed in the card's \
+             memory up to {to} MB of use instead of {from} MB"
+        )
+    }
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -923,6 +1033,90 @@ mod share_tests {
         assert!(!shares_under(10 << 30));
         assert!(!shares_under(12 << 30));
         assert!(!shares_under(16 << 30));
+    }
+}
+
+#[cfg(test)]
+mod fg_room_tests {
+    use super::{SHARE_UNDER, figures_of, fg_room_for, fg_room_mb, fg_room_said, fits_placed, placement_cap};
+    const MB: u64 = 1 << 20;
+    const ROOM: u64 = 512 * MB;
+
+    #[test]
+    fn a_small_card_with_frame_generation_places_512_mb_less() {
+        // An 8 GB card's budget of 6,800 MB, planned at 6,288 (the margin).
+        let f = figures_of(6800 * MB, 0, 0, true, 512 * MB);
+        let room = fg_room_for(&f, true, ROOM);
+        assert_eq!(room, ROOM);
+        assert_eq!(placement_cap(f.budget, 0) - placement_cap(f.budget, room), ROOM);
+        // A copy that fits under four fifths but eats the room is refused.
+        let cap = placement_cap(f.budget, 0);
+        let f = figures_of(6800 * MB, cap - ROOM, 0, true, 512 * MB);
+        assert!(fits_placed(&f, 0, 1, 0));
+        assert!(!fits_placed(&f, 0, 1, room));
+        // What was placed since the look counts too.
+        let f = figures_of(6800 * MB, cap - ROOM - 64 * MB, 0, true, 512 * MB);
+        assert!(fits_placed(&f, 0, 64 * MB, room));
+        assert!(!fits_placed(&f, 32 * MB, 64 * MB, room));
+    }
+
+    #[test]
+    fn without_frame_generation_the_cap_is_as_before() {
+        let f = figures_of(6800 * MB, 0, 0, true, 512 * MB);
+        assert_eq!(fg_room_for(&f, false, ROOM), 0);
+        assert_eq!(placement_cap(f.budget, 0), f.budget / 10 * 8);
+        let f = figures_of(6800 * MB, f.budget / 10 * 8 - MB, 0, true, 512 * MB);
+        assert!(fits_placed(&f, 0, MB, fg_room_for(&f, false, ROOM)));
+        assert!(!fits_placed(&f, 0, MB + 1, fg_room_for(&f, false, ROOM)));
+    }
+
+    #[test]
+    fn a_large_card_keeps_its_cap_with_frame_generation() {
+        // By the budget before a small card's margin: 10 GiB and over, none.
+        for system in [SHARE_UNDER, 11_242 * MB, 15_000 * MB, 23_000 * MB] {
+            let f = figures_of(system, 0, 0, false, 512 * MB);
+            assert_eq!(fg_room_for(&f, true, ROOM), 0, "budget {} MB", system >> 20);
+        }
+        // A 10 GB card's budget, some 9.4 GB, is under the line: room kept.
+        assert_eq!(fg_room_for(&figures_of(9400 * MB, 0, 0, false, 512 * MB), true, ROOM), ROOM);
+        // A large card run with a lower --card-budget behaves as a small one.
+        assert_eq!(fg_room_for(&figures_of(15_000 * MB, 0, 8192 * MB, false, 512 * MB), true, ROOM), ROOM);
+    }
+
+    #[test]
+    fn the_switch_at_zero_keeps_no_room() {
+        assert_eq!(fg_room_mb(Some("0")), 0);
+        assert_eq!(fg_room_mb(Some(" off ")), 0);
+        let f = figures_of(6800 * MB, 0, 0, true, 512 * MB);
+        let room = fg_room_for(&f, true, fg_room_mb(Some("0")) << 20);
+        assert_eq!(room, 0);
+        assert_eq!(placement_cap(f.budget, room), f.budget / 10 * 8);
+    }
+
+    #[test]
+    fn the_switch_is_512_mib_unless_set_and_at_most_2048() {
+        assert_eq!(fg_room_mb(None), 512);
+        assert_eq!(fg_room_mb(Some("")), 512);
+        assert_eq!(fg_room_mb(Some("x")), 512);
+        assert_eq!(fg_room_mb(Some(" 256 ")), 256);
+        assert_eq!(fg_room_mb(Some("9000")), 2048);
+    }
+
+    #[test]
+    fn the_log_says_the_cap_before_and_after() {
+        // A budget of 6,288 MB: four fifths are 5,030 MB.
+        let budget = 6288 * MB;
+        assert_eq!(
+            fg_room_said(budget, 0, ROOM),
+            "card memory: frame generation or DLSS NR runs, 512 MB kept for it: copies placed in the card's memory \
+             up to 4518 MB of use instead of 5030 MB (LEONIDA_FG_CARD_ROOM_MB, 512 by default under a 10 GiB \
+             budget, 0 turns it off)"
+        );
+        assert_eq!(
+            fg_room_said(budget, ROOM, 0),
+            "card memory: frame generation and DLSS NR stopped, no room kept for them: copies placed in the card's \
+             memory up to 5030 MB of use instead of 4518 MB"
+        );
     }
 }
 
