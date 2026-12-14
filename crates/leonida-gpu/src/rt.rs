@@ -890,14 +890,16 @@ fn copy_checks() -> bool {
 
 /// What the switches did, since the start: generations a bind held beside the newest
 /// ([`readers`]), generations let go behind the fence, in-place top levels shown after their
-/// fence, late publications dropped as stale, barriers added, copies refused.
+/// fence, late publications dropped as stale, barriers added, copies refused or sized again,
+/// binds that met more generations than [`MOST_READERS`].
 const S_PRIOR_HELD: usize = 0;
 const S_RETIRED: usize = 1;
 const S_DEFERRED: usize = 2;
 const S_STALE: usize = 3;
 const S_BARRIERS: usize = 4;
 const S_COPIES: usize = 5;
-static STABILITY: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+const S_READERS_CUT: usize = 6;
+static STABILITY: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// Counts that a switch acted, said at an INFO line now and then ([`crate::perf_flags::worth_saying`]).
 fn acted(what: usize, by: u64, var: &str, said: &str) {
@@ -997,6 +999,12 @@ fn readers<T: Generation>(s: &Arc<T>) -> Vec<Arc<T>> {
     let mut next = s.prior().lock().unwrap_or_else(|e| e.into_inner()).clone();
     while let Some(g) = next {
         if held.len() >= MOST_READERS {
+            acted(
+                S_READERS_CUT,
+                1,
+                "LEONIDA_RT_GENERATIONS",
+                "binds that met more generations not yet replaced than they hold",
+            );
             break;
         }
         next = g.prior().lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -1379,8 +1387,11 @@ fn end_at(at: u64) {
 }
 
 /// The structure at `at`, taken out of the map, ends: the heap slots that show it stop, and the
-/// diagnostics' records of it. Dropped here, with no lock of this module held: its buffer, and
-/// its range of a [`Slab`], live on while a top level or a list holds them.
+/// diagnostics' records of it. With [`generations`] off it is dropped here, with no lock of this
+/// module held: its buffer, and its range of a [`Slab`], live on while a top level or a list
+/// holds them. With it on, [`gone`] has already given the map's hold of it to
+/// `crate::host::retire` (it drops once the submissions running then have finished), and the
+/// one dropped here is the caller's.
 fn ended(at: u64, gone: Option<Arc<Structure>>) {
     // The heap slots that show it keep it until the title writes them again.
     let old = heap_slots().as_mut().and_then(|s| {
@@ -1413,7 +1424,10 @@ fn ended(at: u64, gone: Option<Arc<Structure>>) {
 /// Called under the title's pager lock and the allocator's, from a title thread: this module's
 /// locks are taken one at a time here ([`MAP`], then [`HEAP_SLOTS`], the diagnostics' maps, and
 /// [`SLABS`] and the positions' pool as the structures drop), and no lock of this module is held
-/// where the pager's are taken.
+/// where the pager's are taken. With [`generations`] on, [`gone`] hands each structure to
+/// `crate::host::retire` under [`MAP`] (taking its locks there: they take none of ours), and the
+/// structure drops later, when the submissions running then have finished, on the thread that
+/// sees them finish; the slab ranges and positions go back then.
 pub(crate) fn released(at: usize, len: usize) {
     if made().is_none() || len == 0 {
         return;
@@ -2191,7 +2205,12 @@ fn shown_built(
     let shown = Shown { resource: resource.clone(), gpu, span: span.clone(), holds: holds.clone(), generation };
     l.defer_host(move || {
         H[H_RETIRED].fetch_add(1, Ordering::Relaxed);
-        // (numbered at its submission: the order the card runs the builds in)
+        // Numbered at its submission step: taken to be the order the card runs the builds in.
+        // Two threads that submit at once number their lists in the order their steps run,
+        // which may not be the order the queue receives them; the queue's order then decides
+        // which build's bytes stand at the name, and the slots may show the other build's
+        // record (both hold what their bytes name, so nothing they name is let go early) until
+        // the next build of that top level is shown.
         let order = if fenced { PUBLISHED.fetch_add(1, Ordering::Relaxed) + 1 } else { 0 };
         crate::host::retire(Remake { dest, order, shown: Some(shown.clone()) });
     });
@@ -2686,199 +2705,225 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             );
         }
     }
-    // The compacted size when this copy compacts, read once (the card writes it), and the
-    // bytes the copy needs: the map is not held over the title's arena entries ([`placed`]).
-    let sized = map_read().as_ref().and_then(|m| m.get(&source)).map(|from| {
-        let compact = (mode == COMPACT)
-            .then(|| {
-                if !from.compactable {
-                    C[C_COMPACT_UNFLAGGED].fetch_add(1, Ordering::Relaxed);
-                    return None;
-                }
-                let n = from.compacted_size();
-                if n.is_none() {
-                    C[C_COMPACT_UNREAD].fetch_add(1, Ordering::Relaxed);
-                }
-                n
-            })
-            .flatten();
-        (compact, compact.unwrap_or(from.size), from.gpu, from.size)
-    });
-    let Some((compact, size, source_gpu, source_size)) = sized else {
-        C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
-        map().as_mut().and_then(|m| gone(m, dest));
-        return;
-    };
-    // D3D12 wants the copy's two ranges disjoint: a copy of a structure onto itself (or onto
-    // bytes of it) is refused, before anything is placed or ended, and leaves it as it is.
-    if copy_checks() && !disjoint(source_gpu, source_size, dest, size) {
-        acted(
-            S_COPIES,
-            1,
-            "LEONIDA_RT_COPY_CHECKS",
-            "structure copies whose source and destination meet refused",
-        );
-        return;
-    }
-    // At the destination, in its block, when it fits the range the title gave it.
-    let Some((block, span, _)) = placed(dest, size, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
-        return;
-    };
-    let done = crate::list::with_recording(list as crate::object::This, |l, state| {
-        let mut m = map();
-        let m = m.get_or_insert_with(BTreeMap::new);
-        let Some(from) = m.get(&source).cloned() else {
+    // Sized, placed and recorded; sized and placed once more when the source was built again
+    // in between (a source compacted only once is not lost to a rebuild racing its copy).
+    for again in [false, true] {
+        // The compacted size when this copy compacts, read once (the card writes it), and the
+        // bytes the copy needs: the map is not held over the title's arena entries ([`placed`]).
+        let sized = map_read().as_ref().and_then(|m| m.get(&source)).map(|from| {
+            let compact = (mode == COMPACT)
+                .then(|| {
+                    if !from.compactable {
+                        C[C_COMPACT_UNFLAGGED].fetch_add(1, Ordering::Relaxed);
+                        return None;
+                    }
+                    let n = from.compacted_size();
+                    if n.is_none() {
+                        C[C_COMPACT_UNREAD].fetch_add(1, Ordering::Relaxed);
+                    }
+                    n
+                })
+                .flatten();
+            (compact, compact.unwrap_or(from.size), from.gpu, from.size)
+        });
+        let Some((compact, size, source_gpu, source_size)) = sized else {
             C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
-            gone(m, dest);
+            map().as_mut().and_then(|m| gone(m, dest));
             return;
         };
-        // Sized and recorded under two locks of the map: a source built again between them
-        // (another address, or another size than the destination was placed for) is not
-        // copied into a range sized for the one before; the destination's record ends. A
-        // compacted size the card wrote in between (an update's) is refused only when it no
-        // longer fits the range placed: a smaller or equal one compacts as before.
-        if copy_checks()
-            && (from.gpu != source_gpu
-                || from.size != source_size
-                || (compact.is_some()
-                    && (!from.compactable || from.compacted_size().is_some_and(|n| n > size))))
-        {
+        // D3D12 wants the copy's two ranges disjoint. A copy of a structure onto itself leaves
+        // it as it is; one onto bytes of it is refused, before anything is placed, and the
+        // destination's record ends (the title's copy writes over what it held).
+        if copy_checks() && !disjoint(source_gpu, source_size, dest, size) {
             acted(
                 S_COPIES,
                 1,
                 "LEONIDA_RT_COPY_CHECKS",
-                "structure copies whose source changed after it was sized refused",
+                "structure copies whose source and destination meet refused",
             );
-            gone(m, dest);
-            return;
-        }
-        let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
-        let (build_flags, geom_sig) = (from.build_flags, from.geom_sig);
-        // A compacted structure takes updates as its source did (D3D12 keeps in it what an
-        // update needs while ALLOW_UPDATE is set, and an update's output needs its input's
-        // bytes: the title updates it in place, in the range of the compacted size) and is not
-        // compacted again; a clone keeps the source's flags and compacted size.
-        let (updatable, compactable, compacted, updated) = match compact {
-            Some(_) => (from.updatable, false, None, None),
-            None => (from.updatable, from.compactable, from.compacted.clone(), from.updated.clone()),
-        };
-        if let Some(n) = compact {
-            C[C_COMPACTED].fetch_add(1, Ordering::Relaxed);
-            C[C_COMPACTED_FROM].fetch_add(from.size, Ordering::Relaxed);
-            C[C_COMPACTED_TO].fetch_add(n, Ordering::Relaxed);
-        }
-        let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
-        let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
-        let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
-            gone(m, dest);
-            return;
-        };
-        let (resource, gpu) = (block, dest);
-        // The copy's positions: the destination's own range again where it holds them, else a
-        // new one.
-        let fits = |s: &Structure| s.range.as_ref().zip(from_range.as_ref()).is_some_and(|(d, f)| d.len >= f.len);
-        let range = from_range.as_ref().and_then(|f| {
-            let own = m.get(&dest).filter(|s| s.top == top && fits(s)).and_then(|s| s.range.clone());
-            own.or_else(|| allocate(f.len, f.triangles, f.array))
-        });
-        if top && from_range.is_some() && range.is_none() {
-            // No room for the instance array: no host structure.
-            gone(m, dest);
-            return;
-        }
-        let how = if compact.is_some() {
-            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT
-        } else {
-            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
-        };
-        let copy_positions = from_range.is_some() && range.is_some();
-        let (pre_targets, pre_len) = pre_copy_uav_targets(
-            &from_resource,
-            &resource,
-            copy_positions.then_some(&ready.copies._pool),
-        );
-        let pre_barriers = pre_targets.map(uav_barrier_for);
-        l.note_rt_write();
-        l.noted_barrier();
-        // SAFETY: an open list; both structures (and the process-lifetime positions pool)
-        // live while the list holds them.
-        unsafe {
-            l4.ResourceBarrier(&pre_barriers[..pre_len]);
-            l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
-        }
-        if let (Some(f), Some(r)) = (&from_range, &range) {
-            let copies = &ready.copies;
-            copies.copy.bind(l);
-            let quads = (f.len / 16) as u32;
-            let groups = quads.div_ceil(64).clamp(1, MOST_GROUPS);
-            // SAFETY: an open list; the pool lives as long as the process, both ranges while
-            // the list holds them.
-            unsafe {
-                let constants = [f.at as u32, r.at as u32, quads, groups * 64];
-                l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-                l.list.SetComputeRootUnorderedAccessView(1, copies.gpu);
-                l.list.Dispatch(groups, 1, 1);
+            if dest != source {
+                map().as_mut().and_then(|m| gone(m, dest));
             }
-            l.hold(Box::new([f.clone(), r.clone()]));
-            state.host_compute_lost();
-            POS[X_COPIED].fetch_add(1, Ordering::Relaxed);
+            return;
         }
-        // SAFETY: an open list; targeted UAV barriers on the written AS (and positions pool if copied).
-        unsafe {
-            if copy_positions {
-                l4.ResourceBarrier(&[uav_barrier_for(&resource), uav_barrier_for(&ready.copies._pool)]);
+        // At the destination, in its block, when it fits the range the title gave it.
+        let Some((block, span, _)) = placed(dest, size, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
+            return;
+        };
+        let done = crate::list::with_recording(list as crate::object::This, |l, state| {
+            let mut m = map();
+            let m = m.get_or_insert_with(BTreeMap::new);
+            let Some(from) = m.get(&source).cloned() else {
+                C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
+                gone(m, dest);
+                return false;
+            };
+            // Sized and recorded under two locks of the map: a source built again between them
+            // (another address, or another size than the destination was placed for) is not
+            // copied into a range sized for the one before: the copy is sized and placed again,
+            // once ([`copied`]). A compacted size the card wrote in between (an update's) counts
+            // only when it no longer fits the range placed: a smaller or equal one compacts as
+            // before.
+            if copy_checks()
+                && (from.gpu != source_gpu
+                    || from.size != source_size
+                    || (compact.is_some()
+                        && (!from.compactable || from.compacted_size().is_some_and(|n| n > size))))
+            {
+                // (sized again, outside the map's lock: `placed` takes the title's)
+                return true;
+            }
+            let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
+            let (build_flags, geom_sig) = (from.build_flags, from.geom_sig);
+            // A compacted structure takes updates as its source did (D3D12 keeps in it what an
+            // update needs while ALLOW_UPDATE is set, and an update's output needs its input's
+            // bytes: the title updates it in place, in the range of the compacted size) and is not
+            // compacted again; a clone keeps the source's flags and compacted size.
+            let (updatable, compactable, compacted, updated) = match compact {
+                Some(_) => (from.updatable, false, None, None),
+                None => (from.updatable, from.compactable, from.compacted.clone(), from.updated.clone()),
+            };
+            if let Some(n) = compact {
+                C[C_COMPACTED].fetch_add(1, Ordering::Relaxed);
+                C[C_COMPACTED_FROM].fetch_add(from.size, Ordering::Relaxed);
+                C[C_COMPACTED_TO].fetch_add(n, Ordering::Relaxed);
+            }
+            let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
+            let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
+            let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
+                gone(m, dest);
+                return false;
+            };
+            let (resource, gpu) = (block, dest);
+            // The copy's positions: the destination's own range again where it holds them, else a
+            // new one.
+            let fits = |s: &Structure| s.range.as_ref().zip(from_range.as_ref()).is_some_and(|(d, f)| d.len >= f.len);
+            let range = from_range.as_ref().and_then(|f| {
+                let own = m.get(&dest).filter(|s| s.top == top && fits(s)).and_then(|s| s.range.clone());
+                own.or_else(|| allocate(f.len, f.triangles, f.array))
+            });
+            if top && from_range.is_some() && range.is_none() {
+                // No room for the instance array: no host structure.
+                gone(m, dest);
+                return false;
+            }
+            let how = if compact.is_some() {
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT
             } else {
-                l4.ResourceBarrier(&[uav_barrier_for(&resource)]);
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
+            };
+            let copy_positions = from_range.is_some() && range.is_some();
+            let (pre_targets, pre_len) = pre_copy_uav_targets(
+                &from_resource,
+                &resource,
+                copy_positions.then_some(&ready.copies._pool),
+            );
+            let pre_barriers = pre_targets.map(uav_barrier_for);
+            l.note_rt_write();
+            l.noted_barrier();
+            // SAFETY: an open list; both structures (and the process-lifetime positions pool)
+            // live while the list holds them.
+            unsafe {
+                l4.ResourceBarrier(&pre_barriers[..pre_len]);
+                l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
+            }
+            if let (Some(f), Some(r)) = (&from_range, &range) {
+                let copies = &ready.copies;
+                copies.copy.bind(l);
+                let quads = (f.len / 16) as u32;
+                let groups = quads.div_ceil(64).clamp(1, MOST_GROUPS);
+                // SAFETY: an open list; the pool lives as long as the process, both ranges while
+                // the list holds them.
+                unsafe {
+                    let constants = [f.at as u32, r.at as u32, quads, groups * 64];
+                    l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                    l.list.SetComputeRootUnorderedAccessView(1, copies.gpu);
+                    l.list.Dispatch(groups, 1, 1);
+                }
+                l.hold(Box::new([f.clone(), r.clone()]));
+                state.host_compute_lost();
+                POS[X_COPIED].fetch_add(1, Ordering::Relaxed);
+            }
+            // SAFETY: an open list; targeted UAV barriers on the written AS (and positions pool if copied).
+            unsafe {
+                if copy_positions {
+                    l4.ResourceBarrier(&[uav_barrier_for(&resource), uav_barrier_for(&ready.copies._pool)]);
+                } else {
+                    l4.ResourceBarrier(&[uav_barrier_for(&resource)]);
+                }
+            }
+            l.keep(&from_resource);
+            l.keep(&resource);
+            keep_span(l, &from_span);
+            keep_span(l, &span);
+            // The source whole (a prebuilt one's slab range too) until the copy has run.
+            if generations() && l.first(Arc::as_ptr(&from) as usize) {
+                l.hold(Box::new(from.clone()));
+            }
+            let copied = put(
+                m,
+                dest,
+                Structure {
+                    resource,
+                    gpu,
+                    size,
+                    lease: None,
+                    span,
+                    top,
+                    updatable,
+                    build_flags,
+                    geom_sig,
+                    holds,
+                    range,
+                    ranges,
+                    compactable,
+                    compacted,
+                    updated,
+                    prior: Mutex::new(None),
+                },
+            );
+            hold_recorded(l, copied);
+            C[C_COPIES].fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            if top {
+                with(&TOPS, |m| {
+                    if let Some(d) = m.get(&source).cloned() {
+                        m.insert(dest, d);
+                    }
+                });
+            } else {
+                with(&MADE, |m| {
+                    let geometries = m.get(&source).map(|f| f.geometries.clone()).unwrap_or_default();
+                    m.insert(dest, Made { how: format!("copied from {source:#x}"), geometries });
+                });
+            }
+            false
+        });
+        match done {
+            None => {
+                C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
+            }
+            Some(false) => return,
+            Some(true) if !again => {
+                acted(
+                    S_COPIES,
+                    1,
+                    "LEONIDA_RT_COPY_CHECKS",
+                    "structure copies whose source was built again after they were sized, sized again",
+                );
+                continue;
+            }
+            Some(true) => {
+                acted(
+                    S_COPIES,
+                    1,
+                    "LEONIDA_RT_COPY_CHECKS",
+                    "structure copies whose source changed twice while they were sized refused",
+                );
+                map().as_mut().and_then(|m| gone(m, dest));
             }
         }
-        l.keep(&from_resource);
-        l.keep(&resource);
-        keep_span(l, &from_span);
-        keep_span(l, &span);
-        // The source whole (a prebuilt one's slab range too) until the copy has run.
-        if generations() && l.first(Arc::as_ptr(&from) as usize) {
-            l.hold(Box::new(from.clone()));
-        }
-        let copied = put(
-            m,
-            dest,
-            Structure {
-                resource,
-                gpu,
-                size,
-                lease: None,
-                span,
-                top,
-                updatable,
-                build_flags,
-                geom_sig,
-                holds,
-                range,
-                ranges,
-                compactable,
-                compacted,
-                updated,
-                prior: Mutex::new(None),
-            },
-        );
-        hold_recorded(l, copied);
-        C[C_COPIES].fetch_add(1, Ordering::Relaxed);
-        #[cfg(feature = "diagnostics")]
-        if top {
-            with(&TOPS, |m| {
-                if let Some(d) = m.get(&source).cloned() {
-                    m.insert(dest, d);
-                }
-            });
-        } else {
-            with(&MADE, |m| {
-                let geometries = m.get(&source).map(|f| f.geometries.clone()).unwrap_or_default();
-                m.insert(dest, Made { how: format!("copied from {source:#x}"), geometries });
-            });
-        }
-    });
-    if done.is_none() {
-        C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
+        return;
     }
 }
 
@@ -3701,9 +3746,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // read it. The first pass of the call reads the title's instance descriptions too,
             // which its shaders may have written: after a global barrier, once.
             if !ordered && uav_barriers() {
+                // (in place of the pool's barrier, not one more: not counted)
                 l.list.ResourceBarrier(&[uav_barrier()]);
                 ordered = true;
-                acted(S_BARRIERS, 1, "LEONIDA_RT_UAV_BARRIERS", "UAV barriers added around structure inputs, builds and copies");
             } else {
                 l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
             }
@@ -4075,7 +4120,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let s_range = (s_addr, s_addr.saturating_add(need));
             let d_addr = desc.DestAccelerationStructureData;
             let d_range = (d_addr, d_addr.saturating_add(dest_size));
-            if batch_needs_barrier(&mut active_scratch, &mut active_dest, s_range, d_range, cross) {
+            let barrier = batch_needs_barrier(&mut active_scratch, &mut active_dest, s_range, d_range, cross);
+            if barrier == BatchBarrier::Crossed {
+                acted(S_BARRIERS, 1, "LEONIDA_RT_UAV_BARRIERS", "UAV barriers added around structure inputs, builds and copies");
+            }
+            if barrier.needed() {
                 l4.ResourceBarrier(&[uav_barrier()]);
             }
             desc.ScratchAccelerationStructureData = s_addr;
@@ -4385,24 +4434,42 @@ fn batch_needs_barrier(
     scratch: (u64, u64),
     dest: (u64, u64),
     cross: bool,
-) -> bool {
+) -> BatchBarrier {
     let same = active_scratch.iter().any(|&r| ranges_overlap(scratch, r))
         || active_dest.iter().any(|&r| ranges_overlap(dest, r));
     let crossed = cross
         && !same
         && (active_dest.iter().any(|&r| ranges_overlap(scratch, r))
             || active_scratch.iter().any(|&r| ranges_overlap(dest, r)));
-    if crossed {
-        acted(S_BARRIERS, 1, "LEONIDA_RT_UAV_BARRIERS", "UAV barriers added around structure inputs, builds and copies");
-    }
-    let overlaps = same || crossed;
-    if overlaps {
+    let barrier = if same {
+        BatchBarrier::Overlap
+    } else if crossed {
+        BatchBarrier::Crossed
+    } else {
+        BatchBarrier::None
+    };
+    if barrier.needed() {
         active_scratch.clear();
         active_dest.clear();
     }
     active_scratch.push(scratch);
     active_dest.push(dest);
-    overlaps
+    barrier
+}
+
+/// What [`batch_needs_barrier`] found: nothing met, a scratch or result met its own kind, or
+/// (only with `cross`) a scratch met a result or a result a scratch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BatchBarrier {
+    None,
+    Overlap,
+    Crossed,
+}
+
+impl BatchBarrier {
+    fn needed(self) -> bool {
+        self != BatchBarrier::None
+    }
 }
 
 /// Checks whether an existing structure `(top, updatable, build_flags, geom_sig)` can legally be
@@ -5924,6 +5991,54 @@ mod generation_tests {
 }
 
 #[cfg(test)]
+mod stability_tests {
+    #[test]
+    fn a_top_level_is_shown_only_by_its_newest_finished_build() {
+        use super::newest_build;
+        let mut published = std::collections::HashMap::new();
+        // Submitted 1, 2, 3; finished 2, 1, 3: the late 1 shows nothing.
+        assert!(newest_build(&mut published, 0x1000, 2));
+        assert!(!newest_build(&mut published, 0x1000, 1));
+        assert!(newest_build(&mut published, 0x1000, 3));
+        assert!(!newest_build(&mut published, 0x1000, 3));
+        // Another top level has its own order.
+        assert!(newest_build(&mut published, 0x2000, 1));
+        // An ended structure raises its name to now: builds submitted before show nothing.
+        published.insert(0x2000, 5);
+        assert!(!newest_build(&mut published, 0x2000, 4));
+        assert!(newest_build(&mut published, 0x2000, 6));
+    }
+
+    #[test]
+    fn copies_need_disjoint_nonempty_ranges() {
+        use super::disjoint;
+        assert!(!disjoint(0x1000, 0x400, 0x1000, 0x400));
+        assert!(!disjoint(0x1000, 0x400, 0x1300, 0x200));
+        assert!(!disjoint(0x1000, 0x400, 0x0f00, 0x200));
+        assert!(disjoint(0x1000, 0x400, 0x1400, 0x200));
+        assert!(disjoint(0x1000, 0x400, 0x0e00, 0x200));
+        assert!(!disjoint(u64::MAX - 1, 2, 1, 1));
+        assert!(!disjoint(1, 0, 2, 1));
+    }
+
+    #[test]
+    fn a_scratch_meeting_an_earlier_result_ends_the_batch_only_when_crossed() {
+        use super::{BatchBarrier, batch_needs_barrier};
+        for cross in [false, true] {
+            let met = if cross { BatchBarrier::Crossed } else { BatchBarrier::None };
+            let (mut scratch, mut dest) = (Vec::new(), Vec::new());
+            assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x1000, 0x1200), (0x8000, 0x8200), cross).needed());
+            // Its scratch lies in the first build's result.
+            assert_eq!(batch_needs_barrier(&mut scratch, &mut dest, (0x8100, 0x8300), (0x9000, 0x9200), cross), met);
+            // Its result lies in a scratch written before.
+            let (mut scratch, mut dest) = (Vec::new(), Vec::new());
+            assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x1000, 0x1200), (0x8000, 0x8200), cross).needed());
+            assert_eq!(batch_needs_barrier(&mut scratch, &mut dest, (0x6000, 0x6200), (0x1100, 0x1300), cross), met);
+        }
+    }
+}
+
+#[cfg(test)]
 mod live_parts_tests {
     use super::live_parts;
 
@@ -6051,67 +6166,23 @@ mod live_parts_tests {
         let mut dest = Vec::new();
 
         // Disjoint scratch and destination ranges emit zero barriers.
-        assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x1000, 0x2000), (0x10000, 0x11000), false));
-        assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x2000, 0x3000), (0x11000, 0x12000), false));
+        assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x1000, 0x2000), (0x10000, 0x11000), false).needed());
+        assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x2000, 0x3000), (0x11000, 0x12000), false).needed());
         assert_eq!(scratch.len(), 2);
         assert_eq!(dest.len(), 2);
 
         // Overlapping title-supplied scratch range triggers a barrier and resets active sets.
-        assert!(batch_needs_barrier(&mut scratch, &mut dest, (0x1800, 0x2800), (0x12000, 0x13000), false));
+        assert!(batch_needs_barrier(&mut scratch, &mut dest, (0x1800, 0x2800), (0x12000, 0x13000), false).needed());
         assert_eq!(scratch, vec![(0x1800, 0x2800)]);
         assert_eq!(dest, vec![(0x12000, 0x13000)]);
 
         // Previous ranges before the barrier no longer collide.
-        assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x1000, 0x1800), (0x10000, 0x11000), false));
+        assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x1000, 0x1800), (0x10000, 0x11000), false).needed());
 
         // Overlapping destination range (e.g. build + update on same AS) triggers a barrier.
-        assert!(batch_needs_barrier(&mut scratch, &mut dest, (0x4000, 0x5000), (0x12800, 0x13800), false));
+        assert!(batch_needs_barrier(&mut scratch, &mut dest, (0x4000, 0x5000), (0x12800, 0x13800), false).needed());
         assert_eq!(scratch, vec![(0x4000, 0x5000)]);
         assert_eq!(dest, vec![(0x12800, 0x13800)]);
-    }
-
-    #[test]
-    fn a_top_level_is_shown_only_by_its_newest_finished_build() {
-        use super::newest_build;
-        let mut published = std::collections::HashMap::new();
-        // Submitted 1, 2, 3; finished 2, 1, 3: the late 1 shows nothing.
-        assert!(newest_build(&mut published, 0x1000, 2));
-        assert!(!newest_build(&mut published, 0x1000, 1));
-        assert!(newest_build(&mut published, 0x1000, 3));
-        assert!(!newest_build(&mut published, 0x1000, 3));
-        // Another top level has its own order.
-        assert!(newest_build(&mut published, 0x2000, 1));
-        // An ended structure raises its name to now: builds submitted before show nothing.
-        published.insert(0x2000, 5);
-        assert!(!newest_build(&mut published, 0x2000, 4));
-        assert!(newest_build(&mut published, 0x2000, 6));
-    }
-
-    #[test]
-    fn copies_need_disjoint_nonempty_ranges() {
-        use super::disjoint;
-        assert!(!disjoint(0x1000, 0x400, 0x1000, 0x400));
-        assert!(!disjoint(0x1000, 0x400, 0x1300, 0x200));
-        assert!(!disjoint(0x1000, 0x400, 0x0f00, 0x200));
-        assert!(disjoint(0x1000, 0x400, 0x1400, 0x200));
-        assert!(disjoint(0x1000, 0x400, 0x0e00, 0x200));
-        assert!(!disjoint(u64::MAX - 1, 2, 1, 1));
-        assert!(!disjoint(1, 0, 2, 1));
-    }
-
-    #[test]
-    fn a_scratch_meeting_an_earlier_result_ends_the_batch_only_when_crossed() {
-        use super::batch_needs_barrier;
-        for cross in [false, true] {
-            let (mut scratch, mut dest) = (Vec::new(), Vec::new());
-            assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x1000, 0x1200), (0x8000, 0x8200), cross));
-            // Its scratch lies in the first build's result.
-            assert_eq!(batch_needs_barrier(&mut scratch, &mut dest, (0x8100, 0x8300), (0x9000, 0x9200), cross), cross);
-            // Its result lies in a scratch written before.
-            let (mut scratch, mut dest) = (Vec::new(), Vec::new());
-            assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x1000, 0x1200), (0x8000, 0x8200), cross));
-            assert_eq!(batch_needs_barrier(&mut scratch, &mut dest, (0x6000, 0x6200), (0x1100, 0x1300), cross), cross);
-        }
     }
 
     #[test]
