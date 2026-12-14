@@ -524,16 +524,21 @@ extern "C" void leonida_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) 
     *taken = own.Stats.AllocationBytes;
 }
 
-// The pools' heaps: their count and bytes (a pass over them, for a line said now and then). What
-// `leonida_d3d12ma_bytes` counts beyond these bytes is in heaps of one texture.
-extern "C" void leonida_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) {
+// The heaps of the pools in `mask` (bit i for pool i: [0] no targets, [1] targets, [2] on 4 KiB): their
+// count, their bytes and the bytes of their pieces taken (the pools' own statistics; a pass over their
+// heaps, for a line said now and then or the guarded compaction's guard). What `leonida_d3d12ma_bytes`
+// counts beyond the bytes of all three is in heaps of one texture.
+extern "C" void leonida_d3d12ma_blocks(Heaps* heaps, UINT32 mask, UINT64* count, UINT64* bytes, UINT64* taken) {
     *count = 0;
     *bytes = 0;
-    for (D3D12MA::Pool* pool : heaps->pools) {
+    *taken = 0;
+    for (int i = 0; i < 3; ++i) {
+        if ((mask & (1u << i)) == 0) continue;
         D3D12MA::Statistics s = {};
-        pool->GetStatistics(&s);
+        heaps->pools[i]->GetStatistics(&s);
         *count += s.BlockCount;
         *bytes += s.BlockBytes;
+        *taken += s.AllocationBytes;
     }
 }
 

@@ -64,7 +64,7 @@ unsafe extern "C" {
         saved: *mut u64,
     ) -> HRESULT;
     fn leonida_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
-    fn leonida_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn leonida_d3d12ma_blocks(heaps: *mut c_void, mask: u32, count: *mut u64, bytes: *mut u64, taken: *mut u64);
     fn leonida_d3d12ma_info_counts(heaps: *mut c_void, hits: *mut u64, asked: *mut u64);
     #[cfg(test)]
     fn leonida_d3d12ma_info_key_equal(a: *const D3D12_RESOURCE_DESC, b: *const D3D12_RESOURCE_DESC) -> i32;
@@ -287,42 +287,40 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
     Some([heaps, taken])
 }
 
+/// The pools, as bits of `leonida_d3d12ma_blocks`' mask: all three, and
+/// those of textures that are no targets ([0] and [2]), the only ones the
+/// compaction moves textures in (`leonida_d3d12ma_relocate`).
+const ALL_POOLS: u32 = 0b111;
+const NO_TARGET_POOLS: u32 = 0b101;
+
+/// The heaps of the pools of `mask`: their count, their bytes and the bytes
+/// taken in them (the pools' own statistics); `None` before the first
+/// texture. A pass over the heaps: for a line or a guard, not a texture.
+fn pool_blocks(mask: u32) -> Option<[u64; 3]> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let (mut count, mut bytes, mut taken) = (0u64, 0u64, 0u64);
+    // SAFETY: the allocator is live for the run; the out pointers are ours.
+    unsafe { leonida_d3d12ma_blocks(allocator.0, mask, &mut count, &mut bytes, &mut taken) };
+    Some([count, bytes, taken])
+}
+
 /// The pools' heaps, their count and bytes, and the bytes of all the
 /// allocator's heaps (the rest are heaps of one texture); `None` before
 /// the first texture. A pass over the heaps: for a line, not a frame.
 pub(crate) fn blocks() -> Option<[u64; 3]> {
-    let allocator = ALLOCATOR.get()?.as_ref()?;
-    let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
-    // SAFETY: the allocator is live for the run; the out pointers are ours.
-    unsafe {
-        leonida_d3d12ma_blocks(allocator.0, &mut count, &mut pooled);
-        leonida_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
-    }
+    let [count, pooled, _] = pool_blocks(ALL_POOLS)?;
+    let [all, _] = bytes()?;
     Some([count, pooled, all])
 }
 
-/// The pools' heaps for the guarded compaction (`crate::mips`,
-/// `LEONIDA_TEX_COMPACT_GUARDED`): their count, their bytes and the bytes
-/// taken in them, the heaps of one texture counted as taken whole (the
-/// allocator's counts are of all its heaps); `None` before the first
-/// texture. Two passes over the pools' statistics, no lock of the account.
+/// The heaps of the pools the compaction moves textures in (no targets and
+/// on 4 KiB, not the targets' pool), for the guarded compaction
+/// (`crate::mips`, `LEONIDA_TEX_COMPACT_GUARDED`) and its line: their
+/// count, their bytes and the bytes taken in them; `None` before the first
+/// texture. [`blocks`]' pass, over those two pools.
 /// Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later), its `block_usage`.
 pub(crate) fn pools_held() -> Option<[u64; 3]> {
-    let allocator = ALLOCATOR.get()?.as_ref()?;
-    let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
-    // SAFETY: the allocator is live for the run; the out pointers are ours.
-    unsafe {
-        leonida_d3d12ma_blocks(allocator.0, &mut count, &mut pooled);
-        leonida_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
-    }
-    Some([count, pooled, pooled_taken(pooled, all, taken)])
-}
-
-/// The bytes taken in the pools' heaps of the allocator's counts: all its
-/// pieces less the heaps of one texture (`all` less `pooled`), at most the
-/// pools' bytes.
-fn pooled_taken(pooled: u64, all: u64, taken: u64) -> u64 {
-    taken.saturating_sub(all.saturating_sub(pooled)).min(pooled)
+    pool_blocks(NO_TARGET_POOLS)
 }
 
 /// How full a heap is to count as thin, in thousandths of its size: the
@@ -758,17 +756,13 @@ mod tests {
         }
     }
 
-    /// The pools' taken bytes: the allocator's pieces less its heaps of one
-    /// texture, never past the pools' bytes nor under 0.
+    /// The guarded compaction reads the pools it moves textures in: no
+    /// targets ([0]) and on 4 KiB ([2]), not the targets' ([1]); the
+    /// budget's line reads all three.
     #[test]
-    fn the_pools_taken_bytes_leave_out_the_heaps_of_one_texture() {
-        let mb = |n: u64| n << 20;
-        // 21 heaps of 64 MB (1344 MB) and 300 MB of heaps of one texture;
-        // 776 MB of pieces in all: 476 MB in the pools.
-        assert_eq!(pooled_taken(mb(1344), mb(1644), mb(776)), mb(476));
-        assert_eq!(pooled_taken(mb(1344), mb(1344), mb(476)), mb(476), "no heap of one texture");
-        assert_eq!(pooled_taken(mb(1344), mb(1644), mb(100)), 0, "never under 0");
-        assert_eq!(pooled_taken(mb(64), mb(64), mb(128)), mb(64), "never past the pools");
+    fn the_guard_reads_only_the_pools_the_compaction_moves_in() {
+        assert_eq!(NO_TARGET_POOLS, 1 << 0 | 1 << 2);
+        assert_eq!(ALL_POOLS, NO_TARGET_POOLS | 1 << 1);
     }
 
     #[test]
