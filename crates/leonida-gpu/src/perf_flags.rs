@@ -250,6 +250,17 @@ pub(crate) fn descriptor_read_park() -> bool {
     env_default_on(&ON, "LEONIDA_DESCRIPTOR_READ_PARK", "descriptor readers on 4,096 stripes, parked on the writer")
 }
 
+/// Whether the title's streamed pool budget, lowered to a third of a small
+/// card's budget, rises above that third while the title is refused loads
+/// and the card has room under its target, up to the title's own
+/// (`LEONIDA_STREAM_BUDGET_ELASTIC`, `crate::pager` `elastic_next`; on by
+/// default, `0` keeps the third fixed). Read only where that automatic
+/// budget applies.
+pub(crate) fn stream_budget_elastic() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_STREAM_BUDGET_ELASTIC", "elastic streamed pool budget on a small card")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{default_on_value, flag_asked, flag_on, source};
@@ -295,7 +306,8 @@ mod tests {
     /// process left them unset or set to `0`).
     #[test]
     fn the_measured_switches_follow_their_variable() {
-        let flags: [(&str, fn() -> bool); 7] = [
+        let flags: [(&str, fn() -> bool); 8] = [
+            ("LEONIDA_STREAM_BUDGET_ELASTIC", super::stream_budget_elastic),
             ("LEONIDA_TEXHEAP_NARROW_SEARCH", super::texheap_narrow_search),
             ("LEONIDA_TEXHEAP_INFO_CACHE", super::texheap_info_cache),
             ("LEONIDA_ASYNC_RESIDENT", super::async_resident),
