@@ -4088,12 +4088,21 @@ pub(crate) static OWNED_UPLOADS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 
 fn first_sends(
     copy: &Shadow,
     made: &mut Option<crate::staging::Made>,
-) -> Result<(std::sync::MutexGuard<'static, Sends>, crate::staging::Piece), crate::staging::Want> {
+) -> Result<(std::sync::MutexGuard<'static, Sends>, Cut), crate::staging::Want> {
     let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-    // The bytes the first upload sends ([`first_len`], as `owned_upload_held`).
-    let piece = sends.staging.cut_from(first_len(copy), made)?;
+    // The bytes the first upload sends ([`first_len`]), counted once: the
+    // piece is cut for them and `owned_upload_held` sends them.
+    let sent = first_len(copy);
+    let piece = sends.staging.cut_from(sent, made)?;
     OWNED_WAITING.store(true, Ordering::Release);
-    Ok((sends, piece))
+    Ok((sends, Cut { piece, sent }))
+}
+
+/// A piece of upload memory cut for an upload of `sent` bytes: what
+/// [`owned_upload_held`] sends, and no more than the piece holds.
+struct Cut {
+    piece: crate::staging::Piece,
+    sent: u64,
 }
 
 /// The bytes of title memory under the copy `shadow` (a taken buffer's, a
@@ -4109,7 +4118,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         match sends.staging.cut_from(shadow.len, &mut made) {
             Ok(piece) => {
-                owned_upload_held(sends, piece, shadow, why);
+                owned_upload_held(sends, Cut { piece, sent: shadow.len }, shadow, why);
                 // (Made for another length: dropped unlocked.)
                 drop(made);
                 return;
@@ -4135,22 +4144,24 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
 /// bytes past the object zeroed: views reach them ([`Shadow::room`]), and
 /// a committed or fresh range read zeros there.
 fn first_len(shadow: &Shadow) -> u64 {
-    whole_first_len(shadow.len, shadow.uploaded.is_some(), shadow.slab.as_ref().is_some_and(|p| p.again()))
+    whole_first_len(shadow.len, shadow.uploaded.as_ref(), shadow.slab.as_ref())
 }
 
-/// [`first_len`] of a copy of `len` bytes, a buffer object's (`uploaded`)
-/// or not, its range placed before (`again`) or not.
-fn whole_first_len(len: u64, uploaded: bool, again: bool) -> u64 {
-    if uploaded && again { len.next_multiple_of(1 << 16) } else { len }
+/// [`first_len`] of a copy of `len` bytes, of the buffer object `uploaded`
+/// or none, in the place `slab` or committed: the copy's own fields, so
+/// that the caller has nothing to mix up.
+fn whole_first_len<O, H>(len: u64, uploaded: Option<&O>, slab: Option<&crate::ownedslab::Placed<H>>) -> u64 {
+    if uploaded.is_some() && slab.is_some_and(|p| p.again()) { len.next_multiple_of(1 << 16) } else { len }
 }
 
-/// Whether a copy [`lookup`] made, of a buffer object (`uploaded`), its
-/// range placed before (`again`), must be made again in a fresh range
-/// because no upload memory could be made for its first upload
-/// (`no_memory`): its bytes would be another copy's until a close's upload,
-/// and those past the object for good.
-fn made_again_fresh(uploaded: bool, again: bool, no_memory: bool) -> bool {
-    uploaded && again && no_memory
+/// Whether a copy [`lookup`] made, of the buffer object `uploaded`, in the
+/// place `slab` (its range placed before, `crate::ownedslab::Placed::again`),
+/// must be made again in a fresh range because no upload memory could be
+/// made for its first upload (`no_memory`): its bytes would be another
+/// copy's until a close's upload, and those past the object for good. The
+/// copy's own fields, as [`whole_first_len`]'s.
+fn made_again_fresh<O, H>(uploaded: Option<&O>, slab: Option<&crate::ownedslab::Placed<H>>, no_memory: bool) -> bool {
+    uploaded.is_some() && slab.is_some_and(|p| p.again()) && no_memory
 }
 
 /// No upload memory could be made for the copy `shadow`'s upload: its bytes
@@ -4168,16 +4179,13 @@ fn no_upload(shadow: &Shadow) {
 }
 
 /// [`owned_upload`] with [`OWNED_SENDS`] held already (`sends`) and the
-/// piece of upload memory cut in that same section (`piece`, of
-/// `shadow.len` bytes at least, [`first_len`] for [`Upload::First`]).
-fn owned_upload_held(
-    mut sends: std::sync::MutexGuard<'static, Sends>,
-    piece: crate::staging::Piece,
-    shadow: &Arc<Shadow>,
-    why: Upload,
-) {
+/// piece of upload memory cut in that same section for the bytes it sends
+/// (`cut`: `shadow.len`, or [`first_len`] for [`Upload::First`], counted
+/// where the piece was cut).
+fn owned_upload_held(mut sends: std::sync::MutexGuard<'static, Sends>, cut: Cut, shadow: &Arc<Shadow>, why: Upload) {
     let len = shadow.len;
-    let sent = if matches!(why, Upload::First) { first_len(shadow) } else { len };
+    let Cut { piece, sent } = cut;
+    debug_assert!(sent >= len, "an upload sends the copy's bytes at least");
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
     // A range placed before: the bytes past the object go up as zeros.
     if sent > len {
@@ -4877,11 +4885,8 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                         // A buffer object's copy in a range placed before
                         // is never stored without its whole first upload:
                         // made again in a fresh range (zeroed) or committed.
-                        if made_again_fresh(
-                            copy.uploaded.is_some(),
-                            copy.slab.as_ref().is_some_and(|p| p.again()),
-                            no_memory,
-                        ) && let Some(object) = copy.uploaded.clone()
+                        if made_again_fresh(copy.uploaded.as_ref(), copy.slab.as_ref(), no_memory)
+                            && let Some(object) = copy.uploaded.clone()
                         {
                             let fresh = Arc::new(Shadow::uploaded_copy(object, false)?);
                             lost(std::mem::replace(&mut copy, fresh));
@@ -4908,7 +4913,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             entry.shadow = Some(copy.clone());
             drop(map);
             match sends {
-                Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
+                Some((sends, cut)) => owned_upload_held(sends, cut, &copy, Upload::First),
                 None if first => no_upload(&copy),
                 None => {}
             }
@@ -5626,27 +5631,43 @@ mod retire_tests {
         assert!(dropped.load(Ordering::SeqCst));
     }
 
+    /// A copy's fields as `lookup` and `first_len` pass them: the buffer
+    /// object, or none, and the place in a heap, or none (committed).
+    type Fields = (Option<&'static ()>, Option<crate::ownedslab::Placed<u32>>);
+
+    fn object() -> Option<&'static ()> {
+        Some(&())
+    }
+
+    fn placed(again: bool) -> Option<crate::ownedslab::Placed<u32>> {
+        Some(crate::ownedslab::placed_for_tests(again))
+    }
+
     #[test]
     fn a_buffer_objects_copy_placed_again_sends_its_whole_range_first() {
-        // A fresh range (or not a buffer object's copy): the object's bytes.
-        assert_eq!(whole_first_len(100, true, false), 100);
-        // Not a buffer object's copy: its length, placed before or not.
-        assert_eq!(whole_first_len(100, false, true), 100);
+        let len = |(o, p): &Fields, len| whole_first_len(len, *o, p.as_ref());
+        // A fresh range, committed, or not a buffer object's copy: its bytes.
+        assert_eq!(len(&(object(), placed(false)), 100), 100);
+        assert_eq!(len(&(object(), None), 100), 100);
+        assert_eq!(len(&(None, placed(true)), 100), 100);
         // A range placed before: the whole buffer on 64 KiB, tail zeroed.
-        assert_eq!(whole_first_len(100, true, true), 1 << 16);
-        assert_eq!(whole_first_len(1 << 16, true, true), 1 << 16);
-        assert_eq!(whole_first_len((1 << 16) + 1, true, true), 2 << 16);
+        let again = (object(), placed(true));
+        assert_eq!(len(&again, 100), 1 << 16);
+        assert_eq!(len(&again, 1 << 16), 1 << 16);
+        assert_eq!(len(&again, (1 << 16) + 1), 2 << 16);
     }
 
     /// A buffer object's copy in a range placed before is made again fresh
     /// when its first upload has no memory; any other copy is stored as
-    /// before.
+    /// before. With the copy's own fields, as `lookup` passes them.
     #[test]
     fn a_copy_placed_again_with_no_first_upload_is_made_again_fresh() {
-        assert!(made_again_fresh(true, true, true));
-        assert!(!made_again_fresh(true, true, false));
-        assert!(!made_again_fresh(true, false, true));
-        assert!(!made_again_fresh(false, true, true));
+        let fresh = |(o, p): &Fields, no_memory| made_again_fresh(*o, p.as_ref(), no_memory);
+        assert!(fresh(&(object(), placed(true)), true));
+        assert!(!fresh(&(object(), placed(true)), false));
+        assert!(!fresh(&(object(), placed(false)), true));
+        assert!(!fresh(&(object(), None), true));
+        assert!(!fresh(&(None, placed(true)), true));
     }
 
     #[test]
