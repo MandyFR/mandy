@@ -331,7 +331,14 @@ assets, generated shaders, or logs and screenshots that quote them to issues or 
   bounded look back of one view (`met_in_long`, its `met_in`), the stripe constants and hashing, the last writer's
   wake (`Writing::drop`), `wait_for_writer` and most of these switches' tests. Written here: the switch gate of
   each, the three sets of shared heaps (one per kind of copy, with their bounds and residency priority) and the
-  CPU-time line (`crates/leonida-gpu/src/stallcost.rs`).
+  CPU-time line (`crates/leonida-gpu/src/stallcost.rs`). Its `v0.2.1` (`6ac2444`) is the source of the
+  asynchronous geometry pipelines in play: a draw of depth-tested geometry into colour targets whose pipeline is
+  not made yet is dropped until the workers have made it, not waited for (shadow, full-screen and compute passes
+  still wait; `LEONIDA_WAIT_PIPELINES=1` waits for all). Its `a89d025` is the source of the in-play cap on the
+  pipeline workers, a sixth of the logical processors from 1 to 3 (`LEONIDA_IN_GAME_PIPELINE_WORKERS`), its
+  `abd2817` of the one worker more (at most 4) while a frame waits for a pipeline, and its `aa9281b` of their
+  priority, normal while the game loads and below normal in play
+  (`crates/leonida-gpu/src/pipeline/make.rs`).
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a
