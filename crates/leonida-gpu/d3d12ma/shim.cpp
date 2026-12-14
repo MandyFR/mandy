@@ -580,6 +580,10 @@ extern "C" void leonida_d3d12ma_pools(Heaps* heaps, UINT32 most, UINT64* out) no
 // (`relocate`), so a sparse heap is listed only where the other heaps of its own pool have free
 // space: the free space of the other pool is no room for it, and a pass over it would only be
 // refused. Without the account, or where the list could not be made, none.
+// Changed by the same-pool rule: a pool whose heaps are all sparse (no fuller heap to move into) is
+// no longer listed, so where that is every pool the listing is empty and `crate::mips` reads it as
+// "nothing sparse" (`Listing::NoSparse`) where it read "sparse heaps, no room" (`Listing::NoRoom`)
+// before: the budget line's count of passes not made for no room no longer counts those.
 // The same-pool rule is adapted from skuza-oss/vodka v0.7.2, GPL-3.0-or-later.
 extern "C" void leonida_d3d12ma_sparse(Heaps* heaps, UINT32 most, UINT64* sparse, UINT64 cap, UINT64* count,
                                        UINT64* room) noexcept {

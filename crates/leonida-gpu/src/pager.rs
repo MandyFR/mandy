@@ -55,7 +55,12 @@
 //! the title's pager keeps it, under the title's own lock
 //! (`g_xmem_pager_lock`, through the title's lock functions): a block adds
 //! its chunk's size rounded to 64 KiB at the map's success, a new small
-//! page adds 64 KiB, a small page emptied takes it back. A map whose
+//! page adds 64 KiB, a small page emptied takes it back. A block given back
+//! takes off what it was charged (its committed pages), and no release takes
+//! the counter below zero (`LEONIDA_PAGER_CHARGED`, on; `0`: the release's
+//! own size rounded to 64 KiB, wrapping, as the title's pager). Where the
+//! sizes agree, which is every release the title makes, both give the same
+//! counts. A map whose
 //! estimate does not fit under `g_mem_stream_pool_budget` is refused and
 //! sets `g_mem_stream_starved`; a new small page is refused when the
 //! counter stands at the budget. The peak is kept. This module keeps its
@@ -299,6 +304,8 @@ pub fn open(base: usize, len: usize) {
     ARENA[0].store(base, Relaxed);
     ARENA[1].store(pages as usize * PAGE, Relaxed);
     *state() = Some(State::new(base, pages));
+    // Read (and said) here, not under the locks at the first release.
+    let _ = charged_release();
     lower_budget();
     tracing::debug!(
         base = format_args!("{base:#x}"),
@@ -1041,6 +1048,7 @@ unsafe fn give_map(map: *mut u8) {
             continue;
         };
         let bytes = released_bytes(&block, size);
+        note_released(&block, size);
         t.release_used(bytes);
         add(if gpu { FREED_GPU } else { FREED_CPU }, 1);
         if gpu {
@@ -1099,20 +1107,26 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) {
 
 /// The bytes a block `b` given back with the release's size `size` takes
 /// off the counts: with [`charged_release`] on, what it was charged when
-/// handed out (its committed pages), a release whose pages differ counted
-/// in [`CHARGED`]; off, the release's size rounded to 64 KiB, as before.
+/// handed out (its committed pages); off, the release's size rounded to 64
+/// KiB, as before. Counts nothing: [`note_released`] does, once a release.
 /// Adapted from skuza-oss/vodka v0.7.2, GPL-3.0-or-later.
 fn released_bytes(b: &Block, size: u64) -> u64 {
-    let charged = u64::from(b.committed) * PAGE as u64;
     if !charged_release() {
         return round64k(size);
     }
+    u64::from(b.committed) * PAGE as u64
+}
+
+/// A map's block `b` given back with the size `size` (`give_map`, once a
+/// release): a size whose pages differ from those charged is counted in
+/// [`CHARGED`], with the bytes the charge set right.
+fn note_released(b: &Block, size: u64) {
+    let charged = u64::from(b.committed) * PAGE as u64;
     let asked = charge_of(size);
-    if asked != charged {
+    if charged_release() && asked != charged {
         CHARGED[0].fetch_add(1, Relaxed);
         CHARGED[2].fetch_add(asked.abs_diff(charged), Relaxed);
     }
-    charged
 }
 
 /// The INFO line of [`CHARGED`]: where a count moved since the last one, at
@@ -2119,10 +2133,13 @@ mod tests {
         let b = Block { order: 2, kind: Kind::Gpu, committed: 3 };
         let mismatched = CHARGED[0].load(Relaxed);
         assert_eq!(released_bytes(&b, 3 * page - 1), 3 * page);
+        note_released(&b, 3 * page - 1);
         assert_eq!(CHARGED[0].load(Relaxed), mismatched, "a release of the same pages is no mismatch");
         // A release with a smaller size (still within the block) took off its
         // own size before, leaving a page charged for good.
         assert_eq!(released_bytes(&b, 2 * page), 3 * page);
+        assert_eq!(CHARGED[0].load(Relaxed), mismatched, "the amount alone counts nothing");
+        note_released(&b, 2 * page);
         assert!(CHARGED[0].load(Relaxed) > mismatched);
         // A release past the title's count stops at zero.
         let l = Locked(plain_title(page));

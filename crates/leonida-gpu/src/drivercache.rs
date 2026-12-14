@@ -10,11 +10,11 @@
 //! give, and a page read again comes back from there (or from the file). The
 //! files on disk are not touched, nor what the driver keeps of its own.
 //!
-//! With the switch on, a thread of idle priority looks for the views of
+//! With the switch on, a thread of the lowest priority looks for the views of
 //! the cache ([`find`]: every allocation of the process, one query each where
 //! the system answers for a whole allocation) and takes each new one out of
-//! the working set, 64 MB at a time, each piece checked to still be that view
-//! first ([`take_out`]):
+//! the working set, 16 MB at a time, each piece checked to still be that view
+//! and to have no page locked in the working set first ([`take_out`]):
 //!
 //! - at [`LOOKS`] looks a minute apart from the first second of the frame
 //!   meter (the views the driver maps as the world loads);
@@ -36,8 +36,12 @@ use std::time::{Duration, Instant};
 
 /// The least size of a view of the cache (its files are larger).
 const VIEW_LEAST: usize = 4 << 20;
-/// What one `VirtualUnlock` takes out, and the pause between two.
-const PIECE: usize = 64 << 20;
+/// What one `VirtualUnlock` takes out, and the pause between two: small,
+/// so the working set's lock is held briefly each time (the title's
+/// threads take it on every page fault).
+const PIECE: usize = 16 << 20;
+/// A page of the system's (the working set's unit).
+const PAGE: usize = 4096;
 const PIECE_PAUSE: Duration = Duration::from_millis(2);
 /// The scheduled looks and the time between them.
 const LOOKS: u32 = 5;
@@ -142,10 +146,12 @@ fn is_driver_cache(path: &str) -> bool {
 }
 
 fn run(mode: Mode) {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_IDLE};
-    // SAFETY: this thread's own priority: its walks of the address space
-    // never take a core from the title's threads.
-    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE) };
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
+    // SAFETY: this thread's own priority. Lowest, not idle: a thread of idle
+    // priority holding the working set's lock (in `VirtualUnlock`) could be
+    // kept off the processor by busy threads while the title's threads wait
+    // for that lock to fault pages in.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
     let mut done: Vec<View> = Vec::new();
     let mut looks = 0;
     let mut next_look = Instant::now() + LOOK_EVERY;
@@ -189,11 +195,12 @@ fn look(mode: Mode, done: &mut Vec<View>, scheduled: Option<u32>) {
     done.retain(|v| views.contains(v));
     let fresh: Vec<View> = views.iter().filter(|v| !done.contains(v)).cloned().collect();
     let before = working_set();
-    let mut skipped = 0;
+    let (mut skipped, mut locked) = (0, 0);
     if mode == Mode::Trim {
         for view in &fresh {
-            let missed = take_out(view);
+            let (missed, held) = take_out(view);
             skipped += missed;
+            locked += held;
             if missed == 0 {
                 TOTAL[0].fetch_add(1, Relaxed);
                 TOTAL[1].fetch_add((view.len >> 20) as u64, Relaxed);
@@ -211,7 +218,8 @@ fn look(mode: Mode, done: &mut Vec<View>, scheduled: Option<u32>) {
     let when = scheduled.map_or_else(|| "after pipelines made without a blob".to_owned(), |n| format!("look {n} of {LOOKS}"));
     tracing::info!(
         "driver shader cache (LEONIDA_DRIVER_CACHE_TRIM {mode:?}), {when}: {} views of {} MB mapped, {} new{}; pieces \
-         skipped as the range was no longer that view {skipped} (must be 0); working set {} MB before, {} MB after; \
+         skipped as the range was no longer that view {skipped} (must be 0), left in as some page was locked \
+         {locked}; working set {} MB before, {} MB after; \
          since the start {} views ({} MB) taken out; {} ms",
         views.len(),
         mapped >> 20,
@@ -341,14 +349,40 @@ fn find() -> Vec<View> {
     views
 }
 
+/// Whether a working set entry's attributes (`PSAPI_WORKING_SET_EX_BLOCK`)
+/// say a page in the working set (`Valid`, bit 0) that is locked in it
+/// (`Locked`, bit 22).
+fn locked_page(attributes: usize) -> bool {
+    attributes & 1 != 0 && attributes & (1 << 22) != 0
+}
+
+/// Whether a page of `[at, at + n)` is locked in the working set
+/// (`QueryWorkingSetEx`); a failed query counts as locked (left in).
+fn any_locked(at: usize, n: usize, entries: &mut Vec<[usize; 2]>) -> bool {
+    use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    entries.clear();
+    entries.extend((0..n.div_ceil(PAGE)).map(|i| [at + i * PAGE, 0]));
+    // SAFETY: our own process; `entries` holds that many entries of two
+    // words (address, attributes), as `PSAPI_WORKING_SET_EX_INFORMATION` is
+    // laid out.
+    let ok = unsafe {
+        K32QueryWorkingSetEx(GetCurrentProcess(), entries.as_mut_ptr().cast(), size_of_val(&entries[..]) as u32)
+    } != 0;
+    !ok || entries.iter().any(|e| locked_page(e[1]))
+}
+
 /// Takes `view` out of the working set, [`PIECE`] at a time with
 /// [`PIECE_PAUSE`] between, each piece only while its range is still that
-/// view (a mapping of that file from its base). The pieces skipped (must
-/// be 0).
-fn take_out(view: &View) -> u64 {
+/// view (a mapping of that file from its base) and none of its pages is
+/// locked in the working set: `VirtualUnlock` on a locked page would unlock
+/// it, undoing a lock of the driver's; such a piece is left in. The pieces
+/// skipped (must be 0) and those left in as locked.
+fn take_out(view: &View) -> (u64, u64) {
     use windows_sys::Win32::System::Memory::{MEM_MAPPED, VirtualUnlock};
-    let Some(end) = view.base.checked_add(view.len) else { return view.len.div_ceil(PIECE) as u64 };
-    let mut at = view.base;
+    let Some(end) = view.base.checked_add(view.len) else { return (view.len.div_ceil(PIECE) as u64, 0) };
+    let mut entries = Vec::with_capacity(PIECE / PAGE);
+    let (mut at, mut locked) = (view.base, 0);
     while at < end {
         let n = PIECE.min(end - at);
         let still = [at, at + n - 1]
@@ -356,21 +390,39 @@ fn take_out(view: &View) -> u64 {
             .all(|a| query(a).is_some_and(|m| m.Type == MEM_MAPPED && m.AllocationBase as usize == view.base))
             && mapped_path(at).as_deref() == Some(view.path.as_str());
         if !still {
-            return (end - at).div_ceil(PIECE) as u64;
+            return ((end - at).div_ceil(PIECE) as u64, locked);
         }
-        // SAFETY: a view of the process's own file mapping, checked just
-        // above; on memory that is not locked the call fails
-        // (ERROR_NOT_LOCKED) and has taken the pages out of the working set.
-        unsafe { VirtualUnlock(at as *const _, n) };
+        if any_locked(at, n, &mut entries) {
+            locked += 1;
+        } else {
+            // SAFETY: a view of the process's own file mapping, checked just
+            // above, none of its pages locked; on memory that is not locked
+            // the call fails (ERROR_NOT_LOCKED) and has taken the pages out
+            // of the working set.
+            unsafe { VirtualUnlock(at as *const _, n) };
+        }
         at += n;
         std::thread::sleep(PIECE_PAUSE);
     }
-    0
+    (0, locked)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_valid_page_with_the_locked_bit_is_locked() {
+        assert!(!locked_page(0));
+        assert!(!locked_page(1 << 22), "not in the working set: the bit means nothing");
+        assert!(!locked_page(1 | 1 << 15));
+        assert!(locked_page(1 | 1 << 22));
+        // A page of our own, touched and not locked: not locked.
+        let page = vec![1u8; PAGE * 2];
+        let at = (page.as_ptr() as usize).next_multiple_of(PAGE);
+        let mut entries = Vec::new();
+        assert!(!any_locked(at, PAGE, &mut entries));
+    }
 
     #[test]
     fn the_switch_is_off_unless_asked() {
