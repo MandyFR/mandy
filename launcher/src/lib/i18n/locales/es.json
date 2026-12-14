@@ -1206,6 +1206,8 @@
   "setup.runtimes.open_folder": "Abrir {folder}",
   "setup.runtimes.ready": "Todo instalado",
   "setup.runtimes.title": "Archivos de runtime",
+  "setup.saves.auto_hint": "guardado automático",
+  "setup.saves.auto_tag": "auto",
   "setup.saves.browse": "Elegir carpeta…",
   "setup.saves.browse_failed": "No se pudo abrir el selector de carpetas.",
   "setup.saves.copy": "Mandy 2, copia del {when}",

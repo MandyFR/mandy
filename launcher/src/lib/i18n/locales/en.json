@@ -1206,6 +1206,8 @@
   "setup.runtimes.open_folder": "Open {folder}",
   "setup.runtimes.ready": "All installed",
   "setup.runtimes.title": "Runtime files",
+  "setup.saves.auto_hint": "autosave",
+  "setup.saves.auto_tag": "auto",
   "setup.saves.browse": "Pick a folder…",
   "setup.saves.browse_failed": "Could not open the folder dialog.",
   "setup.saves.copy": "Mandy 2, copy of {when}",

@@ -1206,6 +1206,8 @@
   "setup.runtimes.open_folder": "Ouvrir {folder}",
   "setup.runtimes.ready": "Tous installés",
   "setup.runtimes.title": "Fichiers d’exécution",
+  "setup.saves.auto_hint": "sauvegarde automatique",
+  "setup.saves.auto_tag": "auto",
   "setup.saves.browse": "Choisir un dossier…",
   "setup.saves.browse_failed": "Impossible d’ouvrir la fenêtre de choix du dossier.",
   "setup.saves.copy": "Mandy 2, copie du {when}",

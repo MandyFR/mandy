@@ -117,7 +117,12 @@
           <label
             class="src"
             class:on={selected === source.savesDir}
-            title={[source.title, name(source), tn('setup.saves.slots', source.slots), shownFolder(source.savesDir)]
+            title={[
+              source.title && source.auto ? `${source.title} (${t('setup.saves.auto_hint')})` : source.title,
+              name(source),
+              tn('setup.saves.slots', source.slots),
+              shownFolder(source.savesDir),
+            ]
               .filter(Boolean)
               .join('\n')}
           >
@@ -135,6 +140,10 @@
                 </span>
               </span>
             </span>
+            {#if source.auto}
+              <!-- An autosave: the game's "(Auto)" is off the title and said here, quietly, on the row's right. -->
+              <span class="auto" title={t('setup.saves.auto_hint')}>{t('setup.saves.auto_tag')}</span>
+            {/if}
           </label>
         {/each}
       </div>
@@ -234,6 +243,13 @@
   }
   .src.on {
     background: var(--ui-hover);
+  }
+  .auto {
+    flex: none;
+    margin: 2px 0 0 auto;
+    font-size: 10.5px;
+    line-height: 15px;
+    color: var(--mute);
   }
   .src input {
     flex: none;

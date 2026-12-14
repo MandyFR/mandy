@@ -712,8 +712,11 @@ pub struct SaveSource {
     pub newest: u64,
     /// When a `MandyCopy` was set aside, seconds since 1970; 0 otherwise.
     pub copied: u64,
-    /// The title the game shows for the newest story save ("(Auto) Prologue"), when its header reads.
+    /// The title the game shows for the newest story save, without its "(Auto)" prefix ("Prologue"), when its header
+    /// reads.
     pub title: Option<String>,
+    /// That save is an autosave: its title began with "(Auto)".
+    pub auto: bool,
     /// The source holds the same story saves as Mandy's own (the newest version of each `SARC*` has the same
     /// content): it is the one in use now.
     pub current: bool,
@@ -777,13 +780,26 @@ fn save_title(version: &Path) -> Option<String> {
     readable.then(|| title.to_owned())
 }
 
+/// A save's title as the list shows it: the "(Auto)" (or "(Auto) ") the game writes before an autosave's title taken
+/// off, and whether it was there. Nothing left after it gives no title (the source is named by its folder).
+fn without_auto(title: Option<String>) -> (Option<String>, bool) {
+    const AUTO: &str = "(auto)";
+    match title {
+        Some(title) if title.get(..AUTO.len()).is_some_and(|start| start.eq_ignore_ascii_case(AUTO)) => {
+            let rest = title[AUTO.len()..].trim_start();
+            ((!rest.is_empty()).then(|| rest.to_owned()), true)
+        }
+        other => (other, false),
+    }
+}
+
 /// The story save slots (`SARC*` containers) of a saves folder: how many, the newest one's date (its newest
-/// version's) and its title when its header reads.
-fn story_slots(saves: &Path) -> (usize, u64, Option<String>) {
+/// version's), its title when its header reads (without "(Auto)") and whether it is an autosave.
+fn story_slots(saves: &Path) -> (usize, u64, Option<String>, bool) {
     let mut slots = 0;
     let mut newest = 0;
     let mut title = None;
-    let Ok(profiles) = fs::read_dir(saves) else { return (0, 0, None) };
+    let Ok(profiles) = fs::read_dir(saves) else { return (0, 0, None, false) };
     for profile in profiles.flatten() {
         let Ok(titles) = fs::read_dir(profile.path()) else { continue };
         for game in titles.flatten() {
@@ -804,7 +820,8 @@ fn story_slots(saves: &Path) -> (usize, u64, Option<String>) {
             }
         }
     }
-    (slots, newest, title)
+    let (title, auto) = without_auto(title);
+    (slots, newest, title, auto)
 }
 
 /// Mandy's own story save, the one the game loads now: how many slots, the newest one's date and its title.
@@ -815,13 +832,15 @@ pub struct CurrentSave {
     pub slots: usize,
     /// Newest save, seconds since 1970; 0 without one.
     pub newest: u64,
-    /// Its title, when its header reads.
+    /// Its title without "(Auto)", when its header reads.
     pub title: Option<String>,
+    /// It is an autosave.
+    pub auto: bool,
 }
 
 pub fn current_save(data_dir: &Path) -> CurrentSave {
-    let (slots, newest, title) = story_slots(&data_dir.join(TITLE).join("saves"));
-    CurrentSave { slots, newest, title }
+    let (slots, newest, title, auto) = story_slots(&data_dir.join(TITLE).join("saves"));
+    CurrentSave { slots, newest, title, auto }
 }
 
 /// What a saves folder's story saves are: each `SARC*` container's name with the SHA-256 of its newest version's
@@ -1112,10 +1131,10 @@ pub fn find_saves(current: &Path, extra: Option<&Path>, search: &SaveSearch) -> 
             continue;
         }
         seen.push(key);
-        let (slots, newest, title) = story_slots(&saves_dir);
+        let (slots, newest, title, auto) = story_slots(&saves_dir);
         if slots > 0 {
             let current = !in_use.is_empty() && story_content(&saves_dir) == in_use;
-            found.push(SaveSource { saves_dir, kind, label, slots, newest, copied, title, current });
+            found.push(SaveSource { saves_dir, kind, label, slots, newest, copied, title, auto, current });
         }
     }
     found.sort_by_key(|a| std::cmp::Reverse(a.newest));
@@ -1488,7 +1507,7 @@ mod tests {
         let found = find_saves(&temp.path().join("mandy"), Some(&other), &SaveSearch::default());
         assert_eq!(found.len(), 1);
         assert_eq!((found[0].slots, found[0].newest), (1, 1_700_000_200));
-        assert_eq!(found[0].title.as_deref(), Some("(Auto) Newer"));
+        assert_eq!((found[0].title.as_deref(), found[0].auto), (Some("Newer"), true));
 
         let mandy = temp.path().join("mandy");
         import_saves(&found[0].saves_dir, &mandy).unwrap();
@@ -1517,6 +1536,30 @@ mod tests {
             let found = find_saves(&temp.path().join("mandy"), Some(&data), &SaveSearch::default());
             assert_eq!(found.len(), 1, "{name}");
             assert_eq!(found[0].title.as_deref(), (name == "d").then_some("Pêche ✓"), "{name}");
+            assert!(!found[0].auto, "{name}");
+        }
+    }
+
+    /// The "(Auto)" the game writes before an autosave's title is taken off the title, with or without the space after
+    /// it, and kept as `auto`; a title without it is left as it is.
+    #[test]
+    fn the_auto_prefix_is_taken_off_the_title() {
+        let temp = tempfile::tempdir().unwrap();
+        let cases = [
+            ("(Auto) Prologue", Some("Prologue"), true),
+            ("(Auto)Prologue", Some("Prologue"), true),
+            ("(AUTO) Prologue", Some("Prologue"), true),
+            ("(Auto)", None, true),
+            ("Prologue (Auto)", Some("Prologue (Auto)"), false),
+            ("Prologue", Some("Prologue"), false),
+            ("(Autre) Prologue", Some("(Autre) Prologue"), false),
+        ];
+        for (i, (header_title, title, auto)) in cases.into_iter().enumerate() {
+            let data = temp.path().join(format!("s{i}"));
+            version(&saves_in(&data), "0001", 1, 1_700_000_000, &header(header_title));
+            let found = find_saves(&temp.path().join("mandy"), Some(&data), &SaveSearch::default());
+            assert_eq!((found[0].title.as_deref(), found[0].auto), (title, auto), "{header_title}");
+            assert_eq!(current_save(&data), CurrentSave { slots: 1, newest: 1_700_000_000, title: title.map(Into::into), auto });
         }
     }
 
@@ -1530,7 +1573,7 @@ mod tests {
         version_with(&saves_in(&mandy), "0001", 1, 1_700_000_500, &header("(Auto) Chapter"), b"same");
         assert_eq!(
             current_save(&mandy),
-            CurrentSave { slots: 1, newest: 1_700_000_500, title: Some("(Auto) Chapter".into()) }
+            CurrentSave { slots: 1, newest: 1_700_000_500, title: Some("Chapter".into()), auto: true }
         );
 
         let same = temp.path().join("same");
@@ -1581,11 +1624,12 @@ mod tests {
         println!("current: {} ({:.1} s) {:?}", current.display(), started.elapsed().as_secs_f64(), current_save(&current));
         for s in found {
             println!(
-                "{}{:?} {:?} {:?} slots={} newest={} copied={} {}",
+                "{}{:?} {:?} {:?}{} slots={} newest={} copied={} {}",
                 if s.current { "[in use] " } else { "" },
                 s.kind,
                 s.label,
                 s.title,
+                if s.auto { " (auto)" } else { "" },
                 s.slots,
                 s.newest,
                 s.copied,

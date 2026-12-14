@@ -1206,6 +1206,8 @@
   "setup.runtimes.open_folder": "{folder} öffnen",
   "setup.runtimes.ready": "Alle installiert",
   "setup.runtimes.title": "Runtime-Dateien",
+  "setup.saves.auto_hint": "automatischer Spielstand",
+  "setup.saves.auto_tag": "Auto",
   "setup.saves.browse": "Ordner wählen…",
   "setup.saves.browse_failed": "Der Ordnerdialog konnte nicht geöffnet werden.",
   "setup.saves.copy": "Mandy 2, Kopie vom {when}",
