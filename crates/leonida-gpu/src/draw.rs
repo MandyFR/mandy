@@ -1646,6 +1646,19 @@ fn count_listed(this: This) {
 
 /// Leonida: the host pipeline of the title pipeline `this` for a dispatch (direct or indirect), as
 /// [`crate::pipeline::host_pipeline`]; when there is none, a drop [`count_listed`] counts if a list keeps it out.
+/// One draw in [`EXTENT_EVERY`] with its pipeline ready gives its depth target's size (`depth`, a title
+/// resource; 0: none) to the render size's count (`crate::pipeline::note_draw_extent`).
+fn vote_render_extent(depth: usize) {
+    static DRAWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if depth == 0 || !DRAWS.fetch_add(1, Ordering::Relaxed).is_multiple_of(EXTENT_EVERY) {
+        return;
+    }
+    crate::pipeline::note_draw_extent(crate::resource::texture_extent(depth as This));
+}
+
+/// How many draws [`vote_render_extent`] takes one in.
+const EXTENT_EVERY: u32 = 32;
+
 fn host_or_listed<'a>(this: This) -> Option<&'a HostPipeline> {
     let p = crate::pipeline::host_pipeline(this);
     if p.is_none() {
@@ -2806,7 +2819,7 @@ impl State {
         if self.quad_mask.is_none() {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.draw_pipeline() else {
             return false;
         };
         let out = matches!(self.quad_class(p), Quad::Pixels(0, _))
@@ -3342,6 +3355,17 @@ impl State {
             .find(|h| h.index(handle).is_some())
     }
 
+    /// The host pipeline of the bound pipeline for a draw: in play, one of depth-tested geometry not made yet is
+    /// not waited for when the draw's depth target is at the render size (`crate::pipeline::host_pipeline_for_draw`,
+    /// asked only then); a draw into a target of another size (a reflection probe, an impostor's tile, a
+    /// portrait, drawn once) waits for it as before.
+    fn draw_pipeline<'p>(&self) -> Option<&'p HostPipeline> {
+        let depth = self.depth;
+        crate::pipeline::host_pipeline_for_draw(self.pipeline as This, move || {
+            crate::pipeline::at_render_extent(crate::resource::texture_extent(depth as This))
+        })
+    }
+
     /// Brings the host list up to date for a draw; false if the draw cannot
     /// run on the host.
     fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
@@ -3353,9 +3377,10 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.draw_pipeline() else {
             return false;
         };
+        vote_render_extent(self.depth);
         if p.compute || p.mesh != mesh {
             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
             return false;
@@ -6854,7 +6879,9 @@ impl State {
     /// Whether the bound pipeline completes rectangles itself, in the
     /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
     fn completes_rects(&self) -> bool {
-        crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
+        // As the draw asks for it (an indexed draw asks here first): in play, not waited for where the draw
+        // may go without it.
+        self.draw_pipeline().is_some_and(|p| p.rects)
     }
 
     /// Draw the legacy frontend projection on its authored canvas (Darner / DexNom).

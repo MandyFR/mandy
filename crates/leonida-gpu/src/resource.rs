@@ -2357,6 +2357,16 @@ pub(crate) fn host_copy_fed(this: This) -> Option<bool> {
     resource(this).host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(h, _)| h.fed())
 }
 
+/// The size of title resource `this` as the title describes it, `width << 32 | height` (no host call); 0 for
+/// none.
+pub(crate) fn texture_extent(this: This) -> u64 {
+    if this.is_null() {
+        return 0;
+    }
+    let desc = &resource(this).desc;
+    (desc.width.min(u64::from(u32::MAX)) << 32) | u64::from(desc.height)
+}
+
 /// A title texture's host copy if it is made, without making it.
 pub(crate) fn host_copy_made(this: This) -> Option<std::sync::Arc<HostTexture>> {
     if this.is_null() {

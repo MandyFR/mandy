@@ -60,7 +60,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 }
 
 pub use leonida_gpu::pipeline::{
-    configure_graphics_pipeline_residency, render_phases_built, render_phases_hooked,
+    configure_graphics_pipeline_residency, ingame_tick, render_phases_built, render_phases_hooked,
     save_pipeline_cache, stacks_at_stall,
 };
 /// Our own compiled shaders in place of translations, for the run's start and the offline
