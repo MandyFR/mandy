@@ -31,13 +31,15 @@ impl Source {
         }
     }
 
-    fn latest_api(self) -> String {
+    /// The latest release: what the updater offers, and what a standalone launcher installs when its own release is gone.
+    pub(crate) fn latest_api(self) -> String {
         match self {
             Source::Mirror => "https://clearfieldswimming.com/api/v1/repos/leonida/mandy/releases/latest".to_owned(),
         }
     }
 
-    /// The release of one tag (`v2.0.0`), whatever the latest is: a standalone launcher installs its own version.
+    /// The release of one tag (`v2.0.0`), whatever the latest is: a standalone launcher installs its own version (the
+    /// latest only when that release is gone, see `selfinstall::resolve_release`).
     pub(crate) fn tag_api(self, version: &str) -> String {
         match self {
             Source::Mirror => format!("https://clearfieldswimming.com/api/v1/repos/leonida/mandy/releases/tags/v{version}"),
@@ -80,6 +82,34 @@ pub struct UpdateProgress {
     pub message: String,
     pub bytes: u64,
     pub total: Option<u64>,
+    /// The standalone launcher's own release was not found: the latest one is installed instead (`selfinstall.rs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<Fallback>,
+}
+
+/// The version a standalone launcher asked for, and the latest release it installs instead.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Fallback {
+    pub wanted: String,
+    pub latest: String,
+}
+
+/// An answer of HTTP 404 from the forge: the release (or file) is not there. Told apart from a connection that fails.
+#[derive(Debug)]
+pub(crate) struct NotFound(pub(crate) String);
+
+impl std::fmt::Display for NotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} returned HTTP 404 Not Found", self.0)
+    }
+}
+
+impl std::error::Error for NotFound {}
+
+/// The error, or one it was made from, is an HTTP 404.
+pub(crate) fn is_not_found(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<NotFound>())
 }
 
 #[derive(Deserialize)]
@@ -308,6 +338,9 @@ impl Fetch for HttpFetch {
             .header("Accept", "application/json, application/octet-stream, */*")
             .send()
             .with_context(|| format!("Connecting to {url}"))?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(NotFound(url.to_owned()).into());
+        }
         ensure!(response.status().is_success(), "{url} returned HTTP {}", response.status());
         let length = response.content_length();
         Ok((Box::new(response), length))
@@ -325,6 +358,7 @@ fn emit_progress(app: &AppHandle, stage: &str, message: impl Into<String>, bytes
             message: message.into(),
             bytes,
             total,
+            fallback: None,
         },
     );
 }

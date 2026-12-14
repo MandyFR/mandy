@@ -59,12 +59,14 @@ export function testBackend(options: TestBackendOptions = {}) {
   const log = bus<LogLine[]>()
   const stats = bus<LauncherStats>()
   const update = bus<UpdateProgress>()
+  const selfInstall = bus<UpdateProgress>()
   const events: Events = {
     ...base.events,
     onProcessStatus: (h) => Promise.resolve(status.on(h)),
     onProcessLog: (h) => Promise.resolve(log.on(h)),
     onLauncherStats: (h) => Promise.resolve(stats.on(h)),
     onUpdateProgress: (h) => Promise.resolve(update.on(h)),
+    onSelfInstallProgress: (h) => Promise.resolve(selfInstall.on(h)),
   }
 
   let maximized = options.maximized ?? false
@@ -105,6 +107,7 @@ export function testBackend(options: TestBackendOptions = {}) {
       log: (lines: LogLine[]) => log.emit(lines),
       stats: (s: LauncherStats) => stats.emit(s),
       updateProgress: (p: UpdateProgress) => update.emit(p),
+      selfInstallProgress: (p: UpdateProgress) => selfInstall.emit(p),
     },
     /** Moves the window to maximised or normal and tells the resize listeners. */
     setMaximized(value: boolean) {

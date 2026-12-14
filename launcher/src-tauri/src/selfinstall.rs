@@ -8,7 +8,8 @@
 //!   names [`allowed_release_entry`] takes and nothing else, are copied and checked (size and SHA-256 of each copy).
 //! - **Download**: the standalone exe, without `leonida.exe` beside it: the release of this launcher's own version
 //!   (tag `v{CURRENT_VERSION}`) is downloaded from Mandy's Forgejo, checked against SHA256SUMS.txt and unpacked with
-//!   the updater's checks.
+//!   the updater's checks. When that release is gone (or lacks its files), the latest release is installed instead,
+//!   with the same checks, and the box says so.
 //!
 //! The installed launcher then removes, as best it can, what was left behind: the copied release files of the old
 //! folder (each one only when the installed copy is the same bytes), and the folder only once empty; or the standalone
@@ -29,7 +30,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
-use crate::updater::{self, Fetch, Progress, Source, allowed_release_entry};
+use crate::updater::{self, Fallback, Fetch, Progress, Source, UpdateInfo, allowed_release_entry};
 
 /// The install folder's name: `<chosen folder>\Mandy`.
 pub const FOLDER_NAME: &str = "Mandy";
@@ -453,19 +454,65 @@ pub fn copy_release(from: &Path, to: &Path, progress: Progress<'_>) -> Result<Ve
     Ok(files)
 }
 
-/// Downloads the release of `version` (tag `v{version}`, never "latest": the exe installs its own version) from
-/// Mandy's Forgejo through `fetch`, checks it (SHA256SUMS.txt, the size limits, the names the updater takes) and
-/// unpacks it into `to`; each file written is read back and checked. Nothing is kept when a check fails.
-pub fn download_release(fetch: &dyn Fetch, version: &str, to: &Path, progress: Progress<'_>) -> Result<Vec<PathBuf>> {
+/// The release a standalone exe installs, and the version it asked for.
+pub struct Release {
+    pub info: UpdateInfo,
+    pub wanted: String,
+}
+
+impl Release {
+    /// Its own release was not there: the latest one (another version) is installed instead.
+    pub fn fallback(&self) -> Option<Fallback> {
+        (self.info.latest_version != self.wanted)
+            .then(|| Fallback { wanted: self.wanted.clone(), latest: self.info.latest_version.clone() })
+    }
+}
+
+/// The release carries the zip and its checksums.
+fn has_release_files(info: &UpdateInfo) -> bool {
+    info.asset_url.is_some() && info.checksums_url.is_some()
+}
+
+/// The release the standalone exe of `version` installs from Mandy's Forgejo: the one of its own tag (`v{version}`),
+/// or, when that release is gone (HTTP 404) or lacks mandy-win64.zip or SHA256SUMS.txt, the latest release. A
+/// connection that fails is an error (no fallback), and so is a release of another tag at its own tag's address.
+/// [`install_release`] then applies every check, whichever release it is.
+pub fn resolve_release(fetch: &dyn Fetch, version: &str) -> Result<Release> {
     let source = Source::Mirror;
-    let info = updater::release_info(fetch, source, &source.tag_api(version))
-        .with_context(|| format!("Mandy's Forgejo cannot be reached, or has no release v{version}. Check your connection and try again."))?;
+    let unreachable =
+        || format!("Mandy's Forgejo cannot be reached, or has no release v{version}. Check your connection and try again.");
+    match updater::release_info(fetch, source, &source.tag_api(version)) {
+        Ok(info) => {
+            ensure!(
+                info.latest_version == version,
+                "Mandy's Forgejo answered with release v{} instead of v{version}",
+                info.latest_version
+            );
+            if has_release_files(&info) {
+                return Ok(Release { info, wanted: version.to_owned() });
+            }
+        }
+        Err(error) if updater::is_not_found(&error) => {}
+        Err(error) => return Err(error).with_context(unreachable),
+    }
+    let info = updater::release_info(fetch, source, &source.latest_api()).with_context(unreachable)?;
     ensure!(
-        info.latest_version == version,
-        "Mandy's Forgejo answered with release v{} instead of v{version}",
-        info.latest_version
+        has_release_files(&info),
+        "Mandy's Forgejo has no usable release v{version}, and its latest release v{} lacks {} or {}",
+        info.latest_version,
+        updater::ASSET_NAME,
+        updater::CHECKSUMS_NAME
     );
-    let zip = updater::download_verified_zip_with(fetch, &info, None, progress)?;
+    Ok(Release { info, wanted: version.to_owned() })
+}
+
+/// Downloads `release` from Mandy's Forgejo through `fetch`, checks it (SHA256SUMS.txt, the size limits, the allowed
+/// hosts, the names the updater takes) and unpacks it into `to`; each file written is read back and checked. Nothing is
+/// kept when a check fails. The launcher installed is the release's own mandy-launcher.exe (required), so its version
+/// is the release's and the updater does not offer that same release again.
+pub fn install_release(fetch: &dyn Fetch, release: &Release, to: &Path, progress: Progress<'_>) -> Result<Vec<PathBuf>> {
+    let info = &release.info;
+    let zip = updater::download_verified_zip_with(fetch, info, None, progress)?;
     let archive = zip.reopen().context("Reopening the downloaded release")?;
     let release = updater::read_release_archive(archive)?;
     drop(zip);
@@ -682,6 +729,11 @@ mod tests {
 
     fn no_progress() -> impl Fn(&str, String, u64, Option<u64>) {
         |_, _, _, _| {}
+    }
+
+    /// What the launcher does for the standalone exe of `version`: the release resolved, then installed.
+    fn download_release(fetch: &dyn Fetch, version: &str, to: &Path, progress: Progress<'_>) -> Result<Vec<PathBuf>> {
+        install_release(fetch, &resolve_release(fetch, version)?, to, progress)
     }
 
     /// The default is `Mandy` on the system drive, even when another drive has more room; every fixed drive is listed.
@@ -1010,7 +1062,7 @@ mod tests {
 
     impl Fetch for FakeForge {
         fn open(&self, url: &str) -> Result<(Box<dyn Read>, Option<u64>)> {
-            let bytes = self.answers.get(url).with_context(|| format!("{url} returned HTTP 404 Not Found"))?.clone();
+            let bytes = self.answers.get(url).ok_or_else(|| updater::NotFound(url.to_owned()))?.clone();
             let len = bytes.len() as u64;
             Ok((Box::new(std::io::Cursor::new(bytes)), Some(len)))
         }
@@ -1080,6 +1132,135 @@ mod tests {
             .to_string();
         assert!(error.contains("v1.9.0"), "{error}");
         assert!(!root.path().join("c").exists());
+    }
+
+    const LATEST_ZIP_URL: &str = "https://clearfieldswimming.com/attachments/latest-zip";
+    const LATEST_SUMS_URL: &str = "https://clearfieldswimming.com/attachments/latest-sums";
+
+    /// A release whose launcher and runtime say `version`.
+    fn zip_of(version: &str) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut out);
+            let opts = zip::write::SimpleFileOptions::default();
+            for (name, bytes) in [(LAUNCHER_EXE, format!("launcher {version}")), (GAME_RUNTIME, format!("runtime {version}"))] {
+                zip.start_file(name, opts).unwrap();
+                zip.write_all(bytes.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        out.into_inner()
+    }
+
+    /// The forge's latest release, v`latest`: its zip and SHA256SUMS.txt (for `sums_for`), at their own addresses.
+    fn with_latest(mut forge: FakeForge, latest: &str, sums_for: &[u8]) -> FakeForge {
+        let release = serde_json::json!({
+            "tag_name": format!("v{latest}"),
+            "assets": [
+                {"name": "mandy-win64.zip", "browser_download_url": LATEST_ZIP_URL, "size": 0},
+                {"name": "SHA256SUMS.txt", "browser_download_url": LATEST_SUMS_URL, "size": 0},
+            ],
+        });
+        forge.answers.insert(Source::Mirror.latest_api(), release.to_string().into_bytes());
+        forge.answers.insert(LATEST_ZIP_URL.to_owned(), zip_of(latest));
+        forge.answers.insert(LATEST_SUMS_URL.to_owned(), format!("{:x}  mandy-win64.zip\n", Sha256::digest(sums_for)).into_bytes());
+        forge
+    }
+
+    /// Its own release there: it is the one installed, the latest is not looked at.
+    #[test]
+    fn its_own_release_is_installed_when_it_is_there() {
+        let root = tempfile::tempdir().unwrap();
+        let forge = with_latest(forge("2.0.5", "2.0.5", &release_zip()), "2.0.6", &zip_of("2.0.6"));
+        let release = resolve_release(&forge, "2.0.5").unwrap();
+        assert_eq!((release.info.latest_version.as_str(), release.fallback()), ("2.0.5", None));
+        install_release(&forge, &release, &root.path().join("Mandy"), &no_progress()).unwrap();
+        assert_eq!(fs::read(root.path().join("Mandy").join(LAUNCHER_EXE)).unwrap(), b"launcher");
+    }
+
+    /// Its own release gone (HTTP 404): the latest is installed, with its own launcher, and the box is told.
+    #[test]
+    fn a_release_gone_installs_the_latest() {
+        let root = tempfile::tempdir().unwrap();
+        let to = root.path().join("Mandy");
+        let forge = with_latest(FakeForge { answers: HashMap::new() }, "2.0.6", &zip_of("2.0.6"));
+        let release = resolve_release(&forge, "2.0.5").unwrap();
+        assert_eq!(release.fallback(), Some(Fallback { wanted: "2.0.5".to_owned(), latest: "2.0.6".to_owned() }));
+        install_release(&forge, &release, &to, &no_progress()).unwrap();
+        // The installed launcher is the latest's (version 2.0.6): the updater then has nothing newer to offer.
+        assert_eq!(fs::read(to.join(LAUNCHER_EXE)).unwrap(), b"launcher 2.0.6");
+        assert_eq!(fs::read(to.join(GAME_RUNTIME)).unwrap(), b"runtime 2.0.6");
+        assert!(!updater::is_newer(&release.info.latest_version, "2.0.6"));
+    }
+
+    /// Its own release there but without mandy-win64.zip or SHA256SUMS.txt: the latest is installed.
+    #[test]
+    fn a_release_without_its_files_installs_the_latest() {
+        for missing in ["mandy-win64.zip", "SHA256SUMS.txt"] {
+            let root = tempfile::tempdir().unwrap();
+            let to = root.path().join("Mandy");
+            let mut forge = with_latest(forge("2.0.5", "2.0.5", &release_zip()), "2.0.6", &zip_of("2.0.6"));
+            let assets: Vec<_> = [("mandy-win64.zip", ZIP_URL), ("SHA256SUMS.txt", SUMS_URL)]
+                .into_iter()
+                .filter(|(name, _)| *name != missing)
+                .map(|(name, url)| serde_json::json!({"name": name, "browser_download_url": url, "size": 0}))
+                .collect();
+            let own = serde_json::json!({"tag_name": "v2.0.5", "assets": assets});
+            forge.answers.insert(Source::Mirror.tag_api("2.0.5"), own.to_string().into_bytes());
+            let release = resolve_release(&forge, "2.0.5").unwrap();
+            assert_eq!(release.fallback().map(|f| f.latest), Some("2.0.6".to_owned()), "{missing}");
+            install_release(&forge, &release, &to, &no_progress()).unwrap();
+            assert_eq!(fs::read(to.join(LAUNCHER_EXE)).unwrap(), b"launcher 2.0.6", "{missing}");
+        }
+    }
+
+    /// The latest installed instead goes through the same checks: a wrong SHA-256 keeps nothing, a zip from an
+    /// unknown host is refused, and a latest release without its files is a clear error.
+    #[test]
+    fn the_latest_installed_instead_is_checked_the_same() {
+        let root = tempfile::tempdir().unwrap();
+        let to = root.path().join("Mandy");
+        let wrong = with_latest(FakeForge { answers: HashMap::new() }, "2.0.6", b"another zip");
+        let release = resolve_release(&wrong, "2.0.5").unwrap();
+        let error = install_release(&wrong, &release, &to, &no_progress()).unwrap_err().to_string();
+        assert!(error.contains("SHA-256 mismatch"), "{error}");
+        assert!(!to.exists());
+
+        let mut foreign = with_latest(FakeForge { answers: HashMap::new() }, "2.0.6", &zip_of("2.0.6"));
+        let elsewhere = serde_json::json!({
+            "tag_name": "v2.0.6",
+            "assets": [
+                {"name": "mandy-win64.zip", "browser_download_url": "https://evil.example.com/mandy-win64.zip"},
+                {"name": "SHA256SUMS.txt", "browser_download_url": LATEST_SUMS_URL},
+            ],
+        });
+        foreign.answers.insert(Source::Mirror.latest_api(), elsewhere.to_string().into_bytes());
+        let release = resolve_release(&foreign, "2.0.5").unwrap();
+        let error = install_release(&foreign, &release, &to, &no_progress()).unwrap_err().to_string();
+        assert!(error.contains("unknown host"), "{error}");
+        assert!(!to.exists());
+
+        let mut bare = FakeForge { answers: HashMap::new() };
+        bare.answers.insert(Source::Mirror.latest_api(), br#"{"tag_name": "v2.0.6", "assets": []}"#.to_vec());
+        let error = resolve_release(&bare, "2.0.5").err().unwrap().to_string();
+        assert!(error.contains("v2.0.5") && error.contains("v2.0.6") && error.contains("mandy-win64.zip"), "{error}");
+    }
+
+    /// A connection that fails is not a missing release: no fallback, the latest is never asked for.
+    #[test]
+    fn a_failed_connection_does_not_fall_back() {
+        struct Down(FakeForge);
+        impl Fetch for Down {
+            fn open(&self, url: &str) -> Result<(Box<dyn Read>, Option<u64>)> {
+                if url == Source::Mirror.tag_api("2.0.5") {
+                    bail!("Connecting to {url}: connection refused");
+                }
+                self.0.open(url)
+            }
+        }
+        let down = Down(with_latest(FakeForge { answers: HashMap::new() }, "2.0.6", &zip_of("2.0.6")));
+        let error = format!("{:#}", resolve_release(&down, "2.0.5").err().unwrap());
+        assert!(error.contains("cannot be reached") && error.contains("connection refused"), "{error}");
     }
 
     #[test]

@@ -204,6 +204,7 @@
   "selfinstall.done": "Mandy está instalado en {dir}",
   "selfinstall.download": "El programa de esta versión se descarga del Forgejo de Mandy y se comprueba antes de instalarse.",
   "selfinstall.drives": "Unidades",
+  "selfinstall.fallback": "Versión {wanted} no encontrada: se instala la versión más reciente, {latest}",
   "selfinstall.free": "{size} libres",
   "selfinstall.install": "Instalar",
   "selfinstall.installing": "Instalando Mandy…",

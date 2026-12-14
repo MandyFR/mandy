@@ -145,6 +145,14 @@ export interface UpdateProgress {
   message: string
   bytes: number
   total: number | null
+  /** The standalone launcher's own release was not found: the latest is installed instead (stage `fallback`). */
+  fallback?: SelfInstallFallback
+}
+
+/** The version a standalone launcher asked for, and the latest release it installs instead. */
+export interface SelfInstallFallback {
+  wanted: string
+  latest: string
 }
 
 export interface Hardware {
