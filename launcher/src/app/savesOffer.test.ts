@@ -28,6 +28,7 @@ const FOUND: SaveSource = {
   newest: 1_765_000_000,
   copied: 0,
   title: null,
+  current: false,
 }
 
 let stores: Stores
@@ -52,7 +53,7 @@ async function start({ own = 0, found = [FOUND], config = {}, selfInstall, optio
   const handle = testBackend({
     ...options,
     commands: {
-      ownStorySlots: () => Promise.resolve(own),
+      currentSave: () => Promise.resolve({ slots: own, newest: own ? 1_765_000_000 : 0, title: null }),
       findSaves: () => Promise.resolve(found),
       ...options.commands,
     },
@@ -94,7 +95,7 @@ describe('the start’s offer to import saves', () => {
     const handle = await start({ config: { savesOffered: true } })
     await new Promise((resolve) => setTimeout(resolve, 50))
     expect(notice()).not.toBeInTheDocument()
-    expect(handle.calls.ownStorySlots).toBeUndefined()
+    expect(handle.calls.currentSave).toBeUndefined()
   })
 
   test('not shown when Mandy has story saves of its own', async () => {
@@ -114,7 +115,7 @@ describe('the start’s offer to import saves', () => {
     const handle = await start({ config: { shortcutsAsked: false } })
     await new Promise((resolve) => setTimeout(resolve, 50))
     expect(notice()).not.toBeInTheDocument()
-    expect(handle.calls.ownStorySlots).toBeUndefined()
+    expect(handle.calls.currentSave).toBeUndefined()
     const prompt = screen.getByRole('dialog', { name: 'Shortcuts' })
     await userEvent.setup().click(within(prompt).getByRole('button', { name: 'No' }))
     await waitFor(() => expect(notice()).toBeInTheDocument())
@@ -134,6 +135,6 @@ describe('the start’s offer to import saves', () => {
     await screen.findByRole('dialog', { name: 'Where should Mandy live?' })
     await new Promise((resolve) => setTimeout(resolve, 50))
     expect(notice()).not.toBeInTheDocument()
-    expect(handle.calls.ownStorySlots).toBeUndefined()
+    expect(handle.calls.currentSave).toBeUndefined()
   })
 })

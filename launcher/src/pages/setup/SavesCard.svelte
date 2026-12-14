@@ -90,6 +90,26 @@
 
 <Card title={t('setup.saves.title')}>
   <div class="saves" bind:this={box}>
+    {#if saves.current}
+      {@const now = saves.current}
+      <!-- The save Mandy loads now: its newest story save, named as in the list; green as PC SETUP's ✓. -->
+      <p
+        class="now"
+        data-testid="saves-current"
+        title={now.slots > 0
+          ? `${now.title ?? tn('setup.saves.slots', now.slots)} · ${format(now.newest, true)}`
+          : undefined}
+      >
+        <span class="dot" aria-hidden="true"></span>
+        {#if now.slots > 0}
+          <span class="what">
+            {t('setup.saves.current', { title: now.title ?? tn('setup.saves.slots', now.slots) })}
+          </span><span class="when">&nbsp;· {format(now.newest, false)}</span>
+        {:else}
+          <span class="what">{t('setup.saves.no_current')}</span>
+        {/if}
+      </p>
+    {/if}
     <p class="intro">{t('setup.saves.intro')}</p>
     {#if saves.sources.length > 0}
       <div class="list" role="radiogroup" aria-label={t('setup.saves.list')}>
@@ -103,7 +123,10 @@
           >
             <input type="radio" name="save-source" value={source.savesDir} bind:group={selected} />
             <span class="info">
-              <b class="name">{source.title || name(source)}</b>
+              <span class="head">
+                <b class="name">{source.title || name(source)}</b>
+                {#if source.current}<span class="tag">{t('setup.saves.current_tag')}</span>{/if}
+              </span>
               <span class="from">
                 <span class="where">{source.title ? shortName(source) : shownFolder(source.savesDir)}</span><span
                   class="when"
@@ -143,6 +166,49 @@
   .intro {
     font-size: var(--fs-hint);
     color: var(--mute);
+  }
+  /* The save in use: one line, its title shortening before its date. */
+  .now {
+    display: flex;
+    align-items: center;
+    width: 100%;
+    min-width: 0;
+    font-size: var(--fs-hint);
+    color: var(--ok);
+    white-space: nowrap;
+  }
+  .dot {
+    flex: none;
+    margin-right: 6px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--ok);
+  }
+  .what {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .head .name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .tag {
+    flex: none;
+    padding: 0 5px;
+    border-radius: 4px;
+    font-size: 10.5px;
+    line-height: 15px;
+    color: var(--ok);
+    box-shadow: inset 0 0 0 1px var(--ok);
   }
   .list {
     display: flex;

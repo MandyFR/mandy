@@ -714,6 +714,9 @@ pub struct SaveSource {
     pub copied: u64,
     /// The title the game shows for the newest story save ("(Auto) Prologue"), when its header reads.
     pub title: Option<String>,
+    /// The source holds the same story saves as Mandy's own (the newest version of each `SARC*` has the same
+    /// content): it is the one in use now.
+    pub current: bool,
 }
 
 fn modified_secs(path: &Path) -> u64 {
@@ -804,9 +807,44 @@ fn story_slots(saves: &Path) -> (usize, u64, Option<String>) {
     (slots, newest, title)
 }
 
-/// How many story save slots (`SARC*`) Mandy's own data folder holds: none, and the start offers to import some.
-pub fn own_story_slots(data_dir: &Path) -> usize {
-    story_slots(&data_dir.join(TITLE).join("saves")).0
+/// Mandy's own story save, the one the game loads now: how many slots, the newest one's date and its title.
+#[derive(Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurrentSave {
+    /// Story save slots (`SARC*`) in Mandy's data folder: none, and the start offers to import some.
+    pub slots: usize,
+    /// Newest save, seconds since 1970; 0 without one.
+    pub newest: u64,
+    /// Its title, when its header reads.
+    pub title: Option<String>,
+}
+
+pub fn current_save(data_dir: &Path) -> CurrentSave {
+    let (slots, newest, title) = story_slots(&data_dir.join(TITLE).join("saves"));
+    CurrentSave { slots, newest, title }
+}
+
+/// What a saves folder's story saves are: each `SARC*` container's name with the SHA-256 of its newest version's
+/// data blob (`0`, a few hundred KB), sorted. Two folders with the same story saves give the same list, whatever their
+/// dates; empty without a story save.
+fn story_content(saves: &Path) -> Vec<(String, [u8; 32])> {
+    use sha2::{Digest, Sha256};
+    let mut out = Vec::new();
+    for profile in fs::read_dir(saves).into_iter().flatten().flatten() {
+        for game in fs::read_dir(profile.path()).into_iter().flatten().flatten() {
+            for item in fs::read_dir(game.path()).into_iter().flatten().flatten() {
+                let name = item.file_name().to_string_lossy().into_owned();
+                if !name.starts_with("SARC") {
+                    continue;
+                }
+                let data = newest_version(&item.path()).and_then(|(version, _)| fs::read(version.join("0")).ok());
+                let digest = data.map_or([0; 32], |bytes| Sha256::digest(bytes).into());
+                out.push((name, digest));
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 /// The places [`find_saves`] looks in. [`SaveSearch::of_this_pc`] fills them from this PC; the tests point them at
@@ -1062,6 +1100,7 @@ pub fn find_saves(current: &Path, extra: Option<&Path>, search: &SaveSearch) -> 
         }
     }
     let own = canonical(&current.join(TITLE).join("saves"));
+    let in_use = story_content(&own);
     let mut seen: Vec<PathBuf> = vec![own];
     let mut found: Vec<SaveSource> = Vec::new();
     for (saves_dir, kind, label, copied) in candidates {
@@ -1075,7 +1114,8 @@ pub fn find_saves(current: &Path, extra: Option<&Path>, search: &SaveSearch) -> 
         seen.push(key);
         let (slots, newest, title) = story_slots(&saves_dir);
         if slots > 0 {
-            found.push(SaveSource { saves_dir, kind, label, slots, newest, copied, title });
+            let current = !in_use.is_empty() && story_content(&saves_dir) == in_use;
+            found.push(SaveSource { saves_dir, kind, label, slots, newest, copied, title, current });
         }
     }
     found.sort_by_key(|a| std::cmp::Reverse(a.newest));
@@ -1280,10 +1320,15 @@ mod tests {
     /// Writes version `v` of the story slot `SARC<name>` into `saves`, its files dated `secs`, its header titled
     /// `title`.
     fn version(saves: &Path, name: &str, v: u32, secs: u64, title: &[u8]) {
+        version_with(saves, name, v, secs, title, b"save");
+    }
+
+    /// [`version`] with `data` as its data blob (`0`).
+    fn version_with(saves: &Path, name: &str, v: u32, secs: u64, title: &[u8], data: &[u8]) {
         let dir = saves.join("0009000000000001").join("t").join(format!("SARC{name}~x")).join(format!("v{v}"));
         fs::create_dir_all(&dir).unwrap();
         let time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
-        for (file, bytes) in [("0", &b"save"[..]), ("1", title), ("manifest", &b"m"[..])] {
+        for (file, bytes) in [("0", data), ("1", title), ("manifest", &b"m"[..])] {
             fs::write(dir.join(file), bytes).unwrap();
             fs::File::options().write(true).open(dir.join(file)).and_then(|f| f.set_modified(time)).unwrap();
         }
@@ -1475,6 +1520,36 @@ mod tests {
         }
     }
 
+    /// The save in use is Mandy's own; a source holding the same story saves (the newest version of each slot has the
+    /// same content, whatever the dates and the older versions) is marked current, another one is not.
+    #[test]
+    fn the_save_in_use_is_known_by_its_content() {
+        let temp = tempfile::tempdir().unwrap();
+        let mandy = temp.path().join("mandy");
+        assert_eq!(current_save(&mandy), CurrentSave::default());
+        version_with(&saves_in(&mandy), "0001", 1, 1_700_000_500, &header("(Auto) Chapter"), b"same");
+        assert_eq!(
+            current_save(&mandy),
+            CurrentSave { slots: 1, newest: 1_700_000_500, title: Some("(Auto) Chapter".into()) }
+        );
+
+        let same = temp.path().join("same");
+        version_with(&saves_in(&same), "0001", 3, 1_700_000_100, &header("(Auto) Chapter"), b"same");
+        version_with(&saves_in(&same), "0001", 9, 1_600_000_000, &header("Old"), b"older");
+        let other = temp.path().join("other");
+        version_with(&saves_in(&other), "0001", 1, 1_700_000_500, &header("(Auto) Chapter"), b"another");
+        let more = temp.path().join("more");
+        version_with(&saves_in(&more), "0001", 1, 1_700_000_500, &header("(Auto) Chapter"), b"same");
+        version_with(&saves_in(&more), "0002", 1, 1_700_000_500, &header("(Auto) Chapter"), b"same");
+        let current = |dir: &Path| find_saves(&mandy, Some(dir), &SaveSearch::default())[0].current;
+        assert!(current(&same));
+        assert!(!current(&other));
+        assert!(!current(&more));
+        // Without a save of its own, Mandy has none in use.
+        let empty = temp.path().join("empty");
+        assert!(!find_saves(&empty, Some(&same), &SaveSearch::default())[0].current);
+    }
+
     /// What the search finds on the PC it runs on (read only): `cargo test -- --ignored --nocapture saves_on_this_pc`.
     #[test]
     #[ignore]
@@ -1503,9 +1578,19 @@ mod tests {
         println!("nearby {:?}", search.nearby);
         let started = std::time::Instant::now();
         let found = find_saves(&current, None, &search);
-        println!("current: {} ({:.1} s)", current.display(), started.elapsed().as_secs_f64());
+        println!("current: {} ({:.1} s) {:?}", current.display(), started.elapsed().as_secs_f64(), current_save(&current));
         for s in found {
-            println!("{:?} {:?} {:?} slots={} newest={} copied={} {}", s.kind, s.label, s.title, s.slots, s.newest, s.copied, s.saves_dir.display());
+            println!(
+                "{}{:?} {:?} {:?} slots={} newest={} copied={} {}",
+                if s.current { "[in use] " } else { "" },
+                s.kind,
+                s.label,
+                s.title,
+                s.slots,
+                s.newest,
+                s.copied,
+                s.saves_dir.display()
+            );
         }
     }
 }

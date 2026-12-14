@@ -4,7 +4,7 @@ import { t } from '../i18n/index.svelte'
 import type { Notice } from './notices.svelte'
 
 export interface SavesOfferDeps {
-  commands: Pick<Commands, 'ownStorySlots'>
+  commands: Pick<Commands, 'currentSave'>
   saves: { find(): Promise<void>; readonly sources: readonly unknown[]; requestReveal(): void }
   settings: { readonly config: Config; markSavesOffered(): void }
   notices: { push(notice: Omit<Notice, 'id'>): string; dismiss(id: string): void }
@@ -21,7 +21,7 @@ export async function offerSaves(deps: SavesOfferDeps): Promise<boolean> {
   const { config } = deps.settings
   if (config.savesOffered === true || !config.paths.dataDir) return false
   try {
-    if ((await deps.commands.ownStorySlots(config.paths.dataDir)) > 0) return false
+    if ((await deps.commands.currentSave(config.paths.dataDir)).slots > 0) return false
   } catch {
     return false
   }
