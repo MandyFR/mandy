@@ -1444,6 +1444,8 @@ static UNSHOWN: AtomicU64 = AtomicU64::new(0);
 const SKIP_WINDOW: Duration = Duration::from_secs(5);
 
 /// A draw's ask for its geometry pipeline not waited for in frame `frame` ([`ASYNC_SKIPS`]); the first is said.
+/// (The game goes through [`on_skip`]; the tests note skips with it.)
+#[cfg(test)]
 fn note_skipped(p: &Arc<Pending>, frame: u64) {
     note_skipped_at(p, frame, crate::host::now_ms());
 }
