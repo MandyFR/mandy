@@ -4124,6 +4124,21 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
     }
 }
 
+/// The bytes the first upload of `shadow` sends ([`Upload::First`]): its
+/// length, or for a buffer object's copy whose range was placed before
+/// (`crate::ownedslab::Placed::again`) its whole buffer on 64 KiB, the
+/// bytes past the object zeroed: views reach them ([`Shadow::room`]), and
+/// a committed or fresh range read zeros there.
+fn first_len(shadow: &Shadow) -> u64 {
+    whole_first_len(shadow.len, shadow.uploaded.is_some() && shadow.slab.as_ref().is_some_and(|p| p.again()))
+}
+
+/// [`first_len`] of a copy of `len` bytes, its range placed before
+/// (`again`) and a buffer object's.
+fn whole_first_len(len: u64, again: bool) -> u64 {
+    if again { len.next_multiple_of(1 << 16) } else { len }
+}
+
 /// No upload memory could be made for the copy `shadow`'s upload: its bytes
 /// did not go up (counted; said once).
 fn no_upload(shadow: &Shadow) {
@@ -4140,7 +4155,7 @@ fn no_upload(shadow: &Shadow) {
 
 /// [`owned_upload`] with [`OWNED_SENDS`] held already (`sends`) and the
 /// piece of upload memory cut in that same section (`piece`, of
-/// `shadow.len` bytes at least).
+/// `shadow.len` bytes at least, [`first_len`] for [`Upload::First`]).
 fn owned_upload_held(
     mut sends: std::sync::MutexGuard<'static, Sends>,
     piece: crate::staging::Piece,
@@ -4148,7 +4163,13 @@ fn owned_upload_held(
     why: Upload,
 ) {
     let len = shadow.len;
+    let sent = if matches!(why, Upload::First) { first_len(shadow) } else { len };
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
+    // A range placed before: the bytes past the object go up as zeros.
+    if sent > len {
+        // SAFETY: the upload memory's mapping, `sent` bytes at least.
+        unsafe { std::ptr::write_bytes(data.add(len as usize), 0, (sent - len) as usize) };
+    }
     // SAFETY: the upload memory's mapping, `len` bytes at least.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
     match &shadow.uploaded {
@@ -4197,7 +4218,7 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len: sent, arena });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -4829,7 +4850,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // ([`first_sends`]).
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
             let sends = if first && !no_memory {
-                match first_sends(copy.len, &mut upload) {
+                match first_sends(first_len(&copy), &mut upload) {
                     Ok(sends) => Some(sends),
                     Err(want) => {
                         // Nothing stored: both locks let go while it is made.
@@ -5525,7 +5546,7 @@ mod retire_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, RwLock};
 
-    use super::{Entry, insert_entry, unregister_from};
+    use super::{Entry, insert_entry, unregister_from, whole_first_len};
 
     struct TrackDrop(Arc<AtomicBool>);
 
@@ -5577,6 +5598,16 @@ mod retire_tests {
         assert!(!dropped.load(Ordering::SeqCst));
         drop(retired);
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_buffer_objects_copy_placed_again_sends_its_whole_range_first() {
+        // A fresh range (or not a buffer object's copy): the object's bytes.
+        assert_eq!(whole_first_len(100, false), 100);
+        // A range placed before: the whole buffer on 64 KiB, tail zeroed.
+        assert_eq!(whole_first_len(100, true), 1 << 16);
+        assert_eq!(whole_first_len(1 << 16, true), 1 << 16);
+        assert_eq!(whole_first_len((1 << 16) + 1, true), 2 << 16);
     }
 
     #[test]

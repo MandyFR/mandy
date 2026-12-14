@@ -32,15 +32,18 @@
 //! a 4070 Laptop the heaps kept reached the limit about two minutes after
 //! the world's entry, and from then on most copies were committed again,
 //! about 1.7 ms each on the render thread instead of 0.04. With it, the
-//! range of a copy of the PC's memory ([`shared_copy`]) is given back to its
+//! range of a copy of the PC's memory ([`shared_copy`]) or of a buffer
+//! object's copy in the card's memory ([`card_copy`]) is given back to its
 //! heap once every submission running when the copy was let go has finished
 //! (`crate::host::retire`), merged with the free ranges beside it, and a
 //! copy that does not fit the last heap takes a free range of a heap kept
 //! before a new heap is made. The CPU maps those heaps, so a range placed
 //! again is zeroed through the mapping before the copy is handed out. The
-//! copies in the card's memory ([`card_copy`], [`place`]) are not placed
-//! again: zeroing them would take a GPU copy ordered before the copy's first
-//! use, which nothing here records.
+//! copies of buffer objects in the card's memory ([`card_copy`]) are placed
+//! again the same way: their first upload, queued before any list can find
+//! the copy, sends the whole range with its tail past the object zeroed
+//! (`crate::shadow`), so the card never reads another copy's bytes. The
+//! copies of memory the GPU owns ([`place`]) are not placed again.
 //!
 //! **Other copies** (`LEONIDA_SHADOW_SLABS`, on by default; `0` turns it off). The copies of
 //! buffer objects in the card's memory and the copies the CPU maps (title
@@ -145,6 +148,18 @@ pub(crate) struct Placed<H: 'static = ID3D12Heap> {
     book: Arc<Book<H>>,
     at: u64,
     bytes: u64,
+    /// The range was placed before: its bytes are not zeroed.
+    again: bool,
+}
+
+impl<H: 'static> Placed<H> {
+    /// Whether the copy's range was placed before (its bytes are another
+    /// copy's, not zeros): a copy in the card's memory placed again must
+    /// have its whole range written before the card reads it
+    /// (`crate::shadow`'s first upload of a buffer object's copy).
+    pub(crate) fn again(&self) -> bool {
+        self.again
+    }
 }
 
 impl<H: 'static> Drop for Placed<H> {
@@ -264,7 +279,7 @@ impl<H: Clone + 'static> Slabs<H> {
             counts.live.fetch_add(bytes, Relaxed);
             let book = n.book.clone();
             let heap = book.heap.clone();
-            let placed = Placed { book, at, bytes };
+            let placed = Placed { book, at, bytes, again: false };
             return Ok(Spot { heap, at, placed, again: false });
         }
         let again = again && self.defer.is_some();
@@ -274,7 +289,7 @@ impl<H: Clone + 'static> Slabs<H> {
                 if let Some(at) = book.take(bytes) {
                     counts.live.fetch_add(bytes, Relaxed);
                     let heap = book.heap.clone();
-                    let placed = Placed { book, at, bytes };
+                    let placed = Placed { book, at, bytes, again: true };
                     return Ok(Spot { heap, at, placed, again: true });
                 }
             }
@@ -301,6 +316,7 @@ impl<H: Clone + 'static> Slabs<H> {
             book: book.clone(),
             at,
             bytes,
+            again: false,
         };
         self.now = Some(Now { next: end, book });
         Ok(Spot { heap, at, placed, again: false })
@@ -329,7 +345,7 @@ static SHARED_COUNTS: Counts = Counts {
     live: AtomicU64::new(0),
     kept: AtomicU64::new(0),
 };
-static CARD: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&CARD_COUNTS, None));
+static CARD: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&CARD_COUNTS, Some(retire_freed)));
 static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&SHARED_COUNTS, Some(retire_freed)));
 
 /// Which heaps a buffer is placed in.
@@ -392,20 +408,25 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
 
 /// With `LEONIDA_SHADOW_SLABS`, the buffer of a host copy of `size` bytes
 /// in the card's memory that shaders may write, as `Host::uav_buffer`
-/// makes it but placed in a heap shared with other copies: zeroed (a range
-/// never placed before of a heap made zeroed), the same description and
-/// state, the heap at the committed buffer's residency priority. `None`
-/// without the switch, past [`LARGEST`] or on a refusal: the caller
+/// makes it but placed in a heap shared with other copies, the same
+/// description and state, the heap at the committed buffer's residency
+/// priority. Zeroed when its range is fresh (a heap made zeroed); with
+/// `LEONIDA_SHADOW_SLAB_REUSE` its range may have been placed before
+/// ([`Placed::again`]): not zeroed then, the caller writes all of it before
+/// the card reads it (only a buffer object's copy is made here, whose first
+/// upload then sends the whole range, its tail zeroed: `crate::shadow`).
+/// `None` without the switch, past [`LARGEST`] or on a refusal: the caller
 /// commits it as before.
 pub(crate) fn card_copy(size: u64) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Placed)> {
     if !crate::perf_flags::shadow_slabs() {
         return None;
     }
+    let again = crate::perf_flags::shadow_slab_reuse();
     let spot = CARD
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .place(size, false, || make(Set::Card));
-    let Spot { heap, at, placed, .. } = match spot {
+        .place(size, again, || make(Set::Card));
+    let Spot { heap, at, placed, again } = match spot {
         Ok(spot) => spot,
         Err(r) => {
             tally(Set::Card, Err(r));
@@ -420,7 +441,7 @@ pub(crate) fn card_copy(size: u64) -> Option<(windows::Win32::Graphics::Direct3D
         tally(Set::Card, Err(Refusal::Host));
         return None;
     };
-    tally(Set::Card, Ok(false));
+    tally(Set::Card, Ok(again));
     crate::host::note_buffer("unordered access", &buffer, size);
     Some((buffer, placed))
 }
@@ -680,7 +701,22 @@ mod tests {
         // The two ranges are one: a copy of 128 KiB fits there.
         let again = slabs.place(2 * ALIGN, true, || unreachable!()).unwrap();
         assert_eq!((again.heap, again.at, again.again), (1, 5 * ALIGN, true));
+        // The copy kept knows it too (a buffer object's first upload then
+        // sends its whole range).
+        assert!(again.placed.again());
+        assert!(!spots[0].placed.again());
         assert_eq!(c.kept.load(Relaxed), HEAP);
+    }
+
+    /// The copies of the PC's memory and the buffer objects' copies in the
+    /// card's memory are placed again; the copies of memory the GPU owns
+    /// never.
+    #[test]
+    fn card_and_shared_copies_are_placed_again_owned_ones_never() {
+        let lock = |m: &'static Mutex<Slabs<ID3D12Heap>>| m.lock().unwrap_or_else(|e| e.into_inner()).defer.is_some();
+        assert!(lock(&CARD));
+        assert!(lock(&SHARED));
+        assert!(!lock(&SLABS));
     }
 
     /// Before the submissions running when a copy was let go finish, its
