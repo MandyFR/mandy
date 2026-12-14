@@ -3550,6 +3550,8 @@ mod gpu {
                 eprintln!("{backend}: no device");
                 continue;
             };
+            // (Which adapter answered: the default one may not be the card meant.)
+            eprintln!("{backend}: {}", adapter_of(&host));
             if forms.iter().any(|f| host.compute_pipeline(f).is_err()) {
                 eprintln!("{backend}: no pipeline");
                 continue;
