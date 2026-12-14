@@ -287,7 +287,7 @@
         "recommend.row.value": "Przejrzyj",
         "recommend.title": "Zalecane ustawienia dla tego PC",
         "recommend.why.card_default": "Limit VRAM powyżej pamięci karty niczego nie ogranicza; wartość domyślna dopasowuje się do karty.",
-        "recommend.why.console_s": "Przy 12 GB lub mniej na karcie profil Series S (wyjście 1080p, mniejsze pule) zostawia wolną pamięć; Series X ją zapełnia i liczba klatek spada.",
+        "recommend.why.console_s": "Przy mniej niż 11 GB na karcie profil Series S (wyjście 1080p, mniejsze pule) zostawia wolną pamięć; Series X ją zapełnia i liczba klatek spada.",
         "recommend.why.fg_2x": "Gra działa w około 25 do 30 klatkach na sekundę na każdej karcie; generowanie klatek pokazuje 50 do 60. Wyłącz je, jeśli czujesz opóźnienie sterowania.",
         "recommend.why.gi_high": "Oświetlenie globalne na ultra pokazuje trójkątne artefakty na samochodach z kartami RX 9000; na wysokim nie.",
         "recommend.why.mode_balanced": "Tryb niewiele zmienia liczbę klatek (ogranicza procesor); zrównoważony to najostrzejszy, który zostawia wolną pamięć karty 8 GB.",

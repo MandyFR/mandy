@@ -287,7 +287,7 @@
         "recommend.row.value": "Revisar",
         "recommend.title": "Configurações recomendadas para este PC",
         "recommend.why.card_default": "Um limite de VRAM acima da memória da placa não limita nada; o padrão acompanha a placa.",
-        "recommend.why.console_s": "Com 12 GB ou menos na placa, o perfil Series S (saída 1080p, pools menores) deixa memória livre; o Series X a enche e a taxa de quadros despenca.",
+        "recommend.why.console_s": "Com menos de 11 GB na placa, o perfil Series S (saída 1080p, pools menores) deixa memória livre; o Series X a enche e a taxa de quadros despenca.",
         "recommend.why.fg_2x": "O jogo roda a cerca de 25 a 30 quadros por segundo em qualquer placa; a geração de quadros mostra 50 a 60. Desative-a se sentir atraso nos comandos.",
         "recommend.why.gi_high": "A iluminação global no ultra mostra artefatos em triângulos nos carros com placas RX 9000; no alto, não.",
         "recommend.why.mode_balanced": "O modo quase não muda a taxa de quadros (o processador limita); equilibrado é o mais nítido que deixa livre a memória de uma placa de 8 GB.",

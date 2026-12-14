@@ -291,7 +291,7 @@
         "recommend.row.value": "Voir",
         "recommend.title": "Réglages recommandés pour ce PC",
         "recommend.why.card_default": "Une limite de VRAM au-dessus de la mémoire de la carte ne limite rien ; la valeur par défaut suit la carte.",
-        "recommend.why.console_s": "Avec 12 Go ou moins sur la carte, le profil Series S (sortie 1080p, pools plus petits) laisse de la mémoire libre ; Series X la remplit et les images par seconde s'effondrent.",
+        "recommend.why.console_s": "Avec moins de 11 Go sur la carte, le profil Series S (sortie 1080p, pools plus petits) laisse de la mémoire libre ; Series X la remplit et les images par seconde s'effondrent.",
         "recommend.why.fg_2x": "Le jeu tourne à environ 25 à 30 images par seconde sur toute carte ; la génération d'images en affiche 50 à 60. Coupez-la si vous sentez un retard des commandes.",
         "recommend.why.gi_high": "L'illumination globale en ultra montre des artefacts en triangles sur les voitures avec les RX 9000 ; en élevé, non.",
         "recommend.why.mode_balanced": "Le mode change peu les images par seconde (le processeur limite) ; équilibré est le plus net qui laisse libre la mémoire d'une carte de 8 Go.",

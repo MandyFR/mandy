@@ -288,7 +288,7 @@
         "recommend.row.value": "Review",
         "recommend.title": "Recommended settings for this PC",
         "recommend.why.card_default": "A VRAM limit above the card's memory limits nothing; the default follows the card.",
-        "recommend.why.console_s": "With 12 GB or less on the card, the Series S profile (1080p output, smaller pools) leaves card memory free; Series X fills it and the frame rate collapses.",
+        "recommend.why.console_s": "With less than 11 GB on the card, the Series S profile (1080p output, smaller pools) leaves card memory free; Series X fills it and the frame rate collapses.",
         "recommend.why.fg_2x": "The game runs at about 25 to 30 frames a second on any card; frame generation shows 50 to 60. Turn it off if you feel input delay.",
         "recommend.why.gi_high": "Ultra global illumination shows triangle artifacts on cars on RX 9000 cards; high does not.",
         "recommend.why.mode_balanced": "The mode barely changes the frame rate (the processor is the limit); balanced is the sharpest that keeps an 8 GB card's memory free.",
