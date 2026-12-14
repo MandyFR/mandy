@@ -1616,8 +1616,39 @@ fn starved_by(dropped: bool, at: u64, now: u64) -> bool {
 /// leave it here): its worker may be raised.
 fn starved_turn(p: &Pending, order: &Mutex<VecDeque<std::sync::Weak<Pending>>>, cap: usize) -> bool {
     let mut order = order.lock().unwrap_or_else(|e| e.into_inner());
-    order.retain(|w| w.upgrade().is_some_and(|q| q.made.get().is_none()));
-    order.iter().take(cap).any(|w| std::ptr::eq(w.as_ptr(), p))
+    among_first(
+        &mut order,
+        cap,
+        |w| w.upgrade().is_some_and(|q| q.made.get().is_none()),
+        |w| std::ptr::eq(w.as_ptr(), p),
+    )
+}
+
+/// Whether an entry that is `mine` is among the first `cap` entries of `order` that are `live`; those not
+/// live before the `cap`-th live one leave `order` here. Asked at every skipped draw of a starved pipeline,
+/// under the order's lock: only the front is looked at, `cap` live entries and the ones gone before them,
+/// each of which leaves once. A whole pass over the order (as a `retain` was) made a burst of n starved
+/// pipelines cost n times n under the lock. One not live further back leaves once it comes to the front;
+/// until then it is a weak pointer kept (each pipeline starves once a run).
+fn among_first<T>(
+    order: &mut VecDeque<T>,
+    cap: usize,
+    mut live: impl FnMut(&T) -> bool,
+    mine: impl Fn(&T) -> bool,
+) -> bool {
+    let mut front = Vec::with_capacity(cap.min(order.len()));
+    while front.len() < cap
+        && let Some(entry) = order.pop_front()
+    {
+        if live(&entry) {
+            front.push(entry);
+        }
+    }
+    let found = front.iter().any(&mine);
+    for entry in front.into_iter().rev() {
+        order.push_front(entry);
+    }
+    found
 }
 
 /// A draw has `p` again in frame `frame`, made after draws went without it ([`note_skipped`]): how long they
@@ -5650,6 +5681,53 @@ mod tests {
         let marks = [const { AtomicU8::new(BOOST_NONE) }; 2];
         assert!(!boost_on_pop(&locks[0], &marks[0], &ps[3], false, || panic!("not its turn, nobody waits")));
         assert!(boost_on_pop(&locks[1], &marks[1], &ps[2], true, || true));
+    }
+
+    /// The starved order's turn is the first `cap` live entries, as a pass over the whole order found it, and
+    /// is linear: each call looks at the front only (`cap` live entries and the gone ones before them, which
+    /// leave), so a burst of n starved pipelines asked about at every skip costs n times the cap, not n times n.
+    #[test]
+    fn the_starved_turn_looks_at_the_front_only() {
+        // The same answers as the whole pass (retain, then the first `cap`), entry by entry.
+        let made: Vec<bool> = (0..200u32).map(|i| i % 3 == 0 || i % 7 == 0).collect();
+        for cap in [0usize, 1, 2, 5, 16, 300] {
+            for p in 0..200u32 {
+                let mut order: VecDeque<u32> = (0..200).collect();
+                let whole: Vec<u32> = order.iter().copied().filter(|&i| !made[i as usize]).take(cap).collect();
+                let got = among_first(&mut order, cap, |&i| !made[i as usize], |&i| i == p);
+                assert_eq!(got, whole.contains(&p), "cap {cap}, entry {p}");
+                // The live order kept, in order; only gone entries left.
+                assert!(order.iter().all(|&i| i >= whole.last().copied().unwrap_or(0) || !made[i as usize]));
+                let live_after: Vec<u32> = order.iter().copied().filter(|&i| !made[i as usize]).collect();
+                let live_before: Vec<u32> = (0..200).filter(|&i| !made[i as usize]).collect();
+                assert_eq!(live_after, live_before);
+            }
+        }
+        // Linear: 20,000 starved, each asked about 50 times while the oldest are made one by one.
+        let n = 20_000usize;
+        let mut order: VecDeque<usize> = (0..n).collect();
+        let gone = std::cell::Cell::new(0usize);
+        let looks = std::cell::Cell::new(0usize);
+        let cap = 4;
+        for ask in 0..n * 50 {
+            let p = ask % n;
+            among_first(
+                &mut order,
+                cap,
+                |&i| {
+                    looks.set(looks.get() + 1);
+                    i >= gone.get()
+                },
+                |&i| i == p,
+            );
+            if ask % 50 == 49 {
+                gone.set(gone.get() + 1);
+            }
+        }
+        assert!(looks.get() <= n * 50 * cap + n, "{} looks for {} asks", looks.get(), n * 50);
+        // The last one was made after the last ask: the next ask finds the order empty.
+        assert!(!among_first(&mut order, cap, |&i| i >= gone.get(), |_| true));
+        assert_eq!(order.len(), 0, "every one made has left");
     }
 
     /// The render size is the depth size most draws use; a draw at another size (a probe, a tile) is not at it,
