@@ -364,6 +364,10 @@ players who tested it and sent us their reports, and to the projects listed belo
   the 300 calm frames before a step down, the floor at the pool's use, the textures' heaps' room and the check again
   under the title's lock. Written here: the bounds (the automatic third up to the title's own budget), the step down
   while the card is past its target, the switch and the log line.
+  Its `0585b40` (v0.7.1, GPL-3.0-or-later) is also the source of stability fixes, on by default since 2.0.5, their
+  switches (`crates/leonida-gpu/src/perf_flags.rs`) and log lines written here:
+  the ray tracing build's bytes checked again against its range when recorded, in a committed block too
+  (`build_write_size`, `LEONIDA_RT_WRITE_RECHECK`, `crates/leonida-gpu/src/rt.rs`).
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a

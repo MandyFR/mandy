@@ -1706,7 +1706,10 @@ fn range_at(dest: u64) -> Option<(ID3D12Resource, u64, Option<(Arc<Sparse>, u64)
 /// acceleration structure invalidates its contents). Else refused, counted, and the record at
 /// `dest` ends (the title's structure there is not built); refused too where no heap memory can
 /// be had for the span (counted by `crate::sparse`). `what`: the kind of call, for the line.
-fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, Option<Arc<Span>>)> {
+/// With the block, the bytes the structure may write there ([`build_write_size`]): the range
+/// the title gave it in a committed block (a block can hold many structures, only that range
+/// is this one's), the span's `need` in a reserved one.
+fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, Option<Arc<Span>>, u64)> {
     let refuse = |why: Option<usize>| {
         if let Some(why) = why {
             C[why].fetch_add(1, Ordering::Relaxed);
@@ -1730,13 +1733,33 @@ fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, O
             }
             refuse(Some(C_LARGER))
         }
-        Some((block, _, None)) => Some((block, None)),
+        Some((block, range, None)) => Some((block, None, range)),
         Some((block, _, Some((sparse, at)))) => match sparse.span(at, need) {
-            Some(span) => Some((block, Some(Arc::new(span)))),
+            Some(span) => Some((block, Some(Arc::new(span)), need)),
             None => refuse(None),
         },
     }
 }
+
+/// D3D12's (and the title's build descriptions') `PERFORM_UPDATE` build flag.
+const PERFORM_UPDATE: u32 = 0x20;
+
+/// The bytes a build writes at its destination, checked again when it is recorded against the
+/// bytes it may write there (`capacity`, [`placed`]): an update writes the standing structure's
+/// size (`standing`; `None`, the structure is gone, and an update with nothing to update is
+/// refused), a full build `full`. `None` when that is more than `capacity`: an update the
+/// layer made a full build after the call (its source changed or left between the call and
+/// the recording) is larger than the range the call placed it in, in a committed block as in
+/// a reserved one. `LEONIDA_RT_WRITE_RECHECK` ([`crate::perf_flags::rt_write_recheck`]).
+/// Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later).
+fn build_write_size(flags: u32, full: u64, standing: Option<u64>, capacity: u64) -> Option<u64> {
+    let size = if flags & PERFORM_UPDATE != 0 { standing? } else { full };
+    (size <= capacity).then_some(size)
+}
+
+/// Builds refused at their recording by [`build_write_size`] in a committed block (no span),
+/// where nothing checked them before: since the start.
+static WRITE_RECHECK_REFUSED: AtomicU64 = AtomicU64::new(0);
 
 /// Streamed memory's range `[base, base + len)` was reserved (`crate::pager::open`): a
 /// structure buffer made before it, whose card range meets it, is counted and said (none is
@@ -2134,6 +2157,10 @@ struct Job {
     /// A build's in a reserved block: the span of its destination's bytes, and the bytes it was
     /// taken for ([`placed`]).
     span: Option<(Arc<Span>, u64)>,
+    /// A build's: the bytes it may write at its destination ([`placed`], [`build_write_size`]):
+    /// the title's range in a committed block, the span's bytes in a reserved one. 0 for a
+    /// rehydrate's.
+    capacity: u64,
     /// A build's: its range of the title's scratch buffer, the host address and the bytes
     /// ([`title_scratch`]). `None` for a rehydrate's: the title gives a rehydrate no scratch,
     /// and the layer's own is used.
@@ -2185,10 +2212,11 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None if job.flags & 0x20 != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
-            let Some((block, span)) = placed(dest, need, what) else { continue };
+            let Some((block, span, capacity)) = placed(dest, need, what) else { continue };
             let Some(scratch) = title_scratch(dest, scratches[i as usize], &scratches) else { continue };
             job.block = Some(block);
             job.span = span.map(|s| (s, need));
+            job.capacity = capacity;
             job.scratch = Some(scratch);
             jobs.push(job);
         }
@@ -2350,7 +2378,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         return;
     };
     // At the destination, in its block, when it fits the range the title gave it.
-    let Some((block, span)) = placed(dest, size, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
+    let Some((block, span, _)) = placed(dest, size, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
         return;
     };
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
@@ -2511,6 +2539,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
         block: None,
         span: None,
+        capacity: 0,
         scratch: None,
         posts: Vec::new(),
         #[cfg(feature = "diagnostics")]
@@ -3402,8 +3431,31 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // In a reserved block the build writes only bytes its span was taken for at the call
             // ([`built`]): an update the structure there no longer takes is a full build here,
             // larger than the standing structure the span covers, and is refused as a structure
-            // larger than its range.
-            if let Some((_, spanned)) = &job.span {
+            // larger than its range. In a committed block too ([`build_write_size`]): the call
+            // placed it in the title's range at the size it had then, and a full build larger
+            // than that range would write over the structure after it in the block.
+            if job.block.is_some() && crate::perf_flags::rt_write_recheck() {
+                let full = info.ResultDataMaxSizeInBytes;
+                let standing = if updating { m.get(&job.dest).map(|s| s.size) } else { None };
+                if build_write_size(flags, full, standing, job.capacity).is_none() {
+                    C[C_LARGER].fetch_add(1, Ordering::Relaxed);
+                    if job.span.is_none() {
+                        let n = WRITE_RECHECK_REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+                        if crate::perf_flags::worth_saying(n) {
+                            tracing::info!(
+                                at = format_args!("{:#x}", job.dest),
+                                writes = standing.unwrap_or(full),
+                                range = job.capacity,
+                                refused = n,
+                                "host ray tracing: a build larger than its range in a committed block, checked again \
+                                 when recorded, refused (LEONIDA_RT_WRITE_RECHECK)"
+                            );
+                        }
+                    }
+                    gone(m, job.dest);
+                    continue;
+                }
+            } else if let Some((_, spanned)) = &job.span {
                 let full = info.ResultDataMaxSizeInBytes;
                 let writes = if updating { m.get(&job.dest).map_or(full, |s| s.size) } else { full };
                 if writes > *spanned {
@@ -5662,5 +5714,28 @@ mod counts_tests {
         assert!(users > 0, "no replacement counts");
         assert_eq!(INSTANCES.matches("misses").count(), 2, "declared, added to");
         assert!(INSTANCES.contains("misses.InterlockedAdd(0, 1u, was);"));
+    }
+}
+
+#[cfg(test)]
+mod write_recheck_tests {
+    use super::{PERFORM_UPDATE, build_write_size};
+
+    // Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later).
+    #[test]
+    fn an_update_made_a_full_build_after_the_call_no_longer_fits_its_range() {
+        let (compact, full) = (39_168, 62_848);
+        let update = 0x05 | PERFORM_UPDATE;
+        // An update writes the standing structure's bytes: it fits the compacted range.
+        assert_eq!(build_write_size(update, full, Some(compact), compact), Some(compact));
+        assert_eq!(build_write_size(update, full, Some(compact + 1), compact), None);
+        // An update with nothing standing any more is refused.
+        assert_eq!(build_write_size(update, full, None, compact), None);
+        // The same update made a full build when recorded writes the full size: refused in the
+        // compacted range, taken in a full one.
+        let rebuilt = update & !PERFORM_UPDATE;
+        assert_eq!(build_write_size(rebuilt, full, Some(compact), compact), None);
+        assert_eq!(build_write_size(rebuilt, full, Some(compact), full), Some(full));
+        assert_eq!(build_write_size(rebuilt, full, None, full - 1), None);
     }
 }

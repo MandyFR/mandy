@@ -264,10 +264,33 @@ pub(crate) fn stream_budget_elastic() -> bool {
     env_default_on(&ON, "LEONIDA_STREAM_BUDGET_ELASTIC", "elastic streamed pool budget on a small card")
 }
 
+/// Whether a build is checked again when it is recorded against the bytes the
+/// call placed it in, in a committed block of the title's structure memory as
+/// in a reserved one (`crate::rt` `build_write_size`; on by default, `0` checks
+/// only in a reserved block, as before 2.0.5). Adapted from skuza-oss/vodka
+/// 0585b40 (GPL-3.0-or-later).
+pub(crate) fn rt_write_recheck() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_RT_WRITE_RECHECK", "ray tracing builds checked against their range when recorded")
+}
+
+/// Whether the `n`th time (from 1) a stability fix acts is worth a line in the
+/// log: the first eight, then each power of two, so that a fix acting every
+/// frame says so without filling the log.
+pub(crate) fn worth_saying(n: u64) -> bool {
+    n <= 8 || n.is_power_of_two()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{default_on_value, flag_asked, flag_on, source};
     use std::ffi::OsStr;
+
+    #[test]
+    fn a_fix_that_acts_often_is_said_less_and_less() {
+        let said: Vec<u64> = (1..=300).filter(|&n| super::worth_saying(n)).collect();
+        assert_eq!(said, [1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, 128, 256]);
+    }
 
     #[test]
     fn unset_or_other_values_leave_the_optimization_on() {
