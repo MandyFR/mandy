@@ -1090,6 +1090,7 @@
   "settings.tab.changed.other": "{n} geändert",
   "settings.tab.graphics": "Grafik",
   "settings.tab.paths": "Spiel & Ordner",
+  "settings.tab.short.upscaling": "Upscaling & FG",
   "settings.tab.upscaling": "Upscaling & Frame-Gen",
   "settings.theme.ember": "Glut",
   "settings.theme.mono": "Mono",

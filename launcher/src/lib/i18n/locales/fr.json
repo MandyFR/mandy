@@ -1090,6 +1090,7 @@
   "settings.tab.changed.other": "{n} réglages modifiés",
   "settings.tab.graphics": "Graphismes",
   "settings.tab.paths": "Jeu et dossiers",
+  "settings.tab.short.upscaling": "Upscaling et FG",
   "settings.tab.upscaling": "Upscaling et Frame Gen",
   "settings.theme.ember": "Braise",
   "settings.theme.mono": "Mono",

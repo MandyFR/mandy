@@ -1090,6 +1090,7 @@
   "settings.tab.changed.other": "Diferentes do padrão: {n}",
   "settings.tab.graphics": "Gráficos",
   "settings.tab.paths": "Jogo e pastas",
+  "settings.tab.short.upscaling": "Upscaling e FG",
   "settings.tab.upscaling": "Upscaling e Frame Gen",
   "settings.theme.ember": "Brasa",
   "settings.theme.mono": "Mono",

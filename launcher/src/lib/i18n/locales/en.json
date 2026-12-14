@@ -1090,6 +1090,7 @@
   "settings.tab.changed.other": "{n} changed from default",
   "settings.tab.graphics": "Graphics",
   "settings.tab.paths": "Game & Paths",
+  "settings.tab.short.upscaling": "Upscaling & FG",
   "settings.tab.upscaling": "Upscaling & Frame Gen",
   "settings.theme.ember": "Ember",
   "settings.theme.mono": "Mono",
