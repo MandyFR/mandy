@@ -8391,16 +8391,24 @@ impl Host {
     /// it is closed and sent.
     fn small_list(&self) -> Option<Small> {
         let finished = FINISHED.load(Ordering::Acquire);
+        let mut dropped_leases = Vec::new();
         let kept = {
             let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back.
+            // Those whose submission has finished give their allocators back
+            // (dropped outside SMALL_LISTS, as in `copy_list`: the last lease
+            // of an allocator resets it, a driver call other submitting
+            // threads would wait behind). The same pattern as `copy_list`, ours.
             for (_, lease, ..) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                *lease = None;
+                if let Some(l) = lease.take() {
+                    dropped_leases.push(l);
+                }
             }
-            pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
+            pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i))
         };
+        drop(dropped_leases);
+        // (The copies the kept list named are let go here too, not under the lock.)
         let list = match kept {
-            Some(list) => list,
+            Some((_, _, list, _held)) => list,
             None => self.closed_list(crate::allocators::DIRECT)?,
         };
         match crate::submitzones::host(|| crate::allocators::open(crate::allocators::DIRECT, &list)) {
