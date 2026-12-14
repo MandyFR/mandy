@@ -79,6 +79,29 @@
 //! of either is kept there on the console either, and they share as the
 //! title has them.
 //!
+//! **Formats kept apart** ([`kept_apart_by_format`], in both layouts).
+//! Overlapping whole on every page they share is not enough for the HDR
+//! colour textures: each copy's bytes are laid out by the host on its own
+//! terms, so where two of them cover different parts of each other the
+//! title's untouched texels of one are not the host's. Seen as a blue
+//! fringe at the shoreline (the RGBA32F texture the shoreline pass writes
+//! and reads later, and the R11G11B10 target over part of it) and as bright
+//! fringes on foliage and water. So:
+//! - a member of a format of `LEONIDA_ALIAS_OWN` (a list of DXGI format
+//!   numbers, `R11G11B10_FLOAT` (26) by default, empty for none) shares
+//!   with no other member: even a whole-page overlap destroys the last
+//!   frame's scene colour the title keeps in it. Where that leaves no heap,
+//!   the default list is dropped and the layout made again ([`lay_out`]);
+//! - in tiles, two 2D textures of different formats among R11G11B10,
+//!   RGBA16F and RGBA32F, written as targets or unordered views, share no
+//!   tile unless they cover the same title bytes, all of them;
+//! - placed, the shoreline's pair (the RGBA32F unordered view and the
+//!   R11G11B10 target and unordered view) is kept apart where it overlaps
+//!   in part.
+//!
+//! The first layout's line says at `INFO` how many pairs these rules kept
+//! apart and the heap they cost against the layout without them.
+//!
 //! **Tiles and the queues** (why no queue reaches a tile before it is
 //! mapped). A reserved copy is made on whichever thread asks for it, and
 //! its mappings wait here ([`map`]) for [`send`], which puts them on the
@@ -146,8 +169,9 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
     D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
-    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+    D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_HEAP_TIER_2, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
     D3D12_TILE_MAPPING_FLAG_NONE, D3D12_TILE_REGION_SIZE, D3D12_TILED_RESOURCE_COORDINATE, D3D12_TILED_RESOURCES_TIER_2,
     D3D12_TILED_RESOURCES_TIER_3, ID3D12Heap, ID3D12Resource,
 };
@@ -245,8 +269,14 @@ const TILED_SENT: usize = 12;
 /// the restriction and were placed instead (expected 0).
 const TILED_APART: usize = 13;
 const TILED_UNSOUND: usize = 14;
-const COUNTS: usize = 15;
+/// Pairs kept apart by format ([`kept_apart_by_format`]), and layouts made
+/// again without `LEONIDA_ALIAS_OWN`'s default list for want of a heap.
+const FORMAT_APART: usize = 15;
+const OWN_DROPPED: usize = 16;
+const COUNTS: usize = 17;
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+/// Whether a layout's line was said at `INFO` once ([`lay_out_with`]).
+static FORMAT_SAID: AtomicBool = AtomicBool::new(false);
 /// Of the layout made last: members, the bytes of a host copy each, the
 /// heaps' bytes.
 static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -328,7 +358,7 @@ pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
 /// The description of a host buffer of `size` bytes, as
 /// `Host::uav_buffer_from` makes it.
 pub(crate) fn buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
-    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    use windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
     D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -738,6 +768,172 @@ fn kept_apart(spans: &[&[Span]], shares: &mut [Vec<bool>]) -> usize {
     apart
 }
 
+/// The formats whose members share with no other (module comment, "Formats
+/// kept apart"): `LEONIDA_ALIAS_OWN`, DXGI format numbers separated by
+/// commas or spaces; not set, `R11G11B10_FLOAT` alone; set empty, none.
+/// Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later, its
+/// `AliasPolicy`; see the README's credits).
+#[derive(Clone, Debug, PartialEq)]
+struct Own {
+    formats: Vec<i32>,
+    /// The default list (the switch not set): dropped where it leaves no
+    /// heap ([`with_own_or_without`]).
+    automatic: bool,
+}
+
+impl Own {
+    fn parse(value: Option<&str>) -> Self {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT;
+        match value {
+            None => Self { formats: vec![DXGI_FORMAT_R11G11B10_FLOAT.0], automatic: true },
+            Some(text) => {
+                let formats = text.split(|c: char| c == ',' || c.is_whitespace()).filter_map(|v| v.trim().parse::<i32>().ok()).collect();
+                Self { formats, automatic: false }
+            }
+        }
+    }
+
+    fn current() -> &'static Self {
+        static OWN: std::sync::LazyLock<Own> = std::sync::LazyLock::new(|| {
+            let own = Own::parse(std::env::var("LEONIDA_ALIAS_OWN").ok().as_deref());
+            if !own.automatic {
+                tracing::info!(formats = ?own.formats, "alias pool: formats kept on their own (LEONIDA_ALIAS_OWN)");
+            }
+            own
+        });
+        &OWN
+    }
+}
+
+/// `attempt` with `own`'s formats kept on their own; where that leaves no
+/// heap, the list is the default one and a member of the range is of one of
+/// its formats (`any_own`), `attempt` again without it, rather than a copy
+/// of its own memory for every member. Adapted from skuza-oss/vodka
+/// 0585b40 (GPL-3.0-or-later, its `lay_out`).
+fn with_own_or_without<T>(own: &Own, any_own: bool, mut attempt: impl FnMut(&[i32]) -> Result<T, Why>) -> Result<T, Why> {
+    match attempt(&own.formats) {
+        Err(Why::NoHeap) if own.automatic && any_own && !own.formats.is_empty() => {
+            COUNT[OWN_DROPPED].fetch_add(1, Relaxed);
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    "alias pool: no heap with the R11G11B10 targets on their own: laid out again with them shared \
+                     (LEONIDA_ALIAS_OWN; said once, counted)"
+                );
+            });
+            attempt(&[])
+        }
+        result => result,
+    }
+}
+
+/// Whether the card has room for heaps of `bytes` with the default list of
+/// `LEONIDA_ALIAS_OWN` ([`lay_out_with`]): under the target, less the free
+/// space the streamed textures' heaps are held at. No figures: no room
+/// said, so the layout is made again without the list. Adapted from
+/// skuza-oss/vodka 0585b40 (GPL-3.0-or-later, `AliasPolicy::fits`).
+fn room_for(figures: Option<&crate::cardmem::Figures>, bytes: u64) -> bool {
+    figures.is_some_and(|f| bytes <= f.target().saturating_sub(f.used).saturating_sub(f.reserve()))
+}
+
+/// The bits of a texture's flags these rules look at.
+fn written_as(desc: &D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_FLAGS {
+    desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+}
+
+/// The shoreline's pair: the RGBA32F unordered view the shoreline pass
+/// writes and reads later, and the R11G11B10 target and unordered view the
+/// title has over part of it. Adapted from skuza-oss/vodka f66e98a
+/// (GPL-3.0-or-later, `is_shoreline_float_pair`, rison1337's #443); here
+/// the other flags of the host's description are not looked at.
+fn shoreline_pair(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT};
+    let (storage, target) = match (a.Format, b.Format) {
+        (DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT) => (a, b),
+        (DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT) => (b, a),
+        _ => return false,
+    };
+    storage.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && target.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && written_as(storage) == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        && written_as(target) == (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+}
+
+/// Whether two members of `bytes_a` and `bytes_b` title bytes, `common`
+/// of them in common, overlap in part: one has bytes the other does not
+/// cover.
+fn partly(bytes_a: u64, bytes_b: u64, common: u64) -> bool {
+    common < bytes_a || common < bytes_b
+}
+
+/// Whether `a` and `b` (description, title bytes) are kept apart as HDR
+/// textures (module comment, "Formats kept apart"). In tiles: two 2D
+/// textures of different formats among R11G11B10, RGBA16F and RGBA32F,
+/// written as targets or unordered views, unless they cover the same title
+/// bytes, all of them (adapted from skuza-oss/vodka ad61e45,
+/// GPL-3.0-or-later, `incompatible_tiled_2d_pair`, adwen-007's #729). Placed: the
+/// shoreline's pair overlapping in part ([`shoreline_pair`]; skuza-oss/vodka
+/// f66e98a, `incompatible_float_alias`). `common` is asked only where the
+/// descriptions match.
+fn hdr_apart(tiled: bool, (a, bytes_a): (&D3D12_RESOURCE_DESC, u64), (b, bytes_b): (&D3D12_RESOURCE_DESC, u64), common: impl FnOnce() -> u64) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    };
+    if !tiled {
+        return shoreline_pair(a, b) && partly(bytes_a, bytes_b, common());
+    }
+    let hdr = |d: &D3D12_RESOURCE_DESC| {
+        d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && (written_as(d) & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)).0 != 0
+            && matches!(d.Format, DXGI_FORMAT_R11G11B10_FLOAT | DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R32G32B32A32_FLOAT)
+    };
+    a.Format != b.Format && hdr(a) && hdr(b) && (bytes_a != bytes_b || common() < bytes_a)
+}
+
+/// A member as [`kept_apart_by_format`] sees it: its host description,
+/// its title bytes and its bytes on each page.
+struct Formed<'a> {
+    desc: D3D12_RESOURCE_DESC,
+    bytes: u64,
+    spans: &'a [Span],
+}
+
+/// Pairs kept apart by format, of each rule.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct FormatApart {
+    /// With a member of a format of `own` ([`Own`]).
+    own: usize,
+    /// HDR textures ([`hdr_apart`]).
+    hdr: usize,
+}
+
+/// Kept apart by format (module comment, "Formats kept apart"), in the
+/// layout in tiles (`tiled`) or placed: every pair `shares` lets share
+/// where one member is of a format of `own`, or that [`hdr_apart`] keeps
+/// apart. `shares` then says the two share nothing. How many pairs of each.
+fn kept_apart_by_format(members: &[Formed], own: &[i32], tiled: bool, shares: &mut [Vec<bool>]) -> FormatApart {
+    let mut apart = FormatApart::default();
+    let alone: Vec<bool> = members.iter().map(|m| own.contains(&m.desc.Format.0)).collect();
+    for i in 0..members.len() {
+        for j in i + 1..members.len() {
+            if !shares[i][j] {
+                continue;
+            }
+            let (a, b) = (&members[i], &members[j]);
+            if alone[i] || alone[j] {
+                apart.own += 1;
+            } else if hdr_apart(tiled, (&a.desc, a.bytes), (&b.desc, b.bytes), || common_bytes(a.spans, b.spans)) {
+                apart.hdr += 1;
+            } else {
+                continue;
+            }
+            shares[i][j] = false;
+            shares[j][i] = false;
+        }
+    }
+    apart
+}
+
 /// Which heap a resource of `desc` goes in on a host whose heaps hold one
 /// kind: targets, other textures, buffers.
 fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
@@ -751,8 +947,27 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
 }
 
 /// The layout of reservation `range`, the pool's `placement`th, for
-/// `members` (module comment).
+/// `members` (module comment), with `LEONIDA_ALIAS_OWN`'s formats kept on
+/// their own, or without its default list where that leaves no heap
+/// ([`with_own_or_without`]).
 fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
+    let own = Own::current();
+    let any_own = members.range(range.0..range.1).any(|(_, m)| own.formats.contains(&m.desc.Format.0));
+    with_own_or_without(own, any_own, |formats| {
+        lay_out_with(members, range, placement, formats, own.automatic && !formats.is_empty())
+    })
+}
+
+/// [`lay_out`] with the members of the formats `own` kept on their own;
+/// with `room_asked` (the default list), refused ([`Why::NoHeap`]) where
+/// the card has no room for its heaps ([`room_for`]).
+fn lay_out_with(
+    members: &BTreeMap<usize, Member>,
+    range: (usize, usize),
+    placement: u64,
+    own: &[i32],
+    room_asked: bool,
+) -> Result<Layout, Why> {
     let host = crate::host::host().ok_or(Why::NoHeap)?;
     let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Why::Busy)?;
     // (The pages come in address order.)
@@ -763,6 +978,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     struct One {
         address: usize,
         desc: D3D12_RESOURCE_DESC,
+        /// Its title bytes.
+        bytes: u64,
         size: u64,
         alignment: u64,
         heap: usize,
@@ -840,6 +1057,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         ones.push(One {
             address,
             desc: m.desc,
+            bytes: (m.end - address) as u64,
             size,
             alignment,
             heap: if one_heap { 0 } else { kind(&m.desc) },
@@ -858,7 +1076,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     }
     // In tiles, a pair that overlaps only in part on a page it shares is
     // kept apart ([`kept_apart`]): no heap tile in common. (The placed
-    // layout is left as it was: its image is the reference.) With
+    // layout is left as it was by this rule: its image is the reference;
+    // the format rules below hold in both.) With
     // `LEONIDA_CARD_TIMES` the layout is made without the rule too, for
     // what it costs.
     let as_title = (tiled && crate::cardzones::times()).then(|| shares.clone());
@@ -869,6 +1088,19 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         0
     };
     COUNT[TILED_APART].fetch_add(apart as u64, Relaxed);
+    // Then by format, in both layouts ([`kept_apart_by_format`]). The first
+    // layout's line says what that costs (and each one's with
+    // `LEONIDA_CARD_TIMES`): the layout is made without it too.
+    let first_line = !FORMAT_SAID.load(Relaxed);
+    let by_format = first_line || crate::cardzones::times();
+    let without_format = by_format.then(|| shares.clone());
+    let format_apart = {
+        let formed: Vec<Formed> = ones.iter().map(|o| Formed { desc: o.desc, bytes: o.bytes, spans: &o.spans }).collect();
+        kept_apart_by_format(&formed, own, tiled, &mut shares)
+    };
+    COUNT[FORMAT_APART].fetch_add((format_apart.own + format_apart.hdr) as u64, Relaxed);
+    // Heap bytes the format rules cost (`by_format`).
+    let mut format_cost: Option<i64> = None;
     let heaps_n = if one_heap { 1 } else { 3 };
     let mut offsets = vec![0u64; ones.len()];
     // Each heap's top and alignment.
@@ -894,8 +1126,14 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         // tile under two members that do not share would show one's bytes
         // scrambled by the other's writes: the placed layout instead.
         if tiles::sound(&input, &shares, &laid) {
+            let without_top = without_format.as_ref().map(|without| tiles::lay_out(&input, without).top);
+            if let Some(without_top) = without_top {
+                format_cost = Some((i64::from(laid.top) - i64::from(without_top)) * PAGE as i64);
+            }
             if let Some(as_title) = &as_title {
-                apart_cost = Some(i64::from(laid.top) - i64::from(tiles::lay_out(&input, as_title).top));
+                // The rule's own cost: before the format rules.
+                let before = without_top.unwrap_or(laid.top);
+                apart_cost = Some(i64::from(before) - i64::from(tiles::lay_out(&input, as_title).top));
             }
             Some((input, laid))
         } else {
@@ -936,6 +1174,24 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         let blocks: Vec<Block> =
             ones.iter().map(|o| Block { address: o.address, size: o.size, alignment: o.alignment, heap: o.heap }).collect();
         (offsets, tops) = pack_placed(&blocks, &shares, heaps_n);
+        if let Some(without) = &without_format {
+            let bytes = |tops: &[(u64, u64)]| tops.iter().map(|&(top, alignment)| heap_bytes(top, alignment) as i64).sum::<i64>();
+            format_cost = Some(bytes(&tops) - bytes(&pack_placed(&blocks, without, heaps_n).1));
+        }
+    }
+    // With the default list and a member of its formats: only where the
+    // card has room for the heaps, else made again without it.
+    if room_asked && ones.iter().any(|o| own.contains(&o.desc.Format.0)) {
+        let bytes: u64 = tops.iter().map(|&(top, alignment)| heap_bytes(top, alignment)).sum();
+        let figures = crate::cardmem::figures();
+        if !room_for(figures.as_ref(), bytes) {
+            tracing::info!(
+                bytes,
+                ?figures,
+                "alias pool: no room on the card for the layout with the R11G11B10 targets on their own (LEONIDA_ALIAS_OWN)"
+            );
+            return Err(Why::NoHeap);
+        }
     }
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
         [D3D12_HEAP_FLAG_NONE; 3]
@@ -1006,9 +1262,21 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             tiles * (PAGE as i64 >> 10)
         ),
     };
+    // By format: the pairs, and the heap they cost where it was measured.
+    let format_text = format!(
+        "; by format, {} pairs with a member kept on its own (LEONIDA_ALIAS_OWN {:?}) and {} pairs of HDR textures \
+         overlapping in part kept apart{}",
+        format_apart.own,
+        own,
+        format_apart.hdr,
+        match format_cost {
+            Some(bytes) => format!(", {:.1} MiB of heap for them", bytes as f64 / f64::from(1 << 20)),
+            None => String::new(),
+        },
+    );
     let text = format!(
         "alias pool: {:#x}+{:#x} laid out on the host in {}: {}; {} members of {} with pages under them ({} placed \
-         whole), in {} heap(s), members overlapping only where the title has them share a page{apart_text}",
+         whole), in {} heap(s), members overlapping only where the title has them share a page{apart_text}{format_text}",
         range.0,
         range.1 - range.0,
         if tiled { "64 KiB tiles" } else { "placed resources" },
@@ -1020,6 +1288,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     );
     if crate::cardzones::times() {
         tracing::info!("{text} (LEONIDA_CARD_TIMES)");
+    } else if first_line && !FORMAT_SAID.swap(true, Relaxed) {
+        tracing::info!("{text} (the first layout's, said once)");
     } else {
         tracing::debug!("{text}");
     }
@@ -1196,12 +1466,15 @@ pub(crate) fn report() {
     let (used, heap) = tiles_in_use();
     tracing::debug!(
         "alias pool in tiles (LEONIDA_ALIAS_TILED): copies whose mappings were queued {}, sent {}, made on their own \
-         instead {} (expected 0); pairs kept apart {}; layouts placed instead for a tile under members that do not \
+         instead {} (expected 0); pairs kept apart {}, by format {} (layouts made again without LEONIDA_ALIAS_OWN's \
+         default list for want of a heap {}); layouts placed instead for a tile under members that do not \
          share {} (expected 0); heap tiles under live copies {} MiB of {} MiB",
         c[TILED_MAPPED],
         c[TILED_SENT],
         c[TILED_REFUSED],
         c[TILED_APART],
+        c[FORMAT_APART],
+        c[OWN_DROPPED],
         c[TILED_UNSOUND],
         (used * PAGE as u64) >> 20,
         (heap * PAGE as u64) >> 20,
@@ -2102,5 +2375,206 @@ mod tile_tests {
         // those sizes fits.
         let (size, _) = largest(&[Some((10 * T + 1, T)), Some((12 * T, T))]);
         assert!(size.div_ceil(T) >= 12);
+    }
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::tiles::{Member, lay_out, sound};
+    use super::{
+        Block, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, FormatApart, Formed, Own,
+        Span, Why, in_part, kept_apart_by_format, pack_placed, room_for, with_own_or_without,
+    };
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_NONE;
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_R32G32B32A32_FLOAT,
+    };
+
+    const P: usize = 64 << 10;
+
+    fn page(n: usize) -> [usize; 2] {
+        [7, n]
+    }
+
+    fn full(pages: &[usize]) -> Vec<Span> {
+        pages.iter().map(|&n| (page(n), 0, P)).collect()
+    }
+
+    fn texture(format: DXGI_FORMAT, target: bool) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: format,
+            Flags: if target {
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+            } else {
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+            },
+            ..Default::default()
+        }
+    }
+
+    fn formed<'a>(desc: D3D12_RESOURCE_DESC, spans: &'a [Span]) -> Formed<'a> {
+        let bytes = spans.iter().map(|s| (s.2 - s.1) as u64).sum();
+        Formed { desc, bytes, spans }
+    }
+
+    fn sharing(n: usize) -> Vec<Vec<bool>> {
+        (0..n).map(|i| (0..n).map(|j| i != j).collect()).collect()
+    }
+
+    #[test]
+    fn the_shoreline_pair_overlapping_in_part_is_kept_apart_in_tiles_and_placed() {
+        // The RGBA32F texture over pages 1-4, the R11G11B10 target over
+        // pages 3 and 4 whole: whole on every page they share, so the rule
+        // by page lets them share; in part as textures.
+        let storage = full(&[1, 2, 3, 4]);
+        let target = full(&[3, 4]);
+        assert!(!in_part(&storage, &target));
+        let members = [
+            formed(texture(DXGI_FORMAT_R32G32B32A32_FLOAT, false), &storage),
+            formed(texture(DXGI_FORMAT_R11G11B10_FLOAT, true), &target),
+        ];
+        for tiled in [true, false] {
+            let mut shares = sharing(2);
+            // With no format kept on its own: the HDR rule alone.
+            assert_eq!(kept_apart_by_format(&members, &[], tiled, &mut shares), FormatApart { own: 0, hdr: 1 }, "tiled {tiled}");
+            assert!(!shares[0][1] && !shares[1][0]);
+            if tiled {
+                let input = [
+                    Member { tiles: 4, align: 1, whole: false, pages: [1, 2, 3, 4].map(page).to_vec() },
+                    Member { tiles: 2, align: 1, whole: false, pages: [3, 4].map(page).to_vec() },
+                ];
+                let laid = lay_out(&input, &shares);
+                assert!(sound(&input, &shares, &laid));
+                let (a, b) = (laid.maps[0].as_ref().unwrap(), laid.maps[1].as_ref().unwrap());
+                assert!(b.iter().all(|t| !a.contains(t)), "{a:?} {b:?}");
+                assert_eq!(laid.top, 6);
+            } else {
+                let p = P as u64;
+                let blocks = [
+                    Block { address: P, size: 4 * p, alignment: p, heap: 0 },
+                    Block { address: 3 * P, size: 2 * p, alignment: p, heap: 0 },
+                ];
+                let (offsets, tops) = pack_placed(&blocks, &shares, 1);
+                assert!(offsets[1] >= offsets[0] + 4 * p || offsets[1] + 2 * p <= offsets[0], "{offsets:?}");
+                assert_eq!(tops[0].0, 6 * p);
+            }
+        }
+        // Over the same bytes, all of them: they share as the title has them.
+        let same = full(&[1, 2, 3, 4]);
+        let whole = [members[0].clone_with(&storage), formed(texture(DXGI_FORMAT_R11G11B10_FLOAT, true), &same)];
+        for tiled in [true, false] {
+            let mut shares = sharing(2);
+            assert_eq!(kept_apart_by_format(&whole, &[], tiled, &mut shares), FormatApart::default());
+            assert!(shares[0][1]);
+        }
+    }
+
+    impl Formed<'_> {
+        fn clone_with<'b>(&self, spans: &'b [Span]) -> Formed<'b> {
+            Formed { desc: self.desc, bytes: self.bytes, spans }
+        }
+    }
+
+    #[test]
+    fn in_tiles_hdr_textures_of_different_formats_overlapping_in_part_share_no_tile() {
+        let big = full(&[1, 2, 3, 4]);
+        let small = full(&[2]);
+        let hdr16 = texture(DXGI_FORMAT_R16G16B16A16_FLOAT, true);
+        let hdr32 = texture(DXGI_FORMAT_R32G32B32A32_FLOAT, false);
+        let mut shares = sharing(2);
+        let pair = [formed(hdr16, &big), formed(hdr32, &small)];
+        assert_eq!(kept_apart_by_format(&pair, &[], true, &mut shares).hdr, 1);
+        // Placed, only the shoreline's pair is.
+        let mut shares = sharing(2);
+        assert_eq!(kept_apart_by_format(&pair, &[], false, &mut shares), FormatApart::default());
+        // The same format, a colour format, a texture only read or a 3D
+        // one: left as the pages have them.
+        let rgba8 = texture(DXGI_FORMAT_R8G8B8A8_UNORM, true);
+        let read = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..hdr32 };
+        let volume = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..hdr32 };
+        for other in [hdr16, rgba8, read, volume] {
+            let mut shares = sharing(2);
+            let pair = [formed(hdr16, &big), formed(other, &small)];
+            assert_eq!(kept_apart_by_format(&pair, &[], true, &mut shares), FormatApart::default());
+            assert!(shares[0][1]);
+        }
+    }
+
+    #[test]
+    fn a_member_of_a_format_kept_on_its_own_shares_with_none() {
+        let own = Own::parse(None);
+        assert_eq!(own, Own { formats: vec![DXGI_FORMAT_R11G11B10_FLOAT.0], automatic: true });
+        // An R11G11B10 target over the same bytes as a colour target and a
+        // buffer-like member on one of its pages: apart from both, even
+        // overlapping whole; the two others still share.
+        let a = full(&[1, 2]);
+        let b = full(&[1, 2]);
+        let c = full(&[2]);
+        let members = [
+            formed(texture(DXGI_FORMAT_R11G11B10_FLOAT, true), &a),
+            formed(texture(DXGI_FORMAT_R8G8B8A8_UNORM, true), &b),
+            formed(D3D12_RESOURCE_DESC::default(), &c),
+        ];
+        for tiled in [true, false] {
+            let mut shares = sharing(3);
+            assert_eq!(kept_apart_by_format(&members, &own.formats, tiled, &mut shares), FormatApart { own: 2, hdr: 0 });
+            assert!(!shares[0][1] && !shares[0][2] && !shares[1][0] && !shares[2][0]);
+            assert!(shares[1][2] && shares[2][1]);
+        }
+    }
+
+    #[test]
+    fn an_empty_list_keeps_no_format_on_its_own() {
+        let none = Own::parse(Some(""));
+        assert_eq!(none, Own { formats: Vec::new(), automatic: false });
+        assert_eq!(Own::parse(Some(" 26, 10 2 x")).formats, vec![26, 10, 2]);
+        assert!(!Own::parse(Some("26")).automatic);
+        let a = full(&[1, 2]);
+        let b = full(&[1, 2]);
+        let members = [formed(texture(DXGI_FORMAT_R11G11B10_FLOAT, true), &a), formed(texture(DXGI_FORMAT_R8G8B8A8_UNORM, true), &b)];
+        let mut shares = sharing(2);
+        assert_eq!(kept_apart_by_format(&members, &none.formats, true, &mut shares), FormatApart::default());
+        assert!(shares[0][1] && shares[1][0]);
+    }
+
+    #[test]
+    fn with_no_heap_the_default_list_is_dropped_and_the_layout_made_again() {
+        // A heap only without formats on their own.
+        fn attempt(tried: &mut Vec<Vec<i32>>) -> impl FnMut(&[i32]) -> Result<usize, Why> + '_ {
+            move |formats: &[i32]| {
+                tried.push(formats.to_vec());
+                if formats.is_empty() { Ok(7) } else { Err(Why::NoHeap) }
+            }
+        }
+        let mut tried = Vec::new();
+        assert!(matches!(with_own_or_without(&Own::parse(None), true, attempt(&mut tried)), Ok(7)));
+        assert_eq!(tried, vec![vec![26], vec![]]);
+        // Asked for by name, or no member of those formats: not again.
+        let mut tried = Vec::new();
+        assert!(matches!(with_own_or_without(&Own::parse(Some("26")), true, attempt(&mut tried)), Err(Why::NoHeap)));
+        assert_eq!(tried.len(), 1);
+        let mut tried = Vec::new();
+        assert!(matches!(with_own_or_without(&Own::parse(None), false, attempt(&mut tried)), Err(Why::NoHeap)));
+        assert_eq!(tried.len(), 1);
+        // A layout put off (busy) is not made again here.
+        let mut calls = 0;
+        let busy = with_own_or_without(&Own::parse(None), true, |_| -> Result<(), Why> {
+            calls += 1;
+            Err(Why::Busy)
+        });
+        assert!(matches!(busy, Err(Why::Busy)));
+        assert_eq!(calls, 1);
+        // No room on the card for the heaps: as no heap (`lay_out_with`).
+        let f = crate::cardmem::Figures { budget: 8 << 30, unplanned: 8 << 30, system: 8 << 30, margin: 0, used: 6 << 30 };
+        assert!(room_for(Some(&f), 256 << 20));
+        assert!(!room_for(Some(&f), 2 << 30));
+        assert!(!room_for(None, 1));
+        // A layout made at once: once.
+        let mut tried = Vec::new();
+        assert!(matches!(with_own_or_without(&Own::parse(Some("")), true, attempt(&mut tried)), Ok(7)));
+        assert_eq!(tried, vec![Vec::<i32>::new()]);
     }
 }

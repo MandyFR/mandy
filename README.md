@@ -374,6 +374,13 @@ players who tested it and sent us their reports, and to the projects listed belo
   (`keeps_shown`, `LEONIDA_MIPS_KEEP_COMPLETE`, `crates/leonida-gpu/src/mips.rs`).
   The submission passing its turn to trim the kept mip textures while their lock is held, after its #947
   (`trim_store_for_submission`, `LEONIDA_MIPS_TRIM_TRY`, `crates/leonida-gpu/src/mips.rs`).
+  while the card is past its target, the switch and the log line. Its `f66e98a` (v0.6.0), `ad61e45` (v0.7.0) and
+  `0585b40` (v0.7.1), GPL-3.0-or-later, are the source of the alias pool's formats kept apart (`LEONIDA_ALIAS_OWN`,
+  on by default since 2.0.5, `crates/leonida-gpu/src/poolheap.rs`): the shoreline's RGBA32F and R11G11B10 pair kept
+  apart where it overlaps in part (rison1337, its #443), the HDR textures of different formats kept apart in tiles
+  (adwen-007, its #729), and the R11G11B10 targets on their own with the layout made again without them where
+  that leaves no heap (its `AliasPolicy`, after clancy-larp `adae0edb`). Written here: the rules over our page
+  spans and `shares`, the log line with the heap they cost, and the tests.
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a
