@@ -332,10 +332,10 @@ assets, generated shaders, or logs and screenshots that quote them to issues or 
   has made it, not waited for (shadow, full-screen and compute passes still wait; `LEONIDA_WAIT_PIPELINES=1`
   waits for all), and of the queueing of the title's creations (`created`, here in play only,
   `LEONIDA_PIPELINE_QUEUE_IN_PLAY`). Written here: the colour write mask, the render-size test, the in-play
-  test by the game's tick and the counts of objects drawn late. Its `a89d025` (GPL-3.0) is the source of the
+  test by the game's tick and the counts of objects drawn late. Its `a89d025` (GPL-3.0-or-later) is the source of the
   in-play cap on the pipeline workers, a sixth of the logical processors from 1 to 3
   (`in_world_worker_cap`, `Work::for_worker`, `LEONIDA_IN_GAME_PIPELINE_WORKERS`; here the cap holds only for
-  the pipelines no draw asks for), and its `aa9281b` (GPL-3.0) of the workers' priority, normal while the game
+  the pipelines no draw asks for), and its `aa9281b` (GPL-3.0-or-later) of the workers' priority, normal while the game
   loads and below normal in play, and of their placement on a hybrid processor's efficiency cores in play
   (`sync_worker_priority`, `spare_cores`, `LEONIDA_PIPELINE_ECORES`) (`crates/leonida-gpu/src/pipeline/make.rs`,
   `crates/leonida-hle/src/modules/placement.rs`).
