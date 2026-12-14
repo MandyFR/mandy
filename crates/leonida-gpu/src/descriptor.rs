@@ -1343,6 +1343,12 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     if crate::perf_flags::descriptor_read_park() {
         return read_parking::<N>(handle, stripe_in(handle, true));
     }
+    read_spinning::<N>(handle)
+}
+
+/// [`read_record`] with `LEONIDA_DESCRIPTOR_READ_PARK=0`: 64 stripes,
+/// [`READ_SPINS`] spins on a write under way, then 1 ms sleeps.
+fn read_spinning<const N: usize>(handle: u64) -> [u32; N] {
     #[cfg(test)]
     use read_tests::{read_words, sleep, spin_loop};
     #[cfg(not(test))]
