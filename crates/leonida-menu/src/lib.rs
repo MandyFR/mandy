@@ -51,7 +51,8 @@ pub mod tree;
 pub mod vehicles;
 
 pub use app::{
-    App, Frame, VISIBLE, enabled, frame, is_open, pad_taken, pad_toggle, pad_toggles, preview, scale_for, set_height,
-    set_settings_pad, set_trainer, start, system_fonts, withheld_key, withheld_pad,
+    App, Frame, VISIBLE, enabled, frame, host_pad_buttons, is_open, pad_taken, pad_toggle,
+    pad_toggles, preview, scale_for, set_height, set_host_pad_buttons, set_settings_pad,
+    set_trainer, start, system_fonts, withheld_key, withheld_pad,
 };
 pub use knobs::{DRAW, LUA_DRAW, SHOT, work};

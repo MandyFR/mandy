@@ -895,6 +895,7 @@ mod dialog_cap_tests {
         const LB: u32 = 0x400;
         const RB: u32 = 0x800;
         const VIEW: u32 = 0x2;
+        const MENU: u32 = 0x1;
         const BUMPERS_VIEW: u32 = LB | RB | VIEW;
         install(Menu::default());
         input_with_state(TOGGLE | PREV_PAGE | NEXT_PAGE, BUMPERS_VIEW, &[]);
@@ -920,7 +921,7 @@ mod dialog_cap_tests {
         // A held for a sprint while the chord opens it: once the chord is
         // let go, the menu answers though A is still down.
         install(Menu::default());
-        input_with_state(TOGGLE | CONFIRM, VIEW | 0x1 | 0x4, &[]);
+        input_with_state(TOGGLE | CONFIRM, VIEW | MENU | 0x4, &[]);
         input_with_state(CONFIRM, 0x4, &[]);
         let s = take_state();
         assert!(
@@ -931,7 +932,7 @@ mod dialog_cap_tests {
         // are let go, LB still down holds nothing up and is no press, and a
         // fresh LB turns the page back.
         install(Menu::default());
-        input_with_state(TOGGLE | PREV_PAGE, LB | VIEW | 0x1, &[]);
+        input_with_state(TOGGLE | PREV_PAGE, LB | VIEW | MENU, &[]);
         input_with_state(PREV_PAGE, LB, &[]);
         let s = take_state();
         assert!(s.menu.open && s.menu.opened_with.is_none(), "LB does not hold it up");

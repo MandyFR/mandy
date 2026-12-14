@@ -177,11 +177,12 @@ Five pages, in the order of the top bar:
 
 ### In the game
 
-- **F1** (or on a pad View + Menu, or LB + RB + View; Create + Options or L1 + R1 + Create on a PlayStation pad): the
-  settings menu, over the game. Its *Keys* tab lists every key, and a key is changed there.
+- **F1** (or on a pad View + Menu, or LB + RB + View; on a PlayStation pad Create + Options, or L1 + R1 + Create, Create
+  being Share on a DualShock 4): the settings menu, over the game. Its *Keys* tab lists every key, and a key is changed
+  there.
 - **F3**: the frame rate, then the full panel (frame times, memory, the upscaler and frame generation in use), then
   nothing.
-- **F4** (or on a pad LB + RB held, then Menu held about 0.4 s; L1 + R1, then Options on a PlayStation pad):
+- **F4** (or on a pad LB + RB held, then Menu held about 0.4 s; L1 + R1, then Options held on a PlayStation pad):
   the trainer menu, single player only ([docs/mod-menu.md](docs/mod-menu.md)). A short press of Menu stays the
   game's pause. It is off by default: turn on *Trainer menu (F4)* in F1 (*HUD and stats*) or in the launcher
   (*Game & Paths*).
