@@ -1757,6 +1757,51 @@ fn build_write_size(flags: u32, full: u64, standing: Option<u64>, capacity: u64)
     (size <= capacity).then_some(size)
 }
 
+/// Updates made full builds ([`C_UPDATE_WITHOUT`]: no structure to update, or one built with
+/// other flags or geometry) and builds and copies refused as larger than their range
+/// ([`C_LARGER`]) that the diagnostics report took from `C` (it zeroes them at each report; a
+/// release build has no report and leaves them in `C`); the totals [`refusals_line`] said last,
+/// and when.
+static REFUSALS_TOTAL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static REFUSALS_SAID: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static REFUSALS_SAID_MS: AtomicU64 = AtomicU64::new(0);
+/// The least time between two of [`refusals_line`]'s lines.
+const REFUSALS_EVERY_MS: u64 = 60_000;
+
+/// Whether [`refusals_line`] says the counts: they moved since its last line, and that line
+/// (`said`, 0 for none) is [`REFUSALS_EVERY_MS`] old or more.
+fn refusals_due(moved: bool, said: u64, now: u64) -> bool {
+    moved && (said == 0 || now.saturating_sub(said) >= REFUSALS_EVERY_MS)
+}
+
+/// An INFO line in every build, from the periodic line (`crate::host`; the ray tracing report
+/// is DEBUG and in diagnostics builds only): the updates made full builds and the builds and
+/// copies refused as larger than their range, since the start, what `LEONIDA_RT_WRITE_RECHECK`
+/// refuses among the second. At most once a minute, and only when one of them moved.
+pub(crate) fn refusals_line() {
+    let totals = [
+        REFUSALS_TOTAL[0].load(Ordering::Relaxed) + C[C_UPDATE_WITHOUT].load(Ordering::Relaxed),
+        REFUSALS_TOTAL[1].load(Ordering::Relaxed) + C[C_LARGER].load(Ordering::Relaxed),
+    ];
+    let moved = (0..2).any(|i| REFUSALS_SAID[i].load(Ordering::Relaxed) != totals[i]);
+    let now = crate::host::now_ms();
+    if !refusals_due(moved, REFUSALS_SAID_MS.load(Ordering::Relaxed), now) {
+        return;
+    }
+    REFUSALS_SAID_MS.store(now.max(1), Ordering::Relaxed);
+    for (said, total) in REFUSALS_SAID.iter().zip(totals) {
+        said.store(total, Ordering::Relaxed);
+    }
+    tracing::info!(
+        updates_made_full_builds = totals[0],
+        larger_than_their_range = totals[1],
+        committed_block_rechecks = WRITE_RECHECK_REFUSED.load(Ordering::Relaxed),
+        "host ray tracing, since the start: updates made full builds (no structure to update, or other \
+         flags or geometry), builds and copies refused as larger than the range the title gave them \
+         (LEONIDA_RT_WRITE_RECHECK)"
+    );
+}
+
 /// Builds refused at their recording by [`build_write_size`] in a committed block (no span),
 /// where nothing checked them before: since the start.
 static WRITE_RECHECK_REFUSED: AtomicU64 = AtomicU64::new(0);
@@ -5117,6 +5162,9 @@ pub(crate) fn report(frames: f64) {
     let pc: Vec<Vec<u64>> = P.iter().map(|p| p.iter().map(|v| v.swap(0, Ordering::Relaxed)).collect()).collect();
     let declared = std::mem::take(&mut *DECLARED.lock().unwrap_or_else(|e| e.into_inner()));
     let per = |i: usize| c[i] as f64 / frames;
+    // (the counts this report took from `C`, for [`refusals_line`]'s totals)
+    REFUSALS_TOTAL[0].fetch_add(c[C_UPDATE_WITHOUT], Ordering::Relaxed);
+    REFUSALS_TOTAL[1].fetch_add(c[C_LARGER], Ordering::Relaxed);
     let tier = TIER.load(Ordering::Relaxed);
     let Some(ready) = made() else {
         tracing::debug!(
@@ -5719,7 +5767,18 @@ mod counts_tests {
 
 #[cfg(test)]
 mod write_recheck_tests {
-    use super::{PERFORM_UPDATE, build_write_size};
+    use super::{PERFORM_UPDATE, REFUSALS_EVERY_MS, build_write_size, refusals_due};
+
+    #[test]
+    fn the_refusals_line_is_said_when_they_moved_at_most_once_a_minute() {
+        // Nothing moved: no line, even a long time after.
+        assert!(!refusals_due(false, 0, 5_000));
+        assert!(!refusals_due(false, 1_000, 1_000 + 10 * REFUSALS_EVERY_MS));
+        // The first that moved is said, then not before a minute.
+        assert!(refusals_due(true, 0, 5_000));
+        assert!(!refusals_due(true, 5_000, 5_000 + REFUSALS_EVERY_MS - 1));
+        assert!(refusals_due(true, 5_000, 5_000 + REFUSALS_EVERY_MS));
+    }
 
     // Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later).
     #[test]

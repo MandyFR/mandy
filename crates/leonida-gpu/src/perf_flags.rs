@@ -360,7 +360,7 @@ mod tests {
     /// process left them unset or set to `0`).
     #[test]
     fn the_measured_switches_follow_their_variable() {
-        let flags: [(&str, fn() -> bool); 8] = [
+        let flags: [(&str, fn() -> bool); 12] = [
             ("LEONIDA_STREAM_BUDGET_ELASTIC", super::stream_budget_elastic),
             ("LEONIDA_TEXHEAP_NARROW_SEARCH", super::texheap_narrow_search),
             ("LEONIDA_TEXHEAP_INFO_CACHE", super::texheap_info_cache),
@@ -369,6 +369,10 @@ mod tests {
             ("LEONIDA_SHADOW_SLABS", super::shadow_slabs),
             ("LEONIDA_SHADOW_SLAB_REUSE", super::shadow_slab_reuse),
             ("LEONIDA_DESCRIPTOR_READ_PARK", super::descriptor_read_park),
+            ("LEONIDA_RT_WRITE_RECHECK", super::rt_write_recheck),
+            ("LEONIDA_HEAP_RETRY", super::heap_retry),
+            ("LEONIDA_MIPS_KEEP_COMPLETE", super::mips_keep_complete),
+            ("LEONIDA_MIPS_TRIM_TRY", super::mips_trim_try),
         ];
         for (var, flag) in flags {
             let (on, _) = super::default_on(var);
