@@ -364,12 +364,13 @@ players who tested it and sent us their reports, and to the projects listed belo
   the 300 calm frames before a step down, the floor at the pool's use, the textures' heaps' room and the check again
   under the title's lock. Written here: the bounds (the automatic third up to the title's own budget), the step down
   while the card is past its target, the switch and the log line. Its `f66e98a` (v0.6.0), `ad61e45` (v0.7.0) and
-  `0585b40` (v0.7.1), GPL-3.0-or-later, are the source of the alias pool's formats kept apart (`LEONIDA_ALIAS_OWN`,
-  on by default since 2.0.5, `crates/leonida-gpu/src/poolheap.rs`): the shoreline's RGBA32F and R11G11B10 pair kept
-  apart where it overlaps in part (rison1337, its #443), the HDR textures of different formats kept apart in tiles
-  (adwen-007, its #729), and the R11G11B10 targets on their own with the layout made again without them where
-  that leaves no heap (its `AliasPolicy`, after clancy-larp `adae0edb`). Written here: the rules over our page
-  spans and `shares`, the log line with the heap they cost, and the tests.
+  `0585b40` (v0.7.1), GPL-3.0-or-later, are the source of the alias pool's formats kept apart (on by default since
+  2.0.5, `crates/leonida-gpu/src/poolheap.rs`): the shoreline's RGBA32F and R11G11B10 pair kept apart where it
+  overlaps in part (rison1337, its #443), the HDR textures of different formats kept apart in tiles (adwen-007, its
+  #729), and the formats kept on their own (`LEONIDA_ALIAS_OWN`, off by default here) with the layout made again
+  without them where that leaves no heap or no room (its `AliasPolicy`, after clancy-larp `adae0edb`). Written here:
+  the rules over our page spans and `shares`, the room check on what the list costs, the log line with each rule's
+  heap, and the tests.
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a
