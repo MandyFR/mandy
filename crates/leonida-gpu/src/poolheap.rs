@@ -48,7 +48,7 @@
 //! Sharing is for a card that has no room for a host copy each
 //! (`crate::cardmem::share_pool`); with room, nothing here is used.
 //!
-//! **Tiles** (`LEONIDA_ALIAS_TILED=1`, off by default). A placed resource
+//! **Tiles** (`LEONIDA_ALIAS_TILED`, on by default; `0` turns it off). A placed resource
 //! is one range of its heap, so the packing above holds more than the
 //! title's pages: two members that share one page overlap over the whole
 //! of the smaller, and one that shares a page with two members that do not
@@ -395,11 +395,16 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
     })
 }
 
-/// Whether the pool is laid out in tiles where the host can
-/// (`LEONIDA_ALIAS_TILED`, off by default; module comment, "Tiles").
-fn tiled_asked() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| leonida_core::switch::on("LEONIDA_ALIAS_TILED"))
+/// Whether the pool is laid out in tiles where the host can, and whether
+/// `LEONIDA_ALIAS_TILED` was set (on by default, `0` turns it off; module
+/// comment, "Tiles"). Said once, with whether it is the default.
+fn tiled_asked() -> (bool, bool) {
+    static ON: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let (on, set) = crate::perf_flags::default_on("LEONIDA_ALIAS_TILED");
+        tracing::info!(on, source = crate::perf_flags::source(set), "perf: alias pool in 64 KiB tiles (LEONIDA_ALIAS_TILED)");
+        (on, set)
+    })
 }
 
 /// Whether this host lays the pool out in tiles: asked for, one heap for
@@ -410,7 +415,8 @@ fn tiled_asked() -> bool {
 /// not under Wine (vkd3d's sparse binding; see `crate::sparse`). Said once,
 /// with why not.
 fn tiled_host(host: &crate::host::Host, options: &D3D12_FEATURE_DATA_D3D12_OPTIONS, one_heap: bool) -> bool {
-    if !tiled_asked() {
+    let (asked, set) = tiled_asked();
+    if !asked {
         return false;
     }
     let nvidia = host.is_discrete_nvidia();
@@ -431,6 +437,8 @@ fn tiled_host(host: &crate::host::Host, options: &D3D12_FEATURE_DATA_D3D12_OPTIO
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| match why_not {
         None => tracing::info!(tier, "alias pool: laid out in 64 KiB tiles (LEONIDA_ALIAS_TILED)"),
+        // On by default, a host that cannot is no surprise: said at info.
+        Some(why) if !set => tracing::info!(tier, "alias pool: placed resources kept, not tiles: {why}"),
         Some(why) => tracing::warn!(tier, "alias pool: LEONIDA_ALIAS_TILED asked, placed resources kept: {why}"),
     });
     why_not.is_none()

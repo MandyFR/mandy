@@ -32,6 +32,42 @@ fn env_asked(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     })
 }
 
+/// As [`env_bool`], for an optimization measured useful and on by default
+/// that `0`, `off`, `false` or `no` turns off. The line says whether its
+/// state is the default or was set.
+fn env_default_on(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+    *cell.get_or_init(|| {
+        let (on, set) = default_on(var);
+        tracing::info!(on, source = source(set), "perf: {label} ({var})");
+        on
+    })
+}
+
+/// A switch that is on by default, read from the environment: whether it is
+/// on, and whether the variable was set (not unset nor empty). Read again at
+/// each call: a caller caches it.
+pub(crate) fn default_on(var: &str) -> (bool, bool) {
+    default_on_value(std::env::var_os(var).as_deref())
+}
+
+/// What the log line says of a switch's state: `default` or `set`.
+pub(crate) fn source(set: bool) -> &'static str {
+    if set { "set" } else { "default" }
+}
+
+/// [`default_on`] of a value already read: unset or empty (spaces aside)
+/// is the default, on; `0`, `off`, `false` or `no` turn it off; anything
+/// else leaves it on.
+fn default_on_value(value: Option<&std::ffi::OsStr>) -> (bool, bool) {
+    let Some(raw) = value else { return (true, false) };
+    let said = raw.to_string_lossy();
+    let said = said.trim();
+    if said.is_empty() {
+        return (true, false);
+    }
+    (!["0", "off", "false", "no"].iter().any(|off| said.eq_ignore_ascii_case(off)), true)
+}
+
 /// Whether a flag's value turns on an optimization that is off by default:
 /// `1`, `on`, `true` or `yes`, spaces around it left out.
 fn flag_asked(value: Option<&std::ffi::OsStr>) -> bool {
@@ -141,29 +177,31 @@ pub(crate) fn opt_rt_counters_card() -> bool {
 
 /// Whether D3D12 Memory Allocator's search of a heap of the placed
 /// textures' pools walks only its free lists that can hold the texture
-/// (`LEONIDA_TEXHEAP_NARROW_SEARCH`, `d3d12ma/D3D12MemAlloc.cpp`; off by
-/// default). The same piece is found: only lists that cannot hold it are
+/// (`LEONIDA_TEXHEAP_NARROW_SEARCH`, `d3d12ma/D3D12MemAlloc.cpp`; on by
+/// default, `0` turns it off). The same piece is found: only lists that cannot hold it are
 /// left out.
 pub(crate) fn texheap_narrow_search() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_asked(&ON, "LEONIDA_TEXHEAP_NARROW_SEARCH", "placed textures' heap search narrowed to the lists that fit")
+    env_default_on(&ON, "LEONIDA_TEXHEAP_NARROW_SEARCH", "placed textures' heap search narrowed to the lists that fit")
 }
 
 /// Whether the device's answer to `GetResourceAllocationInfo` for a placed
 /// texture's description is kept and given again, and the texture's bytes
 /// taken from its placing instead of asked a second time
-/// (`LEONIDA_TEXHEAP_INFO_CACHE`, `d3d12ma/shim.cpp`; off by default).
+/// (`LEONIDA_TEXHEAP_INFO_CACHE`, `d3d12ma/shim.cpp`; on by default, `0`
+/// turns it off).
 pub(crate) fn texheap_info_cache() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_asked(&ON, "LEONIDA_TEXHEAP_INFO_CACHE", "placed textures' allocation info kept by description")
+    env_default_on(&ON, "LEONIDA_TEXHEAP_INFO_CACHE", "placed textures' allocation info kept by description")
 }
 
 /// Whether a read-only committed title texture is made not resident and
 /// handed to the paging queue, the host queues waiting for it on the card
-/// (`LEONIDA_ASYNC_RESIDENT`, `crate::pagein`; off by default).
+/// (`LEONIDA_ASYNC_RESIDENT`, `crate::pagein`; on by default, `0` turns it
+/// off).
 pub(crate) fn async_resident() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_asked(&ON, "LEONIDA_ASYNC_RESIDENT", "read-only title textures made resident by the paging queue")
+    env_default_on(&ON, "LEONIDA_ASYNC_RESIDENT", "read-only title textures made resident by the paging queue")
 }
 
 /// Whether the mip reads' transient buffers are blocks of power-of-two
@@ -177,35 +215,35 @@ pub fn mips_read_pool() -> bool {
 
 /// Whether the logs of ended views and of host copy changes keep 262,144
 /// entries each instead of 16,384 and 4,096, read by direct index
-/// (`LEONIDA_STREAM_HISTORY`, `crate::descriptor::history_window`; off by
-/// default). A burst of releases that overflowed the short logs made the
+/// (`LEONIDA_STREAM_HISTORY`, `crate::descriptor::history_window`; on by
+/// default, `0` turns it off). A burst of releases that overflowed the short logs made the
 /// next heap pass look at every slot of the heap.
 pub(crate) fn stream_history() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_asked(&ON, "LEONIDA_STREAM_HISTORY", "long logs of ended views and copy changes")
+    env_default_on(&ON, "LEONIDA_STREAM_HISTORY", "long logs of ended views and copy changes")
 }
 
 /// Whether the host copies of buffer objects and of title buffers up to
 /// 1 MiB are placed in 16 MiB heaps shared by many instead of each being
-/// committed on its own (`LEONIDA_SHADOW_SLABS`, `crate::ownedslab`; off by
-/// default).
+/// committed on its own (`LEONIDA_SHADOW_SLABS`, `crate::ownedslab`; on by
+/// default, `0` turns it off).
 pub(crate) fn shadow_slabs() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_asked(&ON, "LEONIDA_SHADOW_SLABS", "small host copies placed in shared heaps")
+    env_default_on(&ON, "LEONIDA_SHADOW_SLABS", "small host copies placed in shared heaps")
 }
 
 /// Whether descriptor record readers use 4,096 hashed stripes and sleep on
 /// the stripe's word (`WaitOnAddress`) after 32 spins, instead of 64 stripes
 /// and 2,048 spins then 1 ms sleeps (`LEONIDA_DESCRIPTOR_READ_PARK`,
-/// `crate::descriptor::read_record`; off by default).
+/// `crate::descriptor::read_record`; on by default, `0` turns it off).
 pub(crate) fn descriptor_read_park() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_asked(&ON, "LEONIDA_DESCRIPTOR_READ_PARK", "descriptor readers on 4,096 stripes, parked on the writer")
+    env_default_on(&ON, "LEONIDA_DESCRIPTOR_READ_PARK", "descriptor readers on 4,096 stripes, parked on the writer")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{flag_asked, flag_on};
+    use super::{default_on_value, flag_asked, flag_on, source};
     use std::ffi::OsStr;
 
     #[test]
@@ -224,6 +262,44 @@ mod tests {
         assert!(!flag_asked(None));
         for v in ["", "0", "off", "no", "2"] {
             assert!(!flag_asked(Some(OsStr::new(v))), "{v:?} should leave it off");
+        }
+    }
+
+    #[test]
+    fn an_optimization_on_by_default_is_on_unless_turned_off() {
+        assert_eq!(default_on_value(None), (true, false), "unset: on, the default");
+        for v in ["", " ", "\r\n"] {
+            assert_eq!(default_on_value(Some(OsStr::new(v))), (true, false), "{v:?} is the default");
+        }
+        for v in ["1", "on", "true", "yes", "2"] {
+            assert_eq!(default_on_value(Some(OsStr::new(v))), (true, true), "{v:?} leaves it on, set");
+        }
+        for v in ["0", "off", "OFF", "false", "No", " 0 ", "off\r\n"] {
+            assert_eq!(default_on_value(Some(OsStr::new(v))), (false, true), "{v:?} turns it off");
+        }
+        assert_eq!(source(false), "default");
+        assert_eq!(source(true), "set");
+    }
+
+    /// The switches measured useful are on when their variable is not set,
+    /// and off with `0` (read from the environment, so only when the test
+    /// process left them unset or set to `0`).
+    #[test]
+    fn the_measured_switches_follow_their_variable() {
+        let flags: [(&str, fn() -> bool); 6] = [
+            ("LEONIDA_TEXHEAP_NARROW_SEARCH", super::texheap_narrow_search),
+            ("LEONIDA_TEXHEAP_INFO_CACHE", super::texheap_info_cache),
+            ("LEONIDA_ASYNC_RESIDENT", super::async_resident),
+            ("LEONIDA_STREAM_HISTORY", super::stream_history),
+            ("LEONIDA_SHADOW_SLABS", super::shadow_slabs),
+            ("LEONIDA_DESCRIPTOR_READ_PARK", super::descriptor_read_park),
+        ];
+        for (var, flag) in flags {
+            let (on, _) = super::default_on(var);
+            assert_eq!(flag(), on, "{var}");
+            if std::env::var_os(var).is_none() {
+                assert!(flag(), "{var} is on by default");
+            }
         }
     }
 
