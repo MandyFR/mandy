@@ -87,6 +87,9 @@ pub(crate) struct Pending {
     /// Queued at the title's creation in play and asked for by nothing yet ([`start_with`]): not counted for
     /// the watchdog's feeding ([`BACKLOG`]) nor kept by `LEONIDA_KEEP_GRAPHICS_PIPELINES` once made.
     backlog: AtomicBool,
+    /// Its draws have gone without it for [`STARVED_FRAMES`] frames or more ([`starving`]): its worker is
+    /// raised as for a thread that waits ([`boost_on_pop`], [`boost_maker`]).
+    starved: AtomicBool,
 }
 
 /// [`Pending::skips`].
@@ -150,6 +153,7 @@ impl Pending {
             skips: Skips::new(),
             waiters: AtomicU32::new(0),
             backlog: AtomicBool::new(false),
+            starved: AtomicBool::new(false),
         }
     }
 
@@ -175,6 +179,7 @@ impl Pending {
             skips: Skips::new(),
             waiters: AtomicU32::new(0),
             backlog: AtomicBool::new(false),
+            starved: AtomicBool::new(false),
         }
     }
 
@@ -1114,6 +1119,11 @@ pub(crate) fn ready_for(p: &Arc<Pending>, may_skip: impl FnOnce() -> bool) -> Op
                         // (`works_now`): no wait, the draw is dropped (`crate::draw` counts it) and asks again
                         // in the next frame, until a worker has made it.
                         note_skipped(p, frame);
+                        // Missing for [`STARVED_FRAMES`]: its worker raised as for a wait (normal priority,
+                        // every processor), whether it took it as asked for or as the backlog's.
+                        if starving(p, frame) && boost_maker(p) {
+                            STARVED_RAISES.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 } else {
                     wait(p, frame);
@@ -1449,11 +1459,45 @@ fn note_skipped(p: &Arc<Pending>, frame: u64) {
         p.skips.at_ms.store(crate::host::now_ms(), Ordering::Relaxed);
         p.skips.state.store(SKIP_WAITING, Ordering::Release);
         SKIPPED.lock().unwrap_or_else(|e| e.into_inner()).push((Arc::downgrade(p), None));
+        // Missing on screen now: ahead of every pipeline asked for (the ones no draw went without, the in-play
+        // backlog's behind them), not behind a new area's hundreds queued at its creation.
+        bump(p);
     }
     p.skips.last.fetch_max(frame, Ordering::Relaxed);
     let mut window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
     window.asks += 1;
     window.first += u64::from(first);
+}
+
+/// How many frames a pipeline's draws go without it before its worker is raised as for a wait ([`starving`]):
+/// about a second at 30 frames a second. Below it, the backlog's low priority and efficiency cores stay: a
+/// burst of a new area's pipelines does not run at normal priority beside the frame for the few frames most
+/// take.
+const STARVED_FRAMES: u64 = 30;
+
+/// Pipelines whose draws went without them for [`STARVED_FRAMES`] (said in the skips' line), and the raises
+/// of their workers that took (a worker already raised, or none yet, is not counted: the one that takes it
+/// raises itself, [`boost_on_pop`]).
+static STARVED: AtomicU64 = AtomicU64::new(0);
+static STARVED_RAISES: AtomicU64 = AtomicU64::new(0);
+
+/// Whether `p`'s draws have gone without it for [`STARVED_FRAMES`] by frame `frame` ([`starved_by`]): marked
+/// then, once ([`Pending::starved`], counted in [`STARVED`]), so the worker that takes it is raised; its
+/// maker, if it has one, is raised by the caller ([`boost_maker`]).
+fn starving(p: &Pending, frame: u64) -> bool {
+    if !starved_by(p.skips.first.load(Ordering::Relaxed), frame) {
+        return false;
+    }
+    if !p.starved.swap(true, Ordering::SeqCst) {
+        STARVED.fetch_add(1, Ordering::Relaxed);
+    }
+    true
+}
+
+/// Whether draws first dropped in frame `first` (`u64::MAX`: none) have gone without their pipeline for
+/// [`STARVED_FRAMES`] by frame `frame`.
+fn starved_by(first: u64, frame: u64) -> bool {
+    first != u64::MAX && frame.saturating_sub(first) >= STARVED_FRAMES
 }
 
 /// A draw has `p` again in frame `frame`, made after draws went without it ([`note_skipped`]): how long they
@@ -1572,6 +1616,9 @@ fn report_skips() {
         missing_ms_median = ms_median,
         missing_ms_max = ms_max,
         still_being_made = not_made,
+        // Missing for 30 frames or more: those pipelines, and their workers raised as for a wait.
+        starved_total = STARVED.load(Ordering::Relaxed),
+        starved_raised_total = STARVED_RAISES.load(Ordering::Relaxed),
         one_frame_unshown_total = one_total,
         more_frames_unshown_total = more_total,
         "pipelines in play: geometry drawn late (each 5 s while it happens; one_frame_unshown is an indicator, \
@@ -2002,7 +2049,12 @@ const LASTING_BANK: Duration = Duration::from_secs(8);
 
 /// Puts `p`, asked for and not taken by a worker yet, at the front of the queue.
 fn bump(p: &Arc<Pending>) {
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    bump_in(&mut QUEUE.lock().unwrap_or_else(|e| e.into_inner()), p);
+}
+
+/// [`bump`] in `queue`: ahead of every pipeline asked for, and so of those no draw asks for (the in-play
+/// backlog's).
+fn bump_in(queue: &mut Queue, p: &Arc<Pending>) {
     if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
         // The entry further back is passed over once a worker has taken it.
         queue.requested.push_front(p.clone());
@@ -3503,9 +3555,10 @@ fn set_own_priority(
 /// maker): whether it did ([`raise_marked`]). A thread that waits for `p` and looks at its maker later
 /// ([`boost_maker`]) finds it marked and leaves it. A pipeline asked for by a draw that went without it (in
 /// play, [`waits_in_full`]) has nobody waiting: its worker stays below normal, as a burst of a new area's
-/// pipelines would otherwise run at normal priority beside the frame.
+/// pipelines would otherwise run at normal priority beside the frame; until its draws have gone without it
+/// for [`STARVED_FRAMES`] ([`Pending::starved`]): raised as for a wait then.
 fn boost_on_pop(lock: &Mutex<()>, mark: &AtomicU8, p: &Pending, raise: impl FnOnce() -> bool) -> bool {
-    p.waiters.load(Ordering::SeqCst) != 0 && raise_marked(lock, mark, || true, raise)
+    (p.waiters.load(Ordering::SeqCst) != 0 || p.starved.load(Ordering::SeqCst)) && raise_marked(lock, mark, || true, raise)
 }
 
 /// Raises the worker making `p` (`raise`, given its index), through its
@@ -3524,7 +3577,7 @@ fn boost_maker_in(p: &Pending, locks: &[Mutex<()>], marks: &[AtomicU8], raise: i
 /// threads while the title's render thread waits on it (priority
 /// inversion). Once per worker until it sets itself back ([`after_made`]);
 /// never one that is done with `p` ([`boost_maker_in`]).
-fn boost_maker(p: &Pending) {
+fn boost_maker(p: &Pending) -> bool {
     let raised = boost_maker_in(p, &PRIORITY_LOCKS, &BOOSTED, |i| {
         let handle = WORKER_HANDLES[i].load(Ordering::Acquire);
         // SAFETY: a handle of ours with the right to set the priority, never closed.
@@ -3544,6 +3597,7 @@ fn boost_maker(p: &Pending) {
     if raised {
         BOOSTS.fetch_add(1, Ordering::Relaxed);
     }
+    raised
 }
 
 /// Workers raised by a waiting thread ([`boost_maker`]), since the start.
@@ -5337,6 +5391,68 @@ mod tests {
         left_backlog(&p);
         assert!(!p.backlog.load(Ordering::Relaxed));
         assert!(BACKLOG.load(Ordering::Relaxed) <= before, "left once");
+    }
+
+    /// A pipeline a draw went without goes ahead of every other: of one asked for without a skip, and of the
+    /// backlog's queued at their creation before it.
+    #[test]
+    fn a_skipped_pipeline_goes_ahead_of_the_queued_and_the_asked_for() {
+        let mut queue = Queue::new();
+        let [backlog, asked, skipped] = [pending("pixel", "backlog"), pending("pixel", "asked"), pending("pixel", "skipped")];
+        assert_eq!(queue.push(&backlog, QUEUED), Some(true));
+        assert_eq!(queue.push(&asked, REQUESTED), Some(true));
+        assert_eq!(queue.push(&skipped, REQUESTED), Some(true));
+        // Its first skip (`note_skipped`).
+        bump_in(&mut queue, &skipped);
+        assert_eq!(drained(&mut queue), ["skipped", "asked", "backlog"]);
+        // One already taken (making) is not put back.
+        let taken = pending("pixel", "taken");
+        assert_eq!(queue.push(&taken, REQUESTED), Some(true));
+        assert!(queue.pop(0).is_some());
+        bump_in(&mut queue, &taken);
+        assert!(queue.pop(0).is_none(), "nothing left: the taken one is not queued again");
+    }
+
+    /// After 30 frames without it, a skipped pipeline's worker is raised as for a wait: by the one that takes
+    /// it (`boost_on_pop`), or its maker (`boost_maker`). Never before, never without a skip.
+    #[test]
+    fn a_worker_is_raised_after_thirty_frames_of_missing_only() {
+        // Without a skip: never.
+        assert!(!starved_by(u64::MAX, 0));
+        assert!(!starved_by(u64::MAX, 1_000_000));
+        let never = pending("pixel", "never skipped");
+        assert!(!starving(&never, 1_000));
+        assert!(!never.starved.load(Ordering::SeqCst));
+        // Skipped from frame 100: not before frame 130.
+        let p = graphics("starving", state(true, true, 1));
+        note_skipped(&p, 100);
+        for frame in 100..130 {
+            assert!(!starving(&p, frame), "frame {frame}");
+        }
+        assert!(!p.starved.load(Ordering::SeqCst));
+        let locks = [const { Mutex::new(()) }; 2];
+        let marks = [const { AtomicU8::new(BOOST_NONE) }; 2];
+        assert!(!boost_on_pop(&locks[0], &marks[0], &p, || panic!("not missing for long enough, nobody waits")));
+        // Frame 130: starved; the worker that takes it raises itself.
+        let before = STARVED.load(Ordering::Relaxed);
+        assert!(starving(&p, 130));
+        assert!(p.starved.load(Ordering::SeqCst));
+        assert!(STARVED.load(Ordering::Relaxed) > before, "counted");
+        let mut raised = 0;
+        assert!(boost_on_pop(&locks[1], &marks[1], &p, || {
+            raised += 1;
+            true
+        }));
+        assert_eq!(raised, 1);
+        // Already making it on worker 1: raised through its maker, once.
+        p.maker.store(worker_id(1), Ordering::Release);
+        marks[1].store(BOOST_NONE, Ordering::SeqCst);
+        assert!(boost_maker_in(&p, &locks, &marks, |i| i == 1));
+        assert!(!boost_maker_in(&p, &locks, &marks, |_| panic!("already raised")));
+        // Counted once however many frames it stays missing.
+        let counted = STARVED.load(Ordering::Relaxed);
+        assert!(starving(&p, 131));
+        assert_eq!(STARVED.load(Ordering::Relaxed), counted);
     }
 
     /// The render size is the depth size most draws use; a draw at another size (a probe, a tile) is not at it,
