@@ -837,8 +837,9 @@ impl Refusal {
 
 // ---- stability switches ----
 //
-// Adapted from skuza-oss/vodka v0.7.2, GPL-3.0-or-later: the ideas of its ray-tracing lifetime,
-// publication and barrier fixes, written again over this module's own map, slots and lists.
+// Adapted from skuza-oss/vodka v0.7.2, GPL-3.0-or-later.
+// The ideas of its ray-tracing lifetime, publication and barrier fixes, written again over this
+// module's own map, slots and lists.
 // Each is on by default (none changes the image); `=0` takes the path of before.
 
 /// A switch on by default, read once and said once.
@@ -973,16 +974,32 @@ struct Structure {
 /// whose builds have not run yet.
 const MOST_READERS: usize = 16;
 
+/// A generation that holds the one it replaced ([`Structure::prior`]).
+trait Generation: Sized {
+    fn prior(&self) -> &Mutex<Option<Arc<Self>>>;
+}
+
+impl Generation for Structure {
+    fn prior(&self) -> &Mutex<Option<Arc<Self>>> {
+        &self.prior
+    }
+}
+
+/// `new` holds `old`, the generation it replaces at its name.
+fn replaces<T: Generation>(new: &Arc<T>, old: Arc<T>) {
+    *new.prior().lock().unwrap_or_else(|e| e.into_inner()) = Some(old);
+}
+
 /// The generation `s` and those before it that a list recorded now may still read: the
 /// builds of the newer ones may run after the list.
-fn readers(s: &Arc<Structure>) -> Vec<Arc<Structure>> {
+fn readers<T: Generation>(s: &Arc<T>) -> Vec<Arc<T>> {
     let mut held = vec![s.clone()];
-    let mut next = s.prior.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut next = s.prior().lock().unwrap_or_else(|e| e.into_inner()).clone();
     while let Some(g) = next {
         if held.len() >= MOST_READERS {
             break;
         }
-        next = g.prior.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        next = g.prior().lock().unwrap_or_else(|e| e.into_inner()).clone();
         held.push(g);
     }
     held
@@ -1009,16 +1026,26 @@ fn hold_readers(list: &HostList, s: &Arc<Structure>) {
 /// A generation as the list that recorded its build or copy holds it: at the list's reset
 /// (it has run, or will not), the generation it replaced ([`Structure::prior`]) is let go
 /// once the submissions running then have finished.
-struct Recorded(Arc<Structure>);
+struct Recorded<T: Generation + 'static = Structure>(Arc<T>);
 
-impl Drop for Recorded {
+impl<T: Generation + 'static> Drop for Recorded<T> {
     fn drop(&mut self) {
-        let prior = self.0.prior.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let prior = self.0.prior().lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(prior) = prior {
-            STABILITY[S_RETIRED].fetch_add(1, Ordering::Relaxed);
+            retired_generation();
             crate::host::retire(prior);
         }
     }
+}
+
+/// A generation let go behind the fence ([`Recorded`], [`gone`]), counted and said.
+fn retired_generation() {
+    acted(
+        S_RETIRED,
+        1,
+        "LEONIDA_RT_GENERATIONS",
+        "structure generations let go once the submissions that may read them had finished",
+    );
 }
 
 /// `list` holds the generation `s` it records ([`Recorded`]), when [`generations`] is on.
@@ -1158,7 +1185,7 @@ fn put(m: &mut Structures, at: u64, s: Structure) -> Arc<Structure> {
     if let Some(old) = old
         && generations()
     {
-        *s.prior.lock().unwrap_or_else(|e| e.into_inner()) = Some(old);
+        replaces(&s, old);
     }
     s
 }
@@ -1174,7 +1201,7 @@ fn gone(m: &mut Structures, at: u64) -> Option<Arc<Structure>> {
     if let Some(old) = &old
         && generations()
     {
-        STABILITY[S_RETIRED].fetch_add(1, Ordering::Relaxed);
+        retired_generation();
         crate::host::retire(old.clone());
     }
     old
@@ -1359,7 +1386,8 @@ fn ended(at: u64, gone: Option<Arc<Structure>>) {
     let old = heap_slots().as_mut().and_then(|s| {
         // A build of it whose publication is still to come shows nothing ([`Remake`]): the
         // name may be another structure's by then.
-        if tlas_fence() {
+        // (top levels only: no slot shows a bottom level, and the map stays small)
+        if tlas_fence() && (gone.as_ref().is_some_and(|g| g.top) || s.built.contains_key(&at)) {
             s.published.insert(at, PUBLISHED.load(Ordering::Relaxed));
         }
         s.built.remove(&at)
@@ -2706,11 +2734,14 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         };
         // Sized and recorded under two locks of the map: a source built again between them
         // (another address, or another size than the destination was placed for) is not
-        // copied into a range sized for the one before; the destination's record ends.
+        // copied into a range sized for the one before; the destination's record ends. A
+        // compacted size the card wrote in between (an update's) is refused only when it no
+        // longer fits the range placed: a smaller or equal one compacts as before.
         if copy_checks()
             && (from.gpu != source_gpu
                 || from.size != source_size
-                || (compact.is_some() && (!from.compactable || from.compacted_size() != compact)))
+                || (compact.is_some()
+                    && (!from.compactable || from.compacted_size().is_some_and(|n| n > size))))
         {
             acted(
                 S_COPIES,
@@ -3557,9 +3588,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     {
         // SAFETY: a live buffer.
         let base = unsafe { out.GetGPUVirtualAddress() };
-        if uav_barriers() {
+        // (a rehydrate's inputs are blobs the CPU wrote: nothing of the title's shaders to order)
+        if uav_barriers() && !rehydrate {
             // The decoders read the title's index and vertex buffers, which its shaders may
-            // have written on this list (skinning) with nothing ordering the two.
+            // have written on this list (skinning) with nothing ordering the two. A build
+            // without these passes reads them itself, after the global barrier recorded before
+            // the builds (`before`, below).
             // SAFETY: an open list.
             unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
             ordered = true;
@@ -5823,6 +5857,69 @@ pub(crate) fn report(frames: f64) {
     );
     if !examples.is_empty() {
         tracing::debug!("  host ray tracing, committed hits' samples (lanes since the last report):\n{}", examples.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod generation_tests {
+    use super::{Generation, Recorded, readers, replaces};
+    use std::sync::{Arc, Mutex};
+
+    /// A generation without a card: its number and the one it replaced.
+    struct G(u32, Mutex<Option<Arc<G>>>);
+
+    impl Generation for G {
+        fn prior(&self) -> &Mutex<Option<Arc<Self>>> {
+            &self.1
+        }
+    }
+
+    fn g(n: u32) -> Arc<G> {
+        Arc::new(G(n, Mutex::new(None)))
+    }
+
+    #[test]
+    fn a_replaced_generation_lives_until_the_recording_list_resets_then_goes_through_retire() {
+        // A built, then B replaces it on a list that holds B as recorded.
+        let a = g(1);
+        let a_weak = Arc::downgrade(&a);
+        let b = g(2);
+        replaces(&b, a);
+        let recorded = Recorded(b.clone());
+        // A bind recorded now holds both: B's build may run after it.
+        let bind: Vec<u32> = readers(&b).iter().map(|x| x.0).collect();
+        assert_eq!(bind, [2, 1]);
+        // C replaces B before B's list resets: a bind holds the whole chain.
+        let c = g(3);
+        replaces(&c, b.clone());
+        assert_eq!(readers(&c).iter().map(|x| x.0).collect::<Vec<_>>(), [3, 2, 1]);
+        // Nothing lets A go before the reset of the list that recorded B.
+        drop(bind);
+        assert!(a_weak.upgrade().is_some());
+        // At that reset A leaves B and goes through retire (which drops it once the
+        // submissions running then have finished; other tests may have some).
+        let through = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = through.clone();
+        crate::host::on_next_retire(Box::new(move || seen.store(true, std::sync::atomic::Ordering::SeqCst)));
+        drop(recorded);
+        assert!(through.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(b.1.lock().unwrap().is_none());
+        // C still holds B until its own list resets.
+        assert_eq!(readers(&c).iter().map(|x| x.0).collect::<Vec<_>>(), [3, 2]);
+    }
+
+    #[test]
+    fn a_generation_still_bound_outlives_its_retirement() {
+        let a = g(1);
+        let a_weak = Arc::downgrade(&a);
+        let b = g(2);
+        replaces(&b, a);
+        // A list recorded before the reset holds A itself.
+        let bound = readers(&b);
+        drop(Recorded(b.clone()));
+        assert!(b.1.lock().unwrap().is_none());
+        assert!(a_weak.upgrade().is_some());
+        assert_eq!(bound.iter().map(|x| x.0).collect::<Vec<_>>(), [2, 1]);
     }
 }
 
