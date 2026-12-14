@@ -283,6 +283,17 @@ export interface SaveSource {
   copied: number
   /** The title the game shows for the newest story save (read from its header), or null when it does not read. */
   title: string | null
+  /** The source holds the same story saves as Mandy's own (the newest version of each slot has the same content). */
+  current: boolean
+}
+
+/** Mandy's own story save, the one the game loads now (pcsetup.rs, CurrentSave). */
+export interface CurrentSave {
+  /** Story save slots in Mandy's data folder; 0: none. */
+  slots: number
+  /** Newest save, seconds since 1970; 0 without one. */
+  newest: number
+  title: string | null
 }
 
 /** A file of the game folder that does not match the package's manifest (diagnostics.rs). */

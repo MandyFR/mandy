@@ -126,9 +126,9 @@ const rows: Row[] = [
     args: { dataDir: 'data', gameDir: 'game', extra: 'extra' },
   },
   {
-    method: 'ownStorySlots',
-    run: (c) => c.ownStorySlots('data'),
-    command: 'own_story_slots',
+    method: 'currentSave',
+    run: (c) => c.currentSave('data'),
+    command: 'current_save',
     args: { dataDir: 'data' },
   },
   {

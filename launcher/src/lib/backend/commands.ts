@@ -11,6 +11,7 @@ import type {
   PrepareStatus,
   ProcessKind,
   RecommendReport,
+  CurrentSave,
   SaveSource,
   SelfInstallDone,
   SelfInstallTarget,
@@ -72,7 +73,7 @@ export const COMMAND_NAMES: readonly string[] = [
   'fg_tools',
   'recommend',
   'find_saves',
-  'own_story_slots',
+  'current_save',
   'import_saves',
   'window_is_foreground',
 ]
@@ -108,8 +109,8 @@ export interface Commands {
   /** Opens the mod's official repository in the browser. */
   openModPage(id: string): Promise<void>
   findSaves(dataDir: string, gameDir: string | null, extra: string | null): Promise<SaveSource[]>
-  /** How many story save slots (`SARC*`) Mandy's own data folder holds. */
-  ownStorySlots(dataDir: string): Promise<number>
+  /** Mandy's own story save, the one in use: its slot count, date and title. */
+  currentSave(dataDir: string): Promise<CurrentSave>
   importSaves(source: string, dataDir: string): Promise<string>
   clearShaderCache(config: Config): Promise<number>
   copyInfo(config: Config, diagnostic: boolean): Promise<string>
@@ -172,7 +173,7 @@ export function createCommands(invoke: InvokeFn): Commands {
     removeMod: (leonidaExe, id) => call('remove_mod', { leonidaExe, id }),
     openModPage: (id) => call('open_mod_page', { id }),
     findSaves: (dataDir, gameDir, extra) => call('find_saves', { dataDir, gameDir, extra }),
-    ownStorySlots: (dataDir) => call('own_story_slots', { dataDir }),
+    currentSave: (dataDir) => call('current_save', { dataDir }),
     importSaves: (source, dataDir) => call('import_saves', { source, dataDir }),
     clearShaderCache: (config) => call('clear_shader_cache', { config }),
     copyInfo: (config, diagnostic) => call('copy_info', { config, diagnostic }),

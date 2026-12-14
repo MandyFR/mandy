@@ -12,6 +12,7 @@ const SOURCE: SaveSource = {
   newest: 1000,
   copied: 0,
   title: null,
+  current: false,
 }
 
 function setup(
@@ -152,5 +153,33 @@ describe('SavesStore.import', () => {
     finish('ok')
     await running
     expect(store.busy).toBeNull()
+  })
+})
+
+describe('SavesStore.current', () => {
+  test('is read with each search, beside the sources', async () => {
+    const now = { slots: 2, newest: 1000, title: 'Chapter' }
+    const currentSave = vi.fn<Commands['currentSave']>(() => Promise.resolve(now))
+    const findSaves = vi.fn<Commands['findSaves']>(() => Promise.resolve([SOURCE]))
+    const store = new SavesStore({
+      commands: { findSaves, importSaves: vi.fn(), currentSave },
+      dataDir: () => 'C:/data',
+    })
+    expect(store.current).toBeNull()
+    await store.find()
+    expect(currentSave).toHaveBeenCalledWith('C:/data')
+    expect(store.current).toEqual(now)
+  })
+
+  test('a failed read leaves it null and the sources still come', async () => {
+    const currentSave = vi.fn<Commands['currentSave']>(() => Promise.reject(new Error('denied')))
+    const findSaves = vi.fn<Commands['findSaves']>(() => Promise.resolve([SOURCE]))
+    const store = new SavesStore({
+      commands: { findSaves, importSaves: vi.fn(), currentSave },
+      dataDir: () => 'C:/data',
+    })
+    await store.find()
+    expect(store.current).toBeNull()
+    expect(store.sources).toEqual([SOURCE])
   })
 })

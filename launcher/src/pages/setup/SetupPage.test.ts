@@ -910,6 +910,7 @@ describe('Saves', () => {
     newest: 1_765_000_000,
     copied: 0,
     title: null,
+    current: false,
     ...over,
   })
   const SOURCES: SaveSource[] = [
@@ -975,6 +976,70 @@ describe('Saves', () => {
     await waitFor(() => expect(card()).toHaveTextContent('Imported 3 slots (sample).'))
     // Looked again afterwards: Mandy's previous saves are now a copy to list.
     await waitFor(() => expect(t.calls.findSaves?.length).toBeGreaterThanOrEqual(2))
+  })
+
+  test('the save in use is on top in green, and the source holding the same save is tagged', async () => {
+    const same = source({
+      savesDir: 'C:\\Docs\\Leonida-old\\data-dada\\7952987A\\saves',
+      label: 'Leonida-old\\data-dada',
+      title: 'Sample chapter two',
+      current: true,
+    })
+    await openSetup({
+      commands: {
+        findSaves: () => Promise.resolve([same, ...SOURCES]),
+        currentSave: () => Promise.resolve({ slots: 1, newest: 1_765_000_000, title: 'Sample chapter two' }),
+      },
+    })
+    const now = await waitFor(() => within(card()).getByTestId('saves-current'))
+    expect(now).toHaveTextContent(/^Current: Sample chapter two · /)
+    const list = within(card()).getByRole('radiogroup', { name: 'Saves found' })
+    const tagged = [...list.querySelectorAll('label')].filter((row) => row.querySelector('.tag'))
+    expect(tagged).toHaveLength(1)
+    expect(tagged[0]).toHaveTextContent(/^Sample chapter two\s*current/)
+    expect(tagged[0]).toHaveTextContent('data-dada')
+  })
+
+  test('without a save of its own, the top line says no game is in progress', async () => {
+    await openSetup({
+      commands: {
+        findSaves: () => Promise.resolve(SOURCES),
+        currentSave: () => Promise.resolve({ slots: 0, newest: 0, title: null }),
+      },
+    })
+    await waitFor(() => expect(within(card()).getByTestId('saves-current')).toHaveTextContent('No game in progress'))
+    expect(card().querySelectorAll('.tag')).toHaveLength(0)
+  })
+
+  test('after an import, the line and the tags follow the new search', async () => {
+    let imported = false
+    const { user } = await openSetup({
+      commands: {
+        findSaves: () => Promise.resolve(SOURCES.map((s, i) => ({ ...s, current: imported && i === 1 }))),
+        currentSave: () =>
+          Promise.resolve(
+            imported
+              ? { slots: 2, newest: 1_765_000_000, title: 'Sample chapter one' }
+              : { slots: 0, newest: 0, title: null },
+          ),
+        importSaves: () => {
+          imported = true
+          return Promise.resolve('Imported 2 save files.')
+        },
+      },
+    })
+    await waitFor(() => expect(within(card()).getByTestId('saves-current')).toHaveTextContent('No game in progress'))
+    await user.click(within(card()).getByRole('radio', { name: /^Sample chapter one/ }))
+    await user.click(within(card()).getByRole('button', { name: 'Import' }))
+    await waitFor(() =>
+      expect(within(card()).getByTestId('saves-current')).toHaveTextContent(/^Current: Sample chapter one · /),
+    )
+    expect(
+      within(card())
+        .getByRole('radio', { name: /^Sample chapter one/ })
+        .closest('label')
+        ?.querySelector('.tag'),
+    ).not.toBeNull()
   })
 
   test('the card comes right under This PC, before the help and the game files', async () => {

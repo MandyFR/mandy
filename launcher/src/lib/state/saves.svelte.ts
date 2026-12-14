@@ -1,9 +1,10 @@
 import type { Commands } from '../backend/commands'
-import type { SaveSource } from '../backend/types'
+import type { CurrentSave, SaveSource } from '../backend/types'
 import { messageOf } from '../util'
 
 export interface SavesDeps {
-  commands: Pick<Commands, 'findSaves' | 'importSaves'>
+  /** `currentSave` reads Mandy's own save with each search (left out: none is shown). */
+  commands: Pick<Commands, 'findSaves' | 'importSaves'> & Partial<Pick<Commands, 'currentSave'>>
   dataDir: () => string
   /** The configured game folder: VODKA keeps its saves in its `data` (empty: not set). */
   gameDir?: () => string
@@ -12,6 +13,7 @@ export interface SavesDeps {
 /** The saves found on this PC (Mandy 1.5, VODKA, older folders, Mandy's own set-aside copies) that Mandy can import. */
 export class SavesStore {
   #sources = $state<SaveSource[]>([])
+  #current = $state<CurrentSave | null>(null)
   #error = $state<string | null>(null)
   #busy = $state<string | null>(null)
   #results = $state<Record<string, { text: string; failed: boolean }>>({})
@@ -25,6 +27,11 @@ export class SavesStore {
 
   constructor(deps: SavesDeps) {
     this.#deps = deps
+  }
+
+  /** Mandy's own story save, the one in use, as the last search read it; null before one or when it failed. */
+  get current(): CurrentSave | null {
+    return this.#current
   }
 
   get sources(): SaveSource[] {
@@ -65,13 +72,18 @@ export class SavesStore {
     const dataDir = this.#deps.dataDir()
     if (!dataDir) {
       this.#sources = []
+      this.#current = null
       this.#error = null
       return
     }
+    // Read beside the search; a failure only leaves the line out.
+    const current = this.#deps.commands.currentSave?.(dataDir).catch(() => null) ?? Promise.resolve(null)
     try {
       const sources = await this.#deps.commands.findSaves(dataDir, this.#deps.gameDir?.() || null, this.#extra)
+      const now = await current
       if (request !== this.#request) return
       this.#sources = sources
+      this.#current = now
       this.#error = null
     } catch (error) {
       if (request === this.#request) this.#error = messageOf(error)

@@ -493,9 +493,10 @@ async fn find_saves(
         .map_err(|error| error.to_string())
 }
 
+/// Mandy's own story save (pcsetup::current_save), read off the main thread.
 #[tauri::command]
-fn own_story_slots(data_dir: PathBuf) -> usize {
-    pcsetup::own_story_slots(&data_dir)
+async fn current_save(data_dir: PathBuf) -> Reply<pcsetup::CurrentSave> {
+    async_runtime::spawn_blocking(move || pcsetup::current_save(&data_dir)).await.map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -939,7 +940,7 @@ fn main() {
             fg_tools,
             recommend,
             find_saves,
-            own_story_slots,
+            current_save,
             import_saves,
             window_is_foreground,
         ])
