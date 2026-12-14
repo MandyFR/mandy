@@ -61,6 +61,63 @@ fn reverb_enabled() -> bool {
     })
 }
 
+/// Whether an input block that overlaps its output block is copied before
+/// the output is written (`LEONIDA_DSP_INPUT_COPY`, on unless `0`, `off`,
+/// `false` or `no`).
+fn input_copy() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| reverb_enabled_value(std::env::var("LEONIDA_DSP_INPUT_COPY").ok().as_deref()))
+}
+
+/// Whether two `BLOCK_SIZE` sample blocks share any sample.
+fn blocks_overlap(input: *const f32, output: *mut f32) -> bool {
+    let bytes = BLOCK_SIZE * size_of::<f32>();
+    let (a, b) = (input as usize, output as usize);
+    a < b.saturating_add(bytes) && b < a.saturating_add(bytes)
+}
+
+/// Counts blocks whose input and output overlap; the total is logged at INFO
+/// the 1st, 2nd, 4th, 8th... time.
+fn count_in_place() {
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(
+            count = n,
+            switch = "LEONIDA_DSP_INPUT_COPY",
+            "audio DSP: blocks with overlapping input and output read whole before writing"
+        );
+    }
+}
+
+/// Runs `process` on one block of the title's samples. The CPU convolution
+/// already reads its whole input before it writes, but the dry bypass
+/// (`LEONIDA_DSP_REVERB=0`) writes sample `i` as it reads it: with an output
+/// that starts a few samples after its input, each write overwrites input
+/// still to be read. With `copy` (`LEONIDA_DSP_INPUT_COPY`), an input that
+/// overlaps its output is first read whole into our own block, so the result
+/// is the one separate buffers give, and no shared and mutable view of the
+/// same samples coexist. Adapted from skuza-oss/vodka v0.7.1,
+/// GPL-3.0-or-later.
+///
+/// # Safety
+/// `input` and `output` each hold `BLOCK_SIZE` samples.
+unsafe fn run_block(input: *const f32, output: *mut f32, copy: bool, process: impl FnOnce(&[f32], &mut [f32])) {
+    let copied;
+    let input: &[f32] = if copy && blocks_overlap(input, output) {
+        count_in_place();
+        // SAFETY: the caller's `BLOCK_SIZE` input block.
+        copied = unsafe { input.cast::<[f32; BLOCK_SIZE]>().read_unaligned() };
+        &copied
+    } else {
+        // SAFETY: as above.
+        unsafe { std::slice::from_raw_parts(input, BLOCK_SIZE) }
+    };
+    // SAFETY: the caller's `BLOCK_SIZE` output block.
+    let output = unsafe { std::slice::from_raw_parts_mut(output, BLOCK_SIZE) };
+    process(input, output);
+}
+
 /// Dry bypass for a convolution stream, preserving the DSP command's gain ramp.
 fn dry_passthrough(input: &[f32], output: &mut [f32], gains: [f32; 2]) {
     let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
@@ -250,18 +307,17 @@ pub extern "system" fn XDspSubmitCommand(
         if let Some(conv) = stream.convolution.as_mut()
             && !command.input.is_null()
         {
-            // SAFETY: mono 1024-sample convolution stream; title provides one
-            // `BLOCK_SIZE` input block and one `BLOCK_SIZE` output block.
-            let (input, output) = unsafe {
-                (
-                    std::slice::from_raw_parts(command.input, BLOCK_SIZE),
-                    std::slice::from_raw_parts_mut(command.output, BLOCK_SIZE),
-                )
-            };
-            if reverb_enabled() {
-                conv.process(input, output, command.gains);
-            } else {
-                dry_passthrough(input, output, command.gains);
+            let gains = command.gains;
+            // SAFETY: mono 1024-sample convolution stream; the title provides
+            // one `BLOCK_SIZE` input block and one `BLOCK_SIZE` output block.
+            unsafe {
+                run_block(command.input, command.output, input_copy(), |input, output| {
+                    if reverb_enabled() {
+                        conv.process(input, output, gains);
+                    } else {
+                        dry_passthrough(input, output, gains);
+                    }
+                });
             }
         } else {
             let samples = (stream.frames * stream.channels) as usize;
@@ -452,6 +508,72 @@ mod tests {
         }
 
         assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn dry_bypass_with_a_shifted_output_matches_separate_buffers() {
+        // The output starts 3 samples after the input, inside it.
+        let gains = [0.5, 1.0];
+        let source: Vec<f32> = (0..BLOCK_SIZE).map(|i| i as f32 + 1.0).collect();
+        let mut apart = vec![0.0f32; BLOCK_SIZE];
+        dry_passthrough(&source, &mut apart, gains);
+
+        let shifted = |copy: bool| {
+            let mut buffer = source.clone();
+            buffer.extend([0.0; 3]);
+            let base = buffer.as_mut_ptr();
+            // SAFETY: `buffer` holds `BLOCK_SIZE + 3` samples, so both blocks fit.
+            unsafe {
+                run_block(base, base.add(3), copy, |i, o| dry_passthrough(i, o, gains));
+            }
+            buffer[3..].to_vec()
+        };
+        // Without the copy each write overwrote input still to be read (not
+        // run here: the two views of the same samples are undefined behaviour).
+        assert_eq!(shifted(true), apart);
+    }
+
+    #[test]
+    fn in_place_convolution_matches_separate_buffers() {
+        assert!(blocks_overlap(8 as *const f32, 8 as *mut f32));
+        assert!(blocks_overlap(8 as *const f32, (8 + 4 * 1023) as *mut f32));
+        assert!(!blocks_overlap(8 as *const f32, (8 + 4 * 1024) as *mut f32));
+
+        let mut dsp_mem = vec![0u8; 0x1_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(dsp_mem.as_mut_ptr().cast(), dsp_mem.len() as u32, 1, 4, 2, &mut dsp),
+            S_OK
+        );
+        let mut ir = vec![0.0f32; FFT_SIZE];
+        ir[2 * 4] = 1.0;
+        ir[2 * 9 + 1] = 0.5;
+        let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let mut streams = [std::ptr::null_mut(); 2];
+        for stream in &mut streams {
+            let mut status_ptr = std::ptr::null();
+            assert_eq!(XDspActivate(dsp, &desc, &mut status_ptr, stream), S_OK);
+        }
+        for block in 0..3 {
+            let input: Vec<f32> = (0..BLOCK_SIZE).map(|i| ((i * 7 + block * 13) % 31) as f32 / 31.0 - 0.5).collect();
+            let mut apart = vec![0.0f32; BLOCK_SIZE];
+            let cmd = Command { gains: [0.5, 1.0], input: input.as_ptr(), output: apart.as_mut_ptr(), reserved: 0 };
+            let mut ticket = 0u32;
+            assert_eq!(XDspSubmitCommand(streams[0], &cmd, &mut ticket), S_OK);
+            let mut in_place = input.clone();
+            let cmd = Command {
+                gains: [0.5, 1.0],
+                input: in_place.as_ptr(),
+                output: in_place.as_mut_ptr(),
+                reserved: 0,
+            };
+            assert_eq!(XDspSubmitCommand(streams[1], &cmd, &mut ticket), S_OK);
+            assert_eq!(apart, in_place, "block {block}");
+        }
+        for stream in streams {
+            assert_eq!(XDspDeactivate(stream), S_OK);
+        }
         assert_eq!(XDspDisconnect(dsp), S_OK);
     }
 }

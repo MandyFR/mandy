@@ -390,6 +390,16 @@ players who tested it and sent us their reports, and to the projects listed belo
   only where its own pool has room, and passing over a texture refused lately (`d3d12ma/shim.cpp`,
   `LEONIDA_TEX_COMPACT_SKIP_REFUSED`, with `LEONIDA_TEX_COMPACT`); and the NVIDIA driver's shader cache views taken out
   of the working set (`LEONIDA_DRIVER_CACHE_TRIM`, off, `crates/leonida-gpu/src/drivercache.rs`).
+  Its `8ae22b0` (v0.7.3, GPL-3.0-or-later, its #416) is the source of the audio fixes for processors with two
+  threads a core (`crates/leonida-hle/src/modules/audio.rs`): the context's fields merged by compare-exchange
+  (`LEONIDA_XMA_ATOMIC_CONTEXT`), the XMA bytes being read registered each on its own, here only the frame being
+  copied, against the coprocessor's notification words (`LEONIDA_AUDIO_NOTIFY_WAIT`; there such a word is refused,
+  here it waits up to 1 ms and is written), the APU heap's blocks zeroed without its lock
+  (`LEONIDA_APU_ALLOC_UNLOCKED`) and the output ring checked against its own allocation (`LEONIDA_XMA_RING_BOUNDS`,
+  counted only by default here). Its `0585b40` (v0.7.1) is the source of the DSP input read whole when it overlaps
+  its output (`LEONIDA_DSP_INPUT_COPY`, `crates/leonida-hle/src/modules/dsp.rs`). Written here: the wait, the frame's
+  extent (`xma::frame_end`), the cap reservation of `LEONIDA_AUDIO_LOCK`, the switches, the counted log lines and the
+  tests. All on by default since 2.0.5 except the ring's refusal.
 - **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a

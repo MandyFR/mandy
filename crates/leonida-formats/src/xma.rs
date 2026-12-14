@@ -71,6 +71,8 @@ pub struct FrameMeta {
     /// starts (`None` when the buffer has no further frame).
     pub start: usize,
     pub next: Option<usize>,
+    /// The bit just past its last one, across the headers it crossed.
+    pub end: usize,
 }
 
 /// One frame's bits gathered out of its packets.
@@ -198,7 +200,32 @@ pub fn read_frame_into(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<F
     }
     let end = cursor.pos;
     let next = next_frame(data, start, end);
-    Some(FrameMeta { bits, start, next })
+    Some(FrameMeta { bits, start, next, end })
+}
+
+/// The bit just past the frame at `start`, as [`read_frame_into`] would end
+/// it, read from its length field and the headers of the packets it crosses
+/// only (not its payload): what a reader must hold still to copy it out.
+pub fn frame_end(data: &[u8], start: usize) -> Option<usize> {
+    let bits = Cursor { data, pos: start }.bits(LENGTH_BITS)? as usize;
+    if bits <= LENGTH_BITS as usize || bits == 0x7fff {
+        return None;
+    }
+    let mut pos = start;
+    let mut rem = bits;
+    while rem > 0 {
+        if pos.is_multiple_of(PACKET_BITS) {
+            let previous = pos / PACKET_BITS;
+            if previous > 0 {
+                pos = (previous + packet(data, previous - 1)?.skip as usize) * PACKET_BITS;
+            }
+            pos += HEADER_BITS;
+        }
+        let n = rem.min(PACKET_BITS - pos % PACKET_BITS);
+        pos += n;
+        rem -= n;
+    }
+    (pos.div_ceil(8) <= data.len()).then_some(pos)
 }
 
 /// Reads the frame starting at bit `start` (a frame start inside a packet's
@@ -1630,6 +1657,77 @@ mod tests {
         assert_eq!(frame.bits, bits);
         assert_eq!(frame.next, Some(3 * PACKET_BITS + HEADER_BITS));
         assert_eq!(read_frame(&data, 3 * PACKET_BITS + HEADER_BITS).unwrap().next, None);
+        // The extent a reader pins: through the headers it crosses.
+        assert_eq!(frame_end(&data, HEADER_BITS), Some(HEADER_BITS + 16000));
+        assert_eq!(frame_end(&data, second), Some(2 * PACKET_BITS + HEADER_BITS + 64));
+        assert_eq!(frame_end(&data, 3 * PACKET_BITS + HEADER_BITS), Some(3 * PACKET_BITS + HEADER_BITS + 100));
+        assert_eq!(frame_end(&data, 3 * PACKET_BITS + HEADER_BITS + 100), None);
+    }
+
+    /// One frame of `bits` bits at payload bit `offset` of packet 0, in a
+    /// stream whose every packet is followed by `skip` packets of other
+    /// streams: the frame's own packets are 0, 1 + skip, 2 + 2 skip...
+    fn frame_across_skips(offset: usize, bits: usize, skip: u32, packets: usize) -> Vec<u8> {
+        let mut data = vec![0u8; packets * PACKET_BYTES];
+        for index in (0..packets).step_by(1 + skip as usize) {
+            // Frames begin only in packet 0; the others carry its tail.
+            let header = if index == 0 { 1 << 26 | (offset as u32) << 11 } else { 0x7fff << 11 };
+            put_bits(&mut data, index * PACKET_BITS, 32, header | skip);
+        }
+        put_bits(&mut data, HEADER_BITS + offset, LENGTH_BITS, bits as u32);
+        data
+    }
+
+    #[test]
+    fn frame_end_skips_other_streams_packets() {
+        // A frame that leaves packet 0 with 100 bits to go goes on after the
+        // header of packet 2: packet 1 is another stream's.
+        let bits = PACKET_BITS - HEADER_BITS - 200 + 100;
+        let data = frame_across_skips(200, bits, 1, 3);
+        let end = 2 * PACKET_BITS + HEADER_BITS + 100;
+        assert_eq!(frame_end(&data, HEADER_BITS + 200), Some(end));
+        let mut out = Vec::new();
+        assert_eq!(read_frame_into(&data, HEADER_BITS + 200, &mut out).unwrap().end, end);
+    }
+
+    #[test]
+    fn frame_end_of_a_truncated_buffer_is_none() {
+        let bits = PACKET_BITS - HEADER_BITS - 200 + 100;
+        let data = frame_across_skips(200, bits, 1, 3);
+        let end = 2 * PACKET_BITS + HEADER_BITS + 100;
+        let mut out = Vec::new();
+        // Short of the frame's last byte, by one byte or by its whole last packet.
+        for len in [end.div_ceil(8) - 1, 2 * PACKET_BYTES, PACKET_BYTES + 10] {
+            assert_eq!(frame_end(&data[..len], HEADER_BITS + 200), None, "{len} bytes");
+            assert!(read_frame_into(&data[..len], HEADER_BITS + 200, &mut out).is_none(), "{len} bytes");
+        }
+        assert_eq!(frame_end(&data[..end.div_ceil(8)], HEADER_BITS + 200), Some(end));
+    }
+
+    #[test]
+    fn frame_end_matches_read_frame_into() {
+        let mut out = Vec::new();
+        let mut compared = 0;
+        for skip in [0u32, 1, 3] {
+            for offset in [0usize, 5, 517, 16_000, PACKET_BITS - HEADER_BITS - 20] {
+                for bits in [16usize, 17, 200, 2_047, 16_352, 16_353, 20_000, 0x7ffe] {
+                    let packets = 1 + (1 + skip as usize) * 3;
+                    let data = frame_across_skips(offset, bits, skip, packets);
+                    let start = HEADER_BITS + offset;
+                    let read = read_frame_into(&data, start, &mut out);
+                    assert_eq!(frame_end(&data, start), read.map(|m| m.end), "skip {skip} offset {offset} bits {bits}");
+                    if let Some(meta) = read {
+                        assert_eq!(meta.bits, bits);
+                        compared += 1;
+                        // Cut one byte short of it, neither finds the frame.
+                        let short = &data[..meta.end.div_ceil(8) - 1];
+                        assert_eq!(frame_end(short, start), None);
+                        assert!(read_frame_into(short, start, &mut out).is_none());
+                    }
+                }
+            }
+        }
+        assert!(compared > 100, "{compared} frames compared");
     }
 
     /// The direct sum `imdct_half` stands for (FFmpeg's naive inverse MDCT:
